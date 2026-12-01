@@ -1,0 +1,14 @@
+{
+  "info" : {
+    "author" : "org.bluefin-mov.bluefin",
+    "version" : 1
+  },
+  "layers" : [
+    {
+      "filename" : "Foreground.imagestacklayer"
+    },
+    {
+      "filename" : "Background.imagestacklayer"
+    }
+  ]
+}
