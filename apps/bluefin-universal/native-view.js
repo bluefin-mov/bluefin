@@ -60,7 +60,12 @@ async function freeTask(task){
  finally{if(!pageRetired&&epoch===state.epoch&&route===state.route)render();}
 }
 function freeAction(label,task,cls='',symbol){return button(label,()=>freeTask(task),cls,symbol);}
-function freeTypes(scope){return scope==='Music'||scope==='music'?['audio','audiobook','radio']:scope==='Movies'||scope==='movies'||scope==='publicMovies'?['movie','video']:null;}
+function freeTypes(scope){
+ if(['TV Shows','tvShows'].includes(scope))return ['tvShow','series','episode'];
+ if(['Music','music'].includes(scope))return ['audio','audiobook','radio','musicVideo'];
+ if(['Movies','movies','publicMovies'].includes(scope))return ['movie','video'];
+ return null;
+}
 function freeLink(label,url,className=''){
  const safe=window.BluefinFreeLibraries?.publicURL(url);if(!safe)return node('span',label,className);
  const link=node('a',label,className);link.href=safe;link.target='_blank';link.rel='noopener noreferrer';link.referrerPolicy='no-referrer';return link;
@@ -112,9 +117,10 @@ function appendFreeShelves(main,scope='Home'){
  heading.append(node('h2','Your library'),button('Browse library',()=>navigate('Library'),'plain'));
  if(!['public_home','public_category'].includes(state.route.kind))heading.append(freeAction('Libraries & sources',openFreeSources,'plain','library'));
  section.append(heading);
- const track=node('div',undefined,'shelf-track'),rows=freeLibraries.items({types:freeTypes(scope)});
+ const track=node('div',undefined,'shelf-track'),rows=freeLibraries.items({types:freeTypes(scope),shelf:true});
  const entries=rows.map(item=>freeWork(item,sources.find(source=>source.id===item.sourceId)?.name||item.sourceId));
  const picks=BluefinBrowse.rankedWorks(entries).slice(0,18).map(work=>work.first.item);
+ if(!picks.length)return;
  const featured=state.route.kind==='public_home'&&picks.find(item=>playableFreeVideo(item)&&window.BluefinFreeLibraries.mediaURL(item.artwork?.url));
  if(featured){
   const hero=node('section',undefined,'hero free-feature'),copy=node('div',undefined,'hero-copy'),actions=node('div',undefined,'actions');
@@ -2577,7 +2583,7 @@ function publicBrowseView(){
   if(category.scope==='sports')introduction.append(node('p','Public search provides information. Connect a library for its sports coverage and channel guide.','secondary'));
   else introduction.append(node('p','Catalog information is available without an account. Playback depends on the service, your subscription and regional availability.','secondary'));
   main.append(introduction);
-  if(['music','movies'].includes(category.scope))appendFreeShelves(main,category.scope);
+  if(['music','movies','tvShows'].includes(category.scope))appendFreeShelves(main,category.scope);
   if(['movies','tvShows'].includes(category.scope))publicFeaturedTitles(main,category.title);
   if(category.scope==='music')publicMusicSources(main);
   publicSearchIdeas(main,category);
@@ -4859,7 +4865,7 @@ function libraryView(){
   if(route.related?.length)main.append(shelf(item.Type==='Person'?'Credits':'Related media',route.related));
  }
  if(route.loading&&!state.rows.length&&!state.shelves.length&&!state.featured){const skeleton=node('div',undefined,'loading-skeleton');skeleton.setAttribute('aria-hidden','true');for(let i=0;i<4;i++)skeleton.append(node('div'));main.append(skeleton);}
- if(route.kind==='home')appendFreeShelves(main);else if(route.kind==='music')appendFreeShelves(main,'Music');else if(route.kind==='catalog'&&route.title==='Movies')appendFreeShelves(main,'Movies');
+ if(route.kind==='home')appendFreeShelves(main);else if(route.kind==='music')appendFreeShelves(main,'Music');else if(route.kind==='catalog'&&['Movies','TV Shows'].includes(route.title))appendFreeShelves(main,route.title);
  if(state.busy||route.loading&&route.kind!=='public-detail')main.append(node('p',route.kind==='search'?'Searching your account…':'Loading your library…','loading'));
  main.append(status());if(state.error)main.append(action('Try again',loadRoute));return main;
 }
