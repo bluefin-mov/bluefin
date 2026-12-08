@@ -47,6 +47,21 @@ class FreeLibrariesTest {
         .put("schema", 1).put("sourceId", row.getString("sourceId")).put("itemId", row.getString("id"))
         .put("streamUrl", url).put("mimeType", "application/vnd.apple.mpegurl").put("item", row)
 
+    @Test fun publicCardStartsOnlyPlayableLeafVideos() {
+        fun select(kind: String) = FreeLibraryItem.parse(item().put("kind", kind), "blender").playsVideoOnSelection
+        for (kind in listOf("movie", "episode", "musicVideo", "tvChannel")) {
+            assertTrue(select(kind))
+        }
+        for (kind in listOf("audio", "audiobook", "book", "image")) {
+            assertFalse(select(kind))
+        }
+        val collection = item("internet-archive", "archive-movies", children = true)
+            .put("permittedActions", JSONArray(listOf("browse", "play", "openSource")))
+        assertFalse(FreeLibraryItem.parse(collection, "internet-archive").playsVideoOnSelection)
+        val link = item().put("permittedActions", JSONArray(listOf("openSource")))
+        assertFalse(FreeLibraryItem.parse(link, "blender").playsVideoOnSelection)
+    }
+
     @Test fun repeatedPublicPlaybackHasADistinctOccurrenceForLateCompletionFencing() {
         val selected = FreeLibraryItem.parse(item(), "blender")
         val first = FreeLibraryPlayback(selected, us)
