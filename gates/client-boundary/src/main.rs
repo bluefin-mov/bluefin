@@ -109,7 +109,12 @@ const YOUTUBE_BOUNDARY_REQUIREMENTS: &[&str] = &[
     "library.authenticated(\"youtubePrepare\"",
     "Bundle.main.bundleIdentifier",
     "configuration.allowsPictureInPictureMediaPlayback = false",
-    "configuration.mediaTypesRequiringUserActionForPlayback = .all",
+    "configuration.mediaTypesRequiringUserActionForPlayback = []",
+    "guard source === webView else { return }",
+    "if active { source.evaluateJavaScript(\"window.bluefinStart?.()\") }",
+    "case \"ready\": model?.playerReady(source)",
+    "if(!ready||retired||!startPending||retireIfChanged(player,true))return;",
+    "window.bluefinPause=()=>{startPending=false;",
     "setAllMediaPlaybackSuspended(",
     "embed.scheme = \"https\"",
     "embed.host = \"www.youtube-nocookie.com\"",
@@ -173,7 +178,8 @@ fn check_apple_web_source(relative: &str, text: &str) -> Result<(), &'static str
         }
         if line.contains(".evaluateJavaScript(")
             && !(line.ends_with(".evaluateJavaScript(\"window.bluefinPause?.()\")")
-                || line.ends_with(".evaluateJavaScript(\"window.bluefinDispose?.()\")"))
+                || line.ends_with(".evaluateJavaScript(\"window.bluefinDispose?.()\")")
+                || line == "if active { source.evaluateJavaScript(\"window.bluefinStart?.()\") }")
         {
             return Err("Unreviewed script bridge in the official-player exception");
         }
@@ -594,6 +600,7 @@ mod tests {
             "\nview.load(request)",
             "\nview.loadHTMLString(userHTML, baseURL: origin)",
             "\nview.evaluateJavaScript(userScript)",
+            "\nsource.evaluateJavaScript(\"window.bluefinStart?.()\")",
             "\nimport JavaScriptCore\nlet shell = JSContext()",
             "\nlet script = \"https://arbitrary.example/app.js\"",
             "\nfetch(userURL)",
