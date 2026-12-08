@@ -2781,6 +2781,19 @@ test('Explore navigation moves lost focus to the new main region and starts at t
  t.ui.render();assert.equal(document.activeElement?.id,'content');
 });
 
+test('Back from a public title restores its poster and scroll position',async()=>{
+ const t=setup(),document=keyboardDocument(t);
+ t.context.scrollTo=(_x,y)=>{t.context.scrollY=y;};
+ t.ui.render();
+ const poster=findElement(t.root,e=>e.dataset.focusKey?.startsWith('home-title|'));
+ assert(poster);poster.focus();t.context.scrollY=380;
+ await poster.listeners.click();
+ assert.equal(t.ui.state.route.kind,'public-detail');
+ await findElement(t.root,e=>e.textContent==='Back'&&e.tagName==='BUTTON').listeners.click();
+ assert.equal(t.context.scrollY,380);
+ assert.equal(document.activeElement?.dataset.focusKey,poster.dataset.focusKey);
+});
+
 test('Back restores a collection scroll position and item focus while Home starts fresh',async()=>{
  const movie={Id:'66666666666646668666666666666666',Type:'Movie',Name:'A movie'};
  const t=setupLegacy({apiResponse:u=>u.pathname.endsWith('/Items')?jsonReply({Items:[movie],TotalRecordCount:1}):undefined});
