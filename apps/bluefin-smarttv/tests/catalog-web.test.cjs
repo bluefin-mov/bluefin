@@ -966,3 +966,40 @@ for(const kind of ['Video','Trailer'])test('library '+kind+' artwork uses the ex
  assert.equal(leases.length,1);assert.equal(leases[0].playback.kind,'video');assert.equal(leases[0].playback.startTicks,120000000);
  assert.equal(plays[0].kind,'video');assert.equal(t.ui.state().current.Type,kind);await t.ui.stop();
 });
+
+
+for(const kind of ['movie','video','episode','musicVideo'])test('public TV '+kind+' artwork starts playback and keeps Details separate',async()=>{
+ const item={...movie,id:'direct-'+kind,title:'Public '+kind,kind},played=[],calls=[];
+ const t=await setup(undefined,{signedOut:true,public:true,apply:publicPolicy({apply:command=>{
+  calls.push(command);
+  if(command.request?.operation==='freeLibraryBrowse')return {response:{schema:1,sourceId:'blender',items:[item],nextCursor:null}};
+ }})});
+ t.context.BluefinPlatform.playLibrary=plan=>{played.push(plan);return Promise.resolve();};
+ await t.ui.show('home');
+ const primary=()=>t.content.querySelectorAll('button').find(button=>button.getAttribute('data-public-item')===item.id);
+ const details=t.content.querySelectorAll('button').find(button=>button.getAttribute('aria-label')==='Details for '+item.title);
+ assert(primary());assert.equal(primary().getAttribute('aria-label'),'Play '+item.title);assert(details);
+ await details.onclick();assert.equal(played.length,0);assert.match(t.content.textContent,/A reviewed film/);
+ await t.ui.show('home');await primary().onclick();await until(()=>played.length===1);
+ assert.equal(played[0].itemId,item.id);assert.equal(calls.filter(command=>command.request?.operation==='freeLibraryPlan').length,1);
+ assert(t.content.querySelectorAll('button').some(button=>button.textContent==='Libraries & sources'));
+ t.ui.publicClient().setSource('blender',false);await new Promise(setImmediate);
+ assert.equal(t.ui.state().publicPlaying,false);assert.equal(t.ui.state().current,null);
+ await t.ui.show('home');assert.equal(primary(),undefined);t.events.pagehide();
+});
+
+test('public TV containers and titles without Play still open their details',async()=>{
+ for(const change of [{hasChildren:true},{permittedActions:['openSource']}]){
+  const item={...movie,...change},played=[];
+  const t=await setup(undefined,{signedOut:true,public:true,apply:publicPolicy({apply:command=>
+   command.request?.operation==='freeLibraryBrowse'?{response:{schema:1,sourceId:'blender',items:[item],nextCursor:null}}:undefined})});
+  t.context.BluefinPlatform.playLibrary=plan=>{played.push(plan);return Promise.resolve();};
+  await t.ui.show('home');
+  const tile=t.content.querySelectorAll('button').find(button=>button.getAttribute('data-public-item')===item.id);
+  assert(tile);await tile.onclick();assert.match(t.content.textContent,/A reviewed film/);assert.equal(played.length,0);
+  assert(t.content.querySelectorAll('button').some(button=>button.textContent==='Libraries & sources'));
+  if(change.hasChildren)assert(t.content.querySelectorAll('button').some(button=>button.textContent==='Browse chapters or collection'));
+  else assert.equal(t.content.querySelectorAll('button').some(button=>button.textContent==='Play'),false);
+  t.events.pagehide();
+ }
+});

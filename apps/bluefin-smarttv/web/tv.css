@@ -146,3 +146,25 @@ input[type="checkbox"]:disabled{opacity:.55}
 .catalog-card>.tile.square-art{height:auto;aspect-ratio:1;min-height:0}.catalog-card>.tile.square-art .poster-copy{padding-top:24px}
 
 .signin-intro,.signin-controls{min-width:0}.signin-intro h1{margin-top:0}.signin-controls>.actions{display:flex;flex-direction:column;align-items:stretch;gap:12px;margin:16px 0 0}.signin-controls>.actions>button{text-align:left}.signin{align-items:start}
+
+.public-shelf{margin-block:36px}
+.public-shelf-heading{display:flex;align-items:center;justify-content:space-between;gap:20px}
+.public-shelf-heading h2{margin:0}
+.public-shelf .grid{padding:10px 8px 16px;align-items:stretch}
+.public-shelf .public-card{flex:0 0 clamp(210px,17vw,330px)}
+.public-card{min-width:0;position:relative}
+.public-card .public-tile{display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:6px;width:100%;height:100%;padding:8px;text-align:left}
+.public-card-art,.public-feature-art{display:block;overflow:hidden;border-radius:12px;background-color:rgba(130,137,165,.16);background-image:url('assets/bluefin-connect-light.svg');background-repeat:no-repeat;background-position:center;background-size:22% auto}
+.public-card-art{width:100%;aspect-ratio:16/9;margin:0 0 6px}
+.public-card-art img,.public-feature-art img{display:block;width:100%;height:100%;margin:0;object-fit:cover;border-radius:inherit}
+.public-card-art img[hidden],.public-feature-art img[hidden]{display:none}
+.public-tile>strong,.public-tile>small{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical}
+.public-tile>strong{-webkit-line-clamp:2;font-size:clamp(20px,1.4vw,28px);line-height:1.18}
+.public-tile>small{-webkit-line-clamp:1;margin:0;line-height:1.25}
+.public-card .public-card-details{position:absolute;top:14px;right:14px;min-height:44px;padding:6px 14px;border-radius:24px;background:var(--bg);color:var(--text);font-size:18px}
+.public-feature{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);align-items:stretch;overflow:hidden;border-radius:18px;background:rgba(130,137,165,.16);margin:16px 0 30px}
+.public-feature-copy{align-self:center;padding:clamp(20px,3vw,60px)}
+.public-feature-copy h2{margin:0}.public-feature-copy p{margin:8px 0 16px}
+.public-feature-art{border-radius:0;aspect-ratio:16/8}.public-feature-copy .actions{margin:0}
+@media(prefers-color-scheme:dark){.public-card-art,.public-feature-art{background-image:url('assets/bluefin-connect-dark.svg')}}
+@media(max-width:700px){.public-feature{display:flex;flex-direction:column-reverse}.public-shelf-heading{flex-wrap:wrap}.public-shelf .public-card{flex-basis:190px}}
