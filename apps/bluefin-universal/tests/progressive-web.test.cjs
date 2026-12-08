@@ -6104,6 +6104,28 @@ test('free video artwork starts playback once and its Details control stays inde
 });
 
 
+test('a pending free video selection shows its status and stays cancelled after navigation',async()=>{
+ let started,finish;
+ const planning=new Promise(resolve=>{started=resolve;});
+ const fixture=freeLibraryEngine({video:true,latePlan:true});
+ const t=setup({engine:async()=>fixture.engine,apiResponse:async url=>{
+  if(url.hostname==='catalog.test'){
+   started();
+   return new Promise(resolve=>{finish=()=>resolve(new Response('{}'));});
+  }
+ }});
+ await t.ui.freeLibraries.refresh();t.ui.render();
+ const poster=()=>findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0');
+ const pending=poster().listeners.click();await planning;
+ assert.equal(poster().getAttribute('aria-busy'),'true');
+ assert.match(poster().textContent,/Starting video/);
+ await poster().listeners.click();
+ assert.equal(t.requests.filter(r=>new URL(r.url).hostname==='catalog.test').length,1);
+ await t.ui.openSearch();finish();await pending;
+ assert.equal(t.ui.state.route.kind,'search');
+ assert.equal(t.ui.state.player,null);assert.equal(t.video.src,'');
+});
+
 for(const kind of ['Video','Trailer'])test(kind+' artwork and hero start the supported video lease directly',async()=>{
  const t=setupLegacy();await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
  const item={...t.item,Type:kind,Name:'Selected '+kind,RunTimeTicks:600000000,UserData:{PlaybackPositionTicks:120000000}};
