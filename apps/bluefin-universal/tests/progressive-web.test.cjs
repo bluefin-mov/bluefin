@@ -4629,12 +4629,12 @@ test('hiding free channels retires their current output and prevents another sta
 });
 
 
-function freeLibraryEngine({latePlan=false,pageSize=20,pages=1,sourceOnly=false,video=false,artwork=false}={}){
+function freeLibraryEngine({latePlan=false,pageSize=20,pages=1,sourceOnly=false,video=false,adaptive=false,artwork=false}={}){
  const sourceId='reviewed',record=(index)=>({sourceId,id:'title-'+index,title:'Reviewed title '+index,kind:video?'movie':'audio',creator:'Reviewed creator',description:'A supplied fixture recording.',
   ...(artwork?{artwork:{url:'https://media.test/poster.jpg'}}:{}),sourceUrl:'https://media.test/source/'+index,license:{name:'CC0',url:'https://creativecommons.org/publicdomain/zero/1.0/',label:'CC0'},attribution:'Reviewed creator',
   allowedCountries:[],permittedActions:sourceOnly?['openSource']:['play','openSource'],hasChildren:false});
  const source={id:sourceId,title:'Reviewed music',description:'Included reviewed records',mediaTypes:[video?'movie':'audio'],defaultEnabled:true,requiresAccount:false,eligibility:{kind:'worldwide',allowedCountries:[],eligible:true},permittedActions:['play','openSource'],supportsSearch:true};
- const plan=input=>({schema:1,sourceId,itemId:input.itemId,streamUrl:'https://media.test/'+input.itemId+(video?'.mp4':'.mp3'),mimeType:video?'video/mp4':'audio/mpeg',item:record(Number(input.itemId.split('-')[1]))});
+ const plan=input=>({schema:1,sourceId,itemId:input.itemId,streamUrl:'https://media.test/'+input.itemId+(adaptive?'.m3u8':video?'.mp4':'.mp3'),mimeType:adaptive?'application/vnd.apple.mpegurl':video?'video/mp4':'audio/mpeg',item:record(Number(input.itemId.split('-')[1]))});
  return {record,plan,engine:{
   webFreeLibraryPrepare(raw){const input=JSON.parse(raw);
    if(input.operation==='freeLibrarySources')return JSON.stringify({response:{schema:1,sources:[source]}});
@@ -6103,6 +6103,24 @@ test('free video artwork starts playback once and its Details control stays inde
  await t.ui.stopPlayback();
 });
 
+
+test('an admitted free HLS video can load later segments until its player stops',async ctx=>{
+ const fixture=freeLibraryEngine({video:true,adaptive:true}),t=setup({engine:async()=>fixture.engine});
+ ctx.after(()=>t.events.pagehide());
+ let validateSegment;
+ t.context.BluefinFreeLibraries={...t.context.BluefinFreeLibraries,publicHlsLoader(_base,options){validateSegment=options.current;return class {}; }};
+ t.context.Hls=class {
+  static isSupported(){return true;}static Events={ERROR:'error'};
+  on(){}loadSource(){}attachMedia(){}destroy(){}
+ };
+ const append=t.context.document.head.append.bind(t.context.document.head);
+ t.context.document.head.append=(...elements)=>{append(...elements);for(const el of elements)if(el.tagName==='SCRIPT')queueMicrotask(()=>el.onload());};
+ await t.ui.freeLibraries.refresh();t.ui.render();
+ await findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0').listeners.click();
+ assert.equal(t.ui.state.player?.item.Name,'Reviewed title 0');assert.equal(t.video.playCalls,1);
+ assert.doesNotThrow(validateSegment);
+ await t.ui.stopPlayback();assert.throws(validateSegment);
+});
 
 test('a pending free video selection shows its status and stays cancelled after navigation',async()=>{
  let started,finish;
