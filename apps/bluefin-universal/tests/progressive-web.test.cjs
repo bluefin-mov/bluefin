@@ -6167,6 +6167,10 @@ for(const kind of ['Video','Trailer'])test(kind+' artwork and hero start the sup
  assert(t.ui.isLibraryVideo(item));
  assert.equal(t.ui.isLibraryVideo({...item,IsFolder:true}),false);
  assert.equal(t.ui.isLibraryVideo({...item,Type:'LiveTvChannel'}),false);
+ const yearHero=t.ui.featureView({...item,Type:'Movie',ProductionYear:2024});
+ assert.deepEqual(yearHero.children[0].children.filter(node=>node.className==='hero-meta').map(node=>node.textContent),['2024 · 1 min']);
+ const episode=t.ui.poster({...item,Type:'Episode',SeriesName:'Tidal Almanac',Name:'Night Soundings',ParentIndexNumber:1,IndexNumber:2});
+ assert.equal(episode.children[1].getAttribute('aria-label'),'Details for Tidal Almanac, S1 E2 · Night Soundings');
  const hero=t.ui.featureView(item),primary=findElement(hero,e=>e.tagName==='BUTTON'&&e.className.split(' ').includes('primary'));
  assert(primary);assert.match(primary.textContent,/Resume/);
  const card=t.ui.poster(item),artwork=card.children[0],details=card.children[1];

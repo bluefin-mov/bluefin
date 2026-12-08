@@ -2125,6 +2125,9 @@ addEventListener('online',()=>{artworkMissing.clear();artworkRetries.clear();pum
 function isLibraryVideo(item){
  return !item.IsFolder&&['Movie','Episode','Video','MusicVideo','Trailer'].includes(item.Type);
 }
+function videoSelectionTitle(item){
+ return item.Type==='Episode'&&item.SeriesName?[mediaTitle(item),subtitle(item)].filter(Boolean).join(', '):mediaTitle(item);
+}
 function poster(item,shape='poster',open=null){
  const direct=!open&&typeof shape!=='function'&&isLibraryVideo(item);
  if(typeof shape==='function'){open=shape;shape='poster';}
@@ -2141,7 +2144,7 @@ function poster(item,shape='poster',open=null){
  if(progress>0){const track=node('span',undefined,'poster-progress'),fill=node('span');fill.style.width=progress+'%';track.append(fill);track.setAttribute('role','progressbar');track.setAttribute('aria-label','Watched');track.setAttribute('aria-valuemin','0');track.setAttribute('aria-valuemax','100');track.setAttribute('aria-valuenow',String(Math.round(progress)));art.append(track);}
  b.setAttribute('aria-label',[direct?verb+' '+mediaTitle(item):mediaTitle(item),detail,progress>0?Math.round(progress)+' percent watched':''].filter(Boolean).join(', '));
  b.dataset.focusKey='poster|'+id(item.Id);b.append(art,copy);
- return direct?videoTile(b,mediaTitle(item),()=>perform(()=>openItem(item))):b;
+ return direct?videoTile(b,videoSelectionTitle(item),()=>perform(()=>openItem(item))):b;
 }
 function shelf(title,entries,shape='landscape'){
  if(!entries.length)return document.createDocumentFragment();
@@ -2673,8 +2676,9 @@ function searchPoster(item){
   const selected=()=>{recordHomeSearch(state.route.query,item).catch(()=>{});return play(item);};
   const primary=poster(item,selected);
   primary.dataset.focusKey='search-play|'+id(item.Id);
-  primary.setAttribute('aria-label',(resumeTicks(item)>0?'Resume ':'Play ')+mediaTitle(item));
-  return videoTile(primary,mediaTitle(item),()=>perform(()=>openItem(item)));
+  const title=videoSelectionTitle(item);
+  primary.setAttribute('aria-label',(resumeTicks(item)>0?'Resume ':'Play ')+title);
+  return videoTile(primary,title,()=>perform(()=>openItem(item)));
  }
  const card=node('article',undefined,'search-poster');
  const details=poster(item,async()=>{
@@ -4767,7 +4771,7 @@ function featureView(item,eyebrow){
  const hero=node('section',undefined,'hero featured'),copy=node('div',undefined,'hero-copy');bindArtwork(hero,item,true);
  const kind={Movie:'Movie',Series:'TV Show',Episode:'Episode',Video:'Video',MusicVideo:'Music video',Trailer:'Trailer',Audio:'Song',MusicAlbum:'Album'}[item.Type]||'Your Library';
  copy.append(node('p',eyebrow||kind,'hero-eyebrow'),node('h2',mediaTitle(item)));
- const detail=subtitle(item);if(detail)copy.append(node('p',detail,'hero-meta'));
+ const detail=subtitle(item);if(detail&&detail!==String(item.ProductionYear))copy.append(node('p',detail,'hero-meta'));
  const meta=[item.ProductionYear,item.OfficialRating,item.RunTimeTicks>0?Math.round(item.RunTimeTicks/600000000)+' min':null].filter(Boolean).join(' · ');
  if(meta)copy.append(node('p',meta,'hero-meta'));
  if(item.Overview)copy.append(node('p',item.Overview,'hero-overview'));
