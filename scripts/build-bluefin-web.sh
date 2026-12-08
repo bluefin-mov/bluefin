@@ -28,7 +28,7 @@ cargo build --manifest-path "$app/Cargo.toml" --locked --release \
 scratch=$(mktemp -d "$(dirname -- "$output")/.bluefin-web.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
-wasm-bindgen --target web --out-dir "$scratch/engine-unversioned" \
+wasm-bindgen --target web --out-name bluefin_universal --out-dir "$scratch/engine-unversioned" \
     "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/bluefin_universal.wasm"
 node "$root/scripts/package-bluefin-web.cjs" "$scratch/engine-unversioned" "$scratch/bundle" "$root"
 mv -T -n -- "$scratch/bundle" "$output"
