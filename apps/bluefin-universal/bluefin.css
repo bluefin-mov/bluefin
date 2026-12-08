@@ -345,7 +345,6 @@ svg{stroke-width:1.9}
 .utility-actions{gap:8px}
 .page-header .round-control{border:1px solid var(--chrome-border);border-radius:50%;width:44px;height:44px;padding:10px;background:var(--chrome);color:var(--text);box-shadow:inset 0 1px 0 rgba(204,208,211,.12)}
 .page-header .account-control{color:var(--text)}
-.page-header .utility-actions button:nth-child(2){display:none}
 .page-header .back-button{gap:2px;padding-left:0;font-size:1rem;background:transparent;color:var(--text)}
 .page-header+.loading-skeleton{margin-top:24px}
 .tabbar{left:12px;right:84px;bottom:calc(12px + env(safe-area-inset-bottom));min-height:var(--nav-height);padding:4px;gap:0;border:1px solid var(--chrome-border);border-radius:36px;background:var(--chrome);box-shadow:var(--chrome-shadow);overflow:visible}
@@ -914,6 +913,7 @@ svg{stroke-width:1.9}
 }
 @media(max-width:1100px){.getting-started-grid{grid-template-columns:1fr 1fr}.getting-started-card:last-child:nth-child(3){grid-column:1/-1}.search-landing-mark{display:none}}
 @media(max-width:600px){
+ .page-header{flex-wrap:wrap}
  .public-header{align-items:center;gap:12px}.public-heading{gap:8px;flex-wrap:wrap}.public-heading h1{font-size:1.88235rem}
  .public-header .connect-button,.toolbar .connect-button{min-width:100px;padding:10px 14px}
  .search-landing .public-heading{flex-wrap:nowrap}
@@ -932,6 +932,8 @@ svg{stroke-width:1.9}
 }
 @media(max-width:380px){
  .public-header .utility-actions button.public-compact-search{display:inline-flex}
+ .public-header .utility-actions .connect-button{min-width:44px;width:44px;height:44px;padding:8px;border-radius:50%}
+ .public-header .utility-actions .connect-button>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
  .public-browse .public-heading{flex:none}
  .public-browse .public-header .utility-actions{min-width:0}
  .search-landing .public-header{flex-wrap:wrap}
