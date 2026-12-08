@@ -284,6 +284,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "BLUEFIN_LEGAL_FILELIST_DIR={}",
                 legal_tool.lists.display()
             ));
+        // Match the selected core without overriding embedded Watch device architectures.
+        if name.ends_with("-sim") {
+            command.arg("ARCHS=arm64");
+        }
         if let Some(settings) = &release {
             command
                 .arg("CODE_SIGNING_ALLOWED=YES")
