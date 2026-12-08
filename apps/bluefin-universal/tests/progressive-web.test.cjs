@@ -6150,12 +6150,30 @@ test('pooled public search keeps eligible seeded matches when provider search fa
   const t=setup({engine:async()=>fixture.engine});
   try{
    await t.ui.freeLibraries.refresh();await t.ui.openSearch();await t.ui.startSearch('Reviewed title 0');
-   const matches=t.ui.state.search.feedPages.flatMap(feed=>feed.items).filter(item=>item.sourceId==='reviewed'&&item.id==='title-0');
-   assert(findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0'));
-   assert.equal(matches.length,1);
+   const matches=node=>Number(node.dataset?.focusKey==='free|reviewed|title-0')+(node.children||[]).reduce((count,child)=>count+matches(child),0);
+   assert.equal(matches(t.root),1);
    if(fails)assert.match(t.root.textContent,/Provider search unavailable/);
    await t.ui.freeLibraries.setSource('reviewed',false);t.ui.render();
    assert.equal(findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0'),null);
+  }finally{t.events.pagehide();}
+ }
+});
+
+test('pooled public search renders seeded matches before a slow provider finishes',async()=>{
+ for(const fails of [true,false]){
+  let release;
+  const fixture=freeLibraryEngine(),prepare=fixture.engine.webFreeLibraryPrepare,complete=fixture.engine.webFreeLibraryComplete;
+  fixture.engine.webFreeLibraryPrepare=raw=>{const request=JSON.parse(raw);return request.operation==='freeLibraryBrowse'&&request.query?JSON.stringify({url:'https://slow-search.test/query',sourceId:'reviewed',maxBytes:2097152}):prepare(raw);};
+  fixture.engine.webFreeLibraryComplete=(raw,body)=>JSON.parse(raw).operation==='freeLibraryBrowse'?body:complete(raw,body);
+  const t=setup({engine:async()=>fixture.engine,apiResponse:url=>url.hostname==='slow-search.test'?new Promise(resolve=>release=()=>resolve(fails?jsonReply({},503):jsonReply({schema:1,sourceId:'reviewed',items:[fixture.record(0)],nextCursor:null}))):undefined});
+  try{
+   await t.ui.freeLibraries.refresh();await t.ui.openSearch();
+   const work=t.ui.startSearch('Reviewed title 0',{scope:'library'});await until(()=>release);
+   assert(findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0'));
+   release();await work;
+   const count=node=>Number(node.dataset?.focusKey==='free|reviewed|title-0')+(node.children||[]).reduce((total,child)=>total+count(child),0);
+   assert.equal(count(t.root),1);
+   if(fails){assert(t.ui.state.search.feedPages[0].error);assert(t.root.textContent.includes(t.ui.state.search.feedPages[0].error));}
   }finally{t.events.pagehide();}
  }
 });
