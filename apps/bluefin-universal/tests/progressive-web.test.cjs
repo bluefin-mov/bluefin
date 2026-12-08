@@ -2784,12 +2784,12 @@ test('Explore navigation moves lost focus to the new main region and starts at t
 test('Back from a public title restores its poster and scroll position',async()=>{
  const t=setup(),document=keyboardDocument(t);
  t.context.scrollTo=(_x,y)=>{t.context.scrollY=y;};
- t.ui.render();
+ t.ui.openPublicBrowse('Home');
  const poster=findElement(t.root,e=>e.dataset.focusKey?.startsWith('home-title|'));
  assert(poster);poster.focus();t.context.scrollY=380;
  await poster.listeners.click();
  assert.equal(t.ui.state.route.kind,'public-detail');
- await findElement(t.root,e=>e.textContent==='Back'&&e.tagName==='BUTTON').listeners.click();
+ await findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='Back').listeners.click();
  assert.equal(t.context.scrollY,380);
  assert.equal(document.activeElement?.dataset.focusKey,poster.dataset.focusKey);
 });
