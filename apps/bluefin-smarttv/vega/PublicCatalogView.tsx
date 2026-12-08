@@ -221,8 +221,9 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
     remember();request.current?.abort();++serial.current;setRoute({kind:'detail',item});setProblem('');
   }
   async function search(){
-    const text=query.trim();setRoute({kind:'search',queried:!!text});setRows([]);if(!text)return;
-    const owner=begin();setBusy(true);const found:any[]=[];let failures=0;
+    const text=query.trim(),owner=begin();setRoute({kind:'search',queried:!!text});setRows([]);setProblem('');
+    if(!text){setBusy(false);return;}
+    setBusy(true);const found:any[]=[];let failures=0;
     try{
       for(const source of client.sources()){
         if(!client.enabled(source.id)||!source.supportsSearch)continue;
