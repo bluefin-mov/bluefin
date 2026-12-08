@@ -919,7 +919,7 @@ test('library video tiles start the admitted player once and keep Details indepe
    return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
   }
  },{apply:request=>request.op==='lease'?{playback:{startTicks:request.startTicks}}:{},prepare:({context})=>{
-  context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());plays.push({path,kind});},stop:async()=>{},position:()=>({position:23,duration:60,paused:false})})};
+  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());active=true;plays.push({path,kind});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:23,duration:60,paused:false})})};
  }});
  await t.ui.resumeAccount();
  t.content.textContent='';t.ui.renderItems([movie],t.content);
@@ -959,7 +959,7 @@ for(const kind of ['Video','Trailer'])test('library '+kind+' artwork uses the ex
    return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
   }
  },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
-  context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());plays.push({path,kind});},stop:async()=>{},position:()=>({position:12,duration:60,paused:false})})};
+  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());active=true;plays.push({path,kind});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:12,duration:60,paused:false})})};
  }});
  await t.ui.resumeAccount();t.content.textContent='';t.ui.renderItems([item],t.content);
  t.content.querySelector('.tile').onclick();await until(()=>plays.length===1);
