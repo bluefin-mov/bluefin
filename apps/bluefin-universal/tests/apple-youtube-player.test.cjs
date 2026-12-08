@@ -8,11 +8,9 @@ const vm = require('node:vm');
 
 const swift = fs.readFileSync(path.resolve(__dirname,
   '../../bluefin-apple/Sources/YouTubeVideo.swift'), 'utf8');
-const start = swift.indexOf('let player,ready=false,retired=false;');
-assert.notEqual(start, -1, 'The installed Apple player script must be present.');
-const end = swift.indexOf('</script>', start);
-assert.ok(end > start);
-const template = swift.slice(start, end);
+const inlineScripts = [...swift.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+assert.equal(inlineScripts.length, 1, 'The installed Apple player script must be present once.');
+const template = inlineScripts[0][1];
 const interpolation = '\\' + '(admittedIDs)';
 assert.equal(template.split(interpolation).length, 2,
   'Use the production admitted-video interpolation exactly once.');
@@ -25,7 +23,7 @@ function player(initial = 'https://www.youtube.com/watch?v=' + admitted[0], opti
   let callbacks;
   let timer;
   const reports = [];
-  const calls = { stop: 0, destroy: 0, pause: 0, clear: 0, constructed: 0 };
+  const calls = { stop: 0, destroy: 0, pause: 0, play: 0, clear: 0, constructed: 0 };
   const target = {
     getVideoUrl() {
       if (current instanceof Error) throw current;
@@ -34,6 +32,7 @@ function player(initial = 'https://www.youtube.com/watch?v=' + admitted[0], opti
     stopVideo() { calls.stop++; if (options.stopThrows) throw new Error('stop failed'); },
     destroy() { calls.destroy++; if (options.destroyThrows) throw new Error('destroy failed'); },
     pauseVideo() { calls.pause++; },
+    playVideo() { calls.play++; },
   };
   const window = { webkit: { messageHandlers: {
     bluefinYouTube: { postMessage(message) { reports.push({ kind: message.kind, code: message.code }); } },
@@ -74,6 +73,29 @@ function retired(actual) {
   assert.equal(actual.calls.constructed, 1);
   assert.equal(JSON.stringify(actual.reports), before);
 }
+
+test('Apple official player starts a checked ready selection once on the host play command', () => {
+  const actual = player();
+  actual.window.bluefinStart();
+  assert.equal(actual.calls.play, 0);
+  actual.ready();
+  assert.equal(actual.calls.play, 0);
+  actual.window.bluefinStart();
+  actual.window.bluefinStart();
+  assert.equal(actual.calls.play, 1);
+  actual.window.bluefinDispose();
+  actual.window.bluefinStart();
+  assert.equal(actual.calls.play, 1);
+});
+
+test('Apple official player keeps a paused pending selection stopped after readiness', () => {
+  const actual = player();
+  actual.window.bluefinPause();
+  actual.ready();
+  actual.window.bluefinStart();
+  assert.equal(actual.calls.pause, 1);
+  assert.equal(actual.calls.play, 0);
+});
 
 test('Apple official player keeps only checked video and playlist identities playable', () => {
   const actual = player();
