@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {selectPublicItem,libraryItemOnSelection} from './catalog-selection.mjs';
 
 test('public video card starts the admitted player once without opening details',async()=>{
-  for(const kind of ['movie','episode','musicVideo','video']){
+  for(const kind of ['movie','episode','musicVideo','tvChannel']){
     const item={kind,hasChildren:false,permittedActions:['play']};let starts=0,details=0;
     await selectPublicItem({visible:value=>value===item},item,async value=>{assert.equal(value,item);starts++;},()=>details++);
     assert.equal(starts,1);assert.equal(details,0);
