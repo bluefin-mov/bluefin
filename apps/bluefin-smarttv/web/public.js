@@ -375,7 +375,7 @@
     function follows(team,league){var target=legacyFollowTarget('espn:'+league+':team:'+team.id);return !!target&&followsTarget(target);}
     function follow(team,league){var target=legacyFollowTarget('espn:'+league+':team:'+team.id);if(!target)throw Error('Invalid provider team.');return followTarget(target,team.name);}
     function league(value){if(!LEAGUES.some(function(x){return x[0]===value;}))throw Error('Unknown league.');prefs.league=value;save();}
-    return {refresh:refresh,sources:function(){return sources.slice();},preferences:snapshot,source:source,available:available,visible:visible,
+    return {refresh:refresh,sources:function(){return sources.slice();},preferences:snapshot,source:source,descriptor:descriptor,available:available,visible:visible,
       cancel:cancel,read:read,browse:browse,plan:plan,readBook:readBook,readResource:readResource,guide:guide,directoryAvailable:directoryAvailable,directoryBrowse:directoryBrowse,directoryPlan:directoryPlan,setDirectory:setDirectory,setDirectoryCountry:setDirectoryCountry,chapters:chapters,youtubeScope:youtubeScope,youtubeSource:youtubeSource,youtubeBrowse:youtubeBrowse,setMaster:setMaster,setCountry:setCountry,setSource:setSource,
       remove:remove,restore:restore,addSource:addSource,removeSource:removeSource,follow:follow,follows:follows,league:league,
       followingTargets:followingTargets,followTarget:followTarget,followsTarget:followsTarget,followName:function(target){return prefs.followNames[followTargetKey(target)]||target.participantKind+' '+target.participantId;}};
@@ -503,7 +503,7 @@
   }
   function create(options){
     var root,route,history=[],serial=0,observer=null,refreshTimer=null,scrollListener=null,scrollTimer=null,discoveryView=null,stopProgrammeGuide=null;
-    var client=createClient({policy:options.policy,storage:options.storage,fetch:options.fetch,context:options.context,notice:options.notice,freeTVEnabled:options.freeTVEnabled,changed:function(){if(route&&route.kind==='reader'){var item=route.item;cancel();route={kind:'detail',item:item};render();}else if(route&&route.kind==='youtube'){cancel();route.window=window.BluefinYouTubeCatalog.window(route.window.source);route.scope=null;route.error='Source settings changed. Review this source and refresh.';render();}else if(route&&(route.kind==='directory'||route.kind==='directoryDetail')){cancel();route={kind:'directory',window:pageWindow('iptv-org')};render();}if(options.preferencesChanged)options.preferencesChanged();}});
+    var client=createClient({policy:options.policy,storage:options.storage,fetch:options.fetch,context:options.context,notice:options.notice,freeTVEnabled:options.freeTVEnabled,changed:function(){if(route&&route.kind==='reader'){var item=route.item;cancel();route={kind:'detail',item:item};render();}else if(route&&route.kind==='youtube'){cancel();route.window=window.BluefinYouTubeCatalog.window(route.window.source);route.scope=null;route.error='Source settings changed. Review this source and refresh.';render();}else if(route&&route.kind==='search'){cancel();route.results=null;render();}else if(route&&(route.kind==='directory'||route.kind==='directoryDetail')){cancel();route={kind:'directory',window:pageWindow('iptv-org')};render();}if(options.preferencesChanged)options.preferencesChanged();}});
     function element(tag,text,cls){var n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
     function action(title,fn,primary){var n=element('button',title,primary?'primary':'');n.onclick=function(){return run(fn);};return n;}
     function run(fn){try{return Promise.resolve(fn()).catch(error);}catch(e){error(e);return Promise.resolve();}}
@@ -635,12 +635,59 @@
 
       return Promise.resolve();
     }
+    function searchSources(){
+      return client.refresh().filter(function(source){var descriptor=client.descriptor(source.id);return client.available(source.id)&&!client.youtubeSource(source.id)&&(!descriptor||descriptor.kind!=='website');});
+    }
     function search(){
+      var state=route,own=serial,sources=searchSources();
       controls('Search');var form=element('form',undefined,'searchbox'),input=element('input'),select=element('select');
-      input.type='search';input.maxLength=256;input.placeholder='Find media in an enabled source';input.setAttribute('aria-label','Search free libraries');
-      client.refresh().filter(function(s){return client.available(s.id);}).forEach(function(source){var o=element('option',source.title);o.value=source.id;select.appendChild(o);});
-      select.setAttribute('aria-label','Search source');form.appendChild(select);form.appendChild(input);var go=element('button','Search');go.type='submit';form.appendChild(go);
-      form.onsubmit=function(e){e.preventDefault();return openSource(select.value,input.value.trim()?{query:input.value.trim()}:{});};root.appendChild(form);return Promise.resolve();
+      input.type='search';input.maxLength=256;input.placeholder='Find media across enabled sources';input.setAttribute('aria-label','Search free libraries');input.value=state.query||'';
+      var all=element('option','All enabled sources');all.value='';select.appendChild(all);
+      sources.forEach(function(source){var option=element('option',source.title);option.value=source.id;select.appendChild(option);});
+      select.value=state.sourceId||'';select.setAttribute('aria-label','Search source');form.appendChild(select);form.appendChild(input);
+      var go=element('button','Search');go.type='submit';form.appendChild(go);
+      form.onsubmit=function(event){event.preventDefault();return run(function(){
+        return enter({kind:'search',query:input.value.trim(),sourceId:select.value||'',results:null},null,false);
+      });};root.appendChild(form);
+      if(!state.query){root.appendChild(element('p','Search titles in your enabled libraries. YouTube keeps its provider order and can be browsed from Libraries & sources.'));return Promise.resolve();}
+      if(!sources.length){root.appendChild(element('p','No enabled searchable sources are available. Choose your country and sources in Libraries & sources.'));return Promise.resolve();}
+      if(!state.results)state.results=sources.filter(function(source){return !state.sourceId||source.id===state.sourceId;}).map(function(source){
+        return {sourceId:source.id,title:source.title,supportsSearch:source.supportsSearch!==false,items:[],cursor:null,next:null,loaded:false,error:''};
+      });
+      var lanes=state.results.filter(function(lane){return sources.some(function(source){return source.id===lane.sourceId;});});
+      if(!lanes.length){root.appendChild(element('p','This search source is unavailable. Choose another source.'));return Promise.resolve();}
+      var hosts=Object.create(null),summary=element('p');summary.setAttribute('role','status');root.appendChild(summary);
+      function valid(){active(own);if(route!==state)throw abort();}
+      function paintSummary(){
+        var count=lanes.reduce(function(total,lane){return total+lane.items.filter(client.visible).length;},0);
+        var pending=lanes.some(function(lane){return lane.pending||!lane.loaded&&!lane.error;});
+        summary.textContent=count+' matching titles'+(pending?' · Searching sources…':lanes.some(function(lane){return lane.error;})?' · Some sources could not finish.':'');
+      }
+      function paint(lane){
+        valid();var host=hosts[lane.sourceId];host.textContent='';host.appendChild(element('h2',lane.title));
+        if(lane.pending)host.appendChild(element('p','Searching '+lane.title+'…'));
+        var grid=element('div',undefined,'grid');lane.items.filter(client.visible).forEach(function(item){grid.appendChild(itemTile(item));});host.appendChild(grid);
+        if(lane.error){host.appendChild(element('p',lane.error));host.appendChild(action('Retry '+lane.title,function(){return load(lane);}));}
+        else if(lane.loaded&&!lane.items.length)host.appendChild(element('p','No matching titles in '+lane.title+'.'));
+        if(lane.next&&!lane.pending&&!lane.error)host.appendChild(action('More from '+lane.title,function(){lane.cursor=lane.next;return load(lane);}));
+        paintSummary();
+      }
+      function load(lane){
+        if(lane.pending)return Promise.resolve();valid();lane.pending=true;lane.error='';paint(lane);
+        var extra=lane.supportsSearch?{query:state.query}:{};if(lane.cursor)extra.cursor=lane.cursor;
+        return client.browse(lane.sourceId,extra).then(function(page){
+          valid();var words=state.query.toLowerCase().split(/\s+/).filter(Boolean),seen=Object.create(null);
+          var rows=lane.items.concat(page.items.filter(function(item){if(lane.supportsSearch)return true;var text=[item.title,item.creator,item.description].join(' ').toLowerCase();return words.every(function(word){return text.indexOf(word)>=0;});}));
+          lane.items=rows.filter(function(item){var key=item.sourceId+'/'+item.id;if(seen[key])return false;seen[key]=true;return true;}).slice(-200);
+          if(page.nextCursor&&page.nextCursor===lane.cursor)throw Error('The source repeated its page cursor.');
+          lane.next=page.nextCursor||null;lane.loaded=true;
+        }).catch(function(failure){if(failure.name!=='AbortError'){valid();lane.error=failure.message||'This source could not finish.';}})
+          .finally(function(){lane.pending=false;if(own===serial&&route===state)paint(lane);});
+      }
+      lanes.forEach(function(lane){lane.pending=false;var host=element('section',undefined,'public-search-source');hosts[lane.sourceId]=host;root.appendChild(host);paint(lane);});
+      var waiting=lanes.filter(function(lane){return !lane.loaded&&!lane.error;}),at=0;
+      function worker(){if(at>=waiting.length)return Promise.resolve();var lane=waiting[at++];return load(lane).then(function(){valid();return worker();});}
+      return Promise.all([worker(),worker()]).then(function(){valid();paintSummary();});
     }
     function openSource(sourceId,extra){
       var saved=client.youtubeSource(sourceId);
