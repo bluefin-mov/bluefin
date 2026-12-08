@@ -539,9 +539,9 @@
     function link(host,title,url){
       if(!url)return;var a=element('a',title);a.href=url;a.target='_blank';a.rel='noopener noreferrer';a.referrerPolicy='no-referrer';a.onclick=function(e){e.preventDefault();return run(function(){return options.handoff(url);});};host.appendChild(a);return a;
     }
-    function controls(title){
+    function controls(title,settingsInBody){
       root.textContent='';root.appendChild(element('h1',title));var actions=element('div',undefined,'actions');
-      actions.appendChild(action('Back',back));if(route.kind!=='settings')actions.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));
+      actions.appendChild(action('Back',back));if(route.kind!=='settings'&&!settingsInBody)actions.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));
       root.appendChild(actions);
     }
     function directlyPlayableVideo(item){
@@ -590,17 +590,26 @@
       copy.appendChild(actions);section.appendChild(copy);section.appendChild(publicArtwork(item,true));return section;
     }
     function home(scope){
-      if(root.className.indexOf('public-catalog-section')>=0){root.textContent='';root.appendChild(element('h2','Free libraries'));root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));}else if(!scope&&!history.length){
-        root.textContent='';root.appendChild(element('h1','Home'));
-        var tools=document.getElementById&&document.getElementById('utilities');
-        if(!tools||tools.hidden)root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));
-      }else controls(scope==='music'?'Music':scope==='movie'?'Movies':scope==='shows'?'TV Shows':'Home');
       var types=scope==='movie'?['movie','video']:scope==='shows'?['series','season','episode']:scope==='music'?['audio','audiobook','musicVideo']:null;
       var own=serial,sources=client.refresh().filter(function(source){
         return client.available(source.id)&&(!types||source.mediaTypes.some(function(kind){return types.indexOf(kind)>=0;}));
       });
+      var emptyShelf=scope&&!sources.length&&client.preferences().enabled&&root.className.indexOf('public-catalog-section')<0;
+      if(root.className.indexOf('public-catalog-section')>=0){root.textContent='';root.appendChild(element('h2','Free libraries'));root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));}else if(!scope&&!history.length){
+        root.textContent='';root.appendChild(element('h1','Home'));
+        var tools=document.getElementById&&document.getElementById('utilities');
+        if(!tools||tools.hidden)root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));
+      }else controls(scope==='music'?'Music':scope==='movie'?'Movies':scope==='shows'?'TV Shows':'Home',emptyShelf);
       if(!client.preferences().enabled){root.appendChild(element('p','Free libraries are turned off. You can enable sources in Libraries & sources.'));return Promise.resolve();}
-      if(!sources.length){root.appendChild(element('p','No enabled sources are available for this selection. Choose your country and sources in Settings.'));return Promise.resolve();}
+      if(!sources.length){
+        if(emptyShelf){
+          var empty=element('section',undefined,'public-empty-shelf');
+          empty.appendChild(element('h2',scope==='shows'?'No TV shows available':scope==='movie'?'No movies available':'No music available'));
+          empty.appendChild(element('p',client.preferences().country==='unselected'?'Choose your country to see which sources offer titles in your region.':'Your enabled sources have no titles in this category.'));
+          empty.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);},true));root.appendChild(empty);
+        }else root.appendChild(element('p','Review your country and enabled sources in Libraries & sources.'));
+        return Promise.resolve();
+      }
       var standaloneHome=!scope && !history.length && root.className.indexOf('public-catalog-section')<0, featured=false;
       return sources.reduce(function(promise,source){return promise.then(function(){
         active(own);var section=element('section',undefined,'shelf public-shelf'),heading=element('div',undefined,'public-shelf-heading');

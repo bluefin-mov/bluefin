@@ -150,6 +150,8 @@ input[type="checkbox"]:disabled{opacity:.55}
 
 .signin-intro,.signin-controls{min-width:0}.signin-intro h1{margin-top:0}.signin-controls>.actions{display:flex;flex-direction:column;align-items:stretch;gap:12px;margin:16px 0 0}.signin-controls>.actions>button{text-align:left}.signin{align-items:start}
 
+.public-empty-shelf{max-width:56rem;margin-block:36px;padding:clamp(24px,3vw,48px);background:var(--panel);border:1px solid var(--line);border-radius:18px}
+.public-empty-shelf h2{margin:0}.public-empty-shelf p{margin:16px 0 24px}
 .public-shelf{margin-block:36px}
 .public-shelf-heading{display:flex;align-items:center;justify-content:space-between;gap:20px}
 .public-shelf-heading h2{margin:0}
