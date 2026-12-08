@@ -6,6 +6,7 @@ import {Session, categories, searchScopes, searchLanes, mergeSearchPage} from '.
 import {createAdaptive as hlsPlayer, createPublicAdaptive, createPublicLibraryAdaptive} from './HlsPlayer';
 import publicChannels from './public-live.json';
 import {publicResource} from './media-policy.mjs';
+import {libraryItemOnSelection} from './catalog-selection.mjs';
 import {createPublicClient, publicMediaPlan, handoffAfterRetirement} from './public-client.mjs';
 import {PublicCatalogView} from './PublicCatalogView';
 import {PublicStationGuide,PublicLiveDirectoryView} from './PublicLiveDirectoryView';
@@ -150,7 +151,7 @@ export function App({deviceId}: Props) {
     if(['Program','LiveTvProgram'].includes(item.Type)){if(!item.ChannelId)throw Error('This programme has no available channel.');key=item.ChannelId;}
     const detail=await request.client.item(key.replace(/-/g,''),request.signal);
     if(!request.current())return;
-    if(startPlayback&&['Movie','Episode','Video','MusicVideo','Trailer','Audio','TvChannel'].includes(detail.Type)) {
+    if(startPlayback&&libraryItemOnSelection(detail)) {
       await play(detail,detail.UserData?.PlaybackPositionTicks||0);
     } else setSelected(detail);
   }
@@ -463,7 +464,7 @@ export function App({deviceId}: Props) {
         {progress>0&&<View style={{height:4,backgroundColor:'#CCD0D3',marginTop:8}}><View style={{height:4,width:(progress*100+'%') as any,backgroundColor:'#8289A5'}}/></View>}
       </View>
     </Pressable>
-    {['Movie','Episode','Video','MusicVideo','Trailer','Audio','TvChannel'].includes(item.Type)&&control('Details for '+item.Name,()=>openItem(item),false,true)}
+    {libraryItemOnSelection(item)&&control('Details for '+item.Name,()=>openItem(item),false,true)}
     </View>;
   }
   function cards(values:Item[]){return <View style={{flexDirection:'row',flexWrap:'wrap'}}>{values.map(card)}</View>;}
