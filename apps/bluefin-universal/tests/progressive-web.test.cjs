@@ -3563,7 +3563,8 @@ test('YouTube Made for Kids plays without Bluefin playback history or analytics'
   schemaVersion:1,videoId:'M7lc1UVf-VE',availability:'ready',embeddable:true,madeForKids:true,checkedAt:now,expiresAt:now+300}):undefined});
  const players=fakeYouTube(t);
  await openTestYouTube(t,'https://youtu.be/M7lc1UVf-VE','Video');
- players[0].options.events.onReady();
+ players[0].options.events.onReady({target:players[0]});
+ assert.equal(players[0].plays,1);
  assert.equal(youtubeRequests(t).length,1);
  const request=youtubeRequests(t)[0];
  assert.equal(new URL(request.url).pathname,'/Bluefin/YouTube/Prepare');
