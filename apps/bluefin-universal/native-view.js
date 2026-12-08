@@ -1610,19 +1610,18 @@ async function loadSearch(route,get,current,signal){
    async function nextSource(){
     while(index<sources.length){
      current();const source=sources[index++];
-     const words=searchableWords(term);
-     const localMatch=item=>words.every(word=>searchableWords([item.title,item.creator,item.description].join(' ')).some(token=>token.startsWith(word)));
-     const feed={source,items:freeLibraries.items({sourceId:source.id}).filter(localMatch),cursor:null,loading:false,error:'',revision:directory.revision};
+     const feed={source,items:[],cursor:null,loading:false,error:'',revision:directory.revision};
      search.feedPages.push(feed);
      feed.load=async()=>{
       current();if(feed.loading||freeLibraries.snapshot().revision!==feed.revision)return;
-      feed.loading=true;feed.error='';if(feed.items.length)render();
+      feed.loading=true;feed.error='';
       try{
        const serverQuery=source.supportsSearch===false?'':term;
        const result=await freeLibraries.browse(source.id,{query:serverQuery,cursor:feed.cursor,signal});current();
        if(freeLibraries.snapshot().revision!==feed.revision)return;
-       const seen=new Set(feed.items.map(item=>item.sourceId+'|'+item.id));
-       feed.items.push(...result.items.filter(item=>{if(!item||!serverQuery&&!localMatch(item))return false;const key=item.sourceId+'|'+item.id;if(seen.has(key))return false;seen.add(key);return true;}));feed.cursor=result.nextCursor||null;
+       const words=searchableWords(term);
+       const matches=item=>serverQuery||words.every(word=>searchableWords([item.title,item.creator,item.description].join(' ')).some(token=>token.startsWith(word)));
+       feed.items.push(...result.items.filter(item=>item&&matches(item)));feed.cursor=result.nextCursor||null;
       }catch(error){current();feed.error=String(error.message||error);}
       finally{feed.loading=false;if(state.search===search)render();}
      };
