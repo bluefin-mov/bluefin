@@ -72,6 +72,19 @@ aarch64-unknown-linux-gnu --crate-type staticlib`, using the Vega linker/sysroot
 and PIC relocation model. The app calls
 `bluefin_vega_connect_call` and `bluefin_vega_connect_free`. Validate the actual ELF machine, libc
 symbol versions, native-static-libs link inputs, and position independence.
+When invoking SDK 2.0.13986 Clang directly for the Rust archive, include the
+sysroot’s GCC startup objects and libraries in the search paths. Append the
+following arguments to the existing target, sysroot and PIC flags in `RUSTFLAGS`.
+
+```text
+-Clink-arg=-B<vega-sysroot>/usr/lib/aarch64-oe-linux/11.2.0
+-Clink-arg=-L<vega-sysroot>/usr/lib/aarch64-oe-linux/11.2.0
+```
+
+Rust dependencies can build shared libraries even when the final Connect
+archive is static. The startup directory supplies `crtbeginS.o` and
+`crtendS.o` for those links.
+
 The app CMake build consumes that already built archive through its explicit
 path and does not run Cargo. Bind the archive hash and exact source commit
 alongside the SDK, CMake/link arguments, and package receipts. Verify that the
