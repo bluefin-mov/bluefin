@@ -168,3 +168,5 @@ input[type="checkbox"]:disabled{opacity:.55}
 .public-feature-art{border-radius:0;aspect-ratio:16/8}.public-feature-copy .actions{margin:0}
 @media(prefers-color-scheme:dark){.public-card-art,.public-feature-art{background-image:url('assets/bluefin-connect-dark.svg')}}
 @media(max-width:700px){.public-feature{display:flex;flex-direction:column-reverse}.public-shelf-heading{flex-wrap:wrap}.public-shelf .public-card{flex-basis:190px}}
+
+header [data-view][aria-current=page]{background:rgba(130,137,165,.32);color:var(--text);border-radius:1.25em}

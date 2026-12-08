@@ -578,8 +578,11 @@
         root.textContent='';root.appendChild(element('h1','Home'));
         var tools=document.getElementById&&document.getElementById('utilities');
         if(!tools||tools.hidden)root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));
-      }else controls(scope==='music'?'Listen':scope==='movie'?'Watch':'Home');
-      var own=serial,sources=client.refresh().filter(function(s){return client.available(s.id)&&(!scope||s.mediaTypes.indexOf(scope)>=0||(scope==='movie'&&s.mediaTypes.indexOf('episode')>=0)||(scope==='music'&&s.mediaTypes.some(function(k){return k==='audio'||k==='audiobook';})));});
+      }else controls(scope==='music'?'Music':scope==='movie'?'Movies':scope==='shows'?'TV Shows':'Home');
+      var types=scope==='movie'?['movie','video']:scope==='shows'?['series','season','episode']:scope==='music'?['audio','audiobook','musicVideo']:null;
+      var own=serial,sources=client.refresh().filter(function(source){
+        return client.available(source.id)&&(!types||source.mediaTypes.some(function(kind){return types.indexOf(kind)>=0;}));
+      });
       if(!client.preferences().enabled){root.appendChild(element('p','Free libraries are turned off. You can enable sources in Libraries & sources.'));return Promise.resolve();}
       if(!sources.length){root.appendChild(element('p','No enabled sources are available for this selection. Choose your country and sources in Settings.'));return Promise.resolve();}
       var standaloneHome=!scope && !history.length && root.className.indexOf('public-catalog-section')<0, featured=false;
@@ -591,7 +594,7 @@
         try{request=options.policy.apply({op:'freeLibrary',request:{operation:'freeLibraryBrowse',sourceId:source.id,country:client.preferences().country,enabled:true,freeLibrariesEnabled:true}});}
         catch(_){return;}
         if(!request.response)return;
-        var items=(request.response.items||[]).filter(client.visible).slice(0,8);
+        var items=(request.response.items||[]).filter(function(item){return client.visible(item)&&(!types||types.indexOf(item.kind)>=0);}).slice(0,8);
         if(standaloneHome&&!featured){
           var pick=items.find(function(item){return directlyPlayableVideo(item)&&item.artwork&&item.artwork.url;});
           if(pick){root.insertBefore(feature(pick),section);featured=true;}
