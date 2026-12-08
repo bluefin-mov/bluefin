@@ -1073,3 +1073,26 @@ test('public TV search filters seeded sources without sending unsupported querie
  assert.equal(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='other'),false);
  assert(calls.length>0);assert(calls.every(request=>request.query===undefined));t.events.pagehide();
 });
+
+
+test('public TV search retains seeded matches after provider failure and restores the selected control',async()=>{
+ const seed={...movie,id:'carefree',title:'Carefree'};
+ const t=await setup(url=>url.hostname==='offline.example.test'?json({},503):undefined,
+  {signedOut:true,public:true,apply:publicPolicy({apply:command=>{
+   const request=command.request||{};if(request.operation!=='freeLibraryBrowse')return;
+   if(request.query)return {url:'https://offline.example.test/search',sourceId:'blender',maxBytes:2097152};
+   return {response:{schema:1,sourceId:'blender',items:[seed],nextCursor:null}};
+  }})});
+ await t.ui.show('search');const form=t.content.querySelector('form');form.querySelector('input').value='Carefree';
+ await form.onsubmit({preventDefault(){}});
+ assert(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='carefree'));
+ assert.match(t.content.textContent,/Some sources could not finish/);
+ const details=t.content.querySelectorAll('button').find(button=>button.getAttribute('aria-label')==='Details for Carefree');
+ details.focus();await details.onclick();await t.content.querySelectorAll('button').find(button=>button.textContent==='Back').onclick();
+ assert.equal(t.document.activeElement.getAttribute('aria-label'),'Details for Carefree');
+ assert.equal(t.document.activeElement.getAttribute('data-public-source'),'blender');
+ assert.equal(t.content.querySelector('input').value,'Carefree');
+ await t.content.querySelectorAll('button').find(button=>button.textContent==='Libraries & sources').onclick();
+ assert.equal(t.content.querySelectorAll('button').some(button=>button.textContent==='Libraries & sources'),false);
+ t.events.pagehide();
+});
