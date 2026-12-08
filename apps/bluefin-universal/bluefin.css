@@ -439,6 +439,16 @@ svg{stroke-width:1.9}
 .search-scopes button,.search-screen .search-filter{border:0;border-radius:24px;min-height:42px;padding:9px 16px;flex:none;background:var(--secondary);font-size:0.82353rem;color:var(--text)}
 .search-scopes button[aria-pressed=true]{box-shadow:none;background:var(--primary);color:var(--on-primary);font-weight:650}
 .search-screen .search-filter{background:transparent}
+.result-controls{display:flex;flex-wrap:wrap;gap:12px;margin:0 0 16px}
+.result-controls>div{flex:0 1 14rem;min-width:0}
+.result-controls label{display:block;margin:0 0 4px;font-size:.82353rem;font-weight:620}
+.result-controls select{width:100%;min-height:44px;margin:0}
+@media(max-width:600px){
+ .result-controls>div{flex:1 1 7rem}
+ .search-screen .public-header .back-button>span,.search-screen .public-header .connect-button>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+ .search-screen .public-header .back-button,.search-screen .public-header .connect-button{width:44px;min-width:44px;min-height:44px;padding:8px;justify-content:center}
+ .search-screen .public-header .connect-button{border-radius:50%}
+}
 .search-refinements{padding:20px;border:1px solid var(--line);border-radius:22px;background:var(--secondary);gap:18px}
 .search-refinements label{font-size:0.82353rem;font-weight:620;color:var(--muted)}
 .search-refinements select,.search-refinements input{background:var(--bg);border:1px solid var(--line);border-radius:12px;min-height:44px}

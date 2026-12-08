@@ -3871,12 +3871,14 @@ function combinedResults(main,search){
  const ranked=BluefinBrowse.rankedWorks(entries,route.titleQuery||route.query,sort);
  const literal=route.literalYearTitle?searchableWords(route.query).join(' '):'';
  const works=route.resultYear?ranked.filter(work=>work.year===route.resultYear||literal&&searchableWords(work.title).join(' ')===literal):ranked;
+ const resultControls=node('div',undefined,'result-controls');
  const years=[...new Set(ranked.map(work=>work.year).filter(year=>/^\d{4}$/.test(year)))].sort().reverse();
  if(years.length||route.resultYear){
-  main.append(searchChoice('Release year','combined-year',route.resultYear||'',[['','All years'],...years.map(year=>[year,year])],value=>{route.resultYear=value;route.literalYearTitle=false;route.combinedWindow=null;render();}));
+  resultControls.append(searchChoice('Release year','combined-year',route.resultYear||'',[['','All years'],...years.map(year=>[year,year])],value=>{route.resultYear=value;route.literalYearTitle=false;route.combinedWindow=null;render();}));
  }
+ if(years.length||route.resultYear||works.length)main.append(resultControls);
  if(works.length){
-  main.append(searchChoice('Sort results','combined-sort',sort,[['relevance','Best match'],['titleAsc','Title A–Z'],['titleDesc','Title Z–A'],['newest','Newest first']],value=>{route.resultSort=value;route.combinedWindow=null;render();}));
+  resultControls.append(searchChoice('Sort results','combined-sort',sort,[['relevance','Best match'],['titleAsc','Title A–Z'],['titleDesc','Title Z–A'],['newest','Newest first']],value=>{route.resultSort=value;route.combinedWindow=null;render();}));
   const model={known:true,total:works.length,revision:0,pending:new Map(),errors:new Map(),count:()=>works.length,contains:index=>index<works.length,at:index=>works[index],ensure(){},retry(){},scrollTop:route.combinedWindow?.scrollTop||0};
   route.combinedWindow=model;
   main.append(virtualList(model,{local:true,label:'Results',kind:'public-posters',row:work=>{
@@ -3927,7 +3929,6 @@ function searchView(main){
  form.append(icon('search'),input,submit);
  form.onsubmit=event=>{event.preventDefault();startSearch(input.value,filters,true);};
  if(searched)main.append(form);else searchLanding(main,form);
- if(searched&&filters.scope==='all')main.append(node('p',state.session?'Searches your connected sources.':'Searches public film, TV and music catalogs. Each result shows its source.','secondary'));
  if(state.session&&filters.scope==='publicTv')main.append(node('p','Searches the public TVmaze catalog.','secondary'));
  if(state.session&&filters.scope==='publicMovies')main.append(node('p','Searches the public Wikidata film catalog.','secondary'));
  const search=state.search;
