@@ -4484,7 +4484,7 @@ async function loadSportsDetail(route,get,current,signal){
  ];
  await Promise.all(tasks);current();if(route.event.status?.state==='in')scheduleSportsRefresh(route);
 }
-async function openSportsEvent(event,league){if(!/^[0-9]{1,20}$/.test(event?.id)||!sportsLeagues.some(([key])=>key===league))throw Error('Invalid game.');state.back.push({...state.route});state.route={kind:'sports_detail',title:'Game',league,event,detailTab:'stats',keyPlays:true,playLimit:60};await loadRoute();}
+async function openSportsEvent(event,league){if(!/^[0-9]{1,20}$/.test(event?.id)||!sportsLeagues.some(([key])=>key===league))throw Error('Invalid game.');rememberBrowsePosition();state.back.push({...state.route});state.route={kind:'sports_detail',title:'Game',league,event,detailTab:'stats',keyPlays:true,playLimit:60};render();await loadRoute();}
 function sportsTeamName(team){return String(team?.shortName||team?.name||team?.abbreviation||'Team').slice(0,128);}
 function sportsTeamKey(team,league){return 'espn:'+league+':'+team.id;}
 function sportsFollowed(team,league){const module=window.BluefinSportsDiscovery;if(module){const target=module.legacyFollowTarget(sportsTeamKey(team,league));if(target)return module.followed(state.sportsPreferences?.preferences,target);}const teams=state.sportsPreferences?.preferences?.teams||[];return teams.includes(sportsTeamKey(team,league))||teams.includes(String(team.id));}
@@ -4571,6 +4571,7 @@ function sportsTeamView(team,league,compact=false){
 }
 function sportsGameCard(event,league){
  const card=button('',()=>perform(()=>openSportsEvent(event,league)),'sports-game');
+ card.dataset.focusKey='sports-game|'+league+'|'+event.id;
  const home=event.home||{},away=event.away||{},status=event.status||{};
  const heading=node('div',undefined,'sports-game-heading');heading.append(node('small',league.toUpperCase()),node('span',status.state==='in'?'LIVE':String(status.detail||''),'game-state'+(status.state==='in'?' is-live':'')));card.append(heading);
  const match=node('div',undefined,'sports-match'),score=node('div',undefined,'sports-score');
@@ -4599,7 +4600,7 @@ function sportsView(main){
   if(!games.length)continue;const group=node('section',undefined,'sports-day-group');group.append(node('h3',title));
   for(const event of games)group.append(sportsGameCard(event,league));panel.append(group);
  }
- if(route.boardLoading&&!events.length)panel.append(node('p','Loading games…','loading'));
+ if(!events.length&&!route.board&&!route.boardError)panel.append(node('p','Loading games…','loading'));
  else if(route.boardError)panel.append(node('p',route.boardError,'error'),action('Try again',loadRoute,'plain'));
  else if(!events.length)panel.append(empty('No games on this day','Choose another date or league.'));
  if(route.board)panel.append(node('p',(route.board.stale?'Last available scores':'Scores')+' · '+route.board.provider,'sports-attribution'));
@@ -4729,7 +4730,7 @@ function sportsDetailView(main){
   const block=node('div',undefined,'sports-detail-team '+side);
   if(event.status?.state!=='pre')block.append(node('strong',String(team.score??'–'),'large-score'));
   block.append(sportsTeamView(team,league));
-  const follow=action(sportsFollowed(team,league)?'Following':'Follow',()=>followSportsTeam(team,league),'team-follow','star');follow.setAttribute('aria-pressed',String(sportsFollowed(team,league)));block.append(follow);score.append(block);
+  const follow=action(sportsFollowed(team,league)?'Following':'Follow',()=>followSportsTeam(team,league),'team-follow','star');follow.dataset.focusKey='sports-follow|'+sportsTeamKey(team,league);follow.setAttribute('aria-label',(sportsFollowed(team,league)?'Unfollow ':'Follow ')+sportsTeamName(team));follow.setAttribute('aria-pressed',String(sportsFollowed(team,league)));block.append(follow);score.append(block);
  }
  const middle=node('div',undefined,'sports-game-state');middle.append(node('strong',String(event.status?.detail||'')));if(event.status?.state==='pre'&&event.date){const date=new Date(event.date);middle.append(node('span',date.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})),node('small',date.toLocaleDateString()));}else if(event.status?.clock)middle.append(node('small',event.status.clock));score.append(middle);header.append(score);
  if(event.broadcasts?.length)header.append(node('p','Coverage: '+event.broadcasts.join(' · '),'sports-broadcasts'));
@@ -4864,9 +4865,11 @@ function libraryView(){
   if(route.offerRef){const availability=node('section',undefined,'detail-availability');availability.append(node('h2',['Audio','MusicArtist','MusicAlbum'].includes(item.Type)?'Where to listen':'Where to watch'),offersView(route));main.append(availability);}
   if(route.related?.length)main.append(shelf(item.Type==='Person'?'Credits':'Related media',route.related));
  }
- if(route.loading&&!state.rows.length&&!state.shelves.length&&!state.featured){const skeleton=node('div',undefined,'loading-skeleton');skeleton.setAttribute('aria-hidden','true');for(let i=0;i<4;i++)skeleton.append(node('div'));main.append(skeleton);}
+ const sportsRoute=['sports','sports_detail','sports_discovery'].includes(route.kind);
+ if(!sportsRoute&&route.loading&&!state.rows.length&&!state.shelves.length&&!state.featured){const skeleton=node('div',undefined,'loading-skeleton');skeleton.setAttribute('aria-hidden','true');for(let i=0;i<4;i++)skeleton.append(node('div'));main.append(skeleton);}
  if(route.kind==='home')appendFreeShelves(main);else if(route.kind==='music')appendFreeShelves(main,'Music');else if(route.kind==='catalog'&&['Movies','TV Shows'].includes(route.title))appendFreeShelves(main,route.title);
- if(state.busy||route.loading&&route.kind!=='public-detail')main.append(node('p',route.kind==='search'?'Searching your account…':'Loading your library…','loading'));
+ if(route.kind==='sports_detail'&&route.loading&&!route.sportsDetail&&!route.detailError)main.append(node('p','Loading game details…','loading'));
+ if(!sportsRoute&&(state.busy||route.loading&&route.kind!=='public-detail'))main.append(node('p',route.kind==='search'?'Searching your account…':'Loading your library…','loading'));
  main.append(status());if(state.error)main.append(action('Try again',loadRoute));return main;
 }
 function tabbar(){
