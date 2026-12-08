@@ -910,9 +910,13 @@ svg{stroke-width:1.9}
  .public-header{align-items:center;gap:12px}.public-heading{gap:8px;flex-wrap:wrap}.public-heading h1{font-size:1.88235rem}
  .public-header .connect-button,.toolbar .connect-button{min-width:100px;padding:10px 14px}
  .search-landing .public-heading{flex-wrap:nowrap}
- .search-landing .public-header .back-button>span,.search-landing .public-header .utility-actions .plain>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
- .search-landing-copy>.secondary{font-size:0.94118rem}.public-search-form{flex-wrap:wrap;padding:9px 12px;gap:10px}
- .public-search-form input{flex-basis:calc(100% - 38px)}.public-search-form button{width:100%}
+ .search-landing .public-header .back-button>span,.public-header .utility-actions .plain>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+ .public-header .utility-actions .plain{width:44px;min-width:44px;height:44px;padding:10px}
+ .search-landing-copy>.secondary{font-size:0.94118rem}
+ .public-search-form{gap:8px;padding:4px 4px 4px 12px}
+ .public-search-form button{min-height:44px;padding-inline:12px}
+ .sports-board>.sports-segmented{overflow-x:auto}
+ .sports-board>.sports-segmented button{flex:1 0 auto;padding-inline:5px;white-space:nowrap;font-size:.88235rem}
  .public-section{margin-top:30px}.public-category-grid{gap:12px}.public-category-card{align-items:flex-start;flex-direction:column;gap:12px;padding:18px;min-height:170px}
  .public-category-card strong{font-size:1.17647rem}.public-category-card>svg:last-child{display:none}
  .getting-started-grid,.music-source-grid{grid-template-columns:1fr}.getting-started-card:last-child:nth-child(3){grid-column:auto}
