@@ -3484,6 +3484,7 @@ function offersView(route){
 async function openPublicTitle(item){
  const owned=state.search?.pages.find(page=>page.lane==='library')?.items||state.route.owned||[];
  const catalogOnly=state.route.publicCatalog||state.route.libraryUnavailable||state.route.kind.startsWith('public_');
+ rememberBrowsePosition();
  state.back.push({...state.route});state.route={kind:'public-detail',title:item.name,item:{...item},owned,catalogOnly};
  const loading=loadRoute();render();await loading;render();
 }
@@ -3690,6 +3691,7 @@ function publicTitleDetail(main,route){
   const credits=group(item.artist?'Discography and credits':item.tvmazePersonId||item.category==='people'?'Credits':'Credits and related media');
   for(const credit of route.credits){
    const entry=button('',()=>openPublicTitle(credit),'list-row');
+   entry.dataset.focusKey='credit|'+(credit.kind||credit.category||'')+'|'+(credit.id||credit.tvmazePersonId||credit.name)+'|'+(credit.role||'');
    const label=node('span',undefined,'grow');label.append(node('strong',credit.name),node('small',credit.role));
    entry.append(label,icon('chevron'));credits.append(entry);
   }
