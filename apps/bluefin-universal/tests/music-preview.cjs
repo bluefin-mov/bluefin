@@ -90,6 +90,7 @@ const html=[
  '</style></head><body><div id="preview-tools"><span>Preview · synthetic media</span><button id="preview-theme">Light / Dark</button><button id="preview-clock">Advance song</button></div><div id="startup-status"></div><div id="app"></div><section id="media-host"><div id="media" hidden></div><p id="media-status"></p></section>',
  '<script>'+scriptSafe(mock)+'</script>',
  '<script>'+scriptSafe(read('local-music.js'))+'</script>',
+ '<script>'+scriptSafe(read('browse-window.js'))+'</script>',
  '<script>'+scriptSafe(native)+'</script>',
  '<script>'+scriptSafe(boot)+'</script>',
  '</body></html>'
