@@ -970,10 +970,11 @@ for(const kind of ['Video','Trailer'])test('library '+kind+' artwork uses the ex
 
 for(const kind of ['movie','video','episode','musicVideo'])test('public TV '+kind+' artwork starts playback and keeps Details separate',async()=>{
  const item={...movie,id:'direct-'+kind,title:'Public '+kind,kind},played=[],calls=[];
- const t=await setup(undefined,{signedOut:true,public:true,prepare:({node})=>{node('utilities').hidden=true;},apply:publicPolicy({apply:command=>{
+ const t=await setup(undefined,{signedOut:true,public:true,apply:publicPolicy({apply:command=>{
   calls.push(command);
   if(command.request?.operation==='freeLibraryBrowse')return {response:{schema:1,sourceId:'blender',items:[item],nextCursor:null}};
  }})});
+ t.nodes.get('utilities').hidden=true;
  t.context.BluefinPlatform.playLibrary=plan=>{played.push(plan);return Promise.resolve();};
  await t.ui.show('home');
  const primary=()=>t.content.querySelectorAll('button').find(button=>button.getAttribute('data-public-item')===item.id);
@@ -991,8 +992,9 @@ for(const kind of ['movie','video','episode','musicVideo'])test('public TV '+kin
 test('public TV containers and titles without Play still open their details',async()=>{
  for(const change of [{hasChildren:true},{permittedActions:['openSource']}]){
   const item={...movie,...change},played=[];
-  const t=await setup(undefined,{signedOut:true,public:true,prepare:({node})=>{node('utilities').hidden=true;},apply:publicPolicy({apply:command=>
+  const t=await setup(undefined,{signedOut:true,public:true,apply:publicPolicy({apply:command=>
    command.request?.operation==='freeLibraryBrowse'?{response:{schema:1,sourceId:'blender',items:[item],nextCursor:null}}:undefined})});
+  t.nodes.get('utilities').hidden=true;
   t.context.BluefinPlatform.playLibrary=plan=>{played.push(plan);return Promise.resolve();};
   await t.ui.show('home');
   const tile=t.content.querySelectorAll('button').find(button=>button.getAttribute('data-public-item')===item.id);
