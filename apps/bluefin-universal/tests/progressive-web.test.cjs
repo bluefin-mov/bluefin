@@ -123,7 +123,7 @@ function setup({legacyFixture=false,storage,animations,unifiedMusic=false,meshFa
  vm.runInContext(source('public-youtube.js'),context);
  vm.runInContext(source('sports-discovery.js'),context);
  if(unifiedMusic)vm.runInContext(source('music-library.js'),context);
- const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
+ const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={isLibraryVideo,poster,featureView,followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
  vm.runInContext(script,context);
  if(legacyFixture)Object.assign(context.contract,context.legacyAccountFixture);
  return {context,ui:context.contract,root,video,requests,reply,events,documentEvents,windowListeners,item,pending};
@@ -4629,9 +4629,9 @@ test('hiding free channels retires their current output and prevents another sta
 });
 
 
-function freeLibraryEngine({latePlan=false,pageSize=20,pages=1,sourceOnly=false,video=false}={}){
+function freeLibraryEngine({latePlan=false,pageSize=20,pages=1,sourceOnly=false,video=false,artwork=false}={}){
  const sourceId='reviewed',record=(index)=>({sourceId,id:'title-'+index,title:'Reviewed title '+index,kind:video?'movie':'audio',creator:'Reviewed creator',description:'A supplied fixture recording.',
-  sourceUrl:'https://media.test/source/'+index,license:{name:'CC0',url:'https://creativecommons.org/publicdomain/zero/1.0/',label:'CC0'},attribution:'Reviewed creator',
+  ...(artwork?{artwork:{url:'https://media.test/poster.jpg'}}:{}),sourceUrl:'https://media.test/source/'+index,license:{name:'CC0',url:'https://creativecommons.org/publicdomain/zero/1.0/',label:'CC0'},attribution:'Reviewed creator',
   allowedCountries:[],permittedActions:sourceOnly?['openSource']:['play','openSource'],hasChildren:false});
  const source={id:sourceId,title:'Reviewed music',description:'Included reviewed records',mediaTypes:[video?'movie':'audio'],defaultEnabled:true,requiresAccount:false,eligibility:{kind:'worldwide',allowedCountries:[],eligible:true},permittedActions:['play','openSource'],supportsSearch:true};
  const plan=input=>({schema:1,sourceId,itemId:input.itemId,streamUrl:'https://media.test/'+input.itemId+(video?'.mp4':'.mp3'),mimeType:video?'video/mp4':'audio/mpeg',item:record(Number(input.itemId.split('-')[1]))});
@@ -6073,6 +6073,19 @@ test('pooled search keeps an opened work source list expanded as another catalog
  t.events.pagehide();
 });
 
+test('public Home features eligible video artwork with independent Play and Details actions',async()=>{
+ const fixture=freeLibraryEngine({video:true,artwork:true}),t=setup({engine:async()=>fixture.engine});
+ t.ui.openPublicBrowse('Home');await t.ui.freeLibraries.refresh();t.ui.render();
+ const feature=()=>findElement(t.root,e=>e.className==='hero free-feature');
+ const hero=feature();assert(hero);
+ const details=findElement(hero,e=>e.dataset.focusKey?.startsWith('featured-details|'));
+ await details.listeners.click();assert.equal(t.ui.state.route.kind,'free_detail');assert.equal(t.ui.state.player,null);
+ await t.ui.freeBack();t.ui.render();
+ await findElement(feature(),e=>e.dataset.focusKey?.startsWith('featured-play|')).listeners.click();
+ assert.equal(t.ui.state.player?.item.Type,'Movie');assert.equal(t.video.playCalls,1);
+ await t.ui.stopPlayback();
+});
+
 test('free video artwork starts playback once and its Details control stays independent',async()=>{
  const fixture=freeLibraryEngine({video:true}),t=setup({engine:async()=>fixture.engine});
  await t.ui.freeLibraries.refresh();t.ui.render();
@@ -6086,4 +6099,45 @@ test('free video artwork starts playback once and its Details control stays inde
  assert.equal(t.ui.state.player.item.Name,'Reviewed title 0');assert.equal(t.video.playCalls,1);
  assert.equal(t.video.src,'https://media.test/title-0.mp4');
  await t.ui.stopPlayback();
+});
+
+
+for(const kind of ['Video','Trailer'])test(kind+' artwork and hero start the supported video lease directly',async()=>{
+ const t=setupLegacy();await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ const item={...t.item,Type:kind,Name:'Selected '+kind,RunTimeTicks:600000000,UserData:{PlaybackPositionTicks:120000000}};
+ assert(t.ui.isLibraryVideo(item));
+ assert.equal(t.ui.isLibraryVideo({...item,IsFolder:true}),false);
+ assert.equal(t.ui.isLibraryVideo({...item,Type:'LiveTvChannel'}),false);
+ const hero=t.ui.featureView(item),primary=findElement(hero,e=>e.tagName==='BUTTON'&&e.className.split(' ').includes('primary'));
+ assert(primary);assert.match(primary.textContent,/Resume/);
+ const card=t.ui.poster(item),artwork=card.children[0],details=card.children[1];
+ assert(artwork.getAttribute('aria-label').startsWith('Resume Selected '+kind));
+ assert.equal(details.getAttribute('aria-label'),'Details for Selected '+kind);
+ await artwork.listeners.click();
+ assert.equal(t.ui.state.player.item.Type,kind);assert.equal(t.video.playCalls,1);assert.equal(t.video.paused,false);
+ const lease=t.requests.find(request=>request.url.endsWith('/Bluefin/Web/v1/leases')&&request.options.method==='POST');
+ assert(lease);const request=JSON.parse(lease.options.body);assert.equal(request.playback.kind,'video');assert.equal(request.playback.startTicks,120000000);
+ await t.ui.stopPlayback();await primary.listeners.click();
+ assert.equal(t.ui.state.player.item.Type,kind);assert.equal(t.video.playCalls,2);
+ await t.ui.signOut();
+});
+
+test('release-year search keeps later provider pages available when loaded results do not match',async()=>{
+ const t=setup({apiResponse:u=>{
+  if(u.pathname==='/Bluefin/Catalog/Search'){
+   const later=u.searchParams.get('page')==='2';
+   return jsonReply({results:[{id:{kind:'tmdbSeries',value:later?4670:39367},title:'Stella',year:later?2005:2012}],...(later?{}:{nextPage:2})});
+  }
+  if(u.hostname==='api.tvmaze.com')return jsonReply([]);
+  if(u.hostname==='www.wikidata.org')return jsonReply(u.searchParams.get('action')==='query'?{query:{search:[]}}:{search:[]});
+ }});
+ await t.ui.openSearch();await t.ui.startSearch('Stella 2005',{scope:'tvShows'});
+ assert(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='No matching titles loaded'));
+ assert.equal(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='No matching titles'),null);
+ const more=findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='Load more results');assert(more);
+ await more.listeners.click();
+ assert.equal(t.ui.state.route.combinedWindow.count(),1);
+ assert.equal(t.ui.state.route.combinedWindow.at(0).year,'2005');
+ assert.equal(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='No matching titles loaded'),null);
+ t.events.pagehide();
 });

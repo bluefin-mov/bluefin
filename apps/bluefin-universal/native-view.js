@@ -113,7 +113,22 @@ function appendFreeShelves(main,scope='Home'){
  section.append(heading);
  const track=node('div',undefined,'shelf-track'),rows=freeLibraries.items({types:freeTypes(scope)});
  const entries=rows.map(item=>freeWork(item,sources.find(source=>source.id===item.sourceId)?.name||item.sourceId));
- for(const work of BluefinBrowse.rankedWorks(entries).slice(0,18))track.append(freeCard(work.first.item));
+ const picks=BluefinBrowse.rankedWorks(entries).slice(0,18).map(work=>work.first.item);
+ const featured=state.route.kind==='public_home'&&picks.find(item=>playableFreeVideo(item)&&window.BluefinFreeLibraries.mediaURL(item.artwork?.url));
+ if(featured){
+  const hero=node('section',undefined,'hero free-feature'),copy=node('div',undefined,'hero-copy'),actions=node('div',undefined,'actions');
+  freeArtwork(hero,featured);
+  copy.append(node('h2',featured.title));
+  if(featured.creator)copy.append(node('p',featured.creator,'hero-meta'));
+  const play=freeAction('Play',()=>playFreeSelection(featured),'primary','play');
+  play.dataset.focusKey='featured-play|'+featured.sourceId+'|'+featured.id;
+  play.setAttribute('aria-label','Play '+featured.title);
+  const details=freeAction('Details',()=>openFreeItem(featured.sourceId,featured.id,featured),'hero-secondary','info');
+  details.dataset.focusKey='featured-details|'+featured.sourceId+'|'+featured.id;
+  details.setAttribute('aria-label','Details for '+featured.title);
+  actions.append(play,details);copy.append(actions);hero.append(copy);main.append(hero);
+ }
+ for(const item of picks)track.append(freeCard(item));
  section.append(track);main.append(section);
 }
 function freeWork(item,source){
@@ -2080,7 +2095,7 @@ addEventListener('resize',pumpArtwork,{passive:true});
 addEventListener('online',()=>{artworkMissing.clear();artworkRetries.clear();pumpArtwork();});
 
 function isLibraryVideo(item){
- return !item.IsFolder&&['Movie','Episode','MusicVideo'].includes(item.Type);
+ return !item.IsFolder&&['Movie','Episode','Video','MusicVideo','Trailer'].includes(item.Type);
 }
 function poster(item,shape='poster',open=null){
  const direct=!open&&typeof shape!=='function'&&isLibraryVideo(item);
@@ -3572,7 +3587,7 @@ function publicTitleActions(item,library=[],catalogLinks=true,showStatus=false){
  const actions=node('div',undefined,'provider-actions'),status=item.sources;
  const owned=library.filter(value=>catalogLibraryMatch(item,value));
  for(const media of owned){
-  const playable=media.Type==='Movie'||media.Type==='Audio',epoch=state.epoch,session=state.session,route=state.route;
+  const playable=isLibraryVideo(media)||media.Type==='Audio',epoch=state.epoch,session=state.session,route=state.route;
   const caption=playable?(resumeTicks(media)>0?'Resume in Bluefin':'Play in Bluefin'):'Open in Bluefin';
   const start=action(caption,()=>{
    assertLive(epoch,session);if(state.route!==route)throw aborted();
@@ -3893,6 +3908,7 @@ function combinedResults(main,search){
  if(!works.length&&!pending){
   if(!search.pages.length&&!search.catalogs.length&&route.query.length<2)main.append(empty('Keep typing to search','Enter at least two characters to search public catalogs.'));
   else if(unavailable)main.append(empty('Search could not finish','Some sources are unavailable. Open Search sources to retry, or try again later.'));
+  else if(more.length)main.append(empty('No matching titles loaded','Load more results or change your filters.'));
   else main.append(empty('No matching titles','Try another title or change your filters.'));
  }
  for(const problem of search.problems)main.append(node('p',problem,'error'));
@@ -4719,17 +4735,17 @@ function sportsDetailView(main){
 }
 function featureView(item,eyebrow){
  const hero=node('section',undefined,'hero featured'),copy=node('div',undefined,'hero-copy');bindArtwork(hero,item,true);
- const kind={Movie:'Movie',Series:'TV Show',Episode:'Episode',Audio:'Song',MusicAlbum:'Album'}[item.Type]||'Your Library';
+ const kind={Movie:'Movie',Series:'TV Show',Episode:'Episode',Video:'Video',MusicVideo:'Music video',Trailer:'Trailer',Audio:'Song',MusicAlbum:'Album'}[item.Type]||'Your Library';
  copy.append(node('p',eyebrow||kind,'hero-eyebrow'),node('h2',mediaTitle(item)));
  const detail=subtitle(item);if(detail)copy.append(node('p',detail,'hero-meta'));
  const meta=[item.ProductionYear,item.OfficialRating,item.RunTimeTicks>0?Math.round(item.RunTimeTicks/600000000)+' min':null].filter(Boolean).join(' · ');
  if(meta)copy.append(node('p',meta,'hero-meta'));
  if(item.Overview)copy.append(node('p',item.Overview,'hero-overview'));
  const controls=node('div',undefined,'actions');
- const playable=['Movie','Episode','MusicVideo','Audio'].includes(item.Type)||(item.Type==='TvChannel'&&state.mode==='mesh');
+ const playable=isLibraryVideo(item)||item.Type==='Audio'||(item.Type==='TvChannel'&&state.mode==='mesh');
  if(playable)controls.append(action(isLocalItem(item)?'Play in Bluefin':resumeTicks(item)>0?'Resume':'Play',()=>isLocalItem(item)?playLocal(item):play(item,[item],0),'primary','play'));
  else if(item.Type!=='TvChannel')controls.append(action(item.Type==='Series'?'View Episodes':'Open',()=>openItem(item),'primary','play'));
- if(state.route.kind!=='detail'&&['Movie','Episode','MusicVideo','Audio','TvChannel'].includes(item.Type))controls.append(action('Details',()=>openItem(item),'hero-secondary','info'));
+ if(state.route.kind!=='detail'&&(isLibraryVideo(item)||['Audio','TvChannel'].includes(item.Type)))controls.append(action('Details',()=>openItem(item),'hero-secondary','info'));
  copy.append(controls);hero.append(copy);return hero;
 }
 function genreGrid(entries,music=false){
@@ -5354,7 +5370,7 @@ async function play(item,queue=[item],index=0,original=null,room=null){
  const epoch=state.epoch,session=state.session,mode=state.mode,base=state.base,preserve=queue===state.queue&&state.player?.mode===state.mode,presentation={expanded:state.expanded,panel:state.nowPanel};assertLive(epoch,session);
  if(!session)throw Error('Sign in to play your library.');
  if(mode!=='mesh'&&item.Type==='TvChannel')throw Error('Live TV playback is not yet available on this server’s web connection.');
- if(!['Audio','Movie','Episode','MusicVideo','TvChannel'].includes(item.Type))return openItem(item);
+ if(!['Audio','TvChannel'].includes(item.Type)&&!isLibraryVideo(item))return openItem(item);
  await beginExternalPlayback('bluefin');await stopPlayback();assertLive(epoch,session);
  const generation=playbackGeneration;
  const current=()=>{assertLive(epoch,session);if(generation!==playbackGeneration)throw Error('Playback was canceled.');};

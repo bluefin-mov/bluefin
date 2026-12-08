@@ -150,7 +150,7 @@ export function App({deviceId}: Props) {
     if(['Program','LiveTvProgram'].includes(item.Type)){if(!item.ChannelId)throw Error('This programme has no available channel.');key=item.ChannelId;}
     const detail=await request.client.item(key.replace(/-/g,''),request.signal);
     if(!request.current())return;
-    if(startPlayback&&['Movie','Episode','MusicVideo','Audio','TvChannel'].includes(detail.Type)) {
+    if(startPlayback&&['Movie','Episode','Video','MusicVideo','Trailer','Audio','TvChannel'].includes(detail.Type)) {
       await play(detail,detail.UserData?.PlaybackPositionTicks||0);
     } else setSelected(detail);
   }
@@ -463,7 +463,7 @@ export function App({deviceId}: Props) {
         {progress>0&&<View style={{height:4,backgroundColor:'#CCD0D3',marginTop:8}}><View style={{height:4,width:(progress*100+'%') as any,backgroundColor:'#8289A5'}}/></View>}
       </View>
     </Pressable>
-    {['Movie','Episode','MusicVideo','Audio','TvChannel'].includes(item.Type)&&control('Details for '+item.Name,()=>openItem(item),false,true)}
+    {['Movie','Episode','Video','MusicVideo','Trailer','Audio','TvChannel'].includes(item.Type)&&control('Details for '+item.Name,()=>openItem(item),false,true)}
     </View>;
   }
   function cards(values:Item[]){return <View style={{flexDirection:'row',flexWrap:'wrap'}}>{values.map(card)}</View>;}
