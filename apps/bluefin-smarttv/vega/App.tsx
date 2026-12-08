@@ -113,7 +113,7 @@ export function App({deviceId}: Props) {
   function run(action: () => Promise<unknown>) {
     if (busy.current) return;
     busy.current = true;
-    action().catch(async () => { await stop(); setStatus('This action could not complete. Check sign-in or the negotiated media format.'); }).finally(() => { busy.current = false; });
+    action().catch(async (error:unknown) => { if((error as any)?.name==='AbortError')return;await stop(); setStatus('This action could not complete. Check sign-in or the negotiated media format.'); }).finally(() => { busy.current = false; });
   }
   function browseRequest() {
     browseController.current?.abort();const controller=new AbortController();browseController.current=controller;
@@ -121,7 +121,7 @@ export function App({deviceId}: Props) {
     return {client,signal:controller.signal,current:()=>serial===browseEpoch.current&&session.current===client&&active.current&&!controller.signal.aborted};
   }
   function browseAction(action:()=>Promise<unknown>) {
-    void action().catch((error:unknown)=>{if(active.current)setStatus(error instanceof Error?error.message:'This library request could not complete.');});
+    void action().catch((error:unknown)=>{if(active.current&&(error as any)?.name!=='AbortError')setStatus(error instanceof Error?error.message:'This library request could not complete.');});
   }
   async function chooseCategory(next:string) {
     const request=browseRequest();setCategory(next);setUtility(null);setSelected(null);setItems([]);setPages([]);
