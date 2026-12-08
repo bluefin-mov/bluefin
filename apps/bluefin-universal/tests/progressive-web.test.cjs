@@ -30,7 +30,7 @@ function setup({legacyFixture=false,storage,animations,unifiedMusic=false,meshFa
   pause(){this.paused=true;},load(){},play(){this.paused=false;this.playCalls=(this.playCalls||0)+1;return Promise.resolve();},canPlayType(type){return (type==='audio/mpeg'?audioPlayable:nativeHls)?'probably':'';}});
  labels.set('app',root);labels.set('media',video);
  const document={baseURI:'https://bluefin.test/web/bluefin/',body:new Element('body'),head:new Element('head'),activeElement:null,
-  createTextNode:text=>{const node=new Element('text');node.textContent=text;return node;},createElement:tag=>{const element=new Element(tag);if(animations)element.animate=(frames,options)=>{animations.push({element,frames,options});return {cancel(){}};};return element;},createElementNS:(_ns,tag)=>new Element(tag),createDocumentFragment:()=>new Element('fragment'),
+  createTextNode:text=>{const node=new Element('text');node.textContent=text;return node;},createElement:tag=>{const element=new Element(tag);if(animations)element.animate=(frames,options)=>{animations.push({element,frames,options});return {cancel(){}};};return element;},createElementNS:(_ns,tag)=>new Element(tag),createDocumentFragment:()=>Object.assign(new Element('fragment'),{setAttribute:undefined}),
   getElementById:id=>{if(!labels.has(id))labels.set(id,new Element('div'));return labels.get(id);},
   querySelectorAll:()=>[],addEventListener(name,fn){const previous=documentEvents[name];documentEvents[name]=(...args)=>{previous?.(...args);fn(...args);};}};
  const user='11111111111141118111111111111111',item={Id:'22222222222242228222222222222222',Name:'Original test tone',Type:'Audio'};

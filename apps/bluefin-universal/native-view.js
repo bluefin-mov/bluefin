@@ -5892,7 +5892,7 @@ function queuePanel(){
  panel.append(scroll);return panel;
 }
 function miniPlayer(){
- const p=state.player;if(!p||p.item.Type!=='Audio')return document.createDocumentFragment();
+ const p=state.player;
  const e=node('section',undefined,'mini-player');e.setAttribute('aria-label','Now playing');e.append(cover(p.item,true));
  const title=button('',()=>{state.expanded=true;render();},'grow');title.setAttribute('aria-label','Open Now Playing for '+p.item.Name);title.append(node('strong',p.item.Name),node('small',p.item.AlbumArtist||p.item.Artists?.join(', ')||subtitle(p.item)));e.append(title);
  const playButton=button('',toggle,'plain',playbackPaused()?'play':'pause');playButton.setAttribute('aria-label',playbackPaused()?'Play':'Pause');playButton.dataset.playToggle='';e.append(playButton);
@@ -6099,7 +6099,7 @@ function render(){
  main.tabIndex=-1;
  if(modal){main.inert=true;main.setAttribute('aria-hidden','true');}fragment.append(main);
  const nav=tabbar();if(modal){nav.inert=true;nav.setAttribute('aria-hidden','true');}fragment.append(nav);
- if(state.session||state.local||['free','peer'].includes(state.player?.mode)){const mini=miniPlayer();if(modal){mini.inert=true;mini.setAttribute('aria-hidden','true');}fragment.append(mini);}
+ if(state.player?.item.Type==='Audio'&&(state.session||state.local||['free','peer'].includes(state.player.mode))){const mini=miniPlayer();if(modal){mini.inert=true;mini.setAttribute('aria-hidden','true');}fragment.append(mini);}
  const appleMini=appleMusic?.renderMini();if(appleMini){if(modal){appleMini.inert=true;appleMini.setAttribute('aria-hidden','true');}fragment.append(appleMini);}
  if(state.sheet||state.expanded){
   const sheetRoot=sheet();
