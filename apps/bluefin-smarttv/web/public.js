@@ -528,27 +528,75 @@
       actions.appendChild(action('Back',back));actions.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));
       root.appendChild(actions);
     }
-    function artwork(item,tile){
-      if(!item.artwork||!item.artwork.url)return;
-      var img=element('img');img.alt='';img.loading='lazy';img.crossOrigin='anonymous';img.referrerPolicy='no-referrer';img.src=item.artwork.url;tile.insertBefore(img,tile.firstChild);
+    function directlyPlayableVideo(item){
+      return item.hasChildren===false && ['movie','video','episode','musicVideo','tvChannel'].indexOf(item.kind)>=0 &&
+        item.permittedActions.indexOf('play')>=0;
+    }
+    function publicArtwork(item,featured){
+      var frame=element('span',undefined,featured?'public-feature-art':'public-card-art');
+      frame.setAttribute('aria-hidden','true');
+      if(item.artwork && item.artwork.url){
+        var img=element('img');img.alt='';img.loading=featured?'eager':'lazy';
+        img.crossOrigin='anonymous';img.referrerPolicy='no-referrer';
+        img.onerror=function(){img.hidden=true;};
+        img.src=item.artwork.url;frame.appendChild(img);
+      }
+      return frame;
+    }
+    function detailAction(item){
+      return enter({kind:'detail',item:item},null,true);
+    }
+    function playPublicItem(item){
+      return options.play(item,[item],null);
     }
     function itemTile(item){
-      var tile=action('',function(){return enter({kind:'detail',item:item},null,true);});
-      tile.className='tile public-tile';tile.setAttribute('data-public-item',item.id);tile.appendChild(element('strong',item.title));tile.appendChild(element('small',item.creator||item.license.label));artwork(item,tile);return tile;
+      var playable=directlyPlayableVideo(item),card=element('div',undefined,'public-card');
+      var tile=action('',function(){return playable?playPublicItem(item):detailAction(item);});
+      tile.className='tile public-tile';tile.setAttribute('data-public-item',item.id);
+      tile.setAttribute('aria-label',(playable?'Play ':'')+item.title);
+      tile.appendChild(publicArtwork(item,false));tile.appendChild(element('strong',item.title));
+      tile.appendChild(element('small',item.creator||item.license.label));card.appendChild(tile);
+      if(playable){
+        var details=action('Details',function(){return detailAction(item);});
+        details.className='public-card-details';details.setAttribute('aria-label','Details for '+item.title);card.appendChild(details);
+      }
+      return card;
+    }
+    function feature(item){
+      var section=element('section',undefined,'public-feature'),copy=element('div',undefined,'public-feature-copy');
+      copy.appendChild(element('h2',item.title));
+      if(item.creator)copy.appendChild(element('p',item.creator));
+      var actions=element('div',undefined,'actions');
+      var play=action('Play',function(){return playPublicItem(item);},true);
+      play.setAttribute('aria-label','Play '+item.title);actions.appendChild(play);
+      var details=action('Details',function(){return detailAction(item);});
+      details.setAttribute('aria-label','Details for '+item.title);actions.appendChild(details);
+      copy.appendChild(actions);section.appendChild(copy);section.appendChild(publicArtwork(item,true));return section;
     }
     function home(scope){
-      if(root.className.indexOf('public-catalog-section')>=0){root.textContent='';root.appendChild(element('h2','Free libraries'));root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));}else controls(scope==='music'?'Listen':scope==='movie'?'Watch':'Home');
+      if(root.className.indexOf('public-catalog-section')>=0){root.textContent='';root.appendChild(element('h2','Free libraries'));root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));}else if(!scope&&!history.length){
+        root.textContent='';root.appendChild(element('h1','Home'));
+        var tools=document.getElementById&&document.getElementById('utilities');
+        if(!tools||tools.hidden)root.appendChild(action('Libraries & sources',function(){return enter({kind:'settings'},null,true);}));
+      }else controls(scope==='music'?'Listen':scope==='movie'?'Watch':'Home');
       var own=serial,sources=client.refresh().filter(function(s){return client.available(s.id)&&(!scope||s.mediaTypes.indexOf(scope)>=0||(scope==='movie'&&s.mediaTypes.indexOf('episode')>=0)||(scope==='music'&&s.mediaTypes.some(function(k){return k==='audio'||k==='audiobook';})));});
       if(!client.preferences().enabled){root.appendChild(element('p','Free libraries are turned off. You can enable sources in Libraries & sources.'));return Promise.resolve();}
       if(!sources.length){root.appendChild(element('p','No enabled sources are available for this selection. Choose your country and sources in Settings.'));return Promise.resolve();}
+      var standaloneHome=!scope && !history.length && root.className.indexOf('public-catalog-section')<0, featured=false;
       return sources.reduce(function(promise,source){return promise.then(function(){
-        active(own);var section=element('section',undefined,'shelf');section.appendChild(element('h2',source.title));section.appendChild(element('p',source.description));
-        section.appendChild(action('Browse '+source.title,function(){return openSource(source.id);}));root.appendChild(section);
+        active(own);var section=element('section',undefined,'shelf public-shelf'),heading=element('div',undefined,'public-shelf-heading');
+        heading.appendChild(element('h2',source.title));heading.appendChild(action('Browse '+source.title,function(){return openSource(source.id);}));
+        section.appendChild(heading);root.appendChild(section);
         var request;
         try{request=options.policy.apply({op:'freeLibrary',request:{operation:'freeLibraryBrowse',sourceId:source.id,country:client.preferences().country,enabled:true,freeLibrariesEnabled:true}});}
         catch(_){return;}
         if(!request.response)return;
-        var grid=element('div',undefined,'grid');(request.response.items||[]).filter(client.visible).slice(0,8).forEach(function(item){grid.appendChild(itemTile(item));});section.appendChild(grid);
+        var items=(request.response.items||[]).filter(client.visible).slice(0,8);
+        if(standaloneHome&&!featured){
+          var pick=items.find(function(item){return directlyPlayableVideo(item)&&item.artwork&&item.artwork.url;});
+          if(pick){root.insertBefore(feature(pick),section);featured=true;}
+        }
+        var grid=element('div',undefined,'grid');items.forEach(function(item){grid.appendChild(itemTile(item));});section.appendChild(grid);
       });},Promise.resolve());
     }
     function settings(){
@@ -817,7 +865,7 @@
         actions.appendChild(action('Browse chapters or collection',function(){var extra=item.catalogCursor?{cursor:item.catalogCursor}:{parentItemId:item.id};return enter({kind:'browse',window:pageWindow(item.sourceId,extra)},null,true);},true));
         if(item.kind==='audiobook')actions.appendChild(action('Play audiobook',function(){return client.chapters(item).then(function(items){if(!items.length)throw Error('This book has no playable chapters.');return options.play(items[0],items,item);});}));
       }
-      if(item.permittedActions.indexOf('play')>=0)actions.appendChild(action('Play',function(){return options.play(item,[item],null);},true));
+      if(item.permittedActions.indexOf('play')>=0)actions.appendChild(action('Play',function(){return playPublicItem(item);},true));
       if(completeBook(item)||readableImage(item))actions.appendChild(action(readableImage(item)?'View complete image':'Read in Bluefin',function(){return enter({kind:'reader',item:item,page:0},null,true);}));
       if(item.permittedActions.indexOf('download')>=0)actions.appendChild(action('Download from source',function(){return client.plan(item,'download').then(function(plan){return options.handoff(plan.streamUrl);});}));
       actions.appendChild(action('Remove title',function(){client.remove(item);return back();}));root.appendChild(actions);return Promise.resolve();
@@ -1001,7 +1049,7 @@
   function mediaURL(plan){
     if(!plan||plan.schema!==1||!plan.item||plan.item.sourceId!==plan.sourceId||plan.item.id!==plan.itemId||
       !Array.isArray(plan.item.permittedActions)||plan.item.permittedActions.indexOf('play')<0||
-      plan.item.hasChildren!==false||['movie','episode','musicVideo','audio','audiobook','tvChannel'].indexOf(plan.item.kind)<0)throw Error('Invalid public media plan.');
+      plan.item.hasChildren!==false||['movie','video','episode','musicVideo','audio','audiobook','tvChannel'].indexOf(plan.item.kind)<0)throw Error('Invalid public media plan.');
     var url=window.BluefinLiveDirectory.url(plan.streamUrl),mime=String(plan.mimeType||'').toLowerCase().split(';')[0];
     if(url.protocol!=='https:'||url.username||url.password||url.hash||url.origin===window.location.origin)throw Error('Invalid public media route.');
     if(plan.sourceId==='blender'&&plan.itemId==='sample-bunny'&&url.href==='https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8'&&mime==='application/vnd.apple.mpegurl')return url.href;
