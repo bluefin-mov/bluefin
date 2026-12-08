@@ -947,3 +947,22 @@ test('a pending tile selection cannot begin playback after leaving its page',asy
  assert.equal(t.requests.some(request=>request.url.pathname==='/Bluefin/TV/v1/leases'),false);
  assert.equal(t.ui.state().current,null);
 });
+
+
+for(const kind of ['Video','Trailer'])test('library '+kind+' artwork uses the existing video lease',async()=>{
+ const id='88888888888848888888888888888888',grant='b'.repeat(64),plays=[],leases=[];
+ const item={Id:id,Name:'Selected '+kind,Type:kind,UserData:{PlaybackPositionTicks:120000000}};
+ const t=await setup((url,options)=>{
+  if(url.pathname==='/Items/'+id)return json(item);
+  if(url.pathname==='/Bluefin/TV/v1/leases'){
+   leases.push(JSON.parse(options.body));
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
+  }
+ },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
+  context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());plays.push({path,kind});},stop:async()=>{},position:()=>({position:12,duration:60,paused:false})})};
+ }});
+ await t.ui.resumeAccount();t.content.textContent='';t.ui.renderItems([item],t.content);
+ t.content.querySelector('.tile').onclick();await until(()=>plays.length===1);
+ assert.equal(leases.length,1);assert.equal(leases[0].playback.kind,'video');assert.equal(leases[0].playback.startTicks,120000000);
+ assert.equal(plays[0].kind,'video');assert.equal(t.ui.state().current.Type,kind);await t.ui.stop();
+});

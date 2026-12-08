@@ -517,6 +517,8 @@ impl Bluefin {
             "MusicArtist" => "Artist",
             "Audio" => "Song",
             "MusicVideo" => "Music video",
+            "Video" => "Video",
+            "Trailer" => "Trailer",
             "TvChannel" => "Live TV",
             "Program" | "LiveTvProgram" => "Programme",
             "BoxSet" | "CollectionFolder" | "Folder" => "Collection",

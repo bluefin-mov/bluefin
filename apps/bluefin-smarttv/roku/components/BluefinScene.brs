@@ -250,7 +250,7 @@ sub selected()
     action = m.actions[index]
     if action.kind = "detail" and action.item <> invalid
         item = action.item
-        if item.Type = "Movie" or item.Type = "Episode" or item.Type = "MusicVideo" or item.Type = "Audio" or item.Type = "TvChannel"
+        if item.Type = "Movie" or item.Type = "Episode" or item.Type = "Video" or item.Type = "MusicVideo" or item.Type = "Trailer" or item.Type = "Audio" or item.Type = "TvChannel"
             m.playbackScreen = screen()
             resume = {startTicks:0}
             if item.UserData <> invalid
