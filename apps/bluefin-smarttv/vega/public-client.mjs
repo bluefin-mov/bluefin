@@ -212,6 +212,18 @@ export function createPublicClient(options){
     const page=pageRecord(await read(inputFor(sourceId,'Browse',extra),signal),sourceId);
     return page;
   }
+  function reviewedSearch(query){
+    const term=String(query||'').trim().slice(0,128).normalize('NFKC').toLowerCase();
+    if(!term)return [];
+    const found=[],seen=new Set();
+    for(const page of seed.pages)for(const item of page.response.items){
+      const key=item.sourceId+'/'+item.id;
+      if(found.length<200&&!seen.has(key)&&visible(item)&&[item.title,item.creator].join(' ').normalize('NFKC').toLowerCase().includes(term)){
+        seen.add(key);found.push(clone(item));
+      }
+    }
+    return found;
+  }
   async function plan(item,action='play',signal){
     if(!visible(item)||!item.permittedActions.includes(action))throw Error('This action is unavailable for this item.');
     const input=inputFor(item.sourceId,'Plan',{itemId:item.id,action,...(item.catalogCursor?{cursor:item.catalogCursor}:{})});
@@ -320,7 +332,7 @@ export function createPublicClient(options){
     if(value?.schema!==1||value.provider!=='ESPN'||value.league!==fields.league)throw Error('Invalid public sports response.');
     return value;
   }
-  return {init,cancel,source,sources,enabled,visible,removed,browse,plan,readBook,readResource,guide,directoryAvailable,directoryBrowse,directoryPlan,chapters,addSource,sports,sportDiscovery,follow,follows,followsTarget,followTarget:saveFollow,followingTargets:()=>discovery.followedTargets(prefs),youtubeScope,youtubeSource,youtubeBrowse,
+  return {init,cancel,source,sources,enabled,visible,removed,browse,reviewedSearch,plan,readBook,readResource,guide,directoryAvailable,directoryBrowse,directoryPlan,chapters,addSource,sports,sportDiscovery,follow,follows,followsTarget,followTarget:saveFollow,followingTargets:()=>discovery.followedTargets(prefs),youtubeScope,youtubeSource,youtubeBrowse,
     get ready(){return ready;},get revision(){return generation;},get notice(){return notice;},
     preferences:()=>clone(prefs),subscribe:fn=>{listeners.add(fn);return()=>{listeners.delete(fn);};},
     setDirectory:value=>change(next=>{next.directoryEnabled=!!value;}),

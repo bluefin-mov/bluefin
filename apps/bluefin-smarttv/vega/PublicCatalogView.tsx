@@ -223,11 +223,11 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
   async function search(){
     const text=query.trim(),owner=begin();setRoute({kind:'search',queried:!!text});setRows([]);setProblem('');
     if(!text){setBusy(false);return;}
-    setBusy(true);const found:any[]=[];let failures=0;
+    setBusy(true);const found:any[]=client.reviewedSearch(text),seen=new Set(found.map((item:any)=>item.sourceId+'/'+item.id));let failures=0;setRows(found.slice());
     try{
       for(const source of client.sources()){
         if(!client.enabled(source.id)||!source.supportsSearch)continue;
-        try{const page=await client.browse(source.id,{query:text},owner.signal);found.push(...page.items.filter((item:any)=>client.visible(item)));}
+        try{const page=await client.browse(source.id,{query:text},owner.signal);for(const item of page.items){const key=item.sourceId+'/'+item.id;if(found.length<200&&!seen.has(key)&&client.visible(item)){seen.add(key);found.push(item);}}}
         catch(error){if((error as any)?.name==='AbortError')throw error;failures++;}
         if(!owner.current())return;setRows(found.slice(0,200));
       }
