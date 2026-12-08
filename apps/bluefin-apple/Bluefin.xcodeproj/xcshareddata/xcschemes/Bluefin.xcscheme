@@ -55,7 +55,7 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "2FA049203E409CFEDCA46F22"
+               BlueprintIdentifier = "61F7DA67B2F45ADA6915682C"
                BuildableName = "BluefinUITests.xctest"
                BlueprintName = "BluefinUITests"
                ReferencedContainer = "container:Bluefin.xcodeproj">
