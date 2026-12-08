@@ -248,6 +248,12 @@ sub selected()
     index = m.list.itemSelected
     if index < 0 or index >= m.actions.Count() then return
     action = m.actions[index]
+    if action.kind = "publicItem" and publicVideoOnSelection(action.item)
+        if not publicCurrent(action.item) then return
+        m.playbackScreen = screen()
+        publicPlay(action.item)
+        return
+    end if
     if action.kind = "detail" and action.item <> invalid
         item = action.item
         if item.Type = "Movie" or item.Type = "Episode" or item.Type = "Video" or item.Type = "MusicVideo" or item.Type = "Trailer" or item.Type = "Audio" or item.Type = "TvChannel"
@@ -1220,7 +1226,7 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
         index = m.list.itemFocused
         if index >= 0 and index < m.actions.Count()
             action = m.actions[index]
-            if action.kind = "detail"
+            if action.kind = "detail" or action.kind = "publicItem"
                 activate(action)
                 return true
             end if

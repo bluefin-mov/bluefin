@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {AppState, BackHandler, FlatList, Image, Linking, Pressable, ScrollView, Text, TextInput, useWindowDimensions, View} from 'react-native';
 import {bookSections, followingPage, leagues, loadCatalogPages, pageWindow, publicURL} from './public-client.mjs';
 import youtube from './youtube-catalog.cjs';
+import {publicVideoOnSelection, selectPublicItem} from './catalog-selection.mjs';
 import sports from './sports-presentation.cjs';
 import {SportsDiscoveryView} from './SportsDiscoveryView';
 
@@ -214,7 +215,8 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
         {valid&&!!problem&&control('Retry YouTube page',()=>void action(()=>loadYouTube(route,youtube.next(route.window)||route.window.known[0])))}
       </View>}/>;
   }
-  async function openItem(item:any){
+  async function openItem(item:any,primary=false){
+    if(primary)return selectPublicItem(client,item,play,value=>openItem(value));
     if(!client.visible(item))throw Error('This title is no longer available.');
     remember();request.current?.abort();++serial.current;setRoute({kind:'detail',item});setProblem('');
   }
@@ -289,15 +291,17 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
     </View>;
   }
   function itemCard(item:any){
-    return <Pressable key={item.sourceId+'/'+item.id} accessibilityRole="button" accessibilityLabel={item.title}
-      onFocus={()=>setFocused(item.sourceId+'/'+item.id)} onPress={()=>void action(()=>openItem(item))}
+    return <View key={item.sourceId+'/'+item.id}><Pressable accessibilityRole="button" accessibilityLabel={item.title}
+      onFocus={()=>setFocused(item.sourceId+'/'+item.id)} onPress={()=>void action(()=>openItem(item,true))}
       style={{flexDirection:'row',padding:14,marginVertical:6,borderWidth:2,borderRadius:12,borderColor:focused===item.sourceId+'/'+item.id?palette.accent:palette.line,backgroundColor:palette.panel}}>
       {item.artwork?.url&&<Image source={{uri:item.artwork.url}} resizeMode="cover" style={{width:television?140:90,height:television?100:90,marginRight:16,borderRadius:8}}/>}
       <View style={{flex:1}}><Text style={{color:palette.text,fontSize:television?25:21,fontWeight:'600'}}>{item.title}</Text>
         <Text style={{color:palette.muted,fontSize:18}}>{item.creator}</Text>
         <Text numberOfLines={2} style={{color:palette.muted,fontSize:16}}>{item.license?.label||item.license?.name}</Text>
       </View>
-    </Pressable>;
+    </Pressable>
+      {publicVideoOnSelection(item)&&control('Details for '+item.title,()=>void action(()=>openItem(item)))}
+    </View>;
   }
   async function refreshSports(signal:AbortSignal){
     if(sportsTab==='Standings'){
