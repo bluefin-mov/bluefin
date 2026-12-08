@@ -256,7 +256,7 @@ sub selected()
     end if
     if action.kind = "detail" and action.item <> invalid
         item = action.item
-        if item.Type = "Movie" or item.Type = "Episode" or item.Type = "Video" or item.Type = "MusicVideo" or item.Type = "Trailer" or item.Type = "Audio" or item.Type = "TvChannel"
+        if item.IsFolder <> true and (item.Type = "Movie" or item.Type = "Episode" or item.Type = "Video" or item.Type = "MusicVideo" or item.Type = "Trailer" or item.Type = "Audio" or item.Type = "TvChannel")
             m.playbackScreen = screen()
             resume = {startTicks:0}
             if item.UserData <> invalid
@@ -1609,6 +1609,7 @@ sub focusArtwork()
     if index >= 0 and index < m.actions.Count()
         action = m.actions[index]
         if action.kind = "publicItem"
+            if publicVideoOnSelection(action.item) then m.status.text = "Press OK to play; * for details."
             m.pendingArtwork = action.item
             m.artDebounce.control = "stop"
             m.artDebounce.control = "start"
