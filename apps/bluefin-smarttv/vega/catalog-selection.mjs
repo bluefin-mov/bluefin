@@ -1,5 +1,5 @@
 export function publicVideoOnSelection(item) {
-  return !!item && !item.hasChildren && ['movie','episode','musicVideo','video'].includes(item.kind)
+  return !!item && !item.hasChildren && ['movie','episode','musicVideo','tvChannel'].includes(item.kind)
     && Array.isArray(item.permittedActions) && item.permittedActions.includes('play');
 }
 

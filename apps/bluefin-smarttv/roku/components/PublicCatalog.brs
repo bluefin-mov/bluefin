@@ -753,5 +753,5 @@ end sub
 function publicVideoOnSelection(item as Dynamic) as Boolean
     if item = invalid then return false
     if item.hasChildren then return false
-    return (item.kind = "movie" or item.kind = "episode" or item.kind = "musicVideo" or item.kind = "video") and pHas(item.permittedActions,"play")
+    return (item.kind = "movie" or item.kind = "episode" or item.kind = "musicVideo" or item.kind = "tvChannel") and pHas(item.permittedActions,"play")
 end function
