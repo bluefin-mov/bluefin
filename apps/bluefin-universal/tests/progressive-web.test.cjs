@@ -6141,3 +6141,21 @@ test('release-year search keeps later provider pages available when loaded resul
  assert.equal(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='No matching titles loaded'),null);
  t.events.pagehide();
 });
+
+
+test('pooled public search keeps eligible seeded matches when provider search fails and deduplicates success',async()=>{
+ for(const fails of [true,false]){
+  const fixture=freeLibraryEngine(),prepare=fixture.engine.webFreeLibraryPrepare;
+  fixture.engine.webFreeLibraryPrepare=raw=>{const request=JSON.parse(raw);if(fails&&request.operation==='freeLibraryBrowse'&&request.query)throw Error('Provider search unavailable');return prepare(raw);};
+  const t=setup({engine:async()=>fixture.engine});
+  try{
+   await t.ui.freeLibraries.refresh();await t.ui.openSearch();await t.ui.startSearch('Reviewed title 0');
+   const matches=t.ui.state.search.feedPages.flatMap(feed=>feed.items).filter(item=>item.sourceId==='reviewed'&&item.id==='title-0');
+   assert(findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0'));
+   assert.equal(matches.length,1);
+   if(fails)assert.match(t.root.textContent,/Provider search unavailable/);
+   await t.ui.freeLibraries.setSource('reviewed',false);t.ui.render();
+   assert.equal(findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0'),null);
+  }finally{t.events.pagehide();}
+ }
+});
