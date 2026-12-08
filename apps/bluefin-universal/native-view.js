@@ -534,7 +534,8 @@ async function playFree(item,queue=[item],index=0,selectionOwner=null){
  const controller=selectionOwner?.controller??new AbortController();requestControllers.add(controller);
  const current=()=>{
   assertLive(epoch,session);
-  if(controller.signal.aborted||(selectionOwner&&selectionOwner.route!==state.route)||attempt!==freePlaybackAttempt||
+  const preparationCancelled=!admitted&&(controller.signal.aborted||(selectionOwner&&selectionOwner.route!==state.route));
+  if(preparationCancelled||attempt!==freePlaybackAttempt||
    generation!==playbackGeneration||stamp!==freeLibraries.snapshot().revision)throw aborted();
  };
  try{
