@@ -6170,12 +6170,12 @@ test('pooled public search renders seeded matches before a slow provider finishe
   const t=setup({engine:async()=>fixture.engine,apiResponse:url=>url.hostname==='slow-search.test'?new Promise(resolve=>release=()=>resolve(fails?jsonReply({},503):jsonReply({schema:1,sourceId:'reviewed',items:[fixture.record(0)],nextCursor:null}))):undefined});
   try{
    await t.ui.freeLibraries.refresh();await t.ui.openSearch();
-   const work=t.ui.startSearch('Reviewed title 0',{scope:'library'});await until(()=>release);
+   const work=t.ui.startSearch('Reviewed title 0',{scope:'all'});await until(()=>release);
    assert(findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0'));
    release();await work;
    const count=node=>Number(node.dataset?.focusKey==='free|reviewed|title-0')+(node.children||[]).reduce((total,child)=>total+count(child),0);
    assert.equal(count(t.root),1);
    if(fails){assert(t.ui.state.search.feedPages[0].error);assert(t.root.textContent.includes(t.ui.state.search.feedPages[0].error));}
-  }finally{t.events.pagehide();}
+  }finally{release?.();t.events.pagehide();}
  }
 });
