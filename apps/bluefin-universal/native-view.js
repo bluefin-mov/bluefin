@@ -2280,7 +2280,7 @@ function publicHeader(title,back){
  const controls=node('div',undefined,'utility-actions');
  if(freeLibraries&&state.route.kind!=='free_sources')controls.append(freeAction('Libraries & sources',openFreeSources,'plain','library'));
  controls.append(connection);
- if(['public_home','public_category'].includes(state.route.kind)){
+ if(['public_home','public_category','sports'].includes(state.route.kind)){
   const search=button('',openSearch,'round-control public-compact-search','search');search.setAttribute('aria-label','Search all media');
   controls.append(search);
  }
@@ -4557,8 +4557,8 @@ function sportsPlayers(route){
 }
 function sportsLogo(team){
  const logo=node('span',undefined,'team-logo'),match=typeof team?.logo==='string'&&team.logo.match(/^\/sports\/api\/v1\/logos\/([a-f0-9]{64})$/);
- logo.append(node('span',String(team?.abbreviation||'').slice(0,6)));
- if(!match&&typeof team?.logo==='string'&&/^https:\/\/a\.espncdn\.com\/i\/teamlogos\/[a-zA-Z0-9/_-]+\.png$/.test(team.logo)){const image=node('img');image.alt='';image.crossOrigin='anonymous';image.referrerPolicy='no-referrer';image.loading='lazy';image.src=team.logo;logo.append(image);}
+ const initials=node('span',String(team?.abbreviation||'').slice(0,6));logo.append(initials);
+ if(!match&&typeof team?.logo==='string'&&/^https:\/\/a\.espncdn\.com\/i\/teamlogos\/[a-zA-Z0-9/_-]+\.png$/.test(team.logo)){const image=node('img');image.alt='';image.crossOrigin='anonymous';image.referrerPolicy='no-referrer';image.loading='lazy';image.onload=()=>initials.remove();image.onerror=()=>image.remove();image.src=team.logo;logo.append(image);}
  if(match){logo.dataset.artKey='sports:'+match[1];logo.dataset.sportsLogo=match[1];logo.dataset.artSymbol='sports';const cached=state.images.get(logo.dataset.artKey);if(cached)applyArtwork(logo,cached);}
  return logo;
 }
@@ -4825,7 +4825,9 @@ function collectionView(main,route){
 function libraryView(){
  const main=node('main',undefined,'app-main');main.id='content';
  const route=state.route,title=route.kind==='music'?'Music':route.title||(route.kind==='detail'?route.item.Name:state.tab);
- main.dataset.page=route.kind;main.append(toolbar(title,state.back.length>0));
+ main.dataset.page=route.kind;
+ if(route.kind==='sports'&&!state.session&&!state.back.length)main.append(publicHeader(title));
+ else main.append(toolbar(title,state.back.length>0));
  if(state.back.length&&!['detail','sports_detail'].includes(route.kind))main.append(node('h1',title));
  if(route.kind==='search')main.classList.add('search-screen');
  if(route.kind==='local_music'||route.kind==='local_search')localMusicView(main);
