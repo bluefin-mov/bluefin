@@ -336,6 +336,23 @@ test('pending mesh worker setup cannot start a retired player',async()=>{
  await until(()=>resolve);t.events.pagehide();resolve();await result;
  assert.equal(plays,0);assert.equal(retire,1);assert.equal(t.video.src,'');
 });
+test('leaving a library movie while the mesh worker loads cancels the poster selection',async()=>{
+ const t=setup();let ready,plays=0;
+ const engine={webMeshPlay(){plays++;},webMeshControl(){}};
+ t.context.BluefinRuntime.engine=async()=>engine;t.context.BluefinRuntime.ready=()=>engine;
+ t.context.BluefinRuntime.mediaWorker=()=>new Promise(resolve=>ready=resolve);
+ t.ui.state.session={handle:'bluefin-mesh-v1:'+'a'.repeat(64),user:'1'.repeat(32)};t.ui.state.mode='mesh';
+ const playing=t.ui.play({...t.item,Type:'Movie'}),rejected=assert.rejects(playing,{name:'AbortError'});
+ await until(()=>ready);t.ui.state.route={kind:'search'};ready();await rejected;
+ assert.equal(plays,0);assert.equal(t.ui.state.player,null);
+});
+test('leaving a library movie releases its late lease and keeps Search open',async()=>{
+ const t=setupLegacy({holdLease:true});await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ const playing=t.ui.play({...t.item,Type:'Movie'}),rejected=assert.rejects(playing,{name:'AbortError'});
+ await until(()=>t.pending.lease);t.ui.state.route={kind:'search'};t.pending.lease();await rejected;
+ assert.equal(t.ui.state.route.kind,'search');assert.equal(t.ui.state.player,null);assert.equal(t.video.src,'');
+ assert(t.requests.some(r=>r.options.method==='DELETE'&&r.options.keepalive===true&&r.url.includes('/Bluefin/Web/v1/leases/')));
+});
 test('a late HTTP media lease is released without starting playback',async()=>{
  const t=setupLegacy({holdLease:true});await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
  const playing=t.ui.play(t.item),result=assert.rejects(playing,/page or account changed/);

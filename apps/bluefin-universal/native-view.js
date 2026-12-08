@@ -5396,6 +5396,9 @@ function prepareMediaGesture(){
  }
 }
 async function play(item,queue=[item],index=0,original=null,room=null){
+ const selectionRoute=!room&&isLibraryVideo(item)?state.route:null;
+ const selectionSignal=selectionRoute?routeController?.signal:null;
+ const checkSelection=()=>{if(selectionRoute&&(selectionRoute!==state.route||selectionSignal?.aborted))throw aborted();};
  if(!room)prepareMediaGesture();
   if(item?.Type==='TvChannel'&&typeof item.Id==='string'&&item.Id.startsWith('public-live-'))return playPublicLive(item.Id);
  if(watchRoom&&watchRoom!==room)await leaveWatchRoom();
@@ -5405,10 +5408,10 @@ async function play(item,queue=[item],index=0,original=null,room=null){
  if(!session)throw Error('Sign in to play your library.');
  if(mode!=='mesh'&&item.Type==='TvChannel')throw Error('Live TV playback is not yet available on this server’s web connection.');
  if(!['Audio','TvChannel'].includes(item.Type)&&!isLibraryVideo(item))return openItem(item);
- await beginExternalPlayback('bluefin');await stopPlayback();assertLive(epoch,session);
+ checkSelection();await beginExternalPlayback('bluefin');checkSelection();await stopPlayback();
  const generation=playbackGeneration;
- const current=()=>{assertLive(epoch,session);if(generation!==playbackGeneration)throw Error('Playback was canceled.');};
- installQueue(queue,index,original,preserve);
+ const current=()=>{assertLive(epoch,session);checkSelection();if(generation!==playbackGeneration)throw Error('Playback was canceled.');};
+ current();installQueue(queue,index,original,preserve);
  if(mode==='mesh'){
   await hlsSupport();current();
   try{await runtime().mediaWorker();}catch(error){
@@ -5437,10 +5440,8 @@ async function play(item,queue=[item],index=0,original=null,room=null){
    if(lease.version!==1||!uuid(lease.playSessionId)||lease.idleSeconds!==90)throw Error('Invalid playback lease.');
    if(lease.kind==='cookie'){nativeLeasePath(lease.renewUrl,'lease',route.id);if(lease.expiresInSeconds!==300)throw Error('Invalid browser lease lifetime.');}
    else if(lease.expiresInSeconds!==7200||lease.renewUrl!==undefined)throw Error('Invalid TV capability lifetime.');
+   current();
   }catch(error){if(typeof lease?.releaseUrl==='string')await releaseLease(lease,session,true).catch(()=>{});throw error;}
-  if(pageRetired||epoch!==state.epoch||session!==state.session||generation!==playbackGeneration){
-   await releaseLease(lease,session,true).catch(()=>{});current();
-  }
   state.player={mode:'https',item,lease,session,offset:item.Type==='Audio'?resumeTicks(item)/10000000:0,
    resumePosition:resumeTicks(item)/10000000,resumeApplied:item.Type==='Audio',reportingReady:item.Type==='Audio'||resumeTicks(item)===0,domOwner:Object.freeze({generation,kind:'https'})};
   media.__bluefinOutputOwner=state.player.domOwner;
