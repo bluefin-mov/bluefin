@@ -4651,7 +4651,7 @@ function freeLibraryEngine({latePlan=false,pageSize=20,pages=1,sourceOnly=false,
   ...(artwork?{artwork:{url:'https://media.test/poster.jpg'}}:{}),sourceUrl:'https://media.test/source/'+index,license:{name:'CC0',url:'https://creativecommons.org/publicdomain/zero/1.0/',label:'CC0'},attribution:'Reviewed creator',
   allowedCountries:[],permittedActions:sourceOnly?['openSource']:['play','openSource'],hasChildren:false});
  const source={id:sourceId,title:'Reviewed music',description:'Included reviewed records',mediaTypes:[video?'movie':'audio'],defaultEnabled:true,requiresAccount:false,eligibility:{kind:'worldwide',allowedCountries:[],eligible:true},permittedActions:['play','openSource'],supportsSearch:true};
- const plan=input=>({schema:1,sourceId,itemId:input.itemId,streamUrl:'https://media.test/'+input.itemId+(adaptive?'.m3u8':video?'.mp4':'.mp3'),mimeType:adaptive?'application/vnd.apple.mpegurl':video?'video/mp4':'audio/mpeg',item:record(Number(input.itemId.split('-')[1]))});
+ const plan=input=>({schema:1,sourceId,itemId:input.itemId,streamUrl:(adaptive?'https://media.example.org/':'https://media.test/')+input.itemId+(adaptive?'.m3u8':video?'.mp4':'.mp3'),mimeType:adaptive?'application/vnd.apple.mpegurl':video?'video/mp4':'audio/mpeg',item:record(Number(input.itemId.split('-')[1]))});
  return {record,plan,engine:{
   webFreeLibraryPrepare(raw){const input=JSON.parse(raw);
    if(input.operation==='freeLibrarySources')return JSON.stringify({response:{schema:1,sources:[source]}});
