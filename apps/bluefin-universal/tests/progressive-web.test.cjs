@@ -6166,6 +6166,9 @@ test('library heroes show the year once and episode details identify the episode
  const item={...t.item,Type:'Movie',ProductionYear:2024,RunTimeTicks:600000000};
  const hero=t.ui.featureView(item),copy=findElement(hero,e=>e.className==='hero-copy');
  assert.deepEqual(copy.children.filter(node=>node.className==='hero-meta').map(node=>node.textContent),['2024 · 1 min']);
+ t.ui.state.route={kind:'detail',item};
+ const detail=t.ui.featureView({...item,Overview:'A single synopsis in About.'});
+ assert.equal(findElement(detail,e=>e.className==='hero-overview'),null);
  const episode=t.ui.poster({...item,Type:'Episode',SeriesName:'Tidal Almanac',Name:'Night Soundings',ParentIndexNumber:1,IndexNumber:2});
  assert.equal(episode.children[1].getAttribute('aria-label'),'Details for Tidal Almanac, S1 E2 · Night Soundings');
 });

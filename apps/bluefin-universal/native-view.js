@@ -4774,7 +4774,7 @@ function featureView(item,eyebrow){
  const detail=subtitle(item);if(detail&&detail!==String(item.ProductionYear))copy.append(node('p',detail,'hero-meta'));
  const meta=[item.ProductionYear,item.OfficialRating,item.RunTimeTicks>0?Math.round(item.RunTimeTicks/600000000)+' min':null].filter(Boolean).join(' · ');
  if(meta)copy.append(node('p',meta,'hero-meta'));
- if(item.Overview)copy.append(node('p',item.Overview,'hero-overview'));
+ if(item.Overview&&state.route.kind!=='detail')copy.append(node('p',item.Overview,'hero-overview'));
  const controls=node('div',undefined,'actions');
  const playable=isLibraryVideo(item)||item.Type==='Audio'||(item.Type==='TvChannel'&&state.mode==='mesh');
  if(playable)controls.append(action(isLocalItem(item)?'Play in Bluefin':resumeTicks(item)>0?'Resume':'Play',()=>isLocalItem(item)?playLocal(item):play(item,[item],0),'primary','play'));
