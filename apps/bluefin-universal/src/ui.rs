@@ -364,7 +364,7 @@ impl Bluefin {
     fn open_section(&mut self, ctx: &egui::Context, section: Section) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.public_libraries.leave_page();
+            self.public_libraries.leave_section();
             self.public_sports.reset();
             self.public_directory.suspend();
             if matches!(self.pending_public, Some(PendingPublic::Directory(_))) {
@@ -723,7 +723,25 @@ impl Bluefin {
             self.run_search(&ui.ctx().clone(), false);
         }
     }
+    fn search_field(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Title, artist or keyword")
+                    .min_size(egui::vec2(0.0, 44.0))
+                    .desired_width((ui.available_width() - 90.0).max(40.0)),
+            );
+            ui.button("Search").clicked()
+                || field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+        })
+        .inner
+    }
     fn run_search(&mut self, ctx: &egui::Context, record: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.model.fixture && self.filters.scope == SearchScope::All && !self.filters.active() {
+            self.public_libraries
+                .search_catalogs(&self.public_preferences, &self.query);
+        }
         self.model.detail = None;
         self.previous_shelves.clear();
         self.model.rows.clear();
@@ -1935,6 +1953,7 @@ impl Bluefin {
         let scope = match self.model.section {
             Section::Music => "music",
             Section::Movies => "movies",
+            Section::Search => "search",
             _ => "all",
         };
         self.public_libraries.show(
@@ -2336,7 +2355,12 @@ impl eframe::App for Bluefin {
             if !self.model.fixture {
                 if self.model.section==Section::Sports {self.public_sports.show(ui,&mut self.public_preferences);}
                 if matches!(self.model.section,Section::Guide|Section::Account) {self.public_sources_ui(ui);}
-                if !personal_home_first && matches!(self.model.section,Section::Home|Section::Movies|Section::Music|Section::Search|Section::Collections|Section::Account) {self.free_libraries_ui(ui);}
+                if self.model.section == Section::Search && self.model.session.is_none() {
+                    ui.heading("Search");
+                    if self.search_field(ui) { self.run_search(ctx, true); }
+                    self.free_libraries_ui(ui);
+                }
+                if !personal_home_first && matches!(self.model.section,Section::Home|Section::Movies|Section::Music|Section::Collections|Section::Account) {self.free_libraries_ui(ui);}
                 if self.model.session.is_none() && self.model.section!=Section::Account {
                     if matches!(self.model.section,Section::Shows|Section::Queue|Section::Discovery) {ui.label("Connect your own library in Account to browse this collection.");}
                     if !self.error.is_empty(){ui.label(&self.error);}
@@ -2406,9 +2430,10 @@ impl eframe::App for Bluefin {
                 ui.label(match self.model.section { Section::Home=>"Picked from your account, progress and preferences",Section::Sports=>"Your sports and local broadcasts",Section::Movies=>"Films in your library",Section::Shows=>"Series and episodes",Section::Music=>"Albums, artists and tracks",Section::Guide=>"Your live channels and program guide",Section::Search=>"Search all media in your account",Section::Collections=>"Your libraries and custom groups",Section::Account=>"Your account and connected library",Section::Queue=>"Your music, up next",Section::Discovery=>"Search your server’s discovery catalog" });
                 ui.add_space(12.0);
                 if matches!(self.model.section,Section::Search|Section::Discovery) {
-                    ui.horizontal(|ui| { let response=ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Title, artist or keyword").min_size(egui::vec2(0.0,44.0)).desired_width((ui.available_width()-90.0).max(40.0)));
-                        if ui.button("Search").clicked() || (response.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter))) { if self.model.section==Section::Search {self.run_search(ctx,true);}else{self.browse(ctx,None);} }
-                    });
+                    if self.search_field(ui) {
+                        if self.model.section == Section::Search { self.run_search(ctx, true); }
+                        else { self.browse(ctx, None); }
+                    }
                     if self.model.section==Section::Search { self.search_controls(ui); }
                 }
                 #[cfg(not(target_arch="wasm32"))]
@@ -2469,7 +2494,9 @@ if ui.add_enabled(self.pending.is_none()&&self.confirmed&&(!form.requires_select
                 });
             }
             #[cfg(not(target_arch="wasm32"))]
-            if !self.model.fixture && personal_home_first {self.free_libraries_ui(ui);}
+            if !self.model.fixture && (personal_home_first || (self.model.section == Section::Search
+                && self.model.session.is_some() && self.model.detail.is_none() && !self.query.trim().is_empty()
+                && self.filters.scope == SearchScope::All && !self.filters.active())) {self.free_libraries_ui(ui);}
             for service in &self.retired { let status=service.snapshot(); ui.label(&status.message); }
             if !self.error.is_empty(){ui.colored_label(ui.visuals().error_fg_color,&self.error);}
             });
@@ -2561,6 +2588,39 @@ mod layout_tests {
         }
         result
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guest_search_shows_a_field_and_matches_a_bundled_film() {
+        let ctx = egui::Context::default();
+        let mut app = Bluefin::default();
+        app.model.section = Section::Search;
+        app.public_preferences.enabled = true;
+        app.public_preferences
+            .sources
+            .insert("blender".into(), true);
+        let _ = frame(&mut app, &ctx, 900.0, vec![]);
+        let first = frame(&mut app, &ctx, 900.0, vec![]);
+        assert!(
+            labels(&first)
+                .iter()
+                .any(|(s, _)| s == "Title, artist or keyword")
+        );
+        app.query = "Sintel".into();
+        app.run_search(&ctx, true);
+        let found = frame(&mut app, &ctx, 900.0, vec![]);
+        assert!(labels(&found).iter().any(|(s, _)| s == "Sintel"));
+        app.query = "no-matching-title-8989".into();
+        app.run_search(&ctx, true);
+        let empty = frame(&mut app, &ctx, 900.0, vec![]);
+        let visible = labels(&empty);
+        assert!(
+            visible
+                .iter()
+                .any(|(s, _)| s == "No matches in the included catalogs.")
+        );
+        assert!(!visible.iter().any(|(s, _)| s == "Sintel"));
+    }
+
     #[test]
     fn shipped_account_entry_exposes_code_and_recovery_without_server_or_browser_options() {
         let ctx = egui::Context::default();

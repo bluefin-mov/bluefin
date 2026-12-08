@@ -1,4 +1,6 @@
 //! Native presentation for the shared public catalog. Account state never enters its transport.
+mod search;
+
 use crate::{protocol::Result, public_preferences::Preferences};
 use eframe::egui;
 use futures_util::future::{AbortHandle, Abortable};
@@ -176,6 +178,7 @@ pub struct Libraries {
     rx: mpsc::Receiver<Completion>,
     error: String,
     query: String,
+    search: search::CatalogSearch,
     country: String,
     add_kind: String,
     add_url: String,
@@ -203,6 +206,7 @@ impl Default for Libraries {
             rx,
             error: String::new(),
             query: String::new(),
+            search: Default::default(),
             country: String::new(),
             add_kind: "rss".into(),
             add_url: String::new(),
@@ -244,6 +248,10 @@ impl Libraries {
         self.error.clear();
         self.selected = Some(item);
     }
+    pub fn leave_section(&mut self) {
+        self.leave_page();
+        self.search = Default::default();
+    }
     pub fn leave_page(&mut self) {
         self.cancel();
         self.window = None;
@@ -254,6 +262,7 @@ impl Libraries {
     pub fn invalidate(&mut self) {
         self.leave_page();
         self.owner = self.owner.wrapping_add(1);
+        self.search = Default::default();
         self.initialized = false;
     }
     fn enabled(&self, preferences: &Preferences, source: &Value) -> bool {
@@ -637,10 +646,16 @@ impl Libraries {
             self.settings(ui, preferences);
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Free libraries");
-            ui.small("Independent films, music and books from their publishers");
-        });
+        if scope == "search" {
+            if !self.search.term.is_empty() {
+                ui.heading("Public library results");
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Free libraries");
+                ui.small("Independent films, music and books from their publishers");
+            });
+        }
         if !preferences.enabled {
             ui.label("Free libraries are off. Change Libraries & sources to restore them.");
             return;
@@ -680,6 +695,10 @@ impl Libraries {
         }
         if self.window.is_some() {
             self.browse(ui, preferences);
+            return;
+        }
+        if scope == "search" {
+            self.search_results(ui, preferences);
             return;
         }
         for source in self.sources.clone() {
@@ -1170,7 +1189,7 @@ mod tests {
             .send((
                 owner,
                 generation,
-                Ok(Reply::Plan(selection, "play".into(), plan)),
+                Ok(Reply::Plan(selection.clone(), "play".into(), plan.clone())),
             ))
             .unwrap();
         libraries.poll(&prefs);
@@ -1179,7 +1198,18 @@ mod tests {
         let container = json!({"kind":"movie","hasChildren":true,"permittedActions":["play"]});
         libraries.activate(&ctx, &prefs, container.clone());
         assert_eq!(libraries.selected.as_ref(), Some(&container));
+        let before_back = libraries.generation;
         libraries.leave_page();
+        libraries
+            .tx
+            .send((
+                owner,
+                before_back,
+                Ok(Reply::Plan(selection, "play".into(), plan)),
+            ))
+            .unwrap();
+        libraries.poll(&prefs);
+        assert!(libraries.take_play().is_none());
         assert!(libraries.selected.is_none());
         assert!(libraries.pending.is_none());
     }
