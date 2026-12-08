@@ -55,7 +55,7 @@ async function setup(reply,options={}){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/public.js'),'utf8'),context);
  }
   if(options.prepare)options.prepare({document,node,context});
-  vm.runInContext(source.replace(/\}\(\)\);\s*$/,"globalThis.contract={freeTV,playPublicTV,playPublicDirectory,playLibrary,handoffPublic,step,publicClient:function(){return publicSurface&&publicSurface.client;},stop,report,browse,show,search,searchMore,searchCall,homeRecommendations,holdPlaybackRetirement:function(wait){peerAudio={active:()=>false,stop:()=>wait};},setAccount:async function(code){if(code)await accountClient.begin(code);else await accountClient.discard();token=accountClient.session?.handle||'';user=accountClient.session?.user||'';},state:function(){return {epoch:epoch,viewName:viewName,searchState:searchState,publicPlaying:publicPlaying,current:current,controlsVisible:controlsVisible};}};}());"),context);
+  vm.runInContext(source.replace(/\}\(\)\);\s*$/,"globalThis.contract={renderItems,resumeAccount,freeTV,playPublicTV,playPublicDirectory,playLibrary,handoffPublic,step,publicClient:function(){return publicSurface&&publicSurface.client;},stop,report,browse,show,search,searchMore,searchCall,homeRecommendations,holdPlaybackRetirement:function(wait){peerAudio={active:()=>false,stop:()=>wait};},setAccount:async function(code){if(code)await accountClient.begin(code);else await accountClient.discard();token=accountClient.session?.handle||'';user=accountClient.session?.user||'';},state:function(){return {epoch:epoch,viewName:viewName,searchState:searchState,publicPlaying:publicPlaying,current:current,controlsVisible:controlsVisible};}};}());"),context);
  await ready;await until(()=>nativeCommands.some(command=>command.op==='resume'));await new Promise(setImmediate);
  await context.contract.setAccount(options.signedOut?'':'MC1-fixture-account');
  return {ui:context.contract,requests,nativeCommands,content:node('content'),nodes,user,context,document,events,ready};
@@ -906,4 +906,44 @@ test('antenna guide keeps embedded current airings through failure and replaces 
  fail=false;t.content.querySelectorAll('button').find(b=>b.textContent==='Retry programmes').onclick();
  await until(()=>t.content.textContent.includes('Corrected schedule'));
  assert.match(t.content.textContent,/Next airing/);assert.doesNotMatch(t.content.textContent,/Embedded current|Wrong-channel title/);
+});
+
+
+test('library video tiles start the admitted player once and keep Details independent',async()=>{
+ const id='88888888888848888888888888888888',grant='a'.repeat(64),plays=[],leases=[];
+ const movie={Id:id,Name:'One selection',Type:'Movie',UserData:{PlaybackPositionTicks:230000000}};
+ const t=await setup((url,options)=>{
+  if(url.pathname==='/Items/'+id)return json(movie);
+  if(url.pathname==='/Bluefin/TV/v1/leases'){
+   leases.push(JSON.parse(options.body));
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
+  }
+ },{apply:request=>request.op==='lease'?{playback:{startTicks:request.startTicks}}:{},prepare:({context})=>{
+  context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());plays.push({path,kind});},stop:async()=>{},position:()=>({position:23,duration:60,paused:false})})};
+ }});
+ await t.ui.resumeAccount();
+ t.content.textContent='';t.ui.renderItems([movie],t.content);
+ const card=t.content.querySelector('.catalog-card');
+ const details=card.querySelectorAll('button').find(button=>button.textContent==='Details');
+ assert.equal(details.getAttribute('aria-label'),'Details for One selection');
+ details.onclick();await until(()=>t.content.querySelector('.detail'));
+ assert.equal(leases.length,0);
+ t.content.textContent='';t.ui.renderItems([movie],t.content);
+ t.content.querySelector('.tile').onclick();await until(()=>plays.length===1);
+ assert.equal(leases.length,1);assert.equal(leases[0].playback.startTicks,230000000);
+ assert.equal(plays[0].kind,'video');assert.equal(t.ui.state().current.Id,id);
+ await t.ui.stop();
+});
+
+test('a pending tile selection cannot begin playback after leaving its page',async()=>{
+ let finish;const id='99999999999949998999999999999999';
+ const movie={Id:id,Name:'Late selection',Type:'Movie'};
+ const t=await setup(async url=>{
+  if(url.pathname==='/Items/'+id){await new Promise(resolve=>finish=resolve);return json(movie);}
+ });
+ await t.ui.resumeAccount();t.content.textContent='';t.ui.renderItems([movie],t.content);
+ t.content.querySelector('.tile').onclick();await until(()=>finish);
+ await t.ui.show('music');finish();for(let n=0;n<8;n++)await new Promise(setImmediate);
+ assert.equal(t.requests.some(request=>request.url.pathname==='/Bluefin/TV/v1/leases'),false);
+ assert.equal(t.ui.state().current,null);
 });

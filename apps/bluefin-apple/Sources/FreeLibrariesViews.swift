@@ -491,7 +491,7 @@ struct FreeLibraryBrowseView: View {
                         .disabled(model.loading).accessibilityIdentifier("freeLibraryEarlier")
                 }
                 ForEach(visible) { item in
-                    NavigationLink(destination: FreeLibraryItemDetail(item: item, source: source)) {
+                    FreeLibraryCardLink(item: item, source: source) {
                         HStack(alignment: .top, spacing: 14) {
                             FreeLibraryArtwork(item: item).frame(width: 86, height: 62).clipped()
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -527,6 +527,35 @@ struct FreeLibraryBrowseView: View {
                              initialCursor: source.id.hasPrefix("custom-") ? parent?.catalogCursor : nil)
         }
         .onDisappear { model.cancel() }
+    }
+}
+
+struct FreeLibraryCardLink<CardLabel: View>: View {
+    let item: FreeLibraryItem
+    let source: FreeLibrarySource
+    @ViewBuilder let label: () -> CardLabel
+    @EnvironmentObject private var store: LibraryStore
+    private var settings = FreeLibrarySettings()
+
+    var body: some View {
+        let configuration = settings.configuration
+        if item.mediaItem.playsVideoOnSelection && !item.childrenAvailable && item.permittedActions.contains("play") {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    Task { await store.play(item.mediaItem, freeLibrary: item) }
+                } label: { label() }
+                .bluefinMediaCardStyle()
+                .disabled(store.startingPlayback || !configuration.enabled || !configuration.enabled(source) ||
+                          !source.eligibility.eligible || !configuration.visible(item) || !configuration.eligible(item))
+                .accessibilityHint(store.publicResumeTicks(item.mediaItem) > 0 ? "Resumes video" : "Plays video")
+                NavigationLink(destination: FreeLibraryItemDetail(item: item, source: source)) {
+                    Label("Details", systemImage: "info.circle").font(.caption)
+                }
+                .bluefinActionStyle()
+            }
+        } else {
+            NavigationLink(destination: FreeLibraryItemDetail(item: item, source: source), label: label)
+        }
     }
 }
 

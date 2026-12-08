@@ -25,7 +25,8 @@ import androidx.compose.ui.text.input.VisualTransformation
     value: String, change: (String) -> Unit, label: String, television: Boolean,
     modifier: Modifier = Modifier, next: FocusRequester? = null,
     previous: FocusRequester? = null, imeAction: ImeAction = ImeAction.Done,
-    keyboardType: KeyboardType = KeyboardType.Text, secret: Boolean = false
+    keyboardType: KeyboardType = KeyboardType.Text, secret: Boolean = false,
+    submit: (() -> Unit)? = null
 ) {
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -65,7 +66,10 @@ import androidx.compose.ui.text.input.VisualTransformation
                 }
                 Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
                     if (event.type == KeyEventType.KeyDown) {
-                        if (editing) keyboard?.show() else editing = true
+                        if (editing && event.key != Key.DirectionCenter && submit != null) {
+                            finish()
+                            submit()
+                        } else if (editing) keyboard?.show() else editing = true
                     }
                     true
                 }
@@ -75,6 +79,9 @@ import androidx.compose.ui.text.input.VisualTransformation
     OutlinedTextField(value, change, label = { Text(label) }, singleLine = true,
         modifier = navigation, readOnly = television && !editing,
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = if (television) KeyboardOptions(imeAction = imeAction, keyboardType = keyboardType) else KeyboardOptions.Default,
-        keyboardActions = if (television) KeyboardActions(onNext = { nextField() }, onDone = { finish() }) else KeyboardActions.Default)
+        keyboardOptions = KeyboardOptions(imeAction = imeAction, keyboardType = keyboardType),
+        keyboardActions = KeyboardActions(
+            onNext = { nextField() },
+            onDone = { finish(); submit?.invoke() },
+            onSearch = { finish(); submit?.invoke() }))
 }

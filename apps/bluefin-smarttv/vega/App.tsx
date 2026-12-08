@@ -145,10 +145,14 @@ export function App({deviceId}: Props) {
     const found:Item[]=result.Items||[];setItems(previous=>mergeSearchPage({items:previous,next:page.next},result).items);
     const next=page.next+found.length;setCategoryPage({...page,next,total:found.length?Number(result.TotalRecordCount)||next:next});
   }
-  async function openItem(item:Item) {
+  async function openItem(item:Item, startPlayback=false) {
     const request=browseRequest();let key=item.Id;
     if(['Program','LiveTvProgram'].includes(item.Type)){if(!item.ChannelId)throw Error('This programme has no available channel.');key=item.ChannelId;}
-    const detail=await request.client.item(key.replace(/-/g,''),request.signal);if(request.current())setSelected(detail);
+    const detail=await request.client.item(key.replace(/-/g,''),request.signal);
+    if(!request.current())return;
+    if(startPlayback&&['Movie','Episode','MusicVideo','Audio','TvChannel'].includes(detail.Type)) {
+      await play(detail,detail.UserData?.PlaybackPositionTicks||0);
+    } else setSelected(detail);
   }
   async function openCollections(){
     const request=browseRequest();setUtility('collections');setSelected(null);setFilterPanel(null);setCategoryPage(null);setItems([]);setStatus('Loading collections…');
@@ -449,16 +453,18 @@ export function App({deviceId}: Props) {
   }
   function card(item:Item) {
     const progress=item.RunTimeTicks?Math.min(1,(item.UserData?.PlaybackPositionTicks||0)/item.RunTimeTicks):0;
-    return <Pressable key={item.Id} accessible accessibilityRole="button" accessibilityLabel={item.Name}
-      onFocus={()=>setFocused(item.Id)} onPress={()=>browseAction(()=>openItem(item))}
-      style={{width:190,height:item.Type==='MusicAlbum'?190:285,margin:10,backgroundColor:palette.panel,borderRadius:14,overflow:'hidden',
+    return <View key={item.Id} style={{width:210}}><Pressable accessible accessibilityRole="button" accessibilityLabel={item.Name}
+      onFocus={()=>setFocused(item.Id)} onPress={()=>run(()=>openItem(item,true))}
+      style={{width:190,height:['MusicAlbum','MusicArtist','Audio'].includes(item.Type)?190:['Movie','Series','Season'].includes(item.Type)?285:150,margin:10,backgroundColor:palette.panel,borderRadius:14,overflow:'hidden',
        borderWidth:3,borderColor:focused===item.Id?palette.accent:palette.line}}>
       <AccountArtwork client={session.current} item={item}/>
       <View style={{position:'absolute',bottom:0,left:0,right:0,padding:12,backgroundColor:'#061727dd'}}>
         <Text numberOfLines={3} style={{color:'#CCD0D3',fontSize:20,fontWeight:'600'}}>{item.Name}</Text>
         {progress>0&&<View style={{height:4,backgroundColor:'#CCD0D3',marginTop:8}}><View style={{height:4,width:(progress*100+'%') as any,backgroundColor:'#8289A5'}}/></View>}
       </View>
-    </Pressable>;
+    </Pressable>
+    {['Movie','Episode','MusicVideo','Audio','TvChannel'].includes(item.Type)&&control('Details for '+item.Name,()=>openItem(item),false,true)}
+    </View>;
   }
   function cards(values:Item[]){return <View style={{flexDirection:'row',flexWrap:'wrap'}}>{values.map(card)}</View>;}
   function filterChoices(){

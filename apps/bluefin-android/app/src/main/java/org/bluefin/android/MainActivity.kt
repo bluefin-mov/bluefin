@@ -48,6 +48,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -337,7 +338,9 @@ class MainActivity : ComponentActivity() {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     items(shelf.items, key = { it.id }) { item ->
                                         Box(Modifier.width(if (television) 240.dp else 160.dp)) {
-                                            LibraryTile(item, model) { model.select(item) }
+                                            LibraryTile(item, model) {
+                                                if (item.playable) { offline = false; queueIndex = null; playing = item } else model.select(item)
+                                            }
                                         }
                                     }
                                 }
@@ -356,7 +359,11 @@ class MainActivity : ComponentActivity() {
                     } else {
                         LazyVerticalGrid(columns = GridCells.Adaptive(if (television) 240.dp else 160.dp), modifier = Modifier.weight(1f),
                             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(model.rows, key = { it.id }) { item -> LibraryTile(item, model) { model.select(item) } }
+                            items(model.rows, key = { it.id }) { item ->
+                                LibraryTile(item, model) {
+                                    if (item.playable) { offline = false; queueIndex = null; playing = item } else model.select(item)
+                                }
+                            }
                         }
                         if (model.rows.isEmpty() && !model.busy) Text("No items found.")
                         if (model.hasMore) Action("Load more", !model.busy) { model.more() }
@@ -380,7 +387,7 @@ class MainActivity : ComponentActivity() {
 @Composable private fun SearchResultsScreen(model: LibraryModel, television: Boolean,
     explore: (String) -> Unit, connect: () -> Unit, play: (LibraryItem) -> Unit) {
     val landing = model.section == "Search" && model.query.isBlank()
-    var term by rememberSaveable(model.section) { mutableStateOf(model.query) }
+    var term by rememberSaveable(model.section, model.query) { mutableStateOf(model.query) }
     val search = remember { FocusRequester() }
     val filters = model.searchFilters
     val openCatalogCopy: (LibraryItem) -> Unit = { item ->
@@ -400,7 +407,8 @@ class MainActivity : ComponentActivity() {
             val controls: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextEntry(term, { term = it }, "Search titles, artists, and channels", television,
-                    modifier = Modifier.fillMaxWidth(), next = if (!model.busy) search else null)
+                    modifier = Modifier.fillMaxWidth(), next = if (!model.busy) search else null,
+                    imeAction = ImeAction.Search, submit = { if (!model.busy) model.submitSearch(term) })
                 Action("Search", !model.busy, Modifier.focusRequester(search)) { model.submitSearch(term) }
                 if (connected || model.demo) SearchRefinements(model)
                 else {
@@ -441,7 +449,7 @@ class MainActivity : ComponentActivity() {
         }
         if (!landing && (connected || model.demo)) {
             item(key = "library-label") { Text(if (model.demo) "Sample library" else "Your library", style = MaterialTheme.typography.titleLarge) }
-            items(model.rows, key = { "library-" + it.id }) { item -> LibraryTile(item, model) { model.select(item) } }
+            items(model.rows, key = { "library-" + it.id }) { item -> LibraryTile(item, model) { openCatalogCopy(item) } }
             if (model.rows.isEmpty() && !model.busy) item { Text("No matching items in your library.") }
             if (model.hasMore) item { Action("Load more", !model.busy) { model.more() } }
         }
@@ -612,6 +620,7 @@ class MainActivity : ComponentActivity() {
                 ItemArtwork(item, model, Modifier.fillMaxSize())
             }
             Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 2)
+            if (item.playable) TextButton(onClick = { model.select(item) }) { Text("Details") }
         }
     }
 }

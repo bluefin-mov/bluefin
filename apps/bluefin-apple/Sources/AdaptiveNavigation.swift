@@ -251,6 +251,43 @@ struct MediaNavigationLink<Label: View>: View {
     }
 }
 
+struct MediaCardLink<CardLabel: View>: View {
+    let item: MediaItem
+    var query = ""
+    @ViewBuilder let label: () -> CardLabel
+    @EnvironmentObject private var store: LibraryStore
+
+    private var destination: MediaDestination {
+        query.isEmpty ? .detail(item) : .searchResult(item, query: query, accountContext: store.accountContext)
+    }
+
+    var body: some View {
+        if item.playsVideoOnSelection {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    let context = store.accountContext
+                    Task {
+                        guard store.accountContext == context else { return }
+                        await store.play(item)
+                        if !query.isEmpty, store.accountContext == context {
+                            await store.recordHomeSearch(query: query, selectedItem: item)
+                        }
+                    }
+                } label: { label() }
+                .bluefinMediaCardStyle()
+                .disabled(store.startingPlayback)
+                .accessibilityHint(item.resumeTicks > 0 ? "Resumes video" : "Plays video")
+                MediaNavigationLink(destination: destination) {
+                    Label("Details", systemImage: "info.circle").font(.caption)
+                }
+                .bluefinActionStyle()
+            }
+        } else {
+            MediaNavigationLink(destination: destination, label: label)
+        }
+    }
+}
+
 #if os(tvOS)
 private struct TVDescriptionScreen: View {
     let title: String
