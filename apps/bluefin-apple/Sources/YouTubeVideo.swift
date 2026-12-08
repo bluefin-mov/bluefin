@@ -297,6 +297,12 @@ private struct YouTubePreparation {
         }
     }
 
+    func playerReady(_ source: WKWebView) {
+        guard source === webView else { return }
+        status = "YouTube player ready."
+        if active { source.evaluateJavaScript("window.bluefinStart?.()") }
+    }
+
     func setActive(_ value: Bool) {
         active = value
         if !value {
@@ -422,7 +428,9 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.allowsInlineMediaPlayback = true
         configuration.allowsPictureInPictureMediaPlayback = false
-        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        // This view is created only after an explicit Play selection and
+        // eligibility check. Preserve that play intent through provider loading.
+        configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.userContentController.add(context.coordinator, name: "bluefinYouTube")
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
@@ -470,15 +478,15 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
         <meta name="referrer" content="strict-origin-when-cross-origin">
         <style>html,body{margin:0;width:100%;height:100%}iframe{display:block;width:100%;height:100%;min-width:200px;min-height:200px;border:0}</style></head><body>
-        <iframe id="player" title="YouTube video" allow="encrypted-media; fullscreen" allowfullscreen
+        <iframe id="player" title="YouTube video" allow="autoplay; encrypted-media; fullscreen" allowfullscreen
         referrerpolicy="strict-origin-when-cross-origin"
         src="\(src)"></iframe>
         <script>
-        let player,ready=false,retired=false;
+        let player,ready=false,retired=false,startPending=true;
         const admitted=new Set([\(admittedIDs)]);
         const report=(kind,code)=>window.webkit.messageHandlers.bluefinYouTube.postMessage({kind,code});
         const deadline=setTimeout(()=>{if(!ready&&!retired)report('error',0)},15000);
-        window.bluefinPause=()=>{try{player?.pauseVideo()}catch(_){}};
+        window.bluefinPause=()=>{startPending=false;try{player?.pauseVideo()}catch(_){}};
         const retire=target=>{
           if(retired)return;
           retired=true;clearTimeout(deadline);
@@ -516,9 +524,14 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
           report('selectionChanged',0);
           return true;
         };
+        window.bluefinStart=()=>{
+          if(!ready||retired||!startPending||retireIfChanged(player,true))return;
+          startPending=false;player.playVideo();
+        };
         window.onYouTubeIframeAPIReady=()=>{if(retired)return;player=new YT.Player('player',{events:{
-          onReady:event=>{if(!retireIfChanged(event.target)){ready=true;clearTimeout(deadline);report('ready',0)}},
+          onReady:event=>{if(!retireIfChanged(event.target,true)){ready=true;clearTimeout(deadline);report('ready',0)}},
           onStateChange:event=>{retireIfChanged(event.target,event.data===1)},
+          onAutoplayBlocked:()=>{if(!retired)report('autoplayBlocked',0)},
           onError:event=>{if(!retired)report('error',event.data)}
         }})};
         </script>
@@ -546,7 +559,8 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
             guard let source = message.webView, source === model?.webView,
                   message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else { return }
             switch body["kind"] as? String {
-            case "ready": model?.status = "Use YouTube’s controls to play."
+            case "ready": model?.playerReady(source)
+            case "autoplayBlocked": model?.status = "YouTube requires another tap. Use the player’s Play button."
             case "error": model?.providerFailed(code: body["code"] as? Int ?? 0)
             case "selectionChanged": model?.providerChangedSelection()
             default: break

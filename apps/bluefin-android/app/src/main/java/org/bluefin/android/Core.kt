@@ -679,7 +679,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
 }
 
 data class LibraryItem(val id: String, val name: String, val type: String, val overview: String = "", val ticks: Long = 0, val providerLinks: List<Pair<String, String>> = emptyList(), val artworkSources: List<CatalogArtwork> = listOf(CatalogArtwork(id)), val imdbId: String? = null, val catalogIdentity: CatalogIdentity? = null) {
-    val playable get() = type in setOf("Movie", "Episode", "Audio", "TvChannel")
+    val playable get() = type in setOf("Movie", "Episode", "MusicVideo", "Audio", "TvChannel")
     val audio get() = type == "Audio"
     companion object {
         fun parse(v: JSONObject) = LibraryItem(v.getString("Id"), v.optString("Name", "Untitled"), v.optString("Type"),

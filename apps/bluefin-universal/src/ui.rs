@@ -411,9 +411,13 @@ impl Bluefin {
             }
         }
     }
-    fn open_detail(&mut self, ctx: &egui::Context, mut item: Item) {
+    fn open_item(&mut self, ctx: &egui::Context, mut item: Item, start_playback: bool) {
         if self.model.fixture {
-            self.model.detail = Some(item);
+            if start_playback {
+                self.play(item);
+            } else {
+                self.model.detail = Some(item);
+            }
             return;
         }
         let Some(session) = self.model.session.clone() else {
@@ -441,16 +445,27 @@ impl Bluefin {
                 }
             };
             let (value, ()) = futures_util::join!(fetch, signal);
-            value.map(|value| Outcome::Data("detail", value))
+            value.map(|value| {
+                Outcome::Data(
+                    if start_playback {
+                        "playSelection"
+                    } else {
+                        "detail"
+                    },
+                    value,
+                )
+            })
         });
     }
     fn catalog_item(&mut self, ui: &mut egui::Ui, item: &Item, tile: bool) {
         let width = ui.available_width();
-        let height = if tile {
-            (width * 1.35).clamp(180.0, 300.0)
-        } else {
-            100.0
+        let aspect = match item.kind.as_str() {
+            "MusicAlbum" | "MusicArtist" | "Audio" => 1.0,
+            "Movie" | "Series" | "Season" => 2.0 / 3.0,
+            _ => 16.0 / 9.0,
         };
+        let height = if tile { width / aspect + 76.0 } else { 100.0 };
+        let thumbnail_width = (100.0 * aspect).min(width * 0.4);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         if ui.is_rect_visible(rect) {
@@ -462,16 +477,20 @@ impl Bluefin {
             .rect_filled(rect, 10.0, ui.visuals().faint_bg_color);
         if let Some(texture) = self.artwork.texture(item.id, false) {
             let target = if tile {
-                rect
+                egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - 76.0))
             } else {
-                egui::Rect::from_min_size(rect.min, egui::vec2(70.0, 100.0))
+                let artwork_height = thumbnail_width / aspect;
+                egui::Rect::from_min_size(
+                    rect.min + egui::vec2(0.0, (100.0 - artwork_height) / 2.0),
+                    egui::vec2(thumbnail_width, artwork_height),
+                )
             };
             paint_art(ui, &texture, target);
         }
         let footer = if tile {
             egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 76.0), rect.max)
         } else {
-            egui::Rect::from_min_max(rect.min + egui::vec2(80.0, 0.0), rect.max)
+            egui::Rect::from_min_max(rect.min + egui::vec2(thumbnail_width + 10.0, 0.0), rect.max)
         };
         ui.painter().rect_filled(
             footer,
@@ -489,10 +508,25 @@ impl Bluefin {
             name,
             egui::Color32::from_rgb(204, 208, 211),
         );
+        let kind_label = match item.kind.as_str() {
+            "Movie" => "Movie",
+            "Series" => "TV show",
+            "Season" => "Season",
+            "Episode" => "Episode",
+            "MusicAlbum" => "Album",
+            "MusicArtist" => "Artist",
+            "Audio" => "Song",
+            "MusicVideo" => "Music video",
+            "TvChannel" => "Live TV",
+            "Program" | "LiveTvProgram" => "Programme",
+            "BoxSet" | "CollectionFolder" | "Folder" => "Collection",
+            "Playlist" => "Playlist",
+            _ => "",
+        };
         let meta = if self.model.section == Section::Guide {
-            item.channel_name.as_deref().unwrap_or(&item.kind)
+            item.channel_name.as_deref().unwrap_or(kind_label)
         } else {
-            &item.kind
+            kind_label
         };
         ui.painter().text(
             egui::pos2(footer.left() + 10.0, footer.bottom() - 17.0),
@@ -518,7 +552,14 @@ impl Bluefin {
             );
         }
         if response.clicked() {
-            self.open_detail(&ui.ctx().clone(), item.clone());
+            self.open_item(&ui.ctx().clone(), item.clone(), item.playable());
+        }
+        if item.playable()
+            && ui
+                .add_sized([width, 32.0], egui::Button::new("Details"))
+                .clicked()
+        {
+            self.open_item(&ui.ctx().clone(), item.clone(), false);
         }
     }
     fn media_grid(&mut self, ui: &mut egui::Ui, rows: &[Item]) {
@@ -602,7 +643,7 @@ impl Bluefin {
             )
             .clicked()
         {
-            self.open_detail(&ui.ctx().clone(), item.clone());
+            self.open_item(&ui.ctx().clone(), item.clone(), false);
         }
     }
     fn search_controls(&mut self, ui: &mut egui::Ui) {
@@ -1219,6 +1260,10 @@ impl Bluefin {
                 self.model.detail =
                     Some(serde_json::from_value(value).map_err(|_| "Invalid detail")?)
             }
+            "playSelection" => {
+                let item = serde_json::from_value(value).map_err(|_| "Invalid playback item")?;
+                self.play(item);
+            }
             "queue" => {
                 let q: MusicQueue = serde_json::from_value(value).map_err(|_| "Invalid queue")?;
                 self.model.replace_queue(q)?;
@@ -1298,7 +1343,7 @@ impl Bluefin {
         }
         if self.playback.is_none() {
             let Some(session) = self.model.session.clone() else {
-                self.error = "Sign in to the synthetic fixture server or your server first".into();
+                self.error = "Connect a library before playing this title".into();
                 return;
             };
             let peer = if self.peer_id.is_empty() && self.peer_address.is_empty() {
@@ -1948,7 +1993,12 @@ impl Bluefin {
         if self.public_preferences.free_tv {
             for channel in bluefin_catalog::public_live::CHANNELS {
                 ui.group(|ui| {
-                    self.public_directory.guide.station(ui, channel.id, channel.name, Some(channel.artwork_url));
+                    self.public_directory.guide.station(
+                        ui,
+                        channel.id,
+                        channel.name,
+                        Some(channel.artwork_url),
+                    );
                     ui.label(channel.description);
                     self.public_directory.guide.listings(ui, channel.id);
                     if ui.button(format!("Watch {}", channel.name)).clicked() {
@@ -2012,21 +2062,23 @@ impl Bluefin {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(16));
                 if let Some(d) = service.diagnostics() {
-                    ui.small(format!(
-                        "{}×{} · {} · {} Hz / {} ch · {} · decoder: {} · source transfer: {}",
-                        d.source_size[0],
-                        d.source_size[1],
-                        d.codec,
-                        d.audio_rate,
-                        d.audio_channels,
-                        d.render_path,
-                        if d.hwdec.is_empty() {
-                            "unreported"
-                        } else {
-                            &d.hwdec
-                        },
-                        d.source_transfer
-                    ));
+                    ui.collapsing("Playback details", |ui| {
+                        ui.small(format!(
+                            "{}×{} · {} · {} Hz / {} ch · {} · decoder: {} · source transfer: {}",
+                            d.source_size[0],
+                            d.source_size[1],
+                            d.codec,
+                            d.audio_rate,
+                            d.audio_channels,
+                            d.render_path,
+                            if d.hwdec.is_empty() {
+                                "unreported"
+                            } else {
+                                &d.hwdec
+                            },
+                            d.source_transfer
+                        ));
+                    });
                 }
                 if crate::mpv::gl_active() {
                     self.video = None;

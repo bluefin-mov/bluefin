@@ -2925,7 +2925,7 @@ async function openTestYouTube(t,...args){
 function fakeYouTube(t){
  const players=[];
  t.context.YT={Player:function(frame,options){
-  const player={frame,options,stops:0,destroys:0,pauses:0,
+  const player={frame,options,stops:0,destroys:0,pauses:0,plays:0,playVideo(){this.plays++;},
    stopVideo(){this.stops++;},destroy(){this.destroys++;},pauseVideo(){this.pauses++;}};
   players.push(player);return player;
  }};
@@ -2992,7 +2992,8 @@ test('official YouTube player stays mounted through catalog renders and never us
   assert.equal(dialog.attributes['aria-modal'],'true');assert.equal(dialog.attributes['aria-labelledby'],'bluefin-youtube-title');
   assert.equal(dialog.attributes['aria-describedby'],'bluefin-youtube-status');
   options.events.onReady({target:players[0]});
-  assert.match(dialog.textContent,/Use YouTube.*controls to play/);
+  assert.equal(players[0].plays,1);assert.match(frame.attributes.allow,/autoplay/);
+  options.events.onAutoplayBlocked();assert.match(dialog.textContent,/Press Play/);
   t.ui.render();t.ui.render();
   assert.equal(players.length,1);assert.equal(frame.removed,undefined);assert.equal(players[0].stops,0);
   assert(findElement(dialog,e=>e.tagName==='A'&&e.href===source));
@@ -3586,11 +3587,11 @@ test('first-run Home offers real public browsing and Connect without account or 
  assert(!findElement(t.root,e=>e.tagName==='FORM'&&e.getAttribute('role')==='search'));
  assert(!findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='Explore'));
  assert.match(t.root.textContent,/The Matrix.+Planet Earth/);
- assert.match(t.root.textContent,/Search ideas/);assert.match(t.root.textContent,/Starting points for a public catalog search/);
+ assert.match(t.root.textContent,/Search ideas/);assert(findElement(t.root,e=>e.getAttribute('aria-label')==='Search Movies for Arrival'));
  assert.match(t.root.textContent,/Open local music/);assert.match(t.root.textContent,/Install Bluefin/);
  assert(!/Continue Watching|Picked for You|Trending|Popular now/.test(t.root.textContent));
 });
-test('opening browser Search shows the Welcome form and working Explore cards',async()=>{
+test('opening browser Search shows the search field and working Explore cards',async()=>{
  const t=setup({apiResponse:url=>{
   if(url.pathname==='/Bluefin/Catalog/Search')return jsonReply({results:[],nextPage:null});
   if(url.hostname==='api.tvmaze.com')return jsonReply([]);
@@ -3598,7 +3599,7 @@ test('opening browser Search shows the Welcome form and working Explore cards',a
  }});
  const openSearch=()=>findElement(t.root,e=>e.id==='bluefin-navigation-search').listeners.click();
  await openSearch();
- assert.match(t.root.textContent,/Welcome to Bluefin.+Find something worth watching/);
+ assert(findElement(t.root,e=>e.tagName==='INPUT'&&e.id==='bluefin-search'));
  assert.equal(t.requests.length,0);
  const explore=findElement(t.root,e=>e.tagName==='SECTION'&&e.children.some(child=>child.tagName==='H2'&&child.textContent==='Explore'));
  assert(explore);
@@ -3622,7 +3623,7 @@ test('opening connected browser Search starts empty and keeps library refinement
  t.ui.state.query='earlier search';t.ui.render();
  await findElement(t.root,e=>e.id==='bluefin-navigation-search').listeners.click();
  assert.equal(t.ui.state.route.query,'');assert.equal(t.ui.state.route.publicCatalog,false);
- assert.match(t.root.textContent,/Welcome to Bluefin.+Explore/);
+ assert(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='Explore'));
  assert(findElement(t.root,e=>e.id==='bluefin-scope-library'));
  assert(findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent==='Filters'));
  assert(!t.requests.some(r=>new URL(r.url).searchParams.has('SearchTerm')));
@@ -4615,12 +4616,12 @@ test('hiding free channels retires their current output and prevents another sta
 });
 
 
-function freeLibraryEngine({latePlan=false,pageSize=20,pages=1,sourceOnly=false}={}){
- const sourceId='reviewed',record=(index)=>({sourceId,id:'title-'+index,title:'Reviewed title '+index,kind:'audio',creator:'Reviewed creator',description:'A supplied fixture recording.',
+function freeLibraryEngine({latePlan=false,pageSize=20,pages=1,sourceOnly=false,video=false}={}){
+ const sourceId='reviewed',record=(index)=>({sourceId,id:'title-'+index,title:'Reviewed title '+index,kind:video?'movie':'audio',creator:'Reviewed creator',description:'A supplied fixture recording.',
   sourceUrl:'https://media.test/source/'+index,license:{name:'CC0',url:'https://creativecommons.org/publicdomain/zero/1.0/',label:'CC0'},attribution:'Reviewed creator',
   allowedCountries:[],permittedActions:sourceOnly?['openSource']:['play','openSource'],hasChildren:false});
- const source={id:sourceId,title:'Reviewed music',description:'Included reviewed records',mediaTypes:['audio'],defaultEnabled:true,requiresAccount:false,eligibility:{kind:'worldwide',allowedCountries:[],eligible:true},permittedActions:['play','openSource'],supportsSearch:true};
- const plan=input=>({schema:1,sourceId,itemId:input.itemId,streamUrl:'https://media.test/'+input.itemId+'.mp3',mimeType:'audio/mpeg',item:record(Number(input.itemId.split('-')[1]))});
+ const source={id:sourceId,title:'Reviewed music',description:'Included reviewed records',mediaTypes:[video?'movie':'audio'],defaultEnabled:true,requiresAccount:false,eligibility:{kind:'worldwide',allowedCountries:[],eligible:true},permittedActions:['play','openSource'],supportsSearch:true};
+ const plan=input=>({schema:1,sourceId,itemId:input.itemId,streamUrl:'https://media.test/'+input.itemId+(video?'.mp4':'.mp3'),mimeType:video?'video/mp4':'audio/mpeg',item:record(Number(input.itemId.split('-')[1]))});
  return {record,plan,engine:{
   webFreeLibraryPrepare(raw){const input=JSON.parse(raw);
    if(input.operation==='freeLibrarySources')return JSON.stringify({response:{schema:1,sources:[source]}});
@@ -4957,13 +4958,13 @@ test('signed-out YouTube requires consent, checks anonymously, and retires on na
  t.ui.state.route={kind:'public_search'};t.ui.render();assert.equal(players[0].stops,1);assert.equal(players[0].destroys,1);
  assert(!t.requests.some(row=>/leases|\/Sessions|History|Playback/.test(new URL(row.url).pathname)));
 });
-test('public YouTube cues only the checked playlist and never a mutable playlist identifier',async()=>{
+test('public YouTube plays only the checked playlist and never a mutable playlist identifier',async()=>{
  const selected={schemaVersion:1,kind:'playlist',id:'PL0123456789ABCDEFGHIJ',startSeconds:0,watchUrl:'https://www.youtube.com/playlist?list=PL0123456789ABCDEFGHIJ'};
  const ready={schemaVersion:1,kind:'playlist',id:selected.id,availability:'ready',videos:[{videoId:'M7lc1UVf-VE',madeForKids:false},{videoId:'dQw4w9WgXcQ',madeForKids:true}],checkedAt:1,expiresAt:2};
  const t=setup({engine:async()=>publicYouTubeFixture(selected),apiResponse:url=>url.pathname.startsWith('/Bluefin/Public/YouTube/')?jsonReply(ready):undefined}),players=fakeYouTube(t);
  await t.ui.openYouTubePlayer(selected.watchUrl,'Playlist');
  const dialog=t.context.document.body.children.at(-1);await findElement(dialog,e=>e.dataset.focusKey==='youtube-consent').listeners.click();
- const player=players[0],cued=[];player.cuePlaylist=(...values)=>cued.push(values);
+ const player=players[0],cued=[];player.loadPlaylist=(...values)=>cued.push(values);
  player.options.events.onReady({target:player});
  assert.equal(cued.length,1);assert.deepEqual(Array.from(cued[0][0]),ready.videos.map(row=>row.videoId));assert.equal(cued[0][1],0);
  const embed=new URL(player.frame.src);assert.equal(embed.searchParams.has('list'),false);assert.equal(embed.searchParams.has('playlist'),false);assert.equal(embed.searchParams.get('autoplay'),'0');
@@ -5984,4 +5985,92 @@ test('a typed release year searches providers by title and preserves titles cont
  assert.equal(t.ui.state.route.combinedWindow.at(0).title,'Class of 1999');
  await t.ui.startSearch('1923',{scope:'tvShows'});assert.equal(t.ui.state.route.titleQuery,undefined);
  t.events.pagehide();
+});
+
+test('pooled search exposes progress while catalog results are still pending',async()=>{
+ const releases=[];
+ const t=setup({apiResponse:async u=>{
+  if(u.pathname==='/Bluefin/Catalog/Search'){
+   await new Promise(resolve=>releases.push(resolve));
+   return jsonReply({results:[]});
+  }
+  if(u.hostname==='www.wikidata.org')return jsonReply(u.searchParams.get('action')==='query'?{query:{search:[]}}:{search:[]});
+ }});
+ await t.ui.openSearch();
+ const pending=t.ui.startSearch('ocean',{scope:'movies'});
+ await until(()=>releases.length===1);
+ const progress=findElement(t.root,e=>e.className==='search-progress loading');
+ assert(progress,'search progress must remain visible outside collapsed source details');
+ assert.equal(progress.getAttribute('role'),'status');
+ assert.equal(progress.textContent,'Searching sources…');
+ releases.forEach(release=>release());await pending;
+ assert.equal(findElement(t.root,e=>e.className==='search-progress loading'),null);
+ t.events.pagehide();
+});
+
+test('pooled search distinguishes unavailable catalogs from a complete empty search',async()=>{
+ for(const unavailable of [true,false]){
+  const t=setup({apiResponse:u=>{
+   if(u.pathname==='/Bluefin/Catalog/Search')return unavailable?new Response('{}',{status:503}):jsonReply({results:[]});
+   if(u.hostname==='www.wikidata.org')return unavailable?new Response('{}',{status:503}):jsonReply(u.searchParams.get('action')==='query'?{query:{search:[]}}:{search:[]});
+  }});
+  await t.ui.openSearch();await t.ui.startSearch('ocean',{scope:'movies'});
+  const heading=findElement(t.root,e=>e.tagName==='H2'&&e.textContent===(unavailable?'Search could not finish':'No matching titles'));
+  assert(heading,unavailable?'a failed search must expose its incomplete result':'a successful empty search should remain distinguishable');
+  if(unavailable){
+   assert.equal(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='No matching titles'),null);
+   assert.match(t.root.textContent,/Open Search sources to retry/);
+  }
+  t.events.pagehide();
+ }
+});
+
+test('pooled public search explains its minimum query length',async()=>{
+ for(const scope of ['movies','publicTv']){
+  const t=setup();await t.ui.openSearch();await t.ui.startSearch('x',{scope});
+  assert(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='Keep typing to search'));
+  assert.match(t.root.textContent,/at least two characters/);
+  assert.equal(findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='No matching titles'),null);
+  assert.equal(t.requests.some(request=>new URL(request.url).pathname==='/Bluefin/Catalog/Search'),false);
+  t.events.pagehide();
+ }
+});
+
+test('pooled search keeps an opened work source list expanded as another catalog finishes',async()=>{
+ let release;
+ const t=setupLegacy({apiResponse:async u=>{
+  if(u.pathname==='/Bluefin/Catalog/Search')return jsonReply({results:u.searchParams.get('kind')==='series'?[{id:{kind:'tmdbSeries',value:4670},title:'Stella',year:2005}]:[]});
+  if(u.pathname==='/Bluefin/Web/Discovery/Search')return jsonReply({results:[{id:'77777777777747778777777777777777',tmdbId:4670,title:'Stella',kind:'series',year:'2005',availability:'requested'}]});
+  if(u.searchParams.has('SearchTerm'))return jsonReply({Items:[],TotalRecordCount:0});
+  if(u.hostname==='api.tvmaze.com')return jsonReply([]);
+  if(u.hostname==='www.wikidata.org'){
+   await new Promise(resolve=>release=resolve);
+   return jsonReply({search:[]});
+  }
+ }});
+ await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ const pending=t.ui.startSearch('Stella',{scope:'tvShows'});
+ const sourceList=()=>findElement(t.root,e=>e.tagName==='DETAILS'&&e.children[0]?.textContent==='2 sources');
+ await until(()=>release&&sourceList());
+ const before=sourceList();before.open=true;before.ontoggle();
+ release();await pending;
+ const after=sourceList();assert(after);assert.notEqual(after,before);
+ assert.equal(after.open,true,'late source completion must preserve the expanded source choices');
+ after.open=false;after.ontoggle();t.ui.render();assert.equal(sourceList().open,false);
+ t.events.pagehide();
+});
+
+test('free video artwork starts playback once and its Details control stays independent',async()=>{
+ const fixture=freeLibraryEngine({video:true}),t=setup({engine:async()=>fixture.engine});
+ await t.ui.freeLibraries.refresh();t.ui.render();
+ const primary=findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0');
+ const details=findElement(t.root,e=>e.getAttribute('aria-label')==='Details for Reviewed title 0');
+ assert(primary);assert(details);
+ await details.listeners.click();
+ assert.equal(t.ui.state.route.kind,'free_detail');assert.equal(t.ui.state.player,null);
+ await t.ui.freeBack();t.ui.render();
+ await findElement(t.root,e=>e.dataset.focusKey==='free|reviewed|title-0').listeners.click();
+ assert.equal(t.ui.state.player.item.Name,'Reviewed title 0');assert.equal(t.video.playCalls,1);
+ assert.equal(t.video.src,'https://media.test/title-0.mp4');
+ await t.ui.stopPlayback();
 });
