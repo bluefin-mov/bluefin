@@ -6161,16 +6161,21 @@ test('a pending free video selection shows its status and stays cancelled after 
  assert.equal(t.ui.state.player,null);assert.equal(t.video.src,'');
 });
 
+test('library heroes show the year once and episode details identify the episode',()=>{
+ const t=setup();
+ const item={...t.item,Type:'Movie',ProductionYear:2024,RunTimeTicks:600000000};
+ const hero=t.ui.featureView(item),copy=findElement(hero,e=>e.className==='hero-copy');
+ assert.deepEqual(copy.children.filter(node=>node.className==='hero-meta').map(node=>node.textContent),['2024 · 1 min']);
+ const episode=t.ui.poster({...item,Type:'Episode',SeriesName:'Tidal Almanac',Name:'Night Soundings',ParentIndexNumber:1,IndexNumber:2});
+ assert.equal(episode.children[1].getAttribute('aria-label'),'Details for Tidal Almanac, S1 E2 · Night Soundings');
+});
+
 for(const kind of ['Video','Trailer'])test(kind+' artwork and hero start the supported video lease directly',async()=>{
  const t=setupLegacy();await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
  const item={...t.item,Type:kind,Name:'Selected '+kind,RunTimeTicks:600000000,UserData:{PlaybackPositionTicks:120000000}};
  assert(t.ui.isLibraryVideo(item));
  assert.equal(t.ui.isLibraryVideo({...item,IsFolder:true}),false);
  assert.equal(t.ui.isLibraryVideo({...item,Type:'LiveTvChannel'}),false);
- const yearHero=t.ui.featureView({...item,Type:'Movie',ProductionYear:2024});
- assert.deepEqual(yearHero.children[0].children.filter(node=>node.className==='hero-meta').map(node=>node.textContent),['2024 · 1 min']);
- const episode=t.ui.poster({...item,Type:'Episode',SeriesName:'Tidal Almanac',Name:'Night Soundings',ParentIndexNumber:1,IndexNumber:2});
- assert.equal(episode.children[1].getAttribute('aria-label'),'Details for Tidal Almanac, S1 E2 · Night Soundings');
  const hero=t.ui.featureView(item),primary=findElement(hero,e=>e.tagName==='BUTTON'&&e.className.split(' ').includes('primary'));
  assert(primary);assert.match(primary.textContent,/Resume/);
  const card=t.ui.poster(item),artwork=card.children[0],details=card.children[1];
