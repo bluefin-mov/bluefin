@@ -369,7 +369,7 @@ svg{stroke-width:1.9}
 .section-heading h2{margin:0}
 .shelf{margin:36px -24px 0}
 .shelf h2{padding:0}
-.shelf-track{gap:18px;padding:0 24px 12px;scroll-snap-type:x proximity;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.shelf-track{gap:18px;padding:0 var(--shelf-gutter,24px) 12px;scroll-padding-inline:var(--shelf-gutter,24px);scroll-snap-type:x proximity;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
 .poster{display:block;width:154px;min-width:154px;border:0;border-radius:0;padding:0;background:transparent!important;color:var(--text);text-align:left;overflow:visible;scroll-snap-align:start}
 .poster .artwork{position:relative;aspect-ratio:2/3;border:0;border-radius:12px;background-color:var(--secondary);box-shadow:0 4px 12px rgba(6,23,39,.1)}
 .poster.landscape{width:290px;min-width:290px}
@@ -516,7 +516,7 @@ svg{stroke-width:1.9}
 .sing-status{font-size:0.76471rem;margin:4px 0;color:var(--muted)}
 @media(min-width:600px){
  .app-main{padding-left:36px;padding-right:36px}
- .shelf{margin-left:-36px;margin-right:-36px}.section-heading{padding-inline:36px}.shelf-track{padding-inline:36px}
+ .shelf{margin-left:-36px;margin-right:-36px}.section-heading{padding-inline:36px}.shelf-track{--shelf-gutter:36px}
  .search-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
  .browse-tile{min-height:150px}
  .album-header{grid-template-columns:minmax(200px,300px) minmax(0,1fr);gap:34px}.album-heading{text-align:left}
@@ -531,7 +531,7 @@ svg{stroke-width:1.9}
  .rail-search button svg,.tabbar>button svg{width:23px;height:23px}
  .signed-in .app-main{margin-left:var(--rail-width);max-width:calc(100% - var(--rail-width));width:calc(100% - var(--rail-width));padding:38px 44px 100px}
  .page-header{margin-bottom:30px}.page-header h1{font-size:2.47059rem}
- .shelf{margin-inline:-44px}.section-heading,.shelf-track{padding-inline:44px}
+ .shelf{margin-inline:-44px}.section-heading{padding-inline:44px}.shelf-track{--shelf-gutter:44px}
  .hero{min-height:520px;padding:44px;border-radius:24px}
  .hero-overview{font-size:1rem}
  .poster.landscape{width:320px;min-width:320px}.poster.album{width:200px;min-width:200px}
@@ -570,7 +570,7 @@ svg{stroke-width:1.9}
 @media(max-width:380px){
  .app-main{padding-inline:18px}.page-header h1{font-size:2rem}.utility-actions{gap:5px}
  .tabbar{right:12px}.rail-search{display:none}.tabbar>button{font-size:0.58824rem}
- .shelf{margin-inline:-18px}.section-heading,.shelf-track{padding-inline:18px}
+ .shelf{margin-inline:-18px}.section-heading{padding-inline:18px}.shelf-track{--shelf-gutter:18px}
  .music-browse .library-link{font-size:1.29412rem;gap:18px}
  .hero{min-height:400px;padding:24px}.hero h2{font-size:2.11765rem}
  .now-playing-sheet{padding-inline:22px}.player-options{gap:8px}
