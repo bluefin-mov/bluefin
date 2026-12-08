@@ -6057,10 +6057,12 @@ test('pooled search keeps an opened work source list expanded as another catalog
   if(u.searchParams.has('SearchTerm'))return jsonReply({Items:[],TotalRecordCount:0});
   if(u.hostname==='api.tvmaze.com')return jsonReply([]);
   if(u.hostname==='www.wikidata.org'){
+   if(u.searchParams.get('action')==='query')return jsonReply({query:{search:[]}});
    await new Promise(resolve=>release=resolve);
    return jsonReply({search:[]});
   }
  }});
+ try{
  await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
  const pending=t.ui.startSearch('Stella',{scope:'tvShows'});
  const sourceList=()=>findElement(t.root,e=>e.tagName==='DETAILS'&&e.children[0]?.textContent==='2 sources');
@@ -6070,7 +6072,7 @@ test('pooled search keeps an opened work source list expanded as another catalog
  const after=sourceList();assert(after);assert.notEqual(after,before);
  assert.equal(after.open,true,'late source completion must preserve the expanded source choices');
  after.open=false;after.ontoggle();t.ui.render();assert.equal(sourceList().open,false);
- t.events.pagehide();
+ }finally{release?.();t.events.pagehide();}
 });
 
 test('public Home features eligible video artwork with independent Play and Details actions',async()=>{
