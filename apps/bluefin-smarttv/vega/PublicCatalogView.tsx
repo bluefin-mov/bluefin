@@ -215,8 +215,7 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
         {valid&&!!problem&&control('Retry YouTube page',()=>void action(()=>loadYouTube(route,youtube.next(route.window)||route.window.known[0])))}
       </View>}/>;
   }
-  async function openItem(item:any,primary=false){
-    if(primary)return selectPublicItem(client,item,play,value=>openItem(value));
+  async function openDetails(item:any){
     if(!client.visible(item))throw Error('This title is no longer available.');
     remember();request.current?.abort();++serial.current;setRoute({kind:'detail',item});setProblem('');
   }
@@ -293,7 +292,7 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
   }
   function itemCard(item:any){
     return <View key={item.sourceId+'/'+item.id}><Pressable accessibilityRole="button" accessibilityLabel={item.title}
-      onFocus={()=>setFocused(item.sourceId+'/'+item.id)} onPress={()=>void action(()=>openItem(item,true))}
+      onFocus={()=>setFocused(item.sourceId+'/'+item.id)} onPress={()=>void action(()=>selectPublicItem(client,item,play,openDetails))}
       style={{flexDirection:'row',padding:14,marginVertical:6,borderWidth:2,borderRadius:12,borderColor:focused===item.sourceId+'/'+item.id?palette.accent:palette.line,backgroundColor:palette.panel}}>
       {item.artwork?.url&&<Image source={{uri:item.artwork.url}} resizeMode="cover" style={{width:television?140:90,height:television?100:90,marginRight:16,borderRadius:8}}/>}
       <View style={{flex:1}}><Text style={{color:palette.text,fontSize:television?25:21,fontWeight:'600'}}>{item.title}</Text>
@@ -301,7 +300,7 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
         <Text numberOfLines={2} style={{color:palette.muted,fontSize:16}}>{item.license?.label||item.license?.name}</Text>
       </View>
     </Pressable>
-      {publicVideoOnSelection(item)&&control('Details for '+item.title,()=>void action(()=>openItem(item)))}
+      {publicVideoOnSelection(item)&&control('Details for '+item.title,()=>void action(()=>openDetails(item)))}
     </View>;
   }
   async function refreshSports(signal:AbortSignal){
