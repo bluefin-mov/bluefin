@@ -707,6 +707,9 @@ svg{stroke-width:1.9}
 .virtual-cell .poster small{color:var(--muted)}
 .virtual-cell .search-poster{height:100%;overflow:hidden}
 .virtual-cell .public-title{height:100%;overflow:hidden}
+.virtual-cell>.search-poster{overflow:auto}
+.virtual-cell .search-poster>.public-title,.virtual-cell .search-poster>.search-poster{height:auto;overflow:visible}
+.virtual-cell .search-poster>details>summary{min-height:44px;padding-block:8px;cursor:pointer}
 .virtual-cell .public-title strong,.virtual-cell .public-title small{-webkit-line-clamp:2;display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden}
 .virtual-cell .list-row{height:100%;border-bottom:1px solid var(--line)}
 .virtual-cell .list-row strong,.virtual-cell .list-row small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
