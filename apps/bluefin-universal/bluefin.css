@@ -946,6 +946,7 @@ svg{stroke-width:1.9}
  .public-header .utility-actions .connect-button{min-width:44px;width:44px;height:44px;padding:8px;border-radius:50%}
  .public-header .utility-actions .connect-button>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
  .public-browse .public-heading{flex:none}
+ .public-browse .public-heading h1{font-size:clamp(1.625rem,8.45vw,1.88235rem)}
  .public-browse .public-header .utility-actions{min-width:0}
  .search-landing .public-header{flex-wrap:wrap}
  .search-landing .public-heading{flex:none}
