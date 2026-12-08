@@ -1953,6 +1953,7 @@ impl Bluefin {
         let scope = match self.model.section {
             Section::Music => "music",
             Section::Movies => "movies",
+            Section::Shows => "shows",
             Section::Search => "search",
             _ => "all",
         };
@@ -2360,9 +2361,9 @@ impl eframe::App for Bluefin {
                     if self.search_field(ui) { self.run_search(ctx, true); }
                     self.free_libraries_ui(ui);
                 }
-                if !personal_home_first && matches!(self.model.section,Section::Home|Section::Movies|Section::Music|Section::Collections|Section::Account) {self.free_libraries_ui(ui);}
+                if !personal_home_first && matches!(self.model.section,Section::Home|Section::Movies|Section::Shows|Section::Music|Section::Collections|Section::Account) {self.free_libraries_ui(ui);}
                 if self.model.session.is_none() && self.model.section!=Section::Account {
-                    if matches!(self.model.section,Section::Shows|Section::Queue|Section::Discovery) {ui.label("Connect your own library in Account to browse this collection.");}
+                    if matches!(self.model.section,Section::Queue|Section::Discovery) {ui.label("Connect your own library in Account to browse this collection.");}
                     if !self.error.is_empty(){ui.label(&self.error);}
                     return;
                 }
@@ -2588,6 +2589,26 @@ mod layout_tests {
         }
         result
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guest_shows_lists_an_enabled_episode_source() {
+        let ctx = egui::Context::default();
+        let mut app = Bluefin::default();
+        app.model.section = Section::Shows;
+        app.public_preferences.enabled = true;
+        app.public_preferences.country = "US".into();
+        app.public_preferences.sources.insert("dvids".into(), true);
+        let _ = frame(&mut app, &ctx, 900.0, vec![]);
+        let output = frame(&mut app, &ctx, 900.0, vec![]);
+        let visible = labels(&output);
+        assert!(
+            visible
+                .iter()
+                .any(|(s, _)| s == "DVIDS public-service media")
+        );
+        assert!(!visible.iter().any(|(s, _)| s == "Blender open movies"));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn guest_search_shows_a_field_and_matches_a_bundled_film() {

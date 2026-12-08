@@ -23,6 +23,14 @@ fn video_on_selection(value: &Value) -> bool {
             "movie" | "episode" | "musicVideo" | "tvChannel"
         )
 }
+fn matches_section(scope: &str, kind: &str) -> bool {
+    match scope {
+        "movies" => kind == "movie",
+        "shows" => matches!(kind, "series" | "episode"),
+        "music" => matches!(kind, "audio" | "audiobook" | "musicVideo"),
+        _ => true,
+    }
+}
 fn complete_book(value: &Value) -> bool {
     text(value, "kind") == "book" && value["hasChildren"] == false && action(value, "read")
 }
@@ -711,15 +719,12 @@ impl Libraries {
             {
                 continue;
             }
-            let media = source["mediaTypes"].as_array().cloned().unwrap_or_default();
-            if scope == "music"
-                && !media
-                    .iter()
-                    .any(|v| matches!(v.as_str(), Some("audio" | "audiobook" | "book")))
+            let kinds = source["mediaTypes"].as_array().into_iter().flatten();
+            if scope != "all"
+                && !kinds
+                    .filter_map(Value::as_str)
+                    .any(|kind| matches_section(scope, kind))
             {
-                continue;
-            }
-            if scope == "movies" && !media.iter().any(|v| v == "movie") {
                 continue;
             }
             ui.add_space(14.0);
@@ -747,7 +752,8 @@ impl Libraries {
                 return;
             }
             for item in self.seeds.get(&id).cloned().unwrap_or_default() {
-                if !self.allowed(preferences, &item) {
+                if !matches_section(scope, text(&item, "kind")) || !self.allowed(preferences, &item)
+                {
                     continue;
                 }
                 ui.horizontal_wrapped(|ui| {
