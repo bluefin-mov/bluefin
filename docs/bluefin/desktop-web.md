@@ -15,7 +15,7 @@ cargo +1.99.1 build --locked --bin bluefin-universal
 # Default: embedded OpenGL video. Explicit software-video/WGPU compatibility path:
 "$CARGO_TARGET_DIR/debug/bluefin-universal" --wgpu
 cargo +1.99.1 build --locked --lib --no-default-features --features ui --target wasm32-unknown-unknown
-wasm-bindgen --target web --out-name bluefin_universal --out-dir dist "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/bluefin_universal.wasm"
+wasm-bindgen --target web --out-dir dist "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/bluefin_universal.wasm"
 cp index.html media-worker.js dist/
 cp -R vendor dist/
 ```
