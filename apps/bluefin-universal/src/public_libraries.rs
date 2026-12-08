@@ -13,6 +13,14 @@ fn action(value: &Value, name: &str) -> bool {
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v == name))
 }
+fn video_on_selection(value: &Value) -> bool {
+    value["hasChildren"] == false
+        && action(value, "play")
+        && matches!(
+            text(value, "kind"),
+            "movie" | "episode" | "musicVideo" | "tvChannel"
+        )
+}
 fn complete_book(value: &Value) -> bool {
     text(value, "kind") == "book" && value["hasChildren"] == false && action(value, "read")
 }
@@ -220,6 +228,21 @@ impl Libraries {
         self.audio = None;
         self.link = None;
         self.reader = None;
+    }
+    pub(crate) fn activate(&mut self, ctx: &egui::Context, preferences: &Preferences, item: Value) {
+        self.cancel();
+        self.error.clear();
+        if video_on_selection(&item) {
+            self.selected = None;
+            self.resolve(ctx, preferences, item, "play");
+        } else {
+            self.selected = Some(item);
+        }
+    }
+    pub(crate) fn select_details(&mut self, item: Value) {
+        self.cancel();
+        self.error.clear();
+        self.selected = Some(item);
     }
     pub fn leave_page(&mut self) {
         self.cancel();
@@ -710,13 +733,22 @@ impl Libraries {
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(text(&item, "title")).clicked() {
-                        self.selected = Some(item.clone());
+                        self.activate(&ui.ctx().clone(), preferences, item.clone());
+                    }
+                    if ui.button("Details").clicked() {
+                        self.select_details(item.clone());
                     }
                     ui.small(text(&item, "creator"));
                     ui.small(text(&item["license"], "label"));
                 });
             }
         }
+    }
+    fn search_request(&self) -> BrowseRequest {
+        let mut request = self.window.as_ref().unwrap().request.clone();
+        request.query = self.query.trim().to_owned();
+        request.cursor = None;
+        request
     }
     fn browse(&mut self, ui: &mut egui::Ui, preferences: &Preferences) {
         if ui.button("Back").clicked() {
@@ -741,15 +773,14 @@ impl Libraries {
             .any(|s| text(s, "id") == source && s["supportsSearch"] == true);
         if searchable {
             ui.horizontal(|ui| {
-                ui.add(
+                let response = ui.add(
                     egui::TextEdit::singleline(&mut self.query)
                         .hint_text("Search this source")
                         .char_limit(200),
                 );
-                if ui.button("Search").clicked() {
-                    let mut request = self.window.as_ref().unwrap().request.clone();
-                    request.query = self.query.trim().to_owned();
-                    request.cursor = None;
+                let submit = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Search").clicked() || submit {
+                    let request = self.search_request();
                     self.open(&ui.ctx().clone(), preferences, request);
                 }
             });
@@ -779,9 +810,14 @@ impl Libraries {
                             continue;
                         }
                         ui.vertical(|ui| {
-                            if ui.button(text(&item, "title")).clicked() {
-                                select = Some(item.clone());
-                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button(text(&item, "title")).clicked() {
+                                    select = Some((item.clone(), false));
+                                }
+                                if ui.button("Details").clicked() {
+                                    select = Some((item.clone(), true));
+                                }
+                            });
                             ui.small(text(&item, "creator"));
                         });
                     } else {
@@ -792,9 +828,12 @@ impl Libraries {
                     }
                 }
             });
-        if let Some(item) = select {
-            self.cancel();
-            self.selected = Some(item);
+        if let Some((item, details)) = select {
+            if details {
+                self.select_details(item);
+            } else {
+                self.activate(&ui.ctx().clone(), preferences, item);
+            }
         } else if self.error.is_empty()
             && let Some(start) = missing
         {
@@ -1045,6 +1084,121 @@ mod tests {
     }
     fn page(start: usize, count: usize, more: bool) -> Value {
         json!({"schema":1,"sourceId":"blender","items":(start..start+count).map(|i|json!({"sourceId":"blender","id":format!("item-{i}")})).collect::<Vec<_>>(),"nextCursor":more.then(||format!("cursor-{}",start+count))})
+    }
+    #[test]
+    fn public_card_starts_only_permitted_leaf_videos() {
+        for kind in ["movie", "episode", "musicVideo", "tvChannel"] {
+            let mut item = json!({"kind":kind,"hasChildren":false,"permittedActions":["play"]});
+            assert!(video_on_selection(&item), "{kind}");
+            item["hasChildren"] = true.into();
+            assert!(!video_on_selection(&item), "container {kind}");
+            item["hasChildren"] = false.into();
+            item["permittedActions"] = json!(["download"]);
+            assert!(!video_on_selection(&item), "not permitted {kind}");
+        }
+        for kind in [
+            "audio",
+            "audiobook",
+            "book",
+            "image",
+            "series",
+            "video",
+            "trailer",
+            "LiveTvChannel",
+            "",
+        ] {
+            assert!(
+                !video_on_selection(
+                    &json!({"kind":kind,"hasChildren":false,"permittedActions":["play"]})
+                ),
+                "{kind}"
+            );
+        }
+        assert!(!video_on_selection(
+            &json!({"kind":"movie","permittedActions":["play"]})
+        ));
+    }
+    #[test]
+    fn public_card_activation_rechecks_current_access_and_cancels_pending_plan() {
+        let mut libraries = Libraries::default();
+        let prefs = Preferences::default();
+        libraries.refresh(&prefs).unwrap();
+        let item = libraries.seeds["blender"][0].clone();
+        assert!(video_on_selection(&item));
+        let ctx = egui::Context::default();
+        for block in 0..4 {
+            let mut blocked = prefs.clone();
+            let mut candidate = item.clone();
+            match block {
+                0 => blocked.enabled = false,
+                1 => {
+                    blocked.sources.insert("blender".into(), false);
+                }
+                2 => {
+                    blocked
+                        .removed
+                        .insert(format!("blender|{}", text(&item, "id")));
+                }
+                _ => {
+                    candidate["allowedCountries"] = json!(["ZZ"]);
+                    blocked.country = "US".into();
+                }
+            }
+            let generation = libraries.generation;
+            libraries.activate(&ctx, &blocked, candidate);
+            assert!(libraries.generation != generation);
+            assert!(libraries.pending.is_none());
+            assert!(libraries.selected.is_none());
+            assert!(libraries.take_play().is_none());
+            assert!(!libraries.error.is_empty());
+        }
+        let generation = libraries.generation;
+        let owner = libraries.owner;
+        let selection = Selection {
+            source_id: "blender".into(),
+            item_id: text(&item, "id").into(),
+            owner,
+            item: item.clone(),
+        };
+        let plan = json!({"schema":1,"sourceId":"blender","itemId":selection.item_id,"item":item,"streamUrl":"https://media.example.org/movie.mp4"});
+        let (pending, _) = AbortHandle::new_pair();
+        libraries.pending = Some(pending.clone());
+        libraries.select_details(selection.item.clone());
+        assert!(pending.is_aborted());
+        libraries
+            .tx
+            .send((
+                owner,
+                generation,
+                Ok(Reply::Plan(selection, "play".into(), plan)),
+            ))
+            .unwrap();
+        libraries.poll(&prefs);
+        assert!(libraries.selected.is_some());
+        assert!(libraries.take_play().is_none());
+        let container = json!({"kind":"movie","hasChildren":true,"permittedActions":["play"]});
+        libraries.activate(&ctx, &prefs, container.clone());
+        assert_eq!(libraries.selected.as_ref(), Some(&container));
+        libraries.leave_page();
+        assert!(libraries.selected.is_none());
+        assert!(libraries.pending.is_none());
+    }
+    #[test]
+    fn source_search_submits_trimmed_query_from_first_page() {
+        let mut libraries = Libraries::default();
+        let mut old = request();
+        old.parent = Some("collection".into());
+        old.cursor = Some("old-page".into());
+        old.query = "old query".into();
+        libraries.window = Some(Window::new(old));
+        libraries.query = "  new title  ".into();
+        let next = libraries.search_request();
+        assert_eq!(next.source, "blender");
+        assert_eq!(next.parent.as_deref(), Some("collection"));
+        assert_eq!(next.cursor, None);
+        assert_eq!(next.query, "new title");
+        libraries.query.clear();
+        assert!(libraries.search_request().query.is_empty());
     }
     #[test]
     fn variable_pages_evict_and_reload_by_exact_cursor() {
