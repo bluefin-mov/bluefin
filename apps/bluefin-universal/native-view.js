@@ -89,6 +89,10 @@ function freeArtwork(element,item){
 function playableFreeVideo(item){
  return !item.hasChildren&&['movie','video','episode','musicVideo'].includes(item.kind)&&item.permittedActions?.includes('play');
 }
+function startingFreeVideo(item){
+ const selection=freeQueuePreparation;
+ return !!selection?.video&&selection.route===state.route&&selection.video.sourceId===item.sourceId&&selection.video.id===item.id;
+}
 function videoTile(primary,title,details){
  const tile=node('div',undefined,'video-tile');
  const info=button('',details,'video-details','info');
@@ -100,12 +104,13 @@ function videoTile(primary,title,details){
 }
 function freeCard(item){
  const details=()=>openFreeItem(item.sourceId,item.id,item);
- const playable=playableFreeVideo(item);
+ const playable=playableFreeVideo(item),starting=playable&&startingFreeVideo(item);
  const card=freeAction('',playable?()=>playFreeSelection(item):details,'poster free-poster'+(['audio','audiobook','radio'].includes(item.kind)?' album':''));
  const art=node('div',undefined,'artwork'+(['audio','audiobook','radio'].includes(item.kind)?' square':' landscape'));
  art.append(icon(['audio','audiobook','radio'].includes(item.kind)?'music':'movies'));freeArtwork(art,item);
- const copy=node('span',undefined,'poster-copy');copy.append(node('strong',item.title),node('small',item.creator||item.sourceId),node('small',item.license?.name||'','free-license'));
- card.dataset.focusKey='free|'+item.sourceId+'|'+item.id;card.setAttribute('aria-label',[playable?'Play '+item.title:item.title,item.creator,item.license?.name].filter(Boolean).join(', '));card.append(art,copy);
+ const copy=node('span',undefined,'poster-copy');copy.append(node('strong',item.title),node('small',starting?'Starting video…':item.creator||item.sourceId),node('small',item.license?.name||'','free-license'));
+ if(starting)card.setAttribute('aria-busy','true');
+ card.dataset.focusKey='free|'+item.sourceId+'|'+item.id;card.setAttribute('aria-label',[starting?'Starting '+item.title:playable?'Play '+item.title:item.title,item.creator,item.license?.name].filter(Boolean).join(', '));card.append(art,copy);
  return playable?videoTile(card,item.title,()=>freeTask(details)):card;
 }
 function appendFreeShelves(main,scope='Home'){
@@ -128,9 +133,11 @@ function appendFreeShelves(main,scope='Home'){
   freeArtwork(hero,featured);
   copy.append(node('h2',featured.title));
   if(featured.creator)copy.append(node('p',featured.creator,'hero-meta'));
-  const play=freeAction('Play',()=>playFreeSelection(featured),'primary','play');
+  const starting=startingFreeVideo(featured);
+  const play=freeAction(starting?'Starting video…':'Play',()=>playFreeSelection(featured),'primary','play');
+  if(starting)play.setAttribute('aria-busy','true');
   play.dataset.focusKey='featured-play|'+featured.sourceId+'|'+featured.id;
-  play.setAttribute('aria-label','Play '+featured.title);
+  play.setAttribute('aria-label',(starting?'Starting ':'Play ')+featured.title);
   const details=freeAction('Details',()=>openFreeItem(featured.sourceId,featured.id,featured),'hero-secondary','info');
   details.dataset.focusKey='featured-details|'+featured.sourceId+'|'+featured.id;
   details.setAttribute('aria-label','Details for '+featured.title);
@@ -460,7 +467,11 @@ function freeBrowseView(){
     if(loading)actions.append(action('Cancel loading',()=>freeQueuePreparation?.controller.abort(),'plain'));
    }
    if(item.hasChildren)actions.append(freeAction(item.kind==='audiobook'?'Browse chapters':'Browse collection',()=>openFreeSource(item.sourceId,{...(freeLibraries.descriptor(item.sourceId)?{initialCursor:item.catalogCursor}:{parentItemId:item.id}),title:item.title}),'primary','library'));
-  else if(item.permittedActions?.includes('play'))actions.append(freeAction('Play',()=>playFreeSelection(item),'primary','play'));
+  else if(item.permittedActions?.includes('play')){
+   const starting=startingFreeVideo(item),play=freeAction(starting?'Starting video…':'Play',()=>playFreeSelection(item),'primary','play');
+   if(starting)play.setAttribute('aria-busy','true');
+   actions.append(play);
+  }
   if(item.permittedActions?.includes('read')||item.kind==='image'&&item.permittedActions?.includes('download')){
    const reading=freeBookRead?.route===route&&freeBookRead.item.id===item.id;
    if(reading&&freeBookRead.loading){const loading=button('Loading complete resource…',()=>{},'primary');loading.disabled=true;actions.append(loading,action('Cancel loading',()=>{retireFreeBook();render();},'plain'));}
@@ -486,12 +497,15 @@ function freeBrowseView(){
  if(route.loading)main.append(node('p','Loading library…','loading'));main.append(status());return main;
 }
 async function playFreeSelection(item){
+ if(startingFreeVideo(item))return;
  prepareMediaGesture();
  ++freePlaybackAttempt;
  if(!freeLibraries?.allowedItem(item))throw Error('This title is no longer available.');
  freeQueuePreparation?.controller.abort();
  const entry={controller:new AbortController(),route:state.route,epoch:state.epoch,session:state.session,revision:freeLibraries.snapshot().revision};
+ entry.video=playableFreeVideo(item)?item:null;
  freeQueuePreparation=entry;requestControllers.add(entry.controller);
+ if(entry.video)render();
  const current=()=>{if(pageRetired||entry.controller.signal.aborted||entry.route!==state.route||entry.epoch!==state.epoch||entry.session!==state.session||
   entry.revision!==freeLibraries.snapshot().revision||!freeLibraries.allowedItem(item))throw aborted();};
  try{
@@ -507,21 +521,26 @@ async function playFreeSelection(item){
   }
   const index=item.hasChildren?0:entries.findIndex(row=>row.id===item.id);
   if(index<0)throw Error('This chapter is no longer in the current audiobook.');
-  current();if(freeQueuePreparation===entry)freeQueuePreparation=null;
-  const queue=entries.map(freeMediaItem);return await playFree(queue[index],queue,index);
+  current();if(!entry.video&&freeQueuePreparation===entry)freeQueuePreparation=null;
+  const queue=entries.map(freeMediaItem);return await playFree(queue[index],queue,index,entry.video?entry:null);
  }finally{
   if(freeQueuePreparation===entry)freeQueuePreparation=null;requestControllers.delete(entry.controller);entry.controller.abort();
  }
 }
-async function playFree(item,queue=[item],index=0){
+async function playFree(item,queue=[item],index=0,selectionOwner=null){
  if(!queue.length||queue.length>512||!queue.every(row=>row?.FreeLibrary===true&&row.FreeSource===item.FreeSource)||!Number.isInteger(index)||index<0||index>=queue.length)throw Error('Choose a title from this free library.');
  const epoch=state.epoch,session=state.session,stamp=freeLibraries.snapshot().revision,attempt=++freePlaybackAttempt;
  let generation=playbackGeneration,admitted;
- const current=()=>{assertLive(epoch,session);if(attempt!==freePlaybackAttempt||generation!==playbackGeneration||stamp!==freeLibraries.snapshot().revision)throw aborted();};
- const controller=new AbortController();requestControllers.add(controller);
+ const controller=selectionOwner?.controller??new AbortController();requestControllers.add(controller);
+ const current=()=>{
+  assertLive(epoch,session);
+  if(controller.signal.aborted||(selectionOwner&&selectionOwner.route!==state.route)||attempt!==freePlaybackAttempt||
+   generation!==playbackGeneration||stamp!==freeLibraries.snapshot().revision)throw aborted();
+ };
  try{
   current();const plan=await freeLibraries.plan(item.FreeSource,item.FreeItem,'play',controller.signal,item.FreeCatalogCursor);current();
   const selection=window.BluefinFreeLibraries.mediaURL(plan.streamUrl);if(!selection)throw Error('Invalid public playback destination.');
+  if(selectionOwner&&freeQueuePreparation===selectionOwner)freeQueuePreparation=null;
   if(watchRoom){await leaveWatchRoom();generation=playbackGeneration;current();}
   await beginExternalPlayback('bluefin');current();
   const stopping=stopPlayback();generation=playbackGeneration;await stopping;current();
