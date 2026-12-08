@@ -1017,6 +1017,11 @@ test('public TV search defaults to enabled sources and keeps results during a fa
   }})});
  t.ui.publicClient().setCountry('US');await t.ui.show('search');
  const form=t.content.querySelector('form'),input=form.querySelector('input'),select=form.querySelector('select');
+ select.focus();let prevented=false;
+ select.onkeydown({key:'ArrowDown',preventDefault(){prevented=true;}});
+ assert.equal(prevented,false);assert.equal(t.document.activeElement,select);
+ select.onkeydown({key:'Unidentified',keyCode:39,preventDefault(){prevented=true;},stopPropagation(){}});
+ assert.equal(prevented,true);assert.equal(t.document.activeElement,input);
  assert.equal(select.value,'');assert.match(select.textContent,/All enabled sources/);input.value='Carefree';
  const work=form.onsubmit({preventDefault(){}});await until(()=>finish&&t.content.textContent.includes('Carefree'));
  assert(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='carefree'));

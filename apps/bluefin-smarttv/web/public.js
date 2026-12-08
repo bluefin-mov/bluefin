@@ -661,7 +661,13 @@
       input.type='search';input.maxLength=256;input.placeholder='Find media across enabled sources';input.setAttribute('aria-label','Search free libraries');input.value=state.query||'';
       var all=element('option','All enabled sources');all.value='';select.appendChild(all);
       sources.forEach(function(source){var option=element('option',source.title);option.value=source.id;select.appendChild(option);});
-      select.value=state.sourceId||'';select.setAttribute('aria-label','Search source');form.appendChild(select);form.appendChild(input);
+      select.value=state.sourceId||'';select.setAttribute('aria-label','Search source');
+      select.onkeydown=function(event){
+        if(event.key!=='ArrowRight'&&event.keyCode!==39)return;
+        if(window.CSS&&window.CSS.supports&&window.CSS.supports('selector(select:open)')&&select.matches(':open'))return;
+        event.preventDefault();event.stopPropagation();input.focus();
+      };
+      form.appendChild(select);form.appendChild(input);
       var go=element('button','Search');go.type='submit';form.appendChild(go);
       form.onsubmit=function(event){event.preventDefault();return run(function(){
         return enter({kind:'search',query:input.value.trim(),sourceId:select.value||'',results:null},null,false);
