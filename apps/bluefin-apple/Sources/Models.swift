@@ -118,7 +118,7 @@ struct MediaItem: Codable, Identifiable, Hashable {
     }
     var isContainer: Bool { IsFolder == true || ["Series", "Season", "MusicAlbum", "MusicArtist", "CollectionFolder", "Folder", "BoxSet", "Playlist"].contains(Type ?? "") }
     var playsVideoOnSelection: Bool {
-        !isContainer && ["Movie", "Episode", "Video", "MusicVideo", "Trailer", "TvChannel", "LiveTvChannel"]
+        !isContainer && ["Movie", "Episode", "Video", "MusicVideo", "Trailer", "TvChannel"]
             .contains(Type ?? "")
     }
     var subtitle: String {
