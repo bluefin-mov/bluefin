@@ -109,7 +109,8 @@ function appendFreeShelves(main,scope='Home'){
  const sources=snapshot.directory.sources.filter(source=>source.enabled&&source.eligible);
  if(!sources.length)return;
  const section=node('section',undefined,'shelf free-library-shelf'),heading=node('div',undefined,'section-heading');
- heading.append(node('h2','Your library'),button('Browse library',()=>navigate('Library'),'plain'),freeAction('Libraries & sources',openFreeSources,'plain','library'));
+ heading.append(node('h2','Your library'),button('Browse library',()=>navigate('Library'),'plain'));
+ if(!['public_home','public_category'].includes(state.route.kind))heading.append(freeAction('Libraries & sources',openFreeSources,'plain','library'));
  section.append(heading);
  const track=node('div',undefined,'shelf-track'),rows=freeLibraries.items({types:freeTypes(scope)});
  const entries=rows.map(item=>freeWork(item,sources.find(source=>source.id===item.sourceId)?.name||item.sourceId));
