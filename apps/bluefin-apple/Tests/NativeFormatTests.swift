@@ -7,13 +7,13 @@ import XCTest
 
 final class NativeFormatTests: XCTestCase {
     func testVideoCardsPlayOnlyKnownVideoItemsAndKeepContainersBrowsable() {
-        for type in ["Movie", "Episode", "Video", "MusicVideo", "Trailer", "TvChannel", "LiveTvChannel"] {
+        for type in ["Movie", "Episode", "Video", "MusicVideo", "Trailer", "TvChannel"] {
             var item = MediaItem(Id: type, Type: type)
             XCTAssertTrue(item.playsVideoOnSelection, type)
             item.IsFolder = true
             XCTAssertFalse(item.playsVideoOnSelection, type)
         }
-        for type in ["Series", "Season", "MusicAlbum", "MusicArtist", "CollectionFolder", "Folder", "BoxSet", "Playlist", "Audio", "Book", "Person", "Program", "Unknown"] {
+        for type in ["Series", "Season", "MusicAlbum", "MusicArtist", "CollectionFolder", "Folder", "BoxSet", "Playlist", "Audio", "Book", "Person", "Program", "LiveTvChannel", "Unknown"] {
             XCTAssertFalse(MediaItem(Id: type, Type: type).playsVideoOnSelection, type)
         }
         XCTAssertFalse(MediaItem(Id: "untyped").playsVideoOnSelection)
