@@ -327,14 +327,10 @@ fn check_service_writer(config: &Config) -> anyhow::Result<()> {
     if let Some(root) = writer_scope::root() {
         writer_scope::verify()?;
         anyhow::ensure!(config.data_dir == root, "service writer root mismatch");
-        for path in [
-            &config.config_file,
-            &config.config_dir,
-            &config.cache_dir,
-            &config.web_dir,
-        ] {
+        for path in [&config.config_file, &config.config_dir, &config.cache_dir] {
             writer_scope::check_output(path)?;
         }
+        writer_scope::check_web_assets(&config.web_dir)?;
         if let Some(socket) = std::env::var_os("BLUEFIN_LOCAL_CONNECT_SOCKET") {
             writer_scope::check_output(Path::new(&socket))?;
         }

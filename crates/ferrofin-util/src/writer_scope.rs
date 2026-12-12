@@ -141,6 +141,27 @@ pub fn check_output(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// An external web bundle is an input selected by the service launcher.
+/// A setting in mutable TOML alone cannot publish another directory.
+///
+/// # Errors
+/// Reject external paths without the exact launch setting or a read-only tree.
+pub fn check_web_assets(path: &Path) -> io::Result<()> {
+    let Some(base) = root() else {
+        return Ok(());
+    };
+    if path.starts_with(base) {
+        return check_beneath(base, path);
+    }
+    if env::var_os("FERROFIN_WEB_DIR").as_deref() != Some(path.as_os_str()) {
+        return Err(invalid());
+    }
+    #[cfg(target_os = "linux")]
+    return linux::verify_web_assets(path);
+    #[cfg(not(target_os = "linux"))]
+    Err(invalid())
+}
+
 fn check_beneath(base: &Path, path: &Path) -> io::Result<()> {
     let rest = path.strip_prefix(base).map_err(|_| invalid())?;
     if rest.as_os_str().is_empty()

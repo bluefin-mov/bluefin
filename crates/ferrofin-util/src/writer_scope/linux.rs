@@ -38,7 +38,7 @@ pub(super) fn confine(root: &Path) -> io::Result<File> {
             .exec());
     }
 
-    inspect_tree(&held)?;
+    inspect_tree(&held, true)?;
     restrict(&held)?;
     Ok(held)
 }
@@ -50,11 +50,45 @@ fn open_path(path: &Path, extra: i32) -> io::Result<File> {
         .open(path)
 }
 
+// No write rule is added here. The launcher retains the immutable bind
+// throughout each lifetime. Check the actual mount on the opened descriptor.
+pub(super) fn verify_web_assets(path: &Path) -> io::Result<()> {
+    use rustix::fs::{StatVfsMountFlags, fstatvfs};
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || path.canonicalize()?.as_os_str() != path.as_os_str()
+    {
+        return Err(invalid());
+    }
+    let dir = open_path(path, libc::O_DIRECTORY)?;
+    if !fstatvfs(&dir)?.f_flag.contains(StatVfsMountFlags::RDONLY) {
+        return Err(invalid());
+    }
+    let index = File::from(openat2(
+        &dir,
+        "index.html",
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
+    )?);
+    let metadata = index.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(invalid());
+    }
+    inspect_tree(&dir, false)?;
+    let held = dir.metadata()?;
+    let named = path.symlink_metadata()?;
+    if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 // Landlock operates on hierarchies. A pre-existing hard link could alias
 // another tree, and a nested bind mount can even share the same device.
 // Walk only the exclusive service tree before first use. One descriptor pair
 // per active directory, no listing collected, no symlink or mount traversal.
-fn inspect_tree(root: &File) -> io::Result<()> {
+fn inspect_tree(root: &File, allow_sockets: bool) -> io::Result<()> {
     fn entries(dir: File) -> io::Result<(File, ReadDir)> {
         let listing = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
         Ok((dir, listing))
@@ -76,7 +110,9 @@ fn inspect_tree(root: &File) -> io::Result<()> {
         let info = child.metadata()?;
         if info.is_dir() {
             pending.push(entries(child)?);
-        } else if info.nlink() != 1 || !(info.is_file() || info.file_type().is_socket()) {
+        } else if info.nlink() != 1
+            || !(info.is_file() || (allow_sockets && info.file_type().is_socket()))
+        {
             return Err(invalid());
         }
     }
