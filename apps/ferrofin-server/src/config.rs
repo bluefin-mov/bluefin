@@ -930,14 +930,28 @@ impl Config {
             warnings: std::cell::RefCell::default(),
         };
         let mut load_warnings = Vec::new();
+        let writer = ferrofin_util::writer_scope::root();
         let chosen_data_dir = cli
             .data_dir
-            .or_else(|| env.var("FERROFIN_DATA_DIR").map(PathBuf::from));
+            .or_else(|| env.var("FERROFIN_DATA_DIR").map(PathBuf::from))
+            .or_else(|| writer.map(Path::to_path_buf));
         let named_file = cli.config_file.or_else(|| {
             env.var("FERROFIN_CONFIG_FILE")
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
         });
+
+        // Check the bootstrap filename before the first read. The settings
+        // editor also loads staged TOML next to the file it will replace.
+        if let Some(root) = writer {
+            anyhow::ensure!(
+                chosen_data_dir.as_deref() == Some(root),
+                "data directory conflicts with writer root"
+            );
+            if let Some(path) = &named_file {
+                ferrofin_util::writer_scope::check_output(path)?;
+            }
+        }
 
         // data_dir: CLI > env > file > $XDG_DATA_HOME/ferrofin > /var/lib/ferrofin,
         // where the file may set it only when `--config`/`FERROFIN_CONFIG_FILE`
@@ -966,6 +980,13 @@ impl Config {
             (data_dir, config_file, file, found)
         };
 
+        if let Some(root) = writer {
+            anyhow::ensure!(
+                file.data_dir.as_deref().is_none_or(|path| path == root),
+                "config.toml conflicts with writer root"
+            );
+        }
+
         let config_dir = env
             .var("FERROFIN_CONFIG_DIR")
             .map(PathBuf::from)
@@ -983,6 +1004,10 @@ impl Config {
             .map(PathBuf::from)
             .or(file.web_dir)
             .unwrap_or_else(|| data_dir.join("web"));
+
+        for path in [&config_dir, &cache_dir, &web_dir] {
+            ferrofin_util::writer_scope::check_output(path)?;
+        }
 
         let chosen_bind = cli
             .bind_addr

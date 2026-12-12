@@ -237,6 +237,7 @@ impl Service {
     /// # Errors
     /// Fails closed on invalid paths, model, thread settings or owned-cache recovery.
     pub async fn start(config: Config) -> Result<Self, std::io::Error> {
+        ferrofin_util::writer_scope::check_output(&config.cache_root)?;
         if !(1..=4).contains(&config.cpu_threads)
             || !(1..=600).contains(&config.deadline_seconds)
             || config.cache_bytes < 2 * 1024 * 1024
@@ -291,12 +292,31 @@ impl Service {
     /// # Errors
     /// A configured but invalid feature fails server startup closed.
     pub async fn from_environment() -> Result<Option<Self>, std::io::Error> {
+        let Some(config) = Self::configured()? else {
+            return Ok(None);
+        };
+        Self::start(config).await.map(Some)
+    }
+
+    /// Preflight the optional generated cache without opening the model,
+    /// timing imports, journal or cache.
+    ///
+    /// # Errors
+    /// Refuses an unreadable configuration or an out-of-scope output.
+    pub fn check_writer() -> std::io::Result<()> {
+        if let Some(config) = Self::configured()? {
+            ferrofin_util::writer_scope::check_output(&config.cache_root)?;
+        }
+        Ok(())
+    }
+
+    fn configured() -> std::io::Result<Option<Config>> {
         let Some(path) = std::env::var_os("BLUEFIN_KARAOKE_CONFIG") else {
             return Ok(None);
         };
         let bytes = storage::trusted_bytes(&PathBuf::from(path), 16384)?;
         let config = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-        Self::start(config).await.map(Some)
+        Ok(Some(config))
     }
 
     fn prune(table: &mut Table) {

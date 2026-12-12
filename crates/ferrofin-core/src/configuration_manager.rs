@@ -411,6 +411,8 @@ impl FerrofinServerConfigurationManager {
             }
         }
 
+        ferrofin_traits::configuration::writer::system(&configuration)
+            .map_err(|_| ServiceError::invalid_input("invalid service output directory"))?;
         initialize_cache_path(&paths, configuration.cache_path.as_deref())?;
         initialize_transcode_path(&paths, &encoding_file).await?;
 
@@ -471,6 +473,8 @@ impl FerrofinServerConfigurationManager {
         let json = serde_json::to_string_pretty(&options).map_err(|error| {
             ServiceError::backend(format!("serialize encoding configuration: {error}"))
         })?;
+        ferrofin_traits::configuration::writer::named("encoding", json.as_bytes())
+            .map_err(|_| ServiceError::invalid_input("invalid service transcode directory"))?;
         let file = self.encoding_file.clone();
         let committed: Arc<str> = json.clone().into();
         tokio::task::spawn_blocking(move || {
@@ -744,6 +748,8 @@ impl ServerConfigurationManager for FerrofinServerConfigurationManager {
     ) -> Result<(), ServiceError> {
         // Hold the writer through validation, persistence, publication and
         // notification. A cancelled caller must not leave disk ahead of memory.
+        ferrofin_traits::configuration::writer::system(configuration)
+            .map_err(|_| ServiceError::invalid_input("invalid service output directory"))?;
         let save = Arc::clone(&self.write_lock).lock_owned().await;
         let old_metadata = self.snapshot_shared().metadata_path.clone();
         let old_cache = self.snapshot_shared().cache_path.clone();
@@ -961,6 +967,14 @@ async fn initialize_transcode_path(
             EncodingOptions::default()
         }
     };
+    if let Some(path) = encoding
+        .transcoding_temp_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+    {
+        ferrofin_util::writer_scope::check_output(std::path::Path::new(path))
+            .map_err(|_| ServiceError::invalid_input("invalid service transcode directory"))?;
+    }
     paths.set_transcode_path(encoding.transcoding_temp_path.as_deref());
     paths.prepare_transcode_path()?;
     Ok(())

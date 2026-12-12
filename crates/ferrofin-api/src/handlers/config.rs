@@ -460,6 +460,8 @@ pub(crate) async fn save_named_configuration(
         None
     };
     let json = serde_json::to_string_pretty(&body).map_err(|error| configuration_error(&error))?;
+    ferrofin_traits::configuration::writer::named(&key, json.as_bytes())
+        .map_err(|_| ApiError::BadRequest("Invalid service output directory".into()))?;
     if let Some(validator) = state
         .configuration_validators
         .get(&key.to_ascii_lowercase())

@@ -34,6 +34,8 @@ use uuid::Uuid;
 use crate::error::ServiceError;
 use crate::system::ServerApplicationPaths;
 
+pub mod writer;
+
 /// An immutable snapshot published after a configuration save succeeds.
 #[derive(Debug, Clone)]
 pub enum ConfigurationUpdate {
