@@ -139,6 +139,71 @@ fn rejects_directory_and_sidecar_aliases_before_the_first_write() -> anyhow::Res
 }
 
 #[test]
+fn managed_settings_never_fall_back_or_cross_the_writer() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let launch = || {
+        let mut cmd = server(&root);
+        cmd.args(["--data-dir", "/config", "--config", "/config/bluefin.toml"]);
+        cmd
+    };
+    refused(&mut launch(), &root)?;
+    let path = root.join("bluefin.toml");
+    for toml in [
+        "cache_dir='/config/../escape'",
+        "config_dir='/config-other'",
+        "data_dir='/unrelated'",
+        "web_dir='/config/../input'",
+    ] {
+        fs::write(&path, toml)?;
+        refused(&mut launch(), &root)?;
+    }
+    let mutable = tempfile::tempdir()?;
+    fs::write(mutable.path().join("index.html"), b"mutable")?;
+    fs::write(&path, "data_dir='/config'")?;
+    refused(launch().env("FERROFIN_WEB_DIR", mutable.path()), &root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Forge's read-only source mount"]
+fn managed_binary_reads_only_the_selected_external_bundle() -> anyhow::Result<()> {
+    let assets = Path::new("/src/apps/bluefin-smarttv/web");
+    let index = assets.join("index.html");
+    let before = fs::read(&index)?;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let settings = root.join("bluefin.toml");
+    fs::write(
+        &settings,
+        format!(
+            "data_dir='/config'\nconfig_dir='/config/config'\ncache_dir='/config/cache'\nweb_dir='{}'\n",
+            assets.display()
+        ),
+    )?;
+    let launch = || {
+        let mut cmd = server(&root);
+        cmd.args(["--data-dir", "/config", "--config", "/config/bluefin.toml"]);
+        cmd
+    };
+    // Even an immutable tree needs the matching launcher's selection.
+    refused(&mut launch(), &root)?;
+    for _ in 0..2 {
+        let out = launch().env("FERROFIN_WEB_DIR", assets).output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            err.contains("mesh connection configuration unavailable"),
+            "{err}"
+        );
+        assert!(root.join("cache/temp").is_dir());
+        assert!(root.join("log").is_dir());
+        assert_eq!(fs::read(&index)?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn binary_roots_scratch_before_the_deliberate_mesh_stop() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
@@ -203,6 +268,23 @@ fn hosted_writer() -> anyhow::Result<()> {
 
 async fn exercise(root: &Path, input: &Path) -> anyhow::Result<()> {
     assert_eq!(writer_scope::root(), Some(root));
+    let settings = root.join("settings.toml");
+    fs::write(
+        &settings,
+        "data_dir='/config'\nconfig_dir='/config/state'\ncache_dir='/config/cache'\n",
+    )?;
+    let managed = Config::load(Cli {
+        data_dir: Some("/config".into()),
+        config_file: Some("/config/settings.toml".into()),
+        ..Cli::default()
+    })?;
+    assert!(managed.config_file_found);
+    assert_eq!(managed.config_file, settings);
+    assert_eq!(managed.data_dir, root);
+    assert_eq!(managed.config_dir, root.join("state"));
+    assert_eq!(managed.cache_dir, root.join("cache"));
+    assert_eq!(managed.library_roots, [input.to_owned()]);
+    assert_eq!(managed.database_path(), root.join("ferrofin.db"));
     let config = Config::load(Cli::default())?;
     assert_eq!(config.library_roots, [input.to_owned()]);
     assert_eq!(config.database_path(), root.join("ferrofin.db"));
