@@ -2625,6 +2625,7 @@ dependencies = [
  "rand 0.10.3",
  "regex",
  "rstest",
+ "rustix",
  "thiserror 2.0.21",
  "tokio",
  "unicode-normalization",

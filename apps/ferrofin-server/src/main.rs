@@ -29,12 +29,16 @@ use clap::Parser as _;
 
 use ferrofin_server::config::{Cli, Config};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // The supervisor owns admission and holds the volume lock until the whole
+    // child tree drains. Restrict this thread before it creates any workers.
+    ferrofin_util::writer_scope::install()?;
     let config = Config::load(cli.clone())?;
-    Box::pin(ferrofin_server::run_reloading(config, move || {
-        Config::load(cli.clone())
-    }))
-    .await
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(Box::pin(ferrofin_server::run_reloading(config, move || {
+            Config::load(cli.clone())
+        })))
 }

@@ -1063,6 +1063,7 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
                 system_json
             };
             if let Some(metadata) = metadata_root_in(&restored) {
+                ferrofin_util::writer_scope::check_output(&metadata)?;
                 roots.metadata = metadata;
             }
         }
@@ -1112,6 +1113,9 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
             // configuration saves always are.
             if private || dest == roots.database {
                 out.sync_all()?;
+            }
+            if let Ok(relative) = dest.strip_prefix(&roots.config) {
+                ferrofin_traits::configuration::writer::document(relative, &file.0)?;
             }
             staged.push(file);
         }

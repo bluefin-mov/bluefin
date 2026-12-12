@@ -306,9 +306,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 /// value, with a warning naming each such setting that changed
 /// ([`Config::for_restart`]). A reload that fails (a `config.toml` that no
 /// longer parses or validates) is logged as an error naming the file, and the
-/// next lifetime runs on the configuration this one ran on: a server with no
-/// supervisor must not stop over an edit. A cold boot still fails fast, in
-/// `main`, before this is called.
+/// next lifetime runs on the configuration this one ran on for an embedded
+/// host. The supervised binary instead returns an error to the lock owner.
+/// A cold boot still fails fast, in `main`, before this is called.
 ///
 /// # Errors
 ///
@@ -320,11 +320,39 @@ pub async fn run_reloading(
     run_lifetimes(config, Some(&mut reload)).await
 }
 
+// Keep the embedded library entry points usable by their existing hosts.
+// The production binary installs this scope unconditionally, before Tokio.
+fn check_service_writer(config: &Config) -> anyhow::Result<()> {
+    use ferrofin_util::writer_scope;
+    if let Some(root) = writer_scope::root() {
+        writer_scope::verify()?;
+        anyhow::ensure!(config.data_dir == root, "service writer root mismatch");
+        for path in [
+            &config.config_file,
+            &config.config_dir,
+            &config.cache_dir,
+            &config.web_dir,
+        ] {
+            writer_scope::check_output(path)?;
+        }
+        if let Some(socket) = std::env::var_os("BLUEFIN_LOCAL_CONNECT_SOCKET") {
+            writer_scope::check_output(Path::new(&socket))?;
+        }
+        ferrofin_traits::configuration::writer::startup(&config.config_dir)?;
+        ferrofin_api::karaoke::Service::check_writer()?;
+        // The host has now checked every bootstrap output. SQLite and
+        // inherited helpers need a real scratch directory before first use.
+        std::fs::create_dir_all(root.join("cache/temp"))?;
+    }
+    Ok(())
+}
+
 /// The restart loop behind [`run`] and [`run_reloading`].
 async fn run_lifetimes(
     mut config: Config,
     mut reload: Option<&mut (dyn FnMut() -> anyhow::Result<Config> + Send)>,
 ) -> anyhow::Result<()> {
+    check_service_writer(&config)?;
     // Hold the log-writer guard until after the server drains so the last
     // buffered file-log lines flush rather than being discarded on exit.
     let _log_guard = init_tracing(&config);
@@ -353,9 +381,24 @@ async fn run_lifetimes(
         {
             Ok(true) => {
                 tracing::info!("restart requested — re-creating the host in-process");
-                if let Some(reload) = reload.as_deref_mut() {
-                    // A small file read on the loop's own task, once per restart.
-                    config = next_lifetime_config(&config, reload());
+                let restart = (|| -> anyhow::Result<()> {
+                    ferrofin_util::writer_scope::verify()?;
+                    if let Some(reload) = reload.as_deref_mut() {
+                        // Never hide a failed supervised reload behind the
+                        // previous configuration. Return to the lock owner.
+                        let next = match reload() {
+                            Err(error) if ferrofin_util::writer_scope::root().is_some() => {
+                                return Err(error);
+                            }
+                            result => result,
+                        };
+                        config = next_lifetime_config(&config, next);
+                    }
+                    check_service_writer(&config)
+                })();
+                if let Err(error) = restart {
+                    shutdown_tracing();
+                    return Err(error);
                 }
             }
             Ok(false) => break,
