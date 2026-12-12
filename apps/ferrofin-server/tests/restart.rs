@@ -28,6 +28,18 @@ const CLIENT: &str =
 /// instead of catching a bug. Do not tighten this to "something reasonable".
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 
+// The fixture only serves HTTP on loopback. Do not consult the host's
+// proxies or trust store, and never follow a redirect off the fixture.
+fn loopback_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_certs_only([])
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("loopback client")
+}
+
 /// How long a set-up server gets to refuse a boot without its database. The
 /// refusal comes before the database, ffmpeg or the listener are touched, so
 /// it is quick; the bound only turns a regression that serves instead into a
@@ -121,10 +133,7 @@ async fn post(client: &reqwest::Client, base: &str, path: &str, token: &str) -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_recreates_the_host_in_process_and_shutdown_exits() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("client");
+    let client = loopback_client();
     let discovery_addr = std::net::UdpSocket::bind("127.0.0.1:0")
         .expect("reserve discovery endpoint")
         .local_addr()
@@ -234,10 +243,7 @@ fn no_vars(_: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_loads_config_toml_again_and_keeps_the_last_one_that_loaded() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("client");
+    let client = loopback_client();
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("data dir");
     // Found through `--data-dir`, as `{data_dir}/config.toml`.
@@ -408,10 +414,7 @@ async fn post_json(
 async fn backup_restore_applies_on_the_in_process_restart() {
     let _serial = BACKUP_SERIAL.lock().await;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("client");
+    let client = loopback_client();
     let (server, base, config) = spawn_server(&client, |port| Config {
         server_name: "ferrofin-restore".to_owned(),
         admin_user: ADMIN_USER.to_owned(),
@@ -552,10 +555,7 @@ async fn a_clashing_layout_stops_the_boot_before_the_restore_and_the_database() 
 async fn a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back() {
     let _serial = BACKUP_SERIAL.lock().await;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("client");
+    let client = loopback_client();
     let make_config = |port| Config {
         server_name: "ferrofin-start-over".to_owned(),
         admin_user: ADMIN_USER.to_owned(),
@@ -644,10 +644,7 @@ async fn a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_ba
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_that_loses_its_port_retries_instead_of_attaching_to_the_holder() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("client");
+    let client = loopback_client();
     let (first, first_base, first_config) = spawn_server(&client, |port| Config {
         port,
         ..Config::test_stub(&tmp.path().join("first"))
