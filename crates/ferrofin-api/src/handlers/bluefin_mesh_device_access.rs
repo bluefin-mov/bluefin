@@ -375,6 +375,62 @@ impl Service {
         Ok(response)
     }
 
+    /// The installation owner explicitly selected this account for a local
+    /// device pairing. This returns a route, never the owner's bearer session.
+    pub(crate) async fn local_library_route(
+        &self,
+        state: &AppState,
+        user: Uuid,
+    ) -> Result<bluefin_mesh_connect::library_link::LibraryRoute, ApiError> {
+        let _gate = self.gate.lock().await;
+        let _policy_gate = state.account_gate.lock().await;
+        self.live().await?;
+        self.account_allowed(state, user).await?;
+        crate::mesh_transport::require_network(state)?;
+        bluefin_mesh_connect::library_link::LibraryRoute::new(
+            self.address.clone(),
+            user.simple().to_string(),
+            "Library".into(),
+        )
+        .map_err(|_| failed())
+    }
+
+    /// Only the local owner worker calls this after verified paired-channel
+    /// delivery and durable original-account consent. Match all registration
+    /// bindings again before reusing the normal atomic approval operation.
+    pub(crate) async fn approve_local_library_handoff(
+        &self,
+        state: &AppState,
+        user: Uuid,
+        notice: &bluefin_mesh_connect::library_link::RegistrationNotice,
+        approval_request: &str,
+    ) -> Result<(), ApiError> {
+        let expected = self.local_library_route(state, user).await?;
+        if notice.route.route_id != expected.route_id {
+            return Err(failed());
+        }
+        let register_request: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT RegisterRequestId FROM BluefinDeviceAccess WHERE Id=?")
+                .bind(id(&notice.registration_id)?.to_vec())
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(storage)?;
+        if register_request.as_deref() != Some(id(&notice.request_id)?.as_slice()) {
+            return Err(failed());
+        }
+        self.approve_access(
+            state,
+            user,
+            ApproveInput {
+                registration_id: notice.registration_id.clone(),
+                request_id: approval_request.to_owned(),
+                recipient_fingerprint: notice.recipient_fingerprint.clone(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn preview_access(
         &self,
         state: &AppState,

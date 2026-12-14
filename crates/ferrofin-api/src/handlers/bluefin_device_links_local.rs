@@ -138,9 +138,19 @@ impl LocalControl {
         }
         let request: Request = serde_json::from_slice(&bytes)?;
         let result = match request {
-            Request::Device(command) => {
-                operate(Arc::clone(service), command).await.map(Reply::View)
-            }
+            Request::Device(command) => match (self.media_account, command) {
+                (Some(account), Command::Issue { lifetime_seconds }) => service
+                    .clone()
+                    .issue_local_library(state.clone(), account, lifetime_seconds)
+                    .await
+                    .map(Reply::View),
+                (Some(account), Command::Claim { code }) => service
+                    .clone()
+                    .claim_local_library(state.clone(), account, code)
+                    .await
+                    .map(Reply::View),
+                (_, command) => operate(Arc::clone(service), command).await.map(Reply::View),
+            },
             Request::Library(LibraryCommand::ShareLibrary { endpoint }) => {
                 self.share_library(service, state, endpoint).await
             }

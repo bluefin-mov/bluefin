@@ -294,9 +294,15 @@ impl Bound {
         let local_stop = discovery_signal.clone();
         #[cfg(unix)]
         let local_state = state.clone();
+        let peer_library_state = state.clone();
+        let peer_library_account = std::env::var("BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT")
+            .ok()
+            .and_then(|id| uuid::Uuid::parse_str(&id).ok());
         let peers = async move {
             if let Some(peer_owner) = peer_owner {
-                peer_owner.run(peer_stop).await;
+                peer_owner
+                    .run_with_library(peer_library_state, peer_library_account, peer_stop)
+                    .await;
             }
         };
         let peer_discovery = async move {

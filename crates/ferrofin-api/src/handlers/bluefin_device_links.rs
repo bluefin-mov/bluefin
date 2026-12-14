@@ -41,6 +41,8 @@ struct Owner {
     error: Option<String>,
     protocols: Manager,
     attempt: Option<ClaimAttempt>,
+    library_handoffs: Vec<library::LibraryHandoff>,
+    library_host: Option<bluefin_mesh_connect::native::library_link::LibraryLinkHost>,
 }
 
 struct ClaimAttempt {
@@ -82,11 +84,13 @@ struct Saved {
     mesh_paused: bool,
     #[serde(default)]
     peer_routes: Vec<PeerRoute>,
+    #[serde(default)]
+    library_handoffs: Vec<library::LibraryHandoff>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Snapshot {
+pub(crate) struct Snapshot {
     peers: Vec<Peer>,
     state: &'static str,
     code: Option<String>,
@@ -96,6 +100,8 @@ struct Snapshot {
     pending_phase: Option<Phase>,
     issuing: bool,
     protocols: ProtocolView,
+    library_pending: bool,
+    library_status: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -276,6 +282,7 @@ impl Service {
             ),
             None => None,
         };
+        library::validate(&saved.library_handoffs)?;
         let owner = Owner {
             profile,
             revision: row.try_get("Revision").map_err(storage)?,
@@ -284,6 +291,8 @@ impl Service {
             error: None,
             protocols: Manager::with_bind(bind),
             attempt: None,
+            library_handoffs: saved.library_handoffs,
+            library_host: None,
         };
         let view = Self::snapshot(&owner)?;
         Ok(Arc::new(Self {
@@ -308,6 +317,7 @@ impl Service {
             notification_groups: profile.notification_groups.clone(),
             mesh_paused: profile.mesh_paused,
             peer_routes: profile.peer_routes.clone(),
+            library_handoffs: owner.library_handoffs.clone(),
         })
         .map_err(storage)?;
         if serialized.len() > MAX_BYTES {
@@ -380,6 +390,10 @@ impl Service {
                 self.save(owner, next).await?;
             }
             self.persist_issuer(owner).await?;
+            self.bind_library_peer(owner, peer).await?;
+            if self.library_waiting(owner, peer) {
+                return Ok(());
+            }
             owner
                 .host
                 .as_ref()
@@ -412,12 +426,22 @@ impl Service {
             return Ok(());
         };
         let mut next = owner.profile.clone();
-        if pending.invitation.expires_at_unix_ms <= now_ms()? {
+        let action = match pending.phase {
+            Phase::Preparing => ClaimAction::Prepare,
+            Phase::Confirming => ClaimAction::Confirm,
+            Phase::Acknowledging => ClaimAction::Acknowledge,
+        };
+        if bluefin_mesh_connect::device_link::validate_claim_window(
+            &pending.invitation,
+            action,
+            now_ms()?,
+        )
+        .is_err()
+        {
             owner.attempt.take();
-            if pending.phase == Phase::Acknowledging {
-                next.pending = None;
-                self.save(owner, next).await?;
-            }
+            return Ok(());
+        }
+        if pending.phase == Phase::Acknowledging && self.library_waiting(owner, pending.peer()) {
             return Ok(());
         }
         if owner.attempt.is_none() {
@@ -470,11 +494,15 @@ impl Service {
             (Phase::Preparing, ClaimState::Prepared) => {
                 next.pending.as_mut().ok_or_else(unavailable)?.phase = Phase::Confirming;
             }
-            (Phase::Confirming, ClaimState::Pending)
-            | (Phase::Acknowledging, ClaimState::Pending) => {
+            (Phase::Confirming, ClaimState::Pending) => {
+                // Only an authenticated Confirm receipt opens the library-only
+                // side channel; it does not promote this peer to generic links.
+                self.bind_library_peer(owner, peer).await?;
                 return Ok(());
             }
+            (Phase::Acknowledging, ClaimState::Pending) => return Ok(()),
             (Phase::Confirming, ClaimState::Confirmed) => {
+                self.bind_library_peer(owner, peer).await?;
                 next.remember(peer).map_err(ApiError::Conflict)?;
                 let hints = pending
                     .invitation
@@ -496,7 +524,22 @@ impl Service {
     }
 
     /// Reconcile the owner until shutdown, then join its independent resources.
-    pub async fn run(&self, mut finish: watch::Receiver<bool>) {
+    pub async fn run(&self, finish: watch::Receiver<bool>) {
+        self.run_inner(finish, None).await;
+    }
+    pub async fn run_with_library(
+        &self,
+        state: AppState,
+        selected: Option<uuid::Uuid>,
+        finish: watch::Receiver<bool>,
+    ) {
+        self.run_inner(finish, Some((state, selected))).await;
+    }
+    async fn run_inner(
+        &self,
+        mut finish: watch::Receiver<bool>,
+        library: Option<(AppState, Option<uuid::Uuid>)>,
+    ) {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !*finish.borrow() {
@@ -510,6 +553,9 @@ impl Service {
                             self.reconcile(&mut owner).await?;
                             if owner.profile.pending.is_some() {
                                 self.advance(&mut owner).await?;
+                            }
+                            if let Some((state,selected))=&library {
+                                self.maintain_libraries(&mut owner,state,*selected).await?;
                             }
                             Ok::<_, ApiError>(())
                         };
@@ -539,6 +585,9 @@ impl Service {
             let _ = (&mut attempt.task).await;
         }
         owner.protocols.shutdown().await;
+        if let Some(host) = owner.library_host.take() {
+            host.retire().await;
+        }
         if let Err(error) = self.persist_issuer(&mut owner).await {
             owner.error = Some(error.to_string());
             let _ = self.publish(&owner);
@@ -573,11 +622,24 @@ impl Service {
             pending_phase: owner.profile.pending.as_ref().map(|pending| pending.phase),
             issuing: owner.host.is_some(),
             protocols: owner.protocols.snapshot(),
+            library_pending: library::pending(owner),
+            library_status: library::status(owner),
         };
         if let Some(pending) = &owner.profile.pending {
             view.can_cancel_pending = pending.phase == Phase::Preparing;
             view.expires_at_unix_ms = Some(pending.invitation.expires_at_unix_ms);
-            view.state = if pending.invitation.expires_at_unix_ms <= now_ms()? {
+            let action = match pending.phase {
+                Phase::Preparing => ClaimAction::Prepare,
+                Phase::Confirming => ClaimAction::Confirm,
+                Phase::Acknowledging => ClaimAction::Acknowledge,
+            };
+            view.state = if bluefin_mesh_connect::device_link::validate_claim_window(
+                &pending.invitation,
+                action,
+                now_ms()?,
+            )
+            .is_err()
+            {
                 "expired"
             } else if owner.error.is_some() {
                 "reconnecting"
@@ -688,6 +750,8 @@ impl Service {
                         "Resume the saved link or wait until its code expires.".into(),
                     ));
                 }
+                let operation = pending.request_id;
+                self.cancel_library_operation(owner, operation).await?;
                 let mut next = owner.profile.clone();
                 next.pending = None;
                 owner.attempt.take();
@@ -708,6 +772,7 @@ impl Service {
                     .forget(endpoint)
                     .await
                     .map_err(ApiError::Conflict)?;
+                self.forget_library_peer(owner, endpoint).await?;
                 next.forget(endpoint);
                 self.save(owner, next).await?;
             }
@@ -897,6 +962,9 @@ pub(crate) fn routes() -> Router<AppState> {
             post(scan).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
 }
+
+#[path = "bluefin_device_library.rs"]
+mod library;
 
 #[cfg(unix)]
 #[path = "bluefin_device_links_local.rs"]

@@ -1,0 +1,382 @@
+//! Durable local-owner account selection, scoped to one reciprocal pairing.
+use super::*;
+use bluefin_mesh_connect::library_link::{LibraryRoute, PeerLibraryRoutes, RegistrationNotice};
+use bluefin_mesh_connect::native::library_link::LibraryLinkHost;
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LibraryHandoff {
+    operation: [u8; 16],
+    account: Uuid,
+    route: LibraryRoute,
+    #[serde(default)]
+    peer: Option<Peer>,
+    #[serde(default)]
+    notice: Option<RegistrationNotice>,
+    #[serde(default)]
+    approval_request: Option<String>,
+    #[serde(default)]
+    approved: bool,
+    #[serde(default)]
+    removed: bool,
+}
+impl LibraryHandoff {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.operation == [0; 16] || self.account.is_nil() {
+            return Err(unavailable());
+        }
+        self.route.validate().map_err(network)?;
+        if self.route.user_id != self.account.simple().to_string() {
+            return Err(unavailable());
+        }
+        if let Some(peer) = self.peer {
+            if peer.endpoint_id == [0; 32] || peer.certificate_sha256 == [0; 32] {
+                return Err(unavailable());
+            }
+        }
+        if let Some(notice) = &self.notice {
+            if self.peer != Some(notice.peer)
+                || notice.route.route_id != self.route.route_id
+                || !bluefin_mesh_connect::library_link::valid_id(&notice.registration_id)
+                || !bluefin_mesh_connect::library_link::valid_id(&notice.request_id)
+                || !bluefin_mesh_connect::library_link::valid_id(&notice.recipient_fingerprint)
+                || !self
+                    .approval_request
+                    .as_ref()
+                    .is_some_and(|id| bluefin_mesh_connect::library_link::valid_id(id))
+            {
+                return Err(unavailable());
+            }
+        } else if self.approval_request.is_some() || self.approved {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+}
+pub(super) fn validate(handoffs: &[LibraryHandoff]) -> Result<(), ApiError> {
+    if handoffs.len() > MAX_PEERS {
+        return Err(unavailable());
+    }
+    let mut operations = std::collections::BTreeSet::new();
+    for handoff in handoffs {
+        handoff.validate()?;
+        if !operations.insert(handoff.operation) {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+pub(super) fn pending(owner: &Owner) -> bool {
+    owner
+        .library_handoffs
+        .iter()
+        .any(|handoff| !handoff.approved && !handoff.removed)
+}
+pub(super) fn status(owner: &Owner) -> &'static str {
+    if pending(owner) {
+        "adding_libraries"
+    } else if owner
+        .library_handoffs
+        .iter()
+        .any(|handoff| handoff.approved && !handoff.removed)
+    {
+        "approved"
+    } else if owner.library_handoffs.iter().any(|handoff| handoff.removed) {
+        "access_removed"
+    } else {
+        "none"
+    }
+}
+fn operation(profile: &Profile) -> Option<[u8; 16]> {
+    profile
+        .issue
+        .or_else(|| profile.pending.as_ref().map(|pending| pending.request_id))
+}
+
+impl Service {
+    pub(crate) async fn issue_local_library(
+        self: Arc<Self>,
+        state: AppState,
+        account: Uuid,
+        lifetime_seconds: u64,
+    ) -> Result<Snapshot, ApiError> {
+        operate_with_library(self, state, account, Command::Issue { lifetime_seconds }).await
+    }
+    pub(crate) async fn claim_local_library(
+        self: Arc<Self>,
+        state: AppState,
+        account: Uuid,
+        code: String,
+    ) -> Result<Snapshot, ApiError> {
+        operate_with_library(self, state, account, Command::Claim { code }).await
+    }
+    async fn save_library_handoffs(
+        &self,
+        owner: &mut Owner,
+        handoffs: Vec<LibraryHandoff>,
+    ) -> Result<(), ApiError> {
+        validate(&handoffs)?;
+        let previous = std::mem::replace(&mut owner.library_handoffs, handoffs);
+        let profile = owner.profile.clone();
+        if let Err(error) = self.save(owner, profile).await {
+            owner.library_handoffs = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(super) async fn bind_library_peer(
+        &self,
+        owner: &mut Owner,
+        peer: Peer,
+    ) -> Result<(), ApiError> {
+        let Some(operation) = operation(&owner.profile) else {
+            return Ok(());
+        };
+        let mut next = owner.library_handoffs.clone();
+        let Some(handoff) = next.iter_mut().find(|item| item.operation == operation) else {
+            return Ok(());
+        };
+        if handoff.peer.is_some_and(|saved| saved != peer) {
+            return Err(network(Error::Authentication));
+        }
+        if handoff.peer.is_none() {
+            handoff.peer = Some(peer);
+            self.save_library_handoffs(owner, next).await?;
+        }
+        Ok(())
+    }
+    pub(super) fn library_waiting(&self, owner: &Owner, peer: Peer) -> bool {
+        owner
+            .library_handoffs
+            .iter()
+            .any(|handoff| handoff.peer == Some(peer) && !handoff.approved && !handoff.removed)
+    }
+    pub(super) async fn cancel_library_operation(
+        &self,
+        owner: &mut Owner,
+        operation: [u8; 16],
+    ) -> Result<(), ApiError> {
+        let mut next = owner.library_handoffs.clone();
+        for handoff in &mut next {
+            if handoff.operation == operation {
+                handoff.removed = true;
+            }
+        }
+        self.save_library_handoffs(owner, next).await
+    }
+    pub(super) async fn forget_library_peer(
+        &self,
+        owner: &mut Owner,
+        endpoint: [u8; 32],
+    ) -> Result<(), ApiError> {
+        let mut next = owner.library_handoffs.clone();
+        for handoff in &mut next {
+            if handoff
+                .peer
+                .is_some_and(|peer| peer.endpoint_id == endpoint)
+            {
+                handoff.removed = true;
+            }
+        }
+        self.save_library_handoffs(owner, next).await
+    }
+    pub(super) async fn maintain_libraries(
+        &self,
+        owner: &mut Owner,
+        state: &AppState,
+        selected: Option<Uuid>,
+    ) -> Result<(), ApiError> {
+        let Some(accounts) = state.mesh_accounts() else {
+            return Ok(());
+        };
+        let mut next = owner.library_handoffs.clone();
+        let mut changed = false;
+        let mut offers = Vec::<PeerLibraryRoutes>::new();
+        for handoff in &mut next {
+            if handoff.removed {
+                continue;
+            }
+            if selected != Some(handoff.account) {
+                handoff.removed = true;
+                changed = true;
+                continue;
+            }
+            match accounts.local_library_route(state, handoff.account).await {
+                Ok(route) if route.route_id == handoff.route.route_id => (),
+                Ok(_) | Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) => {
+                    handoff.removed = true;
+                    changed = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some(peer) = handoff.peer {
+                if let Some(offer) = offers.iter_mut().find(|offer| offer.peer == peer) {
+                    if !offer
+                        .routes
+                        .iter()
+                        .any(|route| route.route_id == handoff.route.route_id)
+                    {
+                        offer.routes.push(handoff.route.clone());
+                    }
+                } else {
+                    offers.push(PeerLibraryRoutes {
+                        peer,
+                        routes: vec![handoff.route.clone()],
+                    });
+                }
+            }
+        }
+        if changed {
+            self.save_library_handoffs(owner, next).await?;
+        }
+        let peers = offers.iter().map(|offer| offer.peer).collect();
+        if let Some(host) = &owner.library_host {
+            host.configure_scoped(peers, offers).map_err(network)?;
+        } else if !offers.is_empty() {
+            owner.library_host = Some(
+                LibraryLinkHost::start_scoped(
+                    &self.identity,
+                    self.bind,
+                    self.relays.clone(),
+                    peers,
+                    offers,
+                )
+                .await
+                .map_err(network)?,
+            );
+        }
+        let notices = match &owner.library_host {
+            Some(host) => host.notices().map_err(network)?,
+            None => vec![],
+        };
+        for notice in notices {
+            let mut next = owner.library_handoffs.clone();
+            let Some(handoff) = next.iter_mut().find(|item| {
+                !item.removed
+                    && !item.approved
+                    && item.peer == Some(notice.peer)
+                    && item.route.route_id == notice.route.route_id
+            }) else {
+                continue;
+            };
+            if let Some(previous) = &handoff.notice {
+                if previous.recipient_fingerprint != notice.recipient_fingerprint {
+                    continue;
+                }
+                if previous.registration_id == notice.registration_id {
+                    if previous.request_id != notice.request_id {
+                        continue;
+                    }
+                } else {
+                    handoff.approval_request = None;
+                }
+            }
+            handoff.notice = Some(notice.clone());
+            if handoff.approval_request.is_none() {
+                handoff.approval_request = Some(format!(
+                    "{}{}",
+                    Uuid::new_v4().simple(),
+                    Uuid::new_v4().simple()
+                ));
+            }
+            self.save_library_handoffs(owner, next).await?;
+            owner
+                .library_host
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .acknowledge(&[notice.registration_id])
+                .map_err(network)?;
+        }
+        // Approval can resume from the journal even if its peer listener has
+        // gone away. It is the original selected account, never a current login.
+        for index in 0..owner.library_handoffs.len() {
+            let saved = owner.library_handoffs[index].clone();
+            if saved.approved || saved.removed || selected != Some(saved.account) {
+                continue;
+            }
+            let (Some(notice), Some(request)) = (&saved.notice, &saved.approval_request) else {
+                continue;
+            };
+            match accounts
+                .approve_local_library_handoff(state, saved.account, notice, request)
+                .await
+            {
+                Ok(()) => {
+                    let mut next = owner.library_handoffs.clone();
+                    next[index].approved = true;
+                    self.save_library_handoffs(owner, next).await?;
+                }
+                Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) => {
+                    let mut next = owner.library_handoffs.clone();
+                    next[index].removed = true;
+                    self.save_library_handoffs(owner, next).await?;
+                }
+                // Expired unapproved registrations can be replaced by the
+                // receiver's next signed notice under the same intent.
+                Err(ApiError::Conflict(_)) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local OS owner operations already carry an explicit configured media account.
+/// The peer-only administrator HTTP operation remains neutral.
+pub(super) async fn operate_with_library(
+    service: Arc<Service>,
+    state: AppState,
+    account: Uuid,
+    command: Command,
+) -> Result<Snapshot, ApiError> {
+    let route = state
+        .mesh_accounts()
+        .ok_or_else(unavailable)?
+        .local_library_route(&state, account)
+        .await?;
+    let mut owner = service
+        .owner
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| unavailable())?;
+    tokio::spawn(async move {
+        if let Some(operation) = operation(&owner.profile) {
+            if !owner.library_handoffs.iter().any(|handoff| {
+                handoff.operation == operation
+                    && handoff.account == account
+                    && handoff.route.route_id == route.route_id
+                    && !handoff.removed
+            }) {
+                return Err(ApiError::Conflict(
+                    "Finish the current device connection before sharing another library.".into(),
+                ));
+            }
+        }
+        service.execute(&mut owner, command).await?;
+        let operation = operation(&owner.profile).ok_or_else(unavailable)?;
+        if !owner
+            .library_handoffs
+            .iter()
+            .any(|handoff| handoff.operation == operation)
+        {
+            let mut next = owner.library_handoffs.clone();
+            next.retain(|handoff| !handoff.removed);
+            next.push(LibraryHandoff {
+                operation,
+                account,
+                route,
+                peer: None,
+                notice: None,
+                approval_request: None,
+                approved: false,
+                removed: false,
+            });
+            service.save_library_handoffs(&mut owner, next).await?;
+        }
+        service.publish(&owner)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
