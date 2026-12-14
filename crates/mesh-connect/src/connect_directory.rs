@@ -3,6 +3,12 @@
 use crate::{ConnectInvite, Error, InviteIntent, Result, ServerAddress};
 use serde::{Deserialize, Serialize};
 
+const RELEASE_CONFIGURATION: &str = include_str!("../release/connect-directory.json");
+const APPROVED_RELEASE_RELAYS: [&str; 2] = [
+    "https://use1-1.relay.n0.iroh.link./",
+    "https://usw1-1.relay.n0.iroh.link./",
+];
+
 /// Installed through trusted application configuration or an existing library.
 /// The directory identity is deliberately not encoded by eight display symbols.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,11 +18,37 @@ pub struct ConnectDirectory {
     pub server_address: ServerAddress,
 }
 impl ConnectDirectory {
-    /// The common release pin is compiled into every platform's shared core.
-    /// Absence is permitted for development builds; malformed configuration is
-    /// an error and must never become an unpinned network fallback.
+    /// The reviewed public release asset is included in every platform's core.
+    /// An explicit build override takes precedence, including an empty override
+    /// for development. Malformed overrides never fall back to another pin.
     pub fn compiled() -> Result<Option<Self>> {
-        Self::from_optional_configuration(option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON"))
+        Self::from_release_configuration(
+            option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON"),
+            RELEASE_CONFIGURATION,
+        )
+    }
+
+    fn from_release_configuration(
+        build_override: Option<&str>,
+        release: &str,
+    ) -> Result<Option<Self>> {
+        if let Some(value) = build_override {
+            return Self::from_optional_configuration(Some(value));
+        }
+        let directory = Self::from_optional_configuration(Some(release))?;
+        if let Some(directory) = &directory {
+            let address = &directory.server_address;
+            if !address.direct_addresses.is_empty()
+                || address.relay_urls.is_empty()
+                || address
+                    .relay_urls
+                    .iter()
+                    .any(|relay| !APPROVED_RELEASE_RELAYS.contains(&relay.as_str()))
+            {
+                return Err(Error::InvalidFields);
+            }
+        }
+        Ok(directory)
     }
 
     fn from_optional_configuration(value: Option<&str>) -> Result<Option<Self>> {
@@ -99,5 +131,59 @@ mod tests {
         );
         let wrong_service = encoded.replace("bluefin/connect/1", "bluefin/device-link/2");
         assert!(ConnectDirectory::from_optional_configuration(Some(&wrong_service)).is_err());
+    }
+    #[test]
+    fn connect_directory_release_asset_is_used_without_local_build_configuration() {
+        let release = ConnectDirectory {
+            version: 1,
+            server_address: ServerAddress {
+                endpoint_id: [7; 32],
+                server_certificate_sha256: [8; 32],
+                service: "bluefin/connect/1".into(),
+                relay_urls: vec![APPROVED_RELEASE_RELAYS[0].into()],
+                direct_addresses: Vec::new(),
+            },
+        };
+        let encoded = serde_json::to_string(&release).unwrap();
+        assert_eq!(
+            ConnectDirectory::from_release_configuration(None, &encoded).unwrap(),
+            Some(release.clone())
+        );
+        let mut override_directory = release.clone();
+        override_directory.server_address.endpoint_id = [9; 32];
+        let override_json = serde_json::to_string(&override_directory).unwrap();
+        assert_eq!(
+            ConnectDirectory::from_release_configuration(Some(&override_json), &encoded).unwrap(),
+            Some(override_directory)
+        );
+        assert!(ConnectDirectory::from_release_configuration(Some("{}"), &encoded).is_err());
+        assert!(
+            ConnectDirectory::from_release_configuration(Some(""), &encoded)
+                .unwrap()
+                .is_none()
+        );
+        let unapproved = encoded.replace(APPROVED_RELEASE_RELAYS[0], "https://unapproved.example/");
+        assert!(ConnectDirectory::from_release_configuration(None, &unapproved).is_err());
+        let mut direct = release;
+        direct.server_address.direct_addresses = vec!["192.0.2.1:443".parse().unwrap()];
+        assert!(
+            ConnectDirectory::from_release_configuration(
+                None,
+                &serde_json::to_string(&direct).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn connect_directory_committed_release_is_canonical_and_public_when_present() {
+        if let Some(directory) =
+            ConnectDirectory::from_release_configuration(None, RELEASE_CONFIGURATION).unwrap()
+        {
+            assert_eq!(
+                serde_json::to_string(&directory).unwrap() + "\n",
+                RELEASE_CONFIGURATION
+            );
+        }
     }
 }
