@@ -285,13 +285,75 @@
     });host.appendChild(grid);if(!items.length)host.appendChild(el('p','No items are visible to this account.'));
   }
   function loadItems(types,offset){var version=epoch;return readCatalog(itemsPath(types,offset)).then(function(result){if(version!==epoch)return;var old=content.querySelector('.results');if(old)old.remove();var host=el('div',undefined,'results');renderItems(result.Items||[],host);var actions=el('div',undefined,'actions');if(offset)actions.appendChild(button('Previous page',function(){return loadItems(types,Math.max(0,offset-40));}));if((result.Items||[]).length===40)actions.appendChild(button('Next page',function(){return loadItems(types,offset+40);}));host.appendChild(actions);content.appendChild(host);focusFirst(host);});}
-  function details(item){if((item.Type==='Program'||item.Type==='LiveTvProgram')&&/^[a-f0-9-]{32,36}$/i.test(item.ChannelId||''))item={Id:item.ChannelId,Type:'TvChannel'};epoch++;var version=epoch;return request('/Items/'+encodeURIComponent(item.Id)+'?Fields=Overview,MediaStreams,ExternalUrls,RunTimeTicks').then(function(detail){if(version!==epoch)return;pushBrowse();var host=el('section',undefined,'detail');host.appendChild(el('h1',detail.Name||'Untitled'));if(detail.Overview)host.appendChild(el('p',detail.Overview));var actions=el('div',undefined,'actions');
+  function relationshipLoader(version,account,viewer){
+    return window.BluefinRelationships.create({user:viewer,current:function(){
+      if(version!==epoch||account!==token||viewer!==user||!accountForeground())throw accountCancelled();
+    },get:function(path,query){return readCatalog(queryPath('/'+path,query||[]));}});
+  }
+  async function relationshipPage(title,kind,item,offset,seriesId){
+    offset=offset||0;var version=++epoch,account=token,viewer=user;
+    var loader=relationshipLoader(version,account,viewer),value;
+    if(kind==='seasons')value=await loader.seasons(item.Id,offset,40);
+    else if(kind==='episodes'){
+      if(!seriesId){var series=await loader.series(item);if(!series)throw Error('This season has no visible series.');seriesId=series.Id;}
+      value=await loader.episodes(seriesId,item.Id,offset,40);
+    }else value=await loader.members(item.Id,null,offset,40);
+    if(version!==epoch||account!==token)return;
+    pushBrowse();content.appendChild(el('h2',title));content.appendChild(button('Back',backToBrowse));
+    renderItems(value.Items,content);
+    if(offset)content.appendChild(button('Previous page',function(){return relationshipPage(title,kind,item,Math.max(0,offset-40),seriesId);}));
+    if(offset+value.Items.length<value.TotalRecordCount)content.appendChild(button('Next page',function(){return relationshipPage(title,kind,item,offset+value.Items.length,seriesId);}));
+    focusFirst(content);
+  }
+  async function franchisePage(reference,movie,offset){
+    offset=offset||0;var version=++epoch,account=token,viewer=user,loader=relationshipLoader(version,account,viewer);
+    var value=await loader.catalog(reference,offset,40);
+    if(version!==epoch||account!==token)return;
+    pushBrowse();content.appendChild(el('h2',value.collection.title));content.appendChild(button('Back',backToBrowse));
+    for(const record of value.results){
+      var card=el('section',undefined,'detail');card.appendChild(el('h3',record.title+(record.year?' ('+record.year+')':'')));
+      var matches=await readCatalog(queryPath('/Users/'+viewer+'/Items',[['IncludeItemTypes','Movie'],['Recursive',true],['CollapseBoxSetItems',false],['AnyProviderIdEquals','Tmdb.'+record.id.value],['Fields','ProviderIds'],['Limit',200]]));
+      if(version!==epoch||account!==token||viewer!==user)throw accountCancelled();
+      var owned=rows(matches).filter(function(row){return row.Type==='Movie'&&Object.entries(row.ProviderIds||{}).some(function(entry){return entry[0].toLowerCase()==='tmdb'&&String(entry[1])===String(record.id.value);});});
+      if(owned.length)owned.forEach(function(row){card.appendChild(button('Open in your library',function(){return details(row);}));});
+      else card.appendChild(el('p','Catalog only — not available in this library.','muted'));
+      content.appendChild(card);
+    }
+    if(offset)content.appendChild(button('Previous page',function(){return franchisePage(reference,movie,Math.max(0,offset-40));}));
+    if(value.nextStartIndex!==null&&value.nextStartIndex!==undefined)content.appendChild(button('Next page',function(){return franchisePage(reference,movie,value.nextStartIndex);}));
+    focusFirst(content);
+  }
+  async function detailRelationships(detail,host,version,account,viewer){
+    const loader=relationshipLoader(version,account,viewer);
+    try{
+      if(detail.Type==='Episode'){
+        const series=await loader.series(detail);
+        if(series)host.appendChild(button('View series: '+series.Name,function(){return relationshipPage(series.Name,'seasons',series,0);}));
+        else host.appendChild(el('p','This episode has no visible series in this library.','muted'));
+      }else if(detail.Type==='Movie'){
+        const collections=await loader.all(function(start,size){return loader.collections(detail.Id,start,size);});
+        const other=new Map();
+        for(const collection of collections){
+          host.appendChild(button(collection.Name,function(){return relationshipPage(collection.Name,'collection',collection,0);}));
+          const value=await loader.members(collection.Id,detail.Id,0,12);for(const film of value.Items)other.set(film.Id,film);
+        }
+        const reference=await loader.franchise(detail);
+        if(reference){host.appendChild(button('View '+reference.title,function(){return franchisePage(reference,detail,0);}));const value=await loader.members(String(reference.id.value),detail.Id,0,12,true);for(const film of value.Items)other.set(film.Id,film);}
+        if(other.size){host.appendChild(el('h2','Other films in your library'));renderItems(Array.from(other.values()),host);}
+      }
+    }catch(error){if(version===epoch&&account===token&&viewer===user&&accountForeground()){host.appendChild(el('p',error.message||'Related titles could not load.','muted'));host.appendChild(button('Retry related titles',function(){return details(detail);}));}}
+  }
+  function details(item){if((item.Type==='Program'||item.Type==='LiveTvProgram')&&/^[a-f0-9-]{32,36}$/i.test(item.ChannelId||''))item={Id:item.ChannelId,Type:'TvChannel'};epoch++;var version=epoch,account=token,viewer=user;return request('/Users/'+encodeURIComponent(viewer)+'/Items/'+encodeURIComponent(item.Id)+'?Fields=Overview,MediaStreams,ExternalUrls,RunTimeTicks,SeriesId,SeriesName,SeasonId,ParentId,ProviderIds').then(function(detail){if(version!==epoch)return;pushBrowse();var host=el('section',undefined,'detail');host.appendChild(el('h1',detail.Name||'Untitled'));if(detail.Overview)host.appendChild(el('p',detail.Overview));var actions=el('div',undefined,'actions');
     if(detail.IsFolder||['Series','Season','MusicAlbum','MusicArtist','Playlist','BoxSet','CollectionFolder'].indexOf(detail.Type)>=0){actions.appendChild(button('Browse',function(){return browse(detail);},true));}
     else {actions.appendChild(button('Play',function(){return play(detail);},true));if(detail.UserData&&detail.UserData.PlaybackPositionTicks)actions.appendChild(button('Resume',function(){return play(detail,detail.UserData.PlaybackPositionTicks);}));if(detail.Type==='Audio')actions.appendChild(button('Add to queue',function(){queue=policy.apply({op:'queue',state:queue,action:'add',item:detail.Id.replace(/-/g,'')});message('Added to this TV queue.');}));}
     (detail.ExternalUrls||[]).slice(0,10).forEach(function(link){try{var handoff=policy.apply({op:'handoff',url:link.Url});var label=(handoff.kind==='player'?'Watch on ':'Open on ')+handoff.provider;actions.appendChild(button(label,function(){return stop().then(function(){return platform.handoff(handoff.url);});}));}catch(e){/* Only exact supported public provider watch URLs get a handoff. */}});
     actions.appendChild(button('Back',backToBrowse));host.appendChild(actions);content.appendChild(host);focusFirst(host);
+    return detailRelationships(detail,host,version,account,viewer);
   });}
   function browse(item,offset) {
+    if(item.Type==='Series')return relationshipPage(item.Name,'seasons',item,offset);
+    if(item.Type==='Season')return relationshipPage(item.Name,'episodes',item,offset);
+    if(item.Type==='BoxSet')return relationshipPage(item.Name,'collection',item,offset);
     offset=offset||0;var version = ++epoch;
     var filter=item.Type==='MusicArtist'?'ArtistIds='+encodeURIComponent(item.Id)+'&IncludeItemTypes=MusicAlbum,Audio,MusicVideo&Recursive=true':'ParentId='+encodeURIComponent(item.Id);
     return readCatalog('/Items?UserId='+encodeURIComponent(user)+'&'+filter+'&Limit=40&StartIndex='+offset+'&Fields=Overview,MediaStreams,ExternalUrls,RunTimeTicks').then(function(result) {

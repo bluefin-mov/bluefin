@@ -1364,11 +1364,46 @@ function collectionCall(route,start,size=60){
 }
 
 async function loadCollectionWindow(route,get,current,signal,user){
- route.window=BluefinBrowse.createWindow(async(start,size)=>safeBrowsePage(await get('Users/'+user+'/Items',collectionCall(route,start,size))),
+ const relationships=BluefinRelationships.create({get,user,current});
+ if(route.relationship==='episodes'&&!route.seriesId){const series=await relationships.series(route.headerItem);current();if(!series)throw Error('This season has no visible series.');route.seriesId=series.Id;}
+ let fetchPage=(start,size)=>get('Users/'+user+'/Items',collectionCall(route,start,size));
+ if(route.relationship==='seasons')fetchPage=(start,size)=>relationships.seasons(route.parent,start,size);
+ if(route.relationship==='episodes')fetchPage=(start,size)=>relationships.episodes(route.seriesId,route.parent,start,size);
+ if(route.relationship==='collectionMovies')fetchPage=(start,size)=>relationships.members(route.parent,route.excludeItemId,start,size);
+ if(route.relationship==='franchise')fetchPage=(start,size)=>relationships.members(String(route.franchise.id.value),route.excludeItemId,start,size,true);
+ route.window=BluefinBrowse.createWindow(async(start,size)=>safeBrowsePage(await fetchPage(start,size)),
   {current:()=>state.route===route&&!signal.aborted,changed:window=>{state.rows=window.items();route.total=window.total;scheduleVirtualViews();}});
  if(route.total>0){route.window.total=route.total;route.window.known=true;}
  const resume=Math.floor((route.resumeStart||0)/route.window.size)*route.window.size;route.window.desired=[resume,resume+route.window.size];
  await route.window.request(resume);current();state.rows=route.window.items();route.total=route.window.total;route.restoreScroll=route.savedScrollY!==undefined;
+ if(route.relationship==='franchise'){
+  route.franchiseCatalog=[];let start=0;
+  do{const value=await relationships.catalog(route.franchise,start,60);current();route.franchise=value.collection;route.franchiseCatalog.push(...value.results);start=value.nextStartIndex??null;}while(start!==null);
+ }
+}
+async function loadItemRelationships(route,get,current,user){
+ const loader=BluefinRelationships.create({get,user,current}),item=route.item;
+ route.relationships={series:null,collections:[],franchise:null,other:[],problem:''};
+ try{
+  if(item.Type==='Episode'||item.Type==='Season'){const series=await loader.series(item);current();route.relationships.series=series;return;}
+  if(item.Type!=='Movie')return;
+  const collections=await loader.all((start,size)=>loader.collections(item.Id,start,size));current();route.relationships.collections=collections;
+  const films=new Map();
+  for(const collection of collections){const page=await loader.members(collection.Id,item.Id,0,12);current();for(const film of page.Items)films.set(id(film.Id),film);}
+  route.relationships.other=Array.from(films.values());
+  const franchise=await loader.franchise(item);current();route.relationships.franchise=franchise;
+  if(franchise){const page=await loader.members(String(franchise.id.value),item.Id,0,12,true);current();for(const film of page.Items)films.set(id(film.Id),film);route.relationships.other=Array.from(films.values());}
+ }catch(error){current();route.relationships.problem=error.message||'Related titles could not load.';}
+}
+function itemRelationshipsView(main,route){
+ const value=route.relationships;if(!value)return;
+ if(value.series)main.append(action('View series: '+value.series.Name,()=>openItem(value.series),'hero-secondary','shows'));
+ else if(route.item.Type==='Episode'&&!route.loading&&!value.problem)main.append(node('p','This episode has no visible series in this library.','secondary'));
+ if(value.collections.length){const section=node('section');section.append(node('h2','Collections'));
+  for(const collection of value.collections)section.append(action(collection.Name,()=>openCollection(collection.Name,'Movie',id(collection.Id),null,{headerItem:collection,relationship:'collectionMovies',excludeItemId:route.item.Id}),'hero-secondary','library'));main.append(section);}
+ if(value.franchise)main.append(action('View '+value.franchise.title,()=>openCollection(value.franchise.title,'Movie',null,null,{relationship:'franchise',franchise:value.franchise,excludeItemId:route.item.Id}),'hero-secondary','movies'));
+ if(value.other.length)main.append(shelf('Other films in your library',value.other));
+ if(value.problem)main.append(node('p',value.problem,'error'),action('Retry related titles',loadRoute));
 }
 
 function catalogRetryDelay(response){
@@ -1913,7 +1948,7 @@ async function loadRoute(onUsable){
      current();route.related=results;
     }
    }
-   await availability;
+   await Promise.all([availability,loadItemRelationships(route,get,current,user)]);
   }
  }finally{
   if(controller===routeController){
@@ -1957,8 +1992,9 @@ async function openItem(item,recordSelection=true){
  if(item.Type==='Audio')return play(item,[item],0);
  if(item.Type==='MusicArtist')return openCollection(item.Name,'MusicAlbum,Audio,MusicVideo',null,id(item.Id),{headerItem:item});
  if(['MusicAlbum','Playlist','Series','Season','CollectionFolder','Folder','BoxSet'].includes(item.Type)||item.IsFolder){
-  const type=['Series','Season'].includes(item.Type)?'Episode':['MusicAlbum','Playlist'].includes(item.Type)?'Audio':null;
-  return openCollection(item.Name,type,id(item.Id),null,{headerItem:item});
+  const type=item.Type==='Series'?'Season':item.Type==='Season'?'Episode':['MusicAlbum','Playlist'].includes(item.Type)?'Audio':item.Type==='BoxSet'?'Movie':null;
+  const relationship={Series:'seasons',Season:'episodes',BoxSet:'collectionMovies'}[item.Type];
+  return openCollection(item.Name,type,id(item.Id),null,{headerItem:item,relationship});
  }
  state.back.push({...state.route});state.route={kind:'detail',item};await loadRoute();
 }
@@ -4825,12 +4861,17 @@ function libraryView(){
  else if(route.kind==='programme')programmeView(main,route.item);
  else if(route.kind==='collection'){
    collectionView(main,route);
+   if(route.relationship==='franchise'&&route.franchiseCatalog?.length){
+    const section=node('section');section.append(node('h2','Film-series catalog'),node('p','Catalog information. Open a title to check its exact availability in your library.','secondary'));
+    for(const record of route.franchiseCatalog){const title=specialistRecord(record);if(title)section.append(action(title.name+(title.year?' ('+title.year+')':''),()=>openPublicTitle(title),'hero-secondary','info'));}
+    main.append(section);
+   }
   }else if(route.kind==='live'){
    publicLiveView(main,route);
    if(state.mode!=='mesh')main.append(node('p','Browse your channels. Use the paired Bluefin app to play live TV.','secondary'));
    liveGuideView(main,route);
   }else if(route.kind==='detail'){
-  const item=route.item;main.append(featureView(item));
+  const item=route.item;main.append(featureView(item));itemRelationshipsView(main,route);
   if(item.Type==='TvChannel'&&state.mode!=='mesh')main.append(node('p','Use the paired Bluefin app to play this live channel.','secondary'));
   const information=node('section',undefined,'detail-information');information.append(node('h2','About'),node('p',item.Overview||'No description is available for this title.'));
   if(item.Genres?.length)information.append(node('p',item.Genres.join(' · '),'secondary'));main.append(information);

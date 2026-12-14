@@ -48,6 +48,7 @@ function stage(repo,policyWasm,engine,platform,out,qualifiedScripts){
   files.push({path:relative,bytes,sha256:sha(bytes)});
  }
  for(const name of WEB){const bytes=regular(path.join(root,'web',name));add(name,name.endsWith('.js')?servedScript(name,bytes):bytes);}
+ add('media-relationships.js',servedScript('media-relationships.js',regular(path.join(universal,'media-relationships.js'),1024*1024)));
  add('sports-discovery.js',servedScript('sports-discovery.js',regular(path.join(universal,'sports-discovery.js'),1024*1024)));
  add('platform.js',servedScript('platform.js',regular(path.join(root,platform==='tizen'?'platforms/tizen/platform.js':platform==='vizio'?'vizio/platform.js':'web/platform.js'))));
  if(platform==='tizen')add('config.xml',regular(path.join(root,'platforms/tizen/config.xml')));

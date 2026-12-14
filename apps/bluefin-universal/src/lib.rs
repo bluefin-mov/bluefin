@@ -2,6 +2,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 pub mod catalog;
+pub mod relationships;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_account_vault;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ui"))]
