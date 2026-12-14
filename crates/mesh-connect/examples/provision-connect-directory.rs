@@ -1,4 +1,5 @@
-//! Fetch a release trust descriptor from an operator-configured HTTPS origin.
+//! Provision a release trust descriptor from an authenticated deployment export
+//! or an operator-configured HTTPS origin.
 //! Run through a source-bound Forge workflow, then bake the same output into
 //! every client core using BLUEFIN_CONNECT_DIRECTORY_JSON.
 use mesh_connect::connect_directory::ConnectDirectory;
@@ -6,9 +7,9 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     error::Error,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use url::Url;
@@ -120,39 +121,75 @@ fn fetch_directory(endpoint: &Url) -> AnyResult<ConnectDirectory> {
     directory_response(&response)
 }
 
-fn arguments() -> AnyResult<Option<(Url, PathBuf)>> {
+enum TrustedInput {
+    Https(Url),
+    DeploymentFile(PathBuf),
+}
+
+fn deployment_descriptor(path: &Path) -> AnyResult<ConnectDirectory> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err("The deployment descriptor must be a regular retained file".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take((MAX_DESCRIPTOR_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    release_descriptor(&bytes)
+}
+
+fn arguments_from(
+    arguments: impl Iterator<Item = String>,
+) -> AnyResult<Option<(TrustedInput, PathBuf)>> {
     let mut origin = None;
+    let mut descriptor = None;
     let mut output = None;
-    let mut args = env::args().skip(1);
+    let mut args = arguments;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--origin" if origin.is_none() => {
                 origin = Some(args.next().ok_or("--origin needs a value")?)
+            }
+            "--descriptor-file" if descriptor.is_none() => {
+                descriptor = Some(PathBuf::from(
+                    args.next().ok_or("--descriptor-file needs a file")?,
+                ));
             }
             "--out" if output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or("--out needs a file")?))
             }
             "--help" | "-h" => {
                 println!(
-                    "provision-connect-directory --origin TRUSTED_HTTPS_ORIGIN --out NEW_JSON_FILE"
+                    "provision-connect-directory (--origin TRUSTED_HTTPS_ORIGIN | --descriptor-file AUTHENTICATED_EXPORT) --out NEW_JSON_FILE"
                 );
                 return Ok(None);
             }
-            _ => return Err("Use --origin TRUSTED_HTTPS_ORIGIN --out NEW_JSON_FILE".into()),
+            _ => {
+                return Err(
+                    "Use exactly one of --origin or --descriptor-file, plus --out NEW_JSON_FILE"
+                        .into(),
+                );
+            }
         }
     }
-    let endpoint = directory_endpoint(&origin.ok_or("--origin is required")?)?;
-    Ok(Some((endpoint, output.ok_or("--out is required")?)))
+    let input = match (origin, descriptor) {
+        (Some(origin), None) => TrustedInput::Https(directory_endpoint(&origin)?),
+        (None, Some(path)) => TrustedInput::DeploymentFile(path),
+        _ => return Err("Choose exactly one trusted input: --origin or --descriptor-file".into()),
+    };
+    Ok(Some((input, output.ok_or("--out is required")?)))
 }
 
 fn main() -> AnyResult<()> {
-    let Some((endpoint, output)) = arguments()? else {
+    let Some((input, output)) = arguments_from(env::args().skip(1))? else {
         return Ok(());
     };
     if output.exists() {
         return Err("The output already exists; retain it and choose a new release file".into());
     }
-    let directory = fetch_directory(&endpoint)?;
+    let directory = match input {
+        TrustedInput::Https(endpoint) => fetch_directory(&endpoint)?,
+        TrustedInput::DeploymentFile(path) => deployment_descriptor(&path)?,
+    };
     let mut bytes = serde_json::to_vec(&directory)?;
     bytes.push(b'\n');
     let mut options = OpenOptions::new();
@@ -198,6 +235,47 @@ mod tests {
                 ],
             },
         }
+    }
+
+    #[test]
+    fn release_input_requires_one_explicit_trust_source() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|value| (*value).to_owned()));
+        assert!(parse(&["--out", "release.json"]).is_err());
+        assert!(
+            parse(&[
+                "--origin",
+                "https://directory.example.org",
+                "--descriptor-file",
+                "export.json",
+                "--out",
+                "release.json"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--descriptor-file",
+                "export.json",
+                "--descriptor-file",
+                "other.json",
+                "--out",
+                "release.json"
+            ])
+            .is_err()
+        );
+        let (source, _) = parse(&["--descriptor-file", "export.json", "--out", "release.json"])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(source, TrustedInput::DeploymentFile(_)));
+        let (source, _) = parse(&[
+            "--origin",
+            "https://directory.example.org",
+            "--out",
+            "release.json",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(source, TrustedInput::Https(_)));
     }
 
     #[test]

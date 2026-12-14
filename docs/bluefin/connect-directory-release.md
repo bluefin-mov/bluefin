@@ -4,18 +4,22 @@ A release contains one trusted directory descriptor for Apple, Android, desktop,
 
 ## Prepare the release artifact
 
-Configure `BLUEFIN_RELEASE_DIRECTORY_ORIGIN` in the authorized release environment with the product's trusted HTTPS origin. Keep deployment URLs and downloaded descriptors outside the repository. Create a fresh output path in the release evidence directory.
+Obtain the descriptor through one authorized release channel. The preferred deployment path reads `/Bluefin/Connect/Directory` on the running service's loopback interface through the existing verified SSH connection or an equivalent authenticated deployment channel. Retain that exported JSON and the deployment receipt outside the repository. The export must come from the verified service identity; a user-supplied file, invitation, QR code, or first unverified network response is not a trust source.
 
 Run the following as a step in a source-bound standalone Forge workflow:
 
 ```sh
 cargo +1.99.1 run --locked -p mesh-connect --no-default-features \
   --example provision-connect-directory -- \
-  --origin "$BLUEFIN_RELEASE_DIRECTORY_ORIGIN" \
+  --descriptor-file "$BLUEFIN_DEPLOYMENT_DIRECTORY_EXPORT" \
   --out "$BLUEFIN_RELEASE_DIRECTORY_FILE"
 ```
 
-The helper requests `/Bluefin/Connect/Directory` over HTTPS without redirects. It validates the typed descriptor, refuses unapproved relay routes, requires at least one of the two existing Bluefin relays, and removes every direct IP address. It writes canonical JSON to a new file and reports the SHA-256 of the exact bytes. Preserve that file and receipt with the source commit and release manifest. An unavailable endpoint or invalid descriptor must fail the release step.
+An independently configured trusted HTTPS origin is an alternative release channel. Use `--origin "$BLUEFIN_RELEASE_DIRECTORY_ORIGIN"` instead of `--descriptor-file`. The helper accepts exactly one source and never falls back from one channel to the other. HTTPS requests must return 200 without redirects. No deployment URL is stored in the repository.
+
+Both paths enforce the same 8 KiB limit, typed descriptor validation, and existing relay allowlist. The helper refuses unapproved relay routes, requires at least one of the two existing Bluefin relays, and removes every direct IP address. It writes canonical JSON to a new file and reports the SHA-256 of the exact bytes. Preserve that file and receipt with the source commit and release manifest. An unavailable source or invalid descriptor must fail the release step.
+
+Release signing and the recorded deployment provenance distribute the trusted public descriptor to users. End users do not need the deployment SSH connection, an HTTPS bootstrap service, or an account on the directory server. This is a release-time trust decision, not trust on first use.
 
 ## Build every client with the same descriptor
 
@@ -29,4 +33,4 @@ An absent or empty compiled value returns `None` for development and isolated te
 
 Verify a fresh installation publishes an eight-symbol code without an existing library account; a second fresh installation resolves it through the compiled directory and completes ordinary reciprocal pairing. Include a connected authorizer so the receiver then gets its own account-bound library session. Check that a wrong certificate, unsupported relay, HTTP redirect, and changed request replay fail without changing authorization flows.
 
-A directory identity rotation is a release change. Fetch and review a new descriptor through the configured HTTPS origin, retain its new hash, and rebuild all client cores. Keep the preceding directory available while supported installed versions still pin it. Retain the preceding packages and descriptor together for rollback; clients must not silently replace their pins from a runtime response.
+A directory identity rotation is a release change. Obtain and review a new descriptor through an authenticated deployment export or the configured HTTPS origin, retain its new hash, and rebuild all client cores. Keep the preceding directory available while supported installed versions still pin it. Retain the preceding packages and descriptor together for rollback; clients must not silently replace their pins from a runtime response.
