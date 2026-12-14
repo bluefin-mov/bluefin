@@ -138,7 +138,11 @@ pub(super) fn status(owner: &Owner) -> &'static str {
         .any(|handoff| handoff.approved && !handoff.removed)
     {
         "approved"
-    } else if owner.library_handoffs.iter().any(|handoff| handoff.removed) {
+    } else if owner
+        .library_handoffs
+        .iter()
+        .any(|handoff| handoff.removed && handoff.peer.is_some())
+    {
         "access_removed"
     } else {
         "none"

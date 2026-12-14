@@ -1270,3 +1270,64 @@ async fn mesh_device_access_nas_restarts_with_superseded_approval_cancellation()
     stop.send_replace(true);
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn mesh_device_access_closing_unconfirmed_nas_code_clears_unbound_library_work() {
+    use crate::handlers::bluefin_device_links;
+    let f = Fixture::new().await;
+    let user = account(&f, "canceled_local_consent").await;
+    let identity = DeviceIdentity::from_seed([184; 32]).unwrap();
+    let links = bluefin_device_links::Service::open(
+        f.db.clone(),
+        identity,
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let mut inner = (*f.state).clone();
+    inner.auth_service = Arc::new(AccountAuth(auth(&f, user, true).await));
+    let state = AppState::from_inner(inner)
+        .with_mesh_accounts(f.service.clone())
+        .with_device_links(links.clone());
+    links
+        .clone()
+        .issue_local_library(state.clone(), user, 60)
+        .await
+        .unwrap();
+    let closed = post_json(
+        bluefin_device_links::routes().with_state(state.clone()),
+        "/Bluefin/Connect/Devices",
+        json!({"action":"close"}),
+    )
+    .await;
+    assert_eq!(closed.0, StatusCode::OK);
+    assert!(closed.1["code"].is_null());
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let running = links.clone();
+    let worker = tokio::spawn(async move {
+        running.run_with_library(state, Some(user), stopping).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let encoded: String =
+                sqlx::query_scalar("SELECT Peers FROM BluefinDeviceLinkState WHERE Id=1")
+                    .fetch_one(f.db.pool())
+                    .await
+                    .unwrap();
+            let saved: Value = serde_json::from_str(&encoded).unwrap();
+            if saved["library_handoffs"][0]["withdrawn"] == true {
+                assert_eq!(saved["library_handoffs"][0]["removed"], true);
+                assert!(saved["issue"].is_null());
+                assert!(saved["issuer_state"].is_null());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("unconfirmed cancellation must not leave permanent pending library work");
+    stop.send_replace(true);
+    worker.await.unwrap();
+    assert_eq!(counts(&f).await, (0, 0, 0));
+}
