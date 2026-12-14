@@ -25,7 +25,7 @@ fn publication_reply(row: &SqliteRow) -> Result<Value, ApiError> {
 impl Service {
     /// The transport authenticates the publisher's own key. A fresh installation
     /// needs no media account because this operation creates no library grant.
-    pub(crate) async fn publish_device_offer(
+    pub(in super::super) async fn publish_device_offer(
         &self,
         state: &AppState,
         device: DeviceRequest<'_>,
