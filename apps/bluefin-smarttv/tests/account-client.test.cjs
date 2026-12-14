@@ -67,3 +67,34 @@ test('catalogue artwork shares the native read budget while cleanup bypasses que
  pending.forEach(resolve=>resolve());const results=await settled;
  assert(results.every(result=>result.status==='rejected'&&result.reason.name==='AbortError'));assert.equal(maximum,4);
 });
+
+test('saved library selection fences old reads and adopts only its returned opaque owner',async()=>{
+ let release;const selected={...identity,handle:'bluefin-mesh-v1:'+'b'.repeat(64),user:'2'.repeat(32)},calls=[];
+ const owner=create({invoke:async command=>{
+  calls.push(command);if(command.op==='resume')return identity;
+  if(command.op==='openLibrary')return selected;
+  if(command.op==='request'&&command.handle===identity.handle)return new Promise(resolve=>release=resolve);
+  return {Items:[]};
+ }});
+ await owner.resume();const old=owner.request('/Items');await Promise.resolve();
+ await owner.openLibrary('c'.repeat(64));release({Items:[{Id:'old account'}]});
+ await assert.rejects(old,{name:'AbortError'});await owner.request('/Items');
+ assert.equal(calls.at(-1).handle,selected.handle);assert.equal(owner.session.user,selected.user);
+ assert.deepEqual(calls.find(call=>call.op==='openLibrary'),{op:'openLibrary',id:'c'.repeat(64)});
+});
+test('a library opening while the page suspends cannot publish a new selected account',async()=>{
+ let release;const owner=create({invoke:async command=>{
+  if(command.op==='openLibrary')return new Promise(resolve=>release=resolve);return null;
+ }});
+ const opening=owner.openLibrary('c'.repeat(64));await Promise.resolve();await owner.suspend();release(identity);
+ await assert.rejects(opening,{name:'AbortError'});assert.equal(owner.session,null);
+});
+test('saved library list accepts bounded opaque identities and rejects duplicate or invalid sources',async()=>{
+ const row={id:'c'.repeat(64),label:'Family library',current:false};
+ for(const libraries of [[row,row],[{...row,id:'https://server.invalid'}],[{...row,current:'yes'}]]){
+  const owner=create({invoke:async()=>({libraries})});await assert.rejects(owner.libraries(),/could not be verified/);
+ }
+ const owner=create({invoke:async()=>({libraries:[row],progress:'Library ready.'})});
+ assert.equal((await owner.libraries()).libraries[0].id,row.id);
+ assert.throws(()=>owner.openLibrary('https://server.invalid'),/Invalid saved library/);
+});

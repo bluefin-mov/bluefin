@@ -114,24 +114,17 @@ pub fn qr_image(text: String, appearance: String, format: String) -> Result<Stri
 
 #[wasm_bindgen(js_name = webLinkedLibraries)]
 pub async fn linked_libraries() -> Result<String, JsValue> {
-    mesh::library_links::sources()
+    run_account(Command::Libraries)
         .await
         .map(|value| value.to_string())
         .map_err(error)
 }
 #[wasm_bindgen(js_name = webLinkedLibraryOpen)]
 pub async fn open_linked_library(id: String) -> Result<String, JsValue> {
-    let owner = ACCOUNT.with(Clone::clone);
-    let transition = owner.begin(true).map_err(error)?;
-    mesh::library_links::resume_account();
-    let session = mesh::library_links::open_source(&id).await.map_err(error)?;
-    transition
-        .connected(session.token.clone(), |handle| async move {
-            mesh::suspend(&handle).await
-        })
+    run_account(Command::OpenLibrary { id })
         .await
-        .map_err(error)?;
-    Ok(tv_account::progress(mesh::Progress::Connected(session)).to_string())
+        .map(|value| value.to_string())
+        .map_err(error)
 }
 /// All private account traffic uses the captured Rust PQ session. There is no
 /// URL, bearer, device-seed or relay override in this TV port.
@@ -183,6 +176,28 @@ fn retire_account(expected: Option<String>) -> crate::protocol::Result<Retiremen
 async fn run_account(command: Command) -> crate::protocol::Result<Value> {
     let owner = ACCOUNT.with(Clone::clone);
     match command {
+        Command::Libraries => {
+            let transition = owner.begin(false)?;
+            let value = mesh::library_links::sources().await?;
+            transition.current()?;
+            return Ok(value);
+        }
+        Command::OpenLibrary { id } => {
+            let previous = owner.current_handle();
+            let transition = owner.begin(false)?;
+            mesh::library_links::resume_account();
+            let session = mesh::library_links::open_source(&id).await?;
+            transition
+                .connected(session.token.clone(), |handle| async move {
+                    mesh::suspend(&handle).await
+                })
+                .await?;
+            if let Some(previous) = previous.filter(|previous| previous != &session.token) {
+                mesh::suspend(&previous).await?;
+                transition.current()?;
+            }
+            return Ok(tv_account::connected(&session));
+        }
         Command::Suspend => {
             mesh::library_links::suspend_account();
             let handle = owner.suspend();

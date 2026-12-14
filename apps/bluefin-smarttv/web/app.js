@@ -11,7 +11,7 @@
   var connectionPanel=content.querySelector('.signin');
   try { freeTVEnabled=localStorage.getItem("bluefin.freeTV.enabled")!=="false"; } catch(_) {}
   function stopGuideClock(){if(stopPublicGuide){stopPublicGuide();stopPublicGuide=null;}if(guideClock){clearInterval(guideClock.timer);guideClock=null;}}
-  var accountEngine=null,accountMedia=null,libraryDevice=null,accountLifecycle=0,pageExited=false,accountSuspension=null;
+  var accountEngine=null,accountMedia=null,libraryDevice=null,accountLifecycle=0,pageExited=false,accountSuspension=null,libraryResumePending=false;
   function accountForeground(){return !document.hidden&&!pageExited;}
   function accountCancelled(){return Object.assign(Error('The TV account changed or the app entered the background.'),{name:'AbortError'});}
   var accountClient=window.BluefinTVAccount.create({invoke:async function(command){
@@ -75,6 +75,39 @@
     panel.appendChild(button('Check approval',async function(){
       const state=await accountClient.approvalStatus();if(state.enrollmentReady)await acceptAccount(await accountClient.resume());else showApproval(state);
     }));
+  }
+  function connectionProgress(message){
+    if(typeof message!=='string'||message.length>240)return;
+    const line=node('connectionProgress');line.textContent=message;line.hidden=!message;
+  }
+  async function savedLibrariesScreen(version){
+    content.appendChild(el('h2','Libraries & sources'));
+    content.appendChild(el('p','Each saved library uses this TV’s own authorized connection.','muted'));
+    const result=await accountClient.libraries();
+    if(version!==epoch||!accountForeground())return;
+    connectionProgress(result.progress||'');
+    for(const source of result.libraries){
+      const row=el('section',undefined,'detail');row.appendChild(el('h3',source.label));
+      if(source.current&&token)row.appendChild(el('p','Current library','muted'));
+      row.appendChild(button(source.current&&token?'Reload library':'Open library',async function(){
+        await stop();if(version!==epoch||!accountForeground())throw accountCancelled();
+        epoch++;cancelCatalog();token='';user='';leaseAvailable=false;
+        await acceptAccount(await accountClient.openLibrary(source.id));
+      }));
+      if(source.current&&token)row.appendChild(button('Remove this library from this TV',signOut));
+      content.appendChild(row);
+    }
+    if(!result.libraries.length)content.appendChild(el('p','No authorized library is saved yet. Connect to an authorized device to add its libraries.','muted'));
+    content.appendChild(button('Connect a device',function(){return show('connect');}));
+    if(publicSurface)content.appendChild(button('Free libraries and public sources',function(){return publicOpen('settings');}));
+    focusFirst(content);
+  }
+  async function receiveReadyLibrary(){
+    if(!libraryResumePending||token||accountClient.busy||!accountForeground())return;
+    libraryResumePending=false;
+    try{await resumeAccount();}catch(error){
+      if(accountForeground()){libraryResumePending=true;connectionProgress('Library access is saved. Recovery will retry when the library reconnects.');}
+    }
   }
   function queryPath(path,values){return path+'?'+values.map(function(pair){return encodeURIComponent(pair[0])+'='+encodeURIComponent(String(pair[1]));}).join('&');}
   function itemsPath(kind,offset){var values=[['UserId',user],['Recursive',true],['Limit',40],['StartIndex',offset||0],['Fields','Overview,RunTimeTicks,PrimaryImageAspectRatio'],['SortBy','SortName'],['SortOrder','Ascending']];if(kind)values.push(['IncludeItemTypes',kind]);return queryPath('/Items',values);}
@@ -252,7 +285,7 @@
     if(viewName==='freeTV')return freeTV();
     if(viewName==='libraryDevice'&&token)return libraryDeviceScreen();
     if(!token&&viewName==='account')return libraryAccountScreen();
-    if(publicSurface&&viewName==='sources')return publicOpen('settings');
+    if(viewName==='sources')return savedLibrariesScreen(version);
     if(publicSurface&&viewName==='sports')return publicOpen('sports').then(function(){
       if(token&&version===epoch)content.appendChild(button('Library sports broadcasts',function(){return show('librarySports');}));
     });
@@ -819,6 +852,15 @@
     }
     var key=(event.key&&event.key!=='Unidentified'?event.key:null)||({37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',13:'Enter',10009:'Back',461:'Back',415:'MediaPlay',19:'MediaPause',413:'MediaStop',412:'MediaRewind',417:'MediaFastForward',10232:'MediaTrackPrevious',10233:'MediaTrackNext',10252:'MediaPlayPause'}[event.keyCode]);if(/^Arrow/.test(key)){if(event.target.tagName==='SELECT')return;if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;event.preventDefault();move(key);}else if(key==='Back'||key==='Escape'||key==='Backspace'&&event.target.tagName!=='INPUT'){event.preventDefault();guard(remoteBack);}else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(30);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
   document.addEventListener('visibilitychange',function(){if(document.hidden){if(deviceLinks)deviceLinks.suspend().catch(showError);if(publicSurface)publicSurface.cancel();resetPlaybackControls();guard(stop);guard(suspendAccount);token='';user='';requestControllers.forEach(function(c){c.abort();});}else if(!pageExited){accountLifecycle++;if(deviceLinks)deviceLinks.resume().catch(showError);guard(function(){return resumeAccount();});if(publicSurface&&publicView)guard(function(){return publicSurface.render();});if(token){if(guideClock)guideClock.update();message('Playback stopped while Bluefin was in the background. Select Play to resume.');}}});
+  window.addEventListener('bluefin-library-progress',function(event){
+    if(!pageExited)connectionProgress(event.detail?.message);
+  });
+  window.addEventListener('bluefin-library-linked',function(){
+    if(pageExited)return;
+    if(!token){libraryResumePending=true;guard(receiveReadyLibrary);}
+    else if(viewName==='sources')guard(function(){return show('sources');});
+  });
+  setInterval(function(){if(libraryResumePending)guard(receiveReadyLibrary);},2500);
   window.addEventListener('bluefin-mesh-retired',function(){token='';user='';leaseAvailable=false;guard(stop);guard(suspendAccount);message('The library connection closed. Resume its saved connection to continue.');});
   window.addEventListener('pagehide',function(){pageExited=true;if(deviceLinks)deviceLinks.destroy().catch(showError);if(publicSurface)publicSurface.cancel();stopGuideClock();if(challenge&&challenge.disposeQR)challenge.disposeQR();guard(stop);guard(suspendAccount);token='';});
   setInterval(function(){if(!lease&&!publicPlaying)return;var p=output().position();document.getElementById('clock').textContent=Math.floor(p.position/60)+':'+('0'+Math.floor(p.position%60)).slice(-2);if(Date.now()-lastReport>10000){lastReport=Date.now();guard(function(){return report('/Sessions/Playing/Progress');});}},1000);

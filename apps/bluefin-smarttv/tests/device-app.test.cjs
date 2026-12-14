@@ -7,6 +7,7 @@ async function until(check){for(let i=0;i<100;i++){if(check())return;await tick(
 function fixture(options={}){
  let document,issue=0,peerActive=false,stopBarrier=null,issueBarrier=null,savedAccount=null,engineLoads=0;const nodes=new Map(),requests=[],calls=[],timers=new Map(),events={},listeners={};
  const owner={kind:'connected',handle:'bluefin-mesh-v1:'+'a'.repeat(64),user:'a'.repeat(32)};
+ const other={kind:'connected',handle:'bluefin-mesh-v1:'+'b'.repeat(64),user:'b'.repeat(32)};
  let journal={schema:1,remembered:true,issuing:false,peers:[],pending:null,resources:{shared:[],playing:null}};let serial=0;
  class Element{
   constructor(tag){this.tagName=tag.toUpperCase();this.children=[];this.dataset={};this.style={};this.attributes={};this.value='';this.text='';this.disabled=false;this.hidden=false;
@@ -46,6 +47,10 @@ function fixture(options={}){
    const command=JSON.parse(raw);calls.push({account:command});let value=null;
    if(command.op==='begin')value=savedAccount=owner;
    else if(command.op==='resume')value=savedAccount||{kind:'empty'};
+   else if(command.op==='libraries')value={libraries:[
+    {id:'c'.repeat(64),label:'First library',current:savedAccount?.handle===owner.handle},
+    {id:'d'.repeat(64),label:'Second library',current:savedAccount?.handle===other.handle}],progress:'Library ready.'};
+   else if(command.op==='openLibrary'){assert.equal(command.id,'d'.repeat(64));value=savedAccount=other;}
    else if(command.op==='discard'||command.op==='logout'){savedAccount=null;value={kind:'empty'};}
    else if(command.op==='request'){
     assert.equal(command.handle,savedAccount?.handle);requests.push(command);
@@ -63,7 +68,7 @@ function fixture(options={}){
  const hook="globalThis.testTV={show,connect:connectionScreen,playPeer:playPeerSong,connectAccount:async code=>acceptAccount(await accountClient.begin(code)),stop,account:()=>token,view:()=>viewName};}());";
  assert(app.match(/\}\(\)\);\s*$/));vm.runInContext(app.replace(/\}\(\)\);\s*$/,hook),context);
  return {context,document,nodes,requests,calls,timers,events,listeners,panel,owner,
-  journal:()=>journal,setJournal:value=>{journal=value;},blockStop:value=>{stopBarrier=value;},blockIssue:value=>{issueBarrier=value;},get issues(){return issue;},get engineLoads(){return engineLoads;}};
+  journal:()=>journal,setJournal:value=>{journal=value;},setSavedAccount:value=>{savedAccount=value;},blockStop:value=>{stopBarrier=value;},blockIssue:value=>{issueBarrier=value;},get issues(){return issue;},get engineLoads(){return engineLoads;}};
 }
 test('delayed TV startup does not resume a library after the page is hidden or retired',async()=>{
  for(const state of ['hidden','pagehide','initially-hidden']){
@@ -169,4 +174,27 @@ test('signed-in Free TV keeps its public channel route while retiring a visible 
  assert.equal(t.requests.length,requested);
  assert.equal(t.calls.filter(x=>x.operation==='retire').length,1);
  t.events.pagehide();await tick();
+});
+
+test('completed automatic library handoff becomes usable outside the Connect screen',async()=>{
+ const t=fixture();await until(()=>t.calls.some(call=>call.account?.op==='resume'));
+ await t.context.testTV.show('movies');
+ t.setSavedAccount(t.owner);t.events['bluefin-library-progress']({detail:{message:'Library ready.'}});
+ assert.equal(t.nodes.get('connectionProgress').textContent,'Library ready.');
+ assert.equal(t.nodes.get('connectionProgress').hidden,false);
+ t.events['bluefin-library-linked']();await until(()=>t.context.testTV.account()===t.owner.handle);
+ assert(t.requests.some(request=>request.path==='Bluefin/TV/v1'));
+ assert.equal(t.context.testTV.view(),'home');
+});
+test('TV sources use the shared account owner and keep the selected library separate',async()=>{
+ const t=fixture();await until(()=>t.calls.some(call=>call.account?.op==='resume'));
+ await t.context.testTV.connectAccount('MC1-FIXTURE');await t.context.testTV.show('sources');
+ assert.match(t.nodes.get('content').textContent,/First library.*Second library/);
+ const cards=t.nodes.get('content').children.filter(child=>child.tagName==='SECTION');
+ const other=cards.find(card=>card.textContent.includes('Second library'));
+ other.querySelector('button').onclick();
+ await until(()=>t.context.testTV.account()==='bluefin-mesh-v1:'+'b'.repeat(64));
+ const selected=t.calls.find(call=>call.account?.op==='openLibrary').account;
+ assert.deepEqual(JSON.parse(JSON.stringify(selected)),{op:'openLibrary',id:'d'.repeat(64)});
+ assert(t.requests.some(request=>request.handle==='bluefin-mesh-v1:'+'b'.repeat(64)));
 });
