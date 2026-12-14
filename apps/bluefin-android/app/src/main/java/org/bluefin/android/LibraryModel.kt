@@ -51,12 +51,16 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
     fun irohConfig(): JSONObject? = core.pinnedPlaybackRoute(core.account)
     private var generation = 0
     private var job: Job? = null
+    private var relationshipJob: Job? = null
+    private val relationshipLoader = MediaRelationshipLoader({ core.account }) { owner, op, fields -> core.callOwned(owner, op, fields) }
+    val relationships = relationshipLoader.progress
+    private var relationshipPage: RelationshipPage? = null
     private var parentId: String? = null
     private var artistId: String? = null
     private data class Shelf(
         val section: String, val search: String, val parent: String?,
         val items: List<LibraryItem>, val total: Int, val selected: LibraryItem?, val nextIndex: Int,
-        val artist: String?
+        val artist: String?, val relationship: RelationshipPage?
     )
     private val previousShelves = ArrayDeque<Shelf>()
     val canGoBack: Boolean get() = selected != null || parentId != null || section != "Home"
@@ -74,7 +78,7 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
             core.meshRecoveryOwner.collect { owner ->
                 if (owner == observed) return@collect
                 observed = owner
-                job?.cancel(); ++generation
+                job?.cancel(); relationshipJob?.cancel(); relationshipLoader.clear(); ++generation
                 retireLocalMusic(); previousShelves.clear(); selected = null; rows = emptyList()
                 queue = emptyList(); guide = emptyList(); downloads = emptyList(); homeShelves = emptyList()
                 sportsListings = emptyList(); Artwork.clear()
@@ -84,7 +88,7 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         }
     }
     private fun retireLocalMusic() { localMusic?.retire(); localMusic = null }
-    override fun onCleared() { retireLocalMusic(); super.onCleared() }
+    override fun onCleared() { relationshipLoader.clear(); retireLocalMusic(); super.onCleared() }
 
     fun openSection(name: String) {
         if (name == "Search") {
@@ -162,6 +166,7 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         query = previous.search
         parentId = previous.parent
         artistId = previous.artist
+        relationshipPage = previous.relationship
         rows = previous.items
         total = previous.total
         nextIndex = previous.nextIndex
@@ -175,6 +180,8 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
     fun remove(index: Int) { queue = queue.filterIndexed { i, _ -> i != index } }
     fun select(item: LibraryItem?) {
         selected = item; guide = emptyList()
+        relationshipJob?.cancel(); relationshipLoader.clear()
+        if (item != null && !demo) relationshipJob = viewModelScope.launch { relationshipLoader.load(item) }
         if (item?.type == "TvChannel") {
             if (demo) guide = listOf("First light · synthetic program, no broadcast")
             else {
@@ -193,16 +200,27 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         }
         if (item != null && !demo && core.account != null) {
             val epoch = generation
+            val owner = checkNotNull(core.account)
             viewModelScope.launch {
-                runCatching { core.call("item", JSONObject().put("itemId", item.id)) }
-                    .onSuccess { if (epoch == generation && selected?.id == item.id) selected = LibraryItem.parse(it) }
-                    .onFailure { if (epoch == generation && selected?.id == item.id) error = "Item details could not be loaded." }
+                try {
+                    val detail = core.callOwned(owner, "item", JSONObject().put("itemId", item.id))
+                    if (epoch == generation && core.account == owner && selected?.id == item.id) {
+                        val hydrated = LibraryItem.parse(detail)
+                        selected = hydrated
+                        if (hydrated.type == "Movie" && hydrated.catalogIdentity != item.catalogIdentity) {
+                            relationshipJob?.cancel()
+                            relationshipJob = viewModelScope.launch { relationshipLoader.load(hydrated) }
+                        }
+                    }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { if (epoch == generation && core.account == owner && selected?.id == item.id) error = "Item details could not be loaded." }
             }
         }
     }
-    fun browse(name: String, search: String = "", parent: String? = null, append: Boolean = false, artist: String? = null) {
-        job?.cancel(); val epoch = ++generation
+    fun browse(name: String, search: String = "", parent: String? = null, append: Boolean = false, artist: String? = null, relationship: RelationshipPage? = null) {
+        job?.cancel(); relationshipJob?.cancel(); relationshipLoader.clear(); val epoch = ++generation
         val owner = core.account
+        relationshipPage = relationship
         section = name; query = search; parentId = parent; artistId = artist; selected = null; error = null
         if (!append) { nextIndex = 0; rows = emptyList(); total = 0 }
         if (name != "Home") homeShelves = emptyList()
@@ -225,6 +243,16 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         job = viewModelScope.launch {
             busy = true
             try {
+                if (relationship != null) {
+                    val start = if (append) nextIndex else 0
+                    val result = RelationshipItems.parse(core.callOwned(owner, relationship.operation, relationship.fields(start)), start, relationship.expectedType)
+                    if (epoch == generation && core.account == owner) {
+                        nextIndex = result.next
+                        rows = (if (append) rows + result.items else result.items).distinctBy { it.id }
+                        total = result.total
+                    }
+                    return@launch
+                }
                 if (name == "Search" && search.isBlank()) return@launch
                 if (name == "Home") {
                     val home = core.callOwned(owner, "home")
@@ -292,13 +320,66 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         }
     }
     val hasMore: Boolean get() = nextIndex < total && section !in setOf("Home", "Sports")
-    fun more() = browse(section, query, parentId, true, artistId)
-    fun children(item: LibraryItem) {
+    fun more() = browse(section, query, parentId, true, artistId, relationshipPage)
+    private fun rememberShelf() {
         if (previousShelves.size == 16) previousShelves.removeFirst()
-        previousShelves.addLast(Shelf(section, query, parentId, rows, total, item, nextIndex, artistId))
+        previousShelves.addLast(Shelf(section, query, parentId, rows, total, selected, nextIndex, artistId, relationshipPage))
+    }
+    fun openRelationship(page: RelationshipPage) {
+        rememberShelf()
+        browse(page.title, parent = page.id, relationship = page)
+    }
+    val canBrowseAllEpisodes get() = relationshipPage?.operation == "seriesSeasons" && selected == null
+    fun allSeriesEpisodes() {
+        val page = relationshipPage?.takeIf { it.operation == "seriesSeasons" } ?: return
+        openRelationship(page.copy(operation = "seriesEpisodes", title = page.title + " · All episodes"))
+    }
+    fun viewSeries(series: LibraryItem) {
+        if (series.type != "Series") return
+        openRelationship(RelationshipPage("seriesSeasons", series.id, series.name, seriesId = series.id))
+    }
+    fun viewCollection(collection: LibraryItem, currentMovie: LibraryItem) {
+        if (collection.type != "BoxSet") return
+        openRelationship(RelationshipPage("collectionMovies", collection.id, collection.name, excludeItemId = currentMovie.id))
+    }
+    fun openRelatedFilm(movie: LibraryItem, page: RelationshipPage) {
+        openRelationship(page)
+        select(movie)
+    }
+    fun moreCollections() { viewModelScope.launch { relationshipLoader.moreCollections() } }
+    fun moreFranchiseCatalog() { viewModelScope.launch { relationshipLoader.moreCatalog() } }
+    fun retryRelationships() {
+        selected?.let { item -> relationshipJob?.cancel(); relationshipJob = viewModelScope.launch { relationshipLoader.load(item) } }
+    }
+    fun children(item: LibraryItem) {
+        when (item.type) {
+            "Series" -> { viewSeries(item); return }
+            "BoxSet" -> { openRelationship(RelationshipPage("collectionMovies", item.id, item.name)); return }
+            "Season" -> {
+                val known = relationshipPage?.seriesId ?: relationships.value.takeIf { it.itemId == item.id }?.series?.id
+                if (known != null) {
+                    openRelationship(RelationshipPage("seriesEpisodes", known, item.name, seriesId = known, seasonId = item.id))
+                } else {
+                    val owner = core.account ?: return
+                    val epoch = generation
+                    viewModelScope.launch {
+                        try {
+                            val canonical = core.callOwned(owner, "seriesRelationship", JSONObject().put("itemId", item.id))
+                                .optJSONObject("Series")?.let(LibraryItem::parse)
+                            if (epoch != generation || core.account != owner || selected?.id != item.id) return@launch
+                            if (canonical?.type == "Series") openRelationship(RelationshipPage("seriesEpisodes", canonical.id,
+                                item.name, seriesId = canonical.id, seasonId = item.id))
+                            else error = "The full series is not available in this library."
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { if (epoch == generation && core.account == owner) error = "The season could not load. Try again." }
+                    }
+                }
+                return
+            }
+        }
+        rememberShelf()
         val artist = item.id.takeIf { item.type == "MusicArtist" }
-        browse(if (artist != null) "Music" else if (item.type == "Series") "Episodes" else "Library",
-            parent = item.id.takeIf { artist == null }, artist = artist)
+        browse(if (artist != null) "Music" else "Library", parent = item.id.takeIf { artist == null }, artist = artist)
     }
     fun login(server: String, user: String, password: String, create: Boolean = false, onRefused: () -> Unit = {}, done: () -> Unit) {
         viewModelScope.launch {
