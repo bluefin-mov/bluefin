@@ -62,6 +62,17 @@ import Foundation
         try require(try bytes(acknowledged) == acknowledgedBefore && acknowledged?.isComplete == true,
                     "Saved confirmed peer acknowledgement changed")
         print("PASS: a confirmed peer keeps its pending acknowledgement")
+
+        var libraryPending = try JSONDecoder().decode(BluefinDeviceClaim.self, from: legacy("confirming"))
+        try require(libraryPending.provisionalLibraryPeer == nil, "Prepare alone opened a library side channel")
+        libraryPending.libraryPeerRoute = .init(relayURLs: [], directAddresses: ["127.0.0.1:4242"])
+        let restored = try JSONDecoder().decode(BluefinDeviceClaim.self, from: bytes(libraryPending))
+        try require(restored.provisionalLibraryPeer != nil && !restored.isComplete,
+                    "A library side channel incorrectly completed reciprocal pairing")
+        libraryPending.expired = true
+        try require(libraryPending.provisionalLibraryPeer == nil, "Expired work retained a provisional side channel")
+        print("PASS: provisional library routes survive restart without promoting generic peers")
+
     }
 
     static func main() {

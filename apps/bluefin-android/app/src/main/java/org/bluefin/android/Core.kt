@@ -78,12 +78,24 @@ class CoreClient private constructor(private val context: Context?, store: Clean
     private val signOutMutex = Mutex()
     // A cancelled JNI caller retains this admission until its bounded native call physically returns.
     private val meshRecoveryMutex = Mutex()
+    private val libraryHandoffs: DeviceLibraryHandoffs by lazy {
+        val app = checkNotNull(context) { "Protected library handoff storage is unavailable." }
+        DeviceLibraryHandoffs(MeshVault.libraryHandoffs(app)) { ConnectBackgroundWork.schedule(app) }
+    }
     internal val deviceLinks: DeviceLinkCoordinator by lazy {
         val app = checkNotNull(context) { "Protected device link storage is unavailable." }
         DeviceLinkCoordinator(DeviceLinkLedger(MeshVault.deviceLinks(app)), NativeDeviceLinkPort(::deviceLinkRequest),
             music = DevicePeerMusicResources(NativeDevicePeerMusicPort(::devicePeerMusicRequest), System::currentTimeMillis),
             protocols = DeviceMeshProtocols(DeviceMeshPort(::deviceMeshProtocolRequest)),
-            savedWork = { ConnectBackgroundWork.schedule(app) })
+            savedWork = { ConnectBackgroundWork.schedule(app) },
+            libraryConsentScope = { account?.takeIf {
+                it.meshSessionId != null && !signOutInProgress && !cleanup.cleanupPending
+            }?.scope },
+            pairingStarted = libraryHandoffs::begin,
+            pairingPeerSaved = libraryHandoffs::peerSaved,
+            libraryHandoffPending = { libraryHandoffs.pending(it) },
+            cancelLibraryHandoff = libraryHandoffs::cancelRequest,
+            removeLibraryHandoffs = libraryHandoffs::cancelPeer)
     }
     internal val libraryLinks: DeviceLibraryLinks by lazy {
         val app = checkNotNull(context) { "Protected library connection storage is unavailable." }
@@ -106,11 +118,12 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                 }
                 return address
             }
-            override suspend fun receivePeer(code: String, expected: DeviceLinkPeer): Boolean {
+            override suspend fun receivePeer(code: String, expected: DeviceLinkPeer, ownerScope: String?): Boolean {
                 val existing = deviceLinks.libraryLinkSnapshot()
                 if (expected in (existing?.peers ?: emptyList())) return true
                 if (existing != null) deviceLinks.closeCode()
-                val linked = deviceLinks.receive(code)
+                check(available() && account()?.scope == ownerScope) { "The connection account changed." }
+                val linked = deviceLinks.receive(code, consentScope = ownerScope)
                 return !linked.pending && expected in linked.peers
             }
             override suspend fun canBegin() = meshOwned { !it.pendingOrUnavailable && cleanup.account == null }
@@ -122,14 +135,14 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                     }
                     meshRequest(operation, input)
                 }
-                require(operation in setOf("meshLibraryLinkRoute", "meshDeviceAccessApprove", "meshDeviceAccessPreview", "meshConnectOfferPublish"))
+                require(operation in setOf("meshLibraryLinkRoute", "meshDeviceAccessApprove", "meshDeviceAccessPreview", "meshConnectOfferPublish", "libraries"))
                 return mutex.withLock {
                     check(this@CoreClient.account == owner && !cleanup.cleanupPending) { "The library account changed." }
                     withContext(NonCancellable + Dispatchers.IO) { request(operation, fields, owner) }
                 }
             }
             override suspend fun accept(session: JSONObject) = meshOwned { it.acceptPairedSession(session) }
-        }, savedWork = { ConnectBackgroundWork.schedule(app) })
+        }, savedWork = { ConnectBackgroundWork.schedule(app) }, handoffs = libraryHandoffs)
     }
     internal suspend fun recoverConnectInBackground(): Boolean {
         val link = deviceLinks.resume()

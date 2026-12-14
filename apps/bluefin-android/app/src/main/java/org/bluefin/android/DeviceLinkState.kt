@@ -126,21 +126,26 @@ internal data class DeviceLinkOutgoing(val requestId: String, val invite: Device
 }
 /** The exact claim and its returned peer stay protected until the final acknowledgement is settled. */
 internal data class DeviceLinkIncoming(val requestId: String, val code: String,
-    val phase: String = "preparing", val peer: DeviceLinkPeer? = null, val expired: Boolean = false) {
+    val phase: String = "preparing", val peer: DeviceLinkPeer? = null, val expired: Boolean = false,
+    val libraryPeerAddress: DevicePeerRoute? = null) {
     init {
         require(deviceLinkRequestId(requestId) && deviceLinkCode(code))
         require(phase in setOf("preparing", "confirming", "acknowledging"))
         require((phase == "preparing") == (peer == null))
         require(!expired || phase != "acknowledging")
+        require(libraryPeerAddress == null || (phase != "preparing" && libraryPeerAddress.peer == peer))
     }
     fun json() = JSONObject().put("requestId", requestId).put("code", code).put("phase", phase)
         .put("peer", peer?.json() ?: JSONObject.NULL).put("expired", expired)
+        .put("libraryPeerAddress", libraryPeerAddress?.json() ?: JSONObject.NULL)
     companion object {
         fun parse(value: JSONObject): DeviceLinkIncoming {
-            deviceLinkFields(value, setOf("requestId", "code", "phase", "peer", "expired"))
+            val required = setOf("requestId", "code", "phase", "peer", "expired")
+            val keys = value.keys().asSequence().toSet()
+            require(keys.containsAll(required) && keys.all { it in required || it == "libraryPeerAddress" })
             return DeviceLinkIncoming(value.getString("requestId"), value.getString("code"),
                 value.getString("phase"), deviceLinkOptional(value, "peer")?.let(DeviceLinkPeer::parse),
-                value.getBoolean("expired"))
+                value.getBoolean("expired"), value.optJSONObject("libraryPeerAddress")?.let(DevicePeerRoute::parse))
         }
     }
 }

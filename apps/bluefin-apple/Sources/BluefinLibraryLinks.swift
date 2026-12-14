@@ -7,6 +7,17 @@ struct BluefinLibraryRoute: Codable, Sendable, Equatable {
     let serverAddress: MeshJSON
     let userId: String
     let label: String
+
+    func sameLibrary(as other: Self) -> Bool {
+        routeId == other.routeId && userId == other.userId &&
+            serverAddress["service"] == other.serverAddress["service"] &&
+            serverAddress["endpoint_id"] == other.serverAddress["endpoint_id"] &&
+            serverAddress["server_certificate_sha256"] == other.serverAddress["server_certificate_sha256"]
+    }
+}
+struct BluefinLibraryOffer: Encodable {
+    let peer: BluefinDevicePeer
+    let routes: [BluefinLibraryRoute]
 }
 struct BluefinLibraryNotice: Codable, Sendable, Equatable {
     let peer: BluefinDevicePeer
@@ -15,11 +26,23 @@ struct BluefinLibraryNotice: Codable, Sendable, Equatable {
     let registrationId: String
     let recipientFingerprint: String
 }
+struct BluefinLibraryAvailableNotice: Codable, Equatable {
+    let peer: BluefinDevicePeer
+    let route: BluefinLibraryRoute
+    let recipientFingerprint: String
+}
+struct BluefinLibraryAvailability: Codable {
+    let peer: BluefinDevicePeer
+    let route: BluefinLibraryRoute
+    let deviceId: String
+    let ownerSessionId: String
+    var sent = false
+}
 struct BluefinLibraryReceiver: Codable {
     let peer: BluefinDevicePeer
     let route: BluefinLibraryRoute
-    let requestId: String
-    let revokeRequestId: String
+    var requestId: String
+    var revokeRequestId: String
     let deviceId: String
     var registrationId: String?
     var shortCode: String?
@@ -32,6 +55,7 @@ struct BluefinLibraryApproval: Codable {
     let requestId: String
     let issuerSessionId: String
     var approved = false
+    var superseded: Bool? = nil
 }
 struct BluefinLibraryManualApproval: Codable {
     let shortCode: String
@@ -66,9 +90,11 @@ struct BluefinConnectOffer: Codable {
     let requestId: String
     let handle: String
     let code: String
-    let issuerSessionId: String
+    let issuerSessionId: String?
     var shortCode: String?
     var offerId: String?
+    var publisherSeed: String? = nil
+    var serverAddress: MeshJSON? = nil
 }
 
 struct BluefinLibraryJournal: Codable {
@@ -77,12 +103,18 @@ struct BluefinLibraryJournal: Codable {
     var manual: [BluefinLibraryManualApproval]? = nil
     var receivers: [BluefinLibraryReceiver] = []
     var approvals: [BluefinLibraryApproval] = []
+    var available: [BluefinLibraryAvailability]? = nil
 }
 struct BluefinLibraryPairingSnapshot {
     let seed: String
     let peers: [BluefinDevicePeer]
     let routes: [BluefinMeshRoute]
     var invitation: MeshIssuedInvite? = nil
+    var provisionalLibraryPeer: BluefinDevicePeer? = nil
+    var libraryPeers: [BluefinDevicePeer] {
+        guard let provisionalLibraryPeer, !peers.contains(provisionalLibraryPeer) else { return peers }
+        return peers + [provisionalLibraryPeer]
+    }
 }
 
 @MainActor struct BluefinLibraryLinkIO {
@@ -92,6 +124,10 @@ struct BluefinLibraryPairingSnapshot {
     var isPeerSaved: (BluefinDevicePeer) -> Bool = {
         BluefinDeviceLinks.shared.libraryLinkSnapshot()?.peers.contains($0) == true
     }
+    var isLibraryPeerEligible: (BluefinDevicePeer) -> Bool = {
+        BluefinDeviceLinks.shared.libraryLinkSnapshot()?.libraryPeers.contains($0) == true
+    }
+    var handoffs: BluefinLibraryHandoffs = .shared
     var canBegin: () throws -> Bool = { try MeshPendingVault.load() == nil }
     var directory: () throws -> MeshJSON? = {
         guard let raw = Bundle.main.object(forInfoDictionaryKey: "BluefinConnectDirectory") as? String,
@@ -134,24 +170,49 @@ struct BluefinLibraryPairingSnapshot {
     private let io: BluefinLibraryLinkIO
     private let automaticallyRecover: Bool
     private let recovery = BluefinConnectRecovery(wait: {
-        try await Task.sleep(nanoseconds: max($0, 5) * 1_000_000_000)
+        try await Task.sleep(nanoseconds: max($0, 1) * 1_000_000_000)
     })
     private weak var store: LibraryStore?
     private var journal: BluefinLibraryJournal?
     private var running = false
 
     var hasPendingWork: Bool {
-        guard let saved = journal ?? (try? io.load()) else { return false }
-        return saved.receivers.contains { !["connected", "expired", "denied"].contains($0.state) } ||
-            saved.approvals.contains { !$0.approved } || (saved.manual ?? []).contains { !$0.approved } ||
-            (saved.lookups ?? []).contains { !["connected", "not_found"].contains($0.state) }
+        do {
+            let saved = try journal ?? io.load()
+            let handoffPending = try io.handoffs.pending()
+            return saved.receivers.contains { !["connected", "denied"].contains($0.state) } ||
+                saved.approvals.contains { !$0.approved && $0.superseded != true } ||
+                (saved.manual ?? []).contains { !$0.approved } ||
+                (saved.lookups ?? []).contains { !["connected", "not_found"].contains($0.state) } ||
+                (saved.offers ?? []).contains { $0.shortCode == nil } ||
+                (saved.available ?? []).contains { !$0.sent } || handoffPending
+        } catch { return true } // A protected-state read failure must retain future recovery.
     }
+
+    var pairingIssuer: AccountSession? {
+        guard let store, !store.preview, !store.signingOut else { return nil }
+        return store.session?.meshSessionId == nil ? nil : store.session
+    }
+    func beginPairing(_ requestId: String, issuer: AccountSession?) throws {
+        try io.handoffs.begin(requestId, issuer: issuer)
+    }
+    func savedPairingPeer(_ peer: BluefinDevicePeer, requestId: String) throws {
+        try io.handoffs.peerSaved(peer, requestId: requestId)
+        resume()
+    }
+    func waitingForHandoff(_ requestId: String) throws -> Bool {
+        let pending = try io.handoffs.pending(requestId: requestId)
+        if pending { status = "Devices saved. Finishing shared library access…"; resume() }
+        return pending
+    }
+    func cancelPairing(_ requestId: String) throws { try io.handoffs.cancel(requestId: requestId) }
+    func removePeer(_ peer: BluefinDevicePeer) throws { try io.handoffs.cancel(peer: peer) }
 
     func performBackgroundPass(store: LibraryStore) async throws {
         recovery.cancel()
         while running { try await Task.sleep(nanoseconds: 100_000_000) }
         if let pairing = BluefinDeviceLinks.shared.libraryLinkSnapshot(),
-           !pairing.peers.isEmpty || pairing.invitation != nil {
+           !pairing.libraryPeers.isEmpty || pairing.invitation != nil {
             try await advance(pairing: pairing, store: store, context: store.accountContext)
         } else {
             try await advanceManualOnly(store: store, context: store.accountContext)
@@ -174,7 +235,7 @@ struct BluefinLibraryPairingSnapshot {
         recovery.resume("library-links-" + context.uuidString, advance: { [weak self, weak store] in
             guard let self, let store, store.accountContext == context, !store.signingOut else { return false }
             if let current = BluefinDeviceLinks.shared.libraryLinkSnapshot(),
-               !current.peers.isEmpty || current.invitation != nil {
+               !current.libraryPeers.isEmpty || current.invitation != nil {
                 try await self.advance(pairing: current, store: store, context: context)
                 return true
             }
@@ -281,30 +342,41 @@ struct BluefinLibraryPairingSnapshot {
     private func publishOffer(_ initial: BluefinLibraryJournal, pairing: BluefinLibraryPairingSnapshot,
                               offered: [BluefinLibraryRoute], store: LibraryStore, context: UUID) async throws -> BluefinLibraryJournal {
         guard let invite = pairing.invitation else { pairingCode = nil; pairingCodeHandle = nil; return initial }
-        guard let directory = try io.directory(), let issuer = store.session, let issuerId = issuer.meshSessionId,
-              let route = offered.first, MeshServerIdentity.digest(directory) == MeshServerIdentity.digest(route.serverAddress),
-              MeshServerIdentity.digest(directory) != nil else { return initial }
+        guard let directory = try io.directory(), MeshServerIdentity.digest(directory) != nil else { return initial }
         var saved = initial
         var offers = saved.offers ?? []
-        if !offers.contains(where: { $0.handle == invite.handle && $0.issuerSessionId == issuerId }) {
+        if !offers.contains(where: { $0.handle == invite.handle && $0.code == invite.code }) {
             let request = try await newRequest()
-            guard owns(store, context), store.session == issuer else { return saved }
-            // Only the current protected invitation remains eligible for publication.
-            offers = [.init(requestId: request, handle: invite.handle, code: invite.code, issuerSessionId: issuerId)]
+            guard owns(store, context) else { return saved }
+            // A fresh installation proves its own pairing key; publishing grants no library account.
+            offers = [.init(requestId: request, handle: invite.handle, code: invite.code, issuerSessionId: nil,
+                publisherSeed: pairing.seed, serverAddress: directory)]
             saved.offers = offers; try persist(saved)
         }
-        guard let index = offers.firstIndex(where: { $0.handle == invite.handle && $0.issuerSessionId == issuerId }) else { return saved }
+        guard let index = offers.firstIndex(where: { $0.handle == invite.handle && $0.code == invite.code }) else { return saved }
         if offers[index].shortCode == nil {
-            let result = try await io.call("meshConnectOfferPublish", [
-                "requestId": offers[index].requestId, "invitation": offers[index].code,
-            ], issuer)
+            let result: MeshJSON
+            if let seed = offers[index].publisherSeed, let address = offers[index].serverAddress {
+                guard seed == pairing.seed else { throw BluefinError.message("The saved code belongs to another device identity.") }
+                result = try await io.call("meshConnectOfferPublish", [
+                    "directory": ["version": 1, "serverAddress": address.foundation],
+                    "deviceSeed": seed, "requestId": offers[index].requestId, "invitation": offers[index].code,
+                ], nil)
+            } else {
+                // Replay an older account-authenticated publication without changing its owner.
+                guard let issuer = store.session, issuer.meshSessionId == offers[index].issuerSessionId,
+                      let route = offered.first, MeshServerIdentity.digest(directory) == MeshServerIdentity.digest(route.serverAddress) else { return saved }
+                result = try await io.call("meshConnectOfferPublish", [
+                    "requestId": offers[index].requestId, "invitation": offers[index].code,
+                ], issuer)
+            }
             guard result["requestId"].string == offers[index].requestId,
                   let raw = result["shortCode"].string, let code = BluefinShortCode.normalized(raw),
                   let offerId = result["offerId"].string else { throw BluefinError.message("The short connection code is invalid.") }
             offers[index].shortCode = String(code.prefix(4)) + "-" + String(code.suffix(4))
             offers[index].offerId = offerId; saved.offers = offers; try persist(saved)
         }
-        if owns(store, context), store.session == issuer {
+        if owns(store, context) {
             pairingCodeHandle = invite.handle; pairingCode = offers[index].shortCode
         }
         return saved
@@ -363,7 +435,27 @@ struct BluefinLibraryPairingSnapshot {
     private func owns(_ store: LibraryStore, _ context: UUID, peer: BluefinDevicePeer? = nil) -> Bool {
         guard store.accountContext == context, !store.signingOut, !store.preview else { return false }
         guard let peer else { return true }
-        return io.isPeerSaved(peer)
+        return io.isLibraryPeerEligible(peer)
+    }
+
+    private func renewPending(_ initial: BluefinLibraryJournal, index: Int, identity: MeshIdentity,
+                              store: LibraryStore, context: UUID) async throws -> BluefinLibraryJournal {
+        var saved = initial
+        var item = saved.receivers[index]
+        guard item.session == nil, item.deviceId == identity.deviceId, owns(store, context, peer: item.peer),
+              store.session == nil, !store.requiresNativeReconnect, try io.canBegin() else { return saved }
+        let request = try await newRequest()
+        let revoke = try await newRequest()
+        guard owns(store, context, peer: item.peer), store.session == nil else { return saved }
+        guard request != item.requestId, revoke != item.revokeRequestId, request != revoke else {
+            throw BluefinError.message("The library request could not be renewed.")
+        }
+        item.requestId = request; item.revokeRequestId = revoke; item.registrationId = nil
+        item.shortCode = nil; item.expiresAtUnixMs = nil; item.state = "registering"
+        saved.receivers[index] = item
+        try persist(saved) // Commit both fresh IDs before any replacement registration.
+        status = "Connection saved. Renewing library access…"
+        return saved
     }
 
     /// One serialized durable pass. Exposed internally for the real boundary tests.
@@ -388,65 +480,99 @@ struct BluefinLibraryPairingSnapshot {
                 saved.receivers[index].state = "connected"
                 saved.receivers[index].session = nil
                 try persist(saved)
-                status = "Connected to your library"; shortCode = nil
+                status = "Library ready"; shortCode = nil
             }
         }
         var offered: [BluefinLibraryRoute] = []
+        var offers: [BluefinLibraryOffer] = []
         let issuer = store.session
         if let issuer, issuer.meshSessionId != nil {
             let route: BluefinLibraryRoute = try decoded(await io.call("meshLibraryLinkRoute", [:], issuer))
             guard owns(store, context), store.session == issuer else { return }
             offered = [route]
+            offers = try io.handoffs.offeredPeers(pairing.peers, route: route, issuer: issuer)
+                .map { .init(peer: $0, routes: [route]) }
         }
 
         saved = try await publishOffer(saved, pairing: pairing, offered: offered, store: store, context: context)
         _ = try await io.call("meshLibraryLinkListen", [
-            "pairingSeed": pairing.seed, "peers": try object(pairing.peers),
-            "routes": try object(offered), "notices": [],
+            "pairingSeed": pairing.seed, "peers": try object(pairing.libraryPeers), "offers": try object(offers),
         ], nil)
         guard owns(store, context) else { return }
 
-        // Receive saved peer requests and commit the exact issuer before approving at the NAS.
+        // A notice may use only the original pairing account and its separately proven recipient key.
         let inbox = try await io.call("meshLibraryLinkStatus", ["pairingSeed": pairing.seed], nil)
+        if case .array = inbox["available"] {
+            let available: [BluefinLibraryAvailableNotice] = try decoded(inbox["available"])
+            for notice in available {
+                guard pairing.peers.contains(notice.peer), let issuer,
+                      offered.contains(where: { $0.sameLibrary(as: notice.route) }),
+                      owns(store, context, peer: notice.peer), store.session == issuer,
+                      try io.handoffs.available(notice, issuer: issuer) else { continue }
+                // The intent completion is durable before the runtime forgets this receipt.
+                _ = try await io.call("meshLibraryLinkAcknowledgeAvailability", [
+                    "pairingSeed": pairing.seed, "notices": try object([notice]),
+                ], nil)
+            }
+        }
         let notices: [BluefinLibraryNotice] = try decoded(inbox["notices"])
         for notice in notices {
-            guard pairing.peers.contains(notice.peer), offered.contains(notice.route),
+            guard pairing.peers.contains(notice.peer), offered.contains(where: { $0.sameLibrary(as: notice.route) }),
                   let issuer, let issuerId = issuer.meshSessionId,
-                  owns(store, context, peer: notice.peer), store.session == issuer else { continue }
+                  owns(store, context, peer: notice.peer), store.session == issuer,
+                  try io.handoffs.authorize(notice, issuer: issuer) else { continue }
             if !saved.approvals.contains(where: { $0.notice.registrationId == notice.registrationId }) {
                 let id = try await newRequest()
                 guard owns(store, context, peer: notice.peer), store.session == issuer else { return }
+                for index in saved.approvals.indices {
+                    let previous = saved.approvals[index]
+                    if !previous.approved, previous.issuerSessionId == issuerId,
+                       previous.notice.peer == notice.peer, previous.notice.route.sameLibrary(as: notice.route),
+                       previous.notice.recipientFingerprint == notice.recipientFingerprint {
+                        saved.approvals[index].superseded = true
+                    }
+                }
+                saved.approvals.removeAll { $0.superseded == true }
+                guard saved.approvals.count < 256 else { throw BluefinError.message("Too many saved library approvals.") }
                 saved.approvals.append(.init(notice: notice, requestId: id, issuerSessionId: issuerId))
                 try persist(saved)
             }
         }
         for index in saved.approvals.indices {
             let item = saved.approvals[index]
-            guard let issuer, issuer.meshSessionId == item.issuerSessionId,
-                  offered.contains(item.notice.route), pairing.peers.contains(item.notice.peer),
-                  owns(store, context, peer: item.notice.peer), store.session == issuer else { continue }
+            guard item.superseded != true, let issuer, issuer.meshSessionId == item.issuerSessionId,
+                  owns(store, context), store.session == issuer else { continue }
+            guard offered.contains(where: { $0.sameLibrary(as: item.notice.route) }), pairing.peers.contains(item.notice.peer),
+                  owns(store, context, peer: item.notice.peer), try io.handoffs.authorize(item.notice, issuer: issuer) else {
+                saved.approvals[index].superseded = true; try persist(saved); continue
+            }
             if !item.approved {
                 _ = try await io.call("meshDeviceAccessApprove", [
-                    "registrationId": item.notice.registrationId,
-                    "requestId": item.requestId,
+                    "registrationId": item.notice.registrationId, "requestId": item.requestId,
                     "recipientFingerprint": item.notice.recipientFingerprint,
                 ], issuer)
-                // An account switch cannot discard the receipt for an already sent approval.
+                // Save the receipt even if an account transition happened while the request was in flight.
                 saved.approvals[index].approved = true
                 try persist(saved)
             }
+            try io.handoffs.approved(item.notice, issuer: issuer)
             _ = try await io.call("meshLibraryLinkAcknowledge", [
                 "pairingSeed": pairing.seed, "registrationIds": [item.notice.registrationId],
             ], nil)
         }
         guard owns(store, context) else { return }
 
-        // Register, poll and enroll independently of the phone and the presentation.
+        // The NAS mailbox remains first even if the intermediary is sleeping.
         for index in saved.receivers.indices {
             var item = saved.receivers[index]
-            guard !["connected", "expired", "denied"].contains(item.state),
+            guard !["connected", "denied"].contains(item.state),
                   item.deviceId == identity.deviceId, owns(store, context),
                   store.session == nil, !store.requiresNativeReconnect else { continue }
+            guard owns(store, context, peer: item.peer) else {
+                item.state = "denied"; saved.receivers[index] = item; try persist(saved)
+                status = "Library connection cancelled. The linked device was removed."
+                continue
+            }
             if item.registrationId == nil {
                 status = "Preparing library connection…"
                 let result = try await io.call("meshDeviceAccessRegister", [
@@ -476,10 +602,13 @@ struct BluefinLibraryPairingSnapshot {
             }
             switch resolved["kind"].string {
             case "pending": break
-            case "expired", "denied":
-                item.state = resolved["kind"].string!
-                saved.receivers[index] = item; try persist(saved)
-                status = item.state == "expired" ? "Library connection expired" : "Library connection declined"
+            case "expired":
+                // Expired means pending registration only; expired/revoked grants are Denied.
+                item.state = "expired"; saved.receivers[index] = item; try persist(saved)
+                saved = try await renewPending(saved, index: index, identity: identity, store: store, context: context)
+            case "denied":
+                item.state = "denied"; saved.receivers[index] = item; try persist(saved)
+                status = "Library access was removed."
             case "approved":
                 status = "Connecting to your library…"
                 let prepared: MeshSavedSession = try decoded(await io.call("meshDeviceAccessSessionPrepare", [
@@ -492,17 +621,17 @@ struct BluefinLibraryPairingSnapshot {
                 }
                 item.session = prepared; item.state = "connecting"
                 saved.receivers[index] = item; try persist(saved)
-                guard owns(store, context), store.session == nil else { return }
+                guard owns(store, context, peer: item.peer), store.session == nil else { return }
                 try await io.accept(store, prepared)
                 item.state = "connected"; item.session = nil
                 saved.receivers[index] = item; try persist(saved)
-                status = "Connected to your library"; shortCode = nil
+                status = "Library ready"; shortCode = nil
             default: throw BluefinError.message("The library returned an unknown connection state.")
             }
         }
         guard owns(store, context) else { return }
 
-        for peer in pairing.peers {
+        for peer in pairing.libraryPeers {
             guard owns(store, context, peer: peer) else { continue }
             let route = pairing.routes.first { $0.peer == peer }
             let address = BluefinMeshAddress(endpoint_id: peer.endpointID,
@@ -512,19 +641,45 @@ struct BluefinLibraryPairingSnapshot {
             let registrations = saved.receivers.filter {
                 $0.peer == peer && $0.registrationId != nil && !["connected", "expired", "denied"].contains($0.state)
             }.map { ["routeId": $0.route.routeId, "requestId": $0.requestId, "registrationId": $0.registrationId!] }
+            let available = (saved.available ?? []).filter { receipt in
+                receipt.peer == peer && receipt.deviceId == identity.deviceId &&
+                    receipt.ownerSessionId == store.session?.meshSessionId &&
+                    offered.contains(where: { $0.sameLibrary(as: receipt.route) })
+            }
             let result: MeshJSON
             do {
                 result = try await io.call("meshLibraryLinkExchange", [
                     "pairingSeed": pairing.seed, "peer": try object(peer), "peerAddress": try object(address),
                     "deviceSeed": identity.deviceSeed, "registrations": registrations,
+                    "availableRoutes": available.map { $0.route.routeId },
                 ], nil)
             } catch {
-                // A sleeping phone cannot block polling a request already stored on the NAS.
                 if hasPendingWork { problem = "Waiting for a linked device. Saved library connections continue directly." }
                 continue
             }
             guard owns(store, context, peer: peer) else { return }
+            if var receipts = saved.available {
+                var changed = false
+                for index in receipts.indices where !receipts[index].sent &&
+                    available.contains(where: { $0.peer == receipts[index].peer && $0.route.sameLibrary(as: receipts[index].route) }) {
+                    receipts[index].sent = true; changed = true
+                }
+                if changed { saved.available = receipts; try persist(saved) }
+            }
             let routes: [BluefinLibraryRoute] = try decoded(result["routes"])
+            if let issuer, let issuerId = issuer.meshSessionId, store.session == issuer {
+                for remote in routes where offered.contains(where: { $0.sameLibrary(as: remote) }) {
+                    if (saved.available ?? []).contains(where: { $0.peer == peer && $0.ownerSessionId == issuerId && $0.route.sameLibrary(as: remote) }) { continue }
+                    _ = try await io.call("libraries", [:], issuer)
+                    guard owns(store, context, peer: peer), store.session == issuer else { return }
+                    var receipts = saved.available ?? []
+                    guard receipts.count < 256 else { throw BluefinError.message("Too many saved library receipts.") }
+                    receipts.append(.init(peer: peer, route: remote, deviceId: identity.deviceId, ownerSessionId: issuerId))
+                    saved.available = receipts; try persist(saved)
+                    status = "Library verified. Finishing the device connection…"
+                }
+            }
+
             if store.session == nil, !store.requiresNativeReconnect, try io.canBegin() {
                 for route in routes where !saved.receivers.contains(where: { $0.route.routeId == route.routeId }) {
                     let request = try await newRequest()
@@ -536,8 +691,8 @@ struct BluefinLibraryPairingSnapshot {
                 }
             }
         }
-
     }
+
 }
 
 private enum BluefinLibraryVault {
