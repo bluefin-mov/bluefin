@@ -265,8 +265,8 @@ impl Service {
             .await
             .map_err(storage)?;
         for (bucket, maximum) in [
-            ([0u8; 32], GLOBAL_LOOKUPS),
             (digest(device.peer), PER_KEY_LOOKUPS),
+            ([0u8; 32], GLOBAL_LOOKUPS),
         ] {
             let attempts: i64 = sqlx::query_scalar(
                 "INSERT INTO BluefinConnectOfferLookups(Bucket,WindowStart,Attempts)

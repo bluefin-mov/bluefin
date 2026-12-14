@@ -1,6 +1,10 @@
 //! Account-independent directory publication by authenticated installation keys.
 use super::*;
 
+// At the bounded publication rate, retain the full two-hour delivery window
+// for many installations without applying a private-account mailbox cap.
+const MAX_DIRECTORY_OFFERS: i64 = 16_384;
+
 fn publication_reply(row: &SqliteRow) -> Result<Value, ApiError> {
     let code: String = row.get("ShortCode");
     serde_json::to_value(Envelope::new(Response::ConnectOfferPublished {
@@ -92,7 +96,7 @@ impl Service {
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
-        for (bucket, maximum) in [([0u8; 32], 64i64), (digest(device.peer), 4i64)] {
+        for (bucket, maximum) in [(digest(device.peer), 4i64), ([0u8; 32], 64i64)] {
             let attempts: i64 = sqlx::query_scalar(
                 "INSERT INTO BluefinConnectOfferPublications(Bucket,WindowStart,Attempts)
                 VALUES(?,?,1) ON CONFLICT(Bucket) DO UPDATE SET
@@ -124,7 +128,7 @@ impl Service {
         .fetch_one(&mut *tx)
         .await
         .map_err(storage)?;
-        if total >= MAX_PENDING as i64 || own >= MAX_OWN_OFFERS {
+        if total >= MAX_DIRECTORY_OFFERS || own >= MAX_OWN_OFFERS {
             return Err(ApiError::ServiceUnavailable(
                 "Too many pending connection codes. Try again shortly.".into(),
             ));

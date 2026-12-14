@@ -486,3 +486,56 @@ async fn connect_offer_device_publication_shares_the_namespace_with_accounts_and
     assert_eq!(counts(&f).await, (0, 0, 0));
     host.retire().await;
 }
+
+#[tokio::test]
+async fn connect_offer_rejected_per_key_operations_do_not_consume_other_devices_capacity() {
+    let f = Fixture::new().await;
+    let noisy = DeviceIdentity::from_seed([131; 32]).unwrap();
+    let other = DeviceIdentity::from_seed([132; 32]).unwrap();
+    let host = peer_offer(131).await;
+    for id in 1..=20 {
+        let result = f
+            .service
+            .handle(&f.state, &noisy.public_key(), device_publication(&host, id))
+            .await;
+        assert_eq!(result.is_ok(), id <= 4);
+    }
+    let publications: i64 =
+        sqlx::query_scalar("SELECT Attempts FROM BluefinConnectOfferPublications WHERE Bucket=?")
+            .bind(vec![0u8; 32])
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        publications, 4,
+        "rejected per-key publications must not drain the global bucket"
+    );
+    f.service
+        .handle(&f.state, &other.public_key(), device_publication(&host, 21))
+        .await
+        .unwrap();
+    for id in 30..=50 {
+        let result = f
+            .service
+            .handle(&f.state, &noisy.public_key(), lookup("0000-0001", id))
+            .await;
+        assert_eq!(result.is_ok(), id < 42);
+    }
+    let lookups: i64 =
+        sqlx::query_scalar("SELECT Attempts FROM BluefinConnectOfferLookups WHERE Bucket=?")
+            .bind(vec![0u8; 32])
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        lookups, 12,
+        "rejected per-key lookups must not drain the global bucket"
+    );
+    let result = f
+        .service
+        .handle(&f.state, &other.public_key(), lookup("0000-0001", 51))
+        .await
+        .unwrap();
+    assert_eq!(result["body"]["type"], "connect_offer_not_found");
+    host.retire().await;
+}
