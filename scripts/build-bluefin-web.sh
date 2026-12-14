@@ -17,6 +17,9 @@ case "$CARGO_TARGET_DIR" in
     *) CARGO_TARGET_DIR=$PWD/$CARGO_TARGET_DIR ;;
 esac
 export CARGO_TARGET_DIR
+# Apple binutils can silently produce an empty archive from WebAssembly objects.
+# Select the target archiver before Cargo builds ring and other C dependencies.
+. "$root/scripts/bluefin-wasm-toolchain.sh"
 
 if [ "$(wasm-bindgen --version)" != "wasm-bindgen 0.2.126" ]; then
     echo "Install wasm-bindgen CLI 0.2.126 to match the browser crate lockfile." >&2
@@ -30,11 +33,8 @@ trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 wasm-bindgen --target web --out-dir "$scratch/engine-unversioned" \
     "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/bluefin_universal.wasm"
-node "$root/scripts/package-bluefin-web.cjs" "$scratch/engine-unversioned" "$scratch/bundle" "$root"
-mv -T -n -- "$scratch/bundle" "$output"
-if [ -d "$scratch/bundle" ]; then
-    echo "Output directory was created during the build: $output" >&2
-    exit 2
-fi
+# The packager claims the new output with an exclusive mkdir. This also works
+# on BSD systems without GNU mv's -T extension and cannot nest into a raced path.
+node "$root/scripts/package-bluefin-web.cjs" "$scratch/engine-unversioned" "$output" "$root"
 rm -rf -- "$scratch"
 trap - EXIT HUP INT TERM

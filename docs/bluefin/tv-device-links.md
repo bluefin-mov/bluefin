@@ -87,3 +87,18 @@ bounds. Direct device links and library sign-out are separate controls. The
 assembler rejects an older engine without the account exports or the original
 HLS license. Its receipt records the actual served worker, engine and dependency
 hashes; worker updates never transfer in-memory authority to an old page.
+
+
+### Building the WebAssembly engine on macOS
+
+Source `scripts/bluefin-wasm-toolchain.sh` after selecting the external
+`CARGO_TARGET_DIR` and Rust toolchain. The browser build driver does this
+automatically. It selects the Rust toolchain's LLVM archiver and ranlib for
+WebAssembly only; Apple's native archive tools do not understand these object
+files. Install the selected toolchain's `llvm-tools` component first.
+
+If a reused target directory already contains a failed ring build made with the
+Apple tools, run `cargo clean --manifest-path apps/bluefin-universal/Cargo.toml
+-p ring --target wasm32-unknown-unknown` once through the same Forge workflow
+before rebuilding. Ring disables cc's Cargo environment tracking, so changing
+only the archiver environment does not invalidate that earlier archive.
