@@ -112,7 +112,7 @@ function packageWeb(engineInput,output,sourceRoot){
  index=replace(index,'./bluefin.css','./'+cssName,'stylesheet');
  const publicLive=read(app,'assets/public-live.json'),publicLiveName=hashed('public-live.json',publicLive);
  write(output,'assets/'+publicLiveName,publicLive);
- const scripts=['bootstrap.js','native-view.js','apple-music.js','music-services.js','music-library.js','free-libraries.js','device-links-view.js','public-youtube.js','sports-discovery.js'];
+ const scripts=['bootstrap.js','media-relationships.js','native-view.js','apple-music.js','music-services.js','music-library.js','free-libraries.js','device-links-view.js','public-youtube.js','sports-discovery.js'];
  if(fs.existsSync(path.join(app,'local-music.js')))scripts.push('local-music.js');
  if(fs.existsSync(path.join(app,'browse-window.js')))scripts.push('browse-window.js');
  for(const name of scripts){

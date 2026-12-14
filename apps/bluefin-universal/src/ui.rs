@@ -57,6 +57,7 @@ struct PreviousShelf {
     detail: Option<Item>,
     page: Page,
     request: Option<Request>,
+    relationships:Option<crate::relationships::Detail>,
 }
 trait PlaybackView {
     fn snapshot(&self) -> crate::service::Status;
@@ -119,6 +120,7 @@ pub struct Bluefin {
     home: Home,
     page: Page,
     catalog_request: Option<Request>,
+    relationships: Option<crate::relationships::Detail>,
     artwork: artwork::Cache,
     brand_texture: Option<egui::TextureHandle>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -194,6 +196,7 @@ impl Default for Bluefin {
             home: Home::default(),
             page: Page::default(),
             catalog_request: None,
+            relationships:None,
             artwork: artwork::Cache::default(),
             brand_texture: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -432,6 +435,8 @@ impl Bluefin {
             .then_some(self.home.history_generation)
             .flatten();
         let query = self.query.clone();
+        self.model.detail=Some(item.clone());
+        self.relationships=None;
         self.launch(ctx, async move {
             let path = format!("Users/{}/Items/{}", session.user, item.id);
             let fetch = protocol::request(&session.base, &session.token, "GET", &path, &[], None);
@@ -441,7 +446,11 @@ impl Bluefin {
                 }
             };
             let (value, ()) = futures_util::join!(fetch, signal);
-            value.map(|value| Outcome::Data("detail", value))
+            let mut value=value?;
+            let selected:Item=serde_json::from_value(value.clone()).map_err(|_|"Invalid detail.")?;
+            if selected.id!=item.id{return Err("The library returned a different item.".into())}
+            value["BluefinRelationships"]=serde_json::to_value(crate::relationships::detail(&session,&selected).await).map_err(|_|"Invalid relationships.")?;
+            Ok(Outcome::Data("detail", value))
         });
     }
     fn catalog_item(&mut self, ui: &mut egui::Ui, item: &Item, tile: bool) {
@@ -1101,6 +1110,7 @@ impl Bluefin {
             self.model.detail = previous.detail;
             self.page = previous.page;
             self.catalog_request = previous.request;
+            self.relationships=previous.relationships;
         }
     }
 
@@ -1116,6 +1126,7 @@ impl Bluefin {
                 detail: self.model.detail.take(),
                 page: std::mem::take(&mut self.page),
                 request: self.catalog_request.take(),
+                relationships:self.relationships.take(),
             });
         } else {
             self.previous_shelves.clear();
@@ -1217,6 +1228,7 @@ impl Bluefin {
                 return;
             }
             Request {
+                canonical_season:None,
                 path: "LiveTv/Programs".into(),
                 query: vec![
                     ("UserId", session.user.to_string()),
@@ -1225,6 +1237,7 @@ impl Bluefin {
             }
         } else if self.model.section == Section::Collections {
             Request {
+                canonical_season:None,
                 path: format!("Users/{}/Views", session.user),
                 query: vec![],
             }
@@ -1262,6 +1275,7 @@ impl Bluefin {
             }
             "rows" => self.model.rows = protocol::items(value)?,
             "detail" => {
+                self.relationships=serde_json::from_value(value["BluefinRelationships"].clone()).ok();
                 self.model.detail =
                     Some(serde_json::from_value(value).map_err(|_| "Invalid detail")?)
             }
@@ -2494,6 +2508,18 @@ if ui.add_enabled(self.pending.is_none()&&self.confirmed&&(!form.requires_select
                                     if ui.button("Back").clicked(){self.back_to_shelf();}
                                 });
                             });ui.add_space(16.0);
+                            if let Some(related)=self.relationships.clone().filter(|value|value.item==item.id){
+                                if let Some(series)=related.series && ui.button(format!("View series: {}",series.name)).clicked(){self.browse(ctx,Some(series));}
+                                if !related.collections.is_empty(){ui.heading("Collections");for collection in related.collections{if ui.button(&collection.name).clicked(){self.browse(ctx,Some(collection));}}}
+                                if !related.other.is_empty(){ui.heading("Other films in your library");self.media_grid(ui,&related.other);}
+                                if let Some(reference)=related.franchise{ui.heading(reference.title);
+                                    for film in related.films{ui.horizontal_wrapped(|ui|{ui.label(&film.record.title);
+                                        if film.owned.is_empty(){ui.label("Catalog only — not available in this library.");}
+                                        else{for movie in film.owned{if ui.button("Open in your library").clicked(){self.open_detail(ctx,movie);}}}
+                                    });}
+                                }
+                                if !related.problem.is_empty(){ui.label(related.problem);if ui.button("Retry related titles").clicked(){self.open_detail(ctx,item.clone());}}
+                            }
                         }
                         if self.model.section==Section::Home && self.previous_shelves.is_empty() && self.model.detail.is_none() && !self.home.shelves.is_empty() {
                             if let Some(item)=self.home.featured.clone() {self.featured(ui,&item);ui.add_space(20.0);}

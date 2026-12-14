@@ -510,6 +510,16 @@ pub struct Item {
     pub run_time_ticks: Option<u64>,
     #[serde(default)]
     pub user_data: Option<ItemUserData>,
+    #[serde(default)]
+    pub series_id: Option<Uuid>,
+    #[serde(default)]
+    pub season_id: Option<Uuid>,
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
+    #[serde(default)]
+    pub series_name: Option<String>,
+    #[serde(default)]
+    pub provider_ids: std::collections::BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]

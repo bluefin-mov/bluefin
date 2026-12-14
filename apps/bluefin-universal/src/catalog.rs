@@ -69,13 +69,17 @@ pub struct Facets {
 pub struct Request {
     pub path: String,
     pub query: Vec<(&'static str, String)>,
+    pub canonical_season: Option<Uuid>,
 }
 impl Request {
     pub fn items(user: Uuid, types: &str, parent: Option<Uuid>) -> Self {
         let mut query = vec![
             ("UserId", user.to_string()),
             ("Recursive", "true".into()),
-            ("Fields", "Overview,RunTimeTicks".into()),
+            (
+                "Fields",
+                "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+            ),
         ];
         if !types.is_empty() {
             query.push(("IncludeItemTypes", types.into()));
@@ -86,10 +90,31 @@ impl Request {
         Self {
             path: "Items".into(),
             query,
+            canonical_season: None,
         }
     }
     pub fn children(user: Uuid, item: &Item) -> Self {
-        if item.kind == "MusicArtist" {
+        if matches!(item.kind.as_str(), "Series" | "Season") {
+            Self {
+                path: format!(
+                    "Shows/{}/{}",
+                    item.id,
+                    if item.kind == "Series" {
+                        "Seasons"
+                    } else {
+                        "Episodes"
+                    }
+                ),
+                query: vec![
+                    ("UserId", user.to_string()),
+                    (
+                        "Fields",
+                        "Overview,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+                    ),
+                ],
+                canonical_season: (item.kind == "Season").then_some(item.id),
+            }
+        } else if item.kind == "MusicArtist" {
             let mut request = Self::items(user, "MusicAlbum,Audio,MusicVideo", None);
             request.query.push(("ArtistIds", item.id.to_string()));
             request
@@ -99,6 +124,7 @@ impl Request {
                 match item.kind.as_str() {
                     "Series" | "Season" => "Episode",
                     "MusicAlbum" | "Playlist" => "Audio",
+                    "BoxSet" => "Movie",
                     _ => "",
                 },
                 Some(item.id),
@@ -148,18 +174,51 @@ impl Page {
     }
 }
 pub async fn page(session: &Session, request: &Request, start: usize) -> Result<Page> {
-    Page::decode(
-        protocol::request(
-            &session.base,
-            &session.token,
-            "GET",
-            &request.path,
-            &request.page_query(start),
-            None,
-        )
-        .await?,
-        start,
-    )
+    let mut path = request.path.clone();
+    let mut query = request.page_query(start);
+    if let Some(season) = request.canonical_season {
+        let series = crate::relationships::series(session, season)
+            .await?
+            .ok_or("This season has no visible series.")?;
+        path = format!("Shows/{}/Episodes", series.id);
+        query.push(("SeasonId", season.to_string()));
+    }
+    let mut value =
+        protocol::request(&session.base, &session.token, "GET", &path, &query, None).await?;
+    if path.starts_with("Shows/") && path.ends_with("/Seasons") {
+        let rows = value["Items"]
+            .as_array()
+            .filter(|rows| rows.len() <= 4096)
+            .ok_or("Invalid series seasons.")?;
+        if value["TotalRecordCount"].as_u64() != Some(rows.len() as u64)
+            || rows.iter().any(|row| row["Type"] != "Season")
+        {
+            return Err("The library did not return every ordered season.".into());
+        }
+        value = json!({"Items":rows.iter().skip(start).take(PAGE_SIZE).collect::<Vec<_>>(),"TotalRecordCount":rows.len()});
+    }
+    if path.starts_with("Shows/")
+        || path.ends_with("/Collections")
+        || request
+            .query
+            .iter()
+            .any(|(key, _)| *key == "AnyProviderIdEquals")
+    {
+        let rows = value["Items"]
+            .as_array()
+            .ok_or("Invalid relationship page.")?;
+        let total = value["TotalRecordCount"]
+            .as_u64()
+            .filter(|total| *total <= 1_000_000)
+            .ok_or("Invalid relationship count.")?;
+        if rows.len() > PAGE_SIZE
+            || (rows.is_empty() && (start as u64) < total)
+            || (!rows.is_empty() && (start + rows.len()) as u64 > total)
+        {
+            return Err("The library returned an incomplete relationship page.".into());
+        }
+    }
+    Page::decode(value, start)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
@@ -446,7 +505,11 @@ async fn recommendations(session: &Session) -> Result<(Vec<Shelf>, Option<u64>)>
                     ("UserId", session.user.to_string()),
                     ("CategoryLimit", "4".into()),
                     ("ItemLimit", "12".into()),
-                    ("Fields", "Overview,RunTimeTicks".into()),
+                    (
+                        "Fields",
+                        "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds"
+                            .into(),
+                    ),
                 ],
                 None,
             )
@@ -459,14 +522,20 @@ pub async fn home(session: &Session) -> Result<Home> {
     let user = session.user.to_string();
     let query = [
         ("Limit", "18".into()),
-        ("Fields", "Overview,RunTimeTicks".into()),
+        (
+            "Fields",
+            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+        ),
     ];
     let resume_path = format!("Users/{user}/Items/Resume");
     let latest_path = format!("Users/{user}/Items/Latest");
     let next_query = [
         ("UserId", user.clone()),
         ("Limit", "18".into()),
-        ("Fields", "Overview,RunTimeTicks".into()),
+        (
+            "Fields",
+            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+        ),
     ];
     let (resume, next, latest, recommendations) = futures_util::join!(
         protocol::request(
@@ -547,6 +616,7 @@ pub async fn sports(session: &Session) -> Result<Page> {
             page(
                 session,
                 &Request {
+                    canonical_season: None,
                     path: "LiveTv/Programs".into(),
                     query: vec![
                         ("UserId", session.user.to_string()),

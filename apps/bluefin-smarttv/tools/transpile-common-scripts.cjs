@@ -145,6 +145,7 @@ function scriptMappings(web, platform) {
   const platformSource = platform === 'tizen' ? 'platforms/tizen/platform.js' :
     platform === 'vizio' ? 'vizio/platform.js' : 'web/platform.js';
   mappings.push(
+    { path: 'media-relationships.js', inputKind: 'source', sourcePath: 'apps/bluefin-universal/media-relationships.js' },
     { path: 'sports-discovery.js', inputKind: 'source',
       sourcePath: 'apps/bluefin-universal/sports-discovery.js' },
     { path: 'platform.js', inputKind: 'source',
