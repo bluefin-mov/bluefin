@@ -213,7 +213,7 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
  function view(){
   const result=node('section',undefined,'device-links');result.dataset.deviceLinks='standalone';
   if(!visible||suspended||leaving||leaveError){
-   result.append(node('p',leaveError||problem||(suspended?'Connection progress is saved. Bluefin will resume when the system allows.':leaving?'Finishing shared-media cleanup…':'Connection progress is saved. You can continue using Bluefin.'),leaveError?'error':'notice'));
+   result.append(node('p',leaveError||problem||(suspended?'Connection progress is saved while Bluefin is in the background. Recovery resumes automatically.':leaving?'Finishing shared-media cleanup…':'Connection progress is saved. You can continue using Bluefin.'),leaveError?'error':'notice'));
    if(leaveError)result.append(button('Retry cleanup',()=>leave(),'primary'));
    return result;
   }
@@ -311,7 +311,7 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
   if(leaving)return leaving;
   // Hiding a panel never retires an issued code or cancels a confirmed claim.
   // The protected Rust pump continues the same operation outside this view.
-  if(!needsBackgroundCleanup)return;
+  if(!needsBackgroundCleanup){schedule();return;}
   const precedingSuspension=suspension;
   leaving=(async()=>{
    if(precedingSuspension)try{await precedingSuspension;}catch(_){}
