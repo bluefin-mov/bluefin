@@ -100,6 +100,7 @@ struct MeshConnectionsView: View {
     @ObservedObject private var revocations = MeshRevocationQueue.shared
     @AppStorage(BluefinConnectionCodeWindow.storageKey)
     private var codeWindow: BluefinConnectionCodeWindow = .thirtyMinutes
+    @AppStorage(BluefinDeviceLabel.preferenceKey) private var deviceName = ""
     @State private var invitation: MeshIssuedInvite?
     @State private var busy = false
     @State private var problem: String?
@@ -269,6 +270,9 @@ struct MeshConnectionsView: View {
     private var management: some View {
         BluefinForm {
             Section("Device links") {
+                TextField("Device name", text: $deviceName)
+                    .accessibilityIdentifier("bluefinDeviceDisplayName")
+                Text(MeshInstallationIdentity.deviceLabel).font(.caption).foregroundStyle(.secondary)
                 Text(deviceLinks.linkStatus)
                     .accessibilityIdentifier("bluefinDeviceLinkStatus")
                 #if os(tvOS)

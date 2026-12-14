@@ -398,6 +398,30 @@ struct MeshPending: Codable {
     var approvalReturn: MeshApprovalReturnJournal?
 }
 
+enum BluefinDeviceLabel {
+    static let preferenceKey = "bluefin.deviceDisplayName"
+    static func make(custom: String?, systemName: String, installation: String?) -> String {
+        func clean(_ value: String) -> String {
+            String(value.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let chosen = custom.map(clean).flatMap { $0.isEmpty ? nil : $0 } ?? clean(systemName)
+        var label = chosen.isEmpty ? "Bluefin device" : chosen
+        if custom.map(clean).map({ $0.isEmpty }) != false,
+           ["iphone", "ipad", "ipod touch", "apple tv", "bluefin device"].contains(label.lowercased()),
+           let installation {
+            let suffix = String(installation.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.suffix(6)).uppercased()
+            if !suffix.isEmpty { label += " · " + suffix }
+        }
+        var bounded = ""
+        for character in label {
+            guard bounded.utf8.count + String(character).utf8.count <= 128 else { break }
+            bounded.append(character)
+        }
+        return bounded
+    }
+}
+
 /// Bluefin's installation identity is the primary Connect key. It is separate
 /// from peer music sharing and stays in this app's device-only protected Keychain.
 @MainActor enum MeshInstallationIdentity {
@@ -413,14 +437,8 @@ struct MeshPending: Codable {
         #else
         let name = "Bluefin device"
         #endif
-        let clean = String(name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        var label = ""
-        for character in clean {
-            guard label.utf8.count + String(character).utf8.count <= 128 else { break }
-            label.append(character)
-        }
-        return label.isEmpty ? "Bluefin device" : label
+        return BluefinDeviceLabel.make(custom: UserDefaults.standard.string(forKey: BluefinDeviceLabel.preferenceKey),
+            systemName: name, installation: (try? load())?.deviceId)
     }
 
     private static func load() throws -> MeshIdentity? {

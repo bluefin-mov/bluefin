@@ -27,6 +27,8 @@ class DeviceLibraryLinksTest {
     }
     private inner class Port : DeviceLibraryPort {
         var current: Account? = null
+        var originals: List<Account> = emptyList()
+        override suspend fun originalAccount(scope: String) = (originals + listOfNotNull(current)).firstOrNull { it.scope == scope }
         var configuredDirectory: JSONObject? = null
         override fun directory() = configuredDirectory
         var accepted = false
@@ -419,6 +421,69 @@ class DeviceLibraryLinksTest {
         } }
         DeviceLibraryLinks(pending, changed).advance()
         assertFalse(changed.accepted); assertFalse(changed.operations.contains("meshDeviceAccessResolve"))
+    }
+
+    @Test fun cancelledInFlightApprovalUsesOriginalCredentialAndExactWithdrawalAfterRestart() = runBlocking {
+        val store = Store(); val consent = handoffConsent()
+        consent.offers(listOf(peer), owner.scope, route)
+        val notice = JSONObject().put("peer", peer.json()).put("route", route).put("requestId", request)
+            .put("registrationId", registration).put("recipientFingerprint", "08".repeat(32))
+        assertTrue(consent.authorize(notice, owner.scope))
+        val journal = journal(receiver = false)
+        journal.getJSONArray("approvals").put(JSONObject().put("notice", notice).put("requestId", "09".repeat(32))
+            .put("issuerScope", owner.scope).put("approved", false))
+        store.record = MeshRecord(1, journal.toString(), null)
+        consent.cancelPeer(peer)
+        val other = owner.copy(userId = "different", meshSessionId = "other")
+        val port = Port().apply { current = other; originals = listOf(owner) }
+        val sent = mutableListOf<String>(); var attempts = 0
+        port.exchange = { operation, fields, captured ->
+            when (operation) {
+                "meshDeviceAccessWithdraw" -> {
+                    assertEquals(owner, captured); sent += fields.toString(); attempts++
+                    assertFalse(consent.withdrawalScopes().isEmpty())
+                    if (attempts == 1) error("Reply lost")
+                    if (attempts == 2) store.reject = true
+                    JSONObject().put("state", "removed")
+                }
+                "meshLibraryLinkRoute" -> JSONObject(route.toString()).put("userId", "different")
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+                "meshLibraryLinkExchange" -> JSONObject().put("routes", JSONArray())
+                else -> error("Unexpected $operation")
+            }
+        }
+        repeat(2) {
+            val worker = DeviceLibraryLinks(store, port, handoffs = consent)
+            assertTrue(worker.hasPending())
+            assertTrue(runCatching { worker.advance() }.isFailure)
+        }
+        store.reject = false
+        val resumed = DeviceLibraryLinks(store, port, handoffs = consent)
+        resumed.advance()
+        assertEquals(3, sent.size); assertEquals(1, sent.distinct().size)
+        assertTrue(store.journal().getJSONArray("approvals").getJSONObject(0).getBoolean("withdrawn"))
+        assertTrue(consent.withdrawalScopes().isEmpty()); assertFalse(resumed.hasPending())
+        assertFalse(port.operations.contains("meshDeviceAccessApprove"))
+    }
+
+    @Test fun everyOriginalLibraryMustFinishAndLaterAccountsCannotJoinConsent() {
+        val handoffs = DeviceLibraryHandoffs(Store())
+        val second = owner.copy(userId = "second", meshSessionId = "second-session")
+        val unrelated = owner.copy(userId = "late", meshSessionId = "late-session")
+        val pairing = "20".repeat(16)
+        handoffs.beginScopes(pairing, listOf(owner.scope, second.scope)); handoffs.peerSaved(pairing, peer)
+        handoffs.beginScopes(pairing, listOf(unrelated.scope))
+        assertEquals(0, handoffs.offers(listOf(peer), unrelated.scope, route).length())
+        handoffs.offers(listOf(peer), owner.scope, route)
+        val first = JSONObject().put("peer", peer.json()).put("route", route).put("registrationId", registration)
+            .put("recipientFingerprint", "08".repeat(32))
+        assertTrue(handoffs.authorize(first, owner.scope)); handoffs.approved(first, owner.scope)
+        assertTrue(handoffs.pending(pairing))
+        val secondRoute = JSONObject(route.toString()).put("userId", "second").put("routeId", "22".repeat(32))
+        handoffs.offers(listOf(peer), second.scope, secondRoute)
+        assertTrue(handoffs.available(JSONObject().put("peer", peer.json()).put("route", secondRoute)
+            .put("recipientFingerprint", "08".repeat(32)), second.scope))
+        assertFalse(handoffs.pending(pairing))
     }
 
 }

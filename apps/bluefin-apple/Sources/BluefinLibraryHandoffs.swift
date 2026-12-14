@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-struct BluefinLibraryIssuerScope: Codable, Equatable {
+struct BluefinLibraryIssuerScope: Codable, Equatable, Hashable {
     let sessionId: String
     let server: String
     let userId: String
@@ -22,6 +22,7 @@ struct BluefinLibraryHandoffIntent: Codable {
     var approvedRegistrationId: String?
     var alreadyAvailable: Bool?
     var cancelled = false
+    var withdrawalSettled: Bool?
 }
 
 /// Kept separate from the network worker so a pairing receipt never waits on its network lock.
@@ -42,21 +43,26 @@ struct BluefinLibraryHandoffIntent: Codable {
         try write(values); savedWork()
     }
     func begin(_ requestId: String, issuer: AccountSession?) throws {
+        try begin(requestId, scopes: BluefinLibraryIssuerScope(issuer).map { [$0] } ?? [])
+    }
+    func begin(_ requestId: String, scopes: [BluefinLibraryIssuerScope]) throws {
         var values = try read()
         guard !values.contains(where: { $0.requestId == requestId }) else { return }
-        values.append(.init(requestId: requestId, issuer: BluefinLibraryIssuerScope(issuer)))
+        let original = Array(Set(scopes))
+        guard original.count <= 32 else { throw BluefinError.message("Too many libraries in this connection.") }
+        if original.isEmpty { values.append(.init(requestId: requestId, issuer: nil)) }
+        else { values += original.map { .init(requestId: requestId, issuer: $0) } }
         try save(values)
     }
     func peerSaved(_ peer: BluefinDevicePeer, requestId: String) throws {
-        var values = try read()
+        var values = try read(); var changed = false
         // A pre-upgrade request has no implied authority from today's account.
-        guard let index = values.firstIndex(where: { $0.requestId == requestId }) else { return }
-        if let previous = values[index].peer {
-            guard previous == peer else { throw BluefinError.message("The library handoff peer changed.") }
-            return
+        for index in values.indices where values[index].requestId == requestId {
+            if let previous = values[index].peer {
+                guard previous == peer else { throw BluefinError.message("The library handoff peer changed.") }
+            } else { values[index].peer = peer; changed = true }
         }
-        values[index].peer = peer
-        try save(values)
+        if changed { try save(values) }
     }
     func pending(requestId: String? = nil) throws -> Bool {
         try read().contains {
@@ -74,6 +80,28 @@ struct BluefinLibraryHandoffIntent: Codable {
         }
         if changed { try save(values) }
     }
+    func cancelPending(issuer: String) throws {
+        try cancel { $0.issuer?.sessionId == issuer && $0.approvedRegistrationId == nil && $0.alreadyAvailable != true }
+    }
+    func withdrawalScopes() throws -> [BluefinLibraryIssuerScope] {
+        Array(Set(try read().filter { $0.cancelled && $0.withdrawalSettled != true && $0.peer != nil }
+            .compactMap(\.issuer)))
+    }
+    func shouldWithdraw(_ notice: BluefinLibraryNotice, scope: BluefinLibraryIssuerScope) throws -> Bool {
+        try read().contains {
+            $0.cancelled && $0.issuer == scope && $0.peer == notice.peer &&
+                $0.route?.sameLibrary(as: notice.route) == true &&
+                ($0.recipientFingerprint == nil || $0.recipientFingerprint == notice.recipientFingerprint)
+        }
+    }
+    func settledWithdrawal(_ scope: BluefinLibraryIssuerScope) throws {
+        var values = try read(); var changed = false
+        for index in values.indices where values[index].cancelled && values[index].issuer == scope && values[index].withdrawalSettled != true {
+            values[index].withdrawalSettled = true; changed = true
+        }
+        if changed { try save(values) }
+    }
+
     private func matches(_ value: BluefinLibraryHandoffIntent, peer: BluefinDevicePeer,
                          issuer: BluefinLibraryIssuerScope) -> Bool {
         !value.cancelled && value.peer == peer && value.issuer == issuer

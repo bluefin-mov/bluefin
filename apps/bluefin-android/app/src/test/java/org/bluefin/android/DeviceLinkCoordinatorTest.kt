@@ -465,4 +465,36 @@ class DeviceLinkCoordinatorTest {
         assertEquals(listOf(store.profile()!!.outgoing!!.issuerState), secondPort.restoredSnapshots)
         assertEquals(0, secondPort.issueCalls)
     }
+    @Test fun confirmedReservationResumesAfterDisplayedCodeExpiresWithoutAnotherPrepare() = runBlocking {
+        val store = Store(); val port = Port()
+        val route = DevicePeerRoute(peer, directAddresses = listOf("127.0.0.1:4242"))
+        port.claimReplies["meshDeviceLinkClaimConfirm"] = DeviceLinkReply("pending", peer, libraryPeerAddress = route)
+        coordinator(store, port).receive(invite.code)
+        val original = store.profile()!!.incoming!!
+        val restored = DeviceLinkCoordinator(DeviceLinkLedger(store), port,
+            clock = { invite.expiresAtUnixMs + 86_400_000 }, automaticObservation = false)
+        val waiting = restored.resume()
+        assertTrue(waiting.pending)
+        assertFalse(waiting.expiredClaim)
+        assertTrue(waiting.peers.isEmpty())
+        assertEquals(listOf(route), restored.libraryLinkSnapshot()!!.routes)
+        port.claimReplies["meshDeviceLinkClaimConfirm"] = DeviceLinkReply("confirmed", peer, peerAddress = route)
+        assertFalse(restored.resume().pending)
+        assertEquals(listOf(peer), store.profile()!!.peers)
+        assertEquals(1, port.claims.count { it.first == "meshDeviceLinkClaimPrepare" })
+        assertTrue(port.claims.all { it.second.requestId == original.requestId && it.second.code == original.code })
+    }
+
+    @Test fun displayedCodeExpiryStillRejectsANewClaimBeforeAnyConsentOrNetworkEffect() = runBlocking {
+        val store = Store(); val port = Port()
+        var consentCaptured = false
+        val state = DeviceLinkCoordinator(DeviceLinkLedger(store), port,
+            clock = { invite.expiresAtUnixMs + 1 }, automaticObservation = false,
+            pairingStartedScopes = { _, _ -> consentCaptured = true })
+        assertTrue(runCatching { state.receive(invite.code) }.isFailure)
+        assertFalse(consentCaptured)
+        assertTrue(port.claims.isEmpty())
+        assertNull(store.profile()!!.incoming)
+    }
+
 }

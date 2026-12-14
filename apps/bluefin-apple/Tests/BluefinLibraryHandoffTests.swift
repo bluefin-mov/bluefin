@@ -79,4 +79,23 @@ import XCTest
         io.load = { throw BluefinError.message("Protected state is locked") }
         XCTAssertTrue(BluefinLibraryLinks(io: io, automaticallyRecover: false).hasPendingWork)
     }
+    func testEveryOriginalLibraryMustSettleBeforePairingReceipt() throws {
+        var saved: [BluefinLibraryHandoffIntent] = []
+        let handoffs = BluefinLibraryHandoffs(read: { saved }, write: { saved = $0 }, savedWork: {})
+        var second = issuer; second.meshSessionId = "second-session"; second.userId = "second"
+        var late = issuer; late.meshSessionId = "late-session"
+        try handoffs.begin(request, scopes: [BluefinLibraryIssuerScope(issuer)!, BluefinLibraryIssuerScope(second)!])
+        try handoffs.peerSaved(peer, requestId: request)
+        try handoffs.begin(request, issuer: late)
+        XCTAssertTrue(try handoffs.offeredPeers([peer], route: route, issuer: late).isEmpty)
+        _ = try handoffs.offeredPeers([peer], route: route, issuer: issuer)
+        XCTAssertTrue(try handoffs.authorize(notice(), issuer: issuer)); try handoffs.approved(notice(), issuer: issuer)
+        XCTAssertTrue(try handoffs.pending(requestId: request))
+        let secondRoute = BluefinLibraryRoute(routeId: String(repeating: "e", count: 64), serverAddress: route.serverAddress,
+            userId: "second", label: "Second")
+        _ = try handoffs.offeredPeers([peer], route: secondRoute, issuer: second)
+        XCTAssertTrue(try handoffs.available(.init(peer: peer, route: secondRoute, recipientFingerprint: String(repeating: "9", count: 64)), issuer: second))
+        XCTAssertFalse(try handoffs.pending(requestId: request))
+    }
+
 }

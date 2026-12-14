@@ -322,7 +322,7 @@ struct BluefinStorageBackup: Codable, Sendable {
 
     func showCode() async {
         guard !busy, invitation == nil else { return }
-        let issuer = BluefinLibraryLinks.shared.pairingIssuer
+        let consent = Result { try BluefinLibraryLinks.shared.pairingConsent() }
         problem = nil
         busy = true
         defer { busy = false; resumeSavedConnections() }
@@ -342,7 +342,7 @@ struct BluefinStorageBackup: Codable, Sendable {
             current.issueRequestId = request
             current.savedIssuePeer = nil
             current.issuerState = nil
-            try BluefinLibraryLinks.shared.beginPairing(request, issuer: issuer)
+            try BluefinLibraryLinks.shared.beginPairing(request, scopes: consent.get())
             try writeProfile(current)
             let status: Status = try await RustBridge.call("meshDeviceLinkIssue",
                 fields: ["deviceSeed": current.seed, "requestId": request,
@@ -381,8 +381,8 @@ struct BluefinStorageBackup: Codable, Sendable {
         invitation = nil
     }
 
-    func receive(_ code: String) async throws {
-        let issuer = BluefinLibraryLinks.shared.pairingIssuer
+    func receive(_ code: String, consent original: [BluefinLibraryIssuerScope]? = nil) async throws {
+        let consent = Result { try original ?? BluefinLibraryLinks.shared.pairingConsent() }
         guard !busy else {
             throw BluefinError.message("Finish the active device link first.")
         }
@@ -411,7 +411,7 @@ struct BluefinStorageBackup: Codable, Sendable {
                 throw BluefinError.message("Remove an old linked device before adding another one.")
             }
             let request = Self.newRequest()
-            try BluefinLibraryLinks.shared.beginPairing(request, issuer: issuer)
+            try BluefinLibraryLinks.shared.beginPairing(request, scopes: consent.get())
             current.pendingClaim = PendingClaim(requestId: request, code: code, phase: .preparing)
             try writeProfile(current)
         }

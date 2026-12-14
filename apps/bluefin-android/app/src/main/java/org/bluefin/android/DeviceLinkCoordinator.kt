@@ -158,7 +158,9 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     private val pairingPeerSaved: (String, DeviceLinkPeer) -> Unit = { _, _ -> },
     private val libraryHandoffPending: (String) -> Boolean = { false },
     private val cancelLibraryHandoff: (String) -> Unit = {},
-    private val removeLibraryHandoffs: (DeviceLinkPeer) -> Unit = {}) {
+    private val removeLibraryHandoffs: (DeviceLinkPeer) -> Unit = {},
+    private val libraryConsentScopes: (() -> List<String>)? = null,
+    private val pairingStartedScopes: ((String, List<String>) -> Unit)? = null) {
     private val mutex = Mutex()
     private var observation: Job? = null
     private var observationKey: String? = null
@@ -229,7 +231,8 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     suspend fun resume(): DeviceLinkView = refresh()
 
     suspend fun showCode(lifetime: DeviceLinkCodeLifetime = DeviceLinkCodeLifetime.ThirtyMinutes,
-        consentScope: String? = libraryConsentScope()): DeviceLinkView = owned(restore = false) {
+        consentScope: String? = libraryConsentScope(),
+        consentScopes: List<String>? = libraryConsentScopes?.invoke()): DeviceLinkView = owned(restore = false) {
         var current = identity()
         check(current.incoming == null) { "Finish the saved incoming connection before showing a new code." }
         current.outgoing?.let { outgoing ->
@@ -239,7 +242,8 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         if (current.outgoing == null) {
             check(current.peers.size < deviceLinkMaximumPeers) { "Remove an old linked device before adding another." }
             val outgoing = DeviceLinkOutgoing(nextRequest())
-            pairingStarted(outgoing.requestId, consentScope)
+            pairingStartedScopes?.invoke(outgoing.requestId, consentScopes ?: listOfNotNull(consentScope))
+                ?: pairingStarted(outgoing.requestId, consentScope)
             save(current.copy(outgoing = outgoing)) // Before Issue, even if its reply is lost.
             updateIssue(port.issue(current.seed, outgoing.requestId, lifetime))
         }
@@ -336,7 +340,8 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         }
     }
 
-    suspend fun receive(code: String, consentScope: String? = libraryConsentScope()): DeviceLinkView = owned(restore = false) {
+    suspend fun receive(code: String, consentScope: String? = libraryConsentScope(),
+        consentScopes: List<String>? = libraryConsentScopes?.invoke()): DeviceLinkView = owned(restore = false) {
         var current = identity()
         check(current.outgoing == null) { "Close this device's current code before using another device's code." }
         val pending = current.incoming
@@ -346,7 +351,8 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             require(inspected.isDeviceLink) { "Use Library account settings for an account invitation." }
             require(inspected.expiresAtUnixMs > clock()) { "This code has expired. Ask for a fresh code." }
             val next = DeviceLinkIncoming(nextRequest(), inspected.code)
-            pairingStarted(next.requestId, consentScope)
+            pairingStartedScopes?.invoke(next.requestId, consentScopes ?: listOfNotNull(consentScope))
+                ?: pairingStarted(next.requestId, consentScope)
             save(current.copy(incoming = next)) // Before Prepare, retaining exact identity and request.
         } else {
             require(pending.code == code) { "Resume the saved connection before using another code." }

@@ -95,7 +95,13 @@ class CoreClient private constructor(private val context: Context?, store: Clean
             pairingPeerSaved = libraryHandoffs::peerSaved,
             libraryHandoffPending = { libraryHandoffs.pending(it) },
             cancelLibraryHandoff = libraryHandoffs::cancelRequest,
-            removeLibraryHandoffs = libraryHandoffs::cancelPeer)
+            removeLibraryHandoffs = libraryHandoffs::cancelPeer,
+            libraryConsentScopes = {
+                if (signOutInProgress || cleanup.cleanupPending || legacyAccountRetained) emptyList()
+                else (listOfNotNull(account) + savedLibrarySessions?.choices().orEmpty().map { it.account })
+                    .filter { it.meshSessionId != null }.map { it.scope }.distinct()
+            },
+            pairingStartedScopes = libraryHandoffs::beginScopes)
     }
     internal val libraryLinks: DeviceLibraryLinks by lazy {
         val app = checkNotNull(context) { "Protected library connection storage is unavailable." }
@@ -122,12 +128,12 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                 }
                 return address
             }
-            override suspend fun receivePeer(code: String, expected: DeviceLinkPeer, ownerScope: String?): Boolean {
+            override suspend fun receivePeer(code: String, expected: DeviceLinkPeer, ownerScope: String?, scopes: List<String>?): Boolean {
                 val existing = deviceLinks.libraryLinkSnapshot()
                 if (expected in (existing?.peers ?: emptyList())) return true
                 if (existing != null) deviceLinks.closeCode()
                 check(available() && account()?.scope == ownerScope) { "The connection account changed." }
-                val linked = deviceLinks.receive(code, consentScope = ownerScope)
+                val linked = deviceLinks.receive(code, consentScope = ownerScope, consentScopes = scopes ?: listOfNotNull(ownerScope))
                 return !linked.pending && expected in linked.peers
             }
             override suspend fun canBegin() = meshOwned { !it.hasPending && !it.storageFailed }
@@ -139,13 +145,19 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                     }
                     meshRequest(operation, input)
                 }
+                if (operation == "meshDeviceAccessWithdraw") return mutex.withLock {
+                    check(cleanup.protectedOwner == owner || savedLibrarySessions?.session(owner) != null) {
+                        "The original library cleanup connection changed."
+                    }
+                    withContext(NonCancellable + Dispatchers.IO) { request(operation, fields, owner) }
+                }
                 require(operation in setOf("meshLibraryLinkRoute", "meshDeviceAccessApprove", "meshDeviceAccessPreview", "meshConnectOfferPublish", "libraries"))
                 return mutex.withLock {
                     check(!signOutInProgress && !cleanup.cleanupPending) { "The library account changed." }
                     withContext(NonCancellable + Dispatchers.IO) {
                         if (this@CoreClient.account == owner) request(operation, fields, owner)
                         else {
-                            check(operation in setOf("meshLibraryLinkRoute", "libraries") && savedLibrarySessions?.session(owner) != null) {
+                            check(operation in setOf("meshLibraryLinkRoute", "libraries", "meshDeviceAccessApprove") && savedLibrarySessions?.session(owner) != null) {
                                 "The library account changed."
                             }
                             val admission = admitMesh(owner, additional = true)
@@ -167,6 +179,10 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                     savedLibrarySessions!!.verified(candidate)
                     savedLibraryState.value = savedLibrarySessions.choices()
                 }
+            }
+            override suspend fun originalAccount(scope: String): Account? = mutex.withLock {
+                cleanup.protectedOwner?.takeIf { it.scope == scope }
+                    ?: savedLibrarySessions?.choices()?.firstOrNull { it.account.scope == scope }?.account
             }
             override suspend fun accounts(): List<Account> = mutex.withLock {
                 val current = this@CoreClient.account
@@ -516,7 +532,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
     // They must remain usable without admitting a retired/indebted account.
     private fun ordinaryMeshOperation(operation: String): Boolean = operation !in setOf(
         "androidSignOut", "releasePlayback", "stopPlaybackProxy", "downloadCancel", "downloadRemove",
-        "meshRevoke", "meshLocalSignOut", "meshCloseResources", "meshSuspendResources")
+        "meshRevoke", "meshDeviceAccessWithdraw", "meshLocalSignOut", "meshCloseResources", "meshSuspendResources")
 
     private fun decoratedMeshRequest(owner: Account): JSONObject = owner.json().also {
         (mesh ?: error("Protected mesh storage is unavailable.")).decorate(owner, it)
@@ -615,6 +631,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
     }
 
     private fun prepareSignOut() {
+        if (context != null) cleanup.protectedOwner?.let { libraryHandoffs.cancelPending(it.scope) }
         meshAdmission = null
         meshAdmissionFailed = false
         if (cleanup.protectedOwner == null) mesh?.storedAccount()?.let { cleanup.retainMeshForCleanup(it) }
@@ -632,6 +649,13 @@ class CoreClient private constructor(private val context: Context?, store: Clean
     /** Cancellation may stop admission; acquired cleanup owns its readers until they have joined. */
     suspend fun logout(): SignOutReport {
         val expectedOwner = cleanup.protectedOwner
+        if (context != null && expectedOwner?.meshSessionId != null) {
+            beginSignOut()
+            stopReaders()
+            // The cleanup-only operation can use the original protected credential after local retirement.
+            // Do not revoke/delete that last credential until every cancellation receipt is durable.
+            libraryLinks.finishAccountWithdrawals(expectedOwner.scope)
+        }
         val report = signOutMutex.withLock {
             mutex.lock()
             try {

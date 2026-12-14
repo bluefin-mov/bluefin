@@ -14,7 +14,7 @@ struct BluefinQrImage {
 }
 
 enum RustBridge {
-    private static let cleanupOperations: Set<String> = ["releasePlayback", "stopPlaybackProxy", "downloadCancel", "freeLibraryCancel", "meshDeviceLinkRetire", "meshApprovalReturnCancel", "cancelKaraokePreparation", "meshCloseResources", "meshSuspendResources", "meshLocalSignOut", "meshRevoke", "retirePreviousServerSession", "peerMediaClose", "peerMediaRevoke", "peerMediaRevokePeer", "peerStorageStop", "peerStorageRevokePeer", "meshProtocolsRevoke", "meshProtocolsRevokePeer", "meshProtocolsLeave", "meshProtocolsStop", "meshProtocolsNetworkChanged"]
+    private static let cleanupOperations: Set<String> = ["releasePlayback", "stopPlaybackProxy", "downloadCancel", "freeLibraryCancel", "meshDeviceLinkRetire", "meshApprovalReturnCancel", "cancelKaraokePreparation", "meshCloseResources", "meshSuspendResources", "meshLocalSignOut", "meshRevoke", "meshDeviceAccessWithdraw", "retirePreviousServerSession", "peerMediaClose", "peerMediaRevoke", "peerMediaRevokePeer", "peerStorageStop", "peerStorageRevokePeer", "meshProtocolsRevoke", "meshProtocolsRevokePeer", "meshProtocolsLeave", "meshProtocolsStop", "meshProtocolsNetworkChanged"]
 
     /// Local compiled release configuration; no account or network request is involved.
     static func compiledConnectDirectory() throws -> MeshJSON? {
