@@ -74,7 +74,7 @@ class DeviceLibraryHandoffsTest {
         override fun available() = true
         override suspend fun canBegin() = true
         override suspend fun call(operation: String, fields: JSONObject, owner: Account?): JSONObject = error("No network")
-        override suspend fun accept(session: JSONObject) = error("No network")
+        override suspend fun accept(session: JSONObject, route: JSONObject, expectedOwnerScope: String?) = error("No network")
     }
     @Test fun pendingHandoffSchedulesEvenWithoutALibraryJournal() = runBlocking {
         val handoffs = DeviceLibraryHandoffs(Store())

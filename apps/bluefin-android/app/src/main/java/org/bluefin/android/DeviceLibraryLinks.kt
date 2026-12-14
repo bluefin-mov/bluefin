@@ -37,7 +37,8 @@ internal interface DeviceLibraryPort {
     fun available(): Boolean
     suspend fun canBegin(): Boolean
     suspend fun call(operation: String, fields: JSONObject, owner: Account? = null): JSONObject
-    suspend fun accept(session: JSONObject)
+    suspend fun accept(session: JSONObject, route: JSONObject, expectedOwnerScope: String?)
+    suspend fun accounts(): List<Account> = listOfNotNull(account())
     fun directory(): JSONObject? = null
     suspend fun receivePeer(code: String, expected: DeviceLinkPeer, ownerScope: String?): Boolean = error("Peer connection is unavailable.")
 }
@@ -106,6 +107,8 @@ internal class DeviceLibraryLinks(
         .getString("requestId").also { require(deviceLinkHex(it) && it.any { c -> c != '0' }) }
     private fun terminal(value: JSONObject) = value.optString("state") in setOf("connected", "denied")
     private fun sameAccount(owner: Account?) = port.available() && port.account() == owner
+    private fun receiverOwner(item: JSONObject): String? = item.optString("ownerScope").takeIf { it.isNotEmpty() && it != "null" }
+    private fun ownsReceiver(item: JSONObject) = port.available() && port.account()?.scope == receiverOwner(item)
 
     suspend fun approveShortCode(raw: String) {
         mutex.withLock {
@@ -260,10 +263,10 @@ internal class DeviceLibraryLinks(
     private suspend fun renewPending(journal: JSONObject, index: Int, item: JSONObject, seed: String): Boolean {
         val peer = DeviceLinkPeer.parse(item.getJSONObject("peer"))
         if (!item.isNull("session") || item.getString("deviceSeed") != seed ||
-            !sameAccount(null) || peer !in (port.pairing()?.libraryPeers ?: emptyList()) || !port.canBegin()) return false
+            !ownsReceiver(item) || peer !in (port.pairing()?.libraryPeers ?: emptyList()) || !port.canBegin()) return false
         val request = newRequest()
         val revoke = newRequest()
-        if (!sameAccount(null) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return false
+        if (!ownsReceiver(item) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return false
         check(request != item.getString("requestId") && revoke != item.getString("revokeRequestId") && request != revoke)
         item.put("requestId", request).put("revokeRequestId", revoke).put("state", "registering")
         for (field in listOf("registrationId", "shortCode", "expiresAtUnixMs", "session")) item.remove(field)
@@ -287,10 +290,17 @@ internal class DeviceLibraryLinks(
             check(journal.getJSONArray("receivers").length() <= 64 && journal.getJSONArray("approvals").length() <= 256)
             val seed = port.seed()
             val owner = port.account()
+            val accounts = port.accounts()
+            val knownLibraries = accounts.filter { it.meshSessionId != null }.map { account ->
+                val knownRoute = port.call("meshLibraryLinkRoute", JSONObject(), account)
+                check(knownRoute.getString("userId") == account.userId)
+                account to knownRoute
+            }
+            if (!sameAccount(owner)) return@withContext true
             var route: JSONObject? = null
             var offers = JSONArray()
             if (owner?.meshSessionId != null) {
-                route = port.call("meshLibraryLinkRoute", JSONObject(), owner)
+                route = knownLibraries.first { it.first == owner }.second
                 if (!sameAccount(owner)) return@withContext true
                 check(route.getString("userId") == owner.userId)
                 offers = handoffs?.offers(pairing.peers, owner.scope, route) ?: JSONArray()
@@ -358,14 +368,18 @@ internal class DeviceLibraryLinks(
             // Poll the NAS before contacting a phone that may now be asleep.
             for ((index, item) in entries(journal, "receivers").withIndex()) {
                 val prepared = item.optJSONObject("session")
-                if (prepared != null && port.account()?.meshSessionId == prepared.getString("sessionId") &&
-                    port.account()?.userId == prepared.getString("userId")) {
+                if (prepared != null && accounts.any { it.meshSessionId == prepared.getString("sessionId") &&
+                    it.userId == prepared.getString("userId") }) {
                     item.put("state", "connected"); item.remove("session")
                     replace(journal, "receivers", index, item)
                     state.value = DeviceLibraryProgress("Library ready")
                     continue
                 }
-                if (terminal(item) || !sameAccount(null) || item.getString("deviceSeed") != seed) continue
+                if (terminal(item) || item.getString("deviceSeed") != seed) continue
+                if (!ownsReceiver(item)) {
+                    state.value = DeviceLibraryProgress("Connection saved. Select its original library to continue.")
+                    continue
+                }
                 val peer = DeviceLinkPeer.parse(item.getJSONObject("peer"))
                 if (peer !in (port.pairing()?.libraryPeers ?: emptyList())) {
                     item.put("state", "denied"); replace(journal, "receivers", index, item)
@@ -408,8 +422,8 @@ internal class DeviceLibraryLinks(
                             .put("userId", receiverRoute.getString("userId")).put("revokeRequestId", item.getString("revokeRequestId")))
                         check(session.getString("deviceSeed") == seed && session.getString("userId") == receiverRoute.getString("userId"))
                         item.put("session", session).put("state", "connecting"); replace(journal, "receivers", index, item)
-                        if (!sameAccount(null) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
-                        port.accept(session)
+                        if (!ownsReceiver(item) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
+                        port.accept(session, receiverRoute, receiverOwner(item))
                         item.put("state", "connected"); item.remove("session")
                         replace(journal, "receivers", index, item)
                         state.value = DeviceLibraryProgress("Library ready")
@@ -432,47 +446,57 @@ internal class DeviceLibraryLinks(
                 }.map { JSONObject().put("routeId", it.getJSONObject("route").getString("routeId"))
                     .put("requestId", it.getString("requestId")).put("registrationId", it.getString("registrationId")) }
                 val available = entries(journal, "available").filter {
-                    owner != null && route != null && it.getString("ownerScope") == owner.scope &&
-                        it.getString("deviceSeed") == seed && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer &&
-                        sameLibraryRoute(it.getJSONObject("route"), route)
+                    it.getString("deviceSeed") == seed && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer &&
+                        knownLibraries.any { known -> it.getString("ownerScope") == known.first.scope && sameLibraryRoute(it.getJSONObject("route"), known.second) }
                 }
                 val exchange = try {
-                    port.call("meshLibraryLinkExchange", JSONObject().put("pairingSeed", pairing.seed).put("peer", peer.json())
-                        .put("peerAddress", peerAddress).put("deviceSeed", seed).put("registrations", JSONArray(registrations))
-                        .put("availableRoutes", JSONArray(available.map { it.getJSONObject("route").getString("routeId") })))
+                    val discovery = port.call("meshLibraryLinkExchange", JSONObject().put("pairingSeed", pairing.seed).put("peer", peer.json())
+                        .put("peerAddress", peerAddress).put("deviceSeed", seed).put("registrations", JSONArray()).put("availableRoutes", JSONArray()))
+                    if (!sameAccount(owner) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
+                    val currentRoutes = discovery.getJSONArray("routes")
+                    val active = (0 until currentRoutes.length()).map { currentRoutes.getJSONObject(it).getString("routeId") }.toSet()
+                    val currentRegistrations = registrations.filter { it.getString("routeId") in active }
+                    val currentAvailable = available.map { it.getJSONObject("route").getString("routeId") }.filter { it in active }
+                    if (currentRegistrations.isEmpty() && currentAvailable.isEmpty()) discovery
+                    else port.call("meshLibraryLinkExchange", JSONObject().put("pairingSeed", pairing.seed).put("peer", peer.json())
+                        .put("peerAddress", peerAddress).put("deviceSeed", seed).put("registrations", JSONArray(currentRegistrations))
+                        .put("availableRoutes", JSONArray(currentAvailable)))
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { continue } // The NAS operation keeps its independent lifetime.
                 if (!sameAccount(owner) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
                 if (available.any { !it.optBoolean("sent") }) {
                     available.forEach { it.put("sent", true) }; save(journal)
                 }
-                if (owner != null && route != null) {
+                run {
                     val remoteRoutes = exchange.getJSONArray("routes")
                     for (index in 0 until remoteRoutes.length()) {
                         val remote = remoteRoutes.getJSONObject(index)
-                        if (!sameLibraryRoute(route, remote) || entries(journal, "available").any {
-                            it.getString("ownerScope") == owner.scope && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer &&
+                        val existing = knownLibraries.firstOrNull { sameLibraryRoute(it.second, remote) }?.first ?: continue
+                        if (entries(journal, "available").any {
+                            it.getString("ownerScope") == existing.scope && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer &&
                                 sameLibraryRoute(it.getJSONObject("route"), remote)
                         }) continue
-                        port.call("libraries", JSONObject(), owner)
+                        port.call("libraries", JSONObject(), existing)
                         if (!sameAccount(owner) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
                         val receipts = journal.optJSONArray("available") ?: JSONArray().also { journal.put("available", it) }
                         check(receipts.length() < 256) { "Too many saved library receipts." }
                         receipts.put(JSONObject().put("peer", peer.json()).put("route", remote)
-                            .put("ownerScope", owner.scope).put("deviceSeed", seed).put("sent", false))
+                            .put("ownerScope", existing.scope).put("deviceSeed", seed).put("sent", false))
                         save(journal)
                         state.value = DeviceLibraryProgress("Library verified. Finishing the device connection…")
                     }
                 }
-                if (owner == null && port.canBegin()) {
+                if (port.canBegin()) {
                     val routes = exchange.getJSONArray("routes")
                     for (index in 0 until routes.length()) {
                         val receivedRoute = routes.getJSONObject(index)
-                        if (entries(journal, "receivers").any { it.getJSONObject("route").getString("routeId") == receivedRoute.getString("routeId") }) continue
+                        if (entries(journal, "receivers").any { sameLibraryRoute(it.getJSONObject("route"), receivedRoute) } ||
+                            knownLibraries.any { sameLibraryRoute(it.second, receivedRoute) }) continue
                         val request = newRequest(); val revoke = newRequest()
-                        if (!sameAccount(null)) return@withContext true
+                        if (!sameAccount(owner)) return@withContext true
                         journal.getJSONArray("receivers").put(JSONObject().put("peer", peer.json()).put("route", receivedRoute)
-                            .put("requestId", request).put("revokeRequestId", revoke).put("deviceSeed", seed).put("state", "registering"))
+                            .put("requestId", request).put("revokeRequestId", revoke).put("deviceSeed", seed)
+                            .put("ownerScope", owner?.scope ?: JSONObject.NULL).put("state", "registering"))
                         save(journal)
                         state.value = DeviceLibraryProgress("Preparing library connection…")
                     }

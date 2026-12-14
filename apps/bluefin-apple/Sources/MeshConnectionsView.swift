@@ -96,6 +96,7 @@ struct MeshConnectionsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var deviceLinks = BluefinDeviceLinks.shared
     @ObservedObject private var libraryLinks = BluefinLibraryLinks.shared
+    @ObservedObject private var savedLibraries = BluefinSavedLibraries.shared
     @ObservedObject private var revocations = MeshRevocationQueue.shared
     @AppStorage(BluefinConnectionCodeWindow.storageKey)
     private var codeWindow: BluefinConnectionCodeWindow = .thirtyMinutes
@@ -141,6 +142,7 @@ struct MeshConnectionsView: View {
         .tint(BluefinStyle.accent)
         .task {
             deviceLinks.load()
+            do { _ = try savedLibraries.load() } catch { problem = error.localizedDescription }
         }
         .task(id: inviteRequest) {
             if inviteRequest != nil { await create() }
@@ -227,6 +229,18 @@ struct MeshConnectionsView: View {
                     changeSharing { try await deviceLinks.resumeClaim() }
                 }
                 .bluefinActionStyle().disabled(updatingShare || deviceLinks.busy)
+            }
+            if !savedLibraries.libraries.isEmpty {
+                Text("Your libraries").font(.headline)
+                ForEach(savedLibraries.libraries) { library in
+                    Button {
+                        changeSharing { try await store.selectSavedLibrary(library.id) }
+                    } label: {
+                        Label(library.label, systemImage: store.session?.meshSessionId == library.id ? "checkmark.circle.fill" : "books.vertical")
+                    }
+                    .disabled(updatingShare || store.signingOut || store.session?.meshSessionId == library.id)
+                    .accessibilityLabel(library.label + (store.session?.meshSessionId == library.id ? ", selected" : ", select library"))
+                }
             }
             Text(libraryLinks.status ?? connectionStatus).font(.callout).foregroundStyle(.secondary)
                 .accessibilityIdentifier("meshConnectionStatus")
