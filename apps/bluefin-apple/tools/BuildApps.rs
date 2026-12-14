@@ -219,6 +219,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let build_number = if let Some(settings) = &release {
+        Some(settings.build.clone())
+    } else {
+        match env::var("BLUEFIN_BUILD_NUMBER") {
+            Ok(build) if valid_build_number(&build) => Some(build),
+            Ok(_) | Err(env::VarError::NotUnicode(_)) => {
+                return Err(
+                    "BLUEFIN_BUILD_NUMBER must use Apple's numeric major[.minor[.patch]] format"
+                        .into(),
+                );
+            }
+            Err(env::VarError::NotPresent) => None,
+        }
+    };
+    // Forward the authorized release configuration as individual arguments.
+    // These values never become shell text; every client core is built with the
+    // same validated Connect descriptor before application packaging.
+    let mut configuration = Vec::new();
+    for key in [
+        "BLUEFIN_CONNECT_DIRECTORY_JSON",
+        "BLUEFIN_PUBLIC_CATALOG_ORIGIN",
+    ] {
+        match env::var(key) {
+            Ok(value) => configuration.push((key, value)),
+            Err(env::VarError::NotPresent) => {}
+            Err(env::VarError::NotUnicode(_)) => return Err(format!("{key} must be UTF-8").into()),
+        }
+    }
     if testflight {
         let options = app.join("ExportOptions-TestFlight.plist");
         for (key, expected) in [
@@ -284,11 +312,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "BLUEFIN_LEGAL_FILELIST_DIR={}",
                 legal_tool.lists.display()
             ));
+        if let Some(build) = &build_number {
+            command.arg(format!("CURRENT_PROJECT_VERSION={build}"));
+        }
+        for (key, value) in &configuration {
+            command.arg(format!("{key}={value}"));
+        }
         if let Some(settings) = &release {
             command
                 .arg("CODE_SIGNING_ALLOWED=YES")
                 .arg(format!("DEVELOPMENT_TEAM={}", settings.team))
-                .arg(format!("CURRENT_PROJECT_VERSION={}", settings.build))
                 .arg("-archivePath")
                 .arg(&archive);
             if settings.allow_provisioning_updates {
