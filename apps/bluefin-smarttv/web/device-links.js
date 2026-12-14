@@ -1,5 +1,5 @@
-// TV remote controls for the unchanged standalone Rust device-link/2 owner.
-// No account QR, provider URL, or transitive peer permission is accepted.
+// TV presentation for the durable installation-owned device and library handoff.
+// Account grants stay peer-bound in the protected Rust owner.
 (()=>{'use strict';
 const codeWindows=[[900,'15 minutes'],[1800,'30 minutes'],[3600,'1 hour'],[7200,'2 hours']];
 const peerId=/^[0-9a-f]{64}$/;
@@ -32,6 +32,7 @@ function validate(value){
    !(location.protocol==='file:'&&url.protocol==='bluefin:'&&url.hostname==='connect'&&url.pathname==='/'+invite.code&&!url.hash&&!url.search&&!url.username&&!url.password||location.protocol==='https:'&&url.origin===location.origin&&url.protocol==='https:'&&!url.username&&!url.password&&!url.search&&url.hash==='#bluefin-connect='+invite.code)||
    !Number.isSafeInteger(invite.expiresAtUnixMs))throw Error('Invalid standalone invitation');
  }
+ if(value.invitation?.shortCode!==undefined&&!/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/.test(value.invitation.shortCode))throw Error('Invalid short Connect code');
  if(value.resources){
   const shared=value.resources.shared,playing=value.resources.playing;
   const item=record=>record&&typeof record.title==='string'&&record.title.length<=512&&peerId.test(record.id)&&Number.isSafeInteger(record.byteLength)&&record.byteLength>0&&record.byteLength<=2*1024*1024*1024;
@@ -92,7 +93,7 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
    if(!active())return;const old=state;state=result;remember=result.remembered===true;revision++;
    if(operation==='claim'||operation==='resume')automatic=!!state.pending;
    if(old?.invitation&&!state.invitation&&state.peers.length>=(old.peers.length||0))notice='This code has been used or retired. Select the fin when you are ready for another device.';
-   if(old?.pending&&!state.pending)notice='Devices linked. Choose a resource separately when you want to share it.';
+   if(old?.pending&&!state.pending)notice='Devices linked. Authorized libraries are connecting automatically.';
    if(operation==='claim')code='';
    try{await image();}catch(error){problem=String(error.message||error);}
   }catch(error){if(active()){
@@ -212,8 +213,8 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
  function view(){
   const result=node('section',undefined,'device-links');result.dataset.deviceLinks='standalone';
   if(!visible||suspended||leaving||leaveError){
-   result.append(node('p',leaveError||problem||(suspended?'Connect is paused while Bluefin is in the background.':leaving?'Closing this one-use code…':'This code is closed.'),leaveError?'error':'notice'));
-   if(leaveError)result.append(button('Retry closing code',()=>leave(),'primary'));
+   result.append(node('p',leaveError||problem||(suspended?'Connection progress is saved. Bluefin will resume when the system allows.':leaving?'Finishing shared-media cleanup…':'Connection progress is saved. You can continue using Bluefin.'),leaveError?'error':'notice'));
+   if(leaveError)result.append(button('Retry cleanup',()=>leave(),'primary'));
    return result;
   }
   const group=node('section',undefined,'group');group.append(node('h3','Link this Bluefin'),node('p','Connect this installation directly to another Bluefin device. Each device keeps its own library and accounts.','secondary'));
@@ -221,9 +222,10 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
   if(state?.invitation&&Date.now()<state.invitation.expiresAtUnixMs){
    const invite=state.invitation,art=node('img',undefined,'qr qr-large');art.id='bluefin-device-qr';art.alt='One-use Bluefin device link';if(qr)art.src=qr;
    artwork.append(qr?art:logo());artLabel.textContent=qr?'Scan this QR code':'Preparing connection code';
-   group.append(node('p','Keep this page open while the other device scans. Expires '+new Date(invite.expiresAtUnixMs).toLocaleTimeString()+'.','secondary'));
+   group.append(node('p','You can leave this screen. This connection is saved. Code expires '+new Date(invite.expiresAtUnixMs).toLocaleTimeString()+'.','secondary'));
    group.append(...(navigator.clipboard?.writeText?[button('Copy invitation',()=>navigator.clipboard.writeText(invite.webLink))]:[]),button('Close this code',()=>act('retire'),'plain'));
-   const manual=node('details');manual.open=!navigator.clipboard?.writeText;manual.append(node('summary','Manual connection code'),node('p',invite.code,'code'));group.append(manual);
+   if(invite.shortCode)group.append(node('p','Manual connection code','secondary'),node('p',invite.shortCode,'code'));
+   const manual=node('details');manual.open=!invite.shortCode&&!navigator.clipboard?.writeText;manual.append(node('summary',invite.shortCode?'Full invitation':'Manual connection invitation'),node('p',invite.code,'code'));group.append(manual);
   }else{
    const label=node('label','Codes expire after'),duration=node('select');
    duration.id='bluefin-device-code-window';label.htmlFor=duration.id;
@@ -287,7 +289,7 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
    result.append(receive);
   }
   const protocols=protocolsView();if(protocols)result.append(protocols);
-  result.append(node('p','A device link does not share a server account, files, provider streams, or another device’s permissions. Each resource requires its owner’s separate grant.','secondary'),button('Connect a library account',account,'plain'));
+  result.append(node('p','Link once to connect authorized libraries with this TV’s own access. Files and provider streams retain their separate sharing permissions.','secondary'),button('Connect a library account',account,'plain'));
   if(busy)result.append(node('p','Connecting…','loading'));
   if(notice){const n=node('p',notice,'notice');n.setAttribute('role','status');result.append(n);}
   if(problem){const n=node('p',problem,'error');n.setAttribute('role','alert');result.append(n);}
@@ -296,29 +298,20 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
   });
   return result;
  }
- async function retireIssuer(){
-  let value=validate(JSON.parse(await api.webDeviceLinks(JSON.stringify({operation:'retire'}),true)));
-  for(let attempt=0;attempt<48;attempt++){
-   if(closed)return value;
-   if(value.issuing===false&&!value.invitation&&value.hostState==null)return value;
-   await new Promise(resolve=>setTimeout(resolve,250));
-   if(closed)return value;
-   value=validate(JSON.parse(await api.webDeviceLinks(JSON.stringify({operation:'status'}),true)));
-  }
-  if(value.issuing===false&&!value.invitation&&value.hostState==null)return value;
-  throw Error('The linked device has not acknowledged closing this code. Retry closing it.');
- }
  async function retireBackgroundResources(){
   let owned=validate(JSON.parse(await api.webDeviceLinks(JSON.stringify({operation:'status'}),true)));
   if(owned.protocols&&!owned.protocolsSuspended)owned=validate(JSON.parse(await api.webDeviceLinks(JSON.stringify({operation:'protocolsSuspend'}),true)));
   if(owned.resources?.playing&&stopPeer)await stopPeer(owned.resources.playing.handle);
   for(const shared of owned.resources?.shared??[])await api.webDeviceLinks(JSON.stringify({operation:'peerRevoke',id:shared.id}),true);
-  return retireIssuer();
+  return validate(JSON.parse(await api.webDeviceLinks(JSON.stringify({operation:'status'}),true)));
  }
  async function leave(){
   if(closed)return;
   visible=false;presentation++;automatic=false;clearTimeout(timer);timer=null;hideInvitation();signal(true);
   if(leaving)return leaving;
+  // Hiding a panel never retires an issued code or cancels a confirmed claim.
+  // The protected Rust pump continues the same operation outside this view.
+  if(!needsBackgroundCleanup)return;
   const precedingSuspension=suspension;
   leaving=(async()=>{
    if(precedingSuspension)try{await precedingSuspension;}catch(_){}
@@ -326,9 +319,9 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
    if(!api||!touched){needsBackgroundCleanup=false;leaveError='';return;}
    busy=true;
    try{
-    const result=needsBackgroundCleanup?await retireBackgroundResources():await retireIssuer();
+    const result=await retireBackgroundResources();
     if(closed)return;needsBackgroundCleanup=false;state=result;remember=result.remembered===true;revision++;hideInvitation();leaveError='';problem='';
-   }catch(error){leaveError='The one-use code could not close. Retry closing it before reopening Connect.';problem=String(error.message||error);throw error;}
+   }catch(error){leaveError='Shared-media cleanup is still pending. Retry cleanup before reopening Connect.';problem=String(error.message||error);throw error;}
    finally{finish();signal(true);}
   })().finally(()=>{leaving=null;signal(true);schedule();});
   return leaving;
@@ -344,7 +337,7 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
    busy=true;
    try{
     state=await retireBackgroundResources();needsBackgroundCleanup=false;revision++;hideInvitation();leaveError='';problem='';
-   }catch(error){leaveError='Connect cleanup could not finish. Retry closing the code before reopening Connect.';problem=String(error.message||error);throw error;}
+   }catch(error){leaveError='Shared-media cleanup could not finish. Retry cleanup before reopening Connect.';problem=String(error.message||error);throw error;}
    finally{finish();signal(true);}
   })().finally(()=>{suspension=null;});return suspension;
  }

@@ -26,7 +26,7 @@ test('TV fin shows the original QR once, returns to the logo when used, and issu
   if(request.operation==='issue')t.set({...t.state,issuing:true,invitation:invite('CODE'+ ++issue)});
   return JSON.stringify(t.state);
  });
- await t.owner.act('issue');assert.match(t.owner.view().textContent,/Keep this page open/);assert.equal(t.qrCalls.length,1);
+ await t.owner.act('issue');assert.match(t.owner.view().textContent,/You can leave this screen/);assert.equal(t.qrCalls.length,1);
  await t.owner.act('status');assert.equal(issue,1);assert.equal(t.qrCalls.length,1);
  t.set({...t.state,issuing:false,invitation:null,peers:[{id:'a'.repeat(64),certificate:'b'.repeat(64),label:'Linked device'}]});
  await t.owner.act('status');
@@ -48,13 +48,13 @@ test('TV uncertain claims retain the same saved request and never replace it wit
  await t.owner.act('resume');assert.equal(t.owner.snapshot().pending,null);
  await t.owner.destroy();
 });
-test('TV suspension seals the current invitation and preserves a pending journal without automatic claim replay',async()=>{
- const t=fixture();t.set({...t.state,invitation:invite('OLD'),pending:{phase:'acknowledging',expiresAtUnixMs:Date.now()+60000}});
- t.reply(request=>{if(request.operation==='retire')t.set({...t.state,issuing:false,invitation:null});return JSON.stringify(t.state);});
+test('TV suspension preserves the exact issuer and pending claim for foreground recovery',async()=>{
+ const t=fixture(),original=invite('OLD');t.set({...t.state,issuing:true,invitation:original,pending:{phase:'acknowledging',expiresAtUnixMs:Date.now()+60000}});
  await t.owner.act('status');await t.owner.suspend();
  assert.equal(t.owner.snapshot().pending.phase,'acknowledging');assert.equal(t.timers.size,0);
  await t.owner.act('issue');assert.equal(t.calls.some(x=>x.request?.operation==='issue'),false);
- await t.owner.resume();assert.equal(t.calls.some(x=>x.request?.operation==='resume'),false);
+ await t.owner.resume();assert.equal(t.owner.snapshot().invitation.code,original.code);
+ assert.equal(t.calls.some(x=>x.request?.operation==='retire'),false);
  await t.owner.destroy();
 });
 test('TV invitation rendering refuses an account URL or a different packaged scheme authority',()=>{
@@ -66,56 +66,51 @@ test('TV invitation rendering refuses an account URL or a different packaged sch
 });
 
 const tick=()=>new Promise(setImmediate);
-test('leaving during an in-flight issue hides presentation and retires that exact issuer before a rapid reopen',async()=>{
+test('leaving during an issue immediately hides presentation and reopening restores that exact saved issuer',async()=>{
  const t=fixture();let finishIssue;const issued=new Promise(resolve=>{finishIssue=resolve;});
  t.reply(async request=>{
   if(request.operation==='issue'){await issued;t.set({...t.state,issuing:true,invitation:invite('LATE')});}
-  if(request.operation==='retire')t.set({...t.state,issuing:false,invitation:null});
   return JSON.stringify(t.state);
  });
  const creating=t.owner.act('issue');await tick();
- const leaving=t.owner.leave(),reopening=t.owner.open();let left=false;leaving.then(()=>{left=true;});
+ let left=false;const leaving=t.owner.leave().then(()=>{left=true;}),reopening=t.owner.open();
  assert.equal(t.owner.view().querySelectorAll('img').length,0);assert.equal(t.timers.size,0);
- await tick();assert.equal(left,false);
- finishIssue();await Promise.all([creating,leaving,reopening]);
- assert.equal(t.owner.snapshot().invitation,null);assert.equal(t.qrCalls.length,0);
- assert.deepEqual(t.calls.filter(x=>x.request).map(x=>x.request.operation),['issue','retire']);
- await t.owner.act('status');assert.equal(t.calls.filter(x=>x.request?.operation==='issue').length,1);
- await t.owner.destroy();
+ await tick();assert.equal(left,true,'navigation never waits on pairing transport');
+ finishIssue();await Promise.all([creating,leaving,reopening]);await t.owner.act('status');
+ assert.equal(t.owner.snapshot().invitation.code,'MC1-LATE');
+ assert.deepEqual(t.calls.filter(x=>x.request).map(x=>x.request.operation),['issue','status']);
+ assert.equal(t.calls.filter(x=>x.request?.operation==='issue').length,1);await t.owner.destroy();
 });
-test('panel navigation preserves the saved claim and explicit shared resource while retiring only the invitation',async()=>{
+test('panel navigation preserves the saved claim and explicit shared resource without authorizing another operation',async()=>{
  const t=fixture(),shared={id:'c'.repeat(32),recipient:'a'.repeat(64),item:{id:'d'.repeat(64),title:'Owned song',byteLength:512},code:'BFM1-EXACT',expiresAtUnixMs:Date.now()+60000};
  t.set({...t.state,pending:{phase:'acknowledging',expiresAtUnixMs:Date.now()+60000},resources:{shared:[shared],playing:null}});
  await t.owner.act('status');await t.owner.leave();
  assert.equal(t.owner.snapshot().pending.phase,'acknowledging');assert.equal(t.owner.snapshot().resources.shared[0].id,shared.id);
- assert.deepEqual(t.calls.filter(x=>x.request).map(x=>x.request.operation),['status','retire']);
+ assert.deepEqual(t.calls.filter(x=>x.request).map(x=>x.request.operation),['status']);
  assert.equal(t.timers.size,0);await t.owner.open();await t.owner.act('status');
- assert.equal(t.calls.some(x=>['issue','resume','peerRevoke','peerClose'].includes(x.request?.operation)),false);
+ assert.equal(t.calls.some(x=>['issue','retire','resume','peerRevoke','peerClose'].includes(x.request?.operation)),false);
  await t.owner.destroy();
 });
-test('a sealed issuer keeps navigation pending until the shared owner acknowledges final retirement',async()=>{
- const t=fixture();let closing=false,receipt=false;
+test('a waiting final receipt does not block navigation or retire its durable issuer',async()=>{
+ const t=fixture();t.set({...t.state,issuing:true,invitation:null,hostState:'waitingForReceipt'});
+ await t.owner.act('status');await t.owner.leave();
+ assert.equal(t.owner.snapshot().issuing,true);assert.equal(t.owner.view().querySelectorAll('img').length,0);
+ assert.deepEqual(t.calls.filter(x=>x.request).map(x=>x.request.operation),['status']);
+ t.set({...t.state,issuing:false,hostState:undefined,peers:[{id:'a'.repeat(64),certificate:'b'.repeat(64),label:'Linked device'}]});
+ await t.owner.open();await t.owner.act('status');assert.equal(t.owner.snapshot().peers.length,1);
+ assert.equal(t.calls.some(x=>x.request?.operation==='retire'),false);await t.owner.destroy();
+});
+test('an explicitly requested close failure stays visible and retries the same code',async()=>{
+ const t=fixture();let allowed=false;t.set({...t.state,issuing:true,invitation:invite('EXACT')});
  t.reply(request=>{
-  if(request.operation==='retire')closing=true;
-  t.set({...t.state,issuing:closing&&!receipt,invitation:null,...(closing&&!receipt?{hostState:'waitingForReceipt'}:{hostState:undefined})});
+  if(request.operation==='retire'){if(!allowed)throw Error('Receipt transport failed');t.set({...t.state,issuing:false,invitation:null});}
   return JSON.stringify(t.state);
  });
- await t.owner.act('status');
- let done=false;const leaving=t.owner.leave().then(()=>{done=true;});
- await tick();assert.equal(done,false);assert.equal(t.owner.view().querySelectorAll('img').length,0);
- receipt=true;
- const timer=t.timers.entries().next().value;assert(timer);t.timers.delete(timer[0]);timer[1]();
- await leaving;assert.equal(done,true);assert.equal(t.owner.snapshot().issuing,false);
- assert.deepEqual(t.calls.filter(x=>x.request).map(x=>x.request.operation),['status','retire','status']);
- await t.owner.destroy();
-});
-test('failed retirement remains visible and blocks all new issues until an explicit closing retry succeeds',async()=>{
- const t=fixture();let allowed=false;
- t.reply(request=>{if(request.operation==='retire'&&!allowed)throw Error('Receipt transport failed');return JSON.stringify(t.state);});
- await t.owner.act('status');await assert.rejects(t.owner.leave(),/Receipt/);
- assert.match(t.owner.view().textContent,/Retry closing/);await assert.rejects(t.owner.open(),/Retry closing/);
- await t.owner.act('issue');assert.equal(t.calls.some(x=>x.request?.operation==='issue'),false);
- allowed=true;await t.owner.leave();await t.owner.open();await t.owner.act('status');
+ await t.owner.act('status');await t.owner.act('retire');
+ assert.match(t.owner.view().textContent,/Receipt transport failed/);
+ assert.equal(t.owner.snapshot().invitation.code,'MC1-EXACT');
+ allowed=true;await t.owner.act('retire');assert.equal(t.owner.snapshot().invitation,null);
+ assert.equal(t.calls.filter(x=>x.request?.operation==='retire').length,2);
  assert.equal(t.calls.some(x=>x.request?.operation==='issue'),false);await t.owner.destroy();
 });
 test('peer removal remote focus is keyed to the exact fingerprint across status reordering',async()=>{
@@ -175,4 +170,12 @@ test('shared resource lists reject duplicate grants and excessive entries',()=>{
  for(const shared of [[grant,grant],Array.from({length:65},(_,index)=>({...grant,id:index.toString(16).padStart(32,'0')}))]){
   assert.throws(()=>t.context.BluefinTVDeviceLinks.validate({...t.state,resources:{shared,playing:null}}),/Invalid shared song grant/);
  }
+});
+
+test('TV manual entry displays the short code while preserving the original QR invitation',async()=>{
+ const t=fixture(),original={...invite('EXACT'),shortCode:'ABCD-EFGH'};t.set({...t.state,issuing:true,invitation:original});
+ await t.owner.act('status');assert.match(t.owner.view().textContent,/ABCD-EFGH/);
+ assert.equal(t.qrCalls[0].code,original.webLink);
+ assert.throws(()=>t.context.BluefinTVDeviceLinks.validate({...t.state,invitation:{...original,shortCode:'ABCD-OOOO'}}),/short Connect/);
+ await t.owner.destroy();
 });

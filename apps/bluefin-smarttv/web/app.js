@@ -25,6 +25,13 @@
   async function resumeAccount(generation=accountLifecycle){
     await accountSuspension;
     if(generation!==accountLifecycle||!accountForeground())return;
+    accountEngine ||= await window.BluefinTVDeviceEngine.load();
+    if(generation!==accountLifecycle||!accountForeground())return;
+    // Restore the issuer and app-owned recovery pump before account/library
+    // listeners compete for the saved installation endpoint.
+    try{await accountEngine.webDeviceLinks(JSON.stringify({operation:'status'}),true);}
+    catch(error){if(generation===accountLifecycle&&accountForeground())connectionProgress('Saved connections are waiting for protected storage or the network. Recovery will retry.');}
+    if(generation!==accountLifecycle||!accountForeground())return;
     await acceptAccount(await accountClient.resume());
   }
   function message(text){status.textContent=text;}
