@@ -4,8 +4,8 @@ use crate::{
     Error, Result, ServerAddress,
     device_link::Peer,
     library_link::{
-        Exchange, ExchangeResult, LibraryRoute, MAX_NOTICES, MAX_PEERS, MAX_ROUTES,
-        PeerLibraryRoutes, Registration, RegistrationNotice, SERVICE,
+        Exchange, ExchangeResult, LibraryAvailabilityNotice, LibraryRoute, MAX_NOTICES, MAX_PEERS,
+        MAX_ROUTES, PeerLibraryRoutes, Registration, RegistrationNotice, SERVICE,
     },
 };
 #[cfg(target_arch = "wasm32")]
@@ -33,6 +33,8 @@ struct State {
     offers: Option<Vec<PeerLibraryRoutes>>,
     notices: Vec<RegistrationNotice>,
     acknowledged: Vec<(Peer, String)>,
+    available: Vec<LibraryAvailabilityNotice>,
+    available_acknowledged: Vec<LibraryAvailabilityNotice>,
 }
 impl State {
     fn validate_peers(&self, peers: &[Peer]) -> Result<()> {
@@ -76,6 +78,26 @@ impl State {
     }
     fn prune(&mut self) {
         self.notices = std::mem::take(&mut self.notices)
+            .into_iter()
+            .filter(|notice| {
+                self.peers.contains(&notice.peer)
+                    && self
+                        .routes_for(notice.peer)
+                        .iter()
+                        .any(|route| route.route_id == notice.route.route_id)
+            })
+            .collect();
+        self.available = std::mem::take(&mut self.available)
+            .into_iter()
+            .filter(|notice| {
+                self.peers.contains(&notice.peer)
+                    && self
+                        .routes_for(notice.peer)
+                        .iter()
+                        .any(|route| route.route_id == notice.route.route_id)
+            })
+            .collect();
+        self.available_acknowledged = std::mem::take(&mut self.available_acknowledged)
             .into_iter()
             .filter(|notice| {
                 self.peers.contains(&notice.peer)
@@ -162,6 +184,29 @@ impl State {
             }
             acknowledged.push(registration.registration_id.clone());
         }
+        let mut available = Vec::new();
+        for id in &request.available_routes {
+            let route = routes
+                .iter()
+                .find(|route| &route.route_id == id)
+                .ok_or(Error::Authentication)?;
+            let notice = LibraryAvailabilityNotice {
+                peer,
+                route: route.clone(),
+                recipient_fingerprint: fingerprint.clone(),
+            };
+            if !self
+                .available
+                .iter()
+                .chain(self.available_acknowledged.iter())
+                .any(|prior| availability_matches(prior, &notice))
+            {
+                available.push(notice);
+            }
+        }
+        if self.available.len() + available.len() > MAX_NOTICES {
+            return Err(Error::TooLarge);
+        }
         // Renewal replaces only the same paired device's registration for this
         // exact route and enrollment key. Unrelated requests remain untouched.
         let retained: Vec<_> = self
@@ -181,11 +226,21 @@ impl State {
         }
         self.notices = retained;
         self.notices.extend(notices);
+        self.available.extend(available);
         Ok(ExchangeResult {
             routes,
             acknowledged,
         })
     }
+}
+
+fn availability_matches(
+    left: &LibraryAvailabilityNotice,
+    right: &LibraryAvailabilityNotice,
+) -> bool {
+    left.peer == right.peer
+        && left.route.route_id == right.route.route_id
+        && left.recipient_fingerprint == right.recipient_fingerprint
 }
 
 /// Application-owned listener. Poll and persist notices independently of views.
@@ -240,6 +295,8 @@ impl LibraryLinkHost {
             offers: None,
             notices: vec![],
             acknowledged: vec![],
+            available: vec![],
+            available_acknowledged: vec![],
         };
         if let Err(error) = state.configure(peers, routes) {
             endpoint.close().await;
@@ -329,6 +386,43 @@ impl LibraryLinkHost {
         }
         Ok(())
     }
+    /// Pending authenticated reports of already verified library access.
+    pub fn available(&self) -> Result<Vec<LibraryAvailabilityNotice>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .available
+            .clone())
+    }
+    /// Acknowledge only after persisting completion for the original peer and account.
+    pub fn acknowledge_available(&self, notices: &[LibraryAvailabilityNotice]) -> Result<()> {
+        if notices.len() > MAX_NOTICES {
+            return Err(Error::TooLarge);
+        }
+        for notice in notices {
+            notice.route.validate()?;
+            if !crate::library_link::valid_id(&notice.recipient_fingerprint) {
+                return Err(Error::InvalidFields);
+            }
+        }
+        let mut state = self.state.lock().map_err(|_| Error::Closed)?;
+        let removed: Vec<_> = state
+            .available
+            .iter()
+            .filter(|notice| notices.iter().any(|ack| availability_matches(notice, ack)))
+            .cloned()
+            .collect();
+        state
+            .available
+            .retain(|notice| !notices.iter().any(|ack| availability_matches(notice, ack)));
+        state.available_acknowledged.extend(removed);
+        if state.available_acknowledged.len() > MAX_NOTICES {
+            let excess = state.available_acknowledged.len() - MAX_NOTICES;
+            state.available_acknowledged.drain(..excess);
+        }
+        Ok(())
+    }
     pub async fn retire(mut self) {
         self.worker.abort();
         let _ = (&mut self.worker).await;
@@ -349,8 +443,31 @@ pub async fn exchange(
     enrollment: &DeviceIdentity,
     policy: RelayPolicy,
     peer: Peer,
+    address: ServerAddress,
+    registrations: Vec<Registration>,
+) -> Result<ExchangeResult> {
+    exchange_with_available(
+        pairing,
+        enrollment,
+        policy,
+        peer,
+        address,
+        registrations,
+        vec![],
+    )
+    .await
+}
+
+/// Report access verified through the receiver's existing protected session.
+/// This proof is bound to both peers and the receiver's independent enrollment key.
+pub async fn exchange_with_available(
+    pairing: &DeviceIdentity,
+    enrollment: &DeviceIdentity,
+    policy: RelayPolicy,
+    peer: Peer,
     mut address: ServerAddress,
     registrations: Vec<Registration>,
+    available_routes: Vec<String>,
 ) -> Result<ExchangeResult> {
     if address.endpoint_id != peer.endpoint_id
         || address.server_certificate_sha256 != peer.certificate_sha256
@@ -364,6 +481,7 @@ pub async fn exchange(
         certificate_sha256: pairing.certificate_sha256(),
     };
     let mut request = Exchange::unsigned(sender, peer, enrollment.public_key(), registrations)?;
+    request.available_routes = available_routes;
     request.signature = enrollment.sign(&request.proof()?)?;
     #[cfg(not(target_arch = "wasm32"))]
     let endpoint = PqcEndpoint::client_with_policy(pairing, policy).await?;
@@ -495,6 +613,8 @@ mod tests {
             offers: None,
             notices: vec![],
             acknowledged: vec![],
+            available: vec![],
+            available_acknowledged: vec![],
         }
     }
     #[test]
@@ -655,6 +775,58 @@ mod tests {
                 .notices
                 .iter()
                 .any(|notice| notice.registration_id == "75".repeat(32))
+        );
+    }
+    #[test]
+    fn verified_availability_binds_both_peers_enrollment_key_and_offered_route_without_registration()
+     {
+        let owner = DeviceIdentity::from_seed([81; 32]).unwrap();
+        let receiver = DeviceIdentity::from_seed([82; 32]).unwrap();
+        let enrollment = DeviceIdentity::from_seed([83; 32]).unwrap();
+        let other = DeviceIdentity::from_seed([84; 32]).unwrap();
+        let mut state = state(&owner, &receiver);
+        let route = state.routes[0].clone();
+        state
+            .configure_scoped(
+                vec![peer(&receiver), peer(&other)],
+                vec![PeerLibraryRoutes {
+                    peer: peer(&receiver),
+                    routes: vec![route.clone()],
+                }],
+            )
+            .unwrap();
+        let mut request = signed(&owner, &receiver, &enrollment, vec![]);
+        request.available_routes = vec![route.route_id.clone()];
+        assert!(
+            state.accept(peer(&receiver), &request).is_err(),
+            "availability cannot reuse an empty proof"
+        );
+        request.signature = enrollment.sign(&request.proof().unwrap()).unwrap();
+        state.accept(peer(&receiver), &request).unwrap();
+        state.accept(peer(&receiver), &request).unwrap();
+        assert_eq!(state.available.len(), 1, "exact delivery is idempotent");
+        assert!(
+            state.notices.is_empty(),
+            "already available creates no registration or grant"
+        );
+        request.sender = peer(&other);
+        request.signature = enrollment.sign(&request.proof().unwrap()).unwrap();
+        assert!(
+            state.accept(peer(&other), &request).is_err(),
+            "other saved peer has no route consent"
+        );
+        request.sender = peer(&receiver);
+        request.enrollment_public_key = other.public_key();
+        assert!(
+            state.accept(peer(&receiver), &request).is_err(),
+            "enrollment identity is signed"
+        );
+        state
+            .configure_scoped(vec![peer(&receiver), peer(&other)], vec![])
+            .unwrap();
+        assert!(
+            state.available.is_empty(),
+            "removed consent cannot complete a pending handoff"
         );
     }
 }

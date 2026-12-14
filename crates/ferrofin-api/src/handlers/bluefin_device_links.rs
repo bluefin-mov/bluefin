@@ -527,6 +527,7 @@ impl Service {
     pub async fn run(&self, finish: watch::Receiver<bool>) {
         self.run_inner(finish, None).await;
     }
+    /// Resume peer-bound library approvals under an explicitly selected local account.
     pub async fn run_with_library(
         &self,
         state: AppState,
