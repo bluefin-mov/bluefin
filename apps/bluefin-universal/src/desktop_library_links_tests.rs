@@ -19,6 +19,8 @@ struct Fake {
     events: Arc<Mutex<Vec<String>>>,
     resolved: bool,
     fail_register: bool,
+    expired: bool,
+    denied: bool,
 }
 impl Port for Fake {
     fn installation(&mut self) -> Result<String> {
@@ -34,7 +36,11 @@ impl Port for Fake {
             "meshLibraryLinkListen" => Ok(json!({"listening":true})),
             "meshLibraryLinkStatus" => Ok(json!({"notices":[]})),
             "meshDeviceAccessRegister" if self.fail_register => Err("lost reply".into()),
-            "meshDeviceAccessResolve" => Ok(if self.resolved {
+            "meshDeviceAccessResolve" => Ok(if self.expired {
+                json!({"kind":"expired"})
+            } else if self.denied {
+                json!({"kind":"denied"})
+            } else if self.resolved {
                 json!({"kind":"approved","session":{"from":"bound NAS"}})
             } else {
                 json!({"kind":"pending"})
@@ -81,6 +87,9 @@ fn fixture(registered: bool) -> (Memory, Fake, Context) {
         receivers: vec![receiver],
         approvals: vec![],
         manual_approvals: vec![],
+        handoffs: Default::default(),
+        provisional: None,
+        available: vec![],
     };
     let context = Context {
         seed: [2; 32],
@@ -91,6 +100,7 @@ fn fixture(registered: bool) -> (Memory, Fake, Context) {
             direct_addresses: vec!["127.0.0.1:2345".parse().unwrap()],
         }],
         paused: false,
+        pending: None,
     };
     (
         Memory {
@@ -101,6 +111,8 @@ fn fixture(registered: bool) -> (Memory, Fake, Context) {
             events,
             resolved: true,
             fail_register: false,
+            expired: false,
+            denied: false,
         },
         context,
     )
@@ -237,4 +249,219 @@ fn desktop_manual_library_approval_is_durable_and_keeps_the_original_account_sco
         "commit",
         "the approval intent precedes any network effect"
     );
+}
+
+#[test]
+fn desktop_library_expired_pending_renews_before_any_new_network_effect_but_denied_stays_terminal()
+{
+    let (mut store, mut port, context) = fixture(true);
+    port.resolved = false;
+    port.expired = true;
+    let original = saved(&store).unwrap().receivers[0].clone();
+    advance(&mut store, &mut port, &context).unwrap();
+    let next = saved(&store).unwrap().receivers[0].clone();
+    assert!(next.state == ReceiveState::Pending && next.registration_id.is_none());
+    assert_ne!(next.request_id, original.request_id);
+    assert_ne!(next.revoke_request_id, original.revoke_request_id);
+    assert_eq!(next.route.route_id, original.route.route_id);
+    assert_eq!(next.recipient_fingerprint, original.recipient_fingerprint);
+    port.expired = false;
+    port.fail_register = true;
+    assert!(advance(&mut store, &mut port, &context).is_err());
+    assert_eq!(
+        saved(&store).unwrap().receivers[0].request_id,
+        next.request_id
+    );
+    let (mut denied, mut denied_port, context) = fixture(true);
+    denied_port.resolved = false;
+    denied_port.denied = true;
+    advance(&mut denied, &mut denied_port, &context).unwrap();
+    let requests = denied_port
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.as_str() == "meshDeviceAccessResolve")
+        .count();
+    advance(&mut denied, &mut denied_port, &context).unwrap();
+    assert_eq!(
+        denied_port
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.as_str() == "meshDeviceAccessResolve")
+            .count(),
+        requests
+    );
+    assert!(saved(&denied).unwrap().receivers[0].state == ReceiveState::Denied);
+}
+struct Scoped {
+    scope: String,
+    route: LibraryRoute,
+    notice: Option<RegistrationNotice>,
+    events: Arc<Mutex<Vec<String>>>,
+    exchanges: Vec<Value>,
+    fail_verification: bool,
+}
+impl Port for Scoped {
+    fn installation(&mut self) -> Result<String> {
+        Ok("12".repeat(32))
+    }
+    fn current_account(&mut self) -> Result<Option<Account>> {
+        Ok(Some(Account {
+            scope: self.scope.clone(),
+            route: self.route.clone(),
+        }))
+    }
+    fn call(&mut self, operation: &str, input: Value, scope: Option<&str>) -> Result<Value> {
+        self.events.lock().unwrap().push(operation.into());
+        match operation {
+            "meshLibraryLinkListen" => {
+                if self.scope == "replacement" {
+                    assert_eq!(input["offers"], json!([]));
+                }
+                Ok(json!({}))
+            }
+            "meshLibraryLinkStatus" => Ok(
+                json!({"notices":self.notice.clone().into_iter().collect::<Vec<_>>(),"available":[]}),
+            ),
+            "meshDeviceAccessApprove" => {
+                assert_eq!(scope, Some("original"));
+                Ok(json!({"state":"approved"}))
+            }
+            "meshLibraryLinkAcknowledge" => Ok(json!({})),
+            "meshLibraryVerify" if self.fail_verification => Err("offline".into()),
+            "meshLibraryVerify" => {
+                assert_eq!(scope, Some(self.scope.as_str()));
+                Ok(json!({"Items":[]}))
+            }
+            "meshLibraryLinkExchange" => {
+                self.exchanges.push(input);
+                Ok(json!({"routes":[self.route],"acknowledged":[]}))
+            }
+            _ => Err(format!("unexpected operation {operation}")),
+        }
+    }
+    fn adopt(&mut self, _: &Value, _: &str) -> Result<bool> {
+        panic!("availability never creates a duplicate session")
+    }
+}
+#[test]
+fn desktop_library_late_notice_uses_original_persisted_consent_and_commits_before_acknowledging() {
+    let (mut store, _, context) = fixture(true);
+    let route = saved(&store).unwrap().receivers[0].route.clone();
+    store.value = serde_json::to_value(Journal::default()).unwrap();
+    let operation = crate::library_handoff::operation([31; 16]);
+    let installation = mesh_connect::native::DeviceIdentity::from_seed(context.seed)
+        .unwrap()
+        .listener_endpoint_id()
+        .unwrap();
+    local(
+        &mut store,
+        LocalAction::Capture {
+            operation: operation.clone(),
+            installation,
+            consent: Some(("original".into(), route.clone())),
+        },
+    )
+    .unwrap();
+    local(
+        &mut store,
+        LocalAction::Bind {
+            operation: operation.clone(),
+            installation,
+            peer: context.peers[0],
+            provisional: None,
+        },
+    )
+    .unwrap();
+    let mut port = Scoped {
+        scope: "replacement".into(),
+        route: route.clone(),
+        events: store.events.clone(),
+        exchanges: vec![],
+        fail_verification: false,
+        notice: Some(RegistrationNotice {
+            peer: context.peers[0],
+            route,
+            request_id: "21".repeat(32),
+            registration_id: "22".repeat(32),
+            recipient_fingerprint: "23".repeat(32),
+        }),
+    };
+    advance(&mut store, &mut port, &context).unwrap();
+    assert!(
+        !store
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "meshDeviceAccessApprove")
+    );
+    port.scope = "original".into();
+    advance(&mut store, &mut port, &context).unwrap();
+    assert!(
+        saved(&store)
+            .unwrap()
+            .handoffs
+            .ready(&operation, installation, context.peers[0])
+            .unwrap()
+    );
+    let events = store.events.lock().unwrap();
+    let ack = events
+        .iter()
+        .position(|event| event == "meshLibraryLinkAcknowledge")
+        .unwrap();
+    assert_eq!(
+        events[ack - 1],
+        "commit",
+        "durable approval and original consent precede final library acknowledgement"
+    );
+}
+#[test]
+fn desktop_library_existing_account_verifies_before_signed_availability_and_never_enrolls_twice() {
+    let (mut store, _, context) = fixture(true);
+    let route = saved(&store).unwrap().receivers[0].route.clone();
+    store.value = serde_json::to_value(Journal::default()).unwrap();
+    let mut port = Scoped {
+        scope: "original".into(),
+        route,
+        notice: None,
+        events: store.events.clone(),
+        exchanges: vec![],
+        fail_verification: true,
+    };
+    assert!(advance(&mut store, &mut port, &context).is_err());
+    assert!(saved(&store).unwrap().available.is_empty());
+    assert!(
+        port.exchanges
+            .iter()
+            .all(|input| input["availableRoutes"] == json!([]))
+    );
+    port.fail_verification = false;
+    advance(&mut store, &mut port, &context).unwrap();
+    assert_eq!(saved(&store).unwrap().available.len(), 1);
+    assert!(
+        port.exchanges.last().unwrap()["availableRoutes"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    );
+    assert!(
+        !store
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "meshDeviceAccessRegister")
+    );
+    let events = store.events.lock().unwrap();
+    let verified = events
+        .iter()
+        .rposition(|event| event == "meshLibraryVerify")
+        .unwrap();
+    assert_eq!(events[verified + 1], "commit");
+    assert_eq!(events[verified + 2], "meshLibraryLinkExchange");
 }

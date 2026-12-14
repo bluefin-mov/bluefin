@@ -97,6 +97,9 @@ async function save(name,expected,serialized,limit=LIMIT){
 }
 export async function loadMeshVault(){return JSON.stringify(await read('account'));}
 export async function saveMeshVault(expected,value){await save('account',expected,value);revision++;}
+export async function loadMeshLibraryLinks(){return JSON.stringify(await read('library-links'));}
+export async function saveMeshLibraryLinks(expected,value){await save('library-links',expected,value);}
+export function notifyLibraryLinked(){current();globalThis.dispatchEvent?.(new CustomEvent('bluefin-library-linked',{detail:{remembered:true}}));}
 export async function loadMeshApprovalOutbox(){return JSON.stringify(await read('approval-outbox'));}
 export async function saveMeshApprovalOutbox(expected,value){await save('approval-outbox',expected,value);}
 export async function loadOrCreateMeshInstallation(candidate){

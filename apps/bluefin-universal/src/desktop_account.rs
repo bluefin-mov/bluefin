@@ -1045,14 +1045,25 @@ impl LibraryAuthorizer {
         if !admitted(&self.0) {
             return Err("The approving library account changed.".into());
         }
-        let route = match operation {
-            "meshDeviceAccessApprove" => "Bluefin/Accounts/Mesh/DeviceAccess/Approve",
-            "meshDeviceAccessPreview" => "Bluefin/Accounts/Mesh/DeviceAccess/Preview",
-            "meshConnectOfferPublish" => "Bluefin/Connect/Offers",
+        let (method, route, body) = match operation {
+            "meshDeviceAccessApprove" => (
+                "POST",
+                "Bluefin/Accounts/Mesh/DeviceAccess/Approve".to_owned(),
+                Some(fields),
+            ),
+            "meshDeviceAccessPreview" => (
+                "POST",
+                "Bluefin/Accounts/Mesh/DeviceAccess/Preview".to_owned(),
+                Some(fields),
+            ),
+            "meshConnectOfferPublish" => {
+                ("POST", "Bluefin/Connect/Offers".to_owned(), Some(fields))
+            }
+            "meshLibraryVerify" => ("GET", format!("Users/{}/Views", self.0.session.user), None),
             _ => return Err("Unsupported library approval operation.".into()),
         };
-        let target = protocol::api_url(&self.0.session.base, route, &[])?;
-        let result = self.0.wire.request("POST", &target, Some(fields))?;
+        let target = protocol::api_url(&self.0.session.base, &route, &[])?;
+        let result = self.0.wire.request(method, &target, body)?;
         if !admitted(&self.0) {
             return Err("The approving library account changed.".into());
         }

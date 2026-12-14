@@ -6,7 +6,7 @@ use crate::{
 };
 use mesh_connect::{
     device_link::Peer,
-    library_link::{LibraryRoute, Registration, RegistrationNotice},
+    library_link::{LibraryAvailabilityNotice, LibraryRoute, Registration, RegistrationNotice},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,6 +49,7 @@ struct Context {
     peers: Vec<Peer>,
     routes: Vec<PeerRoute>,
     paused: bool,
+    pending: Option<(String, Peer)>,
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -62,6 +63,12 @@ impl From<&Profile> for Context {
             peers: profile.peers.clone(),
             routes: profile.peer_routes.clone(),
             paused: profile.mesh_paused,
+            pending: profile.pending.as_ref().map(|pending| {
+                (
+                    crate::library_handoff::operation(pending.request_id),
+                    pending.peer(),
+                )
+            }),
         }
     }
 }
@@ -73,6 +80,26 @@ struct Journal {
     approvals: Vec<Approval>,
     #[serde(default)]
     manual_approvals: Vec<ManualApproval>,
+    #[serde(default)]
+    handoffs: crate::library_handoff::Book,
+    #[serde(default)]
+    provisional: Option<Provisional>,
+    #[serde(default)]
+    available: Vec<Available>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Provisional {
+    operation: String,
+    route: PeerRoute,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Available {
+    peer: Peer,
+    route: LibraryRoute,
+    issuer_scope: String,
+    recipient_fingerprint: String,
 }
 impl Default for Journal {
     fn default() -> Self {
@@ -81,6 +108,9 @@ impl Default for Journal {
             receivers: vec![],
             approvals: vec![],
             manual_approvals: vec![],
+            handoffs: Default::default(),
+            provisional: None,
+            available: vec![],
         }
     }
 }
@@ -115,6 +145,8 @@ struct Approval {
     request_id: String,
     issuer_scope: String,
     approved: bool,
+    #[serde(default)]
+    handoff_operation: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -172,6 +204,24 @@ fn saved<S: Store>(store: &S) -> Result<Journal> {
     } else {
         serde_json::from_value::<Journal>(store.journal().clone()).map_err(|_| invalid())?
     };
+    journal.handoffs.validate()?;
+    if let Some(provisional) = &journal.provisional {
+        provisional.route.validate().map_err(|_| invalid())?;
+        if provisional.operation.len() != 32 {
+            return Err(invalid());
+        }
+    }
+    for available in &journal.available {
+        available.route.validate().map_err(|_| invalid())?;
+        if available.issuer_scope.is_empty()
+            || !mesh_connect::library_link::valid_id(&available.recipient_fingerprint)
+        {
+            return Err(invalid());
+        }
+    }
+    if journal.available.len() > 32 {
+        return Err(invalid());
+    }
     if journal.version != 1
         || journal.receivers.len() > 16
         || journal.approvals.len() > 32
@@ -281,8 +331,83 @@ fn view(journal: &Journal, message: &str) -> View {
             .collect(),
     }
 }
+enum LocalAction {
+    Capture {
+        operation: String,
+        installation: [u8; 32],
+        consent: Option<(String, LibraryRoute)>,
+    },
+    Bind {
+        operation: String,
+        installation: [u8; 32],
+        peer: Peer,
+        provisional: Option<PeerRoute>,
+    },
+    Ready {
+        operation: String,
+        installation: [u8; 32],
+        peer: Peer,
+    },
+}
+fn local<S: Store>(store: &mut S, action: LocalAction) -> Result<bool> {
+    let mut journal = saved(store)?;
+    match action {
+        LocalAction::Capture {
+            operation,
+            installation,
+            consent,
+        } => journal.handoffs.capture(operation, installation, consent)?,
+        LocalAction::Bind {
+            operation,
+            installation,
+            peer,
+            provisional,
+        } => {
+            journal.handoffs.bind(&operation, installation, peer)?;
+            if let Some(route) = provisional {
+                route.validate().map_err(|_| invalid())?;
+                if route.peer != peer {
+                    return Err(invalid());
+                }
+                journal.provisional = Some(Provisional { operation, route });
+            }
+        }
+        LocalAction::Ready {
+            operation,
+            installation,
+            peer,
+        } => return journal.handoffs.ready(&operation, installation, peer),
+    }
+    commit(store, &journal)?;
+    Ok(true)
+}
+fn library_context(context: &Context, journal: &Journal) -> Context {
+    let mut value = context.clone();
+    if let Some(provisional) = &journal.provisional {
+        if value.pending.as_ref().is_some_and(|(operation, peer)| {
+            operation == &provisional.operation && peer == &provisional.route.peer
+        }) {
+            if !value.peers.contains(&provisional.route.peer) {
+                value.peers.push(provisional.route.peer);
+            }
+            if !value
+                .routes
+                .iter()
+                .any(|route| route.peer == provisional.route.peer)
+            {
+                value.routes.push(provisional.route.clone());
+            }
+        }
+    }
+    value
+}
 fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) -> Result<View> {
     let mut journal = saved(store)?;
+    let context = &library_context(context, &journal);
+    let installation = mesh_connect::native::DeviceIdentity::from_seed(context.seed)
+        .map_err(|_| invalid())?
+        .listener_endpoint_id()
+        .map_err(|_| invalid())?;
     let pairing_seed = zeroize::Zeroizing::new(hex(&context.seed));
     if context.paused {
         port.call(
@@ -295,35 +420,80 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
     if context.peers.is_empty()
         && journal.manual_approvals.is_empty()
         && journal.receivers.is_empty()
+        && !journal.handoffs.pending()
     {
         return Ok(view(&journal, ""));
     }
     let account = port.current_account()?;
-    let routes = account
-        .as_ref()
-        .map(|a| vec![a.route.clone()])
-        .unwrap_or_default();
-    let notices: Vec<RegistrationNotice> = if context.peers.is_empty() {
-        port.call(
-            "meshLibraryLinkStop",
-            json!({"pairingSeed":pairing_seed.as_str()}),
-            None,
-        )?;
-        vec![]
-    } else {
-        port.call(
-            "meshLibraryLinkListen",
-            json!({"pairingSeed":pairing_seed.as_str(),"peers":context.peers,"routes":routes}),
-            None,
-        )?;
-        let status = port.call(
-            "meshLibraryLinkStatus",
-            json!({"pairingSeed":pairing_seed.as_str()}),
-            None,
-        )?;
-        serde_json::from_value(status["notices"].clone()).map_err(|_| invalid())?
-    };
+    let offers = journal.handoffs.offers(
+        installation,
+        &context.peers,
+        account.as_ref().map(|a| a.scope.as_str()),
+    );
+    let (notices, availability): (Vec<RegistrationNotice>, Vec<LibraryAvailabilityNotice>) =
+        if context.peers.is_empty() {
+            port.call(
+                "meshLibraryLinkStop",
+                json!({"pairingSeed":pairing_seed.as_str()}),
+                None,
+            )?;
+            (vec![], vec![])
+        } else {
+            port.call(
+                "meshLibraryLinkListen",
+                json!({"pairingSeed":pairing_seed.as_str(),"peers":context.peers,"offers":offers}),
+                None,
+            )?;
+            let status = port.call(
+                "meshLibraryLinkStatus",
+                json!({"pairingSeed":pairing_seed.as_str()}),
+                None,
+            )?;
+            (
+                serde_json::from_value(status["notices"].clone()).map_err(|_| invalid())?,
+                serde_json::from_value(
+                    status
+                        .get("available")
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
+                )
+                .map_err(|_| invalid())?,
+            )
+        };
     if let Some(account) = &account {
+        for notice in availability {
+            if !context.peers.contains(&notice.peer)
+                || notice.route.route_id != account.route.route_id
+            {
+                continue;
+            }
+            if let Some(operation) = journal.handoffs.authorize_notice(
+                installation,
+                notice.peer,
+                &notice.route,
+                &account.scope,
+                &notice.recipient_fingerprint,
+            )? {
+                journal.handoffs.complete(
+                    &operation,
+                    installation,
+                    &notice.recipient_fingerprint,
+                    None,
+                )?;
+                journal.approvals.retain(|approval| {
+                    approval.approved
+                        || approval.notice.peer != notice.peer
+                        || approval.notice.route.route_id != notice.route.route_id
+                        || approval.notice.recipient_fingerprint != notice.recipient_fingerprint
+                });
+                commit(store, &journal)?;
+                port.call(
+                    "meshLibraryLinkAcknowledgeAvailability",
+                    json!({"pairingSeed":pairing_seed.as_str(),"notices":[notice]}),
+                    None,
+                )?;
+            }
+        }
         for at in 0..journal.manual_approvals.len() {
             let approval = journal.manual_approvals[at].clone();
             if approval.approved
@@ -356,6 +526,24 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             {
                 continue;
             }
+            let Some(handoff_operation) = journal.handoffs.authorize_notice(
+                installation,
+                notice.peer,
+                &notice.route,
+                &account.scope,
+                &notice.recipient_fingerprint,
+            )?
+            else {
+                continue;
+            };
+            // A fresh pending registration replaces only an unapproved request
+            // for this exact peer, route, enrollment key and original consent.
+            journal.approvals.retain(|a| {
+                a.approved
+                    || a.notice.peer != notice.peer
+                    || a.notice.route.route_id != notice.route.route_id
+                    || a.notice.recipient_fingerprint != notice.recipient_fingerprint
+            });
             if journal.approvals.len() >= 32 {
                 return Err("There are too many saved connection approvals.".into());
             }
@@ -364,6 +552,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 request_id: id()?,
                 issuer_scope: account.scope.clone(),
                 approved: false,
+                handoff_operation: Some(handoff_operation),
             });
             commit(store, &journal)?;
         }
@@ -384,6 +573,14 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                     Some(&approval.issuer_scope),
                 )?;
                 journal.approvals[at].approved = true;
+                if let Some(operation) = &approval.handoff_operation {
+                    journal.handoffs.complete(
+                        operation,
+                        installation,
+                        &approval.notice.recipient_fingerprint,
+                        Some(&approval.notice.registration_id),
+                    )?;
+                }
                 commit(store, &journal)?;
             }
             port.call(
@@ -461,7 +658,16 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             )?;
             match result["kind"].as_str() {
                 Some("pending") => continue,
-                Some("expired") => receiver.state = ReceiveState::Expired,
+                Some("expired") => {
+                    // Expired is a pending request only. Fresh exact IDs are saved
+                    // before the next registration; Denied remains terminal.
+                    receiver.request_id = id()?;
+                    receiver.revoke_request_id = id()?;
+                    receiver.registration_id = None;
+                    receiver.short_code = None;
+                    receiver.expires_at_unix_ms = None;
+                    receiver.state = ReceiveState::Pending;
+                }
                 Some("denied") => receiver.state = ReceiveState::Denied,
                 Some("approved") => {
                     receiver.session=Some(port.call("meshDeviceAccessSessionPrepare",json!({
@@ -499,36 +705,47 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
         if !context.peers.contains(&route.peer) {
             continue;
         }
-        let registrations: Vec<Registration> = journal
-            .receivers
-            .iter()
-            .filter(|r| r.peer == route.peer && r.state == ReceiveState::Pending)
-            .filter_map(|r| {
-                r.registration_id.as_ref().map(|id| Registration {
-                    route_id: r.route.route_id.clone(),
-                    request_id: r.request_id.clone(),
-                    registration_id: id.clone(),
-                })
-            })
-            .collect();
         let address = route
             .address(mesh_connect::library_link::SERVICE)
             .map_err(|_| invalid())?;
+        // First refresh the signed route set. A completed authorizer can withdraw
+        // a route while our last availability delivery is still being retried.
         let response=match port.call("meshLibraryLinkExchange",json!({"pairingSeed":pairing_seed.as_str(),
-            "peer":route.peer,"peerAddress":address,"deviceSeed":enrollment.as_str(),"registrations":registrations}),None){
+            "peer":route.peer,"peerAddress":address,"deviceSeed":enrollment.as_str(),"registrations":[],"availableRoutes":[]}),None) {
             Ok(response)=>response,Err(error)=>{exchange_error=Some(error);continue;}
         };
         let offered: Vec<LibraryRoute> =
             serde_json::from_value(response["routes"].clone()).map_err(|_| invalid())?;
-        for offered in offered {
+        for offered in &offered {
             offered.validate().map_err(|_| invalid())?;
+            if let Some(account) = account
+                .as_ref()
+                .filter(|account| account.route.route_id == offered.route_id)
+            {
+                if !journal.available.iter().any(|saved| {
+                    saved.peer == route.peer
+                        && saved.route.route_id == offered.route_id
+                        && saved.issuer_scope == account.scope
+                        && saved.recipient_fingerprint == recipient
+                }) {
+                    port.call("meshLibraryVerify", json!({}), Some(&account.scope))?;
+                    if journal.available.len() >= 32 {
+                        return Err("Too many saved library availability receipts.".into());
+                    }
+                    journal.available.push(Available {
+                        peer: route.peer,
+                        route: offered.clone(),
+                        issuer_scope: account.scope.clone(),
+                        recipient_fingerprint: recipient.clone(),
+                    });
+                    commit(store, &journal)?;
+                }
+                continue;
+            }
             if journal
                 .receivers
                 .iter()
-                .any(|r| r.route.route_id == offered.route_id)
-                || account
-                    .as_ref()
-                    .is_some_and(|a| a.route.route_id == offered.route_id)
+                .any(|saved| saved.route.route_id == offered.route_id)
             {
                 continue;
             }
@@ -537,7 +754,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             }
             journal.receivers.push(Receiver {
                 peer: route.peer,
-                route: offered,
+                route: offered.clone(),
                 request_id: id()?,
                 revoke_request_id: id()?,
                 recipient_fingerprint: recipient.clone(),
@@ -548,13 +765,63 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 session: None,
                 state: ReceiveState::Pending,
             });
-            commit(store, &journal)?; // before the first registration request
+            commit(store, &journal)?;
+        }
+        let registrations: Vec<Registration> = journal
+            .receivers
+            .iter()
+            .filter(|saved| {
+                saved.peer == route.peer
+                    && saved.state == ReceiveState::Pending
+                    && offered
+                        .iter()
+                        .any(|route| route.route_id == saved.route.route_id)
+            })
+            .filter_map(|saved| {
+                saved.registration_id.as_ref().map(|id| Registration {
+                    route_id: saved.route.route_id.clone(),
+                    request_id: saved.request_id.clone(),
+                    registration_id: id.clone(),
+                })
+            })
+            .collect();
+        let available: Vec<String> = journal
+            .available
+            .iter()
+            .filter(|saved| {
+                saved.peer == route.peer
+                    && saved.recipient_fingerprint == recipient
+                    && account
+                        .as_ref()
+                        .is_some_and(|account| account.scope == saved.issuer_scope)
+                    && offered
+                        .iter()
+                        .any(|route| route.route_id == saved.route.route_id)
+            })
+            .map(|saved| saved.route.route_id.clone())
+            .collect();
+        if !registrations.is_empty() || !available.is_empty() {
+            if let Err(error) = port.call(
+                "meshLibraryLinkExchange",
+                json!({"pairingSeed":pairing_seed.as_str(),
+                "peer":route.peer,"peerAddress":address,"deviceSeed":enrollment.as_str(),
+                "registrations":registrations,"availableRoutes":available}),
+                None,
+            ) {
+                exchange_error = Some(error);
+            }
         }
     }
-    let pending = journal
-        .receivers
-        .iter()
-        .any(|r| matches!(r.state, ReceiveState::Pending | ReceiveState::Connecting));
+    let pending = journal.handoffs.pending()
+        || journal.approvals.iter().any(|approval| !approval.approved)
+        || journal
+            .manual_approvals
+            .iter()
+            .any(|approval| !approval.approved)
+        || journal
+            .receivers
+            .iter()
+            .any(|r| matches!(r.state, ReceiveState::Pending | ReceiveState::Connecting));
     Ok(view(
         &journal,
         if pending {
@@ -625,8 +892,13 @@ struct ManualRequest {
     approval: ManualApproval,
     reply: std::sync::mpsc::SyncSender<Result<()>>,
 }
+struct LocalRequest {
+    action: LocalAction,
+    reply: std::sync::mpsc::SyncSender<Result<bool>>,
+}
 struct Control {
     context: Mutex<Context>,
+    local: Mutex<Vec<LocalRequest>>,
     manual: Mutex<Vec<ManualRequest>>,
     wake: Condvar,
     stop: AtomicBool,
@@ -652,6 +924,7 @@ impl Manager {
         }
         let control = Arc::new(Control {
             context: Mutex::new(context),
+            local: Mutex::new(vec![]),
             manual: Mutex::new(vec![]),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -668,6 +941,15 @@ impl Manager {
                 loop {
                     if shared.stop.load(Ordering::Acquire) {
                         break;
+                    }
+                    let local_requests = std::mem::take(
+                        &mut *shared
+                            .local
+                            .lock()
+                            .map_err(|_| "The library consent queue stopped.")?,
+                    );
+                    for request in local_requests {
+                        let _ = request.reply.send(local(&mut store, request.action));
                     }
                     let queued = std::mem::take(
                         &mut *shared
@@ -720,6 +1002,101 @@ impl Manager {
         self.control = Some(control);
         self.worker = Some(worker);
         Ok(())
+    }
+    async fn submit(&mut self, profile: &Profile, action: LocalAction) -> Result<bool> {
+        self.update(profile)?;
+        let control = self
+            .control
+            .as_ref()
+            .ok_or("The library consent worker did not start.")?;
+        let (reply, receipt) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut queued = control
+                .local
+                .lock()
+                .map_err(|_| "The library consent queue stopped.")?;
+            if queued.len() >= 64 {
+                return Err("Too many library consent operations are waiting.".into());
+            }
+            queued.push(LocalRequest { action, reply });
+        }
+        control.wake.notify_all();
+        tokio::task::spawn_blocking(move || {
+            receipt
+                .recv_timeout(std::time::Duration::from_secs(45))
+                .map_err(|_| {
+                    "Library sharing is saved and will continue automatically.".to_owned()
+                })?
+        })
+        .await
+        .map_err(|_| "The library consent worker stopped.".to_owned())?
+    }
+    pub(crate) async fn capture(
+        &mut self,
+        profile: &Profile,
+        operation: [u8; 16],
+        owner: Option<crate::mesh::LibraryAuthorizer>,
+    ) -> Result<()> {
+        let consent = owner
+            .map(|owner| Ok::<_, String>((owner.scope(), owner.route()?)))
+            .transpose()?;
+        let installation = mesh_connect::native::DeviceIdentity::from_seed(profile.seed)
+            .map_err(|_| invalid())?
+            .listener_endpoint_id()
+            .map_err(|_| invalid())?;
+        self.submit(
+            profile,
+            LocalAction::Capture {
+                operation: crate::library_handoff::operation(operation),
+                installation,
+                consent,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+    pub(crate) async fn bind(
+        &mut self,
+        profile: &Profile,
+        operation: [u8; 16],
+        peer: Peer,
+        provisional: Option<PeerRoute>,
+    ) -> Result<()> {
+        let installation = mesh_connect::native::DeviceIdentity::from_seed(profile.seed)
+            .map_err(|_| invalid())?
+            .listener_endpoint_id()
+            .map_err(|_| invalid())?;
+        self.submit(
+            profile,
+            LocalAction::Bind {
+                operation: crate::library_handoff::operation(operation),
+                installation,
+                peer,
+                provisional,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+    pub(crate) async fn ready(
+        &mut self,
+        profile: &Profile,
+        operation: [u8; 16],
+        peer: Peer,
+    ) -> Result<bool> {
+        let installation = mesh_connect::native::DeviceIdentity::from_seed(profile.seed)
+            .map_err(|_| invalid())?
+            .listener_endpoint_id()
+            .map_err(|_| invalid())?;
+        self.submit(
+            profile,
+            LocalAction::Ready {
+                operation: crate::library_handoff::operation(operation),
+                installation,
+                peer,
+            },
+        )
+        .await
     }
     pub(crate) async fn approve_manual(
         &mut self,

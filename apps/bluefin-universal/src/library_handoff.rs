@@ -1,0 +1,386 @@
+//! Original-account consent is durable before pairing can acknowledge completion.
+//! It contains account identity and a pinned route, never an authorizer session.
+use crate::protocol::Result;
+use mesh_connect::{
+    device_link::Peer,
+    library_link::{LibraryRoute, PeerLibraryRoutes},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Consent {
+    pub scope: String,
+    pub route: LibraryRoute,
+    pub recipient_fingerprint: Option<String>,
+    pub completed_registration: Option<String>,
+    #[serde(default)]
+    pub available: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Intent {
+    pub operation: String,
+    pub installation: [u8; 32],
+    pub peer: Option<Peer>,
+    pub consent: Option<Consent>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Book {
+    pub intents: Vec<Intent>,
+}
+pub(crate) fn operation(value: [u8; 16]) -> String {
+    crate::device_link_journal::hex(&value)
+}
+fn valid_operation(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && value.bytes().any(|b| b != b'0')
+}
+fn valid_peer(peer: Peer) -> bool {
+    peer.endpoint_id != [0; 32] && peer.certificate_sha256 != [0; 32]
+}
+fn invalid() -> String {
+    "The original library-sharing consent is unavailable. It has been retained.".into()
+}
+impl Book {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.intents.len() > 64 {
+            return Err(invalid());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for intent in &self.intents {
+            if !valid_operation(&intent.operation)
+                || intent.installation == [0; 32]
+                || !seen.insert((&intent.operation, intent.installation))
+                || intent.peer.is_some_and(|peer| !valid_peer(peer))
+            {
+                return Err(invalid());
+            }
+            if let Some(consent) = &intent.consent {
+                consent.route.validate().map_err(|_| invalid())?;
+                if consent.scope.is_empty()
+                    || consent.scope.len() > 16_384
+                    || consent
+                        .recipient_fingerprint
+                        .as_ref()
+                        .is_some_and(|value| !mesh_connect::library_link::valid_id(value))
+                    || consent
+                        .completed_registration
+                        .as_ref()
+                        .is_some_and(|value| !mesh_connect::library_link::valid_id(value))
+                    || (consent.available || consent.completed_registration.is_some())
+                        && consent.recipient_fingerprint.is_none()
+                    || consent.available && consent.completed_registration.is_some()
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Replaying capture never replaces the original account, including explicit no-account.
+    pub(crate) fn capture(
+        &mut self,
+        operation: String,
+        installation: [u8; 32],
+        consent: Option<(String, LibraryRoute)>,
+    ) -> Result<()> {
+        if self
+            .intents
+            .iter()
+            .any(|saved| saved.operation == operation && saved.installation == installation)
+        {
+            return self.validate();
+        }
+        if self.intents.len() >= 64 {
+            return Err(
+                "Too many saved library-sharing requests. Remove an old connected device first."
+                    .into(),
+            );
+        }
+        let next = Intent {
+            operation,
+            installation,
+            peer: None,
+            cancelled: false,
+            consent: consent.map(|(scope, route)| Consent {
+                scope,
+                route,
+                recipient_fingerprint: None,
+                completed_registration: None,
+                available: false,
+            }),
+        };
+        let mut candidate = self.clone();
+        candidate.intents.push(next);
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+    pub(crate) fn bind(
+        &mut self,
+        operation: &str,
+        installation: [u8; 32],
+        peer: Peer,
+    ) -> Result<()> {
+        if !valid_peer(peer) {
+            return Err(invalid());
+        }
+        let intent = self
+            .intents
+            .iter_mut()
+            .find(|intent| intent.operation == operation && intent.installation == installation)
+            .ok_or_else(invalid)?;
+        if intent.cancelled || intent.peer.is_some_and(|saved| saved != peer) {
+            return Err(invalid());
+        }
+        intent.peer = Some(peer);
+        Ok(())
+    }
+    pub(crate) fn ready(
+        &self,
+        operation: &str,
+        installation: [u8; 32],
+        peer: Peer,
+    ) -> Result<bool> {
+        let intent = self
+            .intents
+            .iter()
+            .find(|intent| intent.operation == operation && intent.installation == installation)
+            .ok_or_else(invalid)?;
+        if intent.cancelled || intent.peer != Some(peer) {
+            return Ok(false);
+        }
+        Ok(intent
+            .consent
+            .as_ref()
+            .is_none_or(|consent| consent.available || consent.completed_registration.is_some()))
+    }
+    pub(crate) fn offers(
+        &self,
+        installation: [u8; 32],
+        peers: &[Peer],
+        scope: Option<&str>,
+    ) -> Vec<PeerLibraryRoutes> {
+        let mut offers: Vec<PeerLibraryRoutes> = vec![];
+        for intent in &self.intents {
+            let (Some(peer), Some(consent)) = (intent.peer, intent.consent.as_ref()) else {
+                continue;
+            };
+            if intent.installation != installation
+                || intent.cancelled
+                || !peers.contains(&peer)
+                || Some(consent.scope.as_str()) != scope
+                || consent.available
+                || consent.completed_registration.is_some()
+            {
+                continue;
+            }
+            if let Some(offer) = offers.iter_mut().find(|offer| offer.peer == peer) {
+                if !offer
+                    .routes
+                    .iter()
+                    .any(|route| route.route_id == consent.route.route_id)
+                {
+                    offer.routes.push(consent.route.clone());
+                }
+            } else {
+                offers.push(PeerLibraryRoutes {
+                    peer,
+                    routes: vec![consent.route.clone()],
+                });
+            }
+        }
+        offers
+    }
+    pub(crate) fn authorize_notice(
+        &mut self,
+        installation: [u8; 32],
+        peer: Peer,
+        route: &LibraryRoute,
+        scope: &str,
+        fingerprint: &str,
+    ) -> Result<Option<String>> {
+        if !mesh_connect::library_link::valid_id(fingerprint) {
+            return Err(invalid());
+        }
+        let Some(intent) = self.intents.iter_mut().rev().find(|intent| {
+            !intent.cancelled
+                && intent.installation == installation
+                && intent.peer == Some(peer)
+                && intent.consent.as_ref().is_some_and(|consent| {
+                    consent.scope == scope
+                        && consent.route.route_id == route.route_id
+                        && !consent.available
+                        && consent.completed_registration.is_none()
+                })
+        }) else {
+            return Ok(None);
+        };
+        let consent = intent.consent.as_mut().ok_or_else(invalid)?;
+        if consent
+            .recipient_fingerprint
+            .as_ref()
+            .is_some_and(|saved| saved != fingerprint)
+        {
+            return Err(
+                "The library recipient key changed. The original consent has been retained.".into(),
+            );
+        }
+        consent.recipient_fingerprint = Some(fingerprint.to_owned());
+        Ok(Some(intent.operation.clone()))
+    }
+    pub(crate) fn complete(
+        &mut self,
+        operation: &str,
+        installation: [u8; 32],
+        fingerprint: &str,
+        registration: Option<&str>,
+    ) -> Result<()> {
+        let intent = self
+            .intents
+            .iter_mut()
+            .find(|intent| intent.operation == operation && intent.installation == installation)
+            .ok_or_else(invalid)?;
+        let consent = intent.consent.as_mut().ok_or_else(invalid)?;
+        if intent.cancelled
+            || consent.recipient_fingerprint.as_deref() != Some(fingerprint)
+            || registration.is_some_and(|id| !mesh_connect::library_link::valid_id(id))
+            || consent
+                .completed_registration
+                .as_deref()
+                .is_some_and(|saved| Some(saved) != registration)
+            || consent.available && registration.is_some()
+        {
+            return Err(invalid());
+        }
+        if let Some(registration) = registration {
+            consent.completed_registration = Some(registration.to_owned());
+        } else {
+            consent.available = true;
+        }
+        Ok(())
+    }
+    pub(crate) fn remove_peer(&mut self, peer: Peer) {
+        for intent in &mut self.intents {
+            if intent.peer == Some(peer) {
+                intent.cancelled = true;
+            }
+        }
+    }
+    pub(crate) fn pending(&self) -> bool {
+        self.intents.iter().any(|intent| {
+            !intent.cancelled
+                && intent.consent.as_ref().is_some_and(|consent| {
+                    !consent.available && consent.completed_registration.is_none()
+                })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn route() -> LibraryRoute {
+        LibraryRoute::new(
+            mesh_connect::ServerAddress {
+                endpoint_id: [11; 32],
+                server_certificate_sha256: [12; 32],
+                service: "bluefin/connect/1".into(),
+                relay_urls: vec![],
+                direct_addresses: vec!["127.0.0.1:1001".parse().unwrap()],
+            },
+            "account".into(),
+            "Library".into(),
+        )
+        .unwrap()
+    }
+    fn peer() -> Peer {
+        Peer {
+            endpoint_id: [13; 32],
+            certificate_sha256: [14; 32],
+        }
+    }
+    #[test]
+    fn library_handoff_preserves_original_scope_and_explicit_absence() {
+        let mut book = Book::default();
+        let op = operation([1; 16]);
+        book.capture(op.clone(), [2; 32], None).unwrap();
+        book.capture(op.clone(), [2; 32], Some(("later-account".into(), route())))
+            .unwrap();
+        book.bind(&op, [2; 32], peer()).unwrap();
+        assert!(book.ready(&op, [2; 32], peer()).unwrap());
+        assert!(
+            book.offers([2; 32], &[peer()], Some("later-account"))
+                .is_empty()
+        );
+        let op2 = operation([3; 16]);
+        book.capture(op2.clone(), [2; 32], Some(("original".into(), route())))
+            .unwrap();
+        book.bind(&op2, [2; 32], peer()).unwrap();
+        assert!(
+            book.offers([2; 32], &[peer()], Some("replacement"))
+                .is_empty()
+        );
+        assert_eq!(book.offers([2; 32], &[peer()], Some("original")).len(), 1);
+        assert!(!book.ready(&op2, [2; 32], peer()).unwrap());
+    }
+    #[test]
+    fn library_handoff_locks_recipient_and_does_not_regrant_after_completion() {
+        let mut book = Book::default();
+        let op = operation([3; 16]);
+        let key = "15".repeat(32);
+        book.capture(op.clone(), [2; 32], Some(("original".into(), route())))
+            .unwrap();
+        book.bind(&op, [2; 32], peer()).unwrap();
+        assert_eq!(
+            book.authorize_notice([2; 32], peer(), &route(), "original", &key)
+                .unwrap(),
+            Some(op.clone())
+        );
+        assert!(
+            book.authorize_notice([2; 32], peer(), &route(), "original", &"16".repeat(32))
+                .is_err()
+        );
+        let encoded = serde_json::to_vec(&book).unwrap();
+        let mut restored: Book = serde_json::from_slice(&encoded).unwrap();
+        restored
+            .complete(&op, [2; 32], &key, Some(&"17".repeat(32)))
+            .unwrap();
+        assert!(restored.ready(&op, [2; 32], peer()).unwrap());
+        assert!(
+            restored
+                .authorize_notice([2; 32], peer(), &route(), "original", &key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            restored
+                .offers([2; 32], &[peer()], Some("original"))
+                .is_empty()
+        );
+    }
+    #[test]
+    fn library_handoff_verified_availability_and_peer_removal_are_terminal() {
+        let mut book = Book::default();
+        let op = operation([3; 16]);
+        let key = "15".repeat(32);
+        book.capture(op.clone(), [2; 32], Some(("original".into(), route())))
+            .unwrap();
+        book.bind(&op, [2; 32], peer()).unwrap();
+        assert!(book.complete(&op, [2; 32], &key, None).is_err());
+        book.authorize_notice([2; 32], peer(), &route(), "original", &key)
+            .unwrap();
+        book.complete(&op, [2; 32], &key, None).unwrap();
+        assert!(book.ready(&op, [2; 32], peer()).unwrap());
+        book.remove_peer(peer());
+        assert!(!book.ready(&op, [2; 32], peer()).unwrap());
+        assert!(!book.pending());
+    }
+}
