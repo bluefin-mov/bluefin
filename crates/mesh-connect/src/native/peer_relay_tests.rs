@@ -49,7 +49,9 @@ async fn cold_peer_invitation_keeps_configured_hints_and_independent_relay_polic
     );
     let original = endpoint.server_address().unwrap();
     let retired = endpoint.clone();
-    let host = DeviceLinkHost::issue_endpoint(endpoint, 60, false).await.unwrap();
+    let host = DeviceLinkHost::issue_endpoint(endpoint, 60, false)
+        .await
+        .unwrap();
     let saved = ConnectInvite::parse(&host.invitation().to_code().unwrap()).unwrap();
     host.retire().await;
     assert!(matches!(
@@ -115,7 +117,9 @@ async fn saved_peer_invitation_connects_after_late_relay_registration() {
             .iter()
             .all(|status| !status.is_connected())
     );
-    let host = DeviceLinkHost::issue_endpoint(endpoint, 180, false).await.unwrap();
+    let host = DeviceLinkHost::issue_endpoint(endpoint, 180, false)
+        .await
+        .unwrap();
     let encoded = host.invitation().to_code().unwrap();
     let saved = ConnectInvite::parse(&encoded).unwrap();
     let result: std::result::Result<(), String> = async {
