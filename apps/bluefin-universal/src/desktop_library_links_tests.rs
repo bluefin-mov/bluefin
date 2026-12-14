@@ -90,6 +90,7 @@ fn fixture(registered: bool) -> (Memory, Fake, Context) {
         handoffs: Default::default(),
         provisional: None,
         available: vec![],
+        authorities: vec![],
     };
     let context = Context {
         seed: [2; 32],
@@ -440,11 +441,11 @@ fn desktop_library_late_notice_uses_original_persisted_consent_and_commits_befor
     advance(&mut store, &mut port, &context).unwrap();
     assert!(saved(&store).unwrap().approvals[0].withdrawn);
     assert!(
-        saved(&store)
+        !saved(&store)
             .unwrap()
             .handoffs
             .ready(&operation, installation, peer)
-            .is_err()
+            .unwrap()
     );
 }
 #[test]
@@ -551,4 +552,88 @@ fn desktop_library_secondary_removal_is_committed_before_revoke_and_resumes_exac
     assert_eq!(port.requests[0], port.requests[1]);
     assert_eq!(store.value["receivers"][0]["state"], "denied");
     assert!(store.value["receivers"][0]["session"].is_null());
+}
+
+#[test]
+fn desktop_library_approved_receipt_replays_original_intent_after_interrupted_commit() {
+    let (mut store, _, context) = fixture(true);
+    let route = saved(&store).unwrap().receivers[0].route.clone();
+    let operation = crate::library_handoff::operation([51; 16]);
+    let installation = mesh_connect::native::DeviceIdentity::from_seed(context.seed)
+        .unwrap()
+        .listener_endpoint_id()
+        .unwrap();
+    let notice = RegistrationNotice {
+        peer: context.peers[0],
+        route: route.clone(),
+        request_id: "52".repeat(32),
+        registration_id: "53".repeat(32),
+        recipient_fingerprint: "54".repeat(32),
+    };
+    let mut journal = Journal::default();
+    journal
+        .handoffs
+        .capture(
+            operation.clone(),
+            installation,
+            Some(("original".into(), route.clone())),
+        )
+        .unwrap();
+    journal
+        .handoffs
+        .bind(&operation, installation, notice.peer)
+        .unwrap();
+    journal
+        .handoffs
+        .authorize_notice(
+            installation,
+            notice.peer,
+            &route,
+            "original",
+            &notice.recipient_fingerprint,
+        )
+        .unwrap();
+    journal.approvals.push(Approval {
+        notice: notice.clone(),
+        request_id: "55".repeat(32),
+        issuer_scope: "original".into(),
+        approved: true,
+        handoff_operation: Some(operation.clone()),
+        withdrawn: false,
+        superseded: false,
+    });
+    commit(&mut store, &journal).unwrap();
+    assert!(
+        !journal
+            .handoffs
+            .ready(&operation, installation, notice.peer)
+            .unwrap()
+    );
+    let mut port = Scoped {
+        scope: "original".into(),
+        route,
+        notice: None,
+        events: store.events.clone(),
+        exchanges: vec![],
+        fail_verification: false,
+    };
+    advance(&mut store, &mut port, &context).unwrap();
+    assert!(
+        saved(&store)
+            .unwrap()
+            .handoffs
+            .ready(&operation, installation, notice.peer)
+            .unwrap()
+    );
+    let events = port.events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event == "meshDeviceAccessApprove")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "meshLibraryLinkAcknowledge")
+    );
 }
