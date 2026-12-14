@@ -961,6 +961,12 @@ async fn disconnect(base: &Url, token: &str) -> Result<()> {
     if base != &owner.session.base {
         return Err("The sign-out belongs to another account.".into());
     }
+    let cleanup_scope = LibraryAuthorizer(owner.clone()).scope();
+    tokio::task::spawn_blocking(move || {
+        crate::desktop_library_links::finish_scope_withdrawals(cleanup_scope)
+    })
+    .await
+    .map_err(|_| "The saved library cleanup worker stopped.".to_owned())??;
     // Stop new admission while the single durable owner finishes any active
     // verification. Its cancellation cannot revoke an already-adopted session.
     owner.revoking.store(true, Ordering::Release);
@@ -981,7 +987,10 @@ async fn disconnect(base: &Url, token: &str) -> Result<()> {
         if checked["mesh"] != owner.fields["mesh"] {
             drop(slot);
             drop(_operation);
-            if !crate::desktop_library_links::remove_session(&owner.fields["mesh"])? {
+            if !crate::desktop_library_links::remove_session(
+                &owner.fields["mesh"],
+                &owner.session.user.simple().to_string(),
+            )? {
                 return Err("The saved account owner changed. It was not revoked.".into());
             }
             let mut active = active_slot()
@@ -1030,7 +1039,10 @@ async fn disconnect(base: &Url, token: &str) -> Result<()> {
         drop(slot);
         drop(_operation);
         result?;
-        crate::desktop_library_links::retire_session(&owner.fields["mesh"])?;
+        crate::desktop_library_links::retire_session(
+            &owner.fields["mesh"],
+            &owner.session.user.simple().to_string(),
+        )?;
         Ok(())
     })
     .await
@@ -1045,6 +1057,12 @@ pub(crate) fn library_authorizer() -> Option<LibraryAuthorizer> {
     admitted(&owner).then_some(LibraryAuthorizer(owner))
 }
 impl LibraryAuthorizer {
+    pub(crate) fn credential(&self) -> Result<Value> {
+        if !admitted(&self.0) {
+            return Err("The approving library account changed.".into());
+        }
+        Ok(self.0.fields["mesh"].clone())
+    }
     pub(crate) fn scope(&self) -> String {
         format!(
             "{}:{}:{}",

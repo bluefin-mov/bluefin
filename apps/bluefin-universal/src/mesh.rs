@@ -1705,6 +1705,7 @@ async fn revoke_saved(vault: &mut Vault) -> Result<()> {
     else {
         return Err("No saved sign-out request.".into());
     };
+    library_links::finish_saved_withdrawals(&saved, descriptor).await?;
     revoke_identity(&saved, descriptor, request_id).await?;
     library_links::record_revoked(descriptor).await?;
     vault.saved = None;

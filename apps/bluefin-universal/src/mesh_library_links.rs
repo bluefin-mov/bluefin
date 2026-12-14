@@ -60,6 +60,219 @@ struct Approval {
     handoff_operation: Option<String>,
     #[serde(default)]
     withdrawn: bool,
+    #[serde(default)]
+    superseded: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Authority {
+    route: LibraryRoute,
+    descriptor: Descriptor,
+    seed: [u8; 32],
+}
+impl Drop for Authority {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
+}
+fn authority(route: LibraryRoute, descriptor: Descriptor, seed: [u8; 32]) -> Result<Authority> {
+    if route.user_id != descriptor.user_id
+        || route.server_address.identity() != descriptor.server.identity()
+        || seed == [0; 32]
+    {
+        return Err(failure());
+    }
+    Ok(Authority {
+        route,
+        descriptor,
+        seed,
+    })
+}
+/// A bounded original-session control lane. No caller-supplied path, handle,
+/// credential or generic API request is exposed outside this protected module.
+async fn original_control(owner: &Authority, operation: &str, body: Value) -> Result<Value> {
+    validate_descriptor(&owner.descriptor)?;
+    let (method, path) = match operation {
+        "approve" => (
+            "POST",
+            "/Bluefin/Accounts/Mesh/DeviceAccess/Approve".to_owned(),
+        ),
+        "withdraw" => (
+            "POST",
+            "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw".to_owned(),
+        ),
+        "verify" => ("GET", format!("/Users/{}/Views", owner.descriptor.user_id)),
+        _ => return Err(failure()),
+    };
+    let bytes = if method == "GET" {
+        vec![]
+    } else {
+        serde_json::to_vec(&body).map_err(|_| failure())?
+    };
+    if bytes.len() > 8192 {
+        return Err(failure());
+    }
+    let saved = Saved {
+        version: 1,
+        seed: owner.seed,
+        state: Phase::Connected {
+            descriptor: owner.descriptor.clone(),
+            logout_id: None,
+        },
+        approval_return: None,
+    };
+    let endpoint = cleanup_endpoint(&saved, &owner.descriptor.server).await?;
+    let result = async {
+        let mut connection = endpoint
+            .connect_server(&owner.descriptor.server)
+            .await
+            .map_err(|_| failure())?;
+        let result = n0_future::time::timeout(Duration::from_secs(45), async {
+            connection
+                .send(
+                    &json!({"version":1,"body":{"type":"control","session_id":owner.descriptor.id,
+                "binding":connection.binding(),"request":{"method":method,"path":path,
+                "headers":[["content-type","application/json"]],"body":bytes}}}),
+                )
+                .await
+                .map_err(|_| failure())?;
+            let head: Value = connection.receive().await.map_err(|_| failure())?;
+            let head = crate::mesh_response::decode(&head).map_err(|_| failure())?;
+            if !(200..300).contains(&head.status) {
+                return Err(format!(
+                    "The original library returned HTTP {}.",
+                    head.status
+                ));
+            }
+            let mut bytes = Vec::new();
+            loop {
+                let frame: Value = connection.receive().await.map_err(|_| failure())?;
+                if frame["version"] != 1 {
+                    return Err(failure());
+                }
+                match frame["body"]["type"].as_str() {
+                    Some("response_end") => break,
+                    Some("response_chunk") => {
+                        let chunk: Vec<u8> = serde_json::from_value(frame["body"]["bytes"].clone())
+                            .map_err(|_| failure())?;
+                        if chunk.len() > 8192 || bytes.len() + chunk.len() > protocol::MAX_RESPONSE
+                        {
+                            return Err(failure());
+                        }
+                        bytes.extend(chunk);
+                    }
+                    _ => return Err(failure()),
+                }
+            }
+            if bytes.is_empty() {
+                Ok(Value::Null)
+            } else {
+                serde_json::from_slice(&bytes).map_err(|_| failure())
+            }
+        })
+        .await
+        .map_err(|_| failure())?;
+        connection.close().await;
+        result
+    }
+    .await;
+    endpoint.close().await;
+    result
+}
+async fn collect_authorities(store: &Store) -> Result<Vec<Authority>> {
+    let mut values = Vec::new();
+    let vault = Vault::load().await?;
+    if let Some(saved) = vault.saved.as_ref() {
+        if let Phase::Connected {
+            descriptor,
+            logout_id: None,
+        } = &saved.state
+        {
+            let route = LibraryRoute::new(
+                descriptor.server.clone(),
+                descriptor.user_id.clone(),
+                "Library".into(),
+            )
+            .map_err(|_| failure())?;
+            values.push(authority(route, descriptor.clone(), saved.seed)?);
+        }
+    }
+    let seed = installation_identity().await?;
+    for receiver in &store.journal.receivers {
+        if receiver.adopted && !receiver.removing && receiver.state == DeviceAccessStatus::Approved
+        {
+            if let Some(descriptor) = receiver.session.as_ref() {
+                if !values
+                    .iter()
+                    .any(|value| value.route.route_id == receiver.route.route_id)
+                {
+                    values.push(authority(receiver.route.clone(), descriptor.clone(), seed)?);
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+async fn withdraw_original(store: &mut Store, scope: Option<&str>) -> Result<()> {
+    for index in 0..store.journal.approvals.len() {
+        let approval = store.journal.approvals[index].clone();
+        let cancelled = store.journal.handoffs.intents.iter().any(|intent| {
+            intent.cancelled
+                && Some(intent.operation.as_str()) == approval.handoff_operation.as_deref()
+                && intent.peer == Some(approval.notice.peer)
+                && intent.consent.as_ref().is_some_and(|consent| {
+                    consent.scope == approval.issuer_session_id
+                        && consent.route.route_id == approval.notice.route.route_id
+                })
+        });
+        if approval.withdrawn
+            || scope.is_some_and(|scope| scope != approval.issuer_session_id)
+            || !(cancelled || approval.superseded)
+        {
+            continue;
+        }
+        let owner = store
+            .journal
+            .authorities
+            .iter()
+            .find(|owner| owner.descriptor.id == approval.issuer_session_id)
+            .ok_or("The original library cleanup connection is saved but unavailable.")?
+            .clone();
+        let receipt=original_control(&owner,"withdraw",json!({"requestId":hex(&approval.request_id),
+            "registrationId":approval.notice.registration_id,"recipientFingerprint":approval.notice.recipient_fingerprint})).await?;
+        crate::library_handoff::validate_receipt(
+            &receipt,
+            "removed",
+            &approval.notice.registration_id,
+            &approval.notice.recipient_fingerprint,
+        )?;
+        store.journal.approvals[index].withdrawn = true;
+        store.save().await?;
+    }
+    Ok(())
+}
+pub(super) async fn finish_saved_withdrawals(saved: &Saved, descriptor: &Descriptor) -> Result<()> {
+    let mut store = Store::load().await?;
+    store.journal.handoffs.cancel_pending_scope(&descriptor.id);
+    if !store
+        .journal
+        .authorities
+        .iter()
+        .any(|owner| owner.descriptor.id == descriptor.id)
+    {
+        let route = LibraryRoute::new(
+            descriptor.server.clone(),
+            descriptor.user_id.clone(),
+            "Library".into(),
+        )
+        .map_err(|_| failure())?;
+        store
+            .journal
+            .authorities
+            .push(authority(route, descriptor.clone(), saved.seed)?);
+    }
+    store.save().await?;
+    withdraw_original(&mut store, Some(&descriptor.id)).await
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -118,6 +331,8 @@ struct Journal {
     available: Vec<Available>,
     #[serde(default)]
     selected_route: Option<String>,
+    #[serde(default)]
+    authorities: Vec<Authority>,
 }
 
 struct Store {
@@ -528,24 +743,31 @@ pub(crate) async fn capture(
         .map_err(|_| failure())?
         .listener_endpoint_id()
         .map_err(|_| failure())?;
-    let consent = account
-        .map(|(handle, route)| {
-            handle
-                .strip_prefix(HANDLE_PREFIX)
-                .map(|id| (id.to_owned(), route))
-                .ok_or_else(failure)
-        })
-        .transpose()?;
     let mut store = Store::load().await?;
+    let authorities = collect_authorities(&store).await?;
     current(stamp)?;
     if account_generation != PAIRING_GENERATION.with(Cell::get) {
         return Err("The account changed before consent was saved.".into());
     }
-    store.journal.handoffs.capture(
+    let _ = account;
+    store.journal.handoffs.capture_many(
         crate::library_handoff::operation(operation),
         installation,
-        consent,
+        authorities
+            .iter()
+            .map(|owner| (owner.descriptor.id.clone(), owner.route.clone()))
+            .collect(),
     )?;
+    for owner in authorities {
+        if !store
+            .journal
+            .authorities
+            .iter()
+            .any(|prior| prior.descriptor.id == owner.descriptor.id)
+        {
+            store.journal.authorities.push(owner);
+        }
+    }
     store.save().await
 }
 pub(crate) async fn bind(
@@ -638,13 +860,28 @@ async fn tick() -> Result<()> {
         current(stamp)?;
         store.save().await?;
     }
-    let scope = issuer
-        .as_ref()
-        .and_then(|(handle, _)| handle.strip_prefix(HANDLE_PREFIX));
-    let offers = store
-        .journal
-        .handoffs
-        .offers(installation, &profile.peers, scope);
+    let _ = issuer;
+    let authorities = store.journal.authorities.clone();
+    let available_sources = collect_authorities(&store).await?;
+    let mut offers: Vec<mesh_connect::library_link::PeerLibraryRoutes> = vec![];
+    for owner in &authorities {
+        for offer in
+            store
+                .journal
+                .handoffs
+                .offers(installation, &profile.peers, Some(&owner.descriptor.id))
+        {
+            if let Some(existing) = offers
+                .iter_mut()
+                .find(|existing| existing.peer == offer.peer)
+            {
+                existing.routes.extend(offer.routes);
+            } else {
+                offers.push(offer);
+            }
+        }
+    }
+    withdraw_original(&mut store, None).await?;
     current(stamp)?;
     let host = if let Some(host) = HOST.with(|value| value.borrow().clone()) {
         host.configure_scoped(profile.peers.clone(), offers.clone())
@@ -673,10 +910,9 @@ async fn tick() -> Result<()> {
     if let Some(snapshot) = &owner.profile.issuer_state {
         let _ = publish_offer(&mut store, &pairing, &snapshot.invitation, stamp).await;
     }
-    if let Some((handle, route)) = &issuer {
-        let session_id = handle
-            .strip_prefix(HANDLE_PREFIX)
-            .ok_or("Invalid account handle.")?;
+    for original in &authorities {
+        let route = &original.route;
+        let session_id = original.descriptor.id.as_str();
         for notice in host.available().map_err(|_| failure())? {
             if notice.route.route_id != route.route_id || !profile.peers.contains(&notice.peer) {
                 continue;
@@ -693,13 +929,18 @@ async fn tick() -> Result<()> {
                     installation,
                     &notice.recipient_fingerprint,
                     None,
+                    &notice.route.route_id,
                 )?;
-                store.journal.approvals.retain(|approval| {
-                    approval.approved
-                        || approval.notice.peer != notice.peer
-                        || approval.notice.route.route_id != notice.route.route_id
-                        || approval.notice.recipient_fingerprint != notice.recipient_fingerprint
-                });
+                for previous in &mut store.journal.approvals {
+                    if !previous.approved
+                        && previous.issuer_session_id == session_id
+                        && previous.notice.peer == notice.peer
+                        && previous.notice.route.route_id == notice.route.route_id
+                        && previous.notice.recipient_fingerprint == notice.recipient_fingerprint
+                    {
+                        previous.superseded = true;
+                    }
+                }
                 store.save().await?;
                 host.acknowledge_available(&[notice])
                     .map_err(|_| failure())?;
@@ -727,12 +968,16 @@ async fn tick() -> Result<()> {
             else {
                 continue;
             };
-            store.journal.approvals.retain(|prior| {
-                prior.approved
-                    || prior.notice.peer != notice.peer
-                    || prior.notice.route.route_id != notice.route.route_id
-                    || prior.notice.recipient_fingerprint != notice.recipient_fingerprint
-            });
+            for previous in &mut store.journal.approvals {
+                if !previous.approved
+                    && previous.issuer_session_id == session_id
+                    && previous.notice.peer == notice.peer
+                    && previous.notice.route.route_id == notice.route.route_id
+                    && previous.notice.recipient_fingerprint == notice.recipient_fingerprint
+                {
+                    previous.superseded = true;
+                }
+            }
             if store.journal.approvals.len() >= 64 {
                 return Err("Saved library approval limit.".into());
             }
@@ -743,46 +988,23 @@ async fn tick() -> Result<()> {
                 approved: false,
                 handoff_operation: Some(handoff_operation),
                 withdrawn: false,
+                superseded: false,
             });
             store.save().await?;
         }
         for i in 0..store.journal.approvals.len() {
             let approval = store.journal.approvals[i].clone();
-            let removed = !profile.peers.contains(&approval.notice.peer)
-                || approval
-                    .handoff_operation
-                    .as_ref()
-                    .is_some_and(|operation| {
-                        store.journal.handoffs.cancelled(operation, installation)
-                    });
-            if removed
-                && !approval.withdrawn
-                && approval.issuer_session_id == session_id
-                && approval.notice.route.route_id == route.route_id
-            {
-                current(stamp)?;
-                let receipt=request(&restored_session(handle)?.base,handle,"POST","Bluefin/Accounts/Mesh/DeviceAccess/Withdraw",&[],
-                    Some(json!({"registrationId":approval.notice.registration_id,"requestId":hex(&approval.request_id),
-                        "recipientFingerprint":approval.notice.recipient_fingerprint}))).await?;
-                current(stamp)?;
-                crate::library_handoff::validate_receipt(
-                    &receipt,
-                    "removed",
-                    &approval.notice.registration_id,
-                    &approval.notice.recipient_fingerprint,
-                )?;
-                store.journal.approvals[i].withdrawn = true;
-                store.save().await?;
-            }
-        }
-        for i in 0..store.journal.approvals.len() {
-            let approval = store.journal.approvals[i].clone();
             if approval.withdrawn
+                || approval.superseded
                 || approval
                     .handoff_operation
                     .as_ref()
                     .is_some_and(|operation| {
-                        store.journal.handoffs.cancelled(operation, installation)
+                        store.journal.handoffs.route_cancelled(
+                            operation,
+                            installation,
+                            &approval.notice.route.route_id,
+                        )
                     })
                 || approval.issuer_session_id != session_id
                 || approval.notice.route.route_id != route.route_id
@@ -792,9 +1014,9 @@ async fn tick() -> Result<()> {
             }
             current(stamp)?;
             if !approval.approved {
-                let receipt=request(&restored_session(handle)?.base,handle,"POST","Bluefin/Accounts/Mesh/DeviceAccess/Approve",&[],Some(json!({
+                let receipt=original_control(original,"approve",json!({
                     "registrationId":approval.notice.registration_id,"requestId":hex(&approval.request_id),
-                    "recipientFingerprint":approval.notice.recipient_fingerprint}))).await?;
+                    "recipientFingerprint":approval.notice.recipient_fingerprint})).await?;
                 current(stamp)?;
                 crate::library_handoff::validate_receipt(
                     &receipt,
@@ -809,6 +1031,7 @@ async fn tick() -> Result<()> {
                         installation,
                         &approval.notice.recipient_fingerprint,
                         Some(&approval.notice.registration_id),
+                        &approval.notice.route.route_id,
                     )?;
                 }
                 store.save().await?;
@@ -836,6 +1059,8 @@ async fn tick() -> Result<()> {
                     },
                     approval_return: None,
                 };
+                finish_saved_withdrawals(&saved, &descriptor).await?;
+                store = Store::load().await?;
                 revoke_identity(
                     &saved,
                     &descriptor,
@@ -1019,29 +1244,18 @@ async fn tick() -> Result<()> {
         current(stamp)?;
         let offered = discovery.routes;
         for route in &offered {
-            if let Some((handle, _)) = issuer
-                .as_ref()
-                .filter(|(_, current)| current.route_id == route.route_id)
+            if let Some(original) = available_sources
+                .iter()
+                .find(|owner| owner.route.route_id == route.route_id)
             {
-                let session_id = handle
-                    .strip_prefix(HANDLE_PREFIX)
-                    .ok_or("Invalid account handle.")?;
+                let session_id = original.descriptor.id.as_str();
                 if !store.journal.available.iter().any(|saved| {
                     saved.peer == *peer
                         && saved.route.route_id == route.route_id
                         && saved.issuer_session_id == session_id
                         && saved.recipient_fingerprint == recipient_fingerprint
                 }) {
-                    let session = restored_session(handle)?;
-                    request(
-                        &session.base,
-                        handle,
-                        "GET",
-                        &format!("Users/{}/Views", session.user),
-                        &[],
-                        None,
-                    )
-                    .await?;
+                    original_control(original, "verify", Value::Null).await?;
                     current(stamp)?;
                     if store.journal.available.len() >= 32 {
                         return Err("Saved availability receipt limit.".into());
@@ -1108,7 +1322,9 @@ async fn tick() -> Result<()> {
             .filter(|saved| {
                 saved.peer == *peer
                     && saved.recipient_fingerprint == recipient_fingerprint
-                    && Some(saved.issuer_session_id.as_str()) == scope
+                    && available_sources
+                        .iter()
+                        .any(|owner| owner.descriptor.id == saved.issuer_session_id)
                     && offered
                         .iter()
                         .any(|route| route.route_id == saved.route.route_id)
@@ -1465,8 +1681,8 @@ pub(crate) async fn sources() -> Result<Value> {
     }) = Vault::load().await?.saved.as_ref()
     {
         let route = LibraryRoute::new(
-            descriptor.server,
-            descriptor.user_id,
+            descriptor.server.clone(),
+            descriptor.user_id.clone(),
             "Original library".into(),
         )
         .map_err(|_| failure())?;
@@ -1568,6 +1784,7 @@ pub(super) async fn remove_source(session: &Connected) -> Result<bool> {
         store.journal.selected_route = None;
     }
     store.save().await?;
+    finish_saved_withdrawals(&session.saved, &session.descriptor).await?;
     revoke_identity(&session.saved, &session.descriptor, &request).await?;
     // Reload after network I/O so an unrelated concurrently saved operation is preserved.
     let mut store = Store::load().await?;

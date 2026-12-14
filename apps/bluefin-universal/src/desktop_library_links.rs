@@ -87,6 +87,8 @@ struct Journal {
     provisional: Option<Provisional>,
     #[serde(default)]
     available: Vec<Available>,
+    #[serde(default)]
+    authorities: Vec<Authority>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -112,6 +114,7 @@ impl Default for Journal {
             handoffs: Default::default(),
             provisional: None,
             available: vec![],
+            authorities: vec![],
         }
     }
 }
@@ -151,6 +154,8 @@ struct Approval {
     handoff_operation: Option<String>,
     #[serde(default)]
     withdrawn: bool,
+    #[serde(default)]
+    superseded: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -162,11 +167,44 @@ struct ManualApproval {
     issuer_scope: String,
     approved: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Authority {
+    scope: String,
+    route: LibraryRoute,
+    credential: Value,
+}
+impl Drop for Authority {
+    fn drop(&mut self) {
+        erase(&mut self.credential);
+    }
+}
+fn authority_from_session(session: &Value) -> Result<Authority> {
+    let checked =
+        mesh_connect::account::call(&json!({"operation":"meshNativeSession","session":session,
+        "relayAllowlist":crate::desktop_device_links::account_policy()?}))?;
+    let user = checked["userId"].as_str().ok_or_else(invalid)?.to_owned();
+    let route = LibraryRoute::new(
+        serde_json::from_value(session["serverAddress"].clone()).map_err(|_| invalid())?,
+        user.clone(),
+        "Library".into(),
+    )
+    .map_err(|_| invalid())?;
+    Ok(Authority {
+        scope: format!(
+            "{}:{}:{}",
+            checked["mesh"]["serverAddress"], user, checked["mesh"]["sessionId"]
+        ),
+        route,
+        credential: checked["mesh"].clone(),
+    })
+}
 struct Account {
     scope: String,
     route: LibraryRoute,
 }
 trait Port {
+    fn retain_authorities(&mut self, _authorities: &[Authority]) {}
     fn peer_current(&self, _peer: Peer) -> bool {
         true
     }
@@ -351,6 +389,15 @@ fn view(journal: &Journal, message: &str) -> View {
     }
 }
 enum LocalAction {
+    CancelScope {
+        scope: String,
+    },
+    CaptureMany {
+        operation: String,
+        installation: [u8; 32],
+        primary: Option<Authority>,
+        source_ids: Vec<String>,
+    },
     RemoveSession {
         session_id: String,
         server: mesh_connect::ServerAddress,
@@ -377,6 +424,47 @@ enum LocalAction {
 fn local<S: Store>(store: &mut S, action: LocalAction) -> Result<bool> {
     let mut journal = saved(store)?;
     match action {
+        LocalAction::CancelScope { scope } => journal.handoffs.cancel_pending_scope(&scope),
+        LocalAction::CaptureMany {
+            operation,
+            installation,
+            primary,
+            source_ids,
+        } => {
+            let mut authorities = primary.into_iter().collect::<Vec<_>>();
+            for receiver in &journal.receivers {
+                if receiver.state == ReceiveState::Connected
+                    && source_ids.contains(&receiver.route.route_id)
+                {
+                    if let Some(session) = &receiver.session {
+                        let authority = authority_from_session(session)?;
+                        if !authorities
+                            .iter()
+                            .any(|a| a.route.route_id == authority.route.route_id)
+                        {
+                            authorities.push(authority);
+                        }
+                    }
+                }
+            }
+            journal.handoffs.capture_many(
+                operation,
+                installation,
+                authorities
+                    .iter()
+                    .map(|a| (a.scope.clone(), a.route.clone()))
+                    .collect(),
+            )?;
+            for authority in authorities {
+                if !journal
+                    .authorities
+                    .iter()
+                    .any(|a| a.scope == authority.scope)
+                {
+                    journal.authorities.push(authority);
+                }
+            }
+        }
         LocalAction::RemoveSession {
             session_id,
             server,
@@ -449,6 +537,39 @@ fn library_context(context: &Context, journal: &Journal) -> Context {
     }
     value
 }
+fn withdraw_scope<S: Store, P: Port>(store: &mut S, port: &mut P, scope: &str) -> Result<()> {
+    let mut journal = saved(store)?;
+    port.retain_authorities(&journal.authorities);
+    for index in 0..journal.approvals.len() {
+        let approval = journal.approvals[index].clone();
+        let cancelled = journal.handoffs.intents.iter().any(|intent| {
+            intent.cancelled
+                && intent.operation == approval.handoff_operation.as_deref().unwrap_or("")
+                && intent.peer == Some(approval.notice.peer)
+                && intent.consent.as_ref().is_some_and(|consent| {
+                    consent.scope == scope
+                        && consent.route.route_id == approval.notice.route.route_id
+                })
+        });
+        if approval.issuer_scope != scope
+            || approval.withdrawn
+            || !(cancelled || approval.superseded)
+        {
+            continue;
+        }
+        let receipt=port.call("meshDeviceAccessWithdraw",json!({"requestId":approval.request_id,
+            "registrationId":approval.notice.registration_id,"recipientFingerprint":approval.notice.recipient_fingerprint}),Some(scope))?;
+        crate::library_handoff::validate_receipt(
+            &receipt,
+            "removed",
+            &approval.notice.registration_id,
+            &approval.notice.recipient_fingerprint,
+        )?;
+        journal.approvals[index].withdrawn = true;
+        commit(store, &journal)?;
+    }
+    Ok(())
+}
 fn finish_removals<S: Store, P: Port>(
     store: &mut S,
     port: &mut P,
@@ -458,10 +579,21 @@ fn finish_removals<S: Store, P: Port>(
         let receiver = journal.receivers[at].clone();
         if receiver.state == ReceiveState::Removing {
             if let Some(session) = receiver.session {
+                let scope = format!(
+                    "{}:{}:{}",
+                    serde_json::to_value(&receiver.route.server_address).map_err(|_| invalid())?,
+                    receiver.route.user_id,
+                    session["sessionId"]
+                );
+                journal.handoffs.cancel_pending_scope(&scope);
+                commit(store, journal)?;
+                withdraw_scope(store, port, &scope)?;
+                *journal = saved(store)?;
                 port.call(
                     "meshRevoke",
                     json!({"mesh":session,"requestId":receiver.revoke_request_id}),
                     None,
+                    &notice.route.route_id,
                 )?;
             }
             journal.receivers[at].session = None;
@@ -473,6 +605,7 @@ fn finish_removals<S: Store, P: Port>(
 }
 fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) -> Result<View> {
     let mut journal = saved(store)?;
+    port.retain_authorities(&journal.authorities);
     let context = &library_context(context, &journal);
     let installation = mesh_connect::native::DeviceIdentity::from_seed(context.seed)
         .map_err(|_| invalid())?
@@ -498,15 +631,39 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
         && journal.manual_approvals.is_empty()
         && journal.receivers.is_empty()
         && !journal.handoffs.pending()
+        && !journal.approvals.iter().any(|approval| !approval.withdrawn)
     {
         return Ok(view(&journal, ""));
     }
     let account = port.current_account()?;
-    let offers = journal.handoffs.offers(
-        installation,
-        &context.peers,
-        account.as_ref().map(|a| a.scope.as_str()),
-    );
+    let mut accounts = account.into_iter().collect::<Vec<_>>();
+    for authority in &journal.authorities {
+        if !accounts
+            .iter()
+            .any(|account| account.scope == authority.scope)
+        {
+            accounts.push(Account {
+                scope: authority.scope.clone(),
+                route: authority.route.clone(),
+            });
+        }
+    }
+    let mut offers: Vec<mesh_connect::library_link::PeerLibraryRoutes> = vec![];
+    for account in &accounts {
+        for offer in journal
+            .handoffs
+            .offers(installation, &context.peers, Some(&account.scope))
+        {
+            if let Some(existing) = offers
+                .iter_mut()
+                .find(|existing| existing.peer == offer.peer)
+            {
+                existing.routes.extend(offer.routes);
+            } else {
+                offers.push(offer);
+            }
+        }
+    }
     let (notices, availability): (Vec<RegistrationNotice>, Vec<LibraryAvailabilityNotice>) =
         if context.peers.is_empty() {
             port.call(
@@ -537,8 +694,8 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 .map_err(|_| invalid())?,
             )
         };
-    if let Some(account) = &account {
-        for notice in availability {
+    for account in &accounts {
+        for notice in availability.clone() {
             if !context.peers.contains(&notice.peer)
                 || notice.route.route_id != account.route.route_id
             {
@@ -556,13 +713,18 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                     installation,
                     &notice.recipient_fingerprint,
                     None,
+                    &notice.route.route_id,
                 )?;
-                journal.approvals.retain(|approval| {
-                    approval.approved
-                        || approval.notice.peer != notice.peer
-                        || approval.notice.route.route_id != notice.route.route_id
-                        || approval.notice.recipient_fingerprint != notice.recipient_fingerprint
-                });
+                for approval in &mut journal.approvals {
+                    if !approval.approved
+                        && approval.issuer_scope == account.scope
+                        && approval.notice.peer == notice.peer
+                        && approval.notice.route.route_id == notice.route.route_id
+                        && approval.notice.recipient_fingerprint == notice.recipient_fingerprint
+                    {
+                        approval.superseded = true;
+                    }
+                }
                 commit(store, &journal)?;
                 port.call(
                     "meshLibraryLinkAcknowledgeAvailability",
@@ -596,7 +758,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             journal.manual_approvals[at].approved = true;
             commit(store, &journal)?;
         }
-        for notice in notices {
+        for notice in notices.clone() {
             if !context.peers.contains(&notice.peer)
                 || notice.route.route_id != account.route.route_id
             {
@@ -637,6 +799,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 approved: false,
                 handoff_operation: Some(handoff_operation),
                 withdrawn: false,
+                superseded: false,
             });
             commit(store, &journal)?;
         }
@@ -646,7 +809,13 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 || approval
                     .handoff_operation
                     .as_ref()
-                    .is_some_and(|operation| journal.handoffs.cancelled(operation, installation));
+                    .is_some_and(|operation| {
+                        journal.handoffs.route_cancelled(
+                            operation,
+                            installation,
+                            &approval.notice.route.route_id,
+                        )
+                    });
             if removed
                 && !approval.withdrawn
                 && approval.issuer_scope == account.scope
@@ -672,10 +841,17 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
         for at in 0..journal.approvals.len() {
             let approval = journal.approvals[at].clone();
             if approval.withdrawn
+                || approval.superseded
                 || approval
                     .handoff_operation
                     .as_ref()
-                    .is_some_and(|operation| journal.handoffs.cancelled(operation, installation))
+                    .is_some_and(|operation| {
+                        journal.handoffs.route_cancelled(
+                            operation,
+                            installation,
+                            &approval.notice.route.route_id,
+                        )
+                    })
                 || approval.issuer_scope != account.scope
                 || approval.notice.route.route_id != account.route.route_id
                 || !context.peers.contains(&approval.notice.peer)
@@ -699,17 +875,18 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 )?;
                 journal.approvals[at].approved = true;
                 commit(store, &journal)?;
-                if !port.peer_current(approval.notice.peer) {
-                    continue;
-                }
-                if let Some(operation) = &approval.handoff_operation {
-                    journal.handoffs.complete(
-                        operation,
-                        installation,
-                        &approval.notice.recipient_fingerprint,
-                        Some(&approval.notice.registration_id),
-                    )?;
-                }
+            }
+            if !port.peer_current(approval.notice.peer) {
+                continue;
+            }
+            if let Some(operation) = &approval.handoff_operation {
+                journal.handoffs.complete(
+                    operation,
+                    installation,
+                    &approval.notice.recipient_fingerprint,
+                    Some(&approval.notice.registration_id),
+                    &approval.notice.route.route_id,
+                )?;
                 commit(store, &journal)?;
             }
             port.call(
@@ -844,9 +1021,9 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             serde_json::from_value(response["routes"].clone()).map_err(|_| invalid())?;
         for offered in &offered {
             offered.validate().map_err(|_| invalid())?;
-            if let Some(account) = account
-                .as_ref()
-                .filter(|account| account.route.route_id == offered.route_id)
+            if let Some(account) = accounts
+                .iter()
+                .find(|account| account.route.route_id == offered.route_id)
             {
                 if !journal.available.iter().any(|saved| {
                     saved.peer == route.peer
@@ -917,9 +1094,9 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             .filter(|saved| {
                 saved.peer == route.peer
                     && saved.recipient_fingerprint == recipient
-                    && account
-                        .as_ref()
-                        .is_some_and(|account| account.scope == saved.issuer_scope)
+                    && accounts
+                        .iter()
+                        .any(|account| account.scope == saved.issuer_scope)
                     && offered
                         .iter()
                         .any(|route| route.route_id == saved.route.route_id)
@@ -972,11 +1149,15 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
 }
 
 struct NativePort {
+    authorities: Vec<Authority>,
     control: std::sync::Weak<Control>,
     owner: Option<crate::mesh::LibraryAuthorizer>,
     cursor: usize,
 }
 impl Port for NativePort {
+    fn retain_authorities(&mut self, authorities: &[Authority]) {
+        self.authorities = authorities.to_vec();
+    }
     fn peer_current(&self, peer: Peer) -> bool {
         self.control
             .upgrade()
@@ -1014,12 +1195,43 @@ impl Port for NativePort {
     }
     fn call(&mut self, operation: &str, mut fields: Value, scope: Option<&str>) -> Result<Value> {
         if let Some(scope) = scope {
-            let owner = self
-                .owner
-                .as_ref()
-                .filter(|owner| owner.scope() == scope)
-                .ok_or("The approving library account changed.")?;
-            return owner.call(operation, fields);
+            if let Some(owner) = self.owner.as_ref().filter(|owner| owner.scope() == scope) {
+                if let Ok(result) = owner.call(operation, fields.clone()) {
+                    return Ok(result);
+                }
+                // Do not turn a failed request into another account. The exact
+                // persisted operation below has the same session and key.
+            }
+            let original = self
+                .authorities
+                .iter()
+                .find(|a| a.scope == scope)
+                .ok_or("The original library authorization is unavailable.")?;
+            if operation == "meshLibraryVerify" {
+                let configured = json!({"mesh":original.credential,"relayAllowlist":crate::desktop_device_links::account_policy()?});
+                let wire = mesh_connect::account::SessionConnection::new(&configured)?;
+                let base = crate::protocol::server(
+                    original.credential["apiOrigin"]
+                        .as_str()
+                        .ok_or_else(invalid)?,
+                )?;
+                return wire.request(
+                    "GET",
+                    &crate::protocol::api_url(
+                        &base,
+                        &format!("Users/{}/Views", original.route.user_id),
+                        &[],
+                    )?,
+                    None,
+                );
+            }
+            if !matches!(
+                operation,
+                "meshDeviceAccessApprove" | "meshDeviceAccessWithdraw"
+            ) {
+                return Err("Unsupported saved library authority action.".into());
+            }
+            fields["mesh"] = original.credential.clone();
         }
         fields["operation"] = json!(operation);
         fields["relayAllowlist"] = json!(crate::desktop_device_links::account_policy()?);
@@ -1089,6 +1301,7 @@ impl Manager {
             .spawn(move || {
                 let mut store = Vault::open_library_links()?;
                 let mut port = NativePort {
+                    authorities: vec![],
                     control: Arc::downgrade(&shared),
                     owner: None,
                     cursor: 0,
@@ -1108,7 +1321,14 @@ impl Manager {
                             &request.action,
                             LocalAction::RemoveSession { retired: false, .. }
                         );
+                        let cancelling = match &request.action {
+                            LocalAction::CancelScope { scope } => Some(scope.clone()),
+                            _ => None,
+                        };
                         let result = local(&mut store, request.action).and_then(|changed| {
+                            if let Some(scope) = cancelling {
+                                withdraw_scope(&mut store, &mut port, &scope)?;
+                            }
                             if removing && changed {
                                 let mut journal = saved(&store)?;
                                 finish_removals(&mut store, &mut port, &mut journal)?;
@@ -1232,19 +1452,27 @@ impl Manager {
         operation: [u8; 16],
         owner: Option<crate::mesh::LibraryAuthorizer>,
     ) -> Result<()> {
-        let consent = owner
-            .map(|owner| Ok::<_, String>((owner.scope(), owner.route()?)))
+        let primary = owner
+            .map(|owner| {
+                Ok::<_, String>(Authority {
+                    scope: owner.scope(),
+                    route: owner.route()?,
+                    credential: owner.credential()?,
+                })
+            })
             .transpose()?;
+        let source_ids = status().libraries.into_iter().map(|(id, _)| id).collect();
         let installation = mesh_connect::native::DeviceIdentity::from_seed(profile.seed)
             .map_err(|_| invalid())?
             .listener_endpoint_id()
             .map_err(|_| invalid())?;
         self.submit(
             profile,
-            LocalAction::Capture {
+            LocalAction::CaptureMany {
                 operation: crate::library_handoff::operation(operation),
                 installation,
-                consent,
+                primary,
+                source_ids,
             },
         )
         .await?;
@@ -1409,21 +1637,21 @@ pub(crate) async fn open_source(route_id: Option<String>) -> Result<crate::proto
     .await
     .map_err(|_| "The library source worker stopped.".to_owned())?
 }
-pub(crate) fn remove_session(mesh: &Value) -> Result<bool> {
-    session_action(mesh, false)
+pub(crate) fn remove_session(mesh: &Value, user: &str) -> Result<bool> {
+    session_action(mesh, user, false)
 }
-pub(crate) fn retire_session(mesh: &Value) -> Result<bool> {
+pub(crate) fn retire_session(mesh: &Value, user: &str) -> Result<bool> {
     if source_control().is_err() {
         return Ok(false);
     }
-    session_action(mesh, true)
+    session_action(mesh, user, true)
 }
-fn session_action(mesh: &Value, retired: bool) -> Result<bool> {
+fn session_action(mesh: &Value, user: &str, retired: bool) -> Result<bool> {
     let control = source_control()?;
     let session_id = mesh["sessionId"].as_str().ok_or_else(invalid)?.to_owned();
     let server: mesh_connect::ServerAddress =
         serde_json::from_value(mesh["serverAddress"].clone()).map_err(|_| invalid())?;
-    let user = mesh["userId"].as_str().ok_or_else(invalid)?.to_owned();
+    let user = user.to_owned();
     let (reply, receipt) = std::sync::mpsc::sync_channel(1);
     control
         .local
@@ -1442,4 +1670,26 @@ fn session_action(mesh: &Value, retired: bool) -> Result<bool> {
     receipt
         .recv_timeout(std::time::Duration::from_secs(45))
         .map_err(|_| "Library removal is saved and will finish automatically.".to_owned())?
+}
+
+pub(crate) fn finish_scope_withdrawals(scope: String) -> Result<()> {
+    let Ok(control) = source_control() else {
+        return Ok(());
+    };
+    let (reply, receipt) = std::sync::mpsc::sync_channel(1);
+    control
+        .local
+        .lock()
+        .map_err(|_| "The library cleanup queue stopped.")?
+        .push(LocalRequest {
+            action: LocalAction::CancelScope { scope },
+            reply,
+        });
+    control.wake.notify_all();
+    receipt
+        .recv_timeout(std::time::Duration::from_secs(90))
+        .map_err(|_| {
+            "Library removal is saved. Retry sign-out when cleanup finishes.".to_owned()
+        })??;
+    Ok(())
 }

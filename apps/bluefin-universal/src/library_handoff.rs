@@ -50,14 +50,21 @@ fn invalid() -> String {
 }
 impl Book {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.intents.len() > 64 {
+        if self.intents.len() > 512 {
             return Err(invalid());
         }
         let mut seen = std::collections::BTreeSet::new();
         for intent in &self.intents {
             if !valid_operation(&intent.operation)
                 || intent.installation == [0; 32]
-                || !seen.insert((&intent.operation, intent.installation))
+                || !seen.insert((
+                    &intent.operation,
+                    intent.installation,
+                    intent
+                        .consent
+                        .as_ref()
+                        .map(|consent| (&consent.scope, &consent.route.route_id)),
+                ))
                 || intent.peer.is_some_and(|peer| !valid_peer(peer))
             {
                 return Err(invalid());
@@ -91,6 +98,14 @@ impl Book {
         installation: [u8; 32],
         consent: Option<(String, LibraryRoute)>,
     ) -> Result<()> {
+        self.capture_many(operation, installation, consent.into_iter().collect())
+    }
+    pub(crate) fn capture_many(
+        &mut self,
+        operation: String,
+        installation: [u8; 32],
+        consents: Vec<(String, LibraryRoute)>,
+    ) -> Result<()> {
         if self
             .intents
             .iter()
@@ -98,39 +113,51 @@ impl Book {
         {
             return self.validate();
         }
-        // A new explicit pairing can retire only abandoned, unbound captures.
-        // A bound unfinished recipient keeps its original authority.
+        if consents.len() > 32 {
+            return Err("Too many libraries in one connection.".into());
+        }
         for intent in &mut self.intents {
             if intent.installation == installation && intent.peer.is_none() {
                 intent.cancelled = true;
             }
         }
-        if self.intents.len() >= 64 {
-            self.intents.retain(|intent| !intent.cancelled);
+        self.intents
+            .retain(|intent| !intent.cancelled || intent.peer.is_some());
+        let mut next = Vec::new();
+        let mut routes = std::collections::BTreeSet::new();
+        for (scope, route) in consents {
+            if !routes.insert(route.route_id.clone()) {
+                continue;
+            }
+            next.push(Intent {
+                operation: operation.clone(),
+                installation,
+                peer: None,
+                cancelled: false,
+                consent: Some(Consent {
+                    scope,
+                    route,
+                    recipient_fingerprint: None,
+                    completed_registration: None,
+                    available: false,
+                }),
+            });
         }
-        if self.intents.len() >= 64 {
-            return Err(
-                "Too many saved library-sharing requests. Remove an old connected device first."
-                    .into(),
-            );
+        if next.is_empty() {
+            next.push(Intent {
+                operation,
+                installation,
+                peer: None,
+                cancelled: false,
+                consent: None,
+            });
         }
-        let next = Intent {
-            operation,
-            installation,
-            peer: None,
-            cancelled: false,
-            consent: consent.map(|(scope, route)| Consent {
-                scope,
-                route,
-                recipient_fingerprint: None,
-                completed_registration: None,
-                available: false,
-            }),
-        };
-        let mut candidate = self.clone();
-        candidate.intents.push(next);
-        candidate.validate()?;
-        *self = candidate;
+        let original = self.intents.len();
+        self.intents.extend(next);
+        if let Err(error) = self.validate() {
+            self.intents.truncate(original);
+            return Err(error);
+        }
         Ok(())
     }
     pub(crate) fn bind(
@@ -142,15 +169,21 @@ impl Book {
         if !valid_peer(peer) {
             return Err(invalid());
         }
-        let intent = self
+        let mut matched = false;
+        for intent in self
             .intents
             .iter_mut()
-            .find(|intent| intent.operation == operation && intent.installation == installation)
-            .ok_or_else(invalid)?;
-        if intent.cancelled || intent.peer.is_some_and(|saved| saved != peer) {
+            .filter(|intent| intent.operation == operation && intent.installation == installation)
+        {
+            matched = true;
+            if intent.cancelled || intent.peer.is_some_and(|saved| saved != peer) {
+                return Err(invalid());
+            }
+            intent.peer = Some(peer);
+        }
+        if !matched {
             return Err(invalid());
         }
-        intent.peer = Some(peer);
         Ok(())
     }
     pub(crate) fn ready(
@@ -159,18 +192,21 @@ impl Book {
         installation: [u8; 32],
         peer: Peer,
     ) -> Result<bool> {
-        let intent = self
+        let values: Vec<_> = self
             .intents
             .iter()
-            .find(|intent| intent.operation == operation && intent.installation == installation)
-            .ok_or_else(invalid)?;
-        if intent.cancelled || intent.peer != Some(peer) {
-            return Ok(false);
+            .filter(|intent| intent.operation == operation && intent.installation == installation)
+            .collect();
+        if values.is_empty() {
+            return Err(invalid());
         }
-        Ok(intent
-            .consent
-            .as_ref()
-            .is_none_or(|consent| consent.available || consent.completed_registration.is_some()))
+        Ok(values.iter().all(|intent| {
+            intent.peer == Some(peer)
+                && !intent.cancelled
+                && (intent.consent.as_ref().is_none_or(|consent| {
+                    consent.available || consent.completed_registration.is_some()
+                }))
+        }))
     }
     pub(crate) fn offers(
         &self,
@@ -252,11 +288,19 @@ impl Book {
         installation: [u8; 32],
         fingerprint: &str,
         registration: Option<&str>,
+        route_id: &str,
     ) -> Result<()> {
         let intent = self
             .intents
             .iter_mut()
-            .find(|intent| intent.operation == operation && intent.installation == installation)
+            .find(|intent| {
+                intent.operation == operation
+                    && intent.installation == installation
+                    && intent
+                        .consent
+                        .as_ref()
+                        .is_some_and(|consent| consent.route.route_id == route_id)
+            })
             .ok_or_else(invalid)?;
         let consent = intent.consent.as_mut().ok_or_else(invalid)?;
         if intent.cancelled
@@ -276,6 +320,35 @@ impl Book {
             consent.available = true;
         }
         Ok(())
+    }
+    pub(crate) fn cancel_pending_scope(&mut self, scope: &str) {
+        for intent in &mut self.intents {
+            if intent.consent.as_ref().is_some_and(|consent| {
+                consent.scope == scope
+                    && !consent.available
+                    && consent.completed_registration.is_none()
+            }) {
+                intent.cancelled = true;
+            }
+        }
+    }
+    pub(crate) fn route_cancelled(
+        &self,
+        operation: &str,
+        installation: [u8; 32],
+        route: &str,
+    ) -> bool {
+        self.intents
+            .iter()
+            .find(|intent| {
+                intent.operation == operation
+                    && intent.installation == installation
+                    && intent
+                        .consent
+                        .as_ref()
+                        .is_some_and(|consent| consent.route.route_id == route)
+            })
+            .is_none_or(|intent| intent.cancelled)
     }
     pub(crate) fn reconcile_peers(&mut self, installation: [u8; 32], peers: &[Peer]) -> bool {
         let mut changed = false;
@@ -380,7 +453,13 @@ mod tests {
         let encoded = serde_json::to_vec(&book).unwrap();
         let mut restored: Book = serde_json::from_slice(&encoded).unwrap();
         restored
-            .complete(&op, [2; 32], &key, Some(&"17".repeat(32)))
+            .complete(
+                &op,
+                [2; 32],
+                &key,
+                Some(&"17".repeat(32)),
+                &route().route_id,
+            )
             .unwrap();
         assert!(restored.ready(&op, [2; 32], peer()).unwrap());
         assert!(
@@ -403,14 +482,74 @@ mod tests {
         book.capture(op.clone(), [2; 32], Some(("original".into(), route())))
             .unwrap();
         book.bind(&op, [2; 32], peer()).unwrap();
-        assert!(book.complete(&op, [2; 32], &key, None).is_err());
+        assert!(
+            book.complete(&op, [2; 32], &key, None, &route().route_id)
+                .is_err()
+        );
         book.authorize_notice([2; 32], peer(), &route(), "original", &key)
             .unwrap();
-        book.complete(&op, [2; 32], &key, None).unwrap();
+        book.complete(&op, [2; 32], &key, None, &route().route_id)
+            .unwrap();
         assert!(book.ready(&op, [2; 32], peer()).unwrap());
         book.remove_peer(peer());
         assert!(!book.ready(&op, [2; 32], peer()).unwrap());
         assert!(!book.pending());
+    }
+    #[test]
+    fn library_handoff_waits_for_every_original_library_and_never_adds_later_sources() {
+        let mut book = Book::default();
+        let operation = operation([41; 16]);
+        let installation = [42; 32];
+        let first = route();
+        let second = LibraryRoute::new(
+            first.server_address.clone(),
+            "another-account".into(),
+            "Second library".into(),
+        )
+        .unwrap();
+        book.capture_many(
+            operation.clone(),
+            installation,
+            vec![
+                ("first".into(), first.clone()),
+                ("second".into(), second.clone()),
+            ],
+        )
+        .unwrap();
+        book.bind(&operation, installation, peer()).unwrap();
+        let key = "43".repeat(32);
+        book.authorize_notice(installation, peer(), &first, "first", &key)
+            .unwrap();
+        book.complete(
+            &operation,
+            installation,
+            &key,
+            Some(&"44".repeat(32)),
+            &first.route_id,
+        )
+        .unwrap();
+        assert!(!book.ready(&operation, installation, peer()).unwrap());
+        let stored = serde_json::to_vec(&book).unwrap();
+        let mut restored: Book = serde_json::from_slice(&stored).unwrap();
+        restored
+            .capture_many(
+                operation.clone(),
+                installation,
+                vec![("later".into(), first.clone())],
+            )
+            .unwrap();
+        assert!(
+            restored
+                .offers(installation, &[peer()], Some("later"))
+                .is_empty()
+        );
+        restored
+            .authorize_notice(installation, peer(), &second, "second", &key)
+            .unwrap();
+        restored
+            .complete(&operation, installation, &key, None, &second.route_id)
+            .unwrap();
+        assert!(restored.ready(&operation, installation, peer()).unwrap());
     }
 }
 
