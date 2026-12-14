@@ -114,7 +114,6 @@ struct ResourceClose {
     wake: Condvar,
 }
 impl ResourceClose {
-    #[cfg(any(test, all(target_os = "linux", feature = "vega-device-links")))]
     fn wait(&self) -> Result<()> {
         let mut result = self
             .result
