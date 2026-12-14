@@ -46,6 +46,13 @@ function create({get,user,current}){
   if(value.Items.some(row=>exclude&&identity(row.Id)===identity(exclude)||franchise&&provider(row,'TmdbCollection')!==String(collectionId)))throw Error('The library did not apply the exact film-series relationship.');
   return value;
  }
+ async function owned(movieId,start=0,limit=60){
+  if(!number.test(String(movieId)))throw Error('Invalid catalog movie identity.');
+  const query=paging(start,limit).concat([['IncludeItemTypes','Movie'],['Recursive',true],['CollapseBoxSetItems',false],['AnyProviderIdEquals','Tmdb.'+movieId]]);
+  const value=page(await read('Users/'+user+'/Items',query),'Movie',start,limit);
+  if(value.Items.some(row=>provider(row,'Tmdb')!==String(movieId)))throw Error('The library did not apply the exact movie identity.');
+  return value;
+ }
  async function franchise(movie){
   const row=await item(movie.Id);if(!row||row.Type!=='Movie')return null;
   const collection=provider(row,'TmdbCollection');if(collection)return reference({id:{kind:'tmdbCollection',value:Number(collection)},title:'Film series'});
@@ -66,7 +73,7 @@ function create({get,user,current}){
   return value;
  }
  async function all(fetch){let start=0,result=[],seen=new Set();for(;;){current();const value=await fetch(start,60);current();for(const row of value.Items){const key=identity(row.Id);if(seen.has(key))throw Error('The relationship changed while loading. Try again.');seen.add(key);result.push(row);}start+=value.Items.length;if(start>=value.TotalRecordCount)return result;if(!value.Items.length)throw Error('The relationship page did not advance.');}}
- return {series,seasons,episodes,collections,members,franchise,catalog,all};
+ return {series,seasons,episodes,collections,members,owned,franchise,catalog,all};
 }
 const api=Object.freeze({create,identity,reference});root.BluefinRelationships=api;
 if(typeof module!=='undefined'&&module.exports)module.exports=api;

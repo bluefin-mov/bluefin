@@ -59,3 +59,13 @@ test('malformed, truncated and repeating membership pages fail visibly',async()=
  const loader=create({user,current(){},get:async()=>({Items:[item(3,'BoxSet')],TotalRecordCount:2})});
  await assert.rejects(loader.all((start,size)=>loader.collections(id(2),start,size)),/changed while loading/);
 });
+test('exact owned-film lookup follows every page and rejects a same-title different provider',async()=>{
+ const rows=Array.from({length:121},(_,i)=>item(i+2,'Movie',{Name:'Same title',ProviderIds:{Tmdb:'11'}}));
+ const starts=[];const loader=create({user,current(){},get:async(path,q)=>{
+  assert.equal(path,'Users/'+user+'/Items');const fields=new Map(q);assert.equal(fields.get('AnyProviderIdEquals'),'Tmdb.11');
+  const start=fields.get('StartIndex'),size=fields.get('Limit');starts.push(start);return {Items:rows.slice(start,start+size),TotalRecordCount:rows.length};
+ }});
+ assert.equal((await loader.all((start,size)=>loader.owned(11,start,size))).length,121);assert.deepEqual(starts,[0,60,120]);
+ const wrong=create({user,current(){},get:async()=>page([item(3,'Movie',{Name:'Same title',ProviderIds:{Tmdb:'12'}})])});
+ await assert.rejects(wrong.owned(11),/exact movie identity/);
+});

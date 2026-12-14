@@ -13,7 +13,7 @@ function fixture(t){
  fs.copyFileSync(path.join(__dirname,'../assets/bluefin-app-512.png'),path.join(app,'assets/bluefin-app-512.png'));
  for(const logo of connectLogos)fs.copyFileSync(path.join(__dirname,'../assets',logo),path.join(app,'assets',logo));
  fs.mkdirSync(path.join(app,'vendor'),{recursive:true});fs.mkdirSync(path.join(engine,'snippets/bridge'),{recursive:true});
- fs.writeFileSync(path.join(app,'index.html'),installMetadata+'<link href="./bluefin.css"><link href="./music-services.css"><link href="./music-library.css"><script src="./bootstrap.js"></script><script src="./apple-music.js"></script><script src="./music-services.js"></script><script src="./music-library.js"></script><script src="./free-libraries.js"></script><script src="./device-links-view.js"></script><script src="./public-youtube.js"></script><script src="./sports-discovery.js"></script><script src="./native-view.js"></script>');
+ fs.writeFileSync(path.join(app,'index.html'),installMetadata+'<link href="./bluefin.css"><link href="./music-services.css"><link href="./music-library.css"><script src="./bootstrap.js"></script><script src="./apple-music.js"></script><script src="./music-services.js"></script><script src="./music-library.js"></script><script src="./free-libraries.js"></script><script src="./device-links-view.js"></script><script src="./public-youtube.js"></script><script src="./sports-discovery.js"></script><script src="./media-relationships.js"></script><script src="./native-view.js"></script>');
  fs.writeFileSync(path.join(app,'install.html'),installMetadata+'<meta name="referrer" content="no-referrer"><link href="./bluefin.css"><!-- Bluefin installation channels --><a href="./">Continue in the browser</a>');
  fs.writeFileSync(path.join(app,'install-channels.json'),'{}');
  fs.writeFileSync(path.join(app,'bluefin.css'),'body{color:#006e91}');
@@ -26,6 +26,7 @@ function fixture(t){
  fs.writeFileSync(path.join(app,'device-links-view.js'),"globalThis.BluefinDeviceLinks={};");
  fs.writeFileSync(path.join(app,'public-youtube.js'),"globalThis.BluefinPublicYouTube={};");
  fs.writeFileSync(path.join(app,'sports-discovery.js'),"globalThis.BluefinSportsDiscovery={};");
+ fs.writeFileSync(path.join(app,'media-relationships.js'),"globalThis.BluefinRelationships={};");
  fs.writeFileSync(path.join(app,'free-libraries.js'),"globalThis.BluefinFreeLibraries={};");
  fs.writeFileSync(path.join(app,'music-library.css'),".unified-music-panel{color:inherit}");
  fs.writeFileSync(path.join(app,'music-services.css'),'.music-services-panel{color:inherit}');
@@ -54,6 +55,7 @@ test('packaging pins the complete engine and every worker consumer while retaini
  const f=fixture(t),manifest=packageWeb(f.engine,f.output,f.source);
  const index=fs.readFileSync(path.join(f.output,'index.html'),'utf8');
  assert.match(index,/apple-music-[a-f0-9]{64}\.js/);
+ assert.match(index,/media-relationships-[a-f0-9]{64}\.js/);
  assert(!index.includes('<base'));assert(!index.includes('./native-view.js'));assert.match(index,/native-view-[a-f0-9]{64}\.js/);
  const bootstrap=manifest.assets.find(file=>/^bootstrap-/.test(file.path));
  const boot=fs.readFileSync(path.join(f.output,bootstrap.path),'utf8');

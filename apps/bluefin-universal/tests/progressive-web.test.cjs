@@ -118,6 +118,7 @@ function setup({legacyFixture=false,storage,animations,unifiedMusic=false,meshFa
  Object.defineProperty(context,'sessionStorage',{get(){throw Error('Default view touched sessionStorage');}});
  vm.runInContext(source('local-music.js'),context);
  vm.runInContext(source('browse-window.js'),context);
+ vm.runInContext(source('media-relationships.js'),context);
  vm.runInContext(source('free-libraries.js'),context);
  vm.runInContext(source('device-links-view.js'),context);
  vm.runInContext(source('public-youtube.js'),context);
