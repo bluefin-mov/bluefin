@@ -4,6 +4,29 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const SERVICE: &str = "bluefin/device-link/2";
+/// A confirmed reservation can deliver its exact receipt after the displayed
+/// invitation expires. This never permits a new peer or a new confirmation.
+pub const DELIVERY_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+
+pub fn validate_claim_window(
+    invitation: &crate::ConnectInvite,
+    action: ClaimAction,
+    now_unix_ms: u64,
+) -> Result<()> {
+    invitation.validate()?;
+    invitation.require_service(SERVICE)?;
+    let deadline = match action {
+        ClaimAction::Prepare => invitation.expires_at_unix_ms,
+        ClaimAction::Confirm | ClaimAction::Acknowledge => invitation
+            .expires_at_unix_ms
+            .checked_add(DELIVERY_RETENTION_MS)
+            .ok_or(Error::Expired)?,
+    };
+    if now_unix_ms >= deadline {
+        return Err(Error::Expired);
+    }
+    Ok(())
+}
 pub(crate) const MAX_CONNECTIONS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -87,26 +110,47 @@ impl IssuerSnapshot {
     pub fn validate(&self) -> Result<()> {
         self.invitation.validate()?;
         self.invitation.require_service(SERVICE)?;
-        if self.version != 1 || self.revision == 0 || self.revision == u64::MAX
+        if self.version != 1
+            || self.revision == 0
+            || self.revision == u64::MAX
             || self.invitation.authority_id != self.invitation.endpoint_id
             || self.invitation.account_hint.is_some()
             || self.invitation.intent != crate::InviteIntent::Login
-        { return Err(Error::InvalidFields); }
+        {
+            return Err(Error::InvalidFields);
+        }
         let reservation = match self.enrollment {
-            Enrollment::Prepared(value) | Enrollment::Confirmed(value) | Enrollment::SealedPeer(value,_) => Some(value),
+            Enrollment::Prepared(value)
+            | Enrollment::Confirmed(value)
+            | Enrollment::SealedPeer(value, _) => Some(value),
             Enrollment::Open | Enrollment::Sealed => None,
         };
-        if reservation.is_some_and(|value| value.request_id == [0;16]
-            || value.peer.endpoint_id == [0;32] || value.peer.certificate_sha256 == [0;32]
-            || value.peer.endpoint_id == self.invitation.endpoint_id)
-        {return Err(Error::InvalidFields);}
+        if reservation.is_some_and(|value| {
+            value.request_id == [0; 16]
+                || value.peer.endpoint_id == [0; 32]
+                || value.peer.certificate_sha256 == [0; 32]
+                || value.peer.endpoint_id == self.invitation.endpoint_id
+        }) {
+            return Err(Error::InvalidFields);
+        }
         if let Some(address) = &self.peer_address {
             address.validate()?;
-            let peer = self.enrollment.status(false).peer.ok_or(Error::InvalidFields)?;
-            if address.service != SERVICE || address.endpoint_id != peer.endpoint_id
-                || address.server_certificate_sha256 != peer.certificate_sha256 {return Err(Error::InvalidFields);}
+            let peer = self
+                .enrollment
+                .status(false)
+                .peer
+                .ok_or(Error::InvalidFields)?;
+            if address.service != SERVICE
+                || address.endpoint_id != peer.endpoint_id
+                || address.server_certificate_sha256 != peer.certificate_sha256
+            {
+                return Err(Error::InvalidFields);
+            }
         }
-        if self.bind_address.is_some_and(|address| address.port() == 0 || address.ip().is_multicast()) {
+        if self
+            .bind_address
+            .is_some_and(|address| address.port() == 0 || address.ip().is_multicast())
+        {
             return Err(Error::InvalidFields);
         }
         Ok(())
@@ -114,7 +158,15 @@ impl IssuerSnapshot {
     /// Local reconciliation remains available after the invitation's deadline.
     pub fn status(&self, now_unix_ms: u64) -> Result<IssueStatus> {
         self.validate()?;
-        Ok(self.enrollment.status(now_unix_ms >= self.invitation.expires_at_unix_ms))
+        let deadline = if self.enrollment.has_confirmed() {
+            self.invitation
+                .expires_at_unix_ms
+                .checked_add(DELIVERY_RETENTION_MS)
+                .ok_or(Error::Expired)?
+        } else {
+            self.invitation.expires_at_unix_ms
+        };
+        Ok(self.enrollment.status(now_unix_ms >= deadline))
     }
 }
 
@@ -135,16 +187,34 @@ pub struct IssueStatus {
 }
 
 impl Enrollment {
+    pub(crate) fn has_confirmed(self) -> bool {
+        matches!(self, Self::Confirmed(_) | Self::SealedPeer(..))
+    }
+    pub(crate) fn claim_at(
+        &mut self,
+        reservation: Reservation,
+        action: ClaimAction,
+        invitation_expired: bool,
+        delivery_expired: bool,
+    ) -> Result<ClaimState> {
+        if delivery_expired
+            || invitation_expired
+                && (!self.has_confirmed() || matches!(action, ClaimAction::Prepare))
+        {
+            return Err(Error::Expired);
+        }
+        self.claim(reservation, action)
+    }
     pub(crate) fn status(self, expired: bool) -> IssueStatus {
         let (state, peer, replaceable) = match self {
             Self::Open | Self::Prepared(_) if expired => (IssueState::Expired, None, true),
             Self::Open | Self::Prepared(_) => (IssueState::Issued, None, false),
-            Self::Confirmed(claim) => (IssueState::Used, Some(claim.peer), false),
+            Self::Confirmed(claim) => (IssueState::Used, Some(claim.peer), expired),
             Self::Sealed => (IssueState::Retired, None, true),
             Self::SealedPeer(claim, delivery) => (
                 IssueState::Used,
                 Some(claim.peer),
-                delivery == Delivery::Delivered || expired && delivery == Delivery::AwaitingReceipt,
+                delivery == Delivery::Delivered || expired,
             ),
         };
         IssueStatus {
@@ -351,5 +421,64 @@ mod tests {
             state: ClaimState::Pending,
         };
         assert_eq!(serde_json::to_value(receipt).unwrap()["state"], "pending");
+    }
+    #[test]
+    fn expired_invitation_cannot_create_or_confirm_a_new_reservation() {
+        let claim = reservation();
+        let mut open = Enrollment::Open;
+        assert!(matches!(
+            open.claim_at(claim, ClaimAction::Prepare, true, false),
+            Err(Error::Expired)
+        ));
+        let mut prepared = Enrollment::Prepared(claim);
+        assert!(matches!(
+            prepared.claim_at(claim, ClaimAction::Confirm, true, false),
+            Err(Error::Expired)
+        ));
+        assert!(matches!(
+            prepared.claim_at(claim, ClaimAction::Acknowledge, true, false),
+            Err(Error::Expired)
+        ));
+    }
+    #[test]
+    fn confirmed_delivery_after_invitation_expiry_requires_the_exact_peer_and_request() {
+        let claim = reservation();
+        let mut saved = Enrollment::Confirmed(claim);
+        assert_eq!(
+            saved
+                .claim_at(claim, ClaimAction::Confirm, true, false)
+                .unwrap(),
+            ClaimState::Pending
+        );
+        saved.seal(None).unwrap();
+        saved.seal(Some(claim.peer)).unwrap();
+        let mut different = claim;
+        different.request_id[0] ^= 1;
+        assert!(
+            saved
+                .claim_at(different, ClaimAction::Confirm, true, false)
+                .is_err()
+        );
+        different = claim;
+        different.peer.certificate_sha256[0] ^= 1;
+        assert!(
+            saved
+                .claim_at(different, ClaimAction::Acknowledge, true, false)
+                .is_err()
+        );
+        assert_eq!(
+            saved
+                .claim_at(claim, ClaimAction::Acknowledge, true, false)
+                .unwrap(),
+            ClaimState::Confirmed
+        );
+        assert!(matches!(
+            saved.claim_at(claim, ClaimAction::Acknowledge, true, true),
+            Err(Error::Expired)
+        ));
+        assert!(matches!(
+            saved.claim_at(claim, ClaimAction::Prepare, true, false),
+            Err(Error::Expired)
+        ));
     }
 }
