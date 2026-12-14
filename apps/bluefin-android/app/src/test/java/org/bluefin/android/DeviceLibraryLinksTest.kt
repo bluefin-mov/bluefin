@@ -32,7 +32,8 @@ class DeviceLibraryLinksTest {
         var accepted = false
         val operations = mutableListOf<String>()
         var exchange: suspend (String, JSONObject, Account?) -> JSONObject = { operation, _, _ -> error("Unexpected $operation") }
-        override suspend fun pairing() = DeviceLibraryPairing(seed, listOf(peer), emptyList())
+        var pairingValue = DeviceLibraryPairing(seed, listOf(peer), emptyList())
+        override suspend fun pairing() = pairingValue
         override suspend fun seed() = seed
         override fun account() = current
         override fun available() = true
@@ -46,6 +47,9 @@ class DeviceLibraryLinksTest {
             }
         }
         override suspend fun accept(session: JSONObject) { accepted = true }
+    }
+    private fun handoffConsent(): DeviceLibraryHandoffs = DeviceLibraryHandoffs(Store()).also {
+        it.begin("20".repeat(16), owner.scope); it.peerSaved("20".repeat(16), peer)
     }
     private fun journal(receiver: Boolean = true, registered: Boolean = true): JSONObject {
         val receivers = JSONArray()
@@ -119,7 +123,7 @@ class DeviceLibraryLinksTest {
                 else -> error("Unexpected $operation")
             }
         }
-        DeviceLibraryLinks(store, port).advance()
+        DeviceLibraryLinks(store, port, handoffs = handoffConsent()).advance()
         assertFalse(port.operations.contains("meshDeviceAccessApprove"))
         assertEquals(0, store.journal().getJSONArray("approvals").length())
     }
@@ -137,7 +141,7 @@ class DeviceLibraryLinksTest {
                 else -> error("Unexpected $operation")
             }
         }
-        assertTrue(runCatching { DeviceLibraryLinks(store, port).advance() }.isFailure)
+        assertTrue(runCatching { DeviceLibraryLinks(store, port, handoffs = handoffConsent()).advance() }.isFailure)
         assertFalse(port.operations.contains("meshDeviceAccessApprove"))
         assertFalse(port.operations.contains("meshLibraryLinkAcknowledge"))
     }
@@ -227,6 +231,162 @@ class DeviceLibraryLinksTest {
         }
         DeviceLibraryLinks(store, port, automaticRecovery = false).advance()
         assertEquals("connected", store.journal().getJSONArray("lookups").getJSONObject(0).getString("state"))
+    }
+
+
+    @Test fun expiredPendingRegistrationRenewsWithoutPairingAgain() = runBlocking {
+        val store = Store().apply { record = MeshRecord(1, this@DeviceLibraryLinksTest.journal().toString(), null) }
+        val port = Port()
+        val requests = ArrayDeque(listOf("10".repeat(32), "11".repeat(32)))
+        port.exchange = { operation, _, _ ->
+            when (operation) {
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+                "meshDeviceAccessResolve" -> JSONObject().put("kind", "expired").put("requestId", request)
+                    .put("registrationId", registration)
+                "meshRequestIdCreate" -> JSONObject().put("requestId", requests.removeFirst())
+                "meshLibraryLinkExchange" -> JSONObject().put("routes", JSONArray()).put("acknowledged", JSONArray())
+                else -> error("Unexpected $operation")
+            }
+        }
+        DeviceLibraryLinks(store, port, automaticRecovery = false).advance()
+        val renewed = store.journal().getJSONArray("receivers").getJSONObject(0)
+        assertEquals("registering", renewed.getString("state"))
+        assertEquals("10".repeat(32), renewed.getString("requestId"))
+        assertEquals("11".repeat(32), renewed.getString("revokeRequestId"))
+        assertTrue(renewed.isNull("registrationId"))
+        assertEquals(peer, DeviceLinkPeer.parse(renewed.getJSONObject("peer")))
+    }
+
+    @Test fun anExistingPeerCannotBorrowWhicheverAccountIsCurrent() = runBlocking {
+        val store = Store().apply { record = MeshRecord(1, journal(receiver = false).toString(), null) }
+        val port = Port().apply { current = owner }
+        val notice = JSONObject().put("peer", peer.json()).put("route", route).put("requestId", request)
+            .put("registrationId", registration).put("recipientFingerprint", "08".repeat(32))
+        port.exchange = { operation, _, _ ->
+            when (operation) {
+                "meshLibraryLinkRoute" -> route
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray().put(notice))
+                "meshRequestIdCreate" -> JSONObject().put("requestId", "09".repeat(32))
+                "meshDeviceAccessApprove", "meshLibraryLinkAcknowledge" -> JSONObject().put("approved", true)
+                "meshLibraryLinkExchange" -> JSONObject().put("routes", JSONArray()).put("acknowledged", JSONArray())
+                else -> error("Unexpected $operation")
+            }
+        }
+        DeviceLibraryLinks(store, port, automaticRecovery = false).advance()
+        assertFalse("Automatic sharing requires the pairing's durable account consent", port.operations.contains("meshDeviceAccessApprove"))
+    }
+
+    @Test fun freshPublisherPersistsAndReplaysItsOwnIdentityWithoutAnAccount() = runBlocking {
+        val store = Store()
+        val port = Port()
+        val invitation = DeviceLinkInvite("MC1-SYNTHETIC-PUBLISH", "bluefin://connect/MC1-SYNTHETIC-PUBLISH",
+            "23".repeat(32), 9_999_999)
+        port.pairingValue = DeviceLibraryPairing(seed, emptyList(), emptyList(), invitation)
+        port.configuredDirectory = JSONObject().put("service", "bluefin/connect/1")
+            .put("endpoint_id", JSONArray(List(32) { 24 })).put("server_certificate_sha256", JSONArray(List(32) { 25 }))
+        val publications = mutableListOf<String>()
+        port.exchange = { operation, fields, owner ->
+            when (operation) {
+                "meshRequestIdCreate" -> JSONObject().put("requestId", "26".repeat(32))
+                "meshConnectOfferPublish" -> {
+                    assertNull(owner)
+                    val saved = store.journal().getJSONArray("offers").getJSONObject(0)
+                    assertEquals(saved.getString("publisherSeed"), fields.getString("deviceSeed"))
+                    assertEquals(saved.getString("requestId"), fields.getString("requestId"))
+                    assertEquals(invitation.code, fields.getString("invitation"))
+                    publications += fields.toString()
+                    if (publications.size == 1) error("Publication reply lost")
+                    JSONObject().put("requestId", fields.getString("requestId"))
+                        .put("shortCode", "ABCD-EFGH").put("offerId", "27".repeat(32))
+                }
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+                else -> error("Fresh publication cannot borrow an account: $operation")
+            }
+        }
+        assertTrue(runCatching { DeviceLibraryLinks(store, port, automaticRecovery = false).advance() }.isFailure)
+        val recovered = DeviceLibraryLinks(store, port, automaticRecovery = false)
+        recovered.advance()
+        assertEquals(2, publications.size)
+        assertEquals(publications[0], publications[1])
+        assertEquals(invitation.handle to "ABCD-EFGH", recovered.offerCode.value)
+        assertFalse(port.operations.contains("meshDeviceAccessApprove"))
+    }
+    @Test fun alreadyAvailableLibraryIsVerifiedAndDurableBeforePeerReceipt() = runBlocking {
+        val store = Store(); val port = Port().apply { current = owner }
+        var verifies = 0; var sent = 0
+        port.exchange = { operation, fields, captured ->
+            when (operation) {
+                "meshLibraryLinkRoute" -> route
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+                "libraries" -> { assertEquals(owner, captured); verifies++; JSONObject().put("Items", JSONArray()) }
+                "meshLibraryLinkExchange" -> {
+                    if (fields.getJSONArray("availableRoutes").length() > 0) {
+                        val durable = store.journal().getJSONArray("available").getJSONObject(0)
+                        assertEquals(owner.scope, durable.getString("ownerScope"))
+                        assertEquals(1, verifies)
+                        sent++
+                        if (sent == 1) error("Lost availability reply")
+                    }
+                    JSONObject().put("routes", JSONArray().put(route))
+                }
+                else -> error("Unexpected $operation")
+            }
+        }
+        DeviceLibraryLinks(store, port).advance()
+        assertFalse(store.journal().getJSONArray("available").getJSONObject(0).getBoolean("sent"))
+        DeviceLibraryLinks(store, port).advance()
+        DeviceLibraryLinks(store, port).advance()
+        assertEquals(2, sent)
+        assertEquals(1, verifies)
+        assertTrue(store.journal().getJSONArray("available").getJSONObject(0).getBoolean("sent"))
+        assertFalse(port.operations.contains("meshDeviceAccessRegister"))
+    }
+
+    @Test fun failedOrChangedAccountVerificationCannotPublishAvailability() = runBlocking {
+        for (changeAccount in listOf(false, true)) {
+            val store = Store(); val port = Port().apply { current = owner }
+            port.exchange = { operation, fields, _ ->
+                when (operation) {
+                    "meshLibraryLinkRoute" -> route
+                    "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+                    "meshLibraryLinkExchange" -> {
+                        assertEquals(0, fields.getJSONArray("availableRoutes").length())
+                        JSONObject().put("routes", JSONArray().put(route))
+                    }
+                    "libraries" -> {
+                        if (!changeAccount) error("Authorization removed")
+                        port.current = owner.copy(userId = "other")
+                        JSONObject().put("Items", JSONArray())
+                    }
+                    else -> error("Unexpected $operation")
+                }
+            }
+            runCatching { DeviceLibraryLinks(store, port).advance() }
+            assertNull(store.record.journal?.let(::JSONObject)?.optJSONArray("available"))
+            assertFalse(port.operations.contains("meshDeviceAccessRegister"))
+        }
+    }
+
+    @Test fun availableReceiptCompletesOriginalIntentBeforeAcknowledgement() = runBlocking {
+        val store = Store(); val port = Port().apply { current = owner }; val consent = handoffConsent()
+        val notice = JSONObject().put("peer", peer.json()).put("route", route).put("recipientFingerprint", "08".repeat(32))
+        port.exchange = { operation, _, _ ->
+            when (operation) {
+                "meshLibraryLinkRoute" -> route
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray()).put("available", JSONArray().put(notice))
+                "meshLibraryLinkAcknowledgeAvailability" -> {
+                    assertFalse(consent.pending())
+                    assertFalse(consent.authorize(JSONObject(notice.toString()).put("registrationId", registration), owner.scope))
+                    JSONObject()
+                }
+                "meshLibraryLinkExchange" -> JSONObject().put("routes", JSONArray())
+                else -> error("Unexpected $operation")
+            }
+        }
+        DeviceLibraryLinks(store, port, handoffs = consent).advance()
+        assertFalse(consent.pending())
+        assertTrue(port.operations.contains("meshLibraryLinkAcknowledgeAvailability"))
+        assertFalse(port.operations.contains("meshDeviceAccessApprove"))
     }
 
 }

@@ -30,6 +30,9 @@ import XCTest
         var io = BluefinLibraryLinkIO()
         io.identity = { self.identity }
         io.isPeerSaved = { $0 == self.peer }
+        io.isLibraryPeerEligible = { $0 == self.peer }
+        var handoffs: [BluefinLibraryHandoffIntent] = []
+        io.handoffs = BluefinLibraryHandoffs(read: { handoffs }, write: { handoffs = $0 }, savedWork: {})
         io.canBegin = { true }
         io.directory = { nil }
         io.savedWork = {}
@@ -119,6 +122,8 @@ import XCTest
         var saved = BluefinLibraryJournal()
         var approvals = 0
         var io = isolatedIO()
+        try io.handoffs.begin(String(repeating: "d", count: 32), issuer: issuer)
+        try io.handoffs.peerSaved(peer, requestId: String(repeating: "d", count: 32))
         io.load = { saved }; io.save = { saved = $0 }
         io.call = { operation, _, _ in
             switch operation {
@@ -245,6 +250,183 @@ import XCTest
         try await BluefinLibraryLinks(io: io, automaticallyRecover: false)
             .advanceManualOnly(store: store, context: store.accountContext)
         XCTAssertEqual(saved.lookups?.first?.state, "connected")
+    }
+
+
+    func testExpiredPendingRequestRenewsItsDurableIDsWithoutAnotherPairing() async throws {
+        var saved = BluefinLibraryJournal(receivers: [receiver(registered: true)])
+        let store = LibraryStore(loadSession: { nil })
+        var io = isolatedIO()
+        io.load = { saved }; io.save = { saved = $0 }
+        var requests = [String(repeating: "d", count: 64), String(repeating: "e", count: 64)]
+        io.call = { operation, fields, _ in
+            switch operation {
+            case "meshLibraryLinkListen": return .object(["listening": .bool(true)])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([])])
+            case "meshDeviceAccessResolve":
+                return try MeshJSON.from(["kind": "expired", "requestId": fields["requestId"]!,
+                    "registrationId": fields["registrationId"]!])
+            case "meshRequestIdCreate": return .object(["requestId": .string(requests.removeFirst())])
+            case "meshLibraryLinkExchange": return .object(["routes": .array([]), "acknowledged": .array([])])
+            default: XCTFail("Unexpected " + operation); throw CancellationError()
+            }
+        }
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertEqual(saved.receivers.first?.state, "registering")
+        XCTAssertEqual(saved.receivers.first?.requestId, String(repeating: "d", count: 64))
+        XCTAssertEqual(saved.receivers.first?.revokeRequestId, String(repeating: "e", count: 64))
+        XCTAssertNil(saved.receivers.first?.registrationId)
+        XCTAssertEqual(saved.receivers.first?.peer, peer)
+    }
+
+    func testExistingPeerCannotBorrowTheCurrentAccountWithoutPairingConsent() async throws {
+        var saved = BluefinLibraryJournal()
+        let store = LibraryStore(loadSession: { nil })
+        var issuer = AccountSession(server: "https://library.example", token: "", userId: "account",
+            username: "Account", deviceId: "issuer", allowHttp: false)
+        issuer.meshSessionId = "unrelated-session"; store.session = issuer
+        let notice = BluefinLibraryNotice(peer: peer, route: route, requestId: String(repeating: "8", count: 64),
+            registrationId: String(repeating: "a", count: 64), recipientFingerprint: String(repeating: "b", count: 64))
+        var io = isolatedIO()
+        io.load = { saved }; io.save = { saved = $0 }
+        io.call = { operation, fields, _ in
+            switch operation {
+            case "meshLibraryLinkRoute": return try self.json(self.route)
+            case "meshLibraryLinkListen":
+                XCTAssertEqual((fields["offers"] as? [Any])?.count, 0)
+                return .object(["listening": .bool(true)])
+            case "meshLibraryLinkStatus": return .object(["notices": try self.json([notice])])
+            case "meshLibraryLinkExchange": return .object(["routes": .array([]), "acknowledged": .array([])])
+            default: XCTFail("A peer without saved consent cannot approve: " + operation); throw CancellationError()
+            }
+        }
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertTrue(saved.approvals.isEmpty)
+    }
+
+    func testDeniedGrantRemainsTerminalAndNeverRegistersAgain() async throws {
+        var item = receiver(registered: true); item.state = "denied"
+        var saved = BluefinLibraryJournal(receivers: [item])
+        let store = LibraryStore(loadSession: { nil })
+        var io = isolatedIO()
+        io.load = { saved }; io.save = { saved = $0 }
+        io.call = { operation, _, _ in
+            switch operation {
+            case "meshLibraryLinkListen": return .object(["listening": .bool(true)])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([])])
+            case "meshLibraryLinkExchange": return .object(["routes": .array([]), "acknowledged": .array([])])
+            default: XCTFail("Denied access cannot renew: " + operation); throw CancellationError()
+            }
+        }
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertEqual(saved.receivers.first?.state, "denied")
+        XCTAssertEqual(saved.receivers.first?.requestId, item.requestId)
+    }
+
+    func testFreshPublisherReplaysItsOwnKeyWithoutBorrowingAnAccount() async throws {
+        var saved = BluefinLibraryJournal()
+        let store = LibraryStore(loadSession: { nil })
+        let directory = MeshJSON.object(["service": .string("bluefin/connect/1"),
+            "endpoint_id": .array(Array(repeating: .integer(24), count: 32)),
+            "server_certificate_sha256": .array(Array(repeating: .integer(25), count: 32))])
+        let invite = MeshIssuedInvite(code: "MC1-SYNTHETIC-PUBLISH", link: "bluefin://connect/MC1-SYNTHETIC-PUBLISH",
+            expiresAtUnixMs: 9_999_999, intent: "deviceLink", singleUse: true, handle: String(repeating: "2", count: 64))
+        let pairing = BluefinLibraryPairingSnapshot(seed: String(repeating: "7", count: 64), peers: [], routes: [], invitation: invite)
+        var io = isolatedIO()
+        io.load = { saved }; io.save = { saved = $0 }; io.directory = { directory }
+        var publications: [MeshJSON] = []
+        io.call = { operation, fields, owner in
+            switch operation {
+            case "meshRequestIdCreate": return .object(["requestId": .string(String(repeating: "d", count: 64))])
+            case "meshConnectOfferPublish":
+                XCTAssertNil(owner)
+                XCTAssertEqual(saved.offers?.first?.publisherSeed, fields["deviceSeed"] as? String)
+                XCTAssertEqual(saved.offers?.first?.requestId, fields["requestId"] as? String)
+                XCTAssertEqual(fields["invitation"] as? String, invite.code)
+                publications.append(try MeshJSON.from(fields))
+                if publications.count == 1 { throw BluefinError.message("Publication reply lost") }
+                return .object(["requestId": .string(String(repeating: "d", count: 64)),
+                    "shortCode": .string("ABCD-EFGH"), "offerId": .string(String(repeating: "e", count: 64))])
+            case "meshLibraryLinkListen": return .object(["listening": .bool(true)])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([])])
+            default: XCTFail("Fresh publication cannot borrow an account: " + operation); throw CancellationError()
+            }
+        }
+        do {
+            try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: pairing, store: store, context: store.accountContext)
+            XCTFail("Lost publication reply must retain saved work")
+        } catch {}
+        let recovered = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        try await recovered.advance(pairing: pairing, store: store, context: store.accountContext)
+        XCTAssertEqual(publications.count, 2)
+        XCTAssertEqual(publications.first, publications.last)
+        XCTAssertEqual(recovered.pairingCode, "ABCD-EFGH")
+        XCTAssertTrue(saved.approvals.isEmpty)
+    }
+    func testExistingLibraryIsVerifiedAndPersistedBeforeAvailabilityReceipt() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        var owner = AccountSession(server: "https://library.example", token: "", userId: "account",
+            username: "Account", deviceId: "issuer", allowHttp: false)
+        owner.meshSessionId = "issuer-session"; store.session = owner
+        var saved = BluefinLibraryJournal(); var verifies = 0; var sent = 0
+        var io = isolatedIO(); io.load = { saved }; io.save = { saved = $0 }
+        io.call = { operation, fields, captured in
+            switch operation {
+            case "meshLibraryLinkRoute": return try self.json(self.route)
+            case "meshLibraryLinkListen": return .object([:])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([])])
+            case "libraries":
+                XCTAssertEqual(captured, owner); verifies += 1
+                return .object(["Items": .array([])])
+            case "meshLibraryLinkExchange":
+                if !(fields["availableRoutes"] as? [String] ?? []).isEmpty {
+                    XCTAssertEqual(saved.available?.first?.ownerSessionId, owner.meshSessionId)
+                    XCTAssertEqual(verifies, 1); sent += 1
+                    if sent == 1 { throw BluefinError.message("Lost availability reply") }
+                }
+                return .object(["routes": try self.json([self.route])])
+            default: XCTFail("Unexpected " + operation); throw CancellationError()
+            }
+        }
+        for _ in 0..<3 {
+            try await BluefinLibraryLinks(io: io, automaticallyRecover: false)
+                .advance(pairing: snapshot, store: store, context: store.accountContext)
+        }
+        XCTAssertEqual(verifies, 1); XCTAssertEqual(sent, 2)
+        XCTAssertEqual(saved.available?.first?.sent, true)
+        XCTAssertTrue(saved.receivers.isEmpty)
+    }
+
+    func testAvailabilityCompletesOnlyOriginalIntentBeforeAcknowledgement() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        var owner = AccountSession(server: "https://library.example", token: "", userId: "account",
+            username: "Account", deviceId: "issuer", allowHttp: false)
+        owner.meshSessionId = "issuer-session"; store.session = owner
+        var saved = BluefinLibraryJournal(); var acknowledged = false
+        var io = isolatedIO(); io.load = { saved }; io.save = { saved = $0 }
+        let handoffs = io.handoffs
+        let request = String(repeating: "d", count: 32)
+        try handoffs.begin(request, issuer: owner); try handoffs.peerSaved(peer, requestId: request)
+        let notice = BluefinLibraryAvailableNotice(peer: peer, route: route, recipientFingerprint: String(repeating: "b", count: 64))
+        io.call = { operation, _, _ in
+            switch operation {
+            case "meshLibraryLinkRoute": return try self.json(self.route)
+            case "meshLibraryLinkListen": return .object([:])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([]), "available": try self.json([notice])])
+            case "meshLibraryLinkAcknowledgeAvailability":
+                XCTAssertFalse(try handoffs.pending(requestId: request)); acknowledged = true
+                let registration = BluefinLibraryNotice(peer: self.peer, route: self.route,
+                    requestId: String(repeating: "8", count: 64), registrationId: String(repeating: "a", count: 64),
+                    recipientFingerprint: notice.recipientFingerprint)
+                XCTAssertFalse(try handoffs.authorize(registration, issuer: owner))
+                return .object([:])
+            case "meshLibraryLinkExchange": return .object(["routes": .array([])])
+            default: XCTFail("Unexpected " + operation); throw CancellationError()
+            }
+        }
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false)
+            .advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertTrue(acknowledged)
     }
 
 }

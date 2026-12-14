@@ -127,15 +127,17 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
         let mut response = claim_response(runtime.block_on(device_link::claim(
             &invite, &identity, policy, request_id, action,
         )))?;
-        // Only a completed exact-peer claim may contribute durable routes. The
-        // invitation itself never adds pairing, topic membership or file grants.
-        if response["state"] == "confirmed" {
+        // A completed claim may contribute a generic peer route. An authenticated
+        // Pending Confirm exposes a separate library-only route so the NAS grant can
+        // become durable before the issuer sends the final pairing receipt.
+        let library_pending = matches!(action, ClaimAction::Confirm) && response["state"] == "pending";
+        if response["state"] == "confirmed" || library_pending {
             let peer: Peer =
                 serde_json::from_value(response["peer"].clone()).map_err(|_| unavailable())?;
             let relays: Vec<String> =
                 serde_json::from_value(v["relayAllowlist"].clone()).map_err(|_| unavailable())?;
             if let Some(address) = confirmed_invitation_address(&invite, peer, &relays) {
-                response["peerAddress"] = json!(address);
+                response[if library_pending { "libraryPeerAddress" } else { "peerAddress" }] = json!(address);
             }
         }
         return Ok(response);
@@ -275,7 +277,7 @@ fn confirmed_invitation_address(
 
 // A failed network exchange does not establish that the remote listener is
 // absent. Preserve an adapter's uncertain receipt so the same request can retry.
-// Only local invitation expiry is a terminal claim result.
+// Only the shared action-specific retry window is a terminal claim expiry.
 fn claim_response(
     result: bluefin_mesh_connect::Result<(device_link::ClaimState, Peer)>,
 ) -> Result<Value> {

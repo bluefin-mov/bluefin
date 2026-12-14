@@ -24,7 +24,9 @@ internal fun normalizeLibraryShortCode(raw: String): String? {
 }
 
 internal data class DeviceLibraryPairing(val seed: String, val peers: List<DeviceLinkPeer>, val routes: List<DevicePeerRoute>,
-    val invitation: DeviceLinkInvite? = null)
+    val invitation: DeviceLinkInvite? = null, val provisionalLibraryPeer: DeviceLinkPeer? = null) {
+    val libraryPeers: List<DeviceLinkPeer> get() = (peers + listOfNotNull(provisionalLibraryPeer)).distinct()
+}
 internal data class DeviceLibraryProgress(val message: String = "", val shortCode: String? = null, val retrying: Boolean = false)
 
 /** Only protected owners supply keys or account authority to the shared protocol. */
@@ -37,7 +39,7 @@ internal interface DeviceLibraryPort {
     suspend fun call(operation: String, fields: JSONObject, owner: Account? = null): JSONObject
     suspend fun accept(session: JSONObject)
     fun directory(): JSONObject? = null
-    suspend fun receivePeer(code: String, expected: DeviceLinkPeer): Boolean = error("Peer connection is unavailable.")
+    suspend fun receivePeer(code: String, expected: DeviceLinkPeer, ownerScope: String?): Boolean = error("Peer connection is unavailable.")
 }
 
 /** One installation worker; screen disposal never cancels a saved NAS operation. */
@@ -47,7 +49,8 @@ internal class DeviceLibraryLinks(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val wait: suspend (Long) -> Unit = { delay(it) },
     private val savedWork: () -> Unit = {},
-    private val automaticRecovery: Boolean = true
+    private val automaticRecovery: Boolean = true,
+    private val handoffs: DeviceLibraryHandoffs? = null
 ) {
     private val mutex = Mutex()
     private var job: Job? = null
@@ -72,18 +75,22 @@ internal class DeviceLibraryLinks(
                     state.value = state.value.copy(message = "Connection saved. Bluefin will retry automatically.", retrying = true)
                     retry = minOf(retry + 1, delays.lastIndex)
                 }
-                wait(delays[retry].coerceAtLeast(5_000))
+                wait(delays[retry].coerceAtLeast(1_000))
             }
         }
     }
 
-    suspend fun hasPending(): Boolean = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            val saved = store.load().journal?.let(::JSONObject) ?: return@withContext false
-            entries(saved, "receivers").any { !terminal(it) } || entries(saved, "approvals").any { !it.getBoolean("approved") } ||
+    suspend fun hasPending(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val saved = store.load().journal?.let(::JSONObject)
+            (saved != null && (entries(saved, "receivers").any { !terminal(it) } ||
+                entries(saved, "approvals").any { !it.getBoolean("approved") && !it.optBoolean("superseded") } ||
                 entries(saved, "manual").any { !it.getBoolean("approved") } ||
-                entries(saved, "lookups").any { it.optString("state") !in setOf("connected", "not_found") }
-        }
+                entries(saved, "lookups").any { it.optString("state") !in setOf("connected", "not_found") } ||
+                entries(saved, "offers").any { it.isNull("shortCode") } ||
+                entries(saved, "available").any { !it.optBoolean("sent") })) || handoffs?.pending() == true
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { true } // Locked/corrupt protected storage is retryable, never "no work".
     }
 
     private fun save(journal: JSONObject) {
@@ -97,7 +104,7 @@ internal class DeviceLibraryLinks(
     }
     private suspend fun newRequest(): String = port.call("meshRequestIdCreate", JSONObject())
         .getString("requestId").also { require(deviceLinkHex(it) && it.any { c -> c != '0' }) }
-    private fun terminal(value: JSONObject) = value.optString("state") in setOf("connected", "expired", "denied")
+    private fun terminal(value: JSONObject) = value.optString("state") in setOf("connected", "denied")
     private fun sameAccount(owner: Account?) = port.available() && port.account() == owner
 
     suspend fun approveShortCode(raw: String) {
@@ -177,7 +184,7 @@ internal class DeviceLibraryLinks(
             if (!port.available() || port.account()?.scope != expectedScope) continue
             state.value = DeviceLibraryProgress("Connecting your devices…")
             val peer = DeviceLinkPeer.parse(lookup.getJSONObject("peer"))
-            if (peer in (port.pairing()?.peers ?: emptyList()) || port.receivePeer(lookup.getString("code"), peer)) {
+            if (peer in (port.pairing()?.peers ?: emptyList()) || port.receivePeer(lookup.getString("code"), peer, expectedScope)) {
                 lookup.put("state", "connected"); replace(journal, "lookups", index, lookup)
                 state.value = DeviceLibraryProgress("Devices linked. Connecting shared libraries…")
             }
@@ -192,28 +199,38 @@ internal class DeviceLibraryLinks(
     private suspend fun publishOffer(journal: JSONObject, pairing: DeviceLibraryPairing, owner: Account?, route: JSONObject?) {
         val invitation = pairing.invitation ?: run { manualOffer.value = null; return }
         val directory = port.directory() ?: return
-        if (owner == null || route == null || !sameServer(directory, route.getJSONObject("serverAddress"))) return
         val offers = journal.optJSONArray("offers") ?: JSONArray().also { journal.put("offers", it) }
-        var index = entries(journal, "offers").indexOfFirst { it.getString("handle") == invitation.handle && it.getString("issuerScope") == owner.scope }
+        var index = entries(journal, "offers").indexOfFirst { it.getString("handle") == invitation.handle && it.getString("code") == invitation.code }
         if (index < 0) {
             val request = newRequest()
-            if (!sameAccount(owner)) return
+            if (!port.available()) return
             while (offers.length() > 0) offers.remove(0)
             offers.put(JSONObject().put("handle", invitation.handle).put("code", invitation.code)
-                .put("requestId", request).put("issuerScope", owner.scope))
+                .put("requestId", request).put("issuerScope", JSONObject.NULL)
+                .put("publisherSeed", pairing.seed).put("serverAddress", JSONObject(directory.toString())))
             save(journal); index = offers.length() - 1
         }
         val offer = offers.getJSONObject(index)
         if (offer.isNull("shortCode")) {
-            val result = port.call("meshConnectOfferPublish", JSONObject().put("requestId", offer.getString("requestId"))
-                .put("invitation", offer.getString("code")), owner)
+            val result = if (!offer.isNull("publisherSeed")) {
+                check(offer.getString("publisherSeed") == pairing.seed) { "The saved code belongs to another device identity." }
+                port.call("meshConnectOfferPublish", JSONObject().put("deviceSeed", offer.getString("publisherSeed"))
+                    .put("directory", JSONObject().put("version", 1).put("serverAddress", offer.getJSONObject("serverAddress")))
+                    .put("requestId", offer.getString("requestId")).put("invitation", offer.getString("code")))
+            } else {
+                // Keep an older publication's original account authority on exact replay.
+                if (owner == null || route == null || owner.scope != offer.optString("issuerScope") ||
+                    !sameServer(directory, route.getJSONObject("serverAddress"))) return
+                port.call("meshConnectOfferPublish", JSONObject().put("requestId", offer.getString("requestId"))
+                    .put("invitation", offer.getString("code")), owner)
+            }
             check(result.getString("requestId") == offer.getString("requestId"))
             val code = checkNotNull(normalizeLibraryShortCode(result.getString("shortCode")))
             offer.put("shortCode", code.substring(0, 4) + "-" + code.substring(4))
                 .put("offerId", result.getString("offerId"))
             replace(journal, "offers", index, offer)
         }
-        if (sameAccount(owner) && port.pairing()?.invitation?.handle == invitation.handle)
+        if (port.available() && port.pairing()?.invitation?.handle == invitation.handle)
             manualOffer.value = invitation.handle to offer.getString("shortCode")
     }
 
@@ -240,6 +257,21 @@ internal class DeviceLibraryLinks(
         }
     }
 
+    private suspend fun renewPending(journal: JSONObject, index: Int, item: JSONObject, seed: String): Boolean {
+        val peer = DeviceLinkPeer.parse(item.getJSONObject("peer"))
+        if (!item.isNull("session") || item.getString("deviceSeed") != seed ||
+            !sameAccount(null) || peer !in (port.pairing()?.libraryPeers ?: emptyList()) || !port.canBegin()) return false
+        val request = newRequest()
+        val revoke = newRequest()
+        if (!sameAccount(null) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return false
+        check(request != item.getString("requestId") && revoke != item.getString("revokeRequestId") && request != revoke)
+        item.put("requestId", request).put("revokeRequestId", revoke).put("state", "registering")
+        for (field in listOf("registrationId", "shortCode", "expiresAtUnixMs", "session")) item.remove(field)
+        replace(journal, "receivers", index, item) // Fresh IDs are durable before registration can restart.
+        state.value = DeviceLibraryProgress("Connection saved. Renewing library access…")
+        return true
+    }
+
     /** A durable step is independently testable without a Compose presentation. */
     suspend fun advance(): Boolean = mutex.withLock {
         withContext(NonCancellable + Dispatchers.IO) {
@@ -251,40 +283,66 @@ internal class DeviceLibraryLinks(
             check(journal.getInt("version") == 1)
             advanceLookups(journal)
             advanceManual(journal)
-            val pairing = port.pairing() ?: return@withContext false
+            val pairing = port.pairing() ?: return@withContext handoffs?.pending() == true
             check(journal.getJSONArray("receivers").length() <= 64 && journal.getJSONArray("approvals").length() <= 256)
             val seed = port.seed()
             val owner = port.account()
-            val offered = JSONArray()
+            var route: JSONObject? = null
+            var offers = JSONArray()
             if (owner?.meshSessionId != null) {
-                offered.put(port.call("meshLibraryLinkRoute", JSONObject(), owner))
+                route = port.call("meshLibraryLinkRoute", JSONObject(), owner)
                 if (!sameAccount(owner)) return@withContext true
+                check(route.getString("userId") == owner.userId)
+                offers = handoffs?.offers(pairing.peers, owner.scope, route) ?: JSONArray()
             }
-            publishOffer(journal, pairing, owner, offered.optJSONObject(0))
+            publishOffer(journal, pairing, owner, route)
             port.call("meshLibraryLinkListen", JSONObject().put("pairingSeed", pairing.seed)
-                .put("peers", JSONArray(pairing.peers.map { it.json() })).put("routes", offered))
+                .put("peers", JSONArray(pairing.libraryPeers.map { it.json() })).put("offers", offers))
             val status = port.call("meshLibraryLinkStatus", JSONObject().put("pairingSeed", pairing.seed))
+            val availableNotices = status.optJSONArray("available") ?: JSONArray()
+            for (index in 0 until availableNotices.length()) {
+                val notice = availableNotices.getJSONObject(index)
+                val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
+                if (owner == null || route == null || peer !in pairing.peers || !sameAccount(owner) ||
+                    !sameLibraryRoute(route, notice.getJSONObject("route")) ||
+                    handoffs?.available(notice, owner.scope) != true) continue
+                // Commit the original intent's completion before acknowledging runtime delivery.
+                port.call("meshLibraryLinkAcknowledgeAvailability", JSONObject().put("pairingSeed", pairing.seed)
+                    .put("notices", JSONArray().put(notice)))
+            }
             val notices = status.getJSONArray("notices")
             for (index in 0 until notices.length()) {
                 val notice = notices.getJSONObject(index)
                 val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
-                val route = notice.getJSONObject("route")
-                if (owner == null || peer !in pairing.peers || !sameAccount(owner) ||
-                    (0 until offered.length()).none { offered.getJSONObject(it).getString("routeId") == route.getString("routeId") }) continue
+                if (owner == null || route == null || peer !in pairing.peers || !sameAccount(owner) ||
+                    !sameLibraryRoute(route, notice.getJSONObject("route")) ||
+                    handoffs?.authorize(notice, owner.scope) != true) continue
                 if (entries(journal, "approvals").none { it.getJSONObject("notice").getString("registrationId") == notice.getString("registrationId") }) {
                     val request = newRequest()
                     if (!sameAccount(owner)) return@withContext true
+                    for (old in entries(journal, "approvals")) {
+                        val previous = old.getJSONObject("notice")
+                        if (!old.getBoolean("approved") && old.getString("issuerScope") == owner.scope &&
+                            DeviceLinkPeer.parse(previous.getJSONObject("peer")) == peer &&
+                            sameLibraryRoute(previous.getJSONObject("route"), notice.getJSONObject("route")) &&
+                            previous.getString("recipientFingerprint") == notice.getString("recipientFingerprint"))
+                            old.put("superseded", true)
+                    }
                     journal.getJSONArray("approvals").put(JSONObject().put("notice", notice)
                         .put("requestId", request).put("issuerScope", owner.scope).put("approved", false))
                     save(journal)
                 }
             }
             for ((index, approval) in entries(journal, "approvals").withIndex()) {
+                if (approval.optBoolean("superseded")) continue
                 val notice = approval.getJSONObject("notice")
                 val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
-                if (owner == null || approval.getString("issuerScope") != owner.scope || !sameAccount(owner) ||
-                    peer !in (port.pairing()?.peers ?: emptyList()) ||
-                    (0 until offered.length()).none { offered.getJSONObject(it).getString("routeId") == notice.getJSONObject("route").getString("routeId") }) continue
+                if (owner == null || route == null || approval.getString("issuerScope") != owner.scope || !sameAccount(owner)) continue
+                if (peer !in (port.pairing()?.peers ?: emptyList()) ||
+                    !sameLibraryRoute(route, notice.getJSONObject("route")) || handoffs?.authorize(notice, owner.scope) != true) {
+                    approval.put("superseded", true); replace(journal, "approvals", index, approval)
+                    continue
+                }
                 if (!approval.getBoolean("approved")) {
                     port.call("meshDeviceAccessApprove", JSONObject().put("requestId", approval.getString("requestId"))
                         .put("registrationId", notice.getString("registrationId"))
@@ -292,6 +350,7 @@ internal class DeviceLibraryLinks(
                     approval.put("approved", true)
                     replace(journal, "approvals", index, approval)
                 }
+                handoffs?.approved(notice, owner.scope)
                 port.call("meshLibraryLinkAcknowledge", JSONObject().put("pairingSeed", pairing.seed)
                     .put("registrationIds", JSONArray(listOf(notice.getString("registrationId")))))
             }
@@ -299,57 +358,70 @@ internal class DeviceLibraryLinks(
             // Poll the NAS before contacting a phone that may now be asleep.
             for ((index, item) in entries(journal, "receivers").withIndex()) {
                 val prepared = item.optJSONObject("session")
-                if (prepared != null && port.account()?.meshSessionId == prepared.getString("sessionId")) {
+                if (prepared != null && port.account()?.meshSessionId == prepared.getString("sessionId") &&
+                    port.account()?.userId == prepared.getString("userId")) {
                     item.put("state", "connected"); item.remove("session")
                     replace(journal, "receivers", index, item)
-                    state.value = DeviceLibraryProgress("Connected to your library")
+                    state.value = DeviceLibraryProgress("Library ready")
                     continue
                 }
                 if (terminal(item) || !sameAccount(null) || item.getString("deviceSeed") != seed) continue
-                val route = item.getJSONObject("route")
+                val peer = DeviceLinkPeer.parse(item.getJSONObject("peer"))
+                if (peer !in (port.pairing()?.libraryPeers ?: emptyList())) {
+                    item.put("state", "denied"); replace(journal, "receivers", index, item)
+                    state.value = DeviceLibraryProgress("Library connection cancelled. The linked device was removed.")
+                    continue
+                }
+                val receiverRoute = item.getJSONObject("route")
                 val request = item.getString("requestId")
                 if (item.isNull("registrationId")) {
                     state.value = DeviceLibraryProgress("Preparing library connection…")
                     val registered = port.call("meshDeviceAccessRegister", JSONObject().put("deviceSeed", seed)
                         .put("deviceLabel", "Bluefin Android").put("requestId", request)
-                        .put("serverAddress", route.getJSONObject("serverAddress")))
+                        .put("serverAddress", receiverRoute.getJSONObject("serverAddress")))
                     check(registered.getString("requestId") == request && deviceLinkHex(registered.getString("registrationId")))
                     item.put("registrationId", registered.getString("registrationId"))
                         .put("shortCode", registered.getString("shortCode")).put("state", "pending")
+                    if (registered.has("expiresAtUnixMs")) item.put("expiresAtUnixMs", registered.get("expiresAtUnixMs"))
                     replace(journal, "receivers", index, item)
                 }
                 state.value = DeviceLibraryProgress("Waiting for library approval", item.optString("shortCode").takeIf { it.isNotEmpty() })
                 val result = port.call("meshDeviceAccessResolve", JSONObject().put("deviceSeed", seed)
-                    .put("serverAddress", route.getJSONObject("serverAddress")).put("requestId", request)
+                    .put("serverAddress", receiverRoute.getJSONObject("serverAddress")).put("requestId", request)
                     .put("registrationId", item.getString("registrationId")))
                 check(result.getString("requestId") == request && result.getString("registrationId") == item.getString("registrationId"))
                 when (result.getString("kind")) {
                     "pending" -> Unit
-                    "expired", "denied" -> {
-                        item.put("state", result.getString("kind")); replace(journal, "receivers", index, item)
-                        state.value = DeviceLibraryProgress(if (result.getString("kind") == "expired") "Library connection expired" else "Library connection declined")
+                    "expired" -> {
+                        // The server reserves Expired for pending registration; expired grants are Denied.
+                        item.put("state", "expired"); replace(journal, "receivers", index, item)
+                        renewPending(journal, index, item, seed)
+                    }
+                    "denied" -> {
+                        item.put("state", "denied"); replace(journal, "receivers", index, item)
+                        state.value = DeviceLibraryProgress("Library access was removed.")
                     }
                     "approved" -> {
                         state.value = DeviceLibraryProgress("Connecting to your library…")
                         val session = port.call("meshDeviceAccessSessionPrepare", JSONObject().put("deviceSeed", seed)
-                            .put("serverAddress", route.getJSONObject("serverAddress")).put("session", result.getJSONObject("session"))
-                            .put("userId", route.getString("userId")).put("revokeRequestId", item.getString("revokeRequestId")))
-                        check(session.getString("deviceSeed") == seed && session.getString("userId") == route.getString("userId"))
+                            .put("serverAddress", receiverRoute.getJSONObject("serverAddress")).put("session", result.getJSONObject("session"))
+                            .put("userId", receiverRoute.getString("userId")).put("revokeRequestId", item.getString("revokeRequestId")))
+                        check(session.getString("deviceSeed") == seed && session.getString("userId") == receiverRoute.getString("userId"))
                         item.put("session", session).put("state", "connecting"); replace(journal, "receivers", index, item)
-                        if (!sameAccount(null)) return@withContext true
+                        if (!sameAccount(null) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
                         port.accept(session)
                         item.put("state", "connected"); item.remove("session")
-                    replace(journal, "receivers", index, item)
-                        state.value = DeviceLibraryProgress("Connected to your library")
+                        replace(journal, "receivers", index, item)
+                        state.value = DeviceLibraryProgress("Library ready")
                     }
                     else -> error("The library returned an unknown connection state.")
                 }
             }
             if (!sameAccount(owner)) return@withContext true
 
-            for (peer in pairing.peers) {
+            for (peer in pairing.libraryPeers) {
                 val current = port.pairing() ?: return@withContext false
-                if (peer !in current.peers) continue
+                if (peer !in current.libraryPeers) continue
                 val savedRoute = current.routes.firstOrNull { it.peer == peer }
                 val peerAddress = JSONObject().put("endpoint_id", peer.json().getJSONArray("endpoint_id"))
                     .put("server_certificate_sha256", peer.json().getJSONArray("certificate_sha256"))
@@ -359,20 +431,47 @@ internal class DeviceLibraryLinks(
                     !terminal(it) && !it.isNull("registrationId") && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer
                 }.map { JSONObject().put("routeId", it.getJSONObject("route").getString("routeId"))
                     .put("requestId", it.getString("requestId")).put("registrationId", it.getString("registrationId")) }
+                val available = entries(journal, "available").filter {
+                    owner != null && route != null && it.getString("ownerScope") == owner.scope &&
+                        it.getString("deviceSeed") == seed && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer &&
+                        sameLibraryRoute(it.getJSONObject("route"), route)
+                }
                 val exchange = try {
                     port.call("meshLibraryLinkExchange", JSONObject().put("pairingSeed", pairing.seed).put("peer", peer.json())
-                        .put("peerAddress", peerAddress).put("deviceSeed", seed).put("registrations", JSONArray(registrations)))
+                        .put("peerAddress", peerAddress).put("deviceSeed", seed).put("registrations", JSONArray(registrations))
+                        .put("availableRoutes", JSONArray(available.map { it.getJSONObject("route").getString("routeId") })))
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { continue } // The NAS operation keeps its independent lifetime.
-                if (!sameAccount(owner) || peer !in (port.pairing()?.peers ?: emptyList())) return@withContext true
+                if (!sameAccount(owner) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
+                if (available.any { !it.optBoolean("sent") }) {
+                    available.forEach { it.put("sent", true) }; save(journal)
+                }
+                if (owner != null && route != null) {
+                    val remoteRoutes = exchange.getJSONArray("routes")
+                    for (index in 0 until remoteRoutes.length()) {
+                        val remote = remoteRoutes.getJSONObject(index)
+                        if (!sameLibraryRoute(route, remote) || entries(journal, "available").any {
+                            it.getString("ownerScope") == owner.scope && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer &&
+                                sameLibraryRoute(it.getJSONObject("route"), remote)
+                        }) continue
+                        port.call("libraries", JSONObject(), owner)
+                        if (!sameAccount(owner) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
+                        val receipts = journal.optJSONArray("available") ?: JSONArray().also { journal.put("available", it) }
+                        check(receipts.length() < 256) { "Too many saved library receipts." }
+                        receipts.put(JSONObject().put("peer", peer.json()).put("route", remote)
+                            .put("ownerScope", owner.scope).put("deviceSeed", seed).put("sent", false))
+                        save(journal)
+                        state.value = DeviceLibraryProgress("Library verified. Finishing the device connection…")
+                    }
+                }
                 if (owner == null && port.canBegin()) {
                     val routes = exchange.getJSONArray("routes")
                     for (index in 0 until routes.length()) {
-                        val route = routes.getJSONObject(index)
-                        if (entries(journal, "receivers").any { it.getJSONObject("route").getString("routeId") == route.getString("routeId") }) continue
+                        val receivedRoute = routes.getJSONObject(index)
+                        if (entries(journal, "receivers").any { it.getJSONObject("route").getString("routeId") == receivedRoute.getString("routeId") }) continue
                         val request = newRequest(); val revoke = newRequest()
                         if (!sameAccount(null)) return@withContext true
-                        journal.getJSONArray("receivers").put(JSONObject().put("peer", peer.json()).put("route", route)
+                        journal.getJSONArray("receivers").put(JSONObject().put("peer", peer.json()).put("route", receivedRoute)
                             .put("requestId", request).put("revokeRequestId", revoke).put("deviceSeed", seed).put("state", "registering"))
                         save(journal)
                         state.value = DeviceLibraryProgress("Preparing library connection…")

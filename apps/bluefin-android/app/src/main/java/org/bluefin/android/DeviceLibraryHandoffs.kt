@@ -1,0 +1,150 @@
+package org.bluefin.android
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Account consent is captured before pairing starts, never inferred from a later active account.
+ * This small protected journal has no network mutex and is safe to commit inside pairing's receipt boundary.
+ */
+internal class DeviceLibraryHandoffs(private val store: MeshStore, private val savedWork: () -> Unit = {}) {
+    private val lock = Any()
+    private fun load(): Pair<MeshRecord, JSONObject> {
+        val record = store.load()
+        check(record.session == null)
+        val journal = record.journal?.let(::JSONObject) ?: JSONObject().put("version", 1).put("items", JSONArray())
+        check(journal.getInt("version") == 1 && journal.getJSONArray("items").length() <= 256)
+        return record to journal
+    }
+    private fun items(journal: JSONObject): List<JSONObject> =
+        journal.getJSONArray("items").let { values -> (0 until values.length()).map(values::getJSONObject) }
+    private fun save(record: MeshRecord, journal: JSONObject) {
+        store.compareAndSet(record.revision, journal.toString(), null)
+        savedWork()
+    }
+    fun begin(requestId: String, issuerScope: String?) = synchronized(lock) {
+        require(deviceLinkRequestId(requestId))
+        val (record, journal) = load()
+        if (items(journal).any { it.getString("requestId") == requestId }) return@synchronized
+        check(journal.getJSONArray("items").length() < 256) { "Too many saved library handoffs." }
+        journal.getJSONArray("items").put(JSONObject().put("requestId", requestId)
+            .put("issuerScope", issuerScope ?: JSONObject.NULL).put("cancelled", false))
+        save(record, journal)
+    }
+    fun peerSaved(requestId: String, peer: DeviceLinkPeer) = synchronized(lock) {
+        val (record, journal) = load()
+        // Pre-upgrade pending requests have no inferred consent.
+        val intent = items(journal).firstOrNull { it.getString("requestId") == requestId } ?: return@synchronized
+        if (!intent.isNull("peer")) {
+            check(DeviceLinkPeer.parse(intent.getJSONObject("peer")) == peer) { "The library handoff peer changed." }
+            return@synchronized
+        }
+        intent.put("peer", peer.json())
+        save(record, journal)
+    }
+    fun pending(requestId: String? = null): Boolean = synchronized(lock) {
+        items(load().second).any { value ->
+            (requestId == null || value.getString("requestId") == requestId) &&
+                (requestId != null || !value.isNull("peer")) && !value.optBoolean("cancelled") && !value.isNull("issuerScope") && value.isNull("approvedRegistrationId") && !value.optBoolean("alreadyAvailable")
+        }
+    }
+    fun cancelRequest(requestId: String) = cancel { it.getString("requestId") == requestId }
+    fun cancelPeer(peer: DeviceLinkPeer) = cancel { !it.isNull("peer") && DeviceLinkPeer.parse(it.getJSONObject("peer")) == peer }
+    private fun cancel(matches: (JSONObject) -> Boolean) = synchronized(lock) {
+        val (record, journal) = load()
+        var changed = false
+        for (value in items(journal)) if (matches(value) && !value.optBoolean("cancelled")) {
+            value.put("cancelled", true); changed = true
+        }
+        if (changed) save(record, journal)
+    }
+    private fun matches(value: JSONObject, peer: DeviceLinkPeer, scope: String): Boolean =
+        !value.optBoolean("cancelled") && value.optString("issuerScope") == scope &&
+            !value.isNull("peer") && DeviceLinkPeer.parse(value.getJSONObject("peer")) == peer
+
+    /** The account's route is visible only to peers with this original consent scope. */
+    fun offers(peers: List<DeviceLinkPeer>, scope: String, route: JSONObject): JSONArray = synchronized(lock) {
+        val (record, journal) = load()
+        var changed = false
+        val allowed = peers.filter { peer ->
+            items(journal).any { value ->
+                if (!matches(value, peer, scope)) false
+                else if (!value.isNull("route") && !sameLibraryRoute(value.getJSONObject("route"), route)) false
+                else {
+                    if (value.isNull("route")) { value.put("route", JSONObject(route.toString())); changed = true }
+                    true
+                }
+            }
+        }
+        if (changed) save(record, journal)
+        JSONArray(allowed.map { JSONObject().put("peer", it.json()).put("routes", JSONArray().put(route)) })
+    }
+
+    /** A verified notice fixes the separate enrollment key before NAS approval.
+     * Completed consent cannot mint a replacement session after revocation.
+     */
+    fun authorize(notice: JSONObject, scope: String): Boolean = synchronized(lock) {
+        val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
+        val fingerprint = notice.getString("recipientFingerprint")
+        val registration = notice.getString("registrationId")
+        require(deviceLinkHex(fingerprint) && deviceLinkHex(registration))
+        val (record, journal) = load()
+        var changed = false
+        val allowed = items(journal).any { value ->
+            if (value.optBoolean("alreadyAvailable") || !matches(value, peer, scope) || value.isNull("route") ||
+                !sameLibraryRoute(value.getJSONObject("route"), notice.getJSONObject("route")) ||
+                (!value.isNull("recipientFingerprint") && value.getString("recipientFingerprint") != fingerprint) ||
+                (!value.isNull("approvedRegistrationId") && value.getString("approvedRegistrationId") != registration)) false
+            else {
+                if (value.isNull("recipientFingerprint")) { value.put("recipientFingerprint", fingerprint); changed = true }
+                true
+            }
+        }
+        if (changed) save(record, journal)
+        allowed
+    }
+    /** A recipient's verified availability is not an authorization to create another session. */
+    fun available(notice: JSONObject, scope: String): Boolean = synchronized(lock) {
+        val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
+        val fingerprint = notice.getString("recipientFingerprint")
+        require(deviceLinkHex(fingerprint))
+        val (record, journal) = load()
+        var changed = false
+        var matched = false
+        for (value in items(journal)) {
+            if (matches(value, peer, scope) && !value.isNull("route") &&
+                sameLibraryRoute(value.getJSONObject("route"), notice.getJSONObject("route")) &&
+                (value.isNull("recipientFingerprint") || value.getString("recipientFingerprint") == fingerprint)) {
+                matched = true
+                if (!value.optBoolean("alreadyAvailable")) {
+                    value.put("recipientFingerprint", fingerprint).put("alreadyAvailable", true); changed = true
+                }
+            }
+        }
+        if (changed) save(record, journal)
+        matched
+    }
+
+    fun approved(notice: JSONObject, scope: String) = synchronized(lock) {
+        val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
+        val (record, journal) = load()
+        var changed = false
+        for (value in items(journal)) {
+            if (matches(value, peer, scope) && !value.isNull("route") &&
+                sameLibraryRoute(value.getJSONObject("route"), notice.getJSONObject("route")) &&
+                value.optString("recipientFingerprint") == notice.getString("recipientFingerprint") &&
+                value.isNull("approvedRegistrationId")) {
+                value.put("approvedRegistrationId", notice.getString("registrationId")); changed = true
+            }
+        }
+        if (changed) save(record, journal)
+    }
+}
+
+internal fun sameLibraryRoute(left: JSONObject, right: JSONObject): Boolean {
+    if (left.optString("routeId") != right.optString("routeId") || left.optString("userId") != right.optString("userId")) return false
+    val a = left.optJSONObject("serverAddress") ?: return false
+    val b = right.optJSONObject("serverAddress") ?: return false
+    return a.optString("service") == b.optString("service") &&
+        a.optJSONArray("endpoint_id")?.toString() == b.optJSONArray("endpoint_id")?.toString() &&
+        a.optJSONArray("server_certificate_sha256")?.toString() == b.optJSONArray("server_certificate_sha256")?.toString()
+}

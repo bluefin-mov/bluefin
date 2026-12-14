@@ -22,7 +22,8 @@ import java.util.UUID
 
 internal data class DeviceLinkReply(val state: String, val peer: DeviceLinkPeer? = null,
     val invitation: DeviceLinkInvite? = null, val replaceable: Boolean = false,
-    val peerAddress: DevicePeerRoute? = null, val issuerState: String? = null) {
+    val peerAddress: DevicePeerRoute? = null, val issuerState: String? = null,
+    val libraryPeerAddress: DevicePeerRoute? = null) {
     companion object {
         fun parse(value: JSONObject, host: Boolean): DeviceLinkReply {
             val state = value.getString("state")
@@ -38,7 +39,9 @@ internal data class DeviceLinkReply(val state: String, val peer: DeviceLinkPeer?
             if (state in setOf("issued", "unavailable", "busy")) require(!replaceable)
             val address = if (value.isNull("peerAddress")) null else DevicePeerRoute.confirmedAddress(value.getJSONObject("peerAddress"))
             require(address == null || (state in setOf("used", "confirmed") && address.peer == peer))
-            return DeviceLinkReply(state, peer, invite, replaceable, address, value.optJSONObject("issuerState")?.toString())
+            val libraryAddress = value.optJSONObject("libraryPeerAddress")?.let(DevicePeerRoute::confirmedAddress)
+            require(libraryAddress == null || (!host && state == "pending" && libraryAddress.peer == peer))
+            return DeviceLinkReply(state, peer, invite, replaceable, address, value.optJSONObject("issuerState")?.toString(), libraryAddress)
         }
     }
 }
@@ -149,12 +152,19 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     private val protocols: DeviceMeshProtocols? = null,
     private val observerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val waitForObservation: suspend (Long) -> Unit = { delay(it) },
-    private val savedWork: () -> Unit = {}) {
+    private val savedWork: () -> Unit = {},
+    private val libraryConsentScope: () -> String? = { null },
+    private val pairingStarted: (String, String?) -> Unit = { _, _ -> },
+    private val pairingPeerSaved: (String, DeviceLinkPeer) -> Unit = { _, _ -> },
+    private val libraryHandoffPending: (String) -> Boolean = { false },
+    private val cancelLibraryHandoff: (String) -> Unit = {},
+    private val removeLibraryHandoffs: (DeviceLinkPeer) -> Unit = {}) {
     private val mutex = Mutex()
     private var observation: Job? = null
     private var observationKey: String? = null
     private var record = DeviceLinkSnapshot(0, null)
     private var notice: String? = null
+    private var restoredIssuer: Pair<String, String>? = null
     private val nearbyRevision = MutableStateFlow(0L)
     val nearbyChanges: StateFlow<Long> get() = nearbyRevision
 
@@ -173,12 +183,12 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             notice ?: if (current?.incoming?.expired == true) "The saved request expired. Clear it before scanning a fresh code." else null,
             music?.view() ?: DevicePeerMusicView(), protocols?.view(current) ?: DeviceMeshView())
     }
-    private suspend fun <T> owned(work: () -> T): T = mutex.withLock {
+    private suspend fun <T> owned(restore: Boolean = true, work: () -> T): T = mutex.withLock {
         currentCoroutineContext().ensureActive()
         withContext(NonCancellable + Dispatchers.IO) {
             record = ledger.load()
             notice = null
-            try { work() } finally { observeIfNeeded() }
+            try { if (restore) restoreIssuerBeforeServices(); work() } finally { observeIfNeeded() }
         }
     }
     private fun identity(): DeviceLinkProfile {
@@ -187,24 +197,39 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     }
     private fun nextRequest(): String = requestId().also { require(deviceLinkRequestId(it)) }
 
+    private fun restoreIssuerBeforeServices() {
+        val current = record.profile ?: return
+        val outgoing = current.outgoing ?: return
+        if (restoredIssuer == (current.seed to outgoing.requestId)) return
+        updateIssue(port.savedStatus(current.seed, outgoing.requestId, outgoing.issuerState))
+        check(record.profile?.outgoing == null || restoredIssuer == (current.seed to outgoing.requestId)) {
+            "The saved connection listener is still being restored."
+        }
+    }
+
     suspend fun inspect(code: String): DeviceLinkInspection = withContext(Dispatchers.IO) {
         require(meshTextFits(code) && code.isNotBlank())
         port.inspect(code)
     }
 
     suspend fun libraryLinkSnapshot(): DeviceLibraryPairing? = owned {
-        record.profile?.takeIf { it.meshEnabled }?.let { DeviceLibraryPairing(it.seed, it.peers, it.peerRoutes,
-            it.outgoing?.takeIf { value -> !value.closing }?.invite?.takeIf { value -> value.expiresAtUnixMs > clock() }) }
+        record.profile?.takeIf { it.meshEnabled }?.let {
+            val provisional = it.incoming?.takeIf { value -> value.phase == "confirming" && !value.expired }?.libraryPeerAddress
+            DeviceLibraryPairing(it.seed, it.peers, it.peerRoutes + listOfNotNull(provisional),
+                it.outgoing?.takeIf { value -> !value.closing }?.invite?.takeIf { value -> value.expiresAtUnixMs > clock() },
+                provisional?.peer)
+        }
     }
 
-    suspend fun refresh(): DeviceLinkView = owned {
+    suspend fun refresh(): DeviceLinkView = owned(restore = false) {
         record.profile?.outgoing?.let { updateIssue(port.savedStatus(profile().seed, it.requestId, it.issuerState)) }
         record.profile?.incoming?.takeIf { !it.expired }?.let { advanceClaim() }
         view()
     }
     suspend fun resume(): DeviceLinkView = refresh()
 
-    suspend fun showCode(lifetime: DeviceLinkCodeLifetime = DeviceLinkCodeLifetime.ThirtyMinutes): DeviceLinkView = owned {
+    suspend fun showCode(lifetime: DeviceLinkCodeLifetime = DeviceLinkCodeLifetime.ThirtyMinutes,
+        consentScope: String? = libraryConsentScope()): DeviceLinkView = owned(restore = false) {
         var current = identity()
         check(current.incoming == null) { "Finish the saved incoming connection before showing a new code." }
         current.outgoing?.let { outgoing ->
@@ -214,13 +239,14 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         if (current.outgoing == null) {
             check(current.peers.size < deviceLinkMaximumPeers) { "Remove an old linked device before adding another." }
             val outgoing = DeviceLinkOutgoing(nextRequest())
+            pairingStarted(outgoing.requestId, consentScope)
             save(current.copy(outgoing = outgoing)) // Before Issue, even if its reply is lost.
             updateIssue(port.issue(current.seed, outgoing.requestId, lifetime))
         }
         view()
     }
 
-    suspend fun closeCode(): DeviceLinkView = owned {
+    suspend fun closeCode(): DeviceLinkView = owned(restore = false) {
         profile().outgoing?.let { outgoing ->
             save(profile().copy(outgoing = outgoing.copy(closing = true)))
             settleIssue()
@@ -231,13 +257,20 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     private fun durableIssuer(reply: DeviceLinkReply): DeviceLinkReply {
         var result = reply
         repeat(8) {
-            val snapshot = result.issuerState ?: return result
+            val snapshot = result.issuerState ?: return issuerRestored(result)
             val outgoing = profile().outgoing ?: return result
             if (outgoing.issuerState != snapshot) save(profile().copy(outgoing = outgoing.copy(issuerState = snapshot)))
             result = port.persisted(profile().seed, outgoing.requestId, snapshot)
-            if (result.issuerState == snapshot) return result
+            if (result.issuerState == snapshot) return issuerRestored(result)
         }
         error("The connection is progressing. Its saved state will resume automatically.")
+    }
+
+    private fun issuerRestored(reply: DeviceLinkReply): DeviceLinkReply {
+        if (reply.state in setOf("issued", "used", "expired", "retired")) {
+            profile().outgoing?.let { restoredIssuer = profile().seed to it.requestId }
+        }
+        return reply
     }
 
     private fun updateIssue(response: DeviceLinkReply) {
@@ -275,6 +308,11 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
                 check(outgoing.peer == null || outgoing.peer == peer) { "The linked device changed. Keep the saved identity." }
                 val saved = profile().remember(peer, sealed.peerAddress)
                 save(saved.copy(outgoing = checkNotNull(profile().outgoing).copy(closing = true, peer = peer)))
+                pairingPeerSaved(outgoing.requestId, peer)
+                if (libraryHandoffPending(outgoing.requestId)) {
+                    notice = "Devices saved. Finishing shared library access…"
+                    return
+                }
                 // Only the durable exact peer authorizes final listener retirement.
                 val acknowledged = durableIssuer(port.savedRetire(current.seed, outgoing.requestId, peer, profile().outgoing?.issuerState))
                 check(acknowledged.state == "used" && acknowledged.peer == peer) { "The device link receipt changed. Resume to recover it." }
@@ -286,6 +324,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             }
             "expired", "retired" -> {
                 check(sealed.replaceable && sealed.peer == null)
+                cancelLibraryHandoff(outgoing.requestId)
                 save(profile().copy(outgoing = null))
                 notice = if (sealed.state == "expired") "The code expired. Tap the logo for a fresh code." else "Code closed."
             }
@@ -297,7 +336,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         }
     }
 
-    suspend fun receive(code: String): DeviceLinkView = owned {
+    suspend fun receive(code: String, consentScope: String? = libraryConsentScope()): DeviceLinkView = owned(restore = false) {
         var current = identity()
         check(current.outgoing == null) { "Close this device's current code before using another device's code." }
         val pending = current.incoming
@@ -307,6 +346,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             require(inspected.isDeviceLink) { "Use Library account settings for an account invitation." }
             require(inspected.expiresAtUnixMs > clock()) { "This code has expired. Ask for a fresh code." }
             val next = DeviceLinkIncoming(nextRequest(), inspected.code)
+            pairingStarted(next.requestId, consentScope)
             save(current.copy(incoming = next)) // Before Prepare, retaining exact identity and request.
         } else {
             require(pending.code == code) { "Resume the saved connection before using another code." }
@@ -332,7 +372,13 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             val reply = port.claim(current.seed, pending, "meshDeviceLinkClaimConfirm")
             if (reply.state == "pending") {
                 check(reply.peer == pending.peer)
-                notice = "The other device is saving the link."
+                // Only an authenticated Pending Confirm permits the library-only side channel.
+                // It never promotes this provisional identity to music, groups, or generic peers.
+                if (reply.libraryPeerAddress != null && pending.libraryPeerAddress != reply.libraryPeerAddress) {
+                    pending = pending.copy(libraryPeerAddress = reply.libraryPeerAddress)
+                    save(profile().copy(incoming = pending))
+                }
+                notice = "Devices are connecting. Adding shared libraries…"
                 return
             }
             if (reply.state != "confirmed") { claimUnavailable(reply, pending); return }
@@ -342,6 +388,11 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             save(current.copy(incoming = pending)) // Peer promotion and pending acknowledgment are one CAS.
         }
         if (pending.phase == "acknowledging") {
+            pairingPeerSaved(pending.requestId, checkNotNull(pending.peer))
+            if (libraryHandoffPending(pending.requestId)) {
+                notice = "Devices saved. Finishing shared library access…"
+                return
+            }
             val reply = port.claim(profile().seed, pending, "meshDeviceLinkClaimAcknowledge")
             when (reply.state) {
                 "confirmed" -> {
@@ -374,6 +425,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     suspend fun clearExpiredClaim(): DeviceLinkView = owned {
         val current = profile()
         check(current.incoming?.expired == true) { "Keep this unfinished request and resume it." }
+        cancelLibraryHandoff(checkNotNull(current.incoming).requestId)
         save(current.copy(incoming = null))
         notice = "Expired request cleared. Your device identity and saved links are preserved."
         view()
@@ -382,6 +434,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     suspend fun forget(peer: DeviceLinkPeer): DeviceLinkView = owned {
         val current = profile()
         check(current.outgoing == null && current.incoming == null) { "Finish the pending connection before removing a device." }
+        removeLibraryHandoffs(peer)
         music?.forget(current.seed, peer) // Fence this peer's grants/readers before removing its protected identity.
         protocols?.forget(current.seed, peer)
         save(current.copy(peers = current.peers.filterNot { it == peer }, peerRoutes = current.peerRoutes.filterNot { it.peer == peer },

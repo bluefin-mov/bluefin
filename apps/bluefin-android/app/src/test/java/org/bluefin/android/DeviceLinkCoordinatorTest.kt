@@ -378,4 +378,91 @@ class DeviceLinkCoordinatorTest {
         assertEquals(invite, store.profile()!!.outgoing!!.invite)
     }
 
+
+    @Test fun issuerWithholdsFinalReceiptUntilNASApprovalIsDurable() = runBlocking {
+        val store = Store(); val port = Port()
+        var pendingLibrary = true
+        val consent = mutableListOf<Pair<String, String?>>()
+        val savedPeers = mutableListOf<Pair<String, DeviceLinkPeer>>()
+        val state = DeviceLinkCoordinator(DeviceLinkLedger(store), port, clock = { 1_000 },
+            requestId = { "21".repeat(16) }, automaticObservation = false,
+            libraryConsentScope = { "original-account-scope" },
+            pairingStarted = { id, scope -> consent += id to scope },
+            pairingPeerSaved = { id, peer -> savedPeers += id to peer },
+            libraryHandoffPending = { pendingLibrary })
+        state.showCode()
+        assertEquals(listOf("21".repeat(16) to "original-account-scope"), consent)
+        port.retireReplies.add(DeviceLinkReply("used", peer))
+        val awaiting = state.closeCode()
+        assertTrue(awaiting.pending)
+        assertEquals(listOf(peer), awaiting.peers)
+        assertEquals(listOf<DeviceLinkPeer?>(null), port.retired)
+        assertEquals("21".repeat(16) to peer, savedPeers.single())
+        port.beforeRetire = { saved -> if (saved != null) assertFalse(pendingLibrary) }
+        pendingLibrary = false
+        port.statusReply = DeviceLinkReply("used", peer)
+        port.retireReplies.add(DeviceLinkReply("used", peer))
+        port.retireReplies.add(DeviceLinkReply("used", peer, replaceable = true))
+        val completed = state.resume()
+        assertFalse(completed.pending)
+        assertEquals(peer, port.retired.last())
+    }
+
+    @Test fun claimantWithholdsAcknowledgementUntilItsLibraryGrantIsDurable() = runBlocking {
+        val store = Store(); val port = Port()
+        var pendingLibrary = true
+        var saved = false
+        val state = DeviceLinkCoordinator(DeviceLinkLedger(store), port, clock = { 1_000 },
+            requestId = { "22".repeat(16) }, automaticObservation = false,
+            pairingPeerSaved = { _, recipient ->
+                assertEquals(peer, recipient); assertTrue(store.profile()!!.peers.contains(recipient)); saved = true
+            },
+            libraryHandoffPending = { pendingLibrary })
+        val awaiting = state.receive(invite.code)
+        assertTrue(saved)
+        assertTrue(awaiting.pending)
+        assertFalse(port.claims.any { it.first == "meshDeviceLinkClaimAcknowledge" })
+        pendingLibrary = false
+        assertFalse(state.resume().pending)
+        assertEquals("meshDeviceLinkClaimAcknowledge", port.claims.last().first)
+    }
+
+    @Test fun pendingConfirmEnablesOnlyTheSavedLibrarySideChannelAfterRestart() = runBlocking {
+        val store = Store(); val port = Port()
+        val route = DevicePeerRoute(peer, directAddresses = listOf("127.0.0.1:4242"))
+        port.claimReplies["meshDeviceLinkClaimConfirm"] = DeviceLinkReply("pending", peer, libraryPeerAddress = route)
+        val pending = coordinator(store, port).receive(invite.code)
+        assertTrue(pending.pending)
+        assertTrue("A provisional library path cannot promote generic peer privileges", pending.peers.isEmpty())
+        assertTrue(store.profile()!!.peers.isEmpty())
+        val restored = coordinator(store, port).libraryLinkSnapshot()!!
+        assertTrue(restored.peers.isEmpty())
+        assertEquals(listOf(peer), restored.libraryPeers)
+        assertEquals(route, restored.routes.single())
+        assertFalse(port.claims.any { it.first == "meshDeviceLinkClaimAcknowledge" })
+    }
+
+    @Test fun preparedOnlyPeerNeverEntersTheLibrarySideChannel() = runBlocking {
+        val store = Store(); val port = Port()
+        port.claimReplies["meshDeviceLinkClaimConfirm"] = DeviceLinkReply("pending", peer)
+        coordinator(store, port).receive(invite.code)
+        val restored = coordinator(store, port).libraryLinkSnapshot()!!
+        assertTrue(restored.peers.isEmpty())
+        assertTrue(restored.libraryPeers.isEmpty())
+    }
+
+    @Test fun librarySnapshotRestoresIssuerBeforeASiblingListenerCanStart() = runBlocking {
+        val store = Store(); val firstPort = Port()
+        val first = coordinator(store, firstPort)
+        first.showCode()
+        val snapshot = """{"version":1,"test":"saved-original-bind"}"""
+        val profile = store.profile()!!
+        store.value = MeshRecord(store.value.revision + 1,
+            profile.copy(outgoing = profile.outgoing!!.copy(issuerState = snapshot)).json().toString(), null)
+        val secondPort = Port()
+        val restored = coordinator(store, secondPort).libraryLinkSnapshot()
+        assertNotNull(restored)
+        assertEquals(listOf(store.profile()!!.outgoing!!.issuerState), secondPort.restoredSnapshots)
+        assertEquals(0, secondPort.issueCalls)
+    }
 }

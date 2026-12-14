@@ -23,6 +23,17 @@ struct BluefinDeviceClaim: Codable {
     let code: String
     var phase: Phase
     var expired: Bool? = nil
+    /// An authenticated Pending Confirm permits only the library exchange, never generic peer access.
+    struct LibraryRoute: Codable, Equatable {
+        let relayURLs: [String]
+        let directAddresses: [String]
+    }
+    var libraryPeerRoute: LibraryRoute? = nil
+
+    var provisionalLibraryPeer: BluefinDevicePeer? {
+        guard expired != true, libraryPeerRoute != nil, case .confirming(let peer) = phase else { return nil }
+        return peer
+    }
 
     var isComplete: Bool {
         if case .acknowledging = phase { return true }
