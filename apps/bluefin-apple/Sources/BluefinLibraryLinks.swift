@@ -83,7 +83,7 @@ struct BluefinConnectLookup: Codable {
     let requestId: String
     let deviceId: String
     let serverAddress: MeshJSON
-    let issuerSessionId: String?
+    var issuerSessionId: String?
     var state = "pending"
     var code: String?
     var peer: BluefinDevicePeer?
@@ -361,7 +361,8 @@ struct BluefinLibraryPairingSnapshot {
         guard !running else { return }
         running = true; defer { running = false }
         let settled = try await withdrawCancelled(journal ?? io.load())
-        let saved = try await advanceLookups(settled, store: store, context: context)
+        let resumed = try resumeFirstLibrarySelection(settled, store: store)
+        let saved = try await advanceLookups(resumed, store: store, context: context)
         _ = try await advanceManual(saved, store: store, context: context)
     }
 
@@ -486,6 +487,34 @@ struct BluefinLibraryPairingSnapshot {
         return saved
     }
 
+    /// Selecting the first session that this journal prepared is an owned continuation,
+    /// not an unrelated account switch. Save that transfer before any remaining NAS work.
+    private func resumeFirstLibrarySelection(_ initial: BluefinLibraryJournal, store: LibraryStore) throws -> BluefinLibraryJournal {
+        guard !store.signingOut, !store.requiresNativeReconnect, let current = store.session,
+              let selected = current.meshSessionId,
+              initial.receivers.contains(where: { item in
+                  guard item.ownerSessionId == nil, item.state == "connecting", let prepared = item.session,
+                        io.isLibraryPeerEligible(item.peer) else { return false }
+                  return prepared.sessionId == selected && prepared.deviceId == current.deviceId &&
+                      prepared.deviceId == item.deviceId && prepared.userId == current.userId && prepared.apiOrigin == current.server
+              }) else { return initial }
+        var saved = initial
+        for index in saved.receivers.indices where saved.receivers[index].ownerSessionId == nil &&
+            saved.receivers[index].deviceId == current.deviceId && !["connected", "denied"].contains(saved.receivers[index].state) {
+            saved.receivers[index].ownerSessionId = selected
+        }
+        if var lookups = saved.lookups {
+            for index in lookups.indices where lookups[index].issuerSessionId == nil &&
+                lookups[index].deviceId == current.deviceId && lookups[index].code != nil && lookups[index].peer != nil {
+                lookups[index].issuerSessionId = selected
+                if lookups[index].issuerScopes == nil { lookups[index].issuerScopes = [] }
+            }
+            saved.lookups = lookups
+        }
+        try persist(saved)
+        return saved
+    }
+
     private func requireReceipt(_ receipt: MeshJSON, state: String, registration: String, fingerprint: String) throws {
         guard receipt["state"].string == state, receipt["registrationId"].string == registration,
               receipt["recipientFingerprint"].string == fingerprint else {
@@ -549,7 +578,8 @@ struct BluefinLibraryPairingSnapshot {
         defer { running = false }
         if journal == nil { journal = try io.load() }
         let settled = try await withdrawCancelled(journal ?? .init())
-        var saved = try await advanceLookups(settled, store: store, context: context)
+        let resumed = try resumeFirstLibrarySelection(settled, store: store)
+        var saved = try await advanceLookups(resumed, store: store, context: context)
         saved = try await advanceManual(saved, store: store, context: context)
         guard saved.receivers.count <= 64, saved.approvals.count <= 256 else {
             throw BluefinError.message("Too many saved library connections.")
@@ -719,6 +749,8 @@ struct BluefinLibraryPairingSnapshot {
                 saved.receivers[index] = item; try persist(saved)
                 guard owns(store, context, peer: item.peer), store.session?.meshSessionId == item.ownerSessionId else { return }
                 try await io.accept(store, prepared, item.route)
+                saved = try resumeFirstLibrarySelection(saved, store: store)
+                item = saved.receivers[index]
                 item.state = "connected"; item.session = nil
                 saved.receivers[index] = item; try persist(saved)
                 status = "Library ready"; shortCode = nil
