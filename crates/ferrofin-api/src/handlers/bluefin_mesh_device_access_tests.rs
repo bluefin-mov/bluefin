@@ -369,7 +369,10 @@ async fn mesh_device_access_expiry_policy_and_revocation_cannot_remint_a_grant()
         )
         .await
         .unwrap();
-    assert_eq!(result["body"]["state"], "expired");
+    assert_eq!(
+        result["body"]["state"], "denied",
+        "expired approved delivery is terminal"
+    );
     assert!(result["body"].get("session").is_none());
     assert_eq!(counts(&f).await, (0, 0, 0));
 
@@ -755,4 +758,31 @@ async fn mesh_device_access_paired_handoff_opens_library_after_authorizer_closes
     assert_eq!(counts(&wire.f).await, (0, 1, 1));
     resumed.close().await;
     wire.stop().await;
+}
+
+#[tokio::test]
+async fn mesh_device_access_only_unapproved_expiry_is_renewable() {
+    let f = Fixture::new().await;
+    let device = DeviceIdentity::from_seed([91; 32]).unwrap();
+    let pending = registered(&f, &device, 92).await;
+    sqlx::query("UPDATE BluefinDeviceAccess SET Expires=? WHERE Id=?")
+        .bind(now() - 1)
+        .bind(registration_id(&pending))
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    let result = f
+        .service
+        .handle(
+            &f.state,
+            &device.public_key(),
+            resolve_request(&pending, 92),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["body"]["state"], "expired");
+    assert!(result["body"].get("session").is_none());
+    let renewed = registered(&f, &device, 93).await;
+    assert_ne!(registration_id(&pending), registration_id(&renewed));
+    assert_eq!(counts(&f).await, (0, 0, 0));
 }
