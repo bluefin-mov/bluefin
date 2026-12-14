@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import AVKit
 import SwiftUI
 import Combine
 import CryptoKit
@@ -253,6 +254,72 @@ import CryptoKit
             window.isHidden = true
             try await playback.stop().value
         }
+    }
+
+    #if os(iOS) || os(visionOS)
+    func testNativePresentationFromAnAlreadyPresentedSearchSheet() async throws {
+        try await verifyPresentation(from: .pageSheet, duringTransition: false)
+    }
+
+    func testNativePresentationFromAFullScreenSheet() async throws {
+        try await verifyPresentation(from: .fullScreen, duringTransition: false)
+    }
+
+    func testNativePresentationWhileSearchSheetIsOpening() async throws {
+        try await verifyPresentation(from: .pageSheet, duringTransition: true)
+    }
+
+    private func verifyPresentation(from style: UIModalPresentationStyle, duringTransition: Bool) async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let originalWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let root = UIViewController()
+        let host = NativeVideoPresentation.Host()
+        root.addChild(host)
+        root.view.addSubview(host.view)
+        host.didMove(toParent: root)
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        let sheet = UIViewController()
+        sheet.modalPresentationStyle = style
+        if duringTransition {
+            root.present(sheet, animated: true)
+        } else {
+            await withCheckedContinuation { done in root.present(sheet, animated: false) { done.resume() } }
+        }
+        let playback = try PlaybackController(
+            item: MediaItem(Id: "sheet-video", Name: "Sheet playback fixture", Type: "Movie"),
+            url: files.video, plan: nil, session: nil)
+        defer {
+            window.isHidden = true
+            originalWindow?.makeKey()
+        }
+        do {
+            host.pending = playback
+            host.reconcile()
+            try await waitForPlayback(playback) {
+                sheet.presentedViewController is AVPlayerViewController &&
+                    playback.player.timeControlStatus == .playing
+            }
+            XCTAssertTrue(root.presentedViewController === sheet, "Playback must preserve the user's search sheet")
+            XCTAssertFalse(playback.isStopped)
+        } catch {
+            await withCheckedContinuation { done in root.dismiss(animated: false) { done.resume() } }
+            try await playback.stop().value
+            throw error
+        }
+        await withCheckedContinuation { done in root.dismiss(animated: false) { done.resume() } }
+        try await playback.stop().value
+    }
+    #endif
+
+    func testLibraryVideoWithoutASessionReportsAConnectionError() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        XCTAssertNil(store.error)
+        await store.play(MediaItem(Id: "BB377219-26D4-4242-A88E-7622E472CE92", Name: "Unavailable library", Type: "Movie"))
+        XCTAssertFalse(store.startingPlayback)
+        XCTAssertNil(store.playback)
+        XCTAssertEqual(store.error, "Connect to your library before playing this item.")
     }
 
     func testVideoPauseBeforeReadinessCancelsAutoplay() async throws {

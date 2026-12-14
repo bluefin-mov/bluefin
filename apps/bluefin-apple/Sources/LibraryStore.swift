@@ -897,6 +897,8 @@ struct PublicPlaybackProgress {
                 controller.videoSelection = videoOptions ?? .init(mediaSourceID: plan.mediaSourceId, audioStreamIndex: plan.audioStreamIndex, subtitleStreamIndex: (plan.subtitleStreamIndex ?? -1) < 0 ? nil : plan.subtitleStreamIndex)
                 controller.onSeekOutsideWindow = { [weak self, weak controller] position in Task { await self?.play(item, startAtTicks: position, videoOptions: controller?.videoSelection) } }
                 if item.Type == "Audio" { configureMusic(controller, item: item, queueIndex: queueIndex) }
+            } else {
+                throw BluefinError.message("Connect to your library before playing this item.")
             }
             if let controller = playback, controller.item.Type != "Audio", accountGeneration == generation,
                playbackRevision == revision {
