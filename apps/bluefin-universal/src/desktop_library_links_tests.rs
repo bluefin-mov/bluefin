@@ -637,3 +637,97 @@ fn desktop_library_approved_receipt_replays_original_intent_after_interrupted_co
             .any(|event| event == "meshLibraryLinkAcknowledge")
     );
 }
+
+#[test]
+fn desktop_library_fresh_receiver_keeps_both_sources_after_first_adoption_and_restart() {
+    struct TwoSources {
+        inner: Fake,
+        primary: Option<(String, LibraryRoute)>,
+        adopted: Vec<(String, String)>,
+        routes: Vec<LibraryRoute>,
+    }
+    impl Port for TwoSources {
+        fn installation(&mut self) -> Result<String> {
+            self.inner.installation()
+        }
+        fn current_account(&mut self) -> Result<Option<Account>> {
+            Ok(self.primary.as_ref().map(|(scope, route)| Account {
+                scope: scope.clone(),
+                route: route.clone(),
+            }))
+        }
+        fn call(&mut self, operation: &str, input: Value, scope: Option<&str>) -> Result<Value> {
+            self.inner.call(operation, input, scope)
+        }
+        fn adopt(&mut self, session: &Value, request: &str) -> Result<bool> {
+            let route = self
+                .routes
+                .iter()
+                .find(|route| route.route_id == session["route"])
+                .unwrap()
+                .clone();
+            self.adopted.push((request.into(), route.route_id.clone()));
+            if self.primary.is_none() {
+                self.primary = Some(("first-own-session".into(), route));
+            }
+            Ok(true)
+        }
+    }
+    let (mut store, fake, context) = fixture(true);
+    let mut journal = saved(&store).unwrap();
+    let mut first = journal.receivers[0].clone();
+    first.session = Some(json!({"sessionId":"34".repeat(32),"route":first.route.route_id}));
+    first.state = ReceiveState::Connecting;
+    let mut second = first.clone();
+    second.route = LibraryRoute::new(
+        second.route.server_address.clone(),
+        "other-account".into(),
+        "Other library".into(),
+    )
+    .unwrap();
+    second.request_id = "aa".repeat(32);
+    second.revoke_request_id = "bb".repeat(32);
+    second.registration_id = Some("cc".repeat(32));
+    second.session = Some(json!({"sessionId":"dd".repeat(32),"route":second.route.route_id}));
+    journal.receivers = vec![first.clone(), second.clone()];
+    commit(&mut store, &journal).unwrap();
+    let mut port = TwoSources {
+        inner: fake,
+        primary: None,
+        adopted: vec![],
+        routes: vec![first.route.clone(), second.route.clone()],
+    };
+    advance(&mut store, &mut port, &context).unwrap();
+    assert!(saved(&store).unwrap().receivers[0].state == ReceiveState::Connected);
+    assert!(saved(&store).unwrap().receivers[1].state == ReceiveState::Connecting);
+    // Reopen only the durable journal; the first source is already selected.
+    let mut reopened = Memory {
+        value: store.value.clone(),
+        events: store.events.clone(),
+    };
+    advance(&mut reopened, &mut port, &context).unwrap();
+    assert!(
+        saved(&reopened)
+            .unwrap()
+            .receivers
+            .iter()
+            .all(|r| r.state == ReceiveState::Connected)
+    );
+    assert_eq!(
+        port.adopted,
+        vec![
+            (first.request_id, first.route.route_id.clone()),
+            (second.request_id, second.route.route_id)
+        ]
+    );
+    assert_eq!(port.primary.unwrap().1.route_id, first.route.route_id);
+    assert!(
+        !port
+            .inner
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "meshDeviceAccessRegister")
+    );
+}

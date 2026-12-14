@@ -213,6 +213,9 @@ trait Port {
         0
     }
     fn current_account(&mut self) -> Result<Option<Account>>;
+    fn saved_accounts(&mut self, _sessions: Vec<Value>) -> Result<Vec<Account>> {
+        Ok(vec![])
+    }
     fn call(&mut self, operation: &str, input: Value, scope: Option<&str>) -> Result<Value>;
     fn adopt(&mut self, session: &Value, request_id: &str) -> Result<bool>;
 }
@@ -593,7 +596,6 @@ fn finish_removals<S: Store, P: Port>(
                     "meshRevoke",
                     json!({"mesh":session,"requestId":receiver.revoke_request_id}),
                     None,
-                    &notice.route.route_id,
                 )?;
             }
             journal.receivers[at].session = None;
@@ -636,7 +638,30 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
         return Ok(view(&journal, ""));
     }
     let account = port.current_account()?;
-    let mut accounts = account.into_iter().collect::<Vec<_>>();
+    let mut available_accounts = account.into_iter().collect::<Vec<_>>();
+    let sessions = journal
+        .receivers
+        .iter()
+        .filter(|receiver| receiver.state == ReceiveState::Connected)
+        .filter_map(|receiver| receiver.session.clone())
+        .collect();
+    for account in port.saved_accounts(sessions)? {
+        if !available_accounts
+            .iter()
+            .any(|saved| saved.scope == account.scope)
+        {
+            available_accounts.push(account);
+        }
+    }
+    let mut accounts = available_accounts
+        .iter()
+        .map(|account| Account {
+            scope: account.scope.clone(),
+            route: account.route.clone(),
+        })
+        .collect::<Vec<_>>();
+    // Captured credentials authorize only the original grant/withdrawal work.
+    // They are not proof that a removed source is still available here.
     for authority in &journal.authorities {
         if !accounts
             .iter()
@@ -783,12 +808,16 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             };
             // A fresh pending registration replaces only an unapproved request
             // for this exact peer, route, enrollment key and original consent.
-            journal.approvals.retain(|a| {
-                a.approved
-                    || a.notice.peer != notice.peer
-                    || a.notice.route.route_id != notice.route.route_id
-                    || a.notice.recipient_fingerprint != notice.recipient_fingerprint
-            });
+            for previous in &mut journal.approvals {
+                if !previous.approved
+                    && previous.issuer_scope == account.scope
+                    && previous.notice.peer == notice.peer
+                    && previous.notice.route.route_id == notice.route.route_id
+                    && previous.notice.recipient_fingerprint == notice.recipient_fingerprint
+                {
+                    previous.superseded = true;
+                }
+            }
             if journal.approvals.len() >= 32 {
                 return Err("There are too many saved connection approvals.".into());
             }
@@ -816,7 +845,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                             &approval.notice.route.route_id,
                         )
                     });
-            if removed
+            if (removed || approval.superseded)
                 && !approval.withdrawn
                 && approval.issuer_scope == account.scope
                 && approval.notice.route.route_id == account.route.route_id
@@ -1021,7 +1050,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             serde_json::from_value(response["routes"].clone()).map_err(|_| invalid())?;
         for offered in &offered {
             offered.validate().map_err(|_| invalid())?;
-            if let Some(account) = accounts
+            if let Some(account) = available_accounts
                 .iter()
                 .find(|account| account.route.route_id == offered.route_id)
             {
@@ -1094,7 +1123,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             .filter(|saved| {
                 saved.peer == route.peer
                     && saved.recipient_fingerprint == recipient
-                    && accounts
+                    && available_accounts
                         .iter()
                         .any(|account| account.scope == saved.issuer_scope)
                     && offered
@@ -1192,6 +1221,34 @@ impl Port for NativePort {
                 })
             })
             .transpose()
+    }
+    fn saved_accounts(&mut self, mut sessions: Vec<Value>) -> Result<Vec<Account>> {
+        if let Ok(primary) = crate::mesh::library_primary_session() {
+            sessions.push(primary);
+        }
+        let mut accounts = vec![];
+        for mut session in sessions {
+            let original = authority_from_session(&session);
+            erase(&mut session);
+            let original = original?;
+            if !accounts
+                .iter()
+                .any(|account: &Account| account.scope == original.scope)
+            {
+                accounts.push(Account {
+                    scope: original.scope.clone(),
+                    route: original.route.clone(),
+                });
+            }
+            if !self
+                .authorities
+                .iter()
+                .any(|saved| saved.scope == original.scope)
+            {
+                self.authorities.push(original);
+            }
+        }
+        Ok(accounts)
     }
     fn call(&mut self, operation: &str, mut fields: Value, scope: Option<&str>) -> Result<Value> {
         if let Some(scope) = scope {
