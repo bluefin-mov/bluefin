@@ -378,7 +378,7 @@ impl Request {
                     return Err(Error::InvalidMessage);
                 }
                 let invite = crate::ConnectInvite::parse(invitation)?;
-                invite.require_service(crate::device_link::SERVICE)?;
+                invite.require_service("bluefin/device-link/2")?;
                 if invite.intent != crate::InviteIntent::Login
                     || invite.account_hint.is_some()
                     || invite.authority_id != invite.endpoint_id

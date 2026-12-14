@@ -22,6 +22,8 @@ pub(super) struct LibraryHandoff {
     already_available: Option<String>,
     #[serde(default)]
     removed: bool,
+    #[serde(default)]
+    withdrawn: bool,
 }
 impl LibraryHandoff {
     fn validate(&self) -> Result<(), ApiError> {
@@ -252,6 +254,22 @@ impl Service {
         if changed {
             self.save_library_handoffs(owner, next).await?;
         }
+        // Persisted removal is terminal locally; retry the original account's
+        // withdrawal independently until the server also commits its tombstone.
+        for index in 0..owner.library_handoffs.len() {
+            let saved = owner.library_handoffs[index].clone();
+            if !saved.removed || saved.withdrawn {
+                continue;
+            }
+            if let (Some(notice), Some(request)) = (&saved.notice, &saved.approval_request) {
+                accounts
+                    .withdraw_local_library_handoff(state, saved.account, notice, request)
+                    .await?;
+            }
+            let mut next = owner.library_handoffs.clone();
+            next[index].withdrawn = true;
+            self.save_library_handoffs(owner, next).await?;
+        }
         let peers = offers.iter().map(|offer| offer.peer).collect();
         if let Some(host) = &owner.library_host {
             host.configure_scoped(peers, offers).map_err(network)?;
@@ -421,7 +439,7 @@ pub(super) async fn operate_with_library(
             .any(|handoff| handoff.operation == operation)
         {
             let mut next = owner.library_handoffs.clone();
-            next.retain(|handoff| !handoff.removed);
+            next.retain(|handoff| !handoff.removed || !handoff.withdrawn);
             next.push(LibraryHandoff {
                 operation,
                 account,
@@ -432,6 +450,7 @@ pub(super) async fn operate_with_library(
                 approved: false,
                 already_available: None,
                 removed: false,
+                withdrawn: false,
             });
             service.save_library_handoffs(&mut owner, next).await?;
         }
