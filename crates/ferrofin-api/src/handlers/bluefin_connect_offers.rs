@@ -71,6 +71,19 @@ async fn allowed_in_transaction(
     .map_err(storage)
 }
 
+async fn offer_allowed_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    row: &SqliteRow,
+) -> Result<bool, ApiError> {
+    match row.get::<Option<String>, _>("UserId") {
+        Some(user) => allowed_in_transaction(tx, &user).await,
+        None => Ok(row.get::<i64, _>("OfferSource") == 1
+            && row
+                .get::<Option<Vec<u8>>, _>("PublisherKey")
+                .is_some_and(|key| key.len() == 1952)),
+    }
+}
+
 impl Service {
     fn offer_authority_matches(&self, row: &SqliteRow) -> bool {
         row.get::<Vec<u8>, _>("AuthorityId") == self.authority
@@ -219,7 +232,7 @@ impl Service {
         self.live_tx(&mut tx).await?;
         let at = now();
         if let Some(row) =
-            sqlx::query("SELECT * FROM BluefinConnectOffers WHERE ResolveRequestId=?")
+            sqlx::query("SELECT * FROM BluefinAllConnectOffers WHERE ResolveRequestId=?")
                 .bind(device.request_id.to_vec())
                 .fetch_optional(&mut *tx)
                 .await
@@ -233,7 +246,7 @@ impl Service {
             }
             let valid = self.offer_authority_matches(&row)
                 && row.get::<i64, _>("Expires") > at
-                && allowed_in_transaction(&mut tx, &row.get::<String, _>("UserId")).await?;
+                && offer_allowed_in_transaction(&mut tx, &row).await?;
             let result = if valid {
                 resolved(&row, device.request_id)?
             } else {
@@ -275,36 +288,43 @@ impl Service {
                 ));
             }
         }
-        let row = sqlx::query("SELECT * FROM BluefinConnectOffers WHERE ShortCode=? AND Expires>?")
-            .bind(&code)
-            .bind(at)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?;
+        let row =
+            sqlx::query("SELECT * FROM BluefinAllConnectOffers WHERE ShortCode=? AND Expires>?")
+                .bind(&code)
+                .bind(at)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?;
         let Some(row) = row else {
             tx.commit().await.map_err(storage)?;
             return unavailable(device.request_id);
         };
         if !self.offer_authority_matches(&row)
             || row.get::<Option<Vec<u8>>, _>("RecipientKey").is_some()
-            || !allowed_in_transaction(&mut tx, &row.get::<String, _>("UserId")).await?
+            || !offer_allowed_in_transaction(&mut tx, &row).await?
         {
             tx.commit().await.map_err(storage)?;
             return unavailable(device.request_id);
         }
-        let changed = sqlx::query(
-            "UPDATE BluefinConnectOffers SET RecipientKey=?,ResolveRequestId=?,ResolveRequestHash=?
-            WHERE Id=? AND RecipientKey IS NULL AND Expires>?",
-        )
-        .bind(device.peer)
-        .bind(device.request_id.to_vec())
-        .bind(device.request_hash.to_vec())
-        .bind(row.get::<Vec<u8>, _>("Id"))
-        .bind(now())
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?
-        .rows_affected();
+        let update = match row.get::<i64, _>("OfferSource") {
+            0 => {
+                "UPDATE BluefinConnectOffers SET RecipientKey=?,ResolveRequestId=?,ResolveRequestHash=? WHERE Id=? AND RecipientKey IS NULL AND Expires>?"
+            }
+            1 => {
+                "UPDATE BluefinDeviceConnectOffers SET RecipientKey=?,ResolveRequestId=?,ResolveRequestHash=? WHERE Id=? AND RecipientKey IS NULL AND Expires>?"
+            }
+            _ => return Err(failed()),
+        };
+        let changed = sqlx::query(update)
+            .bind(device.peer)
+            .bind(device.request_id.to_vec())
+            .bind(device.request_hash.to_vec())
+            .bind(row.get::<Vec<u8>, _>("Id"))
+            .bind(now())
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?
+            .rows_affected();
         let result = if changed == 1 {
             resolved(&row, device.request_id)?
         } else {
@@ -333,8 +353,44 @@ async fn publish(
     ))
 }
 
+/// Release builders fetch this descriptor only from their configured trusted
+/// HTTPS origin, then ship the pin to every client in that release.
+async fn directory(
+    State(state): State<AppState>,
+) -> Result<Json<bluefin_mesh_connect::connect_directory::ConnectDirectory>, ApiError> {
+    crate::mesh_transport::require_network(&state)?;
+    let mut address = owner(&state)?.address().clone();
+    address
+        .direct_addresses
+        .retain(|address| match address.ip() {
+            std::net::IpAddr::V4(ip) => {
+                !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()
+            }
+            std::net::IpAddr::V6(ip) => {
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_unique_local()
+                    && !ip.is_unicast_link_local()
+            }
+        });
+    let config = bluefin_mesh_connect::connect_directory::ConnectDirectory {
+        version: 1,
+        server_address: address,
+    };
+    config.validate().map_err(|_| {
+        ApiError::ServiceUnavailable(
+            "Configure a public approved relay before publishing connection codes.".into(),
+        )
+    })?;
+    Ok(Json(config))
+}
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/Bluefin/Connect/Offers", post(publish))
+        .route("/Bluefin/Connect/Directory", get(directory))
         .layer(DefaultBodyLimit::max(4096))
 }
+
+#[path = "bluefin_device_connect_offers.rs"]
+mod device_publication;

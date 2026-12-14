@@ -37,9 +37,15 @@ impl<T> Envelope<T> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Publish a private peer invitation using this fresh installation's identity.
+    /// Publication does not grant a media account or relax reciprocal pairing.
+    ConnectOfferPublish {
+        request_id: [u8; 32],
+        invitation: String,
+    },
     /// Resolve a short code through an independently configured pinned directory.
     ConnectOfferResolve {
-        request_id: [u8;32],
+        request_id: [u8; 32],
         short_code: String,
     },
     /// Register a durable library-access request for the authenticated device.
@@ -155,14 +161,20 @@ impl<Password> PasskeyOptionsRequest<Password> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    ConnectOfferPublished {
+        request_id: [u8; 32],
+        offer_id: [u8; 32],
+        short_code: String,
+        expires_at_unix_ms: u64,
+    },
     /// The full private v2 capsule still requires reciprocal device pairing.
     ConnectOfferResolved {
-        request_id: [u8;32],
+        request_id: [u8; 32],
         invitation: String,
         expires_at_unix_ms: u64,
     },
     /// A bound absent, expired or unavailable lookup. Transport errors differ.
-    ConnectOfferNotFound {request_id: [u8;32]},
+    ConnectOfferNotFound { request_id: [u8; 32] },
     /// Stable receipt for a device-key-bound request retained by the NAS.
     DeviceAccessRegistered {
         request_id: [u8; 32],
@@ -349,6 +361,7 @@ impl Request {
             Self::Begin { request_id, .. }
             | Self::Finish { request_id, .. }
             | Self::ConnectOfferResolve { request_id, .. }
+            | Self::ConnectOfferPublish { request_id, .. }
             | Self::DeviceAccessRegister { request_id, .. }
             | Self::DeviceAccessResolve { request_id, .. }
             | Self::DeviceEnroll { request_id, .. } => *request_id,
@@ -360,17 +373,36 @@ impl Request {
             return Err(Error::InvalidMessage);
         }
         match self {
-            Self::ConnectOfferResolve { short_code, .. } => {
-                if short_code.len()!=8 || !short_code.bytes().all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)) {
+            Self::ConnectOfferPublish { invitation, .. } => {
+                if invitation.len() > 2048 {
                     return Err(Error::InvalidMessage);
                 }
-            },
+                let invite = crate::ConnectInvite::parse(invitation)?;
+                invite.require_service(crate::device_link::SERVICE)?;
+                if invite.intent != crate::InviteIntent::Login
+                    || invite.account_hint.is_some()
+                    || invite.authority_id != invite.endpoint_id
+                {
+                    return Err(Error::InvalidMessage);
+                }
+            }
+            Self::ConnectOfferResolve { short_code, .. } => {
+                if short_code.len() != 8
+                    || !short_code
+                        .bytes()
+                        .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+                {
+                    return Err(Error::InvalidMessage);
+                }
+            }
             Self::DeviceAccessRegister { device_label, .. } => {
                 if !valid_device_label(device_label) {
                     return Err(Error::InvalidMessage);
                 }
             }
-            Self::DeviceAccessResolve { registration_id, .. } => {
+            Self::DeviceAccessResolve {
+                registration_id, ..
+            } => {
                 if !valid_id(registration_id) {
                     return Err(Error::InvalidMessage);
                 }
