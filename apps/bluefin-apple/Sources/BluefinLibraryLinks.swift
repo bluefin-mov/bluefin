@@ -268,7 +268,8 @@ struct BluefinLibraryPairingSnapshot {
                     "requestId": approval.requestId, "registrationId": approval.notice.registrationId,
                     "recipientFingerprint": approval.notice.recipientFingerprint,
                 ], owner)
-                guard receipt["state"].string == "removed" else { throw BluefinError.message("The cancelled library access has not been removed yet.") }
+                try requireReceipt(receipt, state: "removed", registration: approval.notice.registrationId,
+                    fingerprint: approval.notice.recipientFingerprint)
                 saved.approvals[index].withdrawn = true
                 saved.approvals[index].superseded = true
                 try persist(saved)
@@ -473,14 +474,23 @@ struct BluefinLibraryPairingSnapshot {
                 saved.manual = manual; try persist(saved)
             }
             guard owns(store, context), store.session == issuer else { return saved }
-            _ = try await io.call("meshDeviceAccessApprove", [
+            let receipt = try await io.call("meshDeviceAccessApprove", [
                 "requestId": manual[index].requestId, "registrationId": manual[index].registrationId!,
                 "recipientFingerprint": manual[index].recipientFingerprint!,
             ], issuer)
+            try requireReceipt(receipt, state: "approved", registration: manual[index].registrationId!,
+                fingerprint: manual[index].recipientFingerprint!)
             manual[index].approved = true; saved.manual = manual; try persist(saved)
             status = "Library access approved. The other device will connect automatically."
         }
         return saved
+    }
+
+    private func requireReceipt(_ receipt: MeshJSON, state: String, registration: String, fingerprint: String) throws {
+        guard receipt["state"].string == state, receipt["registrationId"].string == registration,
+              receipt["recipientFingerprint"].string == fingerprint else {
+            throw BluefinError.message("The library reply does not match this saved access request. Bluefin will retry.")
+        }
     }
 
     private func persist(_ next: BluefinLibraryJournal) throws {
@@ -628,10 +638,12 @@ struct BluefinLibraryPairingSnapshot {
                 saved.approvals[index].superseded = true; try persist(saved); continue
             }
             if !item.approved {
-                _ = try await io.call("meshDeviceAccessApprove", [
+                let receipt = try await io.call("meshDeviceAccessApprove", [
                     "registrationId": item.notice.registrationId, "requestId": item.requestId,
                     "recipientFingerprint": item.notice.recipientFingerprint,
                 ], issuer)
+                try requireReceipt(receipt, state: "approved", registration: item.notice.registrationId,
+                    fingerprint: item.notice.recipientFingerprint)
                 // Save the receipt even if an account transition happened while the request was in flight.
                 saved.approvals[index].approved = true
                 try persist(saved)
