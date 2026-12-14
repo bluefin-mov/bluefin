@@ -19,6 +19,8 @@ pub(super) struct LibraryHandoff {
     #[serde(default)]
     approved: bool,
     #[serde(default)]
+    already_available: Option<String>,
+    #[serde(default)]
     removed: bool,
 }
 impl LibraryHandoff {
@@ -32,6 +34,17 @@ impl LibraryHandoff {
         }
         if let Some(peer) = self.peer {
             if peer.endpoint_id == [0; 32] || peer.certificate_sha256 == [0; 32] {
+                return Err(unavailable());
+            }
+        }
+        if let Some(key) = &self.already_available {
+            if self.peer.is_none()
+                || !bluefin_mesh_connect::library_link::valid_id(key)
+                || self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| &notice.recipient_fingerprint != key)
+            {
                 return Err(unavailable());
             }
         }
@@ -71,11 +84,17 @@ pub(super) fn pending(owner: &Owner) -> bool {
     owner
         .library_handoffs
         .iter()
-        .any(|handoff| !handoff.approved && !handoff.removed)
+        .any(|handoff| !handoff.approved && handoff.already_available.is_none() && !handoff.removed)
 }
 pub(super) fn status(owner: &Owner) -> &'static str {
     if pending(owner) {
         "adding_libraries"
+    } else if owner
+        .library_handoffs
+        .iter()
+        .any(|handoff| handoff.already_available.is_some() && !handoff.removed)
+    {
+        "library_ready"
     } else if owner
         .library_handoffs
         .iter()
@@ -147,10 +166,12 @@ impl Service {
         Ok(())
     }
     pub(super) fn library_waiting(&self, owner: &Owner, peer: Peer) -> bool {
-        owner
-            .library_handoffs
-            .iter()
-            .any(|handoff| handoff.peer == Some(peer) && !handoff.approved && !handoff.removed)
+        owner.library_handoffs.iter().any(|handoff| {
+            handoff.peer == Some(peer)
+                && !handoff.approved
+                && handoff.already_available.is_none()
+                && !handoff.removed
+        })
     }
     pub(super) async fn cancel_library_operation(
         &self,
@@ -247,6 +268,39 @@ impl Service {
                 .map_err(network)?,
             );
         }
+        let available = match &owner.library_host {
+            Some(host) => host.available().map_err(network)?,
+            None => vec![],
+        };
+        for notice in available {
+            let mut next = owner.library_handoffs.clone();
+            let Some(handoff) = next.iter_mut().find(|item| {
+                !item.removed
+                    && item.peer == Some(notice.peer)
+                    && item.route.route_id == notice.route.route_id
+            }) else {
+                continue;
+            };
+            if handoff
+                .notice
+                .as_ref()
+                .is_some_and(|saved| saved.recipient_fingerprint != notice.recipient_fingerprint)
+                || handoff
+                    .already_available
+                    .as_ref()
+                    .is_some_and(|saved| saved != &notice.recipient_fingerprint)
+            {
+                continue;
+            }
+            handoff.already_available = Some(notice.recipient_fingerprint.clone());
+            self.save_library_handoffs(owner, next).await?;
+            owner
+                .library_host
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .acknowledge_available(&[notice])
+                .map_err(network)?;
+        }
         let notices = match &owner.library_host {
             Some(host) => host.notices().map_err(network)?,
             None => vec![],
@@ -256,6 +310,7 @@ impl Service {
             let Some(handoff) = next.iter_mut().find(|item| {
                 !item.removed
                     && !item.approved
+                    && item.already_available.is_none()
                     && item.peer == Some(notice.peer)
                     && item.route.route_id == notice.route.route_id
             }) else {
@@ -293,7 +348,11 @@ impl Service {
         // gone away. It is the original selected account, never a current login.
         for index in 0..owner.library_handoffs.len() {
             let saved = owner.library_handoffs[index].clone();
-            if saved.approved || saved.removed || selected != Some(saved.account) {
+            if saved.approved
+                || saved.already_available.is_some()
+                || saved.removed
+                || selected != Some(saved.account)
+            {
                 continue;
             }
             let (Some(notice), Some(request)) = (&saved.notice, &saved.approval_request) else {
@@ -371,6 +430,7 @@ pub(super) async fn operate_with_library(
                 notice: None,
                 approval_request: None,
                 approved: false,
+                already_available: None,
                 removed: false,
             });
             service.save_library_handoffs(&mut owner, next).await?;

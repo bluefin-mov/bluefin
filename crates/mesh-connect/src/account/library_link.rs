@@ -3,7 +3,7 @@ use super::{Result, err, mesh_connection, text};
 use crate::{
     ServerAddress,
     device_link::Peer,
-    library_link::{LibraryRoute, PeerLibraryRoutes, Registration},
+    library_link::{LibraryAvailabilityNotice, LibraryRoute, PeerLibraryRoutes, Registration},
     native::{DeviceIdentity, library_link::LibraryLinkHost},
 };
 use serde_json::{Value, json};
@@ -81,13 +81,14 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
         let registrations: Vec<Registration> = list(v, "registrations")?;
         let enrollment = mesh_connection::identity(v)?;
         let result = mesh_connection::runtime()?
-            .block_on(crate::native::library_link::exchange(
+            .block_on(crate::native::library_link::exchange_with_available(
                 &pairing,
                 &enrollment,
                 mesh_connection::policy(v)?,
                 peer,
                 address,
                 registrations,
+                list(v, "availableRoutes")?,
             ))
             .map_err(|error| error.to_string())?;
         return serde_json::to_value(result).map_err(|_| invalid());
@@ -153,13 +154,26 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 Some(host) => host.host.notices().map_err(|error| error.to_string())?,
                 None => vec![],
             };
-            Ok(json!({"notices":notices}))
+            let available = match hosts.get(&endpoint_id) {
+                Some(host) => host.host.available().map_err(|error| error.to_string())?,
+                None => vec![],
+            };
+            Ok(json!({"notices":notices,"available":available}))
         }
         "meshLibraryLinkAcknowledge" => {
             let ids: Vec<String> = list(v, "registrationIds")?;
             if let Some(host) = hosts.get(&endpoint_id) {
                 host.host
                     .acknowledge(&ids)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(json!({"acknowledged":true}))
+        }
+        "meshLibraryLinkAcknowledgeAvailability" => {
+            let notices: Vec<LibraryAvailabilityNotice> = list(v, "notices")?;
+            if let Some(host) = hosts.get(&endpoint_id) {
+                host.host
+                    .acknowledge_available(&notices)
                     .map_err(|error| error.to_string())?;
             }
             Ok(json!({"acknowledged":true}))

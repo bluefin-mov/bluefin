@@ -122,6 +122,16 @@ pub struct RegistrationNotice {
     pub recipient_fingerprint: String,
 }
 
+/// Signed report that this receiver verified existing access to the offered route.
+/// It completes handoff work without issuing or transferring any account session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LibraryAvailabilityNotice {
+    pub peer: Peer,
+    pub route: LibraryRoute,
+    pub recipient_fingerprint: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Exchange {
@@ -130,6 +140,8 @@ pub(crate) struct Exchange {
     pub recipient: Peer,
     pub enrollment_public_key: Vec<u8>,
     pub registrations: Vec<Registration>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_routes: Vec<String>,
     pub signature: Vec<u8>,
 }
 impl Exchange {
@@ -145,6 +157,7 @@ impl Exchange {
             recipient,
             enrollment_public_key,
             registrations,
+            available_routes: vec![],
             signature: vec![],
         };
         value.validate()?;
@@ -160,6 +173,7 @@ impl Exchange {
             || self.recipient.certificate_sha256 == [0; 32]
             || self.enrollment_public_key.len() != crate::protocol::ML_DSA_65_PUBLIC_KEY_BYTES
             || self.registrations.len() > MAX_ROUTES
+            || self.available_routes.len() > MAX_ROUTES
         {
             return Err(Error::InvalidFields);
         }
@@ -170,18 +184,39 @@ impl Exchange {
                 return Err(Error::InvalidFields);
             }
         }
+        let mut routes = std::collections::BTreeSet::new();
+        if self
+            .available_routes
+            .iter()
+            .any(|id| !valid_id(id) || !routes.insert(id))
+        {
+            return Err(Error::InvalidFields);
+        }
         Ok(())
     }
     pub(crate) fn proof(&self) -> Result<[u8; 32]> {
         self.validate()?;
-        let bytes = serde_json::to_vec(&(
-            "bluefin/library-link/enrollment-key/v1",
-            self.version,
-            self.sender,
-            self.recipient,
-            &self.enrollment_public_key,
-            &self.registrations,
-        ))
+        // Preserve the original proof for peers that send no availability report.
+        let bytes = if self.available_routes.is_empty() {
+            serde_json::to_vec(&(
+                "bluefin/library-link/enrollment-key/v1",
+                self.version,
+                self.sender,
+                self.recipient,
+                &self.enrollment_public_key,
+                &self.registrations,
+            ))
+        } else {
+            serde_json::to_vec(&(
+                "bluefin/library-link/enrollment-key/availability/v1",
+                self.version,
+                self.sender,
+                self.recipient,
+                &self.enrollment_public_key,
+                &self.registrations,
+                &self.available_routes,
+            ))
+        }
         .map_err(|_| Error::InvalidMessage)?;
         Ok(Sha256::digest(bytes).into())
     }
