@@ -472,3 +472,5 @@ export async function copyMeshCode(value) {
   if (typeof value !== 'string' || value.length > 3072) throw Error('Invalid connection code');
   await navigator.clipboard.writeText(value);
 }
+
+export function notifyLibraryProgress(message){if(typeof message!=="string"||message.length>240)return;globalThis.dispatchEvent?.(new CustomEvent("bluefin-library-progress",{detail:{message}}));}

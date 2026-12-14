@@ -98,6 +98,16 @@ impl Book {
         {
             return self.validate();
         }
+        // A new explicit pairing can retire only abandoned, unbound captures.
+        // A bound unfinished recipient keeps its original authority.
+        for intent in &mut self.intents {
+            if intent.installation == installation && intent.peer.is_none() {
+                intent.cancelled = true;
+            }
+        }
+        if self.intents.len() >= 64 {
+            self.intents.retain(|intent| !intent.cancelled);
+        }
         if self.intents.len() >= 64 {
             return Err(
                 "Too many saved library-sharing requests. Remove an old connected device first."
@@ -267,6 +277,25 @@ impl Book {
         }
         Ok(())
     }
+    pub(crate) fn reconcile_peers(&mut self, installation: [u8; 32], peers: &[Peer]) -> bool {
+        let mut changed = false;
+        for intent in &mut self.intents {
+            if intent.installation == installation
+                && !intent.cancelled
+                && intent.peer.is_some_and(|peer| !peers.contains(&peer))
+            {
+                intent.cancelled = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+    pub(crate) fn cancelled(&self, operation: &str, installation: [u8; 32]) -> bool {
+        self.intents
+            .iter()
+            .find(|intent| intent.operation == operation && intent.installation == installation)
+            .is_none_or(|intent| intent.cancelled)
+    }
     pub(crate) fn remove_peer(&mut self, peer: Peer) {
         for intent in &mut self.intents {
             if intent.peer == Some(peer) {
@@ -383,4 +412,31 @@ mod tests {
         assert!(!book.ready(&op, [2; 32], peer()).unwrap());
         assert!(!book.pending());
     }
+}
+
+/// A transport success is not an authorization receipt for this exact recipient.
+pub(crate) fn validate_receipt(
+    value: &serde_json::Value,
+    state: &str,
+    registration: &str,
+    recipient: &str,
+) -> Result<()> {
+    if value["state"].as_str() != Some(state)
+        || value["registrationId"].as_str() != Some(registration)
+        || value["recipientFingerprint"].as_str() != Some(recipient)
+    {
+        return Err("The library authorization receipt did not match this device.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn library_handoff_receipt_rejects_transport_success_for_another_registration_or_key() {
+    let reply =
+        serde_json::json!({"state":"approved","registrationId":"one","recipientFingerprint":"key"});
+    assert!(validate_receipt(&reply, "approved", "one", "key").is_ok());
+    assert!(validate_receipt(&reply, "removed", "one", "key").is_err());
+    assert!(validate_receipt(&reply, "approved", "two", "key").is_err());
+    assert!(validate_receipt(&reply, "approved", "one", "different").is_err());
 }

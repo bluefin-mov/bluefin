@@ -1063,7 +1063,15 @@ async fn ensure_current(session: &Connected) -> Result<()> {
                     && descriptor.api_origin == session.descriptor.api_origin
                     && descriptor.user_id == session.descriptor.user_id)
         });
-    if !matches {
+    let same_primary=current.as_ref().ok().and_then(|vault|vault.saved.as_ref()).is_some_and(|saved|
+        matches!(&saved.state,Phase::Connected {descriptor,..} if descriptor.id==session.descriptor.id));
+    let secondary = if matches || same_primary {
+        false
+    } else {
+        library_links::owns_session(session).await?
+    };
+    ensure_owner(session)?;
+    if !matches && !secondary {
         let handle = format!("{HANDLE_PREFIX}{}", session.descriptor.id);
         retire_local(&handle, session).await;
         return Err(
@@ -1698,6 +1706,7 @@ async fn revoke_saved(vault: &mut Vault) -> Result<()> {
         return Err("No saved sign-out request.".into());
     };
     revoke_identity(&saved, descriptor, request_id).await?;
+    library_links::record_revoked(descriptor).await?;
     vault.saved = None;
     vault.save().await
 }
@@ -1745,6 +1754,16 @@ pub async fn logout(handle: &str) -> Result<()> {
     session.endpoint.close().await;
     let _operation = Operation::enter()?;
     let mut vault = Vault::load().await?;
+    let is_primary = vault.saved.as_ref().is_some_and(|saved| {
+        matches!(&saved.state,
+        Phase::Connected {descriptor,..} if descriptor.id==session.descriptor.id)
+    });
+    if !is_primary {
+        if library_links::remove_source(&session).await? {
+            return Ok(());
+        }
+        return Err("This saved library source changed before sign-out.".into());
+    }
     let Some(Saved {
         state: Phase::Connected {
             descriptor,

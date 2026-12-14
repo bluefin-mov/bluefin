@@ -123,7 +123,7 @@ function setup({legacyFixture=false,storage,animations,unifiedMusic=false,meshFa
  vm.runInContext(source('public-youtube.js'),context);
  vm.runInContext(source('sports-discovery.js'),context);
  if(unifiedMusic)vm.runInContext(source('music-library.js'),context);
- const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
+ const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={refreshLinkedLibraries,openLinkedLibrary,getLinkedLibraries:()=>linkedLibraries,followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
  vm.runInContext(script,context);
  if(legacyFixture)Object.assign(context.contract,context.legacyAccountFixture);
  return {context,ui:context.contract,root,video,requests,reply,events,documentEvents,windowListeners,item,pending};
@@ -5984,4 +5984,26 @@ test('a typed release year searches providers by title and preserves titles cont
  assert.equal(t.ui.state.route.combinedWindow.at(0).title,'Class of 1999');
  await t.ui.startSearch('1923',{scope:'tvShows'});assert.equal(t.ui.state.route.titleQuery,undefined);
  t.events.pagehide();
+});
+
+test('linked library source entries preserve account ownership while a delayed list resolves',async()=>{
+ let release;
+ const t=setup({engine:async()=>({webLinkedLibraries:()=>new Promise(resolve=>{release=resolve;})})});
+ const loading=t.ui.refreshLinkedLibraries();
+ await new Promise(resolve=>setImmediate(resolve));
+ t.ui.state.epoch++;
+ release(JSON.stringify({libraries:[{id:'a'.repeat(64),label:'Old library',current:true}]}));
+ await loading;
+ assert.equal(t.ui.getLinkedLibraries().length,0);
+});
+test('linked library source list exposes only bounded exact IDs and rejects duplicate or malformed entries',async()=>{
+ let result={libraries:[{id:'a'.repeat(64),label:'Primary library',current:true},{id:'b'.repeat(64),label:'Second library',current:false}]};
+ const t=setup({engine:async()=>({webLinkedLibraries:async()=>JSON.stringify(result)})});
+ await t.ui.refreshLinkedLibraries();
+ assert.equal(t.ui.getLinkedLibraries().length,2);
+ result={libraries:[{id:'a'.repeat(64),label:'Wrong source',current:false},{id:'a'.repeat(64),label:'Duplicate',current:true}]};
+ await assert.rejects(t.ui.refreshLinkedLibraries(),/could not be verified/);
+ assert.equal(t.ui.getLinkedLibraries()[0].label,'Primary library');
+ result={libraries:[{id:'https://not-an-authorized-source',label:'Untrusted',current:false}]};
+ await assert.rejects(t.ui.refreshLinkedLibraries(),/could not be verified/);
 });
