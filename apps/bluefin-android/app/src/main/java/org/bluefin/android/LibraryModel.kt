@@ -11,6 +11,7 @@ import org.json.JSONArray
 import java.util.UUID
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import org.json.JSONObject
 
 class LibraryModel(application: Application) : AndroidViewModel(application) {
@@ -66,6 +67,21 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         localMusic?.takeIf { it.owner == owner }?.let { return it }
         localMusic?.retire()
         return AndroidMusicLibrary(core, owner, viewModelScope).also { localMusic = it }
+    }
+    init {
+        viewModelScope.launch {
+            var observed = core.account
+            core.meshRecoveryOwner.collect { owner ->
+                if (owner == observed) return@collect
+                observed = owner
+                job?.cancel(); ++generation
+                retireLocalMusic(); previousShelves.clear(); selected = null; rows = emptyList()
+                queue = emptyList(); guide = emptyList(); downloads = emptyList(); homeShelves = emptyList()
+                sportsListings = emptyList(); Artwork.clear()
+                cleanupPending = core.cleanupPending; cleanupMessage = core.cleanupMessage
+                if (owner != null) accountReady {} else { busy = false; homeLibraryUnavailable = false }
+            }
+        }
     }
     private fun retireLocalMusic() { localMusic?.retire(); localMusic = null }
     override fun onCleared() { retireLocalMusic(); super.onCleared() }

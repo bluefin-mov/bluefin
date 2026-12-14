@@ -106,8 +106,12 @@ class CoreClient private constructor(private val context: Context?, store: Clean
             override fun available() = !signOutInProgress && !cleanup.cleanupPending && !legacyAccountRetained
             override fun directory(): JSONObject? {
                 val raw = app.getString(R.string.bluefin_connect_directory_json).trim()
-                if (raw.isEmpty()) return null
-                val config = JSONObject(raw)
+                val config = if (raw.isEmpty() || raw.startsWith("$(")) {
+                    val result = meshRequest("meshConnectDirectoryDefault", JSONObject())
+                    // The bridge wraps a null JSON value as an empty Items array.
+                    if (result.keys().asSequence().toSet() == setOf("Items") && result.getJSONArray("Items").length() == 0) return null
+                    result
+                } else JSONObject(raw)
                 require(config.keys().asSequence().toSet() == setOf("version", "serverAddress") && config.getInt("version") == 1)
                 val address = config.getJSONObject("serverAddress")
                 require(address.getString("service") == "bluefin/connect/1")
@@ -126,7 +130,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                 val linked = deviceLinks.receive(code, consentScope = ownerScope)
                 return !linked.pending && expected in linked.peers
             }
-            override suspend fun canBegin() = meshOwned { !it.pendingOrUnavailable && cleanup.account == null }
+            override suspend fun canBegin() = meshOwned { !it.hasPending && !it.storageFailed }
             override suspend fun call(operation: String, fields: JSONObject, owner: Account?): JSONObject {
                 if (owner == null) return withContext(NonCancellable + Dispatchers.IO) {
                     val input = JSONObject(fields.toString())
@@ -137,11 +141,39 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                 }
                 require(operation in setOf("meshLibraryLinkRoute", "meshDeviceAccessApprove", "meshDeviceAccessPreview", "meshConnectOfferPublish", "libraries"))
                 return mutex.withLock {
-                    check(this@CoreClient.account == owner && !cleanup.cleanupPending) { "The library account changed." }
-                    withContext(NonCancellable + Dispatchers.IO) { request(operation, fields, owner) }
+                    check(!signOutInProgress && !cleanup.cleanupPending) { "The library account changed." }
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        if (this@CoreClient.account == owner) request(operation, fields, owner)
+                        else {
+                            check(operation in setOf("meshLibraryLinkRoute", "libraries") && savedLibrarySessions?.session(owner) != null) {
+                                "The library account changed."
+                            }
+                            val admission = admitMesh(owner, additional = true)
+                            sendRequest(operation, fields, owner, prepareMeshRequest(operation, owner, admission))
+                        }
+                    }
                 }
             }
-            override suspend fun accept(session: JSONObject) = meshOwned { it.acceptPairedSession(session) }
+            override suspend fun accept(session: JSONObject, route: JSONObject, expectedOwnerScope: String?) = meshOwned { coordinator ->
+                check(account?.scope == expectedOwnerScope) { "The library account changed." }
+                if (cleanup.account == null) coordinator.acceptPairedSession(session)
+                else {
+                    val primary = cleanup.account
+                    val candidate = coordinator.retainAdditional(session, route.getString("label"))
+                    val admission = admitMesh(candidate, additional = true)
+                    sendRequest("libraries", JSONObject(), candidate, prepareMeshRequest("libraries", candidate, admission))
+                    check(cleanup.account == primary && !cleanup.cleanupPending)
+                    coordinator.archiveSelected()
+                    savedLibrarySessions!!.verified(candidate)
+                    savedLibraryState.value = savedLibrarySessions.choices()
+                }
+            }
+            override suspend fun accounts(): List<Account> = mutex.withLock {
+                val current = this@CoreClient.account
+                val saved = withContext(Dispatchers.IO) { savedLibrarySessions?.choices().orEmpty() }
+                savedLibraryState.value = saved
+                (listOfNotNull(current) + saved.map { it.account }).distinct()
+            }
         }, savedWork = { ConnectBackgroundWork.schedule(app) }, handoffs = libraryHandoffs)
     }
     internal suspend fun recoverConnectInBackground(): Boolean {
@@ -233,8 +265,11 @@ class CoreClient private constructor(private val context: Context?, store: Clean
         val app = checkNotNull(context) { "Protected Bluefin identity storage is unavailable." }
         MeshInstallationIdentity(MeshVault.installation(app)) { meshRequest("meshIdentityCreate", JSONObject()) }
     }
+    private val savedLibrarySessions = context?.let { SavedLibrarySessions(MeshVault.savedLibraries(it)) }
+    private val savedLibraryState = MutableStateFlow<List<SavedLibraryChoice>>(emptyList())
+    internal val savedLibraries: StateFlow<List<SavedLibraryChoice>> get() = savedLibraryState
     private val mesh = meshStore?.let { MeshCoordinator(it, ::meshRequest, ::activateMesh, { cleanup.account },
-        installationSeed = { installationIdentity.seed() }) }
+        installationSeed = { installationIdentity.seed() }, savedSessions = savedLibrarySessions) }
     init {
         // Pending sign-out remains unpublished and uses its receipt path; never
         // admit an indebted account merely to make startup cleanup possible.
@@ -247,10 +282,11 @@ class CoreClient private constructor(private val context: Context?, store: Clean
         }
     }
 
-    private fun admitMesh(owner: Account): MeshAdmission {
+    private fun admitMesh(owner: Account, additional: Boolean = false): MeshAdmission {
         check(!signOutInProgress && !cleanup.cleanupPending && !legacyAccountRetained) { cleanupMessage }
         check(owner.meshSessionId != null)
-        check(cleanup.account == null || cleanup.account == owner) { "Finish sign out before connecting another account." }
+        check(cleanup.account == null || cleanup.account == owner ||
+            (additional && savedLibrarySessions?.session(owner, prepared = true) != null)) { "Finish sign out before connecting another account." }
         val input = decoratedMeshRequest(owner)
         return MeshAdmission(owner, localMeshOwner("meshSessionAdmit", owner, input))
     }
@@ -514,8 +550,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                 check(stamp == captured.stamp) { "The native connection owner changed." }
                 input.put("meshOwner", stamp)
             } catch (failure: Exception) {
-                meshAdmission = null
-                meshAdmissionFailed = true
+                if (cleanup.account == owner) { meshAdmission = null; meshAdmissionFailed = true }
                 throw failure
             }
         }
@@ -630,7 +665,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                             val owner = preparedOwner
                             val result = cleanup.logout()
                             if (result.complete && owner?.meshSessionId != null) {
-                                try { mesh?.retire(owner) }
+                                try { mesh?.retire(owner); savedLibraryState.value = savedLibrarySessions?.choices().orEmpty() }
                                 catch (_: Exception) { return@withContext result.copy(protectedStateComplete = false) }
                             }
                             if (result.complete && mesh?.hasPending == true) {
@@ -702,6 +737,27 @@ class CoreClient private constructor(private val context: Context?, store: Clean
         result
     }
 
+    internal suspend fun refreshSavedLibraries() = mutex.withLock {
+        savedLibraryState.value = withContext(Dispatchers.IO) { savedLibrarySessions?.choices().orEmpty() }
+    }
+    internal suspend fun selectSavedLibrary(owner: Account) = mutex.withLock {
+        withContext(NonCancellable + Dispatchers.IO) {
+            check(!signOutInProgress && !cleanupPending && !legacyAccountRetained) { cleanupMessage }
+            check(savedLibrarySessions?.session(owner) != null) { "This saved library was disconnected." }
+            val previous = account
+            if (previous == owner) return@withContext
+            check(mesh?.hasPending != true) { "Finish the current connection before switching libraries." }
+            mesh?.archiveSelected()
+            val candidate = admitMesh(owner, additional = true)
+            cleanup.selectMesh(previous, owner) {
+                sendRequest("libraries", JSONObject(), owner, prepareMeshRequest("libraries", owner, candidate))
+            }
+            meshAdmission = candidate; meshAdmissionFailed = false; pinnedPlayback = null
+            publishRecoveryOwner()
+            savedLibraryState.value = savedLibrarySessions!!.choices()
+        }
+    }
+
     suspend fun meshView(): MeshView = meshOwned { it.view() }
     suspend fun meshBegin(code: String, accountName: String): MeshView = meshOwned {
         check(cleanup.account == null) { "Sign out before connecting another account." }
@@ -720,8 +776,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
                 meshAdmission = admitMesh(owner)
                 meshAdmissionFailed = false
             } catch (failure: Exception) {
-                meshAdmission = null
-                meshAdmissionFailed = true
+                if (cleanup.account == owner) { meshAdmission = null; meshAdmissionFailed = true }
                 throw failure
             }
         }

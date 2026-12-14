@@ -16,6 +16,22 @@ struct BluefinQrImage {
 enum RustBridge {
     private static let cleanupOperations: Set<String> = ["releasePlayback", "stopPlaybackProxy", "downloadCancel", "freeLibraryCancel", "meshDeviceLinkRetire", "meshApprovalReturnCancel", "cancelKaraokePreparation", "meshCloseResources", "meshSuspendResources", "meshLocalSignOut", "meshRevoke", "retirePreviousServerSession", "peerMediaClose", "peerMediaRevoke", "peerMediaRevokePeer", "peerStorageStop", "peerStorageRevokePeer", "meshProtocolsRevoke", "meshProtocolsRevokePeer", "meshProtocolsLeave", "meshProtocolsStop", "meshProtocolsNetworkChanged"]
 
+    /// Local compiled release configuration; no account or network request is involved.
+    static func compiledConnectDirectory() throws -> MeshJSON? {
+        let request = "{\"operation\":\"meshConnectDirectoryDefault\"}"
+        return try request.withCString { input in
+            guard let output = bluefin_call(input) else { throw BluefinError.message("The Connect directory configuration is unavailable.") }
+            defer { bluefin_free(output) }
+            let data = Data(String(cString: output).utf8)
+            guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  envelope["ok"] as? Bool == true else {
+                throw BluefinError.message("The Connect directory configuration is invalid.")
+            }
+            guard let value = envelope["value"], !(value is NSNull) else { return nil }
+            return try MeshJSON.from(value)
+        }
+    }
+
     private enum MeshOwnerOperation: String {
         case admit = "meshSessionAdmit", capture = "meshSessionOwner"
     }

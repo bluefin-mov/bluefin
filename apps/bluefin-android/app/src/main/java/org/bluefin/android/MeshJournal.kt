@@ -59,7 +59,8 @@ internal class MeshCoordinator(private val store: MeshStore,
     private val request: (String, JSONObject) -> JSONObject,
     private val activate: (Account) -> Unit,
     private val active: () -> Account?,
-    private val installationSeed: () -> String = { error("Protected Bluefin identity storage is unavailable.") }) {
+    private val installationSeed: () -> String = { error("Protected Bluefin identity storage is unavailable.") },
+    private val savedSessions: SavedLibrarySessions? = null) {
     @Volatile private var record = MeshRecord()
     @Volatile var storageFailed = false; private set
     init { try { record = store.load() } catch (_: Exception) { storageFailed = true } }
@@ -67,10 +68,12 @@ internal class MeshCoordinator(private val store: MeshStore,
     val hasPending get() = record.journal != null
     val hasStoredSession get() = record.session != null
     val pendingOrUnavailable get() = storageFailed || hasPending || hasStoredSession
-    val orphaned get() = record.session != null && record.journal == null && active()?.meshSessionId != sessionId()
+    val orphaned get() = record.session != null && record.journal == null && active()?.meshSessionId != sessionId() &&
+        runCatching { savedSessions?.session(sessionAccount(JSONObject(record.session!!))) == null }.getOrDefault(true)
     fun sessionId(): String? = record.session?.let { JSONObject(it).optString("sessionId").takeIf(String::isNotEmpty) }
     fun authenticationReady(owner: Account?): Boolean = !storageFailed && (owner?.meshSessionId == null ||
-        runCatching { record.session?.let { sessionAccount(JSONObject(it)) } == owner }.getOrDefault(false))
+        runCatching { record.session?.let { sessionAccount(JSONObject(it)) } == owner ||
+            (owner != null && savedSessions?.session(owner) != null) }.getOrDefault(false))
 
     private fun reload() {
         try { record = store.load(); storageFailed = false }
@@ -104,7 +107,7 @@ internal class MeshCoordinator(private val store: MeshStore,
         check(owner?.meshSessionId == null || authenticationReady(owner)) {
             "The active account has no matching protected device credential. Keep its recovery state and retry connection recovery or sign-out."
         }
-        if (record.journal == null && active()?.meshSessionId == sessionId() && sessionId() != null) {
+        if (record.journal == null && owner?.meshSessionId != null && authenticationReady(owner)) {
             return MeshView(record.revision, null, "connected", "Connected securely to your library.")
         }
         return view(inspected())
@@ -346,7 +349,8 @@ internal class MeshCoordinator(private val store: MeshStore,
 
     fun decorate(owner: Account, input: JSONObject) {
         reload()
-        val session = record.session?.let(::JSONObject) ?: error("The protected mesh credential is unavailable.")
+        val session = record.session?.let(::JSONObject)?.takeIf { sessionAccount(it) == owner }
+            ?: savedSessions?.session(owner, prepared = true) ?: error("The protected mesh credential is unavailable.")
         check(sessionAccount(session) == owner) { "The protected connection belongs to another account." }
         val checked = request("meshNativeSession", JSONObject().put("session", session))
         input.remove("token"); input.remove("iroh"); input.remove("meshSessionId")
@@ -357,6 +361,10 @@ internal class MeshCoordinator(private val store: MeshStore,
     fun restoreForOwner(owner: Account) {
         reload()
         check(owner.meshSessionId != null)
+        savedSessions?.session(owner)?.let { saved ->
+            request("meshNativeSession", JSONObject().put("session", saved))
+            return
+        }
         val saved = record.session?.let(::JSONObject)
         val completed = if (record.journal != null) inspected().optJSONObject("session") else null
         if (saved != null) {
@@ -402,12 +410,33 @@ internal class MeshCoordinator(private val store: MeshStore,
         activate(owner) // Includes the normal authenticated libraries request before publication.
     }
 
-    fun storedAccount(): Account? { reload(); return record.session?.let { sessionAccount(JSONObject(it)) } }
+    fun archiveSelected() {
+        reload()
+        val owner = active() ?: return
+        val saved = record.session?.let(::JSONObject)?.takeIf { sessionAccount(it) == owner } ?: return
+        request("meshNativeSession", JSONObject().put("session", saved))
+        savedSessions?.retain(saved, owner.server, verified = true)
+    }
+    fun retainAdditional(session: JSONObject, label: String): Account {
+        reload(); check(record.journal == null) { "Finish the saved manual connection first." }
+        request("meshNativeSession", JSONObject().put("session", session))
+        val owner = sessionAccount(session)
+        checkNotNull(savedSessions) { "Protected saved-library storage is unavailable." }.retain(session, label)
+        return owner
+    }
+    fun storedAccount(): Account? {
+        reload()
+        return record.session?.let { sessionAccount(JSONObject(it)) }
+            ?.takeUnless { savedSessions?.session(it) != null && active() != it }
+    }
 
     /** Called only after the account's durable cleanup report confirms completion. */
     fun retire(owner: Account) {
         reload()
+        savedSessions?.remove(owner)
         if (record.session == null) return
+        if (sessionAccount(JSONObject(record.session!!)) != owner &&
+            savedSessions?.session(sessionAccount(JSONObject(record.session!!))) != null) return
         check(sessionAccount(JSONObject(record.session!!)) == owner) { "A newer connection owns protected storage." }
         val pending = record.journal?.let { inspected().optJSONObject("session") }
         check(record.journal == null || pending?.optString("sessionId") == owner.meshSessionId) { "A newer connection attempt is pending." }

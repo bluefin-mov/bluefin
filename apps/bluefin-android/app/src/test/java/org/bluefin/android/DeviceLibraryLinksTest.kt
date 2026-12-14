@@ -46,7 +46,7 @@ class DeviceLibraryLinksTest {
                 else -> exchange(operation, fields, owner)
             }
         }
-        override suspend fun accept(session: JSONObject) { accepted = true }
+        override suspend fun accept(session: JSONObject, route: JSONObject, expectedOwnerScope: String?) { accepted = true }
     }
     private fun handoffConsent(): DeviceLibraryHandoffs = DeviceLibraryHandoffs(Store()).also {
         it.begin("20".repeat(16), owner.scope); it.peerSaved("20".repeat(16), peer)
@@ -387,6 +387,38 @@ class DeviceLibraryLinksTest {
         assertFalse(consent.pending())
         assertTrue(port.operations.contains("meshLibraryLinkAcknowledgeAvailability"))
         assertFalse(port.operations.contains("meshDeviceAccessApprove"))
+    }
+
+    @Test fun differentLibraryKeepsOriginalSelectedAccountAndBindsReceiverScope() = runBlocking {
+        val primary = owner.copy(userId = "primary")
+        val primaryRoute = JSONObject(route.toString()).put("userId", "primary").put("routeId", "22".repeat(32))
+        val saved = journal(); saved.getJSONArray("receivers").getJSONObject(0).put("ownerScope", primary.scope)
+        val store = Store().apply { record = MeshRecord(1, saved.toString(), null) }
+        val port = Port().apply { current = primary }
+        port.exchange = { operation, _, _ ->
+            when (operation) {
+                "meshLibraryLinkRoute" -> primaryRoute
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+                "meshDeviceAccessResolve" -> JSONObject().put("kind", "approved").put("requestId", request)
+                    .put("registrationId", registration).put("session", JSONObject())
+                "meshDeviceAccessSessionPrepare" -> JSONObject().put("deviceSeed", seed).put("userId", "account").put("sessionId", "secondary")
+                "meshLibraryLinkExchange" -> JSONObject().put("routes", JSONArray())
+                else -> error("Unexpected $operation")
+            }
+        }
+        DeviceLibraryLinks(store, port).advance()
+        assertTrue(port.accepted); assertEquals(primary, port.current)
+        assertEquals("connected", store.journal().getJSONArray("receivers").getJSONObject(0).getString("state"))
+        val changed = Port().apply { current = owner }
+        val pending = Store().apply { record = MeshRecord(1, saved.toString(), null) }
+        changed.exchange = { operation, _, _ -> when (operation) {
+            "meshLibraryLinkRoute" -> route
+            "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+            "meshLibraryLinkExchange" -> JSONObject().put("routes", JSONArray())
+            else -> error("Must not adopt under a changed owner")
+        } }
+        DeviceLibraryLinks(pending, changed).advance()
+        assertFalse(changed.accepted); assertFalse(changed.operations.contains("meshDeviceAccessResolve"))
     }
 
 }

@@ -20,6 +20,7 @@ private enum class MeshVaultScope(val directory: String, val alias: String) {
     ACCOUNT("mesh-v1", "bluefin-mesh-v1"),
     DEVICE_LINKS("device-links-v1", "bluefin-device-links-v1"),
     LIBRARY_LINKS("library-links-v1", "bluefin-library-links-v1"),
+    SAVED_LIBRARIES("saved-libraries-v1", "bluefin-saved-libraries-v1"),
     LIBRARY_HANDOFFS("library-handoffs-v1", "bluefin-library-handoffs-v1"),
     INSTALLATION("mesh-installation-v1", "bluefin-mesh-installation-v1")
 }
@@ -107,6 +108,7 @@ internal class MeshVault private constructor(context: Context, private val scope
         private val processLock = Any()
         fun deviceLinks(context: Context): MeshStore = MeshVault(context, MeshVaultScope.DEVICE_LINKS, ::syncMeshDirectory)
         fun libraryLinks(context: Context): MeshStore = MeshVault(context, MeshVaultScope.LIBRARY_LINKS, ::syncMeshDirectory)
+        fun savedLibraries(context: Context) = MeshVault(context, MeshVaultScope.SAVED_LIBRARIES, ::syncMeshDirectory)
         fun libraryHandoffs(context: Context): MeshStore = MeshVault(context, MeshVaultScope.LIBRARY_HANDOFFS, ::syncMeshDirectory)
         fun installation(context: Context): MeshStore = MeshVault(context, MeshVaultScope.INSTALLATION, ::syncMeshDirectory)
     }
@@ -122,7 +124,7 @@ internal object MeshVaultCodec {
     const val MAX_ENVELOPE_BYTES = ((MeshRecord.MAX_BYTES + 16 + 2) / 3) * 4 + 256
     private const val defaultDomain = "bluefin-mesh-v1"
     private fun aad(domain: String): ByteArray {
-        require(domain in setOf(defaultDomain, "bluefin-device-links-v1", "bluefin-mesh-installation-v1", "bluefin-library-links-v1", "bluefin-library-handoffs-v1"))
+        require(domain in setOf(defaultDomain, "bluefin-device-links-v1", "bluefin-mesh-installation-v1", "bluefin-library-links-v1", "bluefin-library-handoffs-v1", "bluefin-saved-libraries-v1"))
         return domain.toByteArray(Charsets.UTF_8)
     }
     fun seal(record: MeshRecord, key: SecretKey, domain: String = defaultDomain): String {

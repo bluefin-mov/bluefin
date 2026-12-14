@@ -36,7 +36,8 @@ import XCTest
         io.canBegin = { true }
         io.directory = { nil }
         io.savedWork = {}
-        io.accept = { _, _ in XCTFail("Unexpected account adoption") }
+        io.accounts = { $0.session.map { [$0] } ?? [] }
+        io.accept = { _, _, _ in XCTFail("Unexpected account adoption") }
         return io
     }
 
@@ -50,7 +51,7 @@ import XCTest
         let prepared = MeshSavedSession(serverAddress: route.serverAddress, sessionId: "session",
             deviceSeed: identity.deviceSeed, apiOrigin: "https://library.example",
             deviceId: identity.deviceId, userId: route.userId)
-        io.accept = { _, session in
+        io.accept = { _, session, _ in
             XCTAssertEqual(saved.receivers.first?.session?.sessionId, session.sessionId,
                 "Persist the exact device session before account adoption")
             accepted = true
@@ -427,6 +428,39 @@ import XCTest
         try await BluefinLibraryLinks(io: io, automaticallyRecover: false)
             .advance(pairing: snapshot, store: store, context: store.accountContext)
         XCTAssertTrue(acknowledged)
+    }
+
+    func testAdditionalLibraryAdoptionPreservesPrimaryAndOriginalScope() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        var primary = AccountSession(server: "https://primary.example", token: "", userId: "primary",
+            username: "Primary", deviceId: "device", allowHttp: false)
+        primary.meshSessionId = "primary-session"; store.session = primary
+        let primaryRoute = BluefinLibraryRoute(routeId: String(repeating: "2", count: 64),
+            serverAddress: route.serverAddress, userId: "primary", label: "Primary")
+        var item = receiver(registered: true); item.ownerSessionId = primary.meshSessionId
+        var saved = BluefinLibraryJournal(receivers: [item]); var adopted = false
+        var io = isolatedIO(); io.load = { saved }; io.save = { saved = $0 }
+        let prepared = MeshSavedSession(serverAddress: route.serverAddress, sessionId: "secondary",
+            deviceSeed: identity.deviceSeed, apiOrigin: "https://library.example", deviceId: identity.deviceId, userId: route.userId)
+        io.accept = { captured, session, route in
+            XCTAssertEqual(captured.session, primary); XCTAssertEqual(session.sessionId, prepared.sessionId)
+            XCTAssertEqual(saved.receivers.first?.ownerSessionId, primary.meshSessionId)
+            XCTAssertEqual(route, self.route); adopted = true
+        }
+        io.call = { operation, fields, _ in
+            switch operation {
+            case "meshLibraryLinkRoute": return try self.json(primaryRoute)
+            case "meshLibraryLinkListen": return .object([:])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([])])
+            case "meshDeviceAccessResolve": return try MeshJSON.from(["kind": "approved", "requestId": fields["requestId"]!,
+                "registrationId": fields["registrationId"]!, "session": [:]])
+            case "meshDeviceAccessSessionPrepare": return try self.json(prepared)
+            case "meshLibraryLinkExchange": return .object(["routes": .array([])])
+            default: XCTFail("Unexpected " + operation); throw CancellationError()
+            }
+        }
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertTrue(adopted); XCTAssertEqual(store.session, primary); XCTAssertEqual(saved.receivers.first?.state, "connected")
     }
 
 }

@@ -321,6 +321,77 @@ struct PublicPlaybackProgress {
         await refresh()
     }
 
+    func acceptSharedLibrary(_ mesh: MeshSavedSession, route: BluefinLibraryRoute) async throws {
+        guard let previous = session else {
+            try await acceptMeshSession(mesh, username: route.label)
+            return
+        }
+        let generation = accountGeneration
+        guard !preview, !signingOut, !requiresNativeReconnect, previous.meshSessionId != nil,
+              mesh.userId == route.userId, MeshServerIdentity.digest(route.serverAddress) == mesh.serverIdentity,
+              try !MeshRevocationVault.contains(mesh.sessionId) else {
+            throw BluefinError.message("The shared library no longer belongs to this connection.")
+        }
+        var candidate = AccountSession(server: mesh.apiOrigin, token: "", userId: mesh.userId,
+            username: route.label, deviceId: mesh.deviceId, allowHttp: false)
+        candidate.meshSessionId = mesh.sessionId; candidate.meshServerIdentity = mesh.serverIdentity
+        try MeshSessionVault.save(mesh)
+        try RustBridge.admitMeshSession(mesh)
+        let _: ItemPage = try await RustBridge.call("libraries", session: candidate)
+        try Task.checkCancellation()
+        guard accountGeneration == generation, session == previous, !signingOut else { throw CancellationError() }
+        try BluefinSavedLibraries.shared.save(previous, label: previous.username)
+        try BluefinSavedLibraries.shared.save(candidate, label: route.label)
+    }
+
+    func selectSavedLibrary(_ reference: String) async throws {
+        let generation = accountGeneration
+        let previous = session
+        guard !preview, !signingOut, !requiresNativeReconnect,
+              playback == nil, !startingPlayback, pendingPreparation == nil else {
+            throw BluefinError.message("Stop playback before switching libraries.")
+        }
+        guard let selected = try BluefinSavedLibraries.shared.load().first(where: { $0.id == reference }),
+              try !MeshRevocationVault.contains(reference) else {
+            throw BluefinError.message("This saved library was disconnected. Connect it again to restore access.")
+        }
+        if previous == selected.account { return }
+        let mesh = try MeshSessionVault.load(reference: reference)
+        guard mesh.userId == selected.account.userId, mesh.deviceId == selected.account.deviceId,
+              mesh.serverIdentity == selected.account.meshServerIdentity else {
+            throw BluefinError.message("The saved library identity changed.")
+        }
+        try RustBridge.admitMeshSession(mesh)
+        let page: ItemPage = try await RustBridge.call("libraries", session: selected.account)
+        try Task.checkCancellation()
+        guard accountGeneration == generation, session == previous, !signingOut,
+              playback == nil, !startingPlayback else { throw CancellationError() }
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        try await WatchCompanion.shared.beginAccountChange()
+        defer { WatchCompanion.shared.endAccountChange() }
+        #endif
+        guard accountGeneration == generation, session == previous, !signingOut,
+              playback == nil, !startingPlayback else { throw CancellationError() }
+        if let previous { try BluefinSavedLibraries.shared.save(previous, label: previous.username) }
+        var selectedAccount = selected.account
+        selectedAccount.companionGeneration = UUID()
+        try SessionVault.save(selectedAccount)
+        accountGeneration = UUID(); playbackRevision = UUID()
+        meshRecovery.stop()
+        appleMusic.unbind(); offline.disconnect(); sports.disconnect(); Artwork.clearCache()
+        #if os(tvOS)
+        TopShelfSnapshot.clear()
+        #endif
+        resetHomePersonalization(); initialHomeLoaded = false; homeRevision = UUID(); refreshID = nil
+        musicQueue = []; unshuffledQueue = []; freeAudioItems = [:]; freeAudioCollection = nil
+        musicIndex = 0; musicExpanded = false; musicShuffled = false; musicRepeat = .off
+        session = selectedAccount; libraries = page.Items
+        home = .init(resume: [], latest: [], nextUp: []); meshPairing = nil
+        restoreMusicQueue()
+        await refresh()
+        BluefinLibraryLinks.shared.resume()
+    }
+
     func openMeshPairingLink(_ url: URL) async {
         guard !signingOut, !preview, meshPairing == nil else { return }
         let code = url.absoluteString
@@ -1391,6 +1462,7 @@ struct PublicPlaybackProgress {
             if let previousSession { try await MeshRevocationQueue.shared.prepare(previousSession) }
             guard accountGeneration == generation else { return }
             try SessionVault.clear()
+            if let reference = previousSession?.meshSessionId { try BluefinSavedLibraries.shared.remove(reference) }
         } catch {
             guard accountGeneration == generation else { return }
             // Keep cleanup credentials if they could not be durably transferred.

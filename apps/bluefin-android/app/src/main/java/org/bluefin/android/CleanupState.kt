@@ -159,6 +159,19 @@ internal class CleanupCoordinator(private val store: CleanupStore,
         state = state.copy(pending = false)
     }
 
+    /** Explicit selection retains both sessions; outstanding cleanup can never transfer owners. */
+    fun selectMesh(expected: Account?, owner: Account, verify: () -> Unit) {
+        owner.validate(); check(owner.meshSessionId != null)
+        check(account == expected && !cleanupPending && !state.uncertainPlayback && state.resources.isEmpty()) {
+            "Stop playback and finish pending cleanup before switching libraries."
+        }
+        verify()
+        check(account == expected && !cleanupPending)
+        val next = CleanupState(owner, pending = false)
+        persist(next, finish = true)
+        state = next
+    }
+
     /** Recover an issued credential whose account activation/retirement was interrupted. */
     fun retainMeshForCleanup(owner: Account) {
         owner.validate(); check(owner.meshSessionId != null)

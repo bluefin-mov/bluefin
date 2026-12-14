@@ -429,6 +429,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         DeviceMeshProtocolsPanel(coordinator, view, television, state.busy || importing) { state.refresh() }
         DevicePeerMusicPanel(core, coordinator, view, television, state.busy || importing) { state.refresh() }
 
+        SavedLibrarySelection(core)
         if (core.account?.meshSessionId != null) {
             HorizontalDivider()
             Text("Manage the connected library’s own device links and sharing permissions. Administrator access is required.")
@@ -493,4 +494,30 @@ internal fun DeviceLinkLifetimePicker(
             }
         }
     }
+}
+
+@Composable private fun SavedLibrarySelection(core: CoreClient) {
+    val libraries by core.savedLibraries.collectAsState()
+    val selected by core.meshRecoveryOwner.collectAsState()
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(core) {
+        try { core.refreshSavedLibraries() } catch (failure: Exception) { problem = failure.message }
+    }
+    if (libraries.isNotEmpty()) {
+        Text("Your libraries", style = MaterialTheme.typography.titleMedium)
+        for (library in libraries) {
+            OutlinedButton(enabled = !busy && selected != library.account, onClick = {
+                busy = true; problem = null
+                scope.launch {
+                    try { core.selectSavedLibrary(library.account) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (failure: Exception) { problem = failure.message }
+                    finally { busy = false }
+                }
+            }) { Text(library.label + if (selected == library.account) " · Selected" else "") }
+        }
+    }
+    problem?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 }
