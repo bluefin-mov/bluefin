@@ -44,6 +44,7 @@ struct Authority {
     durable: bool,
     revision: AtomicU64,
     persisted_revision: AtomicU64,
+    active_receipts: AtomicU64,
 }
 
 impl Authority {
@@ -176,6 +177,7 @@ impl DeviceLinkHost {
             durable,
             revision: AtomicU64::new(1),
             persisted_revision: AtomicU64::new(if durable { 0 } else { 1 }),
+            active_receipts: AtomicU64::new(0),
         });
         #[cfg(not(target_arch = "wasm32"))]
         let bind_address = endpoint
@@ -262,6 +264,7 @@ impl DeviceLinkHost {
             durable: true,
             revision: AtomicU64::new(snapshot.revision),
             persisted_revision: AtomicU64::new(snapshot.revision),
+            active_receipts: AtomicU64::new(0),
         });
         let worker = spawn(serve(endpoint.clone(), authority.clone()));
         Ok(Self {
@@ -331,8 +334,9 @@ impl DeviceLinkHost {
         let mut status =
             enrollment.status(Instant::now() >= self.authority.deadline_for(enrollment));
         if self.authority.durable
-            && self.authority.persisted_revision.load(Ordering::Acquire)
+            && (self.authority.persisted_revision.load(Ordering::Acquire)
                 < self.authority.revision.load(Ordering::Acquire)
+                || self.authority.active_receipts.load(Ordering::Acquire) != 0)
         {
             status.replaceable = false;
         }
@@ -551,7 +555,17 @@ async fn serve(endpoint: PqcEndpoint, authority: Arc<Authority>) {
     endpoint.close().await;
 }
 
+// A committed final acknowledgement is not yet a delivered network receipt.
+// The owner's next status poll must not retire its transport during that gap.
+struct ActiveReceipt<'a>(&'a AtomicU64);
+impl Drop for ActiveReceipt<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 async fn accept(connection: &mut PqcConnection, authority: &Authority) -> Result<()> {
+    authority.active_receipts.fetch_add(1, Ordering::AcqRel);
+    let _receipt = ActiveReceipt(&authority.active_receipts);
     let claim: Claim = connection.receive().await?;
     if claim.invitation_id != authority.invitation_id
         || !bool::from(claim.secret.ct_eq(&authority.secret))
