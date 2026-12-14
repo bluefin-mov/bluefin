@@ -13,6 +13,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Actual JNI, protected Android storage, generated fin images and ephemeral local Iroh peers. */
 @RunWith(AndroidJUnit4::class)
@@ -48,7 +49,11 @@ class NativeDeviceLinksTest {
             return decodeNativeReply(operation, JSONObject(NativeCore.invoke(input.toString())))
         }
         val hostStore = store("host"); val recipientStore = store("recipient")
-        val host = DeviceLinkCoordinator(hostStore, NativeDeviceLinkPort(::raw), automaticObservation = false)
+        val awaitingHandoff = AtomicBoolean(true)
+        // Network receipts wait for the issuer snapshot to reach protected storage.
+        // Run the same app-owned observer as production while the claimant is in flight.
+        val host = DeviceLinkCoordinator(hostStore, NativeDeviceLinkPort(::raw), automaticObservation = true,
+            libraryHandoffPending = { awaitingHandoff.get() })
         val recipient = DeviceLinkCoordinator(recipientStore, NativeDeviceLinkPort(::raw), automaticObservation = false)
         var completed = false
         var failure: Throwable? = null
@@ -82,6 +87,8 @@ class NativeDeviceLinksTest {
             assertTrue("A second identity cannot claim the consumed invitation",
                 refused.isFailure || refused.getOrNull()?.optString("state") == "unavailable")
 
+            awaitingHandoff.set(false)
+            host.refresh() // Save the final issuer receipt only after the explicit fixture handoff barrier.
             val confirmed = recipient.resume()
             assertEquals(1, confirmed.peers.size)
             assertFalse(confirmed.pending)
@@ -110,6 +117,8 @@ class NativeDeviceLinksTest {
         } finally {
             try {
                 // Settle only the fixture's own receipt/host; never reset global state or another owner.
+                awaitingHandoff.set(false)
+                runCatching { host.refresh() }
                 runCatching { recipient.resume() }
                 val final = host.closeCode()
                 check(!final.pending) { "Fixture device-link retirement needs recovery; preserve its protected journal." }
