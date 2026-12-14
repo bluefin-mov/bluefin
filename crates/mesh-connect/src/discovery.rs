@@ -153,6 +153,7 @@ impl Advertisement {
     /// direct addresses; the caller retains its previously approved relays.
     /// The caller must prove pinned PQ possession at the candidate before
     /// persisting the changed routes.
+    #[cfg(any(feature = "native", feature = "browser"))]
     pub fn matched_device_address(
         &self,
         peer: &crate::device_link::Peer,
@@ -278,6 +279,7 @@ mod tests {
         assert!(!format!("{:?}", ad.to_txt()).contains("secret"));
     }
 
+    #[cfg(any(feature = "native", feature = "browser"))]
     #[test]
     fn device_route_candidates_require_both_saved_pins_and_keep_approved_relays() {
         let mut address = address();
