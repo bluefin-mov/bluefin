@@ -142,6 +142,10 @@ import XCTest
                 return try MeshJSON.from(["state": "approved", "registrationId": fields["registrationId"]!,
                     "recipientFingerprint": fields["recipientFingerprint"]!])
             case "meshLibraryLinkAcknowledge": return .object(["acknowledged": .bool(true)])
+            case "meshLibraryLinkExchange":
+                XCTAssertNil(captured, "Peer discovery must not borrow the newly selected account")
+                XCTAssertEqual(try self.json(self.peer), try MeshJSON.from(fields["peer"]!))
+                return .object(["routes": .array([])])
             default: XCTFail("Unexpected operation " + operation); throw CancellationError()
             }
         }
