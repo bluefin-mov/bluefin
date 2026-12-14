@@ -39,6 +39,7 @@ mod peer_storage;
 mod peer_storage_custody;
 mod playback_resources;
 mod premium;
+mod media_relationships;
 #[cfg(feature = "iroh-probe")]
 mod probe;
 mod public_access;
@@ -1095,6 +1096,11 @@ pub fn call(v: &Value) -> Result<Value> {
         "serverDiscoverySearch" | "serverDiscoveryAction" | "submitServerAction"
     ) {
         return discovery::call(&api, op);
+    }
+    if matches!(op, "seriesRelationship" | "seriesSeasons" | "seriesEpisodes" |
+        "itemCollections" | "collectionMovies" | "movieFranchise" |
+        "movieFranchiseLibrary" | "movieFranchiseCatalog") {
+        return media_relationships::call(&api, op);
     }
     if matches!(op, "trailersCatalog" | "trailersDetail") {
         return trailers::call(&api, op);

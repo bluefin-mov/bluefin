@@ -199,6 +199,9 @@ enum MediaDestination: Hashable {
     case trailers(String)
     case collections
     case collection(title: String, parent: MediaItem?, types: String?)
+    case related(title: String, list: RelatedMediaList)
+    case movieFranchise(MovieFranchiseReference, MediaItem)
+    case catalogMovie(HostedCatalogPage.Title)
     case account
     case trailerCatalog
     case channel(MediaItem)
@@ -219,6 +222,12 @@ enum MediaDestination: Hashable {
         case .collections: LibrariesView().bluefinBackNavigation(back)
         case .collection(let title, let parent, let types):
             ItemGrid(title: title, parent: parent, includeItemTypes: types).bluefinBackNavigation(back)
+        case .related(let title, let list):
+            ItemGrid(title: title, parent: nil, relationship: list).bluefinBackNavigation(back)
+        case .movieFranchise(let reference, let current):
+            MovieFranchiseView(reference: reference, current: current).bluefinBackNavigation(back)
+        case .catalogMovie(let movie):
+            HostedCatalogDetail(item: movie).bluefinBackNavigation(back)
         case .account: SettingsView().bluefinBackNavigation(back)
         case .trailerCatalog: TrailersView(onBack: back)
         case .channel(let channel): LiveChannelView(channel: channel).bluefinBackNavigation(back)
@@ -817,63 +826,10 @@ private struct TVFeaturedItem: View {
 }
 
 struct TVEpisodeShelf: View {
-    @EnvironmentObject private var store: LibraryStore
     let parent: MediaItem
-    @State private var entries: [MediaItem] = []
-    @State private var failure: String?
-    @State private var loaded = false
-    @State private var isSeasons = false
-    @State private var hasMore = false
-    @State private var retry = UUID()
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            if !loaded { ProgressView("Loading episodes") }
-            if let failure {
-                Text(failure).font(.callout).foregroundStyle(.secondary)
-                Button("Try again") { retry = UUID() }
-            } else if loaded && entries.isEmpty {
-                Text("No episodes are available to this account.").foregroundStyle(.secondary)
-            } else {
-                if !entries.isEmpty {
-                    MediaShelf(title: isSeasons ? "Seasons" : "Episodes", items: entries)
-                }
-                if hasMore {
-                    MediaNavigationLink(destination: .collection(title: parent.title, parent: parent,
-                                                                  types: isSeasons ? "Season" : "Episode")) {
-                        Text(isSeasons ? "All seasons" : "All episodes")
-                    }.buttonStyle(.bordered)
-                }
-            }
-        }.task(id: retry) { await load() }
-    }
-
-    private func load() async {
-        loaded = false; failure = nil
-        defer { if !Task.isCancelled { loaded = true } }
-        do {
-            if parent.Type == "Series" {
-                let seasons = try await store.items(parent: parent, includeItemTypes: "Season")
-                try Task.checkCancellation()
-                if !seasons.Items.isEmpty { show(seasons, seasons: true); return }
-            }
-            let episodes = try await store.items(parent: parent, includeItemTypes: "Episode")
-            try Task.checkCancellation()
-            show(episodes, seasons: false)
-        } catch is CancellationError {} catch { failure = error.localizedDescription }
-    }
-
-    private func show(_ page: ItemPage, seasons: Bool) {
-        isSeasons = seasons
-        entries = page.Items.sorted {
-            let left = ($0.ParentIndexNumber ?? 0, $0.IndexNumber ?? 0)
-            let right = ($1.ParentIndexNumber ?? 0, $1.IndexNumber ?? 0)
-            if left != right { return left < right }
-            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-        }
-        hasMore = (page.TotalRecordCount ?? page.Items.count) > page.Items.count
-    }
+    var body: some View { SeriesContents(parent: parent) }
 }
+
 #endif
 
 extension View {

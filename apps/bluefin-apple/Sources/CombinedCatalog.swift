@@ -19,9 +19,9 @@ struct CatalogSearchTerm {
 }
 
 struct HostedCatalogPage: Decodable, Sendable {
-    struct Title: Decodable, Sendable {
-        struct Identifier: Decodable, Sendable { let kind: String; let value: Int }
-        struct ImageCredit: Decodable, Sendable { let url: URL; let credit: String; let sourceUrl: URL }
+    struct Title: Decodable, Sendable, Hashable {
+        struct Identifier: Decodable, Sendable, Hashable { let kind: String; let value: Int }
+        struct ImageCredit: Decodable, Sendable, Hashable { let url: URL; let credit: String; let sourceUrl: URL }
         let id: Identifier
         let title: String
         let year: Int?
@@ -694,7 +694,7 @@ private struct CatalogHitLink<Content: View>: View {
     }
 }
 
-private struct HostedCatalogDetail: View {
+struct HostedCatalogDetail: View {
     let item: HostedCatalogPage.Title
     @StateObject private var matches = CatalogLibraryModel()
     var body: some View {
