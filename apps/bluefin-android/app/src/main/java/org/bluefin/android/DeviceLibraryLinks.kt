@@ -264,6 +264,31 @@ internal class DeviceLibraryLinks(
         }
     }
 
+    /** First selection of this journal's own prepared session transfers remaining unowned work.
+     * Explicit switches to another account still fail the ordinary owner fence. */
+    private suspend fun resumeFirstLibrarySelection(journal: JSONObject) {
+        val selected = port.account() ?: return
+        val sessionId = selected.meshSessionId ?: return
+        val peers = port.pairing()?.libraryPeers.orEmpty()
+        val adopted = entries(journal, "receivers").firstOrNull { item ->
+            val prepared = item.optJSONObject("session")
+            receiverOwner(item) == null && item.optString("state") == "connecting" && prepared != null &&
+                DeviceLinkPeer.parse(item.getJSONObject("peer")) in peers &&
+                prepared.optString("sessionId") == sessionId && prepared.optString("userId") == selected.userId &&
+                prepared.optString("deviceId") == selected.deviceId && prepared.optString("apiOrigin") == selected.server &&
+                prepared.optString("deviceSeed") == item.getString("deviceSeed")
+        } ?: return
+        val identity = adopted.getString("deviceSeed")
+        for (item in entries(journal, "receivers")) if (receiverOwner(item) == null &&
+            item.getString("deviceSeed") == identity && !terminal(item)) item.put("ownerScope", selected.scope)
+        for (lookup in entries(journal, "lookups")) if (lookup.optString("ownerScope").let { it.isEmpty() || it == "null" } &&
+            lookup.getString("deviceSeed") == identity && !lookup.isNull("code") && !lookup.isNull("peer")) {
+            lookup.put("ownerScope", selected.scope)
+            if (lookup.isNull("issuerScopes")) lookup.put("issuerScopes", JSONArray())
+        }
+        save(journal)
+    }
+
     private fun requireReceipt(receipt: JSONObject, state: String, registration: String, fingerprint: String) {
         check(receipt.optString("state") == state && receipt.optString("registrationId") == registration &&
             receipt.optString("recipientFingerprint") == fingerprint) {
@@ -326,6 +351,7 @@ internal class DeviceLibraryLinks(
             check(journal.getInt("version") == 1)
             withdrawCancelled(journal)
             if (!port.available()) return@withContext handoffs?.withdrawalScopes()?.isNotEmpty() == true
+            resumeFirstLibrarySelection(journal)
             advanceLookups(journal)
             advanceManual(journal)
             val pairing = port.pairing() ?: return@withContext handoffs?.pending() == true
@@ -470,6 +496,7 @@ internal class DeviceLibraryLinks(
                         item.put("session", session).put("state", "connecting"); replace(journal, "receivers", index, item)
                         if (!ownsReceiver(item) || peer !in (port.pairing()?.libraryPeers ?: emptyList())) return@withContext true
                         port.accept(session, receiverRoute, receiverOwner(item))
+                        resumeFirstLibrarySelection(journal)
                         item.put("state", "connected"); item.remove("session")
                         replace(journal, "receivers", index, item)
                         state.value = DeviceLibraryProgress("Library ready")

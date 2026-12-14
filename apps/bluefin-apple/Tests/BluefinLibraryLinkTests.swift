@@ -112,7 +112,7 @@ import XCTest
         XCTAssertNil(saved.receivers.first?.registrationId)
     }
 
-    func testChangingIssuerCannotApproveThePreviouslyVisibleLibrary() async throws {
+    func testChangingSelectedAccountUsesOnlyPreviouslyCapturedOriginalConsent() async throws {
         let store = LibraryStore(loadSession: { nil })
         var issuer = AccountSession(server: "https://library.example", token: "", userId: "account",
             username: "Account", deviceId: "issuer", allowHttp: false)
@@ -126,7 +126,7 @@ import XCTest
         try io.handoffs.begin(String(repeating: "d", count: 32), issuer: issuer)
         try io.handoffs.peerSaved(peer, requestId: String(repeating: "d", count: 32))
         io.load = { saved }; io.save = { saved = $0 }
-        io.call = { operation, _, _ in
+        io.call = { operation, fields, captured in
             switch operation {
             case "meshLibraryLinkRoute": return try self.json(self.route)
             case "meshLibraryLinkListen": return .object(["listening": .bool(true)])
@@ -136,13 +136,20 @@ import XCTest
                 return .object(["requestId": .string(String(repeating: "c", count: 64))])
             case "meshDeviceAccessApprove":
                 approvals += 1
-                return .object(["approved": .bool(true)])
+                XCTAssertEqual(captured?.meshSessionId, "issuer-session")
+                XCTAssertEqual(captured?.userId, "account")
+                XCTAssertEqual(store.session?.userId, "different-account")
+                return try MeshJSON.from(["state": "approved", "registrationId": fields["registrationId"]!,
+                    "recipientFingerprint": fields["recipientFingerprint"]!])
+            case "meshLibraryLinkAcknowledge": return .object(["acknowledged": .bool(true)])
             default: XCTFail("Unexpected operation " + operation); throw CancellationError()
             }
         }
         try await BluefinLibraryLinks(io: io).advance(pairing: snapshot, store: store, context: store.accountContext)
-        XCTAssertEqual(approvals, 0)
-        XCTAssertTrue(saved.approvals.isEmpty)
+        XCTAssertEqual(approvals, 1)
+        XCTAssertEqual(saved.approvals.count, 1)
+        XCTAssertTrue(try XCTUnwrap(saved.approvals.first).approved)
+        XCTAssertEqual(saved.approvals.first?.issuerSessionId, "issuer-session")
     }
     func testManualInputUsesShortCodeApprovalWithoutDecodingACapsule() async throws {
         let store = LibraryStore(loadSession: { nil })
@@ -544,6 +551,62 @@ import XCTest
         response = .object(exact)
         try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advanceManualOnly(store: store, context: store.accountContext)
         XCTAssertEqual(saved.manual?.first?.approved, true)
+    }
+
+    func testFirstPreparedLibraryRestoresOwnershipOfOtherRoutesBeforeFurtherEffects() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        var primary = AccountSession(server: "https://library.example", token: "", userId: "account", username: "Account",
+            deviceId: identity.deviceId, allowHttp: false)
+        primary.meshSessionId = "first-created-session"; store.session = primary
+        let prepared = MeshSavedSession(serverAddress: route.serverAddress, sessionId: primary.meshSessionId!,
+            deviceSeed: identity.deviceSeed, apiOrigin: primary.server, deviceId: identity.deviceId, userId: primary.userId)
+        var first = receiver(registered: true); first.state = "connecting"; first.session = prepared
+        let secondRoute = BluefinLibraryRoute(routeId: String(repeating: "d", count: 64),
+            serverAddress: route.serverAddress, userId: "second", label: "Second")
+        let second = BluefinLibraryReceiver(peer: peer, route: secondRoute, requestId: String(repeating: "e", count: 64),
+            revokeRequestId: String(repeating: "f", count: 64), deviceId: identity.deviceId,
+            registrationId: String(repeating: "2", count: 64), state: "pending")
+        let lookup = BluefinConnectLookup(shortCode: "ABCD-EFGH", requestId: String(repeating: "3", count: 64),
+            deviceId: identity.deviceId, serverAddress: route.serverAddress, issuerSessionId: nil,
+            state: "resolved", code: "MC1-FIXTURE", peer: peer, issuerScopes: [])
+        var saved = BluefinLibraryJournal(lookups: [lookup], receivers: [first, second])
+        var io = isolatedIO(); var reject = true; var operations: [String] = []; var accepted = false
+        io.load = { saved }; io.save = { value in
+            if reject { throw BluefinError.message("Synthetic protected write failure") }
+            saved = value
+        }
+        io.accept = { captured, session, _ in
+            XCTAssertTrue(captured === store); XCTAssertEqual(session.sessionId, "second-created-session")
+            XCTAssertEqual(saved.receivers[1].ownerSessionId, primary.meshSessionId); accepted = true
+        }
+        io.call = { operation, fields, _ in
+            operations.append(operation)
+            switch operation {
+            case "meshLibraryLinkRoute": return try self.json(self.route)
+            case "meshLibraryLinkListen": return .object([:])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([])])
+            case "meshLibraryLinkExchange": return .object(["routes": .array([])])
+            case "meshDeviceAccessResolve":
+                XCTAssertEqual(fields["requestId"] as? String, second.requestId)
+                return try MeshJSON.from(["kind": "approved", "requestId": second.requestId,
+                    "registrationId": second.registrationId!, "session": [:]])
+            case "meshDeviceAccessSessionPrepare": return try self.json(MeshSavedSession(serverAddress: secondRoute.serverAddress,
+                sessionId: "second-created-session", deviceSeed: self.identity.deviceSeed, apiOrigin: primary.server,
+                deviceId: self.identity.deviceId, userId: secondRoute.userId))
+            default: XCTFail("Unexpected " + operation); throw CancellationError()
+            }
+        }
+        do {
+            try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: snapshot, store: store, context: store.accountContext)
+            XCTFail("Ownership transfer must be durable before continuation")
+        } catch {}
+        XCTAssertTrue(operations.isEmpty); XCTAssertNil(saved.receivers[1].ownerSessionId)
+        reject = false
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertTrue(accepted); XCTAssertEqual(store.session, primary)
+        XCTAssertEqual(saved.receivers.map(\.state), ["connected", "connected"])
+        XCTAssertTrue(saved.receivers.allSatisfy { $0.ownerSessionId == primary.meshSessionId })
+        XCTAssertEqual(saved.lookups?.first?.state, "connected"); XCTAssertEqual(saved.lookups?.first?.issuerScopes, [])
     }
 
 }

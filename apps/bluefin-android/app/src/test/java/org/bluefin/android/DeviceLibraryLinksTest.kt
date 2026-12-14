@@ -32,6 +32,7 @@ class DeviceLibraryLinksTest {
         var configuredDirectory: JSONObject? = null
         override fun directory() = configuredDirectory
         var accepted = false
+        var onAccept: (JSONObject, JSONObject, String?) -> Unit = { _, _, _ -> }
         val operations = mutableListOf<String>()
         var exchange: suspend (String, JSONObject, Account?) -> JSONObject = { operation, _, _ -> error("Unexpected $operation") }
         var pairingValue = DeviceLibraryPairing(seed, listOf(peer), emptyList())
@@ -48,7 +49,9 @@ class DeviceLibraryLinksTest {
                 else -> exchange(operation, fields, owner)
             }
         }
-        override suspend fun accept(session: JSONObject, route: JSONObject, expectedOwnerScope: String?) { accepted = true }
+        override suspend fun accept(session: JSONObject, route: JSONObject, expectedOwnerScope: String?) {
+            accepted = true; onAccept(session, route, expectedOwnerScope)
+        }
     }
     private fun handoffConsent(): DeviceLibraryHandoffs = DeviceLibraryHandoffs(Store()).also {
         it.begin("20".repeat(16), owner.scope); it.peerSaved("20".repeat(16), peer)
@@ -520,6 +523,63 @@ class DeviceLibraryLinksTest {
         DeviceLibraryLinks(store, port, handoffs = consent).advance()
         assertTrue(store.journal().getJSONArray("approvals").getJSONObject(0).getBoolean("approved"))
         assertFalse(consent.pending("20".repeat(16)))
+    }
+
+    @Test fun firstOwnLibrarySelectionContinuesOtherRoutesAndSurvivesFailedJournalCommit() = runBlocking {
+        for (crashAfterAdoption in listOf(false, true)) {
+            val store = Store(); val port = Port()
+            val saved = journal()
+            val second = JSONObject(saved.getJSONArray("receivers").getJSONObject(0).toString())
+                .put("route", JSONObject(route.toString()).put("routeId", "12".repeat(32)).put("userId", "second"))
+                .put("requestId", "13".repeat(32)).put("registrationId", "14".repeat(32))
+            saved.getJSONArray("receivers").put(second)
+            store.record = MeshRecord(1, saved.toString(), null)
+            val adopted = mutableListOf<String>(); val resolved = mutableListOf<String>()
+            val primary = Account("https://library.example", "account", "", "recipient", "first-created-session")
+            port.onAccept = { session, _, expected ->
+                assertEquals(port.current?.scope, expected)
+                adopted += session.getString("sessionId")
+                if (port.current == null) {
+                    port.current = primary
+                    if (crashAfterAdoption) store.reject = true
+                }
+            }
+            port.exchange = { operation, fields, _ -> when (operation) {
+                "meshLibraryLinkRoute" -> route
+                "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
+                "meshLibraryLinkExchange" -> JSONObject().put("routes", JSONArray())
+                "meshDeviceAccessResolve" -> {
+                    resolved += fields.getString("requestId")
+                    JSONObject().put("kind", "approved").put("requestId", fields.getString("requestId"))
+                        .put("registrationId", fields.getString("registrationId")).put("session", JSONObject())
+                }
+                "meshDeviceAccessSessionPrepare" -> JSONObject().put("deviceSeed", seed).put("deviceId", "recipient")
+                    .put("userId", fields.getString("userId")).put("apiOrigin", "https://library.example")
+                    .put("sessionId", if (fields.getString("userId") == "account") "first-created-session" else "second-created-session")
+                else -> error("Unexpected $operation")
+            } }
+            val first = DeviceLibraryLinks(store, port)
+            if (crashAfterAdoption) {
+                assertTrue(runCatching { first.advance() }.isFailure)
+                assertEquals("connecting", store.journal().getJSONArray("receivers").getJSONObject(0).getString("state"))
+                assertTrue(store.journal().getJSONArray("receivers").getJSONObject(1).isNull("ownerScope"))
+                store.reject = false
+                val interrupted = store.journal().put("lookups", JSONArray().put(JSONObject().put("state", "resolved")
+                    .put("code", "MC1-FIXTURE").put("peer", peer.json()).put("deviceSeed", seed)
+                    .put("ownerScope", JSONObject.NULL).put("issuerScopes", JSONArray())))
+                store.record = MeshRecord(store.record.revision + 1, interrupted.toString(), null)
+                DeviceLibraryLinks(store, port).advance()
+                assertEquals("connected", store.journal().getJSONArray("lookups").getJSONObject(0).getString("state"))
+                assertEquals(0, store.journal().getJSONArray("lookups").getJSONObject(0).getJSONArray("issuerScopes").length())
+            } else first.advance()
+            assertEquals(primary, port.current)
+            assertEquals(listOf("first-created-session", "second-created-session"), adopted)
+            assertEquals(listOf(request, "13".repeat(32)), resolved)
+            for (i in 0..1) {
+                val item = store.journal().getJSONArray("receivers").getJSONObject(i)
+                assertEquals("connected", item.getString("state")); assertEquals(primary.scope, item.getString("ownerScope"))
+            }
+        }
     }
 
 }
