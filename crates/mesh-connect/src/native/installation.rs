@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     task::Poll,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::{
     runtime::{Handle, Id},
@@ -81,6 +81,7 @@ pub(super) struct Lease {
     service: Option<String>,
     state: Mutex<LeaseState>,
     incoming: AsyncMutex<mpsc::Receiver<Connection>>,
+    cleanup: Mutex<Option<watch::Receiver<bool>>>,
 }
 
 struct LeaseState {
@@ -152,18 +153,38 @@ impl Lease {
         Ok((connection, owner))
     }
 
-    pub(super) async fn close(&self) {
-        let last = self.retire();
-        // Drop queued outer handshakes too. Retiring the sender wakes a pending
-        // incoming() call before we take this lock.
-        let mut pending = self.incoming.lock().await;
-        while let Ok(connection) = pending.try_recv() {
-            connection.close(0u32.into(), b"service retired");
-        }
-        drop(pending);
-        if last {
-            self.installation.endpoint.close().await;
-        }
+    pub(super) async fn close(self: &Arc<Self>) {
+        // Transfer cleanup to an installation-owned task before the first
+        // suspension point. A dismissed view, timed-out request, or cancelled
+        // caller must not retire the last lease and abandon endpoint.close().
+        let mut completion = {
+            let Ok(mut cleanup) = self.cleanup.lock() else {
+                return;
+            };
+            if let Some(completion) = &*cleanup {
+                completion.clone()
+            } else {
+                let last = self.retire();
+                let (finished, completion) = watch::channel(false);
+                *cleanup = Some(completion.clone());
+                let lease = self.clone();
+                spawn(async move {
+                    // Retiring the sender wakes a pending incoming() call.
+                    let mut pending = lease.incoming.lock().await;
+                    while let Ok(connection) = pending.try_recv() {
+                        connection.close(0u32.into(), b"service retired");
+                    }
+                    drop(pending);
+                    if last {
+                        lease.installation.endpoint.close().await;
+                    }
+                    let _ = finished.send(true);
+                });
+                completion
+            }
+        };
+        // Concurrent and repeated close calls observe the same owned cleanup.
+        let _ = completion.wait_for(|finished| *finished).await;
     }
 
     fn retire(&self) -> bool {
@@ -352,6 +373,7 @@ pub(super) async fn acquire(
             channels: HashMap::new(),
         }),
         incoming: AsyncMutex::new(incoming),
+        cleanup: Mutex::new(None),
     });
     state.leases += 1;
     if let Some(service) = service {
@@ -437,3 +459,6 @@ async fn route(endpoint: Endpoint, installation: Weak<Installation>) {
     }
     handshakes.shutdown().await;
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod close_tests;

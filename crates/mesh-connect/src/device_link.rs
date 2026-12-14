@@ -46,26 +46,76 @@ pub(crate) struct Receipt {
     pub(crate) state: ClaimState,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Reservation {
     pub(crate) peer: Peer,
     pub(crate) request_id: [u8; 16],
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Delivery {
     AwaitingSave,
     AwaitingReceipt,
     Delivered,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Enrollment {
     Open,
     Prepared(Reservation),
     Confirmed(Reservation),
     Sealed,
     SealedPeer(Reservation, Delivery),
+}
+
+/// Exact protected issuer state. It contains the invitation secret and must be
+/// stored with the same custody as the pairing key, never in public diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IssuerSnapshot {
+    pub(crate) version: u16,
+    pub invitation: crate::ConnectInvite,
+    pub revision: u64,
+    pub(crate) enrollment: Enrollment,
+    pub(crate) peer_address: Option<crate::ServerAddress>,
+    pub(crate) bind_address: Option<std::net::SocketAddr>,
+}
+impl IssuerSnapshot {
+    pub fn validate(&self) -> Result<()> {
+        self.invitation.validate()?;
+        self.invitation.require_service(SERVICE)?;
+        if self.version != 1 || self.revision == 0 || self.revision == u64::MAX
+            || self.invitation.authority_id != self.invitation.endpoint_id
+            || self.invitation.account_hint.is_some()
+            || self.invitation.intent != crate::InviteIntent::Login
+        { return Err(Error::InvalidFields); }
+        let reservation = match self.enrollment {
+            Enrollment::Prepared(value) | Enrollment::Confirmed(value) | Enrollment::SealedPeer(value,_) => Some(value),
+            Enrollment::Open | Enrollment::Sealed => None,
+        };
+        if reservation.is_some_and(|value| value.request_id == [0;16]
+            || value.peer.endpoint_id == [0;32] || value.peer.certificate_sha256 == [0;32]
+            || value.peer.endpoint_id == self.invitation.endpoint_id)
+        {return Err(Error::InvalidFields);}
+        if let Some(address) = &self.peer_address {
+            address.validate()?;
+            let peer = self.enrollment.status(false).peer.ok_or(Error::InvalidFields)?;
+            if address.service != SERVICE || address.endpoint_id != peer.endpoint_id
+                || address.server_certificate_sha256 != peer.certificate_sha256 {return Err(Error::InvalidFields);}
+        }
+        if self.bind_address.is_some_and(|address| address.port() == 0 || address.ip().is_multicast()) {
+            return Err(Error::InvalidFields);
+        }
+        Ok(())
+    }
+    /// Local reconciliation remains available after the invitation's deadline.
+    pub fn status(&self, now_unix_ms: u64) -> Result<IssueStatus> {
+        self.validate()?;
+        Ok(self.enrollment.status(now_unix_ms >= self.invitation.expires_at_unix_ms))
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]

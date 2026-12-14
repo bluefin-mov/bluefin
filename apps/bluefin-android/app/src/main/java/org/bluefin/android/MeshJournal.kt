@@ -387,6 +387,21 @@ internal class MeshCoordinator(private val store: MeshStore,
         return java.util.Base64.getDecoder().decode(encoded).also { require(it.size <= 1024 * 1024) }
     }
 
+    /** A mailbox receipt reaches the ordinary validated account adoption path. */
+    fun acceptPairedSession(session: JSONObject) {
+        reload()
+        check(record.journal == null) { "Finish the saved manual connection first." }
+        val owner = sessionAccount(session)
+        check(active() == null || active() == owner) { "Another account is active." }
+        val checked = request("meshNativeSession", JSONObject().put("session", session))
+        record.session?.let {
+            val previous = request("meshNativeSession", JSONObject().put("session", JSONObject(it)))
+            check(previous.toString() == checked.toString()) { "A different saved connection owns this device." }
+        }
+        save(session = session.toString())
+        activate(owner) // Includes the normal authenticated libraries request before publication.
+    }
+
     fun storedAccount(): Account? { reload(); return record.session?.let { sessionAccount(JSONObject(it)) } }
 
     /** Called only after the account's durable cleanup report confirms completion. */

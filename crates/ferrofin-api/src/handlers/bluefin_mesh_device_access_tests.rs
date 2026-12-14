@@ -1,0 +1,758 @@
+//! Durable access requests use the same authenticated key and account/session owner.
+use super::*;
+
+const PREVIEW: &str = "/Bluefin/Accounts/Mesh/DeviceAccess/Preview";
+const APPROVE: &str = "/Bluefin/Accounts/Mesh/DeviceAccess/Approve";
+
+fn register_request(id: u8, label: &str) -> Value {
+    json!({"version":1,"body":{
+        "type":"device_access_register",
+        "request_id":vec![id;32],
+        "device_label":label
+    }})
+}
+
+fn resolve_request(registered: &Value, id: u8) -> Value {
+    json!({"version":1,"body":{
+        "type":"device_access_resolve",
+        "request_id":vec![id;32],
+        "registration_id":registered["body"]["registration_id"]
+    }})
+}
+
+fn registration_id(registered: &Value) -> Vec<u8> {
+    serde_json::from_value(registered["body"]["registration_id"].clone()).unwrap()
+}
+
+fn approval_input(registered: &Value, device: &DeviceIdentity, id: u8) -> Value {
+    json!({
+        "registrationId":hex(&registration_id(registered)),
+        "requestId":hex(&[id;32]),
+        "recipientFingerprint":hex(&digest(&device.public_key()))
+    })
+}
+
+async fn registered(f: &Fixture, device: &DeviceIdentity, id: u8) -> Value {
+    let request = register_request(id, "Living room");
+    let response = f
+        .service
+        .handle(&f.state, &device.public_key(), request.clone())
+        .await
+        .expect("a device can register over the existing pinned account route");
+    assert_eq!(response["body"]["type"], "device_access_registered");
+    let code = response["body"]["short_code"].as_str().unwrap();
+    assert_eq!(code.len(), 9);
+    assert_eq!(code.as_bytes()[4], b'-');
+    assert!(
+        code.bytes()
+            .filter(|byte| *byte != b'-')
+            .all(|byte| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&byte))
+    );
+    assert!(
+        response["body"]["expires_at_unix_ms"].as_u64().unwrap() > u64::try_from(now()).unwrap()
+    );
+    assert_eq!(
+        f.service
+            .handle(&f.state, &device.public_key(), request)
+            .await
+            .unwrap(),
+        response,
+        "a lost registration reply must not generate another code"
+    );
+    response
+}
+
+async fn approved_access(
+    f: &Fixture,
+    device: &DeviceIdentity,
+    user: Uuid,
+    registered: &Value,
+    approval_id: u8,
+) {
+    let input = approval_input(registered, device, approval_id);
+    let first = post_json(
+        router(f, Some(auth(f, user, false).await)),
+        APPROVE,
+        input.clone(),
+    )
+    .await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(first.1["state"], "approved");
+    let repeated = post_json(router(f, Some(auth(f, user, false).await)), APPROVE, input).await;
+    assert_eq!(repeated, first);
+}
+
+async fn reopened(f: &mut Fixture) {
+    // Close both pools before reconstructing the authority and account adapter.
+    f.db.pool().close().await;
+    f.db.writer().close().await;
+    let db = Database::connect_sized(
+        &format!(
+            "sqlite://{}",
+            f.directory.path().join("mesh-accounts.db").display()
+        ),
+        Some(2),
+    )
+    .await
+    .unwrap();
+    db.run_migrations().await.unwrap();
+    let mut inner = (*f.state).clone();
+    inner.users = Arc::new(FerrofinUserManager::new(db.clone()));
+    let sessions = Arc::new(session_fixture::Sessions::default());
+    inner.sessions = sessions.clone();
+    f.state = AppState::from_inner(inner);
+    f.service = Service::new(db.clone(), "https://accounts.example", address())
+        .await
+        .unwrap();
+    f.db = db;
+    f.sessions = sessions;
+}
+
+#[tokio::test]
+async fn mesh_device_access_registration_is_short_durable_and_bound_to_one_request() {
+    let mut f = Fixture::file_backed().await;
+    let device = DeviceIdentity::from_seed([201; 32]).unwrap();
+    let other = DeviceIdentity::from_seed([202; 32]).unwrap();
+    let first = registered(&f, &device, 203).await;
+    assert!(
+        f.service
+            .handle(
+                &f.state,
+                &other.public_key(),
+                register_request(203, "Living room")
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        f.service
+            .handle(
+                &f.state,
+                &device.public_key(),
+                register_request(203, "Changed label")
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(counts(&f).await, (0, 0, 0));
+    reopened(&mut f).await;
+    assert_eq!(
+        f.service
+            .handle(
+                &f.state,
+                &device.public_key(),
+                register_request(203, "Living room")
+            )
+            .await
+            .unwrap(),
+        first
+    );
+    let pending = f
+        .service
+        .handle(&f.state, &device.public_key(), resolve_request(&first, 203))
+        .await
+        .unwrap();
+    assert_eq!(pending["body"]["state"], "pending");
+    assert!(pending["body"].get("session").is_none());
+    assert_eq!(counts(&f).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn mesh_device_access_approval_survives_both_clients_closing_and_server_restart() {
+    let mut f = Fixture::file_backed().await;
+    let user = account(&f, "durable_access_owner").await;
+    let device = DeviceIdentity::from_seed([204; 32]).unwrap();
+    let request = registered(&f, &device, 205).await;
+    let code = request["body"]["short_code"].as_str().unwrap();
+    let preview = post_json(
+        router(&f, Some(auth(&f, user, false).await)),
+        PREVIEW,
+        json!({"shortCode":code.to_lowercase().replace('-', " ")}),
+    )
+    .await;
+    assert_eq!(preview.0, StatusCode::OK, "{}", preview.1);
+    assert_eq!(preview.1["registrationId"], hex(&registration_id(&request)));
+    assert_eq!(
+        preview.1["recipientFingerprint"],
+        hex(&digest(&device.public_key()))
+    );
+    assert_eq!(preview.1["deviceLabel"], "Living room");
+
+    // Approval is a database operation: no receiver endpoint/listener exists.
+    approved_access(&f, &device, user, &request, 206).await;
+    assert_eq!(counts(&f).await, (0, 0, 0));
+    // Advance only the short-code deadline deterministically, as if both apps
+    // slept overnight. Approved delivery retains its separate 30-day window.
+    sqlx::query("UPDATE BluefinDeviceAccess SET Expires=? WHERE Id=?")
+        .bind(now() - 12 * 60 * 60 * 1000)
+        .bind(registration_id(&request))
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    let approved_until: i64 =
+        sqlx::query_scalar("SELECT ApprovedExpires FROM BluefinDeviceAccess WHERE Id=?")
+            .bind(registration_id(&request))
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert!(approved_until > now() + 29 * 24 * 60 * 60 * 1000);
+    reopened(&mut f).await;
+    // The original authorizer can retry the same approval after restart too.
+    approved_access(&f, &device, user, &request, 206).await;
+
+    let resolve = resolve_request(&request, 205);
+    let first = f
+        .service
+        .handle(&f.state, &device.public_key(), resolve.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["body"]["type"], "device_access_state");
+    assert_eq!(first["body"]["state"], "approved");
+    assert_eq!(
+        first["body"]["session"]["userId"],
+        user.simple().to_string()
+    );
+    assert_eq!(first["body"]["session"]["authentication"], "mldsa65-device");
+    assert_eq!(
+        first["body"]["session"]["server"],
+        serde_json::to_value(address()).unwrap()
+    );
+    assert_eq!(
+        f.service
+            .handle(&f.state, &device.public_key(), resolve.clone())
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(counts(&f).await, (0, 1, 1));
+    reopened(&mut f).await;
+    assert_eq!(
+        f.service
+            .handle(&f.state, &device.public_key(), resolve)
+            .await
+            .unwrap(),
+        first,
+        "a completed grant and its exact public receipt survive restart too"
+    );
+    assert_eq!(counts(&f).await, (0, 1, 1));
+}
+
+#[tokio::test]
+async fn mesh_device_access_uses_real_pq_identity_and_rejects_a_copied_registration() {
+    let wire = Wire::with_native_profile(207, false).await;
+    let user = account(&wire.f, "wire_access_owner").await;
+    let device = DeviceIdentity::from_seed([208; 32]).unwrap();
+    let other = DeviceIdentity::from_seed([209; 32]).unwrap();
+    let client = PqcEndpoint::client(&device).await.unwrap();
+    let other_client = PqcEndpoint::client(&other).await.unwrap();
+    let registration = wire
+        .request(&client, &register_request(210, "Portable screen"))
+        .await;
+    assert_eq!(registration["body"]["type"], "device_access_registered");
+    client.close().await;
+
+    approved_access(&wire.f, &device, user, &registration, 211).await;
+    let resolve = resolve_request(&registration, 210);
+    let refused = wire.request(&other_client, &resolve).await;
+    assert_eq!(refused["body"]["type"], "error");
+    assert_eq!(counts(&wire.f).await, (0, 0, 0));
+
+    let resumed = PqcEndpoint::client(&device).await.unwrap();
+    let accepted = wire.request(&resumed, &resolve).await;
+    assert_eq!(accepted["body"]["state"], "approved");
+    assert_eq!(
+        accepted["body"]["session"]["userId"],
+        user.simple().to_string()
+    );
+    assert_eq!(wire.request(&resumed, &resolve).await, accepted);
+    let changed = wire
+        .request(&resumed, &resolve_request(&registration, 212))
+        .await;
+    assert_eq!(changed["body"]["state"], "denied");
+    assert!(changed["body"].get("session").is_none());
+    assert_eq!(counts(&wire.f).await, (0, 1, 1));
+    resumed.close().await;
+    other_client.close().await;
+    wire.stop().await;
+}
+
+#[tokio::test]
+async fn mesh_device_access_only_approves_the_authenticated_account_and_exact_recipient() {
+    let f = Fixture::new().await;
+    let user = account(&f, "approve_access_owner").await;
+    let other_user = account(&f, "approve_access_other").await;
+    let device = DeviceIdentity::from_seed([213; 32]).unwrap();
+    let other_device = DeviceIdentity::from_seed([214; 32]).unwrap();
+    let registration = registered(&f, &device, 215).await;
+    let input = approval_input(&registration, &device, 216);
+    assert_eq!(
+        post_json(router(&f, None), APPROVE, input.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut key = auth(&f, user, true).await;
+    key.is_api_key = true;
+    assert_eq!(
+        post_json(router(&f, Some(key)), APPROVE, input.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut substitution = input.clone();
+    substitution["accountId"] = json!(other_user);
+    assert!(
+        post_json(
+            router(&f, Some(auth(&f, user, true).await)),
+            APPROVE,
+            substitution
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    let wrong = approval_input(&registration, &other_device, 216);
+    assert!(
+        post_json(
+            router(&f, Some(auth(&f, user, false).await)),
+            APPROVE,
+            wrong
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    approved_access(&f, &device, user, &registration, 216).await;
+    assert!(
+        post_json(
+            router(&f, Some(auth(&f, other_user, true).await)),
+            APPROVE,
+            input
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    let result = f
+        .service
+        .handle(
+            &f.state,
+            &device.public_key(),
+            resolve_request(&registration, 215),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result["body"]["session"]["userId"],
+        user.simple().to_string()
+    );
+    assert_eq!(counts(&f).await, (0, 1, 1));
+}
+
+#[tokio::test]
+async fn mesh_device_access_expiry_policy_and_revocation_cannot_remint_a_grant() {
+    let f = Fixture::new().await;
+    let user = account(&f, "access_policy_owner").await;
+    let device = DeviceIdentity::from_seed([217; 32]).unwrap();
+    let expired = registered(&f, &device, 218).await;
+    approved_access(&f, &device, user, &expired, 219).await;
+    sqlx::query("UPDATE BluefinDeviceAccess SET ApprovedExpires=? WHERE Id=?")
+        .bind(now() - 1)
+        .bind(registration_id(&expired))
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    let result = f
+        .service
+        .handle(
+            &f.state,
+            &device.public_key(),
+            resolve_request(&expired, 218),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["body"]["state"], "expired");
+    assert!(result["body"].get("session").is_none());
+    assert_eq!(counts(&f).await, (0, 0, 0));
+
+    let pending = registered(&f, &device, 220).await;
+    approved_access(&f, &device, user, &pending, 221).await;
+    remote_access(&f, user, false).await;
+    let denied = f
+        .service
+        .handle(
+            &f.state,
+            &device.public_key(),
+            resolve_request(&pending, 220),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied["body"]["state"], "denied");
+    assert_eq!(counts(&f).await, (0, 0, 0));
+    remote_access(&f, user, true).await;
+    let approved = f
+        .service
+        .handle(
+            &f.state,
+            &device.public_key(),
+            resolve_request(&pending, 220),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved["body"]["state"], "approved");
+    let session = approved["body"]["session"]["id"].as_str().unwrap();
+    sqlx::query("UPDATE BluefinMeshSessions SET Revoked=1 WHERE Id=?")
+        .bind(session)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    let revoked = f
+        .service
+        .handle(
+            &f.state,
+            &device.public_key(),
+            resolve_request(&pending, 220),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked["body"]["state"], "denied");
+    assert!(revoked["body"].get("session").is_none());
+    assert_eq!(counts(&f).await, (0, 1, 1));
+}
+
+#[tokio::test]
+async fn mesh_device_access_grant_and_receipt_commit_atomically() {
+    for refuse_insert in [
+        "CREATE TRIGGER RefuseDeviceAccess BEFORE INSERT ON BluefinMeshSessions BEGIN SELECT RAISE(ABORT,'synthetic access failure'); END",
+        "CREATE TRIGGER RefuseDeviceAccess BEFORE INSERT ON BluefinMeshReceipts BEGIN SELECT RAISE(ABORT,'synthetic access failure'); END",
+    ] {
+        let f = Fixture::new().await;
+        let user = account(&f, "access_atomic_owner").await;
+        let device = DeviceIdentity::from_seed([222; 32]).unwrap();
+        let registration = registered(&f, &device, 223).await;
+        approved_access(&f, &device, user, &registration, 224).await;
+        sqlx::query(refuse_insert)
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        let request = resolve_request(&registration, 223);
+        assert!(
+            f.service
+                .handle(&f.state, &device.public_key(), request.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(counts(&f).await, (0, 0, 0));
+        let state: String = sqlx::query_scalar("SELECT State FROM BluefinDeviceAccess WHERE Id=?")
+            .bind(registration_id(&registration))
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(state, "approved");
+        sqlx::query("DROP TRIGGER RefuseDeviceAccess")
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        let result = f
+            .service
+            .handle(&f.state, &device.public_key(), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["body"]["state"], "approved");
+        assert_eq!(
+            f.service
+                .handle(&f.state, &device.public_key(), request)
+                .await
+                .unwrap(),
+            result
+        );
+        assert_eq!(counts(&f).await, (0, 1, 1));
+    }
+}
+
+use ferrofin_db::entities::{base_items::BaseItemEntity, users::UserEntity};
+use ferrofin_model::dto::BaseItemDto;
+use ferrofin_traits::{dto::DtoService, library::UserViewManager, options::DtoOptions};
+
+/// This fixture supplies one visible library and checks the actual authenticated
+/// owner passed by the protected API. Transport/account/auth policy remain real.
+struct AccessLibraryFixture {
+    user: Uuid,
+}
+#[async_trait]
+impl UserViewManager for AccessLibraryFixture {
+    async fn get_user_views(&self, user: Uuid) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        assert_eq!(user, self.user);
+        Ok(vec![BaseItemEntity {
+            id: Uuid::from_bytes([0xab; 16]).to_string(),
+            name: Some("Personal movies".into()),
+            is_folder: true,
+            ..Default::default()
+        }])
+    }
+    async fn get_media_folders(&self) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        self.get_user_views(self.user).await
+    }
+    async fn get_user_root_children(
+        &self,
+        user: &UserEntity,
+    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        self.get_user_views(Uuid::parse_str(&user.id).unwrap())
+            .await
+    }
+    async fn get_latest_items(
+        &self,
+        _: &ferrofin_traits::options::LatestItemsQuery,
+        _: &DtoOptions,
+    ) -> Result<Vec<(Option<BaseItemEntity>, Vec<BaseItemEntity>)>, ServiceError> {
+        Ok(vec![])
+    }
+}
+#[async_trait]
+impl DtoService for AccessLibraryFixture {
+    async fn get_primary_image_aspect_ratio(&self, _: Uuid) -> Result<Option<f64>, ServiceError> {
+        Ok(None)
+    }
+    async fn get_base_item_dto(
+        &self,
+        item: &BaseItemEntity,
+        _: &DtoOptions,
+        user: Option<&UserEntity>,
+        _: Option<Uuid>,
+    ) -> Result<BaseItemDto, ServiceError> {
+        assert_eq!(
+            Uuid::parse_str(&user.expect("authenticated library viewer").id).unwrap(),
+            self.user
+        );
+        Ok(BaseItemDto {
+            id: Uuid::parse_str(&item.id).unwrap(),
+            name: item.name.clone(),
+            is_folder: Some(item.is_folder),
+            ..Default::default()
+        })
+    }
+    async fn get_base_item_dtos(
+        &self,
+        items: &[BaseItemEntity],
+        options: &DtoOptions,
+        user: Option<&UserEntity>,
+        owner: Option<Uuid>,
+        _: bool,
+    ) -> Result<Vec<BaseItemDto>, ServiceError> {
+        let mut values = Vec::new();
+        for item in items {
+            values.push(self.get_base_item_dto(item, options, user, owner).await?);
+        }
+        Ok(values)
+    }
+    async fn get_item_by_name_dto(
+        &self,
+        item: &BaseItemEntity,
+        options: &DtoOptions,
+        _: Option<&[Uuid]>,
+        user: Option<&UserEntity>,
+    ) -> Result<BaseItemDto, ServiceError> {
+        self.get_base_item_dto(item, options, user, None).await
+    }
+}
+
+fn paired_peer(identity: &DeviceIdentity) -> bluefin_mesh_connect::device_link::Peer {
+    bluefin_mesh_connect::device_link::Peer {
+        endpoint_id: identity.listener_endpoint_id().unwrap(),
+        certificate_sha256: identity.certificate_sha256(),
+    }
+}
+
+async fn protected_get(
+    client: &PqcEndpoint,
+    address: &ServerAddress,
+    session: &str,
+    path: &str,
+) -> (u64, Value) {
+    let mut connection = client.connect_server(address).await.unwrap();
+    connection
+        .send(&json!({"version":1,"body":{
+            "type":"control","session_id":session,"binding":connection.binding(),
+            "request":{"method":"GET","path":path,"headers":[],"body":[]}
+        }}))
+        .await
+        .unwrap();
+    let head: Value = connection.receive().await.unwrap();
+    assert_eq!(head["body"]["type"], "response_head", "{head}");
+    let status = head["body"]["status"].as_u64().unwrap();
+    let mut bytes = Vec::new();
+    loop {
+        let frame: Value = connection.receive().await.unwrap();
+        if frame["body"]["type"] == "response_end" {
+            break;
+        }
+        assert_eq!(frame["body"]["type"], "response_chunk", "{frame}");
+        bytes.extend(serde_json::from_value::<Vec<u8>>(frame["body"]["bytes"].clone()).unwrap());
+    }
+    connection.close().await;
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn mesh_device_access_paired_handoff_opens_library_after_authorizer_closes() {
+    use bluefin_mesh_connect::{
+        library_link::{LibraryRoute, Registration},
+        native::{
+            RelayPolicy,
+            library_link::{LibraryLinkHost, exchange},
+        },
+    };
+
+    let mut f = Fixture::new().await;
+    let (server, address) = configure_real_mesh_router(&mut f).await;
+    let user = account(&f, "paired_library_owner").await;
+    let library = Arc::new(AccessLibraryFixture { user });
+    let mut inner = (*f.state).clone();
+    inner.user_views = library.clone();
+    inner.dto = library;
+    f.state = AppState::from_inner(inner).with_mesh_accounts(f.service.clone());
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let state = f.state.clone();
+    let task = tokio::spawn(async move {
+        let receipt = crate::mesh_transport::run(
+            server,
+            state.clone(),
+            crate::create_router(state),
+            stopping,
+        )
+        .await
+        .unwrap();
+        assert!(receipt.endpoint_closed);
+    });
+    let wire = Wire {
+        f,
+        address,
+        stop,
+        task,
+    };
+
+    let authorizer_pair = DeviceIdentity::from_seed([225; 32]).unwrap();
+    let receiver_pair = DeviceIdentity::from_seed([226; 32]).unwrap();
+    let enrollment = DeviceIdentity::from_seed([227; 32]).unwrap();
+    assert_ne!(receiver_pair.public_key(), enrollment.public_key());
+    let route = LibraryRoute::new(
+        wire.address.clone(),
+        user.simple().to_string(),
+        "NAS library".into(),
+    )
+    .unwrap();
+    let host = LibraryLinkHost::start(
+        &authorizer_pair,
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+        vec![paired_peer(&receiver_pair)],
+        vec![route.clone()],
+    )
+    .await
+    .unwrap();
+
+    // Only the confirmed peer route establishes the pinned NAS destination.
+    let offered = exchange(
+        &receiver_pair,
+        &enrollment,
+        RelayPolicy::direct_only(),
+        paired_peer(&authorizer_pair),
+        host.address().clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(offered.routes.len(), 1);
+    assert_eq!(offered.routes[0].route_id, route.route_id);
+    assert_eq!(offered.routes[0].user_id, user.simple().to_string());
+    let receiver = PqcEndpoint::client(&enrollment).await.unwrap();
+    let registered = wire
+        .request(&receiver, &register_request(228, "Portable library"))
+        .await;
+    assert_eq!(registered["body"]["type"], "device_access_registered");
+    let registration = Registration {
+        route_id: offered.routes[0].route_id.clone(),
+        request_id: hex(&[228; 32]),
+        registration_id: hex(&registration_id(&registered)),
+    };
+    let delivered = exchange(
+        &receiver_pair,
+        &enrollment,
+        RelayPolicy::direct_only(),
+        paired_peer(&authorizer_pair),
+        host.address().clone(),
+        vec![registration.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delivered.acknowledged,
+        vec![registration.registration_id.clone()]
+    );
+    receiver.close().await;
+
+    let notices = host.notices().unwrap();
+    assert_eq!(notices.len(), 1);
+    let notice = &notices[0];
+    assert_eq!(notice.peer, paired_peer(&receiver_pair));
+    assert_eq!(
+        notice.recipient_fingerprint,
+        hex(&digest(&enrollment.public_key()))
+    );
+    assert_ne!(
+        notice.recipient_fingerprint,
+        hex(&digest(&receiver_pair.public_key()))
+    );
+    assert_eq!(notice.route.route_id, route.route_id);
+    assert_eq!(notice.route.user_id, user.simple().to_string());
+    let approved = post_json(
+        router(&wire.f, Some(auth(&wire.f, user, false).await)),
+        APPROVE,
+        json!({"registrationId":notice.registration_id,
+            "requestId":hex(&[229;32]),"recipientFingerprint":notice.recipient_fingerprint}),
+    )
+    .await;
+    assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+    host.acknowledge(&[notice.registration_id.clone()]).unwrap();
+    host.retire().await;
+    assert_eq!(counts(&wire.f).await, (0, 0, 0));
+
+    // Both pairing and authorizer endpoints are gone. The receiver obtains and
+    // uses its own grant directly from the NAS with its account identity.
+    let resumed = PqcEndpoint::client(&enrollment).await.unwrap();
+    let resolve = resolve_request(&registered, 228);
+    let accepted = wire.request(&resumed, &resolve).await;
+    assert_eq!(accepted["body"]["state"], "approved", "{accepted}");
+    assert_eq!(
+        accepted["body"]["session"]["userId"],
+        user.simple().to_string()
+    );
+    let session = accepted["body"]["session"]["id"].as_str().unwrap();
+    // The existing fixture uses a synthetic server-only bearer; account policy,
+    // PQ authentication, enrollment, and the normal API auth context are real.
+    mesh_test_bearer(&wire.f, session).await;
+    let me = protected_get(&resumed, &wire.address, session, "/Users/Me").await;
+    assert_eq!(me.0, 200, "{}", me.1);
+    assert_eq!(me.1["Id"], user.simple().to_string());
+    assert_eq!(me.1["Name"], "paired_library_owner");
+    let views = protected_get(
+        &resumed,
+        &wire.address,
+        session,
+        &format!("/Users/{}/Views", user.simple()),
+    )
+    .await;
+    assert_eq!(views.0, 200, "{}", views.1);
+    assert_eq!(views.1["Items"][0]["Name"], "Personal movies");
+    assert_eq!(
+        views.1["Items"][0]["Id"],
+        Uuid::from_bytes([0xab; 16]).simple().to_string()
+    );
+    assert!(
+        !serde_json::to_string(&(me, views))
+            .unwrap()
+            .contains("synthetic-revocation-bearer-only")
+    );
+    assert_eq!(wire.request(&resumed, &resolve).await, accepted);
+    assert_eq!(counts(&wire.f).await, (0, 1, 1));
+    resumed.close().await;
+    wire.stop().await;
+}

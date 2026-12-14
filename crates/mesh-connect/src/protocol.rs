@@ -37,6 +37,21 @@ impl<T> Envelope<T> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Resolve a short code through an independently configured pinned directory.
+    ConnectOfferResolve {
+        request_id: [u8;32],
+        short_code: String,
+    },
+    /// Register a durable library-access request for the authenticated device.
+    DeviceAccessRegister {
+        request_id: [u8; 32],
+        device_label: String,
+    },
+    /// Recover the exact registered device's approved session directly from its NAS.
+    DeviceAccessResolve {
+        request_id: [u8; 32],
+        registration_id: [u8; 32],
+    },
     DeviceEnroll {
         request_id: [u8; 32],
         invitation: ConnectInviteV1,
@@ -140,6 +155,28 @@ impl<Password> PasskeyOptionsRequest<Password> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    /// The full private v2 capsule still requires reciprocal device pairing.
+    ConnectOfferResolved {
+        request_id: [u8;32],
+        invitation: String,
+        expires_at_unix_ms: u64,
+    },
+    /// A bound absent, expired or unavailable lookup. Transport errors differ.
+    ConnectOfferNotFound {request_id: [u8;32]},
+    /// Stable receipt for a device-key-bound request retained by the NAS.
+    DeviceAccessRegistered {
+        request_id: [u8; 32],
+        registration_id: [u8; 32],
+        short_code: String,
+        expires_at_unix_ms: u64,
+    },
+    /// Only an approved result contains the existing protected session descriptor.
+    DeviceAccessState {
+        request_id: [u8; 32],
+        state: DeviceAccessStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<serde_json::Value>,
+    },
     /// Exact operation/key proof that no active grant remains. Only produced by
     /// the durable enrollment resolver, never from a generic transport failure.
     DeviceEnrollRejected {
@@ -181,6 +218,20 @@ pub enum Response {
         request_id: [u8; 32],
         code: FailureCode,
     },
+}
+
+/// Durable NAS-owned outcome of a paired device's library-access request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAccessStatus {
+    /// An eligible account has not approved this exact device yet.
+    Pending,
+    /// The exact receiver can recover its already-issued account session.
+    Approved,
+    /// The request's original lifetime ended before approval.
+    Expired,
+    /// Approval was denied or its resulting session is no longer available.
+    Denied,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -297,6 +348,9 @@ impl Request {
         match self {
             Self::Begin { request_id, .. }
             | Self::Finish { request_id, .. }
+            | Self::ConnectOfferResolve { request_id, .. }
+            | Self::DeviceAccessRegister { request_id, .. }
+            | Self::DeviceAccessResolve { request_id, .. }
             | Self::DeviceEnroll { request_id, .. } => *request_id,
         }
     }
@@ -306,6 +360,21 @@ impl Request {
             return Err(Error::InvalidMessage);
         }
         match self {
+            Self::ConnectOfferResolve { short_code, .. } => {
+                if short_code.len()!=8 || !short_code.bytes().all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)) {
+                    return Err(Error::InvalidMessage);
+                }
+            },
+            Self::DeviceAccessRegister { device_label, .. } => {
+                if !valid_device_label(device_label) {
+                    return Err(Error::InvalidMessage);
+                }
+            }
+            Self::DeviceAccessResolve { registration_id, .. } => {
+                if !valid_id(registration_id) {
+                    return Err(Error::InvalidMessage);
+                }
+            }
             Self::DeviceEnroll {
                 invitation,
                 device_label,

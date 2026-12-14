@@ -35,6 +35,9 @@ extern "C" {
     async fn save_vault(revision: f64, value: String) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name=releaseDeviceLinkVault)]
     fn release_vault();
+    #[cfg(not(feature = "tv-web-host"))]
+    #[wasm_bindgen(catch, js_name=hasRememberedDeviceLinkVault)]
+    async fn has_remembered_vault() -> std::result::Result<bool,JsValue>;
 }
 #[cfg_attr(
     not(feature = "tv-web-host"),
@@ -87,6 +90,8 @@ struct Policy {
     version: u16,
     enabled: bool,
     relays: Vec<String>,
+    #[serde(default)]
+    directory: Option<mesh_connect::connect_directory::ConnectDirectory>,
 }
 async fn relays() -> Result<Vec<String>> {
     let value = read_policy()
@@ -102,6 +107,7 @@ async fn relays() -> Result<Vec<String>> {
     if value.version != 1 || !value.enabled || value.relays.len() > 2 {
         return Err("Browser device linking is not enabled for this installation.".into());
     }
+    if let Some(directory)=&value.directory {directory.validate().map_err(|_| "Invalid Connect directory policy.")?;}
     RelayPolicy::allowlist(value.relays.clone()).map_err(|_| "No approved relay is configured.")?;
     Ok(value.relays)
 }
@@ -116,6 +122,7 @@ thread_local! {
     static OWNER:RefCell<Option<Owner>>=const {RefCell::new(None)};
     static BUSY:Cell<bool>=const {Cell::new(false)};
     static RETIRED:Cell<bool>=const {Cell::new(false)};
+    static PUMP_RUNNING:Cell<bool>=const {Cell::new(false)};
 }
 pub(crate) fn ensure_current() -> Result<()> {
     if RETIRED.with(Cell::get) {
@@ -187,13 +194,15 @@ impl Owner {
         if fresh {
             owner.commit(owner.profile.clone()).await?;
         }
-        // A listener is process-owned. Never resurrect a previously displayed
-        // code after reload or assume that an interrupted claim failed.
-        if owner.profile.issue.is_some() {
-            let mut next = owner.profile.clone();
-            next.issue = None;
-            owner.commit(next).await?;
+        // The stored snapshot is the exact issuer authority, including a
+        // prepared reservation whose receipt may have been lost on shutdown.
+        if let Some(snapshot)=owner.profile.issuer_state.clone() {
+            let identity=DeviceIdentity::from_seed(owner.profile.seed).map_err(failure)?;
+            owner.host=Some(DeviceLinkHost::restore(&identity,relays().await?,snapshot).await.map_err(failure)?);
         }
+        start_pump();
+        #[cfg(not(feature = "tv-web-host"))]
+        crate::mesh::library_links::update_profile(owner.profile.clone(),owner.remember,owner.protocols_suspended);
         Ok(owner)
     }
     async fn commit(&mut self, next: Profile) -> Result<()> {
@@ -201,9 +210,29 @@ impl Owner {
         save_vault(self.revision as f64,encoded).await.map_err(|_| "The device journal could not be saved. Keep this page open and resume the same request.")?;
         self.profile = next;
         self.revision += 1;
+        #[cfg(not(feature = "tv-web-host"))]
+        crate::mesh::library_links::update_profile(self.profile.clone(),self.remember,self.protocols_suspended);
         Ok(())
     }
+    async fn persist_issuer(&mut self) -> Result<()> {
+        for _ in 0..8 {
+            let Some(host)=self.host.as_ref() else {return Ok(());};
+            let snapshot=host.snapshot().map_err(failure)?;
+            if self.profile.issuer_state.as_ref()!=Some(&snapshot) {
+                let mut next=self.profile.clone();
+                next.issuer_state=Some(snapshot.clone());
+                self.commit(next).await?;
+            }
+            match self.host.as_ref().ok_or("The issuer has closed.")?.persisted(&snapshot) {
+                Ok(())=>return Ok(()),
+                Err(Error::InvalidMessage)=>continue,
+                Err(error)=>return Err(failure(error)),
+            }
+        }
+        Err("The saved issuer is advancing. Resume its exact request.".into())
+    }
     async fn reconcile(&mut self) -> Result<()> {
+        self.persist_issuer().await?;
         self.resources.reconcile().await;
         let Some(host) = self.host.as_ref() else {
             return Ok(());
@@ -222,12 +251,15 @@ impl Owner {
             if changed {
                 self.commit(next).await?;
             }
+            self.persist_issuer().await?;
             status = self
                 .host
                 .as_ref()
                 .ok_or("The listener has closed.")?
                 .seal(Some(peer))
                 .map_err(failure)?;
+            self.persist_issuer().await?;
+            status=self.host.as_ref().ok_or("The issuer has closed.")?.status().map_err(failure)?;
         }
         if status.replaceable {
             if let Some(host) = self.host.take() {
@@ -235,6 +267,7 @@ impl Owner {
             }
             let mut next = self.profile.clone();
             next.issue = None;
+            next.issuer_state = None;
             self.commit(next).await?;
         }
         Ok(())
@@ -251,11 +284,15 @@ impl Owner {
             value["hostState"] =
                 serde_json::to_value(status.state).map_err(|_| "Invalid device status.")?;
             value["replaceable"] = status.replaceable.into();
+            #[cfg(not(feature = "tv-web-host"))]
+            let short_code=crate::mesh::library_links::published_short_code(host.invitation().invitation_id);
             if matches!(status.state, IssueState::Issued) {
                 let invite = host.invitation();
                 let code = invite.to_code().map_err(failure)?;
                 let link = invitation_url(&code)?;
                 value["invitation"] = json!({"code":code,"webLink":link,"expiresAtUnixMs":invite.expires_at_unix_ms,"singleUse":true});
+                #[cfg(not(feature = "tv-web-host"))]
+                if let Some(short_code)=short_code {value["invitation"]["shortCode"]=json!(short_code);}
             }
         }
         Ok(value)
@@ -265,6 +302,9 @@ impl Owner {
         ensure_current()?;
         if self.host.is_some() {
             return Ok(());
+        }
+        if self.profile.issue.is_some() {
+            return Err("Close the saved invitation before creating another code.".into());
         }
         if self.profile.pending.is_some() {
             return Err("Finish the saved claim before creating another code.".into());
@@ -279,24 +319,30 @@ impl Owner {
         next.issue = Some(*uuid::Uuid::new_v4().as_bytes());
         self.commit(next).await?;
         ensure_current()?;
-        match DeviceLinkHost::issue_with_lifetime(&identity, relay_urls, lifetime_seconds).await {
+        match DeviceLinkHost::issue_durable_with_lifetime(&identity, relay_urls, lifetime_seconds).await {
             Ok(host) => {
                 if let Err(error) = ensure_current() {
                     host.retire().await;
                     return Err(error);
                 }
                 self.host = Some(host);
-                Ok(())
+                self.persist_issuer().await
             }
             Err(error) => {
                 let mut next = self.profile.clone();
                 next.issue = None;
+                next.issuer_state = None;
                 self.commit(next).await?;
                 Err(failure(error))
             }
         }
     }
     async fn retire(&mut self) -> Result<()> {
+        if self.host.is_none() && self.profile.issue.is_some() && self.profile.issuer_state.is_none() {
+            // Explicit retirement of an older format cannot recreate its lost
+            // process; it is distinct from silently replacing a saved claim.
+            let mut next=self.profile.clone();next.issue=None;self.commit(next).await?;
+        }
         if let Some(host) = &self.host {
             host.seal(None).map_err(failure)?;
         }
@@ -309,6 +355,10 @@ impl Owner {
                 "Close this device's displayed code before scanning another device.".into(),
             );
         }
+        #[cfg(not(feature = "tv-web-host"))]
+        let code=if mesh_connect::library_link::normalize_short_code(&code).is_ok() {
+            crate::mesh::library_links::resolve_short_code(&code,self.remember).await?
+        }else {code};
         let invite = preview(&code)?;
         let identity = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
         if identity.listener_endpoint_id().map_err(failure)? == invite.endpoint_id {
@@ -454,9 +504,15 @@ impl Owner {
                 // Actual application backgrounding retires workers while the
                 // protected owner and the user's saved pause choice survive.
                 self.protocols_suspended = true;
+                #[cfg(not(feature = "tv-web-host"))]
+                crate::mesh::library_links::update_profile(self.profile.clone(),self.remember,true);
                 self.protocols.shutdown().await;
             }
-            Command::ProtocolsResume => self.protocols_suspended = false,
+            Command::ProtocolsResume => {
+                self.protocols_suspended = false;
+                #[cfg(not(feature = "tv-web-host"))]
+                crate::mesh::library_links::update_profile(self.profile.clone(),self.remember,false);
+            },
             Command::Forget { id } => {
                 if self.profile.pending.is_some() || self.host.is_some() {
                     return Err("Finish the active device operation before removing a link.".into());
@@ -472,6 +528,8 @@ impl Owner {
                     .copied()
                     .ok_or("The linked device was not found.")?;
                 next.forget(peer.endpoint_id);
+                #[cfg(not(feature = "tv-web-host"))]
+                crate::mesh::library_links::account_changed();
                 self.protocols.forget(peer.endpoint_id).await?;
                 self.resources.forget(&id).await?;
                 self.commit(next).await?;
@@ -519,6 +577,31 @@ enum Command {
     ProtocolsSuspend,
     ProtocolsResume,
 }
+fn start_pump() {
+    if PUMP_RUNNING.with(|value|value.replace(true)) {return;}
+    wasm_bindgen_futures::spawn_local(async {
+        while ensure_current().is_ok() {
+            if !BUSY.with(Cell::get) {
+                if let Ok(_operation)=Operation::enter() {
+                    if let Some(mut owner)=OWNER.with(|value|value.borrow_mut().take()) {
+                        let _=owner.reconcile().await;
+                        if owner.profile.pending.is_some() {let _=owner.advance().await;}
+                        #[cfg(not(feature = "tv-web-host"))]
+                        if owner.profile.pending.is_none() && owner.profile.issue.is_none() {
+                            if let Ok(Some(code))=crate::mesh::library_links::pending_lookup_claim(&owner.profile).await {
+                                let _=owner.begin(code).await;
+                            }
+                        }
+                        OWNER.with(|value|*value.borrow_mut()=Some(owner));
+                    }
+                }
+            }
+            n0_future::time::sleep(Duration::from_millis(250)).await;
+        }
+        PUMP_RUNNING.with(|value|value.set(false));
+    });
+}
+
 pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {
     if input.len() > 65536 {
         return Err("Device request size limit.".into());
@@ -537,6 +620,13 @@ pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {
     };
     OWNER.with(|value| *value.borrow_mut() = Some(owner));
     result
+}
+/// Restore only a previously committed remembered peer identity. Opening the
+/// application never creates a new persistent identity by itself.
+#[cfg(not(feature = "tv-web-host"))]
+pub async fn restore_remembered() -> Result<Option<Value>> {
+    if !has_remembered_vault().await.unwrap_or(false) {return Ok(None);}
+    dispatch(r#"{"operation":"status"}"#,true).await.map(Some)
 }
 pub async fn share_file(peer: String, file: JsValue, remember: bool) -> Result<Value> {
     if peer.len() != 64 || !peer.bytes().all(|value| value.is_ascii_hexdigit()) {
@@ -603,6 +693,8 @@ pub fn image(bytes: &[u8]) -> Result<String> {
         .map_err(failure)
 }
 pub async fn page_exit() {
+    #[cfg(not(feature = "tv-web-host"))]
+    crate::mesh::library_links::stop();
     RETIRED.with(|value| value.set(true));
     crate::web_peer_audio::cancel_pending();
     // Keep the exclusive storage/endpoint lease until every in-flight phase
@@ -611,9 +703,9 @@ pub async fn page_exit() {
         n0_future::time::sleep(Duration::from_millis(25)).await;
     }
     if let Some(mut owner) = OWNER.with(|value| value.borrow_mut().take()) {
+        let _ = owner.persist_issuer().await;
         owner.resources.retire().await;
         owner.protocols.shutdown().await;
-        let _ = owner.retire().await;
         if let Some(host) = owner.host.take() {
             host.retire().await;
         }

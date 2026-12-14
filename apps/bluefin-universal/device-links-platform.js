@@ -54,6 +54,18 @@ export async function openDeviceLinkVault(remember){
   if(selected==='persistent'){await lock();try{await database();}catch(error){releaseLease?.();leaseHeld=false;throw error;}}
   mode=selected;return loadDeviceLinkVault();
 }
+// Restore only a previously committed Remember choice, without creating a key.
+export async function hasRememberedDeviceLinkVault(){
+  if(retired||!globalThis.isSecureContext||!globalThis.indexedDB)return false;
+  try{
+    if(typeof indexedDB.databases==='function'){
+      const databases=await indexedDB.databases();
+      if(!databases.some(value=>value.name===NAME))return false;
+    }else if(globalThis.localStorage?.getItem(NAME+'-remembered')!=='1')return false;
+    const db=await database();
+    return !!(await request(db.transaction('vault').objectStore('vault').get('record')));
+  }catch(_){return false;}
+}
 export async function loadDeviceLinkVault(){
   current();if(mode==='memory')return JSON.stringify(memory);
   const db=await database(), secret=await key(db);current();
@@ -74,6 +86,7 @@ export async function saveDeviceLinkVault(expected,serialized){
     if(!leaseHeld||retired||(old.result?.revision||0)!==expected){tx.abort();return;}
     store.put({revision:expected+1,iv,bytes},'record');
   };});
+  try{globalThis.localStorage?.setItem(NAME+'-remembered','1');}catch(_){}
 }
 // Rust calls this only after its listener and current claim endpoints are closed.
 export function releaseDeviceLinkVault(){retired=true;releaseLease?.();leaseHeld=false;memory={revision:memory.revision+1,value:null};}

@@ -27,6 +27,7 @@ import UIKit
         #endif
         _store = StateObject(wrappedValue: initialStore)
         NativeIntegrations.attach(to: initialStore)
+        BluefinConnectBackground.register(initialStore)
         BluefinStyle.configureChrome()
     }
     var body: some Scene {
@@ -55,7 +56,9 @@ import UIKit
         #endif
     }
     private var normalEntry: some View {
-        RootView().environmentObject(store).foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent).preferredColorScheme(appearance == 1 ? .light : appearance == 2 ? .dark : nil)
+        RootView().environmentObject(store)
+            .safeAreaInset(edge: .top) { BluefinConnectProgressBanner() }
+            .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent).preferredColorScheme(appearance == 1 ? .light : appearance == 2 ? .dark : nil)
             #if targetEnvironment(macCatalyst)
             .frame(minWidth: 680, minHeight: 480)
             #endif
@@ -165,7 +168,10 @@ struct RootView: View {
         #endif
         .onChange(of: scenePhase) { phase in
             BluefinPeerNearby.shared.setForeground(phase != .background)
+            if phase == .background { BluefinConnectBackground.enteredBackground() }
             if phase == .active {
+                BluefinDeviceLinks.shared.load()
+                BluefinLibraryLinks.shared.bind(store)
                 store.appleMusic.refreshIfConnected()
                 Task { await MeshRevocationQueue.shared.retry() }
                 Task { await BluefinMeshProtocols.shared.reconnect() }
@@ -174,6 +180,7 @@ struct RootView: View {
         }
         .task(id: store.signingOut ? nil : store.accountContext) {
             store.watchMeshConnectivity()
+            BluefinLibraryLinks.shared.bind(store)
             NativeIntegrations.shared.rooms.connect(to: store)
         }
         .onAppear { nearby.updateContext(foreground: scenePhase != .background, paired: store.session?.meshSessionId != nil) }

@@ -1329,6 +1329,13 @@ impl Bluefin {
                 crate::mesh::network_changed();
             }
             self.native_focused = focused;
+            if self.model.session.is_none()
+                && self.pending.is_none()
+                && self.auth_drains.load(Ordering::Acquire) == 0
+                && crate::desktop_library_links::take_ready()
+            {
+                self.native_restore = true;
+            }
             if self.native_restore && self.pending.is_none() {
                 self.native_restore = false;
                 if self.mesh_code.is_empty() {
@@ -1948,7 +1955,12 @@ impl Bluefin {
         if self.public_preferences.free_tv {
             for channel in bluefin_catalog::public_live::CHANNELS {
                 ui.group(|ui| {
-                    self.public_directory.guide.station(ui, channel.id, channel.name, Some(channel.artwork_url));
+                    self.public_directory.guide.station(
+                        ui,
+                        channel.id,
+                        channel.name,
+                        Some(channel.artwork_url),
+                    );
                     ui.label(channel.description);
                     self.public_directory.guide.listings(ui, channel.id);
                     if ui.button(format!("Watch {}", channel.name)).clicked() {
@@ -2187,6 +2199,13 @@ impl eframe::App for Bluefin {
                     #[cfg(not(target_arch = "wasm32"))]
                     if ui.button("Connect").clicked() {
                         self.device_links.toggle();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let status = crate::desktop_library_links::status();
+                        if !status.message.is_empty() {
+                            ui.small(status.message);
+                        }
                     }
                     if connected && ui.button("Sign out").clicked() {
                         self.reset();

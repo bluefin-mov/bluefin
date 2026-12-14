@@ -1011,6 +1011,99 @@ async fn disconnect(base: &Url, token: &str) -> Result<()> {
     .await
     .map_err(|_| "The sign-out worker stopped. Resume to finish disconnecting.")?
 }
+
+/// A captured, currently admitted owner; queued approvals cannot switch accounts.
+#[derive(Clone)]
+pub(crate) struct LibraryAuthorizer(Arc<Active>);
+pub(crate) fn library_authorizer() -> Option<LibraryAuthorizer> {
+    let owner = active_slot().lock().ok()?.as_ref()?.clone();
+    admitted(&owner).then_some(LibraryAuthorizer(owner))
+}
+impl LibraryAuthorizer {
+    pub(crate) fn scope(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.0.fields["mesh"]["serverAddress"],
+            self.0.session.user.simple(),
+            self.0.fields["mesh"]["sessionId"]
+        )
+    }
+    pub(crate) fn route(&self) -> Result<mesh_connect::library_link::LibraryRoute> {
+        if !admitted(&self.0) {
+            return Err("The library account changed.".into());
+        }
+        let address = serde_json::from_value(self.0.fields["mesh"]["serverAddress"].clone())
+            .map_err(|_| "The saved library route is invalid.")?;
+        mesh_connect::library_link::LibraryRoute::new(
+            address,
+            self.0.session.user.simple().to_string(),
+            "Library".into(),
+        )
+        .map_err(|_| "The saved library route is invalid.".into())
+    }
+    pub(crate) fn call(&self, operation: &str, fields: Value) -> Result<Value> {
+        if !admitted(&self.0) {
+            return Err("The approving library account changed.".into());
+        }
+        let route = match operation {
+            "meshDeviceAccessApprove" => "Bluefin/Accounts/Mesh/DeviceAccess/Approve",
+            "meshDeviceAccessPreview" => "Bluefin/Accounts/Mesh/DeviceAccess/Preview",
+            "meshConnectOfferPublish" => "Bluefin/Connect/Offers",
+            _ => return Err("Unsupported library approval operation.".into()),
+        };
+        let target = protocol::api_url(&self.0.session.base, route, &[])?;
+        let result = self.0.wire.request("POST", &target, Some(fields))?;
+        if !admitted(&self.0) {
+            return Err("The approving library account changed.".into());
+        }
+        Ok(result)
+    }
+}
+pub(crate) fn library_installation_seed() -> Result<String> {
+    let mut slot = VAULT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "The protected account owner is unavailable.")?;
+    if slot.is_none() {
+        *slot = Some(Vault::open()?);
+    }
+    Ok(slot
+        .as_mut()
+        .ok_or("The protected account owner is unavailable.")?
+        .installation_seed()?
+        .to_string())
+}
+pub(crate) fn library_adopt(session: &Value, request_id: &str) -> Result<bool> {
+    let cancel = Arc::new(Cancellation::default());
+    let _operation = Operation::enter(cancel)?;
+    let mut slot = VAULT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "The protected account owner is unavailable.")?;
+    if slot.is_none() {
+        *slot = Some(Vault::open()?);
+    }
+    let store = slot
+        .as_mut()
+        .ok_or("The protected account owner is unavailable.")?;
+    if !store.journal().is_null() {
+        let existing =
+            Shared.call(&json!({"operation":"meshNativeInspect","journal":store.journal()}))?;
+        return Ok(existing["session"] == *session && store.journal()["discardRequested"] != true);
+    }
+    if session["deviceSeed"].as_str() != Some(store.installation_seed()?.as_str()) {
+        return Err("The library grant belongs to a different installation.".into());
+    }
+    transition(
+        store,
+        &Shared,
+        "meshNativeAdoptSession",
+        json!({"session":session,"requestId":request_id}),
+    )?;
+    status_set("Library access is saved. Connecting to your library.");
+    Ok(true)
+}
+
 #[cfg(test)]
 #[path = "desktop_account_tests.rs"]
 mod tests;

@@ -93,6 +93,8 @@ pub struct Profile {
     pub peers: Vec<Peer>,
     pub pending: Option<Pending>,
     pub issue: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_state: Option<crate::device_link::IssuerSnapshot>,
     #[serde(default)]
     pub notification_groups: Vec<NotificationGroup>,
     #[serde(default)]
@@ -113,6 +115,7 @@ impl Profile {
             peers: Vec::new(),
             pending: None,
             issue: None,
+            issuer_state: None,
             notification_groups: Vec::new(),
             mesh_paused: false,
             peer_routes: Vec::new(),
@@ -128,6 +131,10 @@ impl Profile {
             return Err(
                 "The saved device-link identity is invalid. It has not been replaced.".into(),
             );
+        }
+        if let Some(snapshot)=&self.issuer_state {
+            if self.issue.is_none() || self.pending.is_some() {return Err("The saved issuer has no operation owner.".into());}
+            snapshot.validate().map_err(|_| "The saved issuer state is invalid.")?;
         }
         let mut ids = std::collections::BTreeSet::new();
         for peer in &self.peers {

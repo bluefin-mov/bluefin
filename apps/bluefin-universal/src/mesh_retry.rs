@@ -9,7 +9,7 @@ pub(crate) fn retry_transport(
     attempt == 0
         && matches!(
             kind,
-            Some("begin" | "finish" | "status" | "device_enroll" | "device_enroll_resolve")
+            Some("begin" | "finish" | "status" | "device_enroll" | "device_enroll_resolve" | "device_access_register" | "device_access_resolve" | "connect_offer_resolve")
         )
         && transient_transport(error)
 }
@@ -110,6 +110,9 @@ mod tests {
             "status",
             "device_enroll",
             "device_enroll_resolve",
+            "device_access_register",
+            "device_access_resolve",
+            "connect_offer_resolve",
         ] {
             for error in [
                 mesh_connect::Error::Network,

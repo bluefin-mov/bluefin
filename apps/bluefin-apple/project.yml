@@ -73,10 +73,12 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
-        UIBackgroundModes: [audio]
+        UIBackgroundModes: [audio, processing]
+        BGTaskSchedulerPermittedIdentifiers: [org.glopyglerky.bluefin.connect-recovery]
         NSSupportsLiveActivities: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSLocalNetworkUsageDescription: Connect to the media server you choose on your home network.
@@ -167,6 +169,7 @@ targets:
             CFBundleURLSchemes: [bluefin]
           - CFBundleURLName: Bluefin Top Shelf
             CFBundleURLSchemes: [bluefin-shelf]
+        BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSLocalNetworkUsageDescription: Connect to the media server you choose on your home network.
@@ -265,6 +268,7 @@ targets:
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSLocalNetworkUsageDescription: Connect to your chosen media server.
@@ -318,6 +322,7 @@ targets:
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSMicrophoneUsageDescription: Dictate search words on this device or monitor your voice while singing. Bluefin does not save or transmit microphone audio.

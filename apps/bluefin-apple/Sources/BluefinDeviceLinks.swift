@@ -73,6 +73,7 @@ struct BluefinStorageBackup: Codable, Sendable {
         let seed: String
         var peers: [BluefinDevicePeer]
         var issueRequestId: String? = nil
+        var issuerState: MeshJSON? = nil
         var savedIssuePeer: BluefinDevicePeer? = nil
         var pendingClaim: PendingClaim? = nil
         var meshGroups: [BluefinMeshGroup]? = nil
@@ -86,6 +87,7 @@ struct BluefinStorageBackup: Codable, Sendable {
         let invitation: MeshIssuedInvite?
         let replaceable: Bool?
         let peerAddress: BluefinMeshAddress?
+        let issuerState: MeshJSON?
     }
 
     @Published private(set) var invitation: MeshIssuedInvite?
@@ -108,8 +110,7 @@ struct BluefinStorageBackup: Codable, Sendable {
         return peers.count == 1 ? "1 device linked" : "\(peers.count) devices linked"
     }
 
-    private var observation: Task<Void, Never>?
-    private var observationID: UUID?
+    private let connectionRecovery = BluefinConnectRecovery()
     private var shareExpiry: [String: Task<Void, Never>] = [:]
     private var openingMusicPeers: Set<String> = []
     private var retiringPeers: Set<String> = []
@@ -137,22 +138,51 @@ struct BluefinStorageBackup: Codable, Sendable {
     }
 
     func load() {
-        guard profile == nil else {
-            if !busy, observation == nil, let profile, let issue = profile.issueRequestId {
-                startObserving(issue, seed: profile.seed)
-            }
-            return
-        }
         do {
-            guard let value = try readProfile() else { return }
-            publish(value)
-            if !busy, let issue = value.issueRequestId { startObserving(issue, seed: value.seed) }
-            if value.pendingClaim?.isComplete == true {
-                Task { try? await resumeClaim() }
-            }
+            if profile == nil, let value = try readProfile() { publish(value) }
+            resumeSavedConnections()
         } catch {
             problem = error.localizedDescription
         }
+    }
+
+    /// Startup and foreground recovery do not require a Connect presentation.
+    func resumeSavedConnections() {
+        guard let current = profile else { return }
+        guard let request = current.issueRequestId ??
+                current.pendingClaim.flatMap({ $0.expired == true ? nil : $0.requestId }) else {
+            connectionRecovery.cancel()
+            return
+        }
+        let seed = current.seed
+        connectionRecovery.resume(request, advance: { [weak self] in
+            guard let self, let saved = self.profile, saved.seed == seed else { return false }
+            let sameRequest = saved.issueRequestId == request || saved.pendingClaim?.requestId == request
+            guard sameRequest else { return false }
+            if saved.pendingClaim?.requestId == request, saved.pendingClaim?.expired == true { return false }
+            if self.busy { return true }
+            self.busy = true
+            defer { self.busy = false }
+            if saved.issueRequestId == request {
+                let status: Status = try await RustBridge.call("meshDeviceLinkStatus",
+                    fields: ["deviceSeed": seed, "requestId": request,
+                             "issuerState": saved.issuerState?.foundation ?? NSNull()])
+                // Every native result is saved before cancellation can release its owner.
+                try await self.updateIssue(status, requestId: request, seed: seed)
+            } else if let pending = saved.pendingClaim, pending.expired != true {
+                try await self.finishClaim(pending, seed: seed)
+            }
+            self.problem = nil
+            return self.profile?.issueRequestId == request ||
+                (self.profile?.pendingClaim?.requestId == request && self.profile?.pendingClaim?.expired != true)
+        }, failed: { [weak self] error in
+            guard let self else { return }
+            if self.profile?.pendingClaim?.expired == true {
+                self.problem = error.localizedDescription
+            } else {
+                self.problem = "Connection saved. Bluefin will retry automatically. " + error.localizedDescription
+            }
+        })
     }
 
     /// This optional diagnostic uses the normal saved-profile loader. It does
@@ -176,9 +206,22 @@ struct BluefinStorageBackup: Codable, Sendable {
         }
     }
 
+    var hasPendingConnection: Bool {
+        profile?.issueRequestId != nil || profile?.pendingClaim.map { $0.expired != true } == true
+    }
+
+    func libraryLinkSnapshot() -> BluefinLibraryPairingSnapshot? {
+        guard let profile, profile.meshPaused != true else { return nil }
+        let peers = profile.peers.filter { !retiringPeers.contains($0.id) }
+        return .init(seed: profile.seed, peers: peers,
+            routes: (profile.meshRoutes ?? []).filter { peers.contains($0.peer) }, invitation: invitation)
+    }
+
     func startMesh() async {
-        do { _ = try await identity() }
-        catch { problem = error.localizedDescription }
+        do {
+            _ = try await identity()
+            resumeSavedConnections()
+        } catch { problem = error.localizedDescription }
     }
 
     func refreshNearbyRoute(peer: BluefinDevicePeer, fields: [String: Any]) async throws {
@@ -251,7 +294,7 @@ struct BluefinStorageBackup: Codable, Sendable {
         guard !busy, invitation == nil else { return }
         problem = nil
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         do {
             var current = try await identity()
             guard current.peers.count < maximumPeers else {
@@ -261,12 +304,13 @@ struct BluefinStorageBackup: Codable, Sendable {
                 throw BluefinError.message("Finish the saved device link first.")
             }
             if let existing = current.issueRequestId {
-                if observation == nil { startObserving(existing, seed: current.seed) }
+                if !connectionRecovery.isRunning { startObserving(existing, seed: current.seed) }
                 return
             }
             let request = Self.newRequest()
             current.issueRequestId = request
             current.savedIssuePeer = nil
+            current.issuerState = nil
             try writeProfile(current)
             let status: Status = try await RustBridge.call("meshDeviceLinkIssue",
                 fields: ["deviceSeed": current.seed, "requestId": request,
@@ -275,7 +319,7 @@ struct BluefinStorageBackup: Codable, Sendable {
             if profile?.issueRequestId == request { startObserving(request, seed: current.seed) }
         } catch is CancellationError {} catch {
             problem = error.localizedDescription
-            if observation == nil, let profile, let request = profile.issueRequestId {
+            if !connectionRecovery.isRunning, let profile, let request = profile.issueRequestId {
                 startObserving(request, seed: profile.seed)
             }
         }
@@ -288,19 +332,20 @@ struct BluefinStorageBackup: Codable, Sendable {
     func closeCode() async throws {
         guard !busy else { throw BluefinError.message("Wait for the connection to finish changing.") }
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         try await retireIssuedCode()
     }
 
     private func retireIssuedCode() async throws {
         guard let current = profile, let request = current.issueRequestId else { return }
         let status: Status = try await RustBridge.call("meshDeviceLinkRetire", fields: [
-            "deviceSeed": current.seed, "requestId": request])
+            "deviceSeed": current.seed, "requestId": request,
+            "issuerState": current.issuerState?.foundation ?? NSNull()])
         try await updateIssue(status, requestId: request, seed: current.seed)
         guard profile?.issueRequestId == nil else {
             throw BluefinError.message("The other device is finishing this link. Try again when it has connected.")
         }
-        observation?.cancel()
+        connectionRecovery.cancel()
         invitation = nil
     }
 
@@ -309,7 +354,7 @@ struct BluefinStorageBackup: Codable, Sendable {
             throw BluefinError.message("Finish the active device link first.")
         }
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         _ = try await identity()
         guard invitation?.code != code else {
             throw BluefinError.message("Use the code displayed on your other Bluefin device.")
@@ -351,14 +396,19 @@ struct BluefinStorageBackup: Codable, Sendable {
         }
         try writeProfile(current)
         problem = nil
+        resumeSavedConnections()
     }
 
     private func finishClaim(_ saved: PendingClaim, seed: String) async throws {
         let fields = ["deviceSeed": seed, "requestId": saved.requestId, "code": saved.code]
         var claim = saved
+        guard claim.expired != true else { throw claimFailure("expired") }
         if case .preparing = claim.phase {
             let result: Status = try await RustBridge.call("meshDeviceLinkClaimPrepare", fields: fields)
-            guard result.state == "prepared", let peer = result.peer else { throw claimFailure(result.state) }
+            guard result.state == "prepared", let peer = result.peer else {
+                if result.state == "expired" { claim.expired = true; try saveClaim(claim) }
+                throw claimFailure(result.state)
+            }
             try validatePeer(peer)
             claim.phase = .confirming(peer)
             try saveClaim(claim)
@@ -374,7 +424,10 @@ struct BluefinStorageBackup: Codable, Sendable {
                     try remember(peer, pending: claim, address: result.peerAddress)
                     break
                 }
-                guard result.state == "pending", attempt < 5 else { throw claimFailure(result.state) }
+                guard result.state == "pending", attempt < 5 else {
+                    if result.state == "expired" { claim.expired = true; try saveClaim(claim) }
+                    throw claimFailure(result.state)
+                }
                 try await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
@@ -406,32 +459,8 @@ struct BluefinStorageBackup: Codable, Sendable {
     }
 
     private func startObserving(_ request: String, seed: String) {
-        let token = UUID()
-        observationID = token
-        observation?.cancel()
-        observation = Task {
-            defer {
-                if observationID == token {
-                    observation = nil
-                    observationID = nil
-                }
-            }
-            do {
-                while profile?.issueRequestId == request {
-                    let status: Status = try await RustBridge.call("meshDeviceLinkStatus",
-                        fields: ["deviceSeed": seed, "requestId": request])
-                    try Task.checkCancellation()
-                    try await updateIssue(status, requestId: request, seed: seed)
-                    if profile?.issueRequestId != request { return }
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
-                }
-            } catch is CancellationError {} catch {
-                if profile?.issueRequestId == request {
-                    invitation = nil
-                    problem = error.localizedDescription
-                }
-            }
-        }
+        guard profile?.seed == seed, profile?.issueRequestId == request else { return }
+        resumeSavedConnections()
     }
 
     func forget(_ peer: BluefinDevicePeer) async throws {
@@ -479,7 +508,7 @@ struct BluefinStorageBackup: Codable, Sendable {
         struct Offers: Decodable, Sendable { let offers: [BluefinStorageOffer] }
         guard !busy else { throw BluefinError.message("Wait for the connection to finish changing.") }
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         let current = try await identity()
         guard current.peers.contains(peer), let root = try Self.storageDirectory(create: true) else {
             throw BluefinError.message("Link this device before sharing storage.")
@@ -497,7 +526,7 @@ struct BluefinStorageBackup: Codable, Sendable {
     func revokeStorage(for peer: BluefinDevicePeer) async throws {
         guard !busy else { throw BluefinError.message("Wait for the connection to finish changing.") }
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         guard let current = profile, current.peers.contains(peer),
               let root = try Self.storageDirectory(create: false) else { return }
         let _: EmptyValue = try await RustBridge.call("peerStorageRevokePeer",
@@ -524,7 +553,7 @@ struct BluefinStorageBackup: Codable, Sendable {
     func selectStorageBackup(_ url: URL, for peer: BluefinDevicePeer) async throws -> BluefinStorageBackup {
         guard !busy else { throw BluefinError.message("Wait for the connection to finish changing.") }
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         let current = try await identity()
         guard current.peers.contains(peer), let root = try Self.storageDirectory(create: true),
               try storageBackup(for: peer) == nil else {
@@ -565,7 +594,7 @@ struct BluefinStorageBackup: Codable, Sendable {
     func uploadBackup(for peer: BluefinDevicePeer, code: String) async throws {
         guard !busy else { throw BluefinError.message("Wait for the connection to finish changing.") }
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         let current = try await identity()
         guard current.peers.contains(peer), let root = try Self.storageDirectory(create: false),
               var backup = try storageBackup(for: peer) else {
@@ -607,7 +636,7 @@ struct BluefinStorageBackup: Codable, Sendable {
     func restorePeerBackup(for peer: BluefinDevicePeer, code: String) async throws -> (name: String, data: Data) {
         guard !busy else { throw BluefinError.message("Wait for the connection to finish changing.") }
         busy = true
-        defer { busy = false }
+        defer { busy = false; resumeSavedConnections() }
         let current = try await identity()
         guard current.peers.contains(peer), let root = try Self.storageDirectory(create: true) else {
             throw BluefinError.message("Link this device before restoring a peer backup.")
@@ -806,26 +835,48 @@ struct BluefinStorageBackup: Codable, Sendable {
         incomingMusic.removeValue(forKey: handle)
     }
 
-    private func updateIssue(_ status: Status, requestId: String, seed: String) async throws {
+    private func durableIssuer(_ reply: Status, requestId: String, seed: String) async throws -> Status {
+        var result = reply
+        for _ in 0..<8 {
+            guard let snapshot = result.issuerState, var current = profile,
+                  current.issueRequestId == requestId, current.seed == seed else { return result }
+            if current.issuerState != snapshot {
+                current.issuerState = snapshot
+                try writeProfile(current)
+            }
+            result = try await RustBridge.call("meshDeviceLinkPersisted", fields: [
+                "deviceSeed": seed, "requestId": requestId, "issuerState": snapshot.foundation])
+            if result.issuerState == snapshot { return result }
+        }
+        throw BluefinError.message("The connection is progressing. Its saved state will resume automatically.")
+    }
+
+    private func updateIssue(_ reply: Status, requestId: String, seed: String) async throws {
+        let status = try await durableIssuer(reply, requestId: requestId, seed: seed)
         guard profile?.issueRequestId == requestId else { return }
-        let fields: [String: Any] = ["deviceSeed": seed, "requestId": requestId]
+        let fields: [String: Any] = ["deviceSeed": seed, "requestId": requestId,
+            "issuerState": profile?.issuerState?.foundation ?? NSNull()]
         switch status.state {
         case "issued":
             guard let issued = status.invitation, issued.singleUse, issued.intent == "deviceLink",
                   issued.link == "bluefin://connect/" + issued.code else { throw claimFailure("unavailable") }
             invitation = issued.expiration > .now ? issued : nil
+            BluefinLibraryLinks.shared.resume()
             return
         case "used", "expired", "retired":
             // Seal and consume the authoritative result. A first confirmation
             // might have won since the preceding status call.
-            let sealed: Status = try await RustBridge.call("meshDeviceLinkRetire", fields: fields)
+            let seal: Status = try await RustBridge.call("meshDeviceLinkRetire", fields: fields)
+            let sealed = try await durableIssuer(seal, requestId: requestId, seed: seed)
             invitation = nil
             if sealed.state == "used" {
                 guard let peer = sealed.peer else { throw claimFailure("unavailable") }
                 try remember(peer, issueRequestId: requestId, address: sealed.peerAddress)
                 var saved = fields
+                saved["issuerState"] = profile?.issuerState?.foundation ?? NSNull()
                 saved["savedPeer"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(peer))
-                let finished: Status = try await RustBridge.call("meshDeviceLinkRetire", fields: saved)
+                let finish: Status = try await RustBridge.call("meshDeviceLinkRetire", fields: saved)
+                let finished = try await durableIssuer(finish, requestId: requestId, seed: seed)
                 guard finished.replaceable == true else { return }
             } else if sealed.state == "unavailable" {
                 problem = "The connection code is no longer active. Tap the logo for a new code."
@@ -842,6 +893,7 @@ struct BluefinStorageBackup: Codable, Sendable {
         }
         if var current = profile, current.issueRequestId == requestId {
             current.issueRequestId = nil
+            current.issuerState = nil
             current.savedIssuePeer = nil
             try writeProfile(current)
         }
@@ -954,6 +1006,8 @@ struct BluefinStorageBackup: Codable, Sendable {
         canCancelClaim = current.pendingClaim?.canCancel == true
         BluefinMeshProtocols.shared.configure(seed: current.seed, peers: current.peers,
             routes: current.meshRoutes ?? [], groups: meshGroups, paused: meshPaused)
+        BluefinLibraryLinks.shared.resume()
+        if hasPendingConnection { BluefinConnectBackground.schedule() }
     }
 
     private func validateGroups(_ profile: Profile) throws {

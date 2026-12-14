@@ -3,7 +3,7 @@
 use crate::{err, mesh_connection, text, Result};
 use bluefin_mesh_connect::{
     native::device_link::{self, ClaimAction, DeviceLinkHost, IssueState, IssueStatus, Peer},
-    ConnectInvite, ServerAddress,
+    device_link::IssuerSnapshot, ConnectInvite, ServerAddress,
 };
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -13,6 +13,7 @@ enum Session {
     Settled {
         status: IssueStatus,
         peer_address: Option<ServerAddress>,
+        issuer_state: Option<IssuerSnapshot>,
     },
 }
 
@@ -27,6 +28,11 @@ impl Session {
     fn response(&self) -> Result<Value> {
         let status = self.status()?;
         let mut result = json!(status);
+        let snapshot = match self {
+            Self::Open(host) => Some(host.snapshot().map_err(|_|unavailable())?),
+            Self::Settled {issuer_state,..} => issuer_state.clone(),
+        };
+        if let Some(snapshot)=snapshot {result["issuerState"]=json!(snapshot);}
         let address = match self {
             Self::Open(host) => host.peer_address().map_err(|_| unavailable())?,
             Self::Settled { peer_address, .. } => peer_address.clone(),
@@ -136,9 +142,21 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
     }
 
     let mut active = ACTIVE.lock().map_err(|_| unavailable())?;
-    let matching = active
+    let mut matching = active
         .as_ref()
         .is_some_and(|slot| slot.owner == owner && slot.request_id == request_id);
+    if !matching && v.get("issuerState").is_some_and(Value::is_object) {
+        if active.as_ref().is_some_and(|slot| slot.owner != owner || !slot.session.status().is_ok_and(|status|status.replaceable)) {
+            return Ok(state("busy"));
+        }
+        let snapshot:IssuerSnapshot=serde_json::from_value(v["issuerState"].clone()).map_err(|_|unavailable())?;
+        let relays:Vec<String>=serde_json::from_value(v["relayAllowlist"].clone()).map_err(|_|unavailable())?;
+        if let Some(Active {session:Session::Open(host),..})=active.take() {runtime.block_on(host.retire());}
+        let host=runtime.block_on(DeviceLinkHost::restore(&identity,([0,0,0,0],0).into(),relays,snapshot))
+            .map_err(|_|unavailable())?;
+        *active=Some(Active {owner,request_id,session:Session::Open(host)});
+        matching=true;
+    }
     match operation {
         "meshDeviceLinkIssue" => {
             let lifetime = bluefin_mesh_connect::connect_window_seconds(v.get("lifetimeSeconds"))
@@ -162,7 +180,7 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
             }
             let relays: Vec<String> =
                 serde_json::from_value(v["relayAllowlist"].clone()).map_err(|_| unavailable())?;
-            let host = match runtime.block_on(DeviceLinkHost::issue_with_lifetime(
+            let host = match runtime.block_on(DeviceLinkHost::issue_durable_with_lifetime(
                 &identity,
                 ([0, 0, 0, 0], 0).into(),
                 relays,
@@ -179,6 +197,18 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 session,
             });
             Ok(response)
+        }
+        "meshDeviceLinkPersisted" => {
+            if !matching {return Ok(state("unavailable"));}
+            let snapshot:IssuerSnapshot=serde_json::from_value(v["issuerState"].clone()).map_err(|_|unavailable())?;
+            let slot=active.as_ref().ok_or_else(unavailable)?;
+            if let Session::Open(host)=&slot.session {
+                match host.persisted(&snapshot) {
+                    Ok(()) | Err(bluefin_mesh_connect::Error::InvalidMessage) => (),
+                    Err(_) => return Err(unavailable()),
+                }
+            }
+            slot.session.response()
         }
         "meshDeviceLinkStatus" => {
             if matching {
@@ -198,11 +228,13 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 let status = host.seal(saved).map_err(|_| unavailable())?;
                 if status.replaceable {
                     let peer_address = host.peer_address().map_err(|_| unavailable())?;
+                    let issuer_state=Some(host.snapshot().map_err(|_|unavailable())?);
                     let old = std::mem::replace(
                         &mut slot.session,
                         Session::Settled {
                             status,
                             peer_address,
+                            issuer_state,
                         },
                     );
                     if let Session::Open(host) = old {
@@ -308,6 +340,7 @@ mod tests {
                 replaceable: true,
             },
             peer_address: Some(address.clone()),
+            issuer_state:None,
         };
         assert_eq!(settled.response().unwrap()["peerAddress"], json!(address));
         let unconfirmed = Session::Settled {
@@ -317,6 +350,7 @@ mod tests {
                 replaceable: true,
             },
             peer_address: Some(address),
+            issuer_state:None,
         };
         assert!(unconfirmed.response().unwrap().get("peerAddress").is_none());
     }

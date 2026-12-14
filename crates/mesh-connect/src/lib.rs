@@ -15,6 +15,7 @@ pub mod approval_return;
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub mod browser;
 mod capsule;
+pub mod connect_directory;
 #[cfg(any(feature = "native", feature = "browser"))]
 pub mod device_link;
 #[cfg(feature = "pqc")]
@@ -22,6 +23,8 @@ pub mod device_link_journal;
 pub mod discovery;
 mod error;
 pub mod launch;
+#[cfg(any(feature = "native", feature = "browser"))]
+pub mod library_link;
 #[cfg(all(
     feature = "mesh-protocols",
     any(not(target_arch = "wasm32"), feature = "browser")

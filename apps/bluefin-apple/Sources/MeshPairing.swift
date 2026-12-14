@@ -12,6 +12,9 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
 /// Boundary effects are injectable so resumed invitations can be checked without
 /// changing an account or opening a system authentication sheet.
 @MainActor struct MeshPairingIO {
+    var approveShortCode: @MainActor (String, LibraryStore) async throws -> Void = {
+        try await BluefinLibraryLinks.shared.approveShortCode($0, store: $1)
+    }
     var decodeImage: @MainActor (Data) async throws -> MeshInvitePreview = { try await RustBridge.decodeMeshImage($0) }
     var installationIdentity: @MainActor () async throws -> MeshIdentity = { try await MeshInstallationIdentity.get() }
     var deviceApproval: @MainActor ([String: Any]) async throws -> MeshDeviceApprovalResult = {
@@ -230,6 +233,11 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
                 store: LibraryStore? = nil) -> Task<Void, Never>? {
         let context = store?.accountContext
         return start(owner: owner) {
+            if let short = BluefinShortCode.normalized(text), let store {
+                guard self.ownsPresentation(owner), store.accountContext == context else { throw CancellationError() }
+                try await self.io.approveShortCode(short, store)
+                return
+            }
             let value = try await self.decodeInvitation(text)
             try await self.receiveDecoded(value, linkAutomatically: linkAutomatically,
                 store: store, owner: owner, context: context)
@@ -1388,6 +1396,7 @@ struct MeshPairingView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var model = MeshPairingModel.shared
+    @ObservedObject private var libraryLinks = BluefinLibraryLinks.shared
     @EnvironmentObject private var nearby: MeshNearbyBrowser
     @State private var code = ""
     @State private var importing = false
@@ -1674,6 +1683,9 @@ struct MeshPairingView: View {
                 .listRowBackground(BluefinStyle.background)
             }
             if model.ownsPresentation(presentationID), model.busy { ProgressView("Connecting securely") }
+            if let message = libraryLinks.status {
+                Section { Text(message).accessibilityIdentifier("bluefinLibraryConnectionProgress") }
+            }
             if model.ownsPresentation(presentationID), let problem = model.problem {
                 Text(problem).foregroundStyle(BluefinStyle.secondaryText)
                     .accessibilityIdentifier("meshPairingError")

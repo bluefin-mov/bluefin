@@ -197,7 +197,7 @@ enum RustBridge {
         }.value
         // Pairing/retirement receipts and local-assistance tickets reach their caller
         // after cancellation so it can persist or release the exact result.
-        if Task.isCancelled && !cleanupOperations.contains(operation) && !["meshBegin", "meshDeviceEnroll", "meshFinish", "meshStatus", "meshDeviceLinkIssue", "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge", "localAssistPrepare", "peerMediaOpen", "peerMediaShare", "meshProtocolsStart", "meshProtocolsImport", "meshProtocolsGrant"].contains(operation) {
+        if Task.isCancelled && !cleanupOperations.contains(operation) && !["meshBegin", "meshDeviceEnroll", "meshFinish", "meshStatus", "meshDeviceLinkIssue", "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge", "meshDeviceLinkPersisted", "meshConnectOfferPublish", "meshConnectOfferResolve", "meshDeviceAccessRegister", "meshDeviceAccessResolve", "meshDeviceAccessApprove", "meshLibraryLinkListen", "meshLibraryLinkExchange", "localAssistPrepare", "peerMediaOpen", "peerMediaShare", "meshProtocolsStart", "meshProtocolsImport", "meshProtocolsGrant"].contains(operation) {
             if operation == "playback" { try await cleanupPlaybackResponse(response, session: session) }
             throw CancellationError()
         }

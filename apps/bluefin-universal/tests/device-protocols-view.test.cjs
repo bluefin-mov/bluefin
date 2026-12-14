@@ -123,7 +123,7 @@ test('connected library controls use their server owner and explicit commands wi
 
 test('connected library pairing preserves the server code and only cancels an explicitly unconfirmed request',async()=>{
  const t=serverFixture();Object.assign(t.state,{state:'waiting',issuing:true,code:'MC1-LIBRARY',expiresAtUnixMs:Date.now()+60000});
- await t.owner.act('issue');assert.deepEqual(t.calls.at(-1),{action:'issue'});const view=t.owner.view();assert.match(view.textContent,/remains active on the library device/);
+ await t.owner.act('issue');assert.deepEqual(t.calls.at(-1),{action:'issue'});const view=t.owner.view();assert.match(view.textContent,/Pending connections are saved until this code is used, closed or expires/);assert.doesNotMatch(view.textContent,/Keep this page open/i);
  await button(view,'Copy invitation').onclick();assert.deepEqual(t.copied,['https://bluefin.test/web/bluefin/#bluefin-connect=MC1-LIBRARY']);
  await button(view,'Close this code').onclick();assert.deepEqual(t.calls.at(-1),{action:'close'});
  Object.assign(t.state,{state:'linking',issuing:false,code:null,pendingPhase:'preparing',canCancelPending:true});

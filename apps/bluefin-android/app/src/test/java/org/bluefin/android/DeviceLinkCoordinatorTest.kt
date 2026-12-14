@@ -1,6 +1,12 @@
 package org.bluefin.android
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -31,6 +37,11 @@ class DeviceLinkCoordinatorTest {
         var loseIssue = false
         var inspectionService = "bluefin/device-link/2"
         var statusReply = DeviceLinkReply("issued", invitation = invite)
+        var failNextStatus = false
+        val statusRequests = mutableListOf<String>()
+        val persistedSnapshots = mutableListOf<String>()
+        val restoredSnapshots = mutableListOf<String?>()
+        var beforePersisted: ((String) -> Unit)? = null
         val retireReplies = ArrayDeque<DeviceLinkReply>()
         val retired = mutableListOf<DeviceLinkPeer?>()
         val claims = mutableListOf<Pair<String, DeviceLinkIncoming>>()
@@ -48,7 +59,20 @@ class DeviceLinkCoordinatorTest {
             if (loseIssue) error("Synthetic lost Issue reply")
             return statusReply
         }
-        override fun status(seed: String, requestId: String) = statusReply
+        override fun status(seed: String, requestId: String): DeviceLinkReply {
+            statusRequests += requestId
+            if (failNextStatus) { failNextStatus = false; error("Synthetic network interruption") }
+            return statusReply
+        }
+        override fun savedStatus(seed: String, requestId: String, issuerState: String?): DeviceLinkReply {
+            restoredSnapshots += issuerState
+            return status(seed, requestId)
+        }
+        override fun persisted(seed: String, requestId: String, issuerState: String): DeviceLinkReply {
+            beforePersisted?.invoke(issuerState)
+            persistedSnapshots += issuerState
+            return statusReply
+        }
         override fun retire(seed: String, requestId: String, savedPeer: DeviceLinkPeer?): DeviceLinkReply {
             retired += savedPeer; beforeRetire?.invoke(savedPeer)
             return if (retireReplies.isEmpty()) DeviceLinkReply("retired", replaceable = true) else retireReplies.removeFirst()
@@ -71,6 +95,55 @@ class DeviceLinkCoordinatorTest {
         var counter = 1
         return DeviceLinkCoordinator(DeviceLinkLedger(store), port, clock = { 1_000 },
             requestId = { ("%032x").format(counter++) }, automaticObservation = false)
+    }
+
+    @Test fun connectionKeepsObservingBeyondTheOldThreeMinuteScreenWindow() = runBlocking {
+        val store = Store(); val port = Port()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val ticks = Channel<Unit>(Channel.UNLIMITED)
+        val waiting = Channel<Long>(Channel.UNLIMITED)
+        try {
+            val state = DeviceLinkCoordinator(DeviceLinkLedger(store), port, clock = { 1_000 },
+                requestId = { "09".repeat(16) }, observerScope = scope,
+                waitForObservation = { waiting.send(it); ticks.receive() })
+            state.showCode(DeviceLinkCodeLifetime.TwoHours)
+            withTimeout(5_000) {
+                repeat(205) {
+                    waiting.receive()
+                    ticks.send(Unit)
+                }
+                waiting.receive()
+            }
+            assertEquals(205, port.statusRequests.size)
+            assertEquals(1, port.statusRequests.distinct().size)
+            assertEquals(1, port.issueCalls)
+            assertNotNull(store.profile()!!.outgoing)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun transientNetworkFailureRetriesTheSavedConnectionWithoutAVisibleScreen() = runBlocking {
+        val store = Store(); val port = Port()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val ticks = Channel<Unit>(Channel.UNLIMITED)
+        val waiting = Channel<Long>(Channel.UNLIMITED)
+        try {
+            val state = DeviceLinkCoordinator(DeviceLinkLedger(store), port, clock = { 1_000 },
+                requestId = { "09".repeat(16) }, observerScope = scope,
+                waitForObservation = { waiting.send(it); ticks.receive() })
+            state.showCode()
+            val request = store.profile()!!.outgoing!!.requestId
+            withTimeout(5_000) {
+                waiting.receive()
+                port.failNextStatus = true
+                ticks.send(Unit)
+                waiting.receive()
+                ticks.send(Unit)
+                waiting.receive()
+            }
+            assertEquals(listOf(request, request), port.statusRequests)
+            assertEquals(request, store.profile()!!.outgoing!!.requestId)
+            assertEquals(1, port.issueCalls)
+        } finally { scope.cancel() }
     }
 
     @Test fun selectingALifetimeDoesNotReplaceAnExistingCode() = runBlocking {
@@ -273,4 +346,36 @@ class DeviceLinkCoordinatorTest {
         assertEquals(listOf(route), store.profile()!!.peerRoutes)
         assertEquals(listOf(peer), store.profile()!!.peers)
     }
+    @Test fun issuerSnapshotIsDurableBeforeWireReceiptsAndRestoresWithoutChangingCode() = runBlocking {
+        val store = Store(); val port = Port()
+        val snapshot = JSONObject().put("revision", 1).put("fixture", "exact-issued-capsule").toString()
+        port.statusReply = DeviceLinkReply("issued", invitation = invite, issuerState = snapshot)
+        port.beforePersisted = { value ->
+            assertEquals(value, store.profile()!!.outgoing!!.issuerState)
+            assertEquals(seed, store.profile()!!.seed)
+        }
+        coordinator(store, port).showCode()
+        assertEquals(listOf(snapshot), port.persistedSnapshots)
+        val request = store.profile()!!.outgoing!!.requestId
+        val restored = coordinator(store, port).refresh()
+        assertEquals(invite, restored.invitation)
+        assertEquals(snapshot, port.restoredSnapshots.last())
+        assertEquals(request, store.profile()!!.outgoing!!.requestId)
+        assertEquals(1, port.issueCalls)
+    }
+
+    @Test fun failedIssuerSnapshotSaveCannotReleaseAnyWireReceipt() = runBlocking {
+        val store = Store().apply { rejectAt = 3 }
+        val port = Port()
+        val snapshot = JSONObject().put("revision", 1).toString()
+        port.statusReply = DeviceLinkReply("issued", invitation = invite, issuerState = snapshot)
+        assertTrue(runCatching { coordinator(store, port).showCode() }.isFailure)
+        assertTrue(port.persistedSnapshots.isEmpty())
+        assertNull(store.profile()!!.outgoing!!.invite)
+        store.rejectAt = null
+        coordinator(store, port).refresh()
+        assertEquals(listOf(snapshot), port.persistedSnapshots)
+        assertEquals(invite, store.profile()!!.outgoing!!.invite)
+    }
+
 }

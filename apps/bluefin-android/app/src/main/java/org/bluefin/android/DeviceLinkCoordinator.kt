@@ -22,7 +22,7 @@ import java.util.UUID
 
 internal data class DeviceLinkReply(val state: String, val peer: DeviceLinkPeer? = null,
     val invitation: DeviceLinkInvite? = null, val replaceable: Boolean = false,
-    val peerAddress: DevicePeerRoute? = null) {
+    val peerAddress: DevicePeerRoute? = null, val issuerState: String? = null) {
     companion object {
         fun parse(value: JSONObject, host: Boolean): DeviceLinkReply {
             val state = value.getString("state")
@@ -38,13 +38,14 @@ internal data class DeviceLinkReply(val state: String, val peer: DeviceLinkPeer?
             if (state in setOf("issued", "unavailable", "busy")) require(!replaceable)
             val address = if (value.isNull("peerAddress")) null else DevicePeerRoute.confirmedAddress(value.getJSONObject("peerAddress"))
             require(address == null || (state in setOf("used", "confirmed") && address.peer == peer))
-            return DeviceLinkReply(state, peer, invite, replaceable, address)
+            return DeviceLinkReply(state, peer, invite, replaceable, address, value.optJSONObject("issuerState")?.toString())
         }
     }
 }
 
 internal fun deviceLinkUsesRelays(operation: String) = operation in setOf("meshDeviceLinkIssue",
-    "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge")
+    "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge",
+    "meshDeviceLinkStatus", "meshDeviceLinkRetire", "meshDeviceLinkPersisted")
 
 internal fun deviceLinkRequestFields(operation: String, fields: JSONObject): JSONObject {
     val required = when (operation) {
@@ -52,13 +53,15 @@ internal fun deviceLinkRequestFields(operation: String, fields: JSONObject): JSO
         "meshInviteDecode" -> setOf("code")
         "meshInviteQr" -> setOf("code", "appearance")
         "meshDeviceLinkIssue", "meshDeviceLinkStatus", "meshDeviceLinkRetire" -> setOf("deviceSeed", "requestId")
+        "meshDeviceLinkPersisted" -> setOf("deviceSeed", "requestId", "issuerState")
         "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge" ->
             setOf("deviceSeed", "requestId", "code")
         else -> error("Unsupported device link operation.")
     }
     val optional = when (operation) {
         "meshDeviceLinkIssue" -> setOf("lifetimeSeconds")
-        "meshDeviceLinkRetire" -> setOf("savedPeer")
+        "meshDeviceLinkStatus" -> setOf("issuerState")
+        "meshDeviceLinkRetire" -> setOf("savedPeer", "issuerState")
         else -> emptySet()
     }
     val keys = fields.keys().asSequence().toSet()
@@ -89,6 +92,9 @@ internal interface DeviceLinkPort {
     fun retire(seed: String, requestId: String, savedPeer: DeviceLinkPeer?): DeviceLinkReply
     fun claim(seed: String, pending: DeviceLinkIncoming, operation: String): DeviceLinkReply
     fun qr(code: String, dark: Boolean): ByteArray
+    fun savedStatus(seed: String, requestId: String, issuerState: String?) = status(seed, requestId)
+    fun savedRetire(seed: String, requestId: String, peer: DeviceLinkPeer?, issuerState: String?) = retire(seed, requestId, peer)
+    fun persisted(seed: String, requestId: String, issuerState: String): DeviceLinkReply = status(seed, requestId)
 }
 
 internal class NativeDeviceLinkPort(private val call: (String, JSONObject) -> JSONObject) : DeviceLinkPort {
@@ -107,6 +113,15 @@ internal class NativeDeviceLinkPort(private val call: (String, JSONObject) -> JS
         require(operation in setOf("meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge"))
         return DeviceLinkReply.parse(call(operation, fields(seed, pending.requestId).put("code", pending.code)), false)
     }
+    override fun savedStatus(seed: String, requestId: String, issuerState: String?) =
+        DeviceLinkReply.parse(call("meshDeviceLinkStatus", fields(seed, requestId)
+            .put("issuerState", issuerState?.let(::JSONObject) ?: JSONObject.NULL)), true)
+    override fun savedRetire(seed: String, requestId: String, peer: DeviceLinkPeer?, issuerState: String?) =
+        DeviceLinkReply.parse(call("meshDeviceLinkRetire", fields(seed, requestId)
+            .put("savedPeer", peer?.json() ?: JSONObject.NULL)
+            .put("issuerState", issuerState?.let(::JSONObject) ?: JSONObject.NULL)), true)
+    override fun persisted(seed: String, requestId: String, issuerState: String) =
+        DeviceLinkReply.parse(call("meshDeviceLinkPersisted", fields(seed, requestId).put("issuerState", JSONObject(issuerState))), true)
     override fun qr(code: String, dark: Boolean): ByteArray {
         val text = call("meshInviteQr", JSONObject().put("code", code)
             .put("appearance", if (dark) "dark" else "light")).getString("pngBase64")
@@ -131,9 +146,11 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     private val requestId: () -> String = { UUID.randomUUID().toString().replace("-", "").lowercase() },
     private val automaticObservation: Boolean = true,
     private val music: DevicePeerMusicResources? = null,
-    private val protocols: DeviceMeshProtocols? = null) {
+    private val protocols: DeviceMeshProtocols? = null,
+    private val observerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val waitForObservation: suspend (Long) -> Unit = { delay(it) },
+    private val savedWork: () -> Unit = {}) {
     private val mutex = Mutex()
-    private val observerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var observation: Job? = null
     private var observationKey: String? = null
     private var record = DeviceLinkSnapshot(0, null)
@@ -145,6 +162,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     private fun save(next: DeviceLinkProfile) {
         record = ledger.save(record, next)
         nearbyRevision.value = record.revision
+        if (next.incoming != null || next.outgoing != null) savedWork()
     }
     private fun view(): DeviceLinkView {
         val current = record.profile
@@ -160,9 +178,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         withContext(NonCancellable + Dispatchers.IO) {
             record = ledger.load()
             notice = null
-            val result = work()
-            observeIfNeeded()
-            result
+            try { work() } finally { observeIfNeeded() }
         }
     }
     private fun identity(): DeviceLinkProfile {
@@ -176,8 +192,13 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         port.inspect(code)
     }
 
+    suspend fun libraryLinkSnapshot(): DeviceLibraryPairing? = owned {
+        record.profile?.takeIf { it.meshEnabled }?.let { DeviceLibraryPairing(it.seed, it.peers, it.peerRoutes,
+            it.outgoing?.takeIf { value -> !value.closing }?.invite?.takeIf { value -> value.expiresAtUnixMs > clock() }) }
+    }
+
     suspend fun refresh(): DeviceLinkView = owned {
-        record.profile?.outgoing?.let { updateIssue(port.status(profile().seed, it.requestId)) }
+        record.profile?.outgoing?.let { updateIssue(port.savedStatus(profile().seed, it.requestId, it.issuerState)) }
         record.profile?.incoming?.takeIf { !it.expired }?.let { advanceClaim() }
         view()
     }
@@ -187,7 +208,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         var current = identity()
         check(current.incoming == null) { "Finish the saved incoming connection before showing a new code." }
         current.outgoing?.let { outgoing ->
-            updateIssue(port.status(current.seed, outgoing.requestId))
+            updateIssue(port.savedStatus(current.seed, outgoing.requestId, outgoing.issuerState))
             current = profile()
         }
         if (current.outgoing == null) {
@@ -207,7 +228,20 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         view()
     }
 
-    private fun updateIssue(reply: DeviceLinkReply) {
+    private fun durableIssuer(reply: DeviceLinkReply): DeviceLinkReply {
+        var result = reply
+        repeat(8) {
+            val snapshot = result.issuerState ?: return result
+            val outgoing = profile().outgoing ?: return result
+            if (outgoing.issuerState != snapshot) save(profile().copy(outgoing = outgoing.copy(issuerState = snapshot)))
+            result = port.persisted(profile().seed, outgoing.requestId, snapshot)
+            if (result.issuerState == snapshot) return result
+        }
+        error("The connection is progressing. Its saved state will resume automatically.")
+    }
+
+    private fun updateIssue(response: DeviceLinkReply) {
+        val reply = durableIssuer(response)
         val outgoing = profile().outgoing ?: return
         when (reply.state) {
             "issued" -> {
@@ -234,15 +268,15 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         val current = profile()
         val outgoing = current.outgoing ?: return
         // Atomic sealing catches a confirmation that wins after our last status check.
-        val sealed = port.retire(current.seed, outgoing.requestId, null)
+        val sealed = durableIssuer(port.savedRetire(current.seed, outgoing.requestId, null, outgoing.issuerState))
         when (sealed.state) {
             "used" -> {
                 val peer = checkNotNull(sealed.peer)
                 check(outgoing.peer == null || outgoing.peer == peer) { "The linked device changed. Keep the saved identity." }
                 val saved = profile().remember(peer, sealed.peerAddress)
-                save(saved.copy(outgoing = outgoing.copy(closing = true, peer = peer)))
+                save(saved.copy(outgoing = checkNotNull(profile().outgoing).copy(closing = true, peer = peer)))
                 // Only the durable exact peer authorizes final listener retirement.
-                val acknowledged = port.retire(current.seed, outgoing.requestId, peer)
+                val acknowledged = durableIssuer(port.savedRetire(current.seed, outgoing.requestId, peer, profile().outgoing?.issuerState))
                 check(acknowledged.state == "used" && acknowledged.peer == peer) { "The device link receipt changed. Resume to recover it." }
                 if (acknowledged.peerAddress != null) save(profile().remember(peer, acknowledged.peerAddress))
                 if (acknowledged.replaceable) {
@@ -481,16 +515,26 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         val job = observerScope.launch(start = CoroutineStart.LAZY) {
             val ownedJob = currentCoroutineContext()[Job]
             try {
-                // A code lives for three minutes. This bounded observer survives screen dismissal.
-                repeat(200) {
-                    delay(1_000)
-                    val result = refresh()
-                    if (!result.pending || result.expiredClaim) return@launch
+                val delays = longArrayOf(1_000, 2_000, 4_000, 8_000, 15_000, 30_000)
+                var retry = 0
+                // The saved protocol state, not a screen lifetime or poll count, owns recovery.
+                while (true) {
+                    waitForObservation(delays[retry])
+                    try {
+                        val result = refresh()
+                        if (!result.pending || result.expiredClaim) return@launch
+                        retry = 0
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) {
+                        retry = minOf(retry + 1, delays.lastIndex)
+                        mutex.withLock {
+                            notice = "Connection saved. Bluefin will retry automatically."
+                            nearbyRevision.value += 1
+                        }
+                    }
                 }
             } catch (_: CancellationException) {
                 // Acquired transitions finish in NonCancellable; protected state survives shutdown.
-            } catch (_: Exception) {
-                // Recovery remains protected. The next visible refresh can report the real failure.
             } finally {
                 withContext(NonCancellable) {
                     mutex.withLock {

@@ -141,6 +141,19 @@ impl View {
         self.open = open;
     }
     fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let libraries = crate::desktop_library_links::status();
+        if !libraries.message.is_empty() {
+            ui.label(&libraries.message);
+        }
+        for (label, code) in &libraries.codes {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.monospace(code);
+                if ui.button("Copy library code").clicked() {
+                    ui.ctx().copy_text(code.clone());
+                }
+            });
+        }
         ui.label("Link this Bluefin instance directly with another device.");
         ui.small("Each connection identifies one device. Sharing media remains an explicit choice for that device.");
         if !snapshot.loaded {
@@ -195,8 +208,11 @@ impl View {
                     "Expires in {remaining} seconds. The fin returns after the link is saved."
                 ));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Copy code").clicked() {
-                        ui.ctx().copy_text(code.clone());
+                    if let Some(short) = &snapshot.short_code {
+                        ui.monospace(short);
+                        if ui.button("Copy code").clicked() {
+                            ui.ctx().copy_text(short.clone());
+                        }
                     }
                     if ui
                         .add_enabled(ready, egui::Button::new("Save QR image…"))
@@ -217,6 +233,14 @@ impl View {
                         .clicked()
                     {
                         self.send(Command::Retire);
+                    }
+                });
+                ui.collapsing("Advanced connection details", |ui| {
+                    ui.label(
+                        "The full connection code contains the same information as the QR image.",
+                    );
+                    if ui.button("Copy full connection code").clicked() {
+                        ui.ctx().copy_text(code.clone());
                     }
                 });
             }
@@ -258,7 +282,8 @@ impl View {
                         .clicked();
                 });
             }
-            self.code_window.picker(ui, "standalone-code-window", can_issue);
+            self.code_window
+                .picker(ui, "standalone-code-window", can_issue);
             if clicked {
                 self.send(Command::Issue {
                     lifetime_seconds: self.code_window.seconds(),
@@ -315,7 +340,7 @@ impl View {
                 egui::TextEdit::singleline(&mut self.code)
                     .password(true)
                     .char_limit(4096)
-                    .hint_text("Paste a Bluefin code or connection link")
+                    .hint_text("Enter an 8-character code or paste a connection link")
                     .desired_width(f32::INFINITY),
             );
             ui.horizontal_wrapped(|ui| {
@@ -371,7 +396,7 @@ impl View {
         }
         self.audio(ui, snapshot, ready);
         self.protocols(ui, snapshot, ready);
-        ui.small("The installation identity stays on this computer, separate from library sign-in. A saved request resumes with the same identity and request ID.");
+        ui.small("Linked devices can connect to your available libraries automatically. You can leave this screen; saved connections resume when Bluefin returns.");
         if self.picker.is_some() {
             ui.label("Waiting for the file picker…");
         }

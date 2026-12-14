@@ -132,6 +132,7 @@ class MainActivity : ComponentActivity() {
 @Composable fun Bluefin(television: Boolean, model: LibraryModel = viewModel()) {
     ObserveMeshConnection(model.core)
     ObserveDeviceMeshProtocols(model.core)
+    val connectProgress by model.core.libraryLinks.progress.collectAsState()
     var accountScreen by rememberSaveable { mutableStateOf(false) }
     var deviceLinkScreen by rememberSaveable { mutableStateOf(false) }
     var deviceLinkIssueRequest by remember { mutableLongStateOf(0L) }
@@ -260,6 +261,9 @@ class MainActivity : ComponentActivity() {
     ) {
         Column(Modifier.fillMaxSize().padding(horizontal = if (television) 28.dp else 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (model.demo) Text("Sample library", style = MaterialTheme.typography.labelLarge)
+            if (!deviceLinkScreen && connectProgress.message.isNotEmpty()) {
+                Text(connectProgress.message, style = MaterialTheme.typography.bodyMedium)
+            }
             model.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             when {

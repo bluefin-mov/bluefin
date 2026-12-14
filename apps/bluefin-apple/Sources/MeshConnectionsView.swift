@@ -95,6 +95,7 @@ struct MeshConnectionsView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var deviceLinks = BluefinDeviceLinks.shared
+    @ObservedObject private var libraryLinks = BluefinLibraryLinks.shared
     @ObservedObject private var revocations = MeshRevocationQueue.shared
     @AppStorage(BluefinConnectionCodeWindow.storageKey)
     private var codeWindow: BluefinConnectionCodeWindow = .thirtyMinutes
@@ -195,7 +196,7 @@ struct MeshConnectionsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Connect your devices")
                     .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Text("Scan a Bluefin code on your other device. You choose what to share after connecting.")
+                Text("Connect once to link both devices and join the libraries your other device can share.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -227,8 +228,17 @@ struct MeshConnectionsView: View {
                 }
                 .bluefinActionStyle().disabled(updatingShare || deviceLinks.busy)
             }
-            Text(connectionStatus).font(.callout).foregroundStyle(.secondary)
+            Text(libraryLinks.status ?? connectionStatus).font(.callout).foregroundStyle(.secondary)
                 .accessibilityIdentifier("meshConnectionStatus")
+            if let code = libraryLinks.shortCode {
+                Text(code).font(.title2.monospaced().bold())
+                    .accessibilityLabel("Library connection code " + code)
+                Text("Your linked device approves this automatically. You can close this screen.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if let issue = libraryLinks.problem {
+                Text(issue).font(.callout).foregroundStyle(.secondary)
+            }
             Button { managing = true } label: {
                 HStack {
                     Label("Devices & sharing", systemImage: "slider.horizontal.3")
@@ -416,7 +426,7 @@ struct MeshConnectionsView: View {
             BluefinQrCode(text: visibleInvitation.map { "bluefin://connect/\($0.code)" },
                           expiresAt: visibleInvitation?.expiration,
                           compactControls: true, maximumArtworkWidth: artworkWidth,
-                          connectionCode: visibleInvitation?.code,
+                          connectionCode: visibleInvitation?.handle == libraryLinks.pairingCodeHandle ? libraryLinks.pairingCode : nil,
                           showCode: showDeviceCode,
                           preparingCode: busy || deviceLinks.busy,
                           showCodeDisabled: store.preview || store.signingOut)
@@ -425,7 +435,7 @@ struct MeshConnectionsView: View {
                 if invitation.intent == "device_connect" || invitation.intent == "device_approval" {
                     Button("Hide code") { clearInvitation() }.bluefinActionStyle()
                 } else if invitation.intent == "deviceLink" {
-                    Text("Keep Bluefin open until the other device connects.")
+                    Text("This connection is saved. Bluefin continues when your devices are available.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Close device code") { changeSharing { try await deviceLinks.closeCode() } }
                         .disabled(updatingShare || deviceLinks.busy)

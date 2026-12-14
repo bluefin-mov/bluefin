@@ -321,6 +321,11 @@ impl Vault {
                 .unwrap_or(true)
         })
     }
+    pub(crate) fn open_library_links() -> Result<Self> {
+        let root = directory()?;
+        private_directory(&root)?;
+        Self::open_at(root.join("library-links"))
+    }
     pub fn open() -> Result<Self> {
         Self::open_at(directory()?)
     }

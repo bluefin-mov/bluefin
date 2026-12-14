@@ -1029,3 +1029,9 @@ mod device_resolution_tests;
 
 #[path = "bluefin_mesh_startup_tests.rs"]
 mod startup_tests;
+
+#[path = "bluefin_mesh_device_access_tests.rs"]
+mod device_access_tests;
+
+#[path = "bluefin_connect_offers_tests.rs"]
+mod connect_offers_tests;
