@@ -124,7 +124,7 @@ test('qualified common scripts preserve all original WASM fields and return veri
   const f = fixture(t);
   for (const platform of PLATFORMS) {
     const proof = f.verify(platform);
-    assert.equal(proof.files.length, 6);
+    assert.equal(proof.files.length, 7);
     assert.equal(proof.manifestSha256, sha(json(f.manifest)));
     assert.deepEqual(proof.files.map(row => row.path), f.manifest.platforms[platform].files.map(row => row.path));
     for (const file of proof.files) {
