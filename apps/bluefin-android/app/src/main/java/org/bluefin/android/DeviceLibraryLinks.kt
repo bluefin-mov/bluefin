@@ -39,8 +39,9 @@ internal interface DeviceLibraryPort {
     suspend fun call(operation: String, fields: JSONObject, owner: Account? = null): JSONObject
     suspend fun accept(session: JSONObject, route: JSONObject, expectedOwnerScope: String?)
     suspend fun accounts(): List<Account> = listOfNotNull(account())
+    suspend fun originalAccount(scope: String): Account? = accounts().firstOrNull { it.scope == scope }
     fun directory(): JSONObject? = null
-    suspend fun receivePeer(code: String, expected: DeviceLinkPeer, ownerScope: String?): Boolean = error("Peer connection is unavailable.")
+    suspend fun receivePeer(code: String, expected: DeviceLinkPeer, ownerScope: String?, scopes: List<String>? = null): Boolean = error("Peer connection is unavailable.")
 }
 
 /** One installation worker; screen disposal never cancels a saved NAS operation. */
@@ -89,7 +90,7 @@ internal class DeviceLibraryLinks(
                 entries(saved, "manual").any { !it.getBoolean("approved") } ||
                 entries(saved, "lookups").any { it.optString("state") !in setOf("connected", "not_found") } ||
                 entries(saved, "offers").any { it.isNull("shortCode") } ||
-                entries(saved, "available").any { !it.optBoolean("sent") })) || handoffs?.pending() == true
+                entries(saved, "available").any { !it.optBoolean("sent") })) || handoffs?.pending() == true || handoffs?.withdrawalScopes()?.isNotEmpty() == true
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { true } // Locked/corrupt protected storage is retryable, never "no work".
     }
@@ -123,11 +124,12 @@ internal class DeviceLibraryLinks(
                         .put("receivers", JSONArray()).put("approvals", JSONArray())
                     val lookups = journal.optJSONArray("lookups") ?: JSONArray().also { journal.put("lookups", it) }
                     if (entries(journal, "lookups").none { it.getString("shortCode") == code && it.optString("state") != "not_found" }) {
+                        val scopes = port.accounts().map { it.scope }.distinct()
                         val request = newRequest(); val identity = port.seed()
                         check(sameAccount(owner)) { "The active connection changed." }
                         lookups.put(JSONObject().put("shortCode", code).put("requestId", request)
                             .put("deviceSeed", identity).put("serverAddress", directory)
-                            .put("ownerScope", owner?.scope ?: JSONObject.NULL).put("state", "pending"))
+                            .put("ownerScope", owner?.scope ?: JSONObject.NULL).put("issuerScopes", JSONArray(scopes)).put("state", "pending"))
                         save(journal)
                     }
                     state.value = DeviceLibraryProgress("Finding your device…")
@@ -187,7 +189,8 @@ internal class DeviceLibraryLinks(
             if (!port.available() || port.account()?.scope != expectedScope) continue
             state.value = DeviceLibraryProgress("Connecting your devices…")
             val peer = DeviceLinkPeer.parse(lookup.getJSONObject("peer"))
-            if (peer in (port.pairing()?.peers ?: emptyList()) || port.receivePeer(lookup.getString("code"), peer, expectedScope)) {
+            if (peer in (port.pairing()?.peers ?: emptyList()) || port.receivePeer(lookup.getString("code"), peer, expectedScope,
+                    lookup.optJSONArray("issuerScopes")?.let { a -> (0 until a.length()).map(a::getString) } ?: listOfNotNull(expectedScope))) {
                 lookup.put("state", "connected"); replace(journal, "lookups", index, lookup)
                 state.value = DeviceLibraryProgress("Devices linked. Connecting shared libraries…")
             }
@@ -275,15 +278,46 @@ internal class DeviceLibraryLinks(
         return true
     }
 
+    suspend fun finishAccountWithdrawals(scope: String) = mutex.withLock {
+        withContext(NonCancellable + Dispatchers.IO) {
+            handoffs?.cancelPending(scope)
+            record = store.load()
+            val journal = record.journal?.let(::JSONObject) ?: JSONObject().put("version", 1)
+                .put("receivers", JSONArray()).put("approvals", JSONArray())
+            withdrawCancelled(journal, scope)
+        }
+    }
+    private suspend fun withdrawCancelled(journal: JSONObject, only: String? = null) {
+        for (original in handoffs?.withdrawalScopes().orEmpty().filter { only == null || it == only }) {
+            for ((index, approval) in entries(journal, "approvals").withIndex()) {
+                val notice = approval.getJSONObject("notice")
+                if (approval.getString("issuerScope") != original || approval.optBoolean("withdrawn") ||
+                    handoffs?.shouldWithdraw(notice, original) != true) continue
+                val owner = checkNotNull(port.originalAccount(original)) { "The original library cleanup connection must be restored." }
+                check(owner.scope == original)
+                state.value = DeviceLibraryProgress("Removing cancelled library access…")
+                val receipt = port.call("meshDeviceAccessWithdraw", JSONObject().put("requestId", approval.getString("requestId"))
+                    .put("registrationId", notice.getString("registrationId"))
+                    .put("recipientFingerprint", notice.getString("recipientFingerprint")), owner)
+                check(receipt.optString("state") == "removed") { "The cancelled library access has not been removed yet." }
+                approval.put("withdrawn", true).put("superseded", true)
+                replace(journal, "approvals", index, approval)
+            }
+            handoffs?.settledWithdrawal(original)
+            state.value = DeviceLibraryProgress("Cancelled library access removed.")
+        }
+    }
+
     /** A durable step is independently testable without a Compose presentation. */
     suspend fun advance(): Boolean = mutex.withLock {
         withContext(NonCancellable + Dispatchers.IO) {
-            if (!port.available()) return@withContext false
             record = store.load()
             check(record.session == null) { "The paired-library journal contains unrelated credentials." }
             val journal = record.journal?.let(::JSONObject) ?: JSONObject().put("version", 1)
                 .put("receivers", JSONArray()).put("approvals", JSONArray())
             check(journal.getInt("version") == 1)
+            withdrawCancelled(journal)
+            if (!port.available()) return@withContext handoffs?.withdrawalScopes()?.isNotEmpty() == true
             advanceLookups(journal)
             advanceManual(journal)
             val pairing = port.pairing() ?: return@withContext handoffs?.pending() == true
@@ -298,13 +332,16 @@ internal class DeviceLibraryLinks(
             }
             if (!sameAccount(owner)) return@withContext true
             var route: JSONObject? = null
-            var offers = JSONArray()
-            if (owner?.meshSessionId != null) {
-                route = knownLibraries.first { it.first == owner }.second
-                if (!sameAccount(owner)) return@withContext true
-                check(route.getString("userId") == owner.userId)
-                offers = handoffs?.offers(pairing.peers, owner.scope, route) ?: JSONArray()
+            val groupedOffers = linkedMapOf<DeviceLinkPeer, MutableList<JSONObject>>()
+            for ((source, knownRoute) in knownLibraries) {
+                val consent = handoffs?.offers(pairing.peers, source.scope, knownRoute) ?: JSONArray()
+                for (index in 0 until consent.length()) {
+                    val peer = DeviceLinkPeer.parse(consent.getJSONObject(index).getJSONObject("peer"))
+                    groupedOffers.getOrPut(peer) { mutableListOf() }.add(knownRoute)
+                }
             }
+            val offers = JSONArray(groupedOffers.map { (peer, routes) -> JSONObject().put("peer", peer.json()).put("routes", JSONArray(routes)) })
+            route = knownLibraries.firstOrNull { it.first == owner }?.second
             publishOffer(journal, pairing, owner, route)
             port.call("meshLibraryLinkListen", JSONObject().put("pairingSeed", pairing.seed)
                 .put("peers", JSONArray(pairing.libraryPeers.map { it.json() })).put("offers", offers))
@@ -313,9 +350,8 @@ internal class DeviceLibraryLinks(
             for (index in 0 until availableNotices.length()) {
                 val notice = availableNotices.getJSONObject(index)
                 val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
-                if (owner == null || route == null || peer !in pairing.peers || !sameAccount(owner) ||
-                    !sameLibraryRoute(route, notice.getJSONObject("route")) ||
-                    handoffs?.available(notice, owner.scope) != true) continue
+                val issuer = knownLibraries.firstOrNull { sameLibraryRoute(it.second, notice.getJSONObject("route")) }?.first ?: continue
+                if (peer !in pairing.peers || !sameAccount(owner) || handoffs?.available(notice, issuer.scope) != true) continue
                 // Commit the original intent's completion before acknowledging runtime delivery.
                 port.call("meshLibraryLinkAcknowledgeAvailability", JSONObject().put("pairingSeed", pairing.seed)
                     .put("notices", JSONArray().put(notice)))
@@ -324,22 +360,21 @@ internal class DeviceLibraryLinks(
             for (index in 0 until notices.length()) {
                 val notice = notices.getJSONObject(index)
                 val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
-                if (owner == null || route == null || peer !in pairing.peers || !sameAccount(owner) ||
-                    !sameLibraryRoute(route, notice.getJSONObject("route")) ||
-                    handoffs?.authorize(notice, owner.scope) != true) continue
+                val issuer = knownLibraries.firstOrNull { sameLibraryRoute(it.second, notice.getJSONObject("route")) }?.first ?: continue
+                if (peer !in pairing.peers || !sameAccount(owner) || handoffs?.authorize(notice, issuer.scope) != true) continue
                 if (entries(journal, "approvals").none { it.getJSONObject("notice").getString("registrationId") == notice.getString("registrationId") }) {
                     val request = newRequest()
                     if (!sameAccount(owner)) return@withContext true
                     for (old in entries(journal, "approvals")) {
                         val previous = old.getJSONObject("notice")
-                        if (!old.getBoolean("approved") && old.getString("issuerScope") == owner.scope &&
+                        if (!old.getBoolean("approved") && old.getString("issuerScope") == issuer.scope &&
                             DeviceLinkPeer.parse(previous.getJSONObject("peer")) == peer &&
                             sameLibraryRoute(previous.getJSONObject("route"), notice.getJSONObject("route")) &&
                             previous.getString("recipientFingerprint") == notice.getString("recipientFingerprint"))
                             old.put("superseded", true)
                     }
                     journal.getJSONArray("approvals").put(JSONObject().put("notice", notice)
-                        .put("requestId", request).put("issuerScope", owner.scope).put("approved", false))
+                        .put("requestId", request).put("issuerScope", issuer.scope).put("approved", false))
                     save(journal)
                 }
             }
@@ -347,20 +382,22 @@ internal class DeviceLibraryLinks(
                 if (approval.optBoolean("superseded")) continue
                 val notice = approval.getJSONObject("notice")
                 val peer = DeviceLinkPeer.parse(notice.getJSONObject("peer"))
-                if (owner == null || route == null || approval.getString("issuerScope") != owner.scope || !sameAccount(owner)) continue
+                val original = knownLibraries.firstOrNull { it.first.scope == approval.getString("issuerScope") } ?: continue
+                val issuer = original.first
+                if (!sameAccount(owner) || approval.optBoolean("withdrawn")) continue
                 if (peer !in (port.pairing()?.peers ?: emptyList()) ||
-                    !sameLibraryRoute(route, notice.getJSONObject("route")) || handoffs?.authorize(notice, owner.scope) != true) {
+                    !sameLibraryRoute(original.second, notice.getJSONObject("route")) || handoffs?.authorize(notice, issuer.scope) != true) {
                     approval.put("superseded", true); replace(journal, "approvals", index, approval)
                     continue
                 }
                 if (!approval.getBoolean("approved")) {
                     port.call("meshDeviceAccessApprove", JSONObject().put("requestId", approval.getString("requestId"))
                         .put("registrationId", notice.getString("registrationId"))
-                        .put("recipientFingerprint", notice.getString("recipientFingerprint")), owner)
+                        .put("recipientFingerprint", notice.getString("recipientFingerprint")), issuer)
                     approval.put("approved", true)
                     replace(journal, "approvals", index, approval)
                 }
-                handoffs?.approved(notice, owner.scope)
+                handoffs?.approved(notice, issuer.scope)
                 port.call("meshLibraryLinkAcknowledge", JSONObject().put("pairingSeed", pairing.seed)
                     .put("registrationIds", JSONArray(listOf(notice.getString("registrationId")))))
             }

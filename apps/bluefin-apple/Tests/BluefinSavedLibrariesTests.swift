@@ -37,4 +37,12 @@ import XCTest
         XCTAssertThrowsError(try libraries.save(account("a"), label: "A"))
         XCTAssertTrue(libraries.libraries.isEmpty)
     }
+    func testGenericDeviceNamesAreDistinguishableWithoutSpecialHardwareCases() {
+        XCTAssertEqual(BluefinDeviceLabel.make(custom: nil, systemName: "iPhone", installation: "install-abcdef"), "iPhone · ABCDEF")
+        XCTAssertNotEqual(BluefinDeviceLabel.make(custom: nil, systemName: "iPhone", installation: "install-abcdef"),
+            BluefinDeviceLabel.make(custom: nil, systemName: "iPhone", installation: "install-123456"))
+        XCTAssertEqual(BluefinDeviceLabel.make(custom: "Duo", systemName: "iPhone", installation: "install-abcdef"), "Duo")
+        XCTAssertLessThanOrEqual(BluefinDeviceLabel.make(custom: String(repeating: "é", count: 200), systemName: "iPhone", installation: nil).utf8.count, 128)
+    }
+
 }

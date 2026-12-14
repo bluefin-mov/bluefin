@@ -21,25 +21,24 @@ internal class DeviceLibraryHandoffs(private val store: MeshStore, private val s
         store.compareAndSet(record.revision, journal.toString(), null)
         savedWork()
     }
-    fun begin(requestId: String, issuerScope: String?) = synchronized(lock) {
+    fun begin(requestId: String, issuerScope: String?) = beginScopes(requestId, listOfNotNull(issuerScope))
+    fun beginScopes(requestId: String, issuerScopes: List<String>) = synchronized(lock) {
         require(deviceLinkRequestId(requestId))
         val (record, journal) = load()
         if (items(journal).any { it.getString("requestId") == requestId }) return@synchronized
-        check(journal.getJSONArray("items").length() < 256) { "Too many saved library handoffs." }
-        journal.getJSONArray("items").put(JSONObject().put("requestId", requestId)
-            .put("issuerScope", issuerScope ?: JSONObject.NULL).put("cancelled", false))
+        val scopes = issuerScopes.distinct().ifEmpty { listOf(null) }
+        check(scopes.size <= 32 && journal.getJSONArray("items").length() + scopes.size <= 256) { "Too many saved library handoffs." }
+        for (scope in scopes) journal.getJSONArray("items").put(JSONObject().put("requestId", requestId)
+            .put("issuerScope", scope ?: JSONObject.NULL).put("cancelled", false))
         save(record, journal)
     }
     fun peerSaved(requestId: String, peer: DeviceLinkPeer) = synchronized(lock) {
-        val (record, journal) = load()
-        // Pre-upgrade pending requests have no inferred consent.
-        val intent = items(journal).firstOrNull { it.getString("requestId") == requestId } ?: return@synchronized
-        if (!intent.isNull("peer")) {
-            check(DeviceLinkPeer.parse(intent.getJSONObject("peer")) == peer) { "The library handoff peer changed." }
-            return@synchronized
+        val (record, journal) = load(); var changed = false
+        for (intent in items(journal).filter { it.getString("requestId") == requestId }) {
+            if (!intent.isNull("peer")) check(DeviceLinkPeer.parse(intent.getJSONObject("peer")) == peer) { "The library handoff peer changed." }
+            else { intent.put("peer", peer.json()); changed = true }
         }
-        intent.put("peer", peer.json())
-        save(record, journal)
+        if (changed) save(record, journal)
     }
     fun pending(requestId: String? = null): Boolean = synchronized(lock) {
         items(load().second).any { value ->
@@ -57,6 +56,29 @@ internal class DeviceLibraryHandoffs(private val store: MeshStore, private val s
         }
         if (changed) save(record, journal)
     }
+    fun cancelPending(scope: String) = cancel {
+        it.optString("issuerScope") == scope && it.isNull("approvedRegistrationId") && !it.optBoolean("alreadyAvailable")
+    }
+    fun withdrawalScopes(): List<String> = synchronized(lock) {
+        items(load().second).filter { it.optBoolean("cancelled") && !it.optBoolean("withdrawalSettled") &&
+            !it.isNull("peer") && !it.isNull("issuerScope") }.map { it.getString("issuerScope") }.distinct()
+    }
+    fun shouldWithdraw(notice: JSONObject, scope: String): Boolean = synchronized(lock) {
+        items(load().second).any {
+            it.optBoolean("cancelled") && it.optString("issuerScope") == scope && !it.isNull("peer") &&
+                DeviceLinkPeer.parse(it.getJSONObject("peer")) == DeviceLinkPeer.parse(notice.getJSONObject("peer")) &&
+                !it.isNull("route") && sameLibraryRoute(it.getJSONObject("route"), notice.getJSONObject("route")) &&
+                (it.isNull("recipientFingerprint") || it.getString("recipientFingerprint") == notice.getString("recipientFingerprint"))
+        }
+    }
+    fun settledWithdrawal(scope: String) = synchronized(lock) {
+        val (record, journal) = load(); var changed = false
+        for (value in items(journal)) if (value.optBoolean("cancelled") && value.optString("issuerScope") == scope && !value.optBoolean("withdrawalSettled")) {
+            value.put("withdrawalSettled", true); changed = true
+        }
+        if (changed) save(record, journal)
+    }
+
     private fun matches(value: JSONObject, peer: DeviceLinkPeer, scope: String): Boolean =
         !value.optBoolean("cancelled") && value.optString("issuerScope") == scope &&
             !value.isNull("peer") && DeviceLinkPeer.parse(value.getJSONObject("peer")) == peer

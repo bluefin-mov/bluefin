@@ -1440,6 +1440,13 @@ struct PublicPlaybackProgress {
         do { try await teardown.value } catch { cleanupFailed = true }
         guard accountGeneration == generation else { return }
         if let previousSession {
+            do { try await BluefinLibraryLinks.shared.finishAccountWithdrawals(previousSession) }
+            catch {
+                self.error = "Playback stopped. Cancelled library access still needs removal; its original connection is saved for retry."
+                return
+            }
+        }
+        if let previousSession {
             // Local shutdown needs no device key. It must work while Keychain is
             // locked or while persisting a remote-revocation receipt fails.
             do {

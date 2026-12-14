@@ -246,7 +246,7 @@ import XCTest
         let store = LibraryStore(loadSession: { nil })
         var io = isolatedIO()
         io.load = { saved }; io.save = { saved = $0 }
-        io.receivePeer = { _, _ in XCTFail("The confirmed peer is already durable"); return false }
+        io.receivePeer = { _, _, _ in XCTFail("The confirmed peer is already durable"); return false }
         io.call = { operation, _, _ in XCTFail("A saved receipt needs no new resolve or claim: " + operation); throw CancellationError() }
         try await BluefinLibraryLinks(io: io, automaticallyRecover: false)
             .advanceManualOnly(store: store, context: store.accountContext)
@@ -461,6 +461,49 @@ import XCTest
         }
         try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advance(pairing: snapshot, store: store, context: store.accountContext)
         XCTAssertTrue(adopted); XCTAssertEqual(store.session, primary); XCTAssertEqual(saved.receivers.first?.state, "connected")
+    }
+
+    func testCancelledApprovalWithdrawsWithOriginalAccountAndExactRequestAfterRestart() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        var original = AccountSession(server: "https://library.example", token: "", userId: "account",
+            username: "Original", deviceId: "issuer", allowHttp: false)
+        original.meshSessionId = "original-session"
+        var other = original; other.userId = "other"; other.meshSessionId = "other-session"; store.session = other
+        var saved = BluefinLibraryJournal(); var io = isolatedIO()
+        let consent = io.handoffs; let pairing = String(repeating: "d", count: 32)
+        try consent.begin(pairing, issuer: original); try consent.peerSaved(peer, requestId: pairing)
+        _ = try consent.offeredPeers([peer], route: route, issuer: original)
+        let notice = BluefinLibraryNotice(peer: peer, route: route, requestId: String(repeating: "8", count: 64),
+            registrationId: String(repeating: "a", count: 64), recipientFingerprint: String(repeating: "b", count: 64))
+        XCTAssertTrue(try consent.authorize(notice, issuer: original))
+        saved.approvals = [.init(notice: notice, requestId: String(repeating: "c", count: 64), issuerSessionId: original.meshSessionId!)]
+        try consent.cancel(peer: peer)
+        io.load = { saved }; io.save = { saved = $0 }; io.originalAccount = { scope in
+            XCTAssertEqual(scope.sessionId, original.meshSessionId); return original
+        }
+        var sent: [MeshJSON] = []
+        io.call = { operation, fields, captured in
+            switch operation {
+            case "meshDeviceAccessWithdraw":
+                XCTAssertEqual(captured, original); sent.append(try MeshJSON.from(fields))
+                if sent.count == 1 { throw BluefinError.message("Reply lost") }
+                return .object(["state": .string("removed")])
+            case "meshLibraryLinkRoute": return try self.json(BluefinLibraryRoute(routeId: String(repeating: "e", count: 64),
+                serverAddress: self.route.serverAddress, userId: "other", label: "Other"))
+            case "meshLibraryLinkListen": return .object([:])
+            case "meshLibraryLinkStatus": return .object(["notices": .array([])])
+            case "meshLibraryLinkExchange": return .object(["routes": .array([])])
+            default: XCTFail("Unexpected " + operation); throw CancellationError()
+            }
+        }
+        let first = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        XCTAssertTrue(first.hasPendingWork)
+        do { try await first.advance(pairing: snapshot, store: store, context: store.accountContext); XCTFail("Lost reply") } catch {}
+        let restarted = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        try await restarted.advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertEqual(sent.count, 2); XCTAssertEqual(sent.first, sent.last)
+        XCTAssertEqual(saved.approvals.first?.withdrawn, true); XCTAssertFalse(restarted.hasPendingWork)
+        XCTAssertTrue(try consent.withdrawalScopes().isEmpty)
     }
 
 }
