@@ -229,8 +229,8 @@ async fn connect_offer_lookups_are_bounded_and_do_not_turn_a_miss_into_a_grant()
             .await
             .unwrap();
     assert_eq!(
-        global, 14,
-        "a rotating peer still consumes the global lookup budget"
+        global, 13,
+        "the new peer consumes capacity; a rejected per-key attempt does not"
     );
     assert_eq!(counts(&f).await, (0, 0, 0));
 }
