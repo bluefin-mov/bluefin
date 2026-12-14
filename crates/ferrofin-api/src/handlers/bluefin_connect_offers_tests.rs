@@ -318,3 +318,171 @@ async fn connect_offer_expired_directory_record_returns_only_a_typed_miss() {
     assert_eq!(counts(&f).await, (0, 0, 0));
     host.retire().await;
 }
+
+fn device_publication(host: &DeviceLinkHost, id: u8) -> Value {
+    json!({"version":1,"body":{"type":"connect_offer_publish","request_id":vec![id;32],
+        "invitation":host.invitation().to_code().unwrap()}})
+}
+
+#[tokio::test]
+async fn connect_offer_fresh_devices_publish_and_resolve_without_any_account_and_replay_after_restart()
+ {
+    let f = Fixture::new().await;
+    let users_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM Users")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    let publisher = DeviceIdentity::from_seed([111; 32]).unwrap();
+    let receiver = DeviceIdentity::from_seed([112; 32]).unwrap();
+    let other = DeviceIdentity::from_seed([113; 32]).unwrap();
+    let host = peer_offer(111).await;
+    let request = device_publication(&host, 114);
+    let published = f
+        .service
+        .handle(&f.state, &publisher.public_key(), request.clone())
+        .await
+        .unwrap();
+    assert_eq!(published["body"]["type"], "connect_offer_published");
+    assert_eq!(published["body"]["short_code"].as_str().unwrap().len(), 9);
+    assert_eq!(
+        f.service
+            .handle(&f.state, &publisher.public_key(), request.clone())
+            .await
+            .unwrap(),
+        published
+    );
+    assert!(
+        f.service
+            .handle(&f.state, &other.public_key(), request.clone())
+            .await
+            .is_err()
+    );
+    let original = host.invitation().to_code().unwrap();
+    host.retire().await;
+    let recovered = Service::new(f.db.clone(), &f.service.origin, f.service.address.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered
+            .handle(&f.state, &publisher.public_key(), request)
+            .await
+            .unwrap(),
+        published
+    );
+    let code = published["body"]["short_code"].as_str().unwrap();
+    let lookup = lookup(code, 115);
+    let resolved = recovered
+        .handle(&f.state, &receiver.public_key(), lookup.clone())
+        .await
+        .unwrap();
+    assert_eq!(resolved["body"]["invitation"], original);
+    assert_eq!(
+        recovered
+            .handle(&f.state, &receiver.public_key(), lookup.clone())
+            .await
+            .unwrap(),
+        resolved
+    );
+    assert!(
+        recovered
+            .handle(&f.state, &other.public_key(), lookup)
+            .await
+            .is_err()
+    );
+    let users_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM Users")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(users_after, users_before);
+    assert_eq!(counts(&f).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn connect_offer_device_publication_refuses_changed_invitation_and_limits_new_operations() {
+    let f = Fixture::new().await;
+    let publisher = DeviceIdentity::from_seed([116; 32]).unwrap();
+    let host = peer_offer(116).await;
+    let other = peer_offer(117).await;
+    f.service
+        .handle(
+            &f.state,
+            &publisher.public_key(),
+            device_publication(&host, 118),
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.service
+            .handle(
+                &f.state,
+                &publisher.public_key(),
+                device_publication(&other, 118)
+            )
+            .await
+            .is_err()
+    );
+    for id in 119..=121 {
+        f.service
+            .handle(
+                &f.state,
+                &publisher.public_key(),
+                device_publication(&host, id),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        f.service
+            .handle(
+                &f.state,
+                &publisher.public_key(),
+                device_publication(&host, 122)
+            )
+            .await
+            .is_err()
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BluefinDeviceConnectOffers")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
+    assert_eq!(counts(&f).await, (0, 0, 0));
+    host.retire().await;
+    other.retire().await;
+}
+
+#[tokio::test]
+async fn connect_offer_device_publication_shares_the_namespace_with_accounts_and_library_requests()
+{
+    let f = Fixture::new().await;
+    let publisher = DeviceIdentity::from_seed([123; 32]).unwrap();
+    let host = peer_offer(123).await;
+    let publication = f
+        .service
+        .handle(
+            &f.state,
+            &publisher.public_key(),
+            device_publication(&host, 124),
+        )
+        .await
+        .unwrap();
+    let code = publication["body"]["short_code"]
+        .as_str()
+        .unwrap()
+        .replace('-', "");
+    let user = account(&f, "directory_namespace_user").await;
+    let result=sqlx::query("INSERT INTO BluefinConnectOffers
+        (Id,PublishRequestId,PublishHash,AuthorityId,AuthorityGeneration,UserId,Invitation,ShortCode,Created,Expires)
+        SELECT ?,?,PublishHash,AuthorityId,AuthorityGeneration,?,Invitation,ShortCode,Created,Expires FROM BluefinDeviceConnectOffers LIMIT 1")
+        .bind(vec![125u8;32]).bind(vec![126u8;32]).bind(guid_to_db(user)).execute(f.db.writer()).await.unwrap();
+    assert_eq!(result.rows_affected(), 0);
+    f.service.handle(&f.state,&publisher.public_key(),json!({"version":1,"body":{
+        "type":"device_access_register","request_id":vec![127u8;32],"device_label":"Fresh receiver"}})).await.unwrap();
+    let result=sqlx::query("INSERT INTO BluefinDeviceAccess
+        (Id,RegisterRequestId,RegisterRequestHash,AuthorityId,AuthorityGeneration,DevicePublicKey,DeviceLabel,ShortCode,Created,Expires,State)
+        SELECT ?,?,RegisterRequestHash,AuthorityId,AuthorityGeneration,DevicePublicKey,DeviceLabel,?,Created,Expires,'pending' FROM BluefinDeviceAccess LIMIT 1")
+        .bind(vec![128u8;32]).bind(vec![129u8;32]).bind(code).execute(f.db.writer()).await.unwrap();
+    assert_eq!(result.rows_affected(), 0);
+    assert_eq!(counts(&f).await, (0, 0, 0));
+    host.retire().await;
+}

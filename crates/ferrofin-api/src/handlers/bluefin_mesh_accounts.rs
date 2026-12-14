@@ -813,13 +813,18 @@ impl Service {
             request_hash,
         };
         match &envelope.body {
+            Request::ConnectOfferPublish { invitation, .. } => {
+                return self.publish_device_offer(state, device, invitation).await;
+            }
             Request::ConnectOfferResolve { short_code, .. } => {
                 return self.resolve_offer(state, device, short_code).await;
             }
             Request::DeviceAccessRegister { device_label, .. } => {
                 return self.register_access(state, device, device_label).await;
             }
-            Request::DeviceAccessResolve { registration_id, .. } => {
+            Request::DeviceAccessResolve {
+                registration_id, ..
+            } => {
                 return self.resolve_access(state, device, *registration_id).await;
             }
             _ => {}
@@ -828,9 +833,10 @@ impl Service {
             return Ok(saved);
         }
         match envelope.body {
-            Request::ConnectOfferResolve { .. } | Request::DeviceAccessRegister { .. } | Request::DeviceAccessResolve { .. } => {
-                Err(failed())
-            }
+            Request::ConnectOfferPublish { .. }
+            | Request::ConnectOfferResolve { .. }
+            | Request::DeviceAccessRegister { .. }
+            | Request::DeviceAccessResolve { .. } => Err(failed()),
             Request::DeviceEnroll {
                 request_id,
                 invitation,
