@@ -786,3 +786,253 @@ async fn mesh_device_access_only_unapproved_expiry_is_renewable() {
     assert_ne!(registration_id(&pending), registration_id(&renewed));
     assert_eq!(counts(&f).await, (0, 0, 0));
 }
+
+#[tokio::test]
+async fn mesh_device_access_nas_pairing_commits_selected_account_approval_before_final_receipt() {
+    use crate::handlers::bluefin_device_links;
+    use bluefin_mesh_connect::{
+        library_link::Registration,
+        native::{
+            RelayPolicy,
+            device_link::{ClaimAction, ClaimState, claim},
+            library_link::exchange,
+        },
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        let f = Fixture::new().await;
+        let user = account(&f, "selected_nas_library_owner").await;
+        let state = f.state.clone().with_mesh_accounts(f.service.clone());
+        let issuer = DeviceIdentity::from_seed([101; 32]).unwrap();
+        let receiver = DeviceIdentity::from_seed([102; 32]).unwrap();
+        let enrollment = DeviceIdentity::from_seed([103; 32]).unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let links = bluefin_device_links::Service::open(f.db.clone(), issuer.clone(), bind, vec![])
+            .await
+            .unwrap();
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let running = links.clone();
+        let worker_state = state.clone();
+        let worker = tokio::spawn(async move {
+            running
+                .run_with_library(worker_state, Some(user), stopping)
+                .await;
+        });
+        let view = serde_json::to_value(
+            links
+                .clone()
+                .issue_local_library(state.clone(), user, 120)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let invitation =
+            bluefin_mesh_connect::ConnectInvite::parse(view["code"].as_str().unwrap()).unwrap();
+        let request = [104; 16];
+        assert_eq!(
+            claim(
+                &invitation,
+                &receiver,
+                RelayPolicy::direct_only(),
+                request,
+                ClaimAction::Prepare
+            )
+            .await
+            .unwrap()
+            .0,
+            ClaimState::Prepared
+        );
+        assert_eq!(
+            claim(
+                &invitation,
+                &receiver,
+                RelayPolicy::direct_only(),
+                request,
+                ClaimAction::Confirm
+            )
+            .await
+            .unwrap()
+            .0,
+            ClaimState::Pending
+        );
+        let peer = paired_peer(&issuer);
+        let offered = loop {
+            if let Ok(Ok(offered)) = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                exchange(
+                    &receiver,
+                    &enrollment,
+                    RelayPolicy::direct_only(),
+                    peer,
+                    invitation.server_address(),
+                    vec![],
+                ),
+            )
+            .await
+            {
+                if !offered.routes.is_empty() {
+                    break offered;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(offered.routes.len(), 1);
+        assert_eq!(offered.routes[0].user_id, user.simple().to_string());
+        assert_eq!(
+            claim(
+                &invitation,
+                &receiver,
+                RelayPolicy::direct_only(),
+                request,
+                ClaimAction::Confirm
+            )
+            .await
+            .unwrap()
+            .0,
+            ClaimState::Pending,
+            "device pairing must not finish before the selected library is durably approved"
+        );
+        let registration = registered(&f, &enrollment, 105).await;
+        exchange(
+            &receiver,
+            &enrollment,
+            RelayPolicy::direct_only(),
+            peer,
+            invitation.server_address(),
+            vec![Registration {
+                route_id: offered.routes[0].route_id.clone(),
+                request_id: hex(&[105; 32]),
+                registration_id: hex(&registration_id(&registration)),
+            }],
+        )
+        .await
+        .unwrap();
+        loop {
+            if claim(
+                &invitation,
+                &receiver,
+                RelayPolicy::direct_only(),
+                request,
+                ClaimAction::Confirm,
+            )
+            .await
+            .unwrap()
+            .0 == ClaimState::Confirmed
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let approved: String =
+            sqlx::query_scalar("SELECT State FROM BluefinDeviceAccess WHERE Id=?")
+                .bind(registration_id(&registration))
+                .fetch_one(f.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(approved, "approved");
+        assert_eq!(
+            counts(&f).await,
+            (0, 0, 0),
+            "the authorizer has not copied or created a receiver session"
+        );
+        stop.send_replace(true);
+        worker.await.unwrap();
+        drop(links);
+        let links = bluefin_device_links::Service::open(f.db.clone(), issuer, bind, vec![])
+            .await
+            .unwrap();
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let running = links.clone();
+        let worker = tokio::spawn(async move {
+            running.run_with_library(state, Some(user), stopping).await;
+        });
+        assert_eq!(
+            claim(
+                &invitation,
+                &receiver,
+                RelayPolicy::direct_only(),
+                request,
+                ClaimAction::Acknowledge
+            )
+            .await
+            .unwrap()
+            .0,
+            ClaimState::Confirmed
+        );
+        let request = resolve_request(&registration, 105);
+        let result = f
+            .service
+            .handle(&f.state, &enrollment.public_key(), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["body"]["state"], "approved");
+        assert_eq!(
+            result["body"]["session"]["userId"],
+            user.simple().to_string()
+        );
+        assert_eq!(
+            f.service
+                .handle(&f.state, &enrollment.public_key(), request)
+                .await
+                .unwrap(),
+            result
+        );
+        assert_eq!(counts(&f).await, (0, 1, 1));
+        stop.send_replace(true);
+        worker.await.unwrap();
+    })
+    .await
+    .expect("one NAS device pairing must finish its selected library and survive restart");
+}
+
+#[tokio::test]
+async fn mesh_device_access_nas_handoff_does_not_switch_to_a_new_local_account() {
+    use crate::handlers::bluefin_device_links;
+    let f = Fixture::new().await;
+    let original = account(&f, "original_local_owner").await;
+    let changed = account(&f, "replacement_local_owner").await;
+    let state = f.state.clone().with_mesh_accounts(f.service.clone());
+    let issuer = DeviceIdentity::from_seed([106; 32]).unwrap();
+    let links = bluefin_device_links::Service::open(
+        f.db.clone(),
+        issuer,
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    links
+        .clone()
+        .issue_local_library(state.clone(), original, 60)
+        .await
+        .unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let running = links.clone();
+    let worker = tokio::spawn(async move {
+        running
+            .run_with_library(state, Some(changed), stopping)
+            .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let saved: String =
+                sqlx::query_scalar("SELECT Peers FROM BluefinDeviceLinkState WHERE Id=1")
+                    .fetch_one(f.db.pool())
+                    .await
+                    .unwrap();
+            let saved: Value = serde_json::from_str(&saved).unwrap();
+            if saved["library_handoffs"][0]["removed"] == true {
+                assert_eq!(
+                    saved["library_handoffs"][0]["account"],
+                    original.to_string()
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an original intent is removed rather than transferred to a replacement account");
+    assert_eq!(counts(&f).await, (0, 0, 0));
+    stop.send_replace(true);
+    worker.await.unwrap();
+}
