@@ -1109,3 +1109,164 @@ async fn mesh_device_access_withdrawal_wins_before_approval_and_revokes_consumed
         }
     }
 }
+
+#[tokio::test]
+async fn mesh_device_access_nas_first_snapshot_and_original_consent_commit_together() {
+    use crate::handlers::bluefin_device_links;
+    use bluefin_mesh_connect::native::device_link::DeviceLinkHost;
+    for claimant in [false, true] {
+        let f = Fixture::new().await;
+        let user = account(&f, "atomic_local_consent").await;
+        let state = f.state.clone().with_mesh_accounts(f.service.clone());
+        let identity = DeviceIdentity::from_seed([171 + u8::from(claimant); 32]).unwrap();
+        let links = bluefin_device_links::Service::open(
+            f.db.clone(),
+            identity,
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        // Reject any durable pairing revision lacking the selected account.
+        // This catches the crash boundary, rather than just checking final state.
+        sqlx::query(
+            "CREATE TRIGGER TestPairingRequiresConsent BEFORE UPDATE OF Peers ON BluefinDeviceLinkState
+             WHEN (json_type(NEW.Peers,'$.issuer_state')='object'
+                OR json_type(NEW.Peers,'$.pending')='object')
+              AND json_array_length(NEW.Peers,'$.library_handoffs')=0
+             BEGIN SELECT RAISE(ABORT,'pairing persisted without original consent'); END",
+        ).execute(f.db.writer()).await.unwrap();
+        if claimant {
+            let remote_identity = DeviceIdentity::from_seed([173; 32]).unwrap();
+            let remote =
+                DeviceLinkHost::issue(&remote_identity, "127.0.0.1:0".parse().unwrap(), vec![])
+                    .await
+                    .unwrap();
+            links
+                .clone()
+                .claim_local_library(state, user, remote.invitation().to_code().unwrap())
+                .await
+                .unwrap();
+            remote.retire().await;
+        } else {
+            links
+                .clone()
+                .issue_local_library(state, user, 60)
+                .await
+                .unwrap();
+        }
+        let encoded: String =
+            sqlx::query_scalar("SELECT Peers FROM BluefinDeviceLinkState WHERE Id=1")
+                .fetch_one(f.db.pool())
+                .await
+                .unwrap();
+        let saved: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved["library_handoffs"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["library_handoffs"][0]["account"], user.to_string());
+        let (_, stopped) = tokio::sync::watch::channel(true);
+        links.run(stopped).await;
+    }
+}
+
+#[tokio::test]
+async fn mesh_device_access_nas_restarts_with_superseded_approval_cancellation() {
+    use crate::handlers::bluefin_device_links;
+    use bluefin_mesh_connect::library_link::RegistrationNotice;
+    let f = Fixture::new().await;
+    let user = account(&f, "superseded_local_consent").await;
+    let state = f.state.clone().with_mesh_accounts(f.service.clone());
+    let identity = DeviceIdentity::from_seed([174; 32]).unwrap();
+    let receiver = DeviceIdentity::from_seed([175; 32]).unwrap();
+    let enrollment = DeviceIdentity::from_seed([176; 32]).unwrap();
+    let previous = registered(&f, &enrollment, 177).await;
+    approved_access(&f, &enrollment, user, &previous, 178).await;
+    let old_resolve = resolve_request(&previous, 179);
+    assert_eq!(
+        f.service
+            .handle(&f.state, &enrollment.public_key(), old_resolve.clone())
+            .await
+            .unwrap()["body"]["state"],
+        "approved"
+    );
+    let replacement = registered(&f, &enrollment, 180).await;
+    let route = f.service.local_library_route(&state, user).await.unwrap();
+    let peer = paired_peer(&receiver);
+    let notice = |registration: &Value, request: u8| RegistrationNotice {
+        peer,
+        route: route.clone(),
+        registration_id: hex(&registration_id(registration)),
+        request_id: hex(&[request; 32]),
+        recipient_fingerprint: hex(&digest(&enrollment.public_key())),
+    };
+    let initial = bluefin_device_links::Service::open(
+        f.db.clone(),
+        identity.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    drop(initial);
+    // Recover after cancellation was saved, while the old approved outcome was
+    // not yet retired. Neither registration identity may be discarded.
+    let saved = json!({
+        "issue":null,"peers":[peer],"pending":null,"library_handoffs":[{
+            "operation":[181,181,181,181,181,181,181,181,181,181,181,181,181,181,181,181],
+            "account":user,"route":route,"peer":peer,
+            "notice":notice(&replacement,180),"approvalRequest":hex(&[182;32]),
+            "approved":false,"alreadyAvailable":null,"removed":true,"withdrawn":false,
+            "superseded":[{"notice":notice(&previous,177),"approvalRequest":hex(&[178;32])}]
+        }]
+    });
+    sqlx::query("UPDATE BluefinDeviceLinkState SET Peers=?,Revision=Revision+1 WHERE Id=1")
+        .bind(saved.to_string())
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    let links = bluefin_device_links::Service::open(
+        f.db.clone(),
+        identity,
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let running = links.clone();
+    let worker = tokio::spawn(async move {
+        running.run_with_library(state, Some(user), stopping).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let encoded: String =
+                sqlx::query_scalar("SELECT Peers FROM BluefinDeviceLinkState WHERE Id=1")
+                    .fetch_one(f.db.pool())
+                    .await
+                    .unwrap();
+            let saved: Value = serde_json::from_str(&encoded).unwrap();
+            if saved["library_handoffs"][0]["withdrawn"] == true {
+                assert!(
+                    saved["library_handoffs"][0]["superseded"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("original and superseded cancellation must both resume");
+    for request in [old_resolve, resolve_request(&replacement, 183)] {
+        let response = f
+            .service
+            .handle(&f.state, &enrollment.public_key(), request)
+            .await
+            .unwrap();
+        assert_eq!(response["body"]["state"], "denied");
+        assert!(response["body"].get("session").is_none());
+    }
+    stop.send_replace(true);
+    worker.await.unwrap();
+}
