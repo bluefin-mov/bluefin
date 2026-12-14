@@ -53,7 +53,7 @@ fn release_descriptor(body: &[u8]) -> AnyResult<ConnectDirectory> {
             .iter()
             .any(|relay| !APPROVED_RELAYS.contains(&relay.as_str()))
     {
-        return Err("The directory must advertise only approved Bluefin relays, with at least one reachable relay".into());
+        return Err("The directory must advertise only approved Bluefin relays, with at least one approved relay".into());
     }
     directory.server_address.relay_urls.sort();
     directory.server_address.relay_urls.dedup();
@@ -173,7 +173,7 @@ fn main() -> AnyResult<()> {
         serde_json::json!({
             "path": output,
             "bytes": bytes.len(),
-            "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "sha256": Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
         })
     );
     Ok(())
@@ -191,10 +191,10 @@ mod tests {
                 endpoint_id: [3; 32],
                 server_certificate_sha256: [4; 32],
                 service: "bluefin/connect/1".into(),
-                relay_urls: vec![APPROVED_RELAYS[1].into(), APPROVED_RELAYS[0].into()],
+                relay_urls: vec![APPROVED_RELAYS[0].into(), APPROVED_RELAYS[1].into()],
                 direct_addresses: vec![
-                    "192.168.1.4:19816".parse().unwrap(),
                     "8.8.8.8:19816".parse().unwrap(),
+                    "192.168.1.4:19816".parse().unwrap(),
                 ],
             },
         }
