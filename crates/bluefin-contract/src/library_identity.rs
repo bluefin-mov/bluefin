@@ -38,6 +38,7 @@ pub fn parse_provider_id_equals(raw: &str) -> Result<Vec<(String, String)>, &'st
 pub fn canonical_provider_name(provider: &str) -> Option<&'static str> {
     Some(match provider.to_ascii_lowercase().as_str() {
         "tmdb" => "Tmdb",
+        "tmdbcollection" => "TmdbCollection",
         "tvdb" => "Tvdb",
         "imdb" => "Imdb",
         "musicbrainzartist" => "MusicBrainzArtist",
@@ -58,7 +59,7 @@ pub fn normalize_provider_id(provider: &str, value: &str) -> Option<(&'static st
         return None;
     }
     let normalized = match provider {
-        "Tmdb" | "Tvdb" => {
+        "Tmdb" | "TmdbCollection" | "Tvdb" => {
             if value.is_empty()
                 || value.len() > 15
                 || value.starts_with('0')

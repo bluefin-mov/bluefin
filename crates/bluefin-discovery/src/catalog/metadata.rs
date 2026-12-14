@@ -70,6 +70,10 @@ pub trait MetadataReader: Send + Sync {
     fn search<'a>(&'a self, kind: CatalogKind, term: &'a str, page: u32) -> MetadataFuture<'a>;
     /// Reads one exact typed source identity.
     fn details<'a>(&'a self, identity: &'a CatalogIdentity) -> MetadataFuture<'a>;
+    /// Reads one exact TMDB collection through the same configured provider.
+    fn movie_collection(&self, _id: u64) -> MetadataFuture<'_> {
+        Box::pin(async { MetadataDocument::failure(SourceStatus::UnsupportedIdentity) })
+    }
 }
 
 struct Document {
@@ -521,7 +525,7 @@ fn fallback_allowed(status: SourceStatus) -> bool {
             | SourceStatus::InvalidResponse
     )
 }
-fn transient(sources: &[SourceObservation]) -> bool {
+pub(super) fn transient(sources: &[SourceObservation]) -> bool {
     sources.iter().any(|source| {
         matches!(
             source.status,
@@ -532,7 +536,7 @@ fn transient(sources: &[SourceObservation]) -> bool {
         )
     })
 }
-fn source(name: &str, status: SourceStatus, observed_at: u64) -> SourceObservation {
+pub(super) fn source(name: &str, status: SourceStatus, observed_at: u64) -> SourceObservation {
     let attributions = if name == "musicbrainz" {
         vec![Attribution {
             name: "MusicBrainz".into(),
@@ -573,7 +577,7 @@ fn source(name: &str, status: SourceStatus, observed_at: u64) -> SourceObservati
         attributions,
     }
 }
-fn failure(sources: Vec<SourceObservation>) -> CatalogFailure {
+pub(super) fn failure(sources: Vec<SourceObservation>) -> CatalogFailure {
     let status = sources
         .last()
         .map(|source| source.status)
@@ -595,7 +599,7 @@ fn failure(sources: Vec<SourceObservation>) -> CatalogFailure {
         sources,
     }
 }
-fn invalid_document(sources: &[SourceObservation]) -> CatalogFailure {
+pub(super) fn invalid_document(sources: &[SourceObservation]) -> CatalogFailure {
     let mut sources = sources.to_vec();
     if let Some(last) = sources.last_mut() {
         last.status = SourceStatus::InvalidResponse;
@@ -810,7 +814,7 @@ fn artwork(value: &Value, resource: &str, id: u64, width: &str) -> Option<Catalo
         source_url: format!("https://www.themoviedb.org/{resource}/{id}"),
     })
 }
-fn video_record(kind: CatalogKind, row: &Value) -> Option<CatalogRecord> {
+pub(super) fn video_record(kind: CatalogKind, row: &Value) -> Option<CatalogRecord> {
     let numeric = row["id"].as_u64().filter(|id| *id > 0)?;
     let (id, resource, title, date, image, description) = match kind {
         CatalogKind::Movie => (
@@ -915,6 +919,15 @@ fn video_record(kind: CatalogKind, row: &Value) -> Option<CatalogRecord> {
         summary: text(description, 16_000),
         artwork: artwork(image, resource, numeric, "w342"),
         imdb_id,
+        movie_collection: (kind == CatalogKind::Movie)
+            .then(|| {
+                super::movie_collections::reference(field(
+                    row,
+                    "belongs_to_collection",
+                    "belongsToCollection",
+                ))
+            })
+            .flatten(),
         credits,
         backdrop: artwork(
             field(row, "backdrop_path", "backdropPath"),
@@ -1134,6 +1147,7 @@ fn music_record(kind: CatalogKind, row: &Value) -> Option<CatalogRecord> {
         summary: text(&row["disambiguation"], 4000),
         artwork,
         imdb_id: None,
+        movie_collection: None,
         credits,
         backdrop: None,
         genres: genres(row),

@@ -17,6 +17,7 @@ struct Reader {
     replies: Mutex<VecDeque<MetadataDocument>>,
     searches: Mutex<Vec<(CatalogKind, String, u32)>>,
     details: Mutex<Vec<CatalogIdentity>>,
+    collections: Mutex<Vec<u64>>,
 }
 
 impl Reader {
@@ -39,6 +40,13 @@ impl MetadataReader for Reader {
                 .lock()
                 .unwrap()
                 .push((kind, term.into(), page));
+            self.next()
+        })
+    }
+
+    fn movie_collection(&self, id: u64) -> MetadataFuture<'_> {
+        Box::pin(async move {
+            self.collections.lock().unwrap().push(id);
             self.next()
         })
     }
@@ -231,4 +239,78 @@ fn configured_reader_cannot_bypass_invalid_optional_or_authoritative_settings() 
 
     std::fs::write(&path, b"{invalid").unwrap();
     assert!(DiscoveryService::open_with_metadata_reader(&path, reader).is_err());
+}
+
+#[tokio::test]
+async fn movie_collection_relationship_works_without_a_library_boxset_and_pages_all_films() {
+    use bluefin_contract::public_catalog::CatalogMovieCollectionId;
+    let films: Vec<Value> = (1..=125).rev().map(|id| json!({
+        "id":id,"title":format!("Film {id}"),"release_date":format!("{:04}-01-01", 1800 + id)
+    })).collect();
+    let reader = Arc::new(Reader::new([
+        document(
+            json!({"id":42,"title":"A film","belongs_to_collection":{"id":7,"name":"Film series"}}),
+        ),
+        document(json!({"id":7,"name":"Film series","parts":films})),
+    ]));
+    let (_root, service) = open(Arc::clone(&reader));
+    let catalog = service.catalog().unwrap();
+    let movie = catalog
+        .metadata_details(CatalogKind::Movie, "42")
+        .await
+        .unwrap();
+    assert_eq!(
+        movie.movie_collection.as_ref().unwrap().id,
+        CatalogMovieCollectionId::TmdbCollection(7)
+    );
+    let first = catalog.metadata_movie_collection(7, 0, 60).await.unwrap();
+    let second = catalog.metadata_movie_collection(7, 60, 60).await.unwrap();
+    let last = catalog.metadata_movie_collection(7, 120, 60).await.unwrap();
+    assert_eq!(first.total_results, 125);
+    assert_eq!(first.next_start_index, Some(60));
+    assert_eq!(second.next_start_index, Some(120));
+    assert_eq!(last.next_start_index, None);
+    assert_eq!(last.results.len(), 5);
+    assert_eq!(first.results.first().unwrap().id, CatalogId::TmdbMovie(1));
+    assert_eq!(second.results.first().unwrap().id, CatalogId::TmdbMovie(61));
+    assert_eq!(last.results.last().unwrap().id, CatalogId::TmdbMovie(125));
+    assert_eq!(*reader.collections.lock().unwrap(), [7]);
+}
+
+#[tokio::test]
+async fn movie_collection_wrong_identity_and_source_failures_are_retryable_not_empty() {
+    let reader = Arc::new(Reader::new([
+        document(json!({"id":8,"name":"Same title","parts":[]})),
+        MetadataDocument::failure(SourceStatus::RateLimited),
+        document(json!({"id":7,"name":"Same title","parts":[]})),
+    ]));
+    let (_root, service) = open(Arc::clone(&reader));
+    let catalog = service.catalog().unwrap();
+    assert_eq!(
+        catalog
+            .metadata_movie_collection(7, 0, 60)
+            .await
+            .unwrap_err()
+            .status(),
+        SourceStatus::IdentityMismatch
+    );
+    assert_eq!(
+        catalog
+            .metadata_movie_collection(7, 0, 60)
+            .await
+            .unwrap_err()
+            .status(),
+        SourceStatus::RateLimited
+    );
+    assert_eq!(
+        catalog
+            .metadata_movie_collection(7, 0, 60)
+            .await
+            .unwrap()
+            .total_results,
+        0
+    );
+    assert_eq!(*reader.collections.lock().unwrap(), [7, 7, 7]);
+    assert!(catalog.metadata_movie_collection(7, 0, 0).await.is_err());
+    assert!(catalog.metadata_movie_collection(0, 0, 60).await.is_err());
 }

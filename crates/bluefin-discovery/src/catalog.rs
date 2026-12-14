@@ -1,6 +1,7 @@
 //! Public, read-only catalog access. Library permissions and request actions stay
 //! in DiscoveryService; public metadata never supplies a playback entitlement.
 pub mod metadata;
+mod movie_collections;
 mod seerr;
 mod settings;
 mod upstream;
@@ -42,6 +43,12 @@ pub struct CatalogService {
     network: Semaphore,
     metadata_pages: Cache<std::result::Result<CatalogPage, CatalogFailure>>,
     metadata_records: Cache<std::result::Result<CatalogRecord, CatalogFailure>>,
+    movie_collections: Cache<
+        std::result::Result<
+            bluefin_contract::public_catalog::CatalogMovieCollectionPage,
+            CatalogFailure,
+        >,
+    >,
 }
 
 impl CatalogService {
@@ -67,6 +74,7 @@ impl CatalogService {
             network: Semaphore::new(4),
             metadata_pages: Mutex::new(HashMap::new()),
             metadata_records: Mutex::new(HashMap::new()),
+            movie_collections: Mutex::new(HashMap::new()),
         })
     }
 

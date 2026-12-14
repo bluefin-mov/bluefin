@@ -1554,6 +1554,21 @@ impl TmdbClient {
         .await
     }
 
+    /// Reads exact movie-collection membership with the configured TMDB credentials and quota.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed source failure for invalid IDs or failed bounded reads.
+    pub async fn catalog_collection_result(
+        &self,
+        id: u64,
+    ) -> Result<serde_json::Value, crate::public_catalog::CatalogFetchError> {
+        if id == 0 || id >= 1_000_000_000_000_000 {
+            return Err(crate::public_catalog::CatalogFetchError::UnsupportedIdentity);
+        }
+        self.catalog_get(&format!("collection/{id}"), &[]).await
+    }
+
     async fn catalog_get(
         &self,
         path: &str,
