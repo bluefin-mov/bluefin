@@ -408,14 +408,21 @@ impl Service {
                 .status()
                 .map_err(network)?;
         }
-        if status.replaceable
-            && let Some(host) = owner.host.take()
-        {
-            host.retire().await;
-            let mut next = owner.profile.clone();
-            next.issue = None;
-            next.issuer_state = None;
-            self.save(owner, next).await?;
+        if status.replaceable {
+            // A closed or expired unconfirmed invitation cannot deliver its
+            // library intent later. Keep confirmed-peer consent intact.
+            if status.peer.is_none()
+                && let Some(operation) = owner.profile.issue
+            {
+                self.cancel_library_operation(owner, operation).await?;
+            }
+            if let Some(host) = owner.host.take() {
+                host.retire().await;
+                let mut next = owner.profile.clone();
+                next.issue = None;
+                next.issuer_state = None;
+                self.save(owner, next).await?;
+            }
         }
         Ok(())
     }
