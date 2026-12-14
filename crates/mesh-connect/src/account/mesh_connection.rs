@@ -130,7 +130,17 @@ async fn exchange_at_generation(
 fn onboarding_retry_allowed(message: &Value) -> bool {
     matches!(
         message["body"]["type"].as_str(),
-        Some("begin" | "finish" | "status" | "device_enroll" | "device_enroll_resolve" | "device_access_register" | "device_access_resolve" | "connect_offer_resolve")
+        Some(
+            "begin"
+                | "finish"
+                | "status"
+                | "device_enroll"
+                | "device_enroll_resolve"
+                | "device_access_register"
+                | "device_access_resolve"
+                | "connect_offer_resolve"
+                | "connect_offer_publish"
+        )
     )
 }
 async fn exchange_once(
