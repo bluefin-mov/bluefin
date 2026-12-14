@@ -209,12 +209,12 @@ impl Enrollment {
         let (state, peer, replaceable) = match self {
             Self::Open | Self::Prepared(_) if expired => (IssueState::Expired, None, true),
             Self::Open | Self::Prepared(_) => (IssueState::Issued, None, false),
-            Self::Confirmed(claim) => (IssueState::Used, Some(claim.peer), expired),
+            Self::Confirmed(claim) => (IssueState::Used, Some(claim.peer), false),
             Self::Sealed => (IssueState::Retired, None, true),
             Self::SealedPeer(claim, delivery) => (
                 IssueState::Used,
                 Some(claim.peer),
-                delivery == Delivery::Delivered || expired,
+                delivery == Delivery::Delivered || expired && delivery == Delivery::AwaitingReceipt,
             ),
         };
         IssueStatus {
