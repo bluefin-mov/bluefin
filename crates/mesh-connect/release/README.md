@@ -10,6 +10,7 @@ provision-connect-directory helper after an authenticated deployment export.
 Commit the public descriptor and retain its deployment source and exact hash in
 the release receipt. See docs/bluefin/connect-directory-release.md.
 
-An empty file is a development placeholder and does not qualify a release.
-Shipping qualification must parse the actual nonempty committed asset with the
-helper and verify that fresh installations use its pin without local settings.
+The committed descriptor is required to remain nonempty, canonical, and public.
+The shared unit gate enforces this. Shipping qualification must also parse it
+with the helper, verify the live pinned handshake, and verify that fresh
+installations use its pin without local settings.

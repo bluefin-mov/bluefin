@@ -58,3 +58,23 @@ used to qualify a shipping build. Before packaging, run the helper against the
 nonempty committed asset and require its canonical output hash to equal the
 committed file hash. Verify default discovery in fresh clients with the override
 absent, then record that asset hash with each signed package.
+
+
+## Verify the deployed pin before packaging
+
+After canonicalization, run the maintained probe through Forge:
+
+    cargo run --locked -p mesh-connect --no-default-features --features native-account \
+      --example probe-connect-directory -- --descriptor-file CANONICAL_DESCRIPTOR.json
+
+This creates a new ephemeral identity and connects only through the two approved
+relays. It verifies the advertised endpoint, service, and pinned inner
+post-quantum certificate, then closes the channel. It sends no invitation,
+lookup, publication, account, or authorization request. Its receipt contains the
+descriptor SHA-256 and bounded handshake outcome, without credentials.
+
+A public-only descriptor exported through the authenticated deployment channel
+may be qualified against the existing live identity before upgrading the server.
+The deployment must then prove that the new HTTP directory endpoint returns the
+same canonical public descriptor after upgrade. Identity rotation requires a
+separate reviewed release; it is never silently accepted during rollout.

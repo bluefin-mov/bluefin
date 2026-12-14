@@ -176,14 +176,15 @@ mod tests {
     }
 
     #[test]
-    fn connect_directory_committed_release_is_canonical_and_public_when_present() {
-        if let Some(directory) =
-            ConnectDirectory::from_release_configuration(None, RELEASE_CONFIGURATION).unwrap()
-        {
-            assert_eq!(
-                serde_json::to_string(&directory).unwrap() + "\n",
-                RELEASE_CONFIGURATION
-            );
-        }
+    fn connect_directory_committed_release_is_nonempty_canonical_and_public() {
+        let directory = ConnectDirectory::from_release_configuration(None, RELEASE_CONFIGURATION)
+            .expect(
+                "the committed release descriptor must use valid public pins and approved relays",
+            )
+            .expect("shipping source must include its reviewed directory");
+        assert_eq!(
+            serde_json::to_string(&directory).unwrap() + "\n",
+            RELEASE_CONFIGURATION
+        );
     }
 }

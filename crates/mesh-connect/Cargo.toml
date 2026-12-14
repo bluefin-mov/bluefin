@@ -66,3 +66,7 @@ tokio = { workspace = true, default-features = true, features = ["macros", "rt-m
 [[example]]
 name = "device-public-identity"
 required-features = ["native"]
+
+[[example]]
+name = "probe-connect-directory"
+required-features = ["native"]
