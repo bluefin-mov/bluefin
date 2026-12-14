@@ -1462,7 +1462,7 @@ pub(crate) async fn sources() -> Result<Value> {
             logout_id: None,
         },
         ..
-    }) = Vault::load().await?.saved
+    }) = Vault::load().await?.saved.as_ref()
     {
         let route = LibraryRoute::new(
             descriptor.server,
