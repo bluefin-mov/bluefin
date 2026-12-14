@@ -189,7 +189,8 @@ import XCTest
                 XCTAssertEqual(saved.manual?.first?.registrationId, fields["registrationId"] as? String)
                 sent.append(try MeshJSON.from(fields))
                 if sent.count == 1 { throw BluefinError.message("Reply lost") }
-                return .object(["approved": .bool(true)])
+                return try MeshJSON.from(["state": "approved", "registrationId": fields["registrationId"]!,
+                    "recipientFingerprint": fields["recipientFingerprint"]!])
             default: XCTFail("Unexpected " + operation); throw CancellationError()
             }
         }
@@ -487,7 +488,8 @@ import XCTest
             case "meshDeviceAccessWithdraw":
                 XCTAssertEqual(captured, original); sent.append(try MeshJSON.from(fields))
                 if sent.count == 1 { throw BluefinError.message("Reply lost") }
-                return .object(["state": .string("removed")])
+                return try MeshJSON.from(["state": "removed", "registrationId": fields["registrationId"]!,
+                    "recipientFingerprint": sent.count == 2 ? String(repeating: "f", count: 64) : fields["recipientFingerprint"]!])
             case "meshLibraryLinkRoute": return try self.json(BluefinLibraryRoute(routeId: String(repeating: "e", count: 64),
                 serverAddress: self.route.serverAddress, userId: "other", label: "Other"))
             case "meshLibraryLinkListen": return .object([:])
@@ -499,11 +501,49 @@ import XCTest
         let first = BluefinLibraryLinks(io: io, automaticallyRecover: false)
         XCTAssertTrue(first.hasPendingWork)
         do { try await first.advance(pairing: snapshot, store: store, context: store.accountContext); XCTFail("Lost reply") } catch {}
+        let invalid = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        do { try await invalid.advance(pairing: snapshot, store: store, context: store.accountContext); XCTFail("Wrong receipt key") } catch {}
+        XCTAssertNotEqual(saved.approvals.first?.withdrawn, true)
+        XCTAssertFalse(try consent.withdrawalScopes().isEmpty)
         let restarted = BluefinLibraryLinks(io: io, automaticallyRecover: false)
         try await restarted.advance(pairing: snapshot, store: store, context: store.accountContext)
-        XCTAssertEqual(sent.count, 2); XCTAssertEqual(sent.first, sent.last)
+        XCTAssertEqual(sent.count, 3); XCTAssertEqual(sent.first, sent.last)
         XCTAssertEqual(saved.approvals.first?.withdrawn, true); XCTAssertFalse(restarted.hasPendingWork)
         XCTAssertTrue(try consent.withdrawalScopes().isEmpty)
+    }
+
+    func testManualApprovalRequiresExactBoundReceiptBeforeCompleting() async throws {
+        var saved = BluefinLibraryJournal()
+        let store = LibraryStore(loadSession: { nil })
+        var issuer = AccountSession(server: "https://library.example", token: "", userId: "account",
+            username: "Account", deviceId: "issuer", allowHttp: false)
+        issuer.meshSessionId = "issuer-session"; store.session = issuer
+        let registration = String(repeating: "a", count: 64), fingerprint = String(repeating: "b", count: 64)
+        var response = MeshJSON.object([:]); var io = isolatedIO()
+        io.load = { saved }; io.save = { saved = $0 }
+        io.call = { operation, _, _ in
+            switch operation {
+            case "meshRequestIdCreate": return .object(["requestId": .string(String(repeating: "c", count: 64))])
+            case "meshDeviceAccessPreview": return .object(["registrationId": .string(registration), "recipientFingerprint": .string(fingerprint)])
+            case "meshDeviceAccessApprove": return response
+            default: XCTFail("Unexpected " + operation); throw CancellationError()
+            }
+        }
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false).approveShortCode("ABCD-EFGH", store: store)
+        let exact: [String: MeshJSON] = ["state": .string("approved"), "registrationId": .string(registration), "recipientFingerprint": .string(fingerprint)]
+        for wrong in [[:], exact.merging(["state": .string("pending")]) { _, new in new },
+            exact.merging(["registrationId": .string(String(repeating: "f", count: 64))]) { _, new in new },
+            exact.merging(["recipientFingerprint": .string(String(repeating: "f", count: 64))]) { _, new in new }] {
+            response = .object(wrong)
+            do {
+                try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advanceManualOnly(store: store, context: store.accountContext)
+                XCTFail("A mismatched receipt cannot complete approval")
+            } catch {}
+            XCTAssertEqual(saved.manual?.first?.approved, false)
+        }
+        response = .object(exact)
+        try await BluefinLibraryLinks(io: io, automaticallyRecover: false).advanceManualOnly(store: store, context: store.accountContext)
+        XCTAssertEqual(saved.manual?.first?.approved, true)
     }
 
 }

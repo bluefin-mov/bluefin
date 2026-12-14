@@ -166,7 +166,7 @@ class DeviceLibraryLinksTest {
                     sent += fields.toString()
                     attempts++
                     if (attempts == 1) error("Approval reply lost")
-                    JSONObject().put("approved", true)
+                    JSONObject().put("state", "approved").put("registrationId", fields.getString("registrationId")).put("recipientFingerprint", fields.getString("recipientFingerprint"))
                 }
                 "meshLibraryLinkRoute" -> route
                 "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
@@ -444,7 +444,8 @@ class DeviceLibraryLinksTest {
                     assertFalse(consent.withdrawalScopes().isEmpty())
                     if (attempts == 1) error("Reply lost")
                     if (attempts == 2) store.reject = true
-                    JSONObject().put("state", "removed")
+                    JSONObject().put("state", "removed").put("registrationId", fields.getString("registrationId"))
+                        .put("recipientFingerprint", if (attempts == 3) "ff".repeat(32) else fields.getString("recipientFingerprint"))
                 }
                 "meshLibraryLinkRoute" -> JSONObject(route.toString()).put("userId", "different")
                 "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray())
@@ -458,9 +459,13 @@ class DeviceLibraryLinksTest {
             assertTrue(runCatching { worker.advance() }.isFailure)
         }
         store.reject = false
+        val invalid = DeviceLibraryLinks(store, port, handoffs = consent)
+        assertTrue(runCatching { invalid.advance() }.isFailure)
+        assertFalse(store.journal().getJSONArray("approvals").getJSONObject(0).optBoolean("withdrawn"))
+        assertFalse(consent.withdrawalScopes().isEmpty())
         val resumed = DeviceLibraryLinks(store, port, handoffs = consent)
         resumed.advance()
-        assertEquals(3, sent.size); assertEquals(1, sent.distinct().size)
+        assertEquals(4, sent.size); assertEquals(1, sent.distinct().size)
         assertTrue(store.journal().getJSONArray("approvals").getJSONObject(0).getBoolean("withdrawn"))
         assertTrue(consent.withdrawalScopes().isEmpty()); assertFalse(resumed.hasPending())
         assertFalse(port.operations.contains("meshDeviceAccessApprove"))
@@ -484,6 +489,37 @@ class DeviceLibraryLinksTest {
         assertTrue(handoffs.available(JSONObject().put("peer", peer.json()).put("route", secondRoute)
             .put("recipientFingerprint", "08".repeat(32)), second.scope))
         assertFalse(handoffs.pending(pairing))
+    }
+
+    @Test fun onlyExactApprovedReceiptCanCompleteOriginalConsent() = runBlocking {
+        val store = Store().apply { record = MeshRecord(1, journal(receiver = false).toString(), null) }
+        val port = Port().apply { current = owner }; val consent = handoffConsent()
+        val notice = JSONObject().put("peer", peer.json()).put("route", route).put("requestId", request)
+            .put("registrationId", registration).put("recipientFingerprint", "08".repeat(32))
+        var response = JSONObject()
+        port.exchange = { operation, _, _ -> when (operation) {
+            "meshLibraryLinkRoute" -> route
+            "meshLibraryLinkStatus" -> JSONObject().put("notices", JSONArray().put(notice))
+            "meshRequestIdCreate" -> JSONObject().put("requestId", "09".repeat(32))
+            "meshDeviceAccessApprove" -> response
+            "meshLibraryLinkAcknowledge" -> JSONObject()
+            else -> error("Unexpected $operation")
+        } }
+        val exact = JSONObject().put("state", "approved").put("registrationId", registration)
+            .put("recipientFingerprint", "08".repeat(32))
+        for (wrong in listOf(JSONObject(), JSONObject(exact.toString()).put("state", "pending"),
+            JSONObject(exact.toString()).put("registrationId", "aa".repeat(32)),
+            JSONObject(exact.toString()).put("recipientFingerprint", "bb".repeat(32)))) {
+            response = wrong
+            assertTrue(runCatching { DeviceLibraryLinks(store, port, handoffs = consent).advance() }.isFailure)
+            assertFalse(store.journal().getJSONArray("approvals").getJSONObject(0).getBoolean("approved"))
+            assertTrue(consent.pending("20".repeat(16)))
+            assertFalse(port.operations.contains("meshLibraryLinkAcknowledge"))
+        }
+        response = exact
+        DeviceLibraryLinks(store, port, handoffs = consent).advance()
+        assertTrue(store.journal().getJSONArray("approvals").getJSONObject(0).getBoolean("approved"))
+        assertFalse(consent.pending("20".repeat(16)))
     }
 
 }

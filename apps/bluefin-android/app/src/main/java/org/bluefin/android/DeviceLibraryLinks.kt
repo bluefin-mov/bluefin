@@ -255,11 +255,19 @@ internal class DeviceLibraryLinks(
                 replace(journal, "manual", index, approval)
             }
             if (!sameAccount(owner)) return
-            port.call("meshDeviceAccessApprove", JSONObject().put("requestId", approval.getString("requestId"))
+            val receipt = port.call("meshDeviceAccessApprove", JSONObject().put("requestId", approval.getString("requestId"))
                 .put("registrationId", approval.getString("registrationId"))
                 .put("recipientFingerprint", approval.getString("recipientFingerprint")), owner)
+            requireReceipt(receipt, "approved", approval.getString("registrationId"), approval.getString("recipientFingerprint"))
             approval.put("approved", true); replace(journal, "manual", index, approval)
             state.value = DeviceLibraryProgress("Library access approved. The other device will connect automatically.")
+        }
+    }
+
+    private fun requireReceipt(receipt: JSONObject, state: String, registration: String, fingerprint: String) {
+        check(receipt.optString("state") == state && receipt.optString("registrationId") == registration &&
+            receipt.optString("recipientFingerprint") == fingerprint) {
+            "The library reply does not match this saved access request. Bluefin will retry."
         }
     }
 
@@ -299,7 +307,7 @@ internal class DeviceLibraryLinks(
                 val receipt = port.call("meshDeviceAccessWithdraw", JSONObject().put("requestId", approval.getString("requestId"))
                     .put("registrationId", notice.getString("registrationId"))
                     .put("recipientFingerprint", notice.getString("recipientFingerprint")), owner)
-                check(receipt.optString("state") == "removed") { "The cancelled library access has not been removed yet." }
+                requireReceipt(receipt, "removed", notice.getString("registrationId"), notice.getString("recipientFingerprint"))
                 approval.put("withdrawn", true).put("superseded", true)
                 replace(journal, "approvals", index, approval)
             }
@@ -391,9 +399,10 @@ internal class DeviceLibraryLinks(
                     continue
                 }
                 if (!approval.getBoolean("approved")) {
-                    port.call("meshDeviceAccessApprove", JSONObject().put("requestId", approval.getString("requestId"))
+                    val receipt = port.call("meshDeviceAccessApprove", JSONObject().put("requestId", approval.getString("requestId"))
                         .put("registrationId", notice.getString("registrationId"))
                         .put("recipientFingerprint", notice.getString("recipientFingerprint")), issuer)
+                    requireReceipt(receipt, "approved", notice.getString("registrationId"), notice.getString("recipientFingerprint"))
                     approval.put("approved", true)
                     replace(journal, "approvals", index, approval)
                 }
