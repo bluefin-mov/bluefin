@@ -99,6 +99,15 @@ impl Fixture {
                                     *count += 1;
                                     *count
                                 };
+                                if path == "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw" {
+                                    let bytes: Vec<u8> = serde_json::from_value(request["body"]["request"]["body"].clone()).unwrap();
+                                    let input:Value=serde_json::from_slice(&bytes).unwrap();
+                                    let output=json!({"state":"removed","registrationId":input["registrationId"],"recipientFingerprint":input["recipientFingerprint"]});
+                                    connection.send(&json!({"version":1,"body":{"type":"response_head","status":200,"headers":[["content-type","application/json"]]}})).await.unwrap();
+                                    connection.send(&json!({"version":1,"body":{"type":"response_chunk","bytes":serde_json::to_vec(&output).unwrap()}})).await.unwrap();
+                                    connection.send(&json!({"version":1,"body":{"type":"response_end"}})).await.unwrap();
+                                    continue;
+                                }
                                 if path == "/parallel" { evidence.parallel.wait().await; }
                                 if path == "/mutation" || path == "/QuickConnect/Initiate" || (path == "/Items/retry" && attempt == 1) {
                                     connection.abort();
@@ -1234,6 +1243,38 @@ fn retired_grant_cleanup_can_only_release_its_exact_receipt_and_revoke() {
         call(&fields, "meshSessionOwner").is_err(),
         "cleanup never restores ordinary authority"
     );
+    close_resources().unwrap();
+    runtime.block_on(fixture.stop());
+}
+
+#[test]
+fn retired_account_allows_only_exact_library_withdrawal_without_readmitting_the_grant() {
+    let _owner = TEST_OWNER.lock().unwrap();
+    let runtime = runtime().unwrap();
+    close_resources().unwrap();
+    let mut fixture = runtime.block_on(Fixture::new());
+    let mut fields = owner_fields(&fixture);
+    fields["operation"] = json!("meshDeviceAccessWithdraw");
+    fields["requestId"] = json!("17".repeat(32));
+    fields["registrationId"] = json!("18".repeat(32));
+    fields["recipientFingerprint"] = json!("19".repeat(32));
+    // Caller-controlled generic request fields never select the cleanup route.
+    fields["url"] = json!("https://accounts.example/Bluefin/Accounts/Mesh/DeviceAccess/Approve");
+    close_resources().unwrap();
+    assert!(Config::from_request(&fields).is_err());
+    let result = crate::account::call(&fields).unwrap();
+    assert_eq!(result["state"], "removed");
+    assert_eq!(
+        fixture.count("/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw"),
+        1
+    );
+    fields["operation"] = json!("meshDeviceAccessApprove");
+    assert!(crate::account::call(&fields).is_err());
+    assert_eq!(
+        fixture.count("/Bluefin/Accounts/Mesh/DeviceAccess/Approve"),
+        0
+    );
+    assert!(crate::account::SessionConnection::new(&fields).is_err());
     close_resources().unwrap();
     runtime.block_on(fixture.stop());
 }

@@ -990,6 +990,14 @@ async fn fetch_attempt(
     request: &Value,
     media: bool,
 ) -> std::result::Result<HttpResponse, pool::Failure> {
+    fetch_attempt_with_reuse(config, request, media, true).await
+}
+async fn fetch_attempt_with_reuse(
+    config: &Config,
+    request: &Value,
+    media: bool,
+    reuse: bool,
+) -> std::result::Result<HttpResponse, pool::Failure> {
     let response_limit = if media {
         RESPONSE_MAX
     } else {
@@ -998,7 +1006,7 @@ async fn fetch_attempt(
             request["path"].as_str().unwrap_or(""),
         )
     };
-    let mut lease = channel(config, true).await?;
+    let mut lease = channel(config, reuse).await?;
     let connection = lease.channel();
     connection
         .send(
@@ -1128,6 +1136,52 @@ pub(super) fn request_captured(
             .map_err(|_| err("The server returned an invalid response."))?
     };
     Ok((value, response.etag))
+}
+
+/// Cleanup-only account operation. The path and payload are fixed here; local
+/// retirement never re-admits this credential for browsing or granting access.
+pub(super) fn withdraw_library_access(v: &Value) -> Result<Value> {
+    let config = Config::for_retirement(v)?;
+    let mut body = serde_json::Map::new();
+    for field in ["requestId", "registrationId", "recipientFingerprint"] {
+        let value = text(v, field)?;
+        if bytes32(value)? == [0; 32] {
+            return Err(failure());
+        }
+        body.insert(field.into(), json!(value));
+    }
+    let request = request_payload(
+        "POST",
+        "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw",
+        &[("content-type".into(), "application/json".into())],
+        Some(serde_json::to_vec(&body).map_err(|_| failure())?),
+        false,
+    )?;
+    let response = runtime()?.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            fetch_attempt_with_reuse(&config, &request, false, false),
+        )
+        .await
+        .map_err(|_| err("Library withdrawal is not confirmed yet."))?
+        .map_err(pool::Failure::message)
+    })?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!(
+            "The server refused library withdrawal (HTTP {}).",
+            response.status
+        ));
+    }
+    let result: Value = serde_json::from_slice(&response.bytes).map_err(|_| failure())?;
+    if result["state"] != "removed"
+        || result["registrationId"] != v["registrationId"]
+        || result["recipientFingerprint"] != v["recipientFingerprint"]
+    {
+        return Err(err(
+            "The server did not confirm this exact library withdrawal.",
+        ));
+    }
+    Ok(result)
 }
 
 pub(super) async fn revoke(v: &Value) -> Result<Value> {
