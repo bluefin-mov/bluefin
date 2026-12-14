@@ -18,6 +18,10 @@ pub(crate) enum Command {
         code: String,
     },
     Resume,
+    Libraries,
+    OpenLibrary {
+        id: String,
+    },
     Proceed,
     Discard,
     RequestAccess,
@@ -84,9 +88,11 @@ impl<'de> Deserialize<'de> for Command {
         let fields = deserializer.deserialize_map(Fields)?;
         let allowed: &[&str] = match fields.get("op").and_then(Value::as_str) {
             Some(
-                "resume" | "proceed" | "discard" | "requestAccess" | "approvalStatus" | "suspend",
+                "resume" | "proceed" | "discard" | "requestAccess" | "approvalStatus" | "suspend"
+                | "libraries",
             ) => &[],
             Some("begin" | "qr") => &["code"],
+            Some("openLibrary") => &["id"],
             Some("request") => &["handle", "method", "path", "query", "body"],
             Some("artwork") => &["handle", "item", "backdrop"],
             Some("media") => &["handle", "path", "kind"],
@@ -109,6 +115,11 @@ impl Command {
         }
         let command: Self =
             serde_json::from_str(input).map_err(|_| "Invalid TV account command.")?;
+        if let Self::OpenLibrary { id } = &command {
+            if !mesh_connect::library_link::valid_id(id) {
+                return Err("Invalid saved library source.".into());
+            }
+        }
         if let Self::Begin { code } = &command {
             if code.len() > 3072 {
                 return Err("Connection code limit.".into());
@@ -249,6 +260,20 @@ mod tests {
             json!({"op":"resume","deviceSeed":"00".repeat(32)}),
             json!({"op":"request","handle":"x","method":"GET","path":"https://elsewhere.invalid","query":[],"body":null}),
             json!({"op":"request","handle":"x","method":"GET","path":"Items","query":[["api_key","secret"]],"body":null}),
+        ] {
+            assert!(Command::parse(&value.to_string()).is_err());
+        }
+    }
+    #[test]
+    fn library_selection_accepts_only_an_opaque_saved_route() {
+        assert!(Command::parse(r#"{"op":"libraries"}"#).is_ok());
+        assert!(
+            Command::parse(&json!({"op":"openLibrary","id":"a".repeat(64)}).to_string()).is_ok()
+        );
+        for value in [
+            json!({"op":"openLibrary","id":"https://another.invalid"}),
+            json!({"op":"openLibrary","id":"a".repeat(64),"deviceSeed":"secret"}),
+            json!({"op":"libraries","server":"https://another.invalid"}),
         ] {
             assert!(Command::parse(&value.to_string()).is_err());
         }

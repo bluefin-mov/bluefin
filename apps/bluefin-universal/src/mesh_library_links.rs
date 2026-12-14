@@ -1704,7 +1704,7 @@ pub(crate) async fn sources() -> Result<Value> {
                 "current":store.journal.selected_route.as_ref()==Some(&receiver.route.route_id)}));
         }
     }
-    Ok(json!({"libraries":entries}))
+    Ok(json!({"libraries":entries,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}))
 }
 pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
     if !valid_id(route_id) {

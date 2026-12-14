@@ -1666,6 +1666,50 @@ fn source_control() -> Result<Arc<Control>> {
         .upgrade()
         .ok_or_else(|| "Your saved libraries are still being restored.".into())
 }
+/// Public source identifiers only. Session descriptors remain in the protected owner.
+pub(crate) fn sources() -> Result<Value> {
+    let selected = crate::mesh::library_authorizer()
+        .map(|owner| owner.route())
+        .transpose()?;
+    let mut entries = vec![];
+    if let Ok(mut primary) = crate::mesh::library_primary_session() {
+        let original = authority_from_session(&primary);
+        erase(&mut primary);
+        let original = original?;
+        entries.push(json!({"id":original.route.route_id,"label":"Original library",
+            "current":selected.as_ref().is_some_and(|route| route.route_id == original.route.route_id)}));
+    }
+    let status = status();
+    for (id, label) in status.libraries {
+        if entries
+            .iter()
+            .any(|entry| entry["id"].as_str() == Some(id.as_str()))
+        {
+            continue;
+        }
+        entries.push(json!({"id":id,"label":label,
+            "current":selected.as_ref().is_some_and(|route| route.route_id == id)}));
+    }
+    Ok(json!({"libraries":entries,"progress":status.message}))
+}
+pub(crate) async fn open_source_id(id: String) -> Result<crate::protocol::Session> {
+    if !mesh_connect::library_link::valid_id(&id) {
+        return Err(invalid());
+    }
+    let primary = if let Ok(mut session) = crate::mesh::library_primary_session() {
+        let original = authority_from_session(&session);
+        erase(&mut session);
+        Some(original?.route.route_id.clone())
+    } else {
+        None
+    };
+    open_source(if primary.as_deref() == Some(&id) {
+        None
+    } else {
+        Some(id)
+    })
+    .await
+}
 pub(crate) async fn open_source(route_id: Option<String>) -> Result<crate::protocol::Session> {
     if route_id
         .as_ref()

@@ -93,6 +93,9 @@ impl State {
                 return Ok(Admission::Existing(*id));
             }
         }
+        if matches!(command, Command::Libraries | Command::OpenLibrary { .. }) && !self.foreground {
+            return Err(retired());
+        }
         let cleanup = match command {
             Command::Discard | Command::Logout { .. } => Some(Cleanup::Account),
             Command::StopMedia { .. } => Some(Cleanup::Media),
@@ -103,6 +106,8 @@ impl State {
             command,
             Command::Begin { .. }
                 | Command::Resume
+                | Command::Libraries
+                | Command::OpenLibrary { .. }
                 | Command::Proceed
                 | Command::Discard
                 | Command::RequestAccess
@@ -187,6 +192,9 @@ impl State {
             return Err(
                 "Another account transition is finishing. Resume when it completes.".into(),
             );
+        }
+        if matches!(command, Command::OpenLibrary { .. }) {
+            self.fence();
         }
         self.next = self.next.checked_add(1).ok_or("Account job limit.")?;
         let id = self.next;
@@ -440,6 +448,11 @@ async fn perform(
         Command::Begin { code } => {
             return publish(mesh::begin(code, String::new(), false).await?, epoch, id).await;
         }
+        Command::Libraries => crate::desktop_library_links::sources()?,
+        Command::OpenLibrary { id: route } => {
+            let session = crate::desktop_library_links::open_source_id(route).await?;
+            return publish(mesh::Progress::Connected(session), epoch, id).await;
+        }
         Command::Resume => return publish(mesh::resume().await?, epoch, id).await,
         Command::Proceed => return publish(mesh::proceed().await?, epoch, id).await,
         Command::Discard => tv_account::progress(mesh::discard().await?),
@@ -524,6 +537,17 @@ fn approval(mut value: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_library_commands_cannot_resume_a_background_owner() {
+        let mut state = State::default();
+        state.foreground = false;
+        assert!(state.admit(&Command::Libraries).is_err());
+        assert!(
+            state
+                .admit(&Command::OpenLibrary { id: "a".repeat(64) })
+                .is_err()
+        );
+    }
     #[test]
     fn the_native_account_port_never_accepts_a_remote_url_or_bearer() {
         for payload in [

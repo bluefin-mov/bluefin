@@ -54,6 +54,9 @@ impl Owner {
             id,
         })
     }
+    pub(crate) fn current_handle(&self) -> Option<String> {
+        self.session.borrow().clone()
+    }
     pub(crate) fn capture(&self, handle: &str) -> Result<u64> {
         let epoch = self.epoch.get();
         self.require(epoch, handle)?;
@@ -143,6 +146,39 @@ impl Drop for Transition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn selected_library_owns_reads_and_delayed_switch_cannot_cross_suspension() {
+        let owner = Rc::new(Owner::default());
+        let first = owner.begin(true).unwrap();
+        first
+            .connected("first".into(), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        drop(first);
+        let old = owner.capture("first").unwrap();
+        let switch = owner.begin(false).unwrap();
+        switch
+            .connected("second".into(), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        drop(switch);
+        assert!(owner.require(old, "first").is_err());
+        assert!(owner.capture("second").is_ok());
+        let switch = owner.begin(false).unwrap();
+        owner.suspend();
+        let closed = Cell::new(false);
+        assert!(
+            switch
+                .connected("late".into(), |_| async {
+                    closed.set(true);
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        assert!(closed.get());
+        assert!(owner.capture("late").is_err());
+    }
     #[tokio::test]
     async fn suspended_delayed_resume_closes_before_a_new_owner_can_enter() {
         let owner = Rc::new(Owner::default());

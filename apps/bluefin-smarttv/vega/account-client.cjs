@@ -80,6 +80,20 @@ function create({invoke,cancel=()=>{}}){
     subscribe(fn){listeners.add(fn);fn(session);return()=>listeners.delete(fn);},
     begin(code){if(typeof code!=='string'||code.length>3072)throw Error('Enter the complete Bluefin connection code.');return control('begin',{code:code.trim()});},
     resume(){visible=true;return control('resume');},proceed(){return control('proceed');},
+    async libraries(){
+      const result=await control('libraries');
+      if(!result||!Array.isArray(result.libraries)||result.libraries.length>33||
+        result.libraries.some(source=>!source||!/^[a-f0-9]{64}$/.test(source.id)||typeof source.label!=='string'||!source.label.trim()||source.label.length>160||typeof source.current!=='boolean')||
+        new Set(result.libraries.map(source=>source.id)).size!==result.libraries.length||
+        result.progress!==undefined&&(typeof result.progress!=='string'||result.progress.length>240))throw Error('The saved library list could not be verified.');
+      return result;
+    },
+    openLibrary(id){
+      if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))throw Error('Invalid saved library source.');
+      if(!visible)throw stopped();if(transition)throw Error('The saved account operation is still finishing.');
+      revision++;session=null;cancelQueued();notify();cancel();
+      return control('openLibrary',{id});
+    },
     requestAccess(){return control('requestAccess');},approvalStatus(){return control('approvalStatus');},
     async discard(){revision++;session=null;cancelQueued();notify();cancel();return invoke({op:'discard'});},
     qr(code){return invoke({op:'qr',code});},
