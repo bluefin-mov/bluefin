@@ -1036,3 +1036,76 @@ async fn mesh_device_access_nas_handoff_does_not_switch_to_a_new_local_account()
     stop.send_replace(true);
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn mesh_device_access_withdrawal_wins_before_approval_and_revokes_consumed_grants() {
+    const WITHDRAW: &str = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
+    let f = Fixture::new().await;
+    let owner = account(&f, "withdrawal_owner").await;
+    let other = account(&f, "withdrawal_other").await;
+    for (key, stage) in [(141u8, 0), (151u8, 1), (161u8, 2)] {
+        let device = DeviceIdentity::from_seed([key; 32]).unwrap();
+        let registered = registered(&f, &device, key).await;
+        let input = approval_input(&registered, &device, key + 1);
+        if stage > 0 {
+            approved_access(&f, &device, owner, &registered, key + 1).await;
+        }
+        let resolve = resolve_request(&registered, key + 2);
+        if stage == 2 {
+            let granted = f
+                .service
+                .handle(&f.state, &device.public_key(), resolve.clone())
+                .await
+                .unwrap();
+            assert_eq!(granted["body"]["state"], "approved");
+        }
+        if stage > 0 {
+            let denied = post_json(
+                router(&f, Some(auth(&f, other, false).await)),
+                WITHDRAW,
+                input.clone(),
+            )
+            .await;
+            assert_ne!(
+                denied.0,
+                StatusCode::OK,
+                "another account cannot withdraw this grant"
+            );
+        }
+        let first = post_json(
+            router(&f, Some(auth(&f, owner, false).await)),
+            WITHDRAW,
+            input.clone(),
+        )
+        .await;
+        assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+        assert_eq!(first.1["state"], "removed");
+        let again = post_json(
+            router(&f, Some(auth(&f, owner, false).await)),
+            WITHDRAW,
+            input.clone(),
+        )
+        .await;
+        assert_eq!(again, first);
+        let resolved = f
+            .service
+            .handle(&f.state, &device.public_key(), resolve)
+            .await
+            .unwrap();
+        assert_eq!(resolved["body"]["state"], "denied");
+        assert!(resolved["body"].get("session").is_none());
+        if stage < 2 {
+            let late = post_json(
+                router(&f, Some(auth(&f, owner, false).await)),
+                APPROVE,
+                input,
+            )
+            .await;
+            assert_ne!(
+                late.0,
+                StatusCode::OK,
+                "a late approval must not undo withdrawal"
+            );
+        }
+    }
+}

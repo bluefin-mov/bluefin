@@ -431,6 +431,41 @@ impl Service {
         Ok(())
     }
 
+    /// Withdraw exactly the original local-owner handoff, including a grant
+    /// already consumed while peer removal was being committed.
+    pub(crate) async fn withdraw_local_library_handoff(
+        &self,
+        state: &AppState,
+        user: Uuid,
+        notice: &bluefin_mesh_connect::library_link::RegistrationNotice,
+        approval_request: &str,
+    ) -> Result<(), ApiError> {
+        let expected = self.local_library_route(state, user).await?;
+        if notice.route.route_id != expected.route_id {
+            return Err(failed());
+        }
+        let registered: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT RegisterRequestId FROM BluefinDeviceAccess WHERE Id=?")
+                .bind(id(&notice.registration_id)?.to_vec())
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(storage)?;
+        if registered.as_deref() != Some(id(&notice.request_id)?.as_slice()) {
+            return Err(failed());
+        }
+        self.withdraw_access(
+            state,
+            user,
+            ApproveInput {
+                registration_id: notice.registration_id.clone(),
+                request_id: approval_request.to_owned(),
+                recipient_fingerprint: notice.recipient_fingerprint.clone(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn preview_access(
         &self,
         state: &AppState,
@@ -492,6 +527,91 @@ impl Service {
             "deviceLabel":row.get::<String, _>("DeviceLabel"),
             "expiresAtUnixMs":row.get::<i64, _>("Expires")
         }))
+    }
+
+    async fn withdraw_access(
+        &self,
+        state: &AppState,
+        user: Uuid,
+        input: ApproveInput,
+    ) -> Result<Value, ApiError> {
+        let registration = id(&input.registration_id)?;
+        let operation = id(&input.request_id)?;
+        let fingerprint = id(&input.recipient_fingerprint)?;
+        let _gate = self.gate.lock().await;
+        let _policy_gate = state.account_gate.lock().await;
+        self.live().await?;
+        self.account_allowed(state, user).await?;
+        crate::mesh_transport::require_network(state)?;
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.live_tx(&mut tx).await?;
+        let row = sqlx::query("SELECT * FROM BluefinDeviceAccess WHERE Id=?")
+            .bind(registration.to_vec())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?
+            .ok_or_else(failed)?;
+        let own = guid_to_db(user);
+        if !self.access_authority_matches(&row)
+            || digest(&row.get::<Vec<u8>, _>("DevicePublicKey")) != fingerprint
+            || row
+                .get::<Option<String>, _>("UserId")
+                .as_ref()
+                .is_some_and(|saved| saved != &own)
+            || row
+                .get::<Option<Vec<u8>>, _>("ApprovalRequestId")
+                .as_deref()
+                .is_some_and(|saved| saved != operation.as_slice())
+        {
+            return Err(failed());
+        }
+        let saved_state: String = row.get("State");
+        let session = row.get::<Option<String>, _>("SessionId");
+        let mut target = None;
+        let mut bearers = vec![];
+        if saved_state == "consumed" {
+            let session = session.ok_or_else(failed)?;
+            let device: String = sqlx::query_scalar("SELECT DeviceId FROM BluefinMeshSessions WHERE Id=? AND UserId=? AND DevicePublicKey=?")
+                .bind(&session).bind(&own).bind(row.get::<Vec<u8>,_>("DevicePublicKey"))
+                .fetch_one(&mut *tx).await.map_err(storage)?;
+            bearers = sqlx::query_as::<_, ferrofin_db::entities::security::DeviceEntity>(
+                "SELECT * FROM Devices WHERE DeviceId=?",
+            )
+            .bind(&device)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage)?;
+            sqlx::query("UPDATE BluefinMeshSessions SET Revoked=1 WHERE Id=? AND UserId=?")
+                .bind(&session)
+                .bind(&own)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            target = Some(device);
+        } else if matches!(saved_state.as_str(), "pending" | "approved" | "denied") {
+            // A cancellation may win before the approval POST. This tombstone
+            // binds the original account and operation, so a late POST cannot grant.
+            sqlx::query("UPDATE BluefinDeviceAccess SET State='denied',UserId=?,ApprovalRequestId=? WHERE Id=?")
+                .bind(&own).bind(operation.to_vec()).bind(registration.to_vec())
+                .execute(&mut *tx).await.map_err(storage)?;
+        } else {
+            return Err(failed());
+        }
+        tx.commit().await.map_err(storage)?;
+        for bearer in &bearers {
+            state.devices.delete_device(bearer).await?;
+        }
+        if let Some(device) = target {
+            self.close_device_sessions(state, user, &device).await?;
+        }
+        Ok(
+            json!({"state":"removed","registrationId":input.registration_id,"recipientFingerprint":input.recipient_fingerprint}),
+        )
     }
 
     async fn approve_access(
@@ -625,9 +745,24 @@ async fn approve(
     ))
 }
 
+async fn withdraw(
+    State(state): State<AppState>,
+    RequireAuth(auth): RequireAuth,
+    Json(input): Json<ApproveInput>,
+) -> Result<Json<Value>, ApiError> {
+    let user = own_account(&auth)?;
+    Ok(Json(
+        owner(&state)?.withdraw_access(&state, user, input).await?,
+    ))
+}
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/Bluefin/Accounts/Mesh/DeviceAccess/Preview", post(preview))
         .route("/Bluefin/Accounts/Mesh/DeviceAccess/Approve", post(approve))
+        .route(
+            "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw",
+            post(withdraw),
+        )
         .layer(DefaultBodyLimit::max(2048))
 }

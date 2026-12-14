@@ -148,7 +148,7 @@ impl Service {
         Ok(())
     }
 
-    async fn close_device_sessions(
+    pub(super) async fn close_device_sessions(
         &self,
         state: &AppState,
         user: Uuid,

@@ -110,12 +110,14 @@ pub fn call(value: &Value) -> Result<Value> {
     }
     let operation = text(value, "operation")?;
     let result = match operation {
-        "meshConnectDirectoryValidate" | "meshConnectOfferPublish" | "meshConnectOfferResolve" => {
-            connect_directory::call(value, operation)
-        }
+        "meshConnectDirectoryValidate"
+        | "meshConnectDirectoryDefault"
+        | "meshConnectOfferPublish"
+        | "meshConnectOfferResolve" => connect_directory::call(value, operation),
         "meshDeviceAccessRegister"
         | "meshDeviceAccessResolve"
         | "meshDeviceAccessApprove"
+        | "meshDeviceAccessWithdraw"
         | "meshDeviceAccessPreview"
         | "meshDeviceAccessSessionPrepare" => device_access::call(value, operation),
         "meshLibraryLinkRoute"

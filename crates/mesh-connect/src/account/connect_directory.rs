@@ -23,6 +23,10 @@ fn now() -> Result<u64> {
         .ok_or_else(invalid)
 }
 pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
+    if operation == "meshConnectDirectoryDefault" {
+        return serde_json::to_value(ConnectDirectory::compiled().map_err(|_| invalid())?)
+            .map_err(|_| invalid());
+    }
     if operation == "meshConnectDirectoryValidate" {
         let directory: ConnectDirectory =
             serde_json::from_value(v["directory"].clone()).map_err(|_| invalid())?;
