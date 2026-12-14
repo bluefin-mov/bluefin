@@ -317,3 +317,60 @@ async fn confirmed_issuer_restarts_and_delivers_after_the_displayed_code_expired
     .await
     .expect("retained receipt delivery must finish without another pairing");
 }
+
+#[tokio::test]
+async fn committed_final_ack_remains_live_until_its_receipt_is_delivered() {
+    let issuer = DeviceIdentity::generate().unwrap();
+    let receiver = DeviceIdentity::generate().unwrap();
+    let host = DeviceLinkHost::issue_durable_with_lifetime(
+        &issuer,
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+        120,
+    )
+    .await
+    .unwrap();
+    commit(&host);
+    let invitation = host.invitation().clone();
+    let request = [89; 16];
+    assert_eq!(
+        replay_and_commit(&host, &invitation, &receiver, request, ClaimAction::Prepare).await,
+        ClaimState::Prepared
+    );
+    assert_eq!(
+        replay_and_commit(&host, &invitation, &receiver, request, ClaimAction::Confirm).await,
+        ClaimState::Pending
+    );
+    let peer = host.seal(None).unwrap().peer.unwrap();
+    commit(&host);
+    host.seal(Some(peer)).unwrap();
+    let snapshot = commit(&host);
+    let acknowledging = tokio::spawn(async move {
+        claim(
+            &invitation,
+            &receiver,
+            RelayPolicy::direct_only(),
+            request,
+            ClaimAction::Acknowledge,
+        )
+        .await
+    });
+    changed(&host, snapshot.revision).await;
+    commit(&host);
+    assert!(
+        !host.status().unwrap().replaceable,
+        "persisting Delivered must not retire the handler still sending that receipt"
+    );
+    assert_eq!(
+        acknowledging.await.unwrap().unwrap().0,
+        ClaimState::Confirmed
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !host.status().unwrap().replaceable {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a read receipt permits normal issuer retirement");
+    host.retire().await;
+}
