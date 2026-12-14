@@ -19,6 +19,8 @@ fn publication(host: &DeviceLinkHost, id: u8) -> Value {
 }
 
 fn lookup(code: &str, id: u8) -> Value {
+    // Match the native adapter: display formatting never crosses the wire.
+    let code = bluefin_mesh_connect::library_link::normalize_short_code(code).unwrap();
     json!({"version":1,"body":{"type":"connect_offer_resolve",
         "request_id":vec![id;32],"short_code":code}})
 }
@@ -148,15 +150,24 @@ async fn connect_offer_publication_requires_own_account_and_exact_peer_protocol(
             .0
             .is_success()
     );
+    let mut api_key = auth(&f, user, false).await;
+    api_key.is_api_key = true;
     assert!(
-        !post_json(
+        !post_json(router(&f, Some(api_key)), OFFERS, input.clone())
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!(
+        post_json(
             router(&f, Some(auth(&f, user, true).await)),
             OFFERS,
             input.clone()
         )
         .await
-        .0
-        .is_success()
+        .0,
+        StatusCode::OK,
+        "an administrator may publish for their own account"
     );
     published(&f, &host, user, 22).await;
     assert!(
