@@ -999,6 +999,8 @@ struct NativeVideoPresentation: UIViewControllerRepresentable {
         private var native: AVPlayerViewController?
         private var transitioning = false
         private var pictureInPicture = false
+        private weak var presentationWindow: UIWindow?
+        private var presentationRetry: Task<Void, Never>?
         private var failureObservation: AnyCancellable?
         private var skipObservation: AnyCancellable?
         private var roomObservation: AnyCancellable?
@@ -1009,14 +1011,34 @@ struct NativeVideoPresentation: UIViewControllerRepresentable {
         private var segmentMenuObservation: AnyCancellable?
         #endif
 
+        private final class WindowView: UIView {
+            var attached: ((UIWindow) -> Void)?
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                if let window { attached?(window) }
+            }
+        }
+
+        override func loadView() {
+            let content = WindowView()
+            content.backgroundColor = .clear
+            content.attached = { [weak self] window in
+                self?.presentationWindow = window
+                Task { @MainActor [weak self] in self?.reconcile() }
+            }
+            view = content
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            if let window = view.window { presentationWindow = window }
             if let native, native.presentingViewController == nil, !transitioning, !pictureInPicture { didClose(native) }
             reconcile()
         }
 
         func reconcile() {
-            guard !transitioning, viewIfLoaded?.window != nil else { return }
+            guard !transitioning else { return }
+            if let window = viewIfLoaded?.window { presentationWindow = window }
             if let native {
                 if let pending {
                     if shown !== pending {
@@ -1035,7 +1057,11 @@ struct NativeVideoPresentation: UIViewControllerRepresentable {
                 }
                 return
             }
-            guard let pending, presentedViewController == nil else { return }
+            guard let pending else {
+                presentationRetry?.cancel(); presentationRetry = nil
+                return
+            }
+            guard let presenter = currentPresenter() else { return }
             let controller = AVPlayerViewController()
             controller.player = pending.player
             controller.modalPresentationStyle = .fullScreen
@@ -1044,16 +1070,53 @@ struct NativeVideoPresentation: UIViewControllerRepresentable {
             controller.allowsPictureInPicturePlayback = true
             #endif
             native = controller
-            observe(pending)
             transitioning = true
-            present(controller, animated: true) { [weak self, weak pending] in
-                guard let self else { return }
+            presenter.present(controller, animated: true) { [weak self, weak controller, weak pending] in
+                guard let self, let controller, self.native === controller else { return }
                 self.transitioning = false
                 if let pending, self.pending === pending { pending.videoPresentationDidAppear() }
                 self.reconcile()
                 if let message = self.shown?.failure { self.showFailure(message) }
             }
+            // UIKit can refuse a presentation while another modal is changing.
+            // Keep ownership of the prepared playback and retry the same request.
+            guard controller.presentingViewController != nil else {
+                native = nil
+                transitioning = false
+                retryPresentation()
+                return
+            }
+            observe(pending)
             controller.presentationController?.delegate = self
+        }
+
+        private func currentPresenter() -> UIViewController? {
+            if let window = viewIfLoaded?.window { presentationWindow = window }
+            guard let window = presentationWindow, !window.isHidden,
+                  var presenter = window.rootViewController else { return nil }
+            // Search and other utility screens are sheets above this background
+            // host. A full-screen sheet can also detach the host's own view.
+            // Stay in its original window and present above the active modal.
+            while let presented = presenter.presentedViewController {
+                guard !presented.isBeingDismissed else { retryPresentation(); return nil }
+                presenter = presented
+            }
+            guard !presenter.isBeingPresented, !presenter.isBeingDismissed,
+                  presenter.viewIfLoaded?.window === window else {
+                retryPresentation()
+                return nil
+            }
+            return presenter
+        }
+
+        private func retryPresentation() {
+            guard presentationRetry == nil, pending != nil else { return }
+            presentationRetry = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.presentationRetry = nil
+                self.reconcile()
+            }
         }
 
         private func observe(_ playback: PlaybackController) {
@@ -1203,8 +1266,8 @@ struct NativeVideoPresentation: UIViewControllerRepresentable {
                                   restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completion: @escaping (Bool) -> Void) {
             if playerViewController.presentingViewController != nil {
                 completion(true)
-            } else if viewIfLoaded?.window != nil {
-                present(playerViewController, animated: true) { completion(true) }
+            } else if let presenter = currentPresenter() {
+                presenter.present(playerViewController, animated: true) { completion(true) }
             } else {
                 completion(false)
             }
