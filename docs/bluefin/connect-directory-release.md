@@ -34,3 +34,27 @@ An absent or empty compiled value returns `None` for development and isolated te
 Verify a fresh installation publishes an eight-symbol code without an existing library account; a second fresh installation resolves it through the compiled directory and completes ordinary reciprocal pairing. Include a connected authorizer so the receiver then gets its own account-bound library session. Check that a wrong certificate, unsupported relay, HTTP redirect, and changed request replay fail without changing authorization flows.
 
 A directory identity rotation is a release change. Obtain and review a new descriptor through an authenticated deployment export or the configured HTTPS origin, retain its new hash, and rebuild all client cores. Keep the preceding directory available while supported installed versions still pin it. Retain the preceding packages and descriptor together for rollback; clients must not silently replace their pins from a runtime response.
+
+
+## Maintained default for future builds
+
+The reviewed canonical public descriptor is committed at
+crates/mesh-connect/release/connect-directory.json. ConnectDirectory::compiled
+includes this file in all maintained Rust cores, so fresh Apple, Android, browser,
+TV browser, and desktop builds inherit the release directory without local
+environment or runtime configuration. Cargo tracks changes to the included asset.
+
+After obtaining a new authenticated deployment export, produce a fresh canonical
+file with the helper, review its public identity and approved relay routes, then
+copy those exact bytes into the release asset and commit it. Retain the helper
+hash and deployment receipt. The asset must contain no direct IPs or personal or
+account data. The same release commit is the input for every platform.
+
+BLUEFIN_CONNECT_DIRECTORY_JSON remains an explicit build override. An invalid
+override fails instead of falling back to the committed authority; an explicitly
+empty override is reserved for deliberately unconfigured development fixtures.
+An empty committed asset is also only a development placeholder. Neither may be
+used to qualify a shipping build. Before packaging, run the helper against the
+nonempty committed asset and require its canonical output hash to equal the
+committed file hash. Verify default discovery in fresh clients with the override
+absent, then record that asset hash with each signed package.
