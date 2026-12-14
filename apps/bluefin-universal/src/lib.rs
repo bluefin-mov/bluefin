@@ -21,6 +21,7 @@ mod desktop_passkey;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod desktop_peer_audio;
 mod device_link_journal;
+mod library_handoff;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ui"))]
 pub mod gl_video;
 pub mod media_resources;

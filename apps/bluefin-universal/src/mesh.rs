@@ -20,7 +20,6 @@ use zeroize::Zeroize;
 
 #[path = "mesh_approval.rs"]
 mod approval;
-#[cfg(not(feature = "tv-web-host"))]
 #[path = "mesh_library_links.rs"]
 pub(crate) mod library_links;
 pub use approval::{deliver as deliver_approval, request_access, request_status, resume_delivery};
@@ -1706,7 +1705,6 @@ async fn revoke_saved(vault: &mut Vault) -> Result<()> {
 /// Page retirement fences every request synchronously. Browsers can suspend a
 /// page before asynchronous work finishes, so this never claims remote revoke.
 pub(crate) fn retire_page() {
-    #[cfg(not(feature = "tv-web-host"))]
     library_links::stop();
     approval::suspend();
     cancel_passkey();
@@ -1736,7 +1734,6 @@ pub(crate) async fn suspend(handle: &str) -> Result<()> {
     Ok(())
 }
 pub async fn logout(handle: &str) -> Result<()> {
-    #[cfg(not(feature = "tv-web-host"))]
     library_links::account_changed();
     let session = connected(handle)?;
     // Stop local output and network resources before any fallible storage or

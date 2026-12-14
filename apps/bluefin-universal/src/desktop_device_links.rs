@@ -339,21 +339,25 @@ impl Owner {
             return;
         }
         self.directory_retry = Instant::now() + Duration::from_secs(30);
-        let Some(owner) = crate::mesh::library_authorizer() else {
-            return;
-        };
-        let Ok(route) = owner.route() else {
-            return;
-        };
-        if let Some(config) = option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON") {
-            let Ok(directory) = mesh_connect::connect_directory::ConnectDirectory::parse(config)
-            else {
-                return;
-            };
-            if directory.server_address.identity() != route.server_address.identity() {
-                return;
+        let owner = crate::mesh::library_authorizer();
+        let directory = match option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON")
+            .filter(|value| !value.trim().is_empty())
+        {
+            Some(config) => {
+                match mesh_connect::connect_directory::ConnectDirectory::parse(config) {
+                    Ok(directory) => Some(directory),
+                    Err(_) => return,
+                }
             }
+            None => None,
+        };
+        if directory.is_none() && owner.is_none() {
+            return;
         }
+        let Ok(relay_allowlist) = account_policy() else {
+            return;
+        };
+        let pairing_seed = zeroize::Zeroizing::new(hex(&self.vault.profile.seed));
         let Ok(invitation) = host.invitation().to_code() else {
             return;
         };
@@ -364,10 +368,21 @@ impl Owner {
             hash.update(b"bluefin.desktop.connect-offer.v1\0");
             hash.update(exact.as_bytes());
             let request = hex(&hash.finalize());
-            let reply = owner.call(
-                "meshConnectOfferPublish",
-                json!({"requestId":request,"invitation":exact}),
-            )?;
+            let reply = if let Some(directory) = directory {
+                let mut fields = json!({"operation":"meshConnectOfferPublish","directory":directory,
+                    "deviceSeed":pairing_seed.as_str(),"relayAllowlist":relay_allowlist,
+                    "requestId":request,"invitation":exact});
+                let result = mesh_connect::account::call(&fields);
+                crate::desktop_account_vault::erase(&mut fields);
+                result?
+            } else {
+                owner
+                    .ok_or("No trusted Connect directory is configured.")?
+                    .call(
+                        "meshConnectOfferPublish",
+                        json!({"requestId":request,"invitation":exact}),
+                    )?
+            };
             if reply["requestId"] != request
                 || !reply["offerId"]
                     .as_str()
@@ -508,6 +523,24 @@ impl Owner {
                 self.vault.commit(next)?;
             }
             self.persist_issuer()?;
+            #[cfg(not(test))]
+            {
+                let operation = self
+                    .vault
+                    .profile
+                    .issue
+                    .ok_or("The saved sharing operation is missing.")?;
+                self.library
+                    .bind(&self.vault.profile, operation, peer, None)
+                    .await?;
+                if !self
+                    .library
+                    .ready(&self.vault.profile, operation, peer)
+                    .await?
+                {
+                    return Ok(());
+                }
+            }
             self.host
                 .as_ref()
                 .ok_or("The device listener has closed.")?
@@ -567,6 +600,8 @@ impl Owner {
     }
     async fn issue(&mut self, bind: std::net::SocketAddr, lifetime_seconds: u64) -> Result<()> {
         mesh_connect::connect_window_seconds(Some(&lifetime_seconds.into())).map_err(failure)?;
+        #[cfg(not(test))]
+        let original_account = crate::mesh::library_authorizer();
         self.reconcile().await?;
         if self.host.is_some() {
             return Ok(());
@@ -580,7 +615,12 @@ impl Owner {
         let relays = policy()?;
         let identity = DeviceIdentity::from_seed(self.vault.profile.seed).map_err(failure)?;
         let mut next = self.vault.profile.clone();
-        next.issue = Some(*uuid::Uuid::new_v4().as_bytes());
+        let operation = *uuid::Uuid::new_v4().as_bytes();
+        next.issue = Some(operation);
+        #[cfg(not(test))]
+        self.library
+            .capture(&next, operation, original_account)
+            .await?;
         self.vault.commit(next)?;
         match DeviceLinkHost::issue_durable_with_lifetime(&identity, bind, relays, lifetime_seconds)
             .await
@@ -607,6 +647,8 @@ impl Owner {
         self.reconcile().await
     }
     async fn begin(&mut self, code: String) -> Result<()> {
+        #[cfg(not(test))]
+        let original_account = crate::mesh::library_authorizer();
         if self.host.is_some() || self.vault.profile.issue.is_some() {
             return Err(
                 "Close this device's displayed code before using another device's code.".into(),
@@ -635,11 +677,16 @@ impl Owner {
             }
         } else {
             let mut next = self.vault.profile.clone();
+            let operation = *uuid::Uuid::new_v4().as_bytes();
             next.pending = Some(Pending {
                 invitation: invite,
-                request_id: *uuid::Uuid::new_v4().as_bytes(),
+                request_id: operation,
                 phase: Phase::Preparing,
             });
+            #[cfg(not(test))]
+            self.library
+                .capture(&next, operation, original_account)
+                .await?;
             self.vault.commit(next)?;
         }
         self.auto_resume = true;
@@ -659,6 +706,15 @@ impl Owner {
                 return Ok(());
             }
             return Err("The saved invitation expired. Clear it and scan a fresh code.".into());
+        }
+        #[cfg(not(test))]
+        if pending.phase == Phase::Acknowledging
+            && !self
+                .library
+                .ready(&self.vault.profile, pending.request_id, pending.peer())
+                .await?
+        {
+            return Ok(());
         }
         let action = match pending.phase {
             Phase::Preparing => ClaimAction::Prepare,
@@ -687,8 +743,31 @@ impl Owner {
                     .ok_or("The saved claim changed.")?
                     .phase = Phase::Confirming
             }
-            (Phase::Confirming, ClaimState::Pending)
-            | (Phase::Acknowledging, ClaimState::Pending) => return Ok(()),
+            (Phase::Confirming, ClaimState::Pending) => {
+                // Authenticated Pending permits only the separate library
+                // protocol; it never enters the general saved-peer roster.
+                #[cfg(not(test))]
+                self.library
+                    .bind(
+                        &self.vault.profile,
+                        pending.request_id,
+                        peer,
+                        Some(crate::device_link_journal::PeerRoute {
+                            peer,
+                            relay_urls: pending
+                                .invitation
+                                .relay_urls
+                                .iter()
+                                .filter(|relay| admitted_relays.contains(relay))
+                                .cloned()
+                                .collect(),
+                            direct_addresses: pending.invitation.direct_addresses.clone(),
+                        }),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            (Phase::Acknowledging, ClaimState::Pending) => return Ok(()),
             (Phase::Confirming, ClaimState::Confirmed) => {
                 next.remember(peer)?;
                 next.remember_route(
@@ -711,6 +790,12 @@ impl Owner {
             _ => return Err("The device returned an invalid claim receipt.".into()),
         }
         self.vault.commit(next)?;
+        #[cfg(not(test))]
+        if pending.phase == Phase::Confirming && state == ClaimState::Confirmed {
+            self.library
+                .bind(&self.vault.profile, pending.request_id, peer, None)
+                .await?;
+        }
         self.auto_resume = self.vault.profile.pending.is_some();
         Ok(())
     }
