@@ -66,12 +66,15 @@ pub(super) fn session_prepare(v: &Value) -> Result<Value> {
 }
 
 pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
+    if operation == "meshDeviceAccessWithdraw" {
+        return mesh_connection::withdraw_library_access(v);
+    }
     if operation == "meshDeviceAccessSessionPrepare" {
         return session_prepare(v);
     }
     if matches!(
         operation,
-        "meshDeviceAccessApprove" | "meshDeviceAccessWithdraw" | "meshDeviceAccessPreview"
+        "meshDeviceAccessApprove" | "meshDeviceAccessPreview"
     ) {
         let config = mesh_connection::Config::from_request(v)?;
         let (path, body) = if matches!(

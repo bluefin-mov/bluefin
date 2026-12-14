@@ -1,12 +1,12 @@
 //! Bluefin native client core. Upstream attribution and GPL license remain at repository root.
-use reqwest::{blocking::Client, Method};
-use serde_json::{json, Value};
+use reqwest::{Method, blocking::Client};
+use serde_json::{Value, json};
 use std::{
-    ffi::{c_char, CString},
+    ffi::{CString, c_char},
     io::Read,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         OnceLock,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -21,6 +21,7 @@ mod home_assistant;
 mod iroh_transport;
 mod karaoke;
 mod local_assistance;
+mod media_relationships;
 mod mesh_browser;
 mod mesh_connection;
 mod mesh_device_link;
@@ -39,7 +40,6 @@ mod peer_storage;
 mod peer_storage_custody;
 mod playback_resources;
 mod premium;
-mod media_relationships;
 #[cfg(feature = "iroh-probe")]
 mod probe;
 mod public_access;
@@ -326,7 +326,7 @@ impl<'a> Api<'a> {
         }
     }
 }
-use bluefin_mesh_connect::account::{mesh_passkey_required, MESH_PASSKEY_REQUIRED};
+use bluefin_mesh_connect::account::{MESH_PASSKEY_REQUIRED, mesh_passkey_required};
 fn response_json(response: reqwest::blocking::Response) -> Result<Value> {
     if !response.status().is_success() {
         return Err(format!(
@@ -873,17 +873,21 @@ pub fn call(v: &Value) -> Result<Value> {
     }
     if matches!(
         op,
-        "meshConnectOfferPublish"
+        "meshConnectDirectoryValidate"
+            | "meshConnectDirectoryDefault"
+            | "meshConnectOfferPublish"
             | "meshConnectOfferResolve"
             | "meshLibraryLinkRoute"
             | "meshLibraryLinkListen"
             | "meshLibraryLinkStatus"
             | "meshLibraryLinkExchange"
             | "meshLibraryLinkAcknowledge"
+            | "meshLibraryLinkAcknowledgeAvailability"
             | "meshLibraryLinkStop"
             | "meshDeviceAccessRegister"
             | "meshDeviceAccessResolve"
             | "meshDeviceAccessApprove"
+            | "meshDeviceAccessWithdraw"
             | "meshDeviceAccessPreview"
             | "meshDeviceAccessSessionPrepare"
             | "meshApprovalReturnPrepare"
@@ -1097,9 +1101,17 @@ pub fn call(v: &Value) -> Result<Value> {
     ) {
         return discovery::call(&api, op);
     }
-    if matches!(op, "seriesRelationship" | "seriesSeasons" | "seriesEpisodes" |
-        "itemCollections" | "collectionMovies" | "movieFranchise" |
-        "movieFranchiseLibrary" | "movieFranchiseCatalog") {
+    if matches!(
+        op,
+        "seriesRelationship"
+            | "seriesSeasons"
+            | "seriesEpisodes"
+            | "itemCollections"
+            | "collectionMovies"
+            | "movieFranchise"
+            | "movieFranchiseLibrary"
+            | "movieFranchiseCatalog"
+    ) {
         return media_relationships::call(&api, op);
     }
     if matches!(op, "trailersCatalog" | "trailersDetail") {
