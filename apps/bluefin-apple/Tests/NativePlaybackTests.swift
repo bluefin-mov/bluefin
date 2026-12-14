@@ -269,6 +269,49 @@ import CryptoKit
         try await verifyPresentation(from: .pageSheet, duringTransition: true)
     }
 
+    func testLibraryPreparationErrorIsVisibleAboveUtilitySheet() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let originalWindow = scene.windows.first(where: \.isKeyWindow)
+        let originalOpenLibrary = NativeIntegrations.shared.openLibrary
+        NativeIntegrations.shared.openLibrary = nil
+        defer { NativeIntegrations.shared.openLibrary = originalOpenLibrary }
+        let window = UIWindow(windowScene: scene)
+        let store = LibraryStore(loadSession: { nil })
+        let root = UIHostingController(rootView: RootView().environmentObject(store))
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        for _ in 0..<100 {
+            if NativeIntegrations.shared.openLibrary != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let openLibrary = try XCTUnwrap(NativeIntegrations.shared.openLibrary)
+        openLibrary() // The same SwiftUI utility-sheet host used by Search.
+        for _ in 0..<100 {
+            if root.presentedViewController != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let sheet = try XCTUnwrap(root.presentedViewController, "The utility sheet did not open")
+        try await Task.sleep(nanoseconds: 500_000_000)
+        await store.play(MediaItem(Id: "BB377219-26D4-4242-A88E-7622E472CE92", Name: "Unavailable library", Type: "Movie"))
+        func visibleController() -> UIViewController {
+            var current: UIViewController = root
+            while let presented = current.presentedViewController { current = presented }
+            return current
+        }
+        for _ in 0..<100 {
+            if visibleController() is UIAlertController { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let alert = visibleController() as? UIAlertController
+        print("Preparation-error visible controller: \(type(of: visibleController())); original utility retained: \(root.presentedViewController === sheet)")
+        XCTAssertEqual(store.error, "Connect to your library before playing this item.")
+        XCTAssertEqual(alert?.message, store.error, "A playback preparation error must be visible while a utility sheet is open.")
+        store.error = nil
+        await withCheckedContinuation { done in root.dismiss(animated: false) { done.resume() } }
+        window.isHidden = true
+        originalWindow?.makeKey()
+    }
+
     private func verifyPresentation(from style: UIModalPresentationStyle, duringTransition: Bool) async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let originalWindow = scene.windows.first(where: \.isKeyWindow)
