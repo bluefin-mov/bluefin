@@ -132,36 +132,36 @@ test('TV account activation waits for peer playback retirement before publishing
  assert(t.requests.every(command=>!('url'in command)&&!('token'in command)&&!('Authorization'in command)));
  t.blockStop(null);t.events.pagehide();await tick();
 });
-test('TV background retirement ends the displayed invitation without silently issuing on return',async()=>{
+test('TV backgrounding hides the displayed invitation and restores the same saved code on return',async()=>{
  const t=fixture();await tick();t.nodes.get('deviceConnect').onclick();await until(()=>t.issues===1&&!t.nodes.get('content').textContent.includes('Connecting…'));
- t.document.hidden=true;t.listeners.visibilitychange();assert.equal(t.nodes.get('content').querySelector('#bluefin-device-qr'),null);await until(()=>t.calls.some(x=>x.operation==='retire'));
- t.document.hidden=false;t.listeners.visibilitychange();await tick();assert.equal(t.issues,1);assert.equal(t.journal().invitation,null);
+ t.document.hidden=true;t.listeners.visibilitychange();assert.equal(t.nodes.get('content').querySelector('#bluefin-device-qr'),null);await tick();assert.equal(t.calls.some(x=>x.operation==='retire'),false);
+ t.document.hidden=false;t.listeners.visibilitychange();await tick();assert.equal(t.issues,1);assert.equal(t.journal().invitation.code,'MC1-CODE1');
  t.events.pagehide();await tick();assert(t.calls.some(x=>x.pageExit));assert.equal(t.requests.length,0);
 });
 
-test('actual TV navigation waits for late issue retirement and a newer Connect intent wins without reissue',async()=>{
+test('actual TV navigation preserves a late issue and a newer Connect screen restores the same code',async()=>{
  const t=fixture();await tick();let resolveIssue;const barrier=new Promise(resolve=>{resolveIssue=resolve;});
  t.blockIssue(barrier);
  t.nodes.get('deviceConnect').onclick();await until(()=>t.calls.some(x=>x.operation==='issue'));
  const leaving=t.context.testTV.show('home');await tick();
  assert.equal(t.nodes.get('content').querySelector('#bluefin-device-qr'),null);
  const reopened=t.context.testTV.show('connect');resolveIssue();await Promise.all([leaving,reopened]);
- assert.equal(t.context.testTV.view(),'connect');assert.equal(t.issues,1);assert.equal(t.journal().invitation,null);
- assert.equal(t.calls.filter(x=>x.operation==='retire').length,1);
- assert(t.nodes.get('content').querySelector('#bluefin-device-fin'));
+ assert.equal(t.context.testTV.view(),'connect');assert.equal(t.issues,1);assert.equal(t.journal().invitation.code,'MC1-CODE1');
+ assert.equal(t.calls.filter(x=>x.operation==='retire').length,0);
+ assert(t.nodes.get('content').querySelector('#bluefin-device-qr'));
  t.events.pagehide();await tick();
 });
-test('Home navigation retires the displayed code without stopping an explicitly playing peer resource',async()=>{
+test('Home navigation preserves the saved connection without stopping an explicitly playing peer resource',async()=>{
  const t=fixture();await tick();await t.context.testTV.playPeer('BFM1-fixture');
  await t.context.testTV.show('connect');await t.context.testTV.connect();
  const stopped=t.calls.filter(x=>x.peerStop).length;
  await t.context.testTV.show('home');
  assert.equal(t.calls.filter(x=>x.peerStop).length,stopped);assert.equal(t.context.testTV.view(),'home');
- assert(t.calls.some(x=>x.operation==='retire'));
+ assert.equal(t.calls.some(x=>x.operation==='retire'),false);
  t.events.pagehide();await tick();
 });
 
-test('signed-in Free TV keeps its public channel route while retiring a visible Connect invitation',async()=>{
+test('signed-in Free TV keeps its public route and saved Connect invitation',async()=>{
  const t=fixture();await tick();
  await t.context.testTV.connectAccount('MC1-LIBRARY-FIXTURE-CODE');
  t.nodes.get('deviceConnect').onclick();await until(()=>t.issues===1&&t.nodes.get('content').querySelector('#bluefin-device-qr'));
@@ -172,7 +172,7 @@ test('signed-in Free TV keeps its public channel route while retiring a visible 
  assert.equal(t.context.testTV.account(),t.owner.handle);
  assert.match(t.nodes.get('content').textContent,/Public channels play directly from the broadcaster/);
  assert.equal(t.requests.length,requested);
- assert.equal(t.calls.filter(x=>x.operation==='retire').length,1);
+ assert.equal(t.calls.filter(x=>x.operation==='retire').length,0);
  t.events.pagehide();await tick();
 });
 
@@ -197,4 +197,11 @@ test('TV sources use the shared account owner and keep the selected library sepa
  const selected=t.calls.find(call=>call.account?.op==='openLibrary').account;
  assert.deepEqual(JSON.parse(JSON.stringify(selected)),{op:'openLibrary',id:'d'.repeat(64)});
  assert(t.requests.some(request=>request.handle==='bluefin-mesh-v1:'+'b'.repeat(64)));
+});
+
+test('TV startup restores pending device work before selecting its remembered library',async()=>{
+ const t=fixture();await until(()=>t.calls.some(call=>call.account?.op==='resume'));
+ const restored=t.calls.findIndex(call=>call.operation==='status'),resumed=t.calls.findIndex(call=>call.account?.op==='resume');
+ assert(restored>=0&&restored<resumed);assert.equal(t.calls.some(call=>call.operation==='issue'),false);
+ assert.equal(t.context.testTV.view(),'home');
 });
