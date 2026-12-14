@@ -810,6 +810,52 @@ impl Bluefin {
             self.video = None;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_library_source(&mut self, ctx: &egui::Context, route: Option<String>) {
+        if !self.mesh_action_ready() {
+            return;
+        }
+        let receipt = self.playback.take().map(|service| {
+            let receipt = service.park();
+            self.retired.push(service);
+            receipt
+        });
+        self.cancel();
+        self.model.clear();
+        self.artwork.clear();
+        self.home = Home::default();
+        self.filters = SearchFilters::default();
+        self.facets = None;
+        self.search_results = SearchResults::default();
+        self.page = Page::default();
+        self.catalog_request = None;
+        self.previous_shelves.clear();
+        self.video = None;
+        self.video_session = None;
+        self.connected_device.retire();
+        self.device_links.cancel_audio();
+        self.public_audio.stop();
+        if let Some(public) = &self.public_playback {
+            public.send(PlaybackCommand::Stop);
+        }
+        self.launch_sign_in(ctx, async move {
+            if let Some(receipt) = receipt {
+                tokio::task::spawn_blocking(move || {
+                    receipt
+                        .recv_timeout(std::time::Duration::from_secs(60))
+                        .map_err(|_| {
+                            "Playback cleanup is still pending. Retry opening the library."
+                                .to_owned()
+                        })?
+                })
+                .await
+                .map_err(|_| "The playback cleanup worker stopped.".to_owned())??;
+            }
+            crate::desktop_library_links::open_source(route)
+                .await
+                .map(Outcome::Login)
+        });
+    }
     fn launch(&mut self, ctx: &egui::Context, future: impl Work) {
         self.launch_inner(ctx, future, false);
     }
@@ -2205,6 +2251,32 @@ impl eframe::App for Bluefin {
                         let status = crate::desktop_library_links::status();
                         if !status.message.is_empty() {
                             ui.small(status.message);
+                        }
+                        if !status.libraries.is_empty() {
+                            ui.menu_button("Libraries", |ui| {
+                                if ui
+                                    .add_enabled(
+                                        self.mesh_action_ready(),
+                                        egui::Button::new("Original library"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_library_source(ctx, None);
+                                    ui.close();
+                                }
+                                for (id, label) in status.libraries {
+                                    if ui
+                                        .add_enabled(
+                                            self.mesh_action_ready(),
+                                            egui::Button::new(label),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.open_library_source(ctx, Some(id));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     }
                     if connected && ui.button("Sign out").clicked() {

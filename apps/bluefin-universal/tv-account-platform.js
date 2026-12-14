@@ -116,3 +116,5 @@ export function meshRemembered(){return held;}
 export function meshAccountRevision(){current();return Number.isSafeInteger(revision)?revision:NaN;}
 export function clearEphemeralMeshVault(){revision++;}
 export function notifyMeshRetiring(handle){revision++;retireOutput(handle);}
+
+export function notifyLibraryProgress(message){if(typeof message!=="string"||message.length>240)return;globalThis.dispatchEvent?.(new CustomEvent("bluefin-library-progress",{detail:{message}}));}

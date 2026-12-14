@@ -25,6 +25,7 @@ let youtubePlayback=null,youtubeApiPromise=null,youtubeGeneration=0;
 const publicYouTube=window.BluefinPublicYouTube?.create({engine:()=>runtime().engine(),origin:()=>youtubePageOrigin()});
 const deviceLinks=window.BluefinDeviceLinks?.create({engine:()=>runtime().engine(),changed:()=>{if(!pageRetired&&state.sheet==='devices')render();},logo:connectLogo,playPeer:playPeerAudio,stopPeer:stopPeerAudio,beforeForgetPeer:async issuer=>{if(state.player?.mode==='peer'&&state.player.peerIssuer===issuer)await stopPlayback();},account:()=>{state.sheet='invite';state.error='';render();}});
 let connectedDeviceLinks=null,connectedDeviceOwner=null;
+let linkedLibraries=[];
 function retireConnectedDevice(){const owner=connectedDeviceLinks;connectedDeviceLinks=null;connectedDeviceOwner=null;owner?.destroy();}
 async function openConnectedDevice(){
  assertLive();
@@ -182,6 +183,9 @@ function librariesSourcesView(){
  form.append(kind,urlWrap,nameWrap,submit,node('p','Use a public HTTPS feed. Bluefin reads supported public catalogs without account credentials. Add authenticated media servers below.','secondary'));
  form.onsubmit=event=>{event.preventDefault();const input={kind:kind.value||'catalog',url:url.value.trim(),title:name.value.trim()},ownerRoute=state.route,ownerEpoch=state.epoch,ownerSession=state.session;freeTask(async()=>{if(input.kind==='youtube'){let identity;try{identity=await publicYouTube.prepareSource(input.url);}catch(_){identity=await publicYouTube.prepare(input.url);}input.url=identity.watchUrl;}if(pageRetired||state.route!==ownerRoute||state.epoch!==ownerEpoch||state.session!==ownerSession)throw aborted();const source=await freeLibraries.addSource(input);if(freeLibraries.sourceEnabled(source.id)&&!['website','youtube'].includes(freeLibraries.descriptor(source.id)?.kind))await openFreeSource(source.id);});};custom.append(form);main.append(custom);
  const own=group('Your servers and services');
+ for(const source of linkedLibraries){
+  own.append(action(source.current?'Open '+source.label:source.label,()=>openLinkedLibrary(source.id),'','library'));
+ }
  if(state.session)own.append(node('p',state.server||state.session.name||'Connected Bluefin server','secondary'),action('Manage server connection',()=>{state.sheet='connections';render();},'','qr'));
  else own.append(action('Connect a media server',openAccountConnection,'','library'));
  own.append(action('Connect with Bluefin',()=>{state.sheet='invite';state.error='';render();},'','qr'),action('Music services',openMusicServices,'','music'),action('On this device',openLocalMusic,'','download'));main.append(own);
@@ -776,7 +780,9 @@ function action(label,task,cls='',symbol){
 }
 function field(label,type,value='',name=''){const wrap=node('div'),id='bf-'+name,lab=node('label',label),input=node('input');lab.htmlFor=id;input.id=id;input.name=name;input.type=type;input.value=value;input.autocomplete=type==='password'?'current-password':'off';wrap.append(lab,input);return [wrap,input];}
 function group(title){const g=node('section',undefined,'group');if(title)g.append(node('h2',title));return g;}
-function status(){const e=node('p',state.error||state.notice,'page-status'+(state.error?' error':''));e.setAttribute('role',state.error?'alert':'status');return e;}
+let libraryProgress="";
+window.addEventListener("bluefin-library-progress",event=>{const message=event.detail?.message;if(pageRetired||typeof message!=="string"||message.length>240)return;libraryProgress=message;render();});
+function status(){const e=node('p',state.error||state.notice||libraryProgress,'page-status'+(state.error?' error':''));e.setAttribute('role',state.error?'alert':'status');return e;}
 function hostedBase(){const u=new URL(location.href);u.search='';u.hash='';const match=u.pathname.match(/^(.*)\/web\/(?:bluefin\/)?(?:index\.html)?$/);u.pathname=match?(match[1]||'')+'/':'/';return u.href;}
 function validateBase(raw){const url=new URL(raw.includes('://')?raw:'https://'+raw);if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||url.origin!==location.origin)throw Error('Open that server’s trusted HTTPS Bluefin page to sign in. This page connects to '+location.host+'.');if(!url.pathname.endsWith('/'))url.pathname+='/';return url.href;}
 function uuid(value){return typeof value==='string'&&/^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.test(value)&&!/^0{32}$/.test(value.replaceAll('-',''));}
@@ -872,6 +878,7 @@ async function meshProgress(serialized,epoch,view,engine){
    return;
   }
   state.base=value.origin;state.notice='';await accept({handle:value.handle,user:id(value.user),name:'Your account'},'mesh',epoch);
+  refreshLinkedLibraries().catch(()=>{});
  }else{
   assertLive(epoch);if(view!==state.pairingView)throw Error('The connection screen was closed.');
   if(value.kind==='pairing'){meshBeginStarted=true;state.pairing=value;state.code='';}
@@ -887,10 +894,40 @@ async function meshProgress(serialized,epoch,view,engine){
   else throw Error('The connection response is invalid. Resume the saved request.');
  }
 }
+async function refreshLinkedLibraries(){
+ const epoch=state.epoch;
+ const engine=await runtime().engine();
+ if(typeof engine.webLinkedLibraries!=='function')return;
+ const value=JSON.parse(await engine.webLinkedLibraries());
+ if(pageRetired||epoch!==state.epoch)return;
+ if(!value||!Array.isArray(value.libraries)||value.libraries.length>33||
+    value.libraries.some(source=>!source||!(/^[a-f0-9]{64}$/).test(source.id)||typeof source.label!=='string'||
+      !source.label.trim()||source.label.length>160||typeof source.current!=='boolean')||
+    new Set(value.libraries.map(source=>source.id)).size!==value.libraries.length)
+  throw Error('The saved library list could not be verified.');
+ linkedLibraries=value.libraries;
+ if(state.route.kind==='free_sources')render();
+}
+async function openLinkedLibrary(sourceId){
+ const epoch=state.epoch,old=state.session;
+ if(!linkedLibraries.some(source=>source.id===sourceId))throw Error('This saved library is no longer available.');
+ await stopPlayback();assertLive(epoch,old);
+ const engine=await runtime().engine();
+ if(typeof engine.webLinkedLibraryOpen!=='function')throw Error('Reload Bluefin to open your saved libraries.');
+ const value=JSON.parse(await engine.webLinkedLibraryOpen(sourceId));assertLive(epoch,old);
+ if(value.kind!=='connected'||!/^bluefin-mesh-v1:[a-f0-9]{64}$/.test(value.handle||'')||!uuid(value.user))
+  throw Error('The library connection could not be verified.');
+ state.base=value.origin;
+ await accept({handle:value.handle,user:id(value.user),name:linkedLibraries.find(source=>source.id===sourceId)?.label||'Your library'},'mesh',epoch);
+ if(old?.handle&&old.handle!==value.handle)await engine.webMeshSuspend?.(old.handle);
+ await refreshLinkedLibraries();
+}
 // Library enrollment belongs to the application lifecycle, including when the
 // original Connect sheet closed. Recover the protected Rust result before UI use.
 window.addEventListener('bluefin-library-linked',event=>{
- if(pageRetired||state.session||meshAuthentication)return;
+ if(pageRetired)return;
+ refreshLinkedLibraries().catch(()=>{});
+ if(state.session||meshAuthentication)return;
  const epoch=state.epoch,view=state.pairingView;
  Promise.resolve().then(async()=>{
   const engine=await runtime().engine();

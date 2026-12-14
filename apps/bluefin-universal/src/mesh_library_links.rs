@@ -29,6 +29,8 @@ extern "C" {
     ) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name=notifyLibraryLinked)]
     fn notify_linked();
+    #[wasm_bindgen(js_name=notifyLibraryProgress)]
+    fn notify_progress(message: &str);
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -42,6 +44,10 @@ struct Receiver {
     state: DeviceAccessStatus,
     session: Option<Descriptor>,
     adopted: bool,
+    #[serde(default)]
+    revoke_request_id: Option<[u8; 32]>,
+    #[serde(default)]
+    removing: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -52,6 +58,8 @@ struct Approval {
     approved: bool,
     #[serde(default)]
     handoff_operation: Option<String>,
+    #[serde(default)]
+    withdrawn: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -108,6 +116,8 @@ struct Journal {
     provisional: Option<Provisional>,
     #[serde(default)]
     available: Vec<Available>,
+    #[serde(default)]
+    selected_route: Option<String>,
 }
 
 struct Store {
@@ -168,6 +178,9 @@ impl Store {
         }
         for receiver in &self.journal.receivers {
             receiver.route.validate().map_err(|_| failure())?;
+            if receiver.revoke_request_id == Some([0; 32]) {
+                return Err(failure());
+            }
             if receiver.request_id == [0; 32]
                 || !valid_id(&receiver.recipient_fingerprint)
                 || receiver.registration_id == Some([0; 32])
@@ -281,6 +294,8 @@ thread_local! {
     static RUNNING: Cell<bool> = const {Cell::new(false)};
     static GENERATION: Cell<u64> = const {Cell::new(0)};
     static NEXT_PEER: Cell<usize> = const {Cell::new(0)};
+    static LAST_PROGRESS:RefCell<String>=RefCell::new(String::new());
+    static ACCOUNT_SUSPENDED:Cell<bool>=const {Cell::new(false)};
     static OFFER_CODE: RefCell<Option<([u8;32],String)>> = const {RefCell::new(None)};
 }
 fn generation() -> u64 {
@@ -340,12 +355,70 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
     if !RUNNING.with(|running| running.replace(true)) {
         wasm_bindgen_futures::spawn_local(async {
             while ensure_page().is_ok() && PROFILE.with(|value| value.borrow().is_some()) {
-                let _ = tick().await;
+                let result = tick().await;
+                let message = if result.is_err() {
+                    "Connection recovery will retry automatically."
+                } else {
+                    match Store::load().await {
+                        Err(_) => "Waiting for protected connection storage. Recovery will retry.",
+                        Ok(store) => {
+                            if store
+                                .journal
+                                .receivers
+                                .iter()
+                                .any(|receiver| receiver.removing)
+                            {
+                                "Removing library access. Confirmation will retry automatically."
+                            } else if store.journal.handoffs.pending()
+                                || store
+                                    .journal
+                                    .approvals
+                                    .iter()
+                                    .any(|approval| !approval.approved && !approval.withdrawn)
+                                || store.journal.receivers.iter().any(|receiver| {
+                                    receiver.state == DeviceAccessStatus::Pending
+                                        || (receiver.state == DeviceAccessStatus::Approved
+                                            && !receiver.adopted)
+                                })
+                            {
+                                "Library access is saved. Waiting for authorization or the library to reconnect."
+                            } else if store.journal.receivers.iter().any(|receiver| {
+                                receiver.adopted && receiver.state == DeviceAccessStatus::Approved
+                            }) {
+                                "Library ready."
+                            } else if store
+                                .journal
+                                .receivers
+                                .iter()
+                                .any(|receiver| receiver.state == DeviceAccessStatus::Denied)
+                            {
+                                "Library access was removed."
+                            } else {
+                                ""
+                            }
+                        }
+                    }
+                };
+                LAST_PROGRESS.with(|previous| {
+                    if previous.borrow().as_str() != message {
+                        *previous.borrow_mut() = message.into();
+                        notify_progress(message);
+                    }
+                });
+
                 n0_future::time::sleep(Duration::from_secs(2)).await;
             }
             RUNNING.with(|value| value.set(false));
         });
     }
+}
+pub(crate) fn suspend_account() {
+    ACCOUNT_SUSPENDED.with(|value| value.set(true));
+    account_changed();
+}
+pub(crate) fn resume_account() {
+    ACCOUNT_SUSPENDED.with(|value| value.set(false));
+    account_changed();
 }
 pub(crate) fn account_changed() {
     GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
@@ -381,6 +454,12 @@ async fn mailbox(
     Ok(response.body)
 }
 async fn issuer(stamp: u64) -> Result<Option<(String, LibraryRoute)>> {
+    if let Some(selected) = Store::load().await?.journal.selected_route {
+        if let Some((session, route)) = restore_source(&selected, false).await? {
+            current(stamp)?;
+            return Ok(Some((session.token, route)));
+        }
+    }
     let vault = Vault::load().await?;
     let Some(saved) = vault.saved else {
         return Ok(None);
@@ -425,9 +504,20 @@ async fn ensure_storage(remember: bool) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) async fn capture(profile: &Profile, operation: [u8; 16], remember: bool) -> Result<()> {
-    let stamp = generation();
-    let account_generation = PAIRING_GENERATION.with(Cell::get);
+pub(crate) fn consent_epoch() -> (u64, u64) {
+    (generation(), PAIRING_GENERATION.with(Cell::get))
+}
+pub(crate) async fn capture(
+    profile: &Profile,
+    operation: [u8; 16],
+    remember: bool,
+    epoch: (u64, u64),
+) -> Result<()> {
+    let (stamp, account_generation) = epoch;
+    current(stamp)?;
+    if account_generation != PAIRING_GENERATION.with(Cell::get) {
+        return Err("The account changed before consent was saved.".into());
+    }
     ensure_storage(remember).await?;
     let account = issuer(stamp).await?;
     current(stamp)?;
@@ -447,6 +537,10 @@ pub(crate) async fn capture(profile: &Profile, operation: [u8; 16], remember: bo
         })
         .transpose()?;
     let mut store = Store::load().await?;
+    current(stamp)?;
+    if account_generation != PAIRING_GENERATION.with(Cell::get) {
+        return Err("The account changed before consent was saved.".into());
+    }
     store.journal.handoffs.capture(
         crate::library_handoff::operation(operation),
         installation,
@@ -521,7 +615,7 @@ async fn tick() -> Result<()> {
     let owner = PROFILE
         .with(|value| value.borrow().clone())
         .ok_or("No linked device owner.")?;
-    if owner.suspended || owner.profile.mesh_paused {
+    if owner.suspended || owner.profile.mesh_paused || ACCOUNT_SUSPENDED.with(Cell::get) {
         return Ok(());
     }
     let stamp = generation();
@@ -536,6 +630,14 @@ async fn tick() -> Result<()> {
     let mut store = Store::load().await?;
     let profile = library_profile(&owner, &store);
     let installation = pairing.listener_endpoint_id().map_err(|_| failure())?;
+    if store
+        .journal
+        .handoffs
+        .reconcile_peers(installation, &profile.peers)
+    {
+        current(stamp)?;
+        store.save().await?;
+    }
     let scope = issuer
         .as_ref()
         .and_then(|(handle, _)| handle.strip_prefix(HANDLE_PREFIX));
@@ -640,12 +742,49 @@ async fn tick() -> Result<()> {
                 issuer_session_id: session_id.to_owned(),
                 approved: false,
                 handoff_operation: Some(handoff_operation),
+                withdrawn: false,
             });
             store.save().await?;
         }
         for i in 0..store.journal.approvals.len() {
             let approval = store.journal.approvals[i].clone();
-            if approval.issuer_session_id != session_id
+            let removed = !profile.peers.contains(&approval.notice.peer)
+                || approval
+                    .handoff_operation
+                    .as_ref()
+                    .is_some_and(|operation| {
+                        store.journal.handoffs.cancelled(operation, installation)
+                    });
+            if removed
+                && !approval.withdrawn
+                && approval.issuer_session_id == session_id
+                && approval.notice.route.route_id == route.route_id
+            {
+                current(stamp)?;
+                let receipt=request(&restored_session(handle)?.base,handle,"POST","Bluefin/Accounts/Mesh/DeviceAccess/Withdraw",&[],
+                    Some(json!({"registrationId":approval.notice.registration_id,"requestId":hex(&approval.request_id),
+                        "recipientFingerprint":approval.notice.recipient_fingerprint}))).await?;
+                current(stamp)?;
+                crate::library_handoff::validate_receipt(
+                    &receipt,
+                    "removed",
+                    &approval.notice.registration_id,
+                    &approval.notice.recipient_fingerprint,
+                )?;
+                store.journal.approvals[i].withdrawn = true;
+                store.save().await?;
+            }
+        }
+        for i in 0..store.journal.approvals.len() {
+            let approval = store.journal.approvals[i].clone();
+            if approval.withdrawn
+                || approval
+                    .handoff_operation
+                    .as_ref()
+                    .is_some_and(|operation| {
+                        store.journal.handoffs.cancelled(operation, installation)
+                    })
+                || approval.issuer_session_id != session_id
                 || approval.notice.route.route_id != route.route_id
                 || !profile.peers.contains(&approval.notice.peer)
             {
@@ -653,9 +792,16 @@ async fn tick() -> Result<()> {
             }
             current(stamp)?;
             if !approval.approved {
-                request(&restored_session(handle)?.base,handle,"POST","Bluefin/Accounts/Mesh/DeviceAccess/Approve",&[],Some(json!({
+                let receipt=request(&restored_session(handle)?.base,handle,"POST","Bluefin/Accounts/Mesh/DeviceAccess/Approve",&[],Some(json!({
                     "registrationId":approval.notice.registration_id,"requestId":hex(&approval.request_id),
                     "recipientFingerprint":approval.notice.recipient_fingerprint}))).await?;
+                current(stamp)?;
+                crate::library_handoff::validate_receipt(
+                    &receipt,
+                    "approved",
+                    &approval.notice.registration_id,
+                    &approval.notice.recipient_fingerprint,
+                )?;
                 store.journal.approvals[i].approved = true;
                 if let Some(operation) = &approval.handoff_operation {
                     store.journal.handoffs.complete(
@@ -674,6 +820,38 @@ async fn tick() -> Result<()> {
     // Direct NAS recovery precedes all possibly unavailable paired-device dials.
     for i in 0..store.journal.receivers.len() {
         let mut receiver = store.journal.receivers[i].clone();
+        if receiver.removing {
+            if let Some(descriptor) = receiver.session.clone() {
+                if receiver.revoke_request_id.is_none() {
+                    receiver.revoke_request_id = Some(random()?);
+                    store.journal.receivers[i] = receiver.clone();
+                    store.save().await?;
+                }
+                let saved = Saved {
+                    version: 1,
+                    seed,
+                    state: Phase::Connected {
+                        descriptor: descriptor.clone(),
+                        logout_id: receiver.revoke_request_id,
+                    },
+                    approval_return: None,
+                };
+                revoke_identity(
+                    &saved,
+                    &descriptor,
+                    &receiver.revoke_request_id.ok_or_else(failure)?,
+                )
+                .await?;
+                current(stamp)?;
+            }
+            receiver.state = DeviceAccessStatus::Denied;
+            receiver.session = None;
+            receiver.adopted = false;
+            receiver.removing = false;
+            store.journal.receivers[i] = receiver;
+            store.save().await?;
+            continue;
+        }
         if receiver.adopted
             || !profile.peers.contains(&receiver.peer)
             || receiver.recipient_fingerprint != recipient_fingerprint
@@ -752,6 +930,7 @@ async fn tick() -> Result<()> {
             }
             if state == DeviceAccessStatus::Expired {
                 receiver.request_id = random()?;
+                receiver.revoke_request_id = Some(random()?);
                 receiver.registration_id = None;
                 receiver.short_code = None;
                 receiver.state = DeviceAccessStatus::Pending;
@@ -773,15 +952,6 @@ async fn tick() -> Result<()> {
                 continue;
             };
             let mut vault = Vault::load().await?;
-            // Preserve another explicitly selected account or pending ceremony.
-            if let Some(saved) = &vault.saved {
-                if matches!(&saved.state,Phase::Connected {descriptor:saved,..} if saved.id==descriptor.id)
-                {
-                    store.journal.receivers[i].adopted = true;
-                    store.save().await?;
-                }
-                continue;
-            }
             let saved = Saved {
                 version: 1,
                 seed,
@@ -791,10 +961,17 @@ async fn tick() -> Result<()> {
                 },
                 approval_return: None,
             };
-            vault.saved = Some(saved.clone());
-            vault.save().await?;
+            if vault.saved.is_none() {
+                vault.saved = Some(saved.clone());
+                vault.save().await?;
+            }
             current(stamp)?;
-            let session = install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?;
+            let handle = format!("{HANDLE_PREFIX}{}", descriptor.id);
+            let session = if let Ok(session) = restored_session(&handle) {
+                session
+            } else {
+                install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
+            };
             request(
                 &session.base,
                 &session.token,
@@ -900,6 +1077,8 @@ async fn tick() -> Result<()> {
                 state: DeviceAccessStatus::Pending,
                 session: None,
                 adopted: false,
+                revoke_request_id: Some(random()?),
+                removing: false,
             });
             store.save().await?;
         }
@@ -981,7 +1160,11 @@ async fn directory() -> Result<Option<mesh_connect::connect_directory::ConnectDi
             .validate()
             .map_err(|_| "Invalid configured Connect directory.")?;
     }
-    Ok(policy.directory)
+    if policy.directory.is_some() {
+        return Ok(policy.directory);
+    }
+    mesh_connect::connect_directory::ConnectDirectory::compiled()
+        .map_err(|_| "Invalid compiled Connect directory.".into())
 }
 async fn publish_offer(
     store: &mut Store,
@@ -1199,4 +1382,236 @@ pub(crate) async fn pending_lookup_claim(profile: &Profile) -> Result<Option<Str
         return Ok(None);
     }
     Ok(lookup.code.clone())
+}
+
+pub(super) async fn owns_session(session: &Connected) -> Result<bool> {
+    let store = Store::load().await?;
+    let fingerprint = hex(&Sha256::digest(
+        DeviceIdentity::from_seed(session.saved.seed)
+            .map_err(|_| failure())?
+            .public_key(),
+    ));
+    Ok(store.journal.receivers.iter().any(|receiver| {
+        !receiver.removing
+            && receiver.state == DeviceAccessStatus::Approved
+            && receiver.recipient_fingerprint == fingerprint
+            && receiver.session.as_ref().is_some_and(|saved| {
+                saved.id == session.descriptor.id
+                    && saved.server == session.descriptor.server
+                    && saved.user_id == session.descriptor.user_id
+                    && saved.api_origin == session.descriptor.api_origin
+            })
+    }))
+}
+async fn restore_source(route_id: &str, verify: bool) -> Result<Option<(Session, LibraryRoute)>> {
+    let store = Store::load().await?;
+    let Some(receiver) = store.journal.receivers.iter().find(|receiver| {
+        receiver.route.route_id == route_id
+            && receiver.adopted
+            && !receiver.removing
+            && receiver.state == DeviceAccessStatus::Approved
+    }) else {
+        return Ok(None);
+    };
+    let descriptor = receiver.session.clone().ok_or_else(failure)?;
+    validate_descriptor(&descriptor)?;
+    let seed = installation_identity().await?;
+    let fingerprint = hex(&Sha256::digest(
+        DeviceIdentity::from_seed(seed)
+            .map_err(|_| failure())?
+            .public_key(),
+    ));
+    if receiver.recipient_fingerprint != fingerprint {
+        return Err(failure());
+    }
+    let handle = format!("{HANDLE_PREFIX}{}", descriptor.id);
+    let session = if let Ok(session) = restored_session(&handle) {
+        session
+    } else {
+        let saved = Saved {
+            version: 1,
+            seed,
+            state: Phase::Connected {
+                descriptor: descriptor.clone(),
+                logout_id: None,
+            },
+            approval_return: None,
+        };
+        install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
+    };
+    if verify {
+        request(
+            &session.base,
+            &session.token,
+            "GET",
+            &format!("Users/{}/Views", session.user),
+            &[],
+            None,
+        )
+        .await?;
+    }
+    Ok(Some((session, receiver.route.clone())))
+}
+pub(crate) async fn sources() -> Result<Value> {
+    let store = Store::load().await?;
+    let mut entries = vec![];
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(Saved {
+        state: Phase::Connected {
+            descriptor,
+            logout_id: None,
+        },
+        ..
+    }) = Vault::load().await?.saved
+    {
+        let route = LibraryRoute::new(
+            descriptor.server,
+            descriptor.user_id,
+            "Original library".into(),
+        )
+        .map_err(|_| failure())?;
+        ids.insert(route.route_id.clone());
+        entries.push(json!({"id":route.route_id,"label":"Original library",
+            "current":store.journal.selected_route.is_none() || store.journal.selected_route.as_ref()==Some(&route.route_id)}));
+    }
+    for receiver in &store.journal.receivers {
+        if receiver.adopted
+            && !receiver.removing
+            && receiver.state == DeviceAccessStatus::Approved
+            && receiver
+                .session
+                .as_ref()
+                .is_some_and(|session| validate_descriptor(session).is_ok())
+            && ids.insert(receiver.route.route_id.clone())
+        {
+            entries.push(json!({"id":receiver.route.route_id,"label":format!("{} {}",receiver.route.label,entries.len()+1),
+                "current":store.journal.selected_route.as_ref()==Some(&receiver.route.route_id)}));
+        }
+    }
+    Ok(json!({"libraries":entries}))
+}
+pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
+    if !valid_id(route_id) {
+        return Err("Invalid saved library source.".into());
+    }
+    let stamp = generation();
+    if let Some((session, _)) = restore_source(route_id, true).await? {
+        current(stamp)?;
+        let mut store = Store::load().await?;
+        store.journal.selected_route = Some(route_id.to_owned());
+        store.save().await?;
+        account_changed();
+        return Ok(session);
+    }
+    let vault = Vault::load().await?;
+    let Some(saved) = vault.saved else {
+        return Err("This library source is no longer available.".into());
+    };
+    let Phase::Connected {
+        descriptor,
+        logout_id: None,
+    } = &saved.state
+    else {
+        return Err("Resume the saved library connection first.".into());
+    };
+    let route = LibraryRoute::new(
+        descriptor.server.clone(),
+        descriptor.user_id.clone(),
+        "Library".into(),
+    )
+    .map_err(|_| failure())?;
+    if route.route_id != route_id {
+        return Err("This library source is no longer available.".into());
+    }
+    let descriptor = descriptor.clone();
+    let handle = format!("{HANDLE_PREFIX}{}", descriptor.id);
+    let session = if let Ok(session) = restored_session(&handle) {
+        session
+    } else {
+        install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
+    };
+    request(
+        &session.base,
+        &session.token,
+        "GET",
+        &format!("Users/{}/Views", session.user),
+        &[],
+        None,
+    )
+    .await?;
+    current(stamp)?;
+    let mut store = Store::load().await?;
+    store.journal.selected_route = None;
+    store.save().await?;
+    account_changed();
+    Ok(session)
+}
+pub(super) async fn remove_source(session: &Connected) -> Result<bool> {
+    let mut store = Store::load().await?;
+    let Some(at) = store.journal.receivers.iter().position(|receiver| {
+        receiver.session.as_ref().is_some_and(|saved| {
+            saved.id == session.descriptor.id
+                && saved.server == session.descriptor.server
+                && saved.user_id == session.descriptor.user_id
+        })
+    }) else {
+        return Ok(false);
+    };
+    if store.journal.receivers[at].revoke_request_id.is_none() {
+        store.journal.receivers[at].revoke_request_id = Some(random()?);
+    }
+    store.journal.receivers[at].removing = true;
+    let request = store.journal.receivers[at]
+        .revoke_request_id
+        .ok_or_else(failure)?;
+    if store.journal.selected_route.as_ref() == Some(&store.journal.receivers[at].route.route_id) {
+        store.journal.selected_route = None;
+    }
+    store.save().await?;
+    revoke_identity(&session.saved, &session.descriptor, &request).await?;
+    // Reload after network I/O so an unrelated concurrently saved operation is preserved.
+    let mut store = Store::load().await?;
+    let receiver = store
+        .journal
+        .receivers
+        .iter_mut()
+        .find(|receiver| {
+            receiver
+                .session
+                .as_ref()
+                .is_some_and(|saved| saved.id == session.descriptor.id)
+        })
+        .ok_or_else(failure)?;
+    receiver.session = None;
+    receiver.adopted = false;
+    receiver.removing = false;
+    receiver.state = DeviceAccessStatus::Denied;
+    store.save().await?;
+    notify_linked();
+    Ok(true)
+}
+
+pub(super) async fn record_revoked(descriptor: &Descriptor) -> Result<()> {
+    let mut store = Store::load().await?;
+    let mut changed = false;
+    for receiver in &mut store.journal.receivers {
+        if receiver.session.as_ref().is_some_and(|saved| {
+            saved.id == descriptor.id
+                && saved.server == descriptor.server
+                && saved.user_id == descriptor.user_id
+        }) {
+            if store.journal.selected_route.as_ref() == Some(&receiver.route.route_id) {
+                store.journal.selected_route = None;
+            }
+            receiver.state = DeviceAccessStatus::Denied;
+            receiver.session = None;
+            receiver.adopted = false;
+            receiver.removing = false;
+            changed = true;
+        }
+    }
+    if changed {
+        store.save().await?;
+    }
+    Ok(())
 }

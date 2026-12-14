@@ -121,10 +121,7 @@ fn fixture(registered: bool) -> (Memory, Fake, Context) {
 fn desktop_library_resume_resolves_and_adopts_before_contacting_sleeping_authorizer() {
     let (mut store, mut port, context) = fixture(true);
     let result = advance(&mut store, &mut port, &context).unwrap();
-    assert_eq!(
-        result.message,
-        "Library access is saved. Connecting to your library."
-    );
+    assert_eq!(result.message, "Library ready.");
     let events = port.events.lock().unwrap();
     assert!(
         events
@@ -192,11 +189,13 @@ fn desktop_manual_library_approval_is_durable_and_keeps_the_original_account_sco
             assert_eq!(operation, "meshDeviceAccessApprove");
             assert_eq!(scope, Some(self.scope.as_str()));
             self.events.lock().unwrap().push("approve".into());
-            self.requests.push(input);
+            self.requests.push(input.clone());
             if self.lose_reply {
                 Err("reply lost after approval".into())
             } else {
-                Ok(json!({"state":"approved"}))
+                Ok(
+                    json!({"state":"approved","registrationId":input["registrationId"],"recipientFingerprint":input["recipientFingerprint"]}),
+                )
             }
         }
         fn adopt(&mut self, _: &Value, _: &str) -> Result<bool> {
@@ -317,6 +316,7 @@ impl Port for Scoped {
     fn call(&mut self, operation: &str, input: Value, scope: Option<&str>) -> Result<Value> {
         self.events.lock().unwrap().push(operation.into());
         match operation {
+            "meshLibraryLinkStop" => Ok(json!({})),
             "meshLibraryLinkListen" => {
                 if self.scope == "replacement" {
                     assert_eq!(input["offers"], json!([]));
@@ -328,7 +328,15 @@ impl Port for Scoped {
             ),
             "meshDeviceAccessApprove" => {
                 assert_eq!(scope, Some("original"));
-                Ok(json!({"state":"approved"}))
+                Ok(
+                    json!({"state":"approved","registrationId":input["registrationId"],"recipientFingerprint":input["recipientFingerprint"]}),
+                )
+            }
+            "meshDeviceAccessWithdraw" => {
+                assert_eq!(scope, Some("original"));
+                Ok(
+                    json!({"state":"removed","registrationId":input["registrationId"],"recipientFingerprint":input["recipientFingerprint"]}),
+                )
             }
             "meshLibraryLinkAcknowledge" => Ok(json!({})),
             "meshLibraryVerify" if self.fail_verification => Err("offline".into()),
@@ -349,7 +357,7 @@ impl Port for Scoped {
 }
 #[test]
 fn desktop_library_late_notice_uses_original_persisted_consent_and_commits_before_acknowledging() {
-    let (mut store, _, context) = fixture(true);
+    let (mut store, _, mut context) = fixture(true);
     let route = saved(&store).unwrap().receivers[0].route.clone();
     store.value = serde_json::to_value(Journal::default()).unwrap();
     let operation = crate::library_handoff::operation([31; 16]);
@@ -418,6 +426,26 @@ fn desktop_library_late_notice_uses_original_persisted_consent_and_commits_befor
         "commit",
         "durable approval and original consent precede final library acknowledgement"
     );
+    drop(events);
+    let peer = context.peers[0];
+    context.peers.clear();
+    context.routes.clear();
+    port.scope = "replacement".into();
+    advance(&mut store, &mut port, &context).unwrap();
+    assert!(
+        !saved(&store).unwrap().approvals[0].withdrawn,
+        "another account cannot withdraw original authority"
+    );
+    port.scope = "original".into();
+    advance(&mut store, &mut port, &context).unwrap();
+    assert!(saved(&store).unwrap().approvals[0].withdrawn);
+    assert!(
+        saved(&store)
+            .unwrap()
+            .handoffs
+            .ready(&operation, installation, peer)
+            .is_err()
+    );
 }
 #[test]
 fn desktop_library_existing_account_verifies_before_signed_availability_and_never_enrolls_twice() {
@@ -464,4 +492,63 @@ fn desktop_library_existing_account_verifies_before_signed_availability_and_neve
         .unwrap();
     assert_eq!(events[verified + 1], "commit");
     assert_eq!(events[verified + 2], "meshLibraryLinkExchange");
+}
+
+#[test]
+fn desktop_library_secondary_removal_is_committed_before_revoke_and_resumes_exact_request() {
+    struct Removing {
+        requests: Vec<Value>,
+        fail: bool,
+    }
+    impl Port for Removing {
+        fn installation(&mut self) -> Result<String> {
+            Ok("12".repeat(32))
+        }
+        fn current_account(&mut self) -> Result<Option<Account>> {
+            Ok(None)
+        }
+        fn call(&mut self, operation: &str, input: Value, _: Option<&str>) -> Result<Value> {
+            assert_eq!(operation, "meshRevoke");
+            self.requests.push(input);
+            if self.fail {
+                Err("reply lost".into())
+            } else {
+                Ok(json!({"kind":"revoked"}))
+            }
+        }
+        fn adopt(&mut self, _: &Value, _: &str) -> Result<bool> {
+            panic!("removed access never adopts")
+        }
+    }
+    let (mut store, _, _) = fixture(true);
+    let mut journal = saved(&store).unwrap();
+    let route = journal.receivers[0].route.clone();
+    journal.receivers[0].session = Some(json!({"sessionId":"34".repeat(32)}));
+    journal.receivers[0].state = ReceiveState::Connected;
+    commit(&mut store, &journal).unwrap();
+    local(
+        &mut store,
+        LocalAction::RemoveSession {
+            session_id: "34".repeat(32),
+            server: route.server_address,
+            user: route.user_id,
+            retired: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(store.value["receivers"][0]["state"], "removing");
+    let mut port = Removing {
+        requests: vec![],
+        fail: true,
+    };
+    let mut journal = saved(&store).unwrap();
+    assert!(finish_removals(&mut store, &mut port, &mut journal).is_err());
+    assert_eq!(store.value["receivers"][0]["state"], "removing");
+    port.fail = false;
+    let mut reopened = saved(&store).unwrap();
+    finish_removals(&mut store, &mut port, &mut reopened).unwrap();
+    assert_eq!(port.requests.len(), 2);
+    assert_eq!(port.requests[0], port.requests[1]);
+    assert_eq!(store.value["receivers"][0]["state"], "denied");
+    assert!(store.value["receivers"][0]["session"].is_null());
 }

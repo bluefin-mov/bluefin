@@ -34,9 +34,12 @@ pub enum Command {
     Stop,
     /// Per-command receipt; a previous cleanup flag cannot acknowledge this stop.
     StopReceipt(mpsc::Sender<Result<()>>),
+    /// Retire this player owner while retaining its separately saved library grant.
+    ParkReceipt(mpsc::Sender<Result<()>>),
     Logout,
 }
 pub struct Service {
+    parked: std::sync::atomic::AtomicBool,
     tx: mpsc::Sender<Command>,
     pub status: Arc<Mutex<Status>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -91,6 +94,7 @@ impl Service {
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(task);
         Self {
+            parked: std::sync::atomic::AtomicBool::new(false),
             tx,
             status,
             #[cfg(not(target_arch = "wasm32"))]
@@ -100,9 +104,17 @@ impl Service {
         }
     }
     pub fn send(&self, command: Command) {
+        if matches!(&command, Command::ParkReceipt(_)) {
+            self.parked
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         if matches!(
             &command,
-            Command::Play(..) | Command::Stop | Command::StopReceipt(_) | Command::Logout
+            Command::Play(..)
+                | Command::Stop
+                | Command::StopReceipt(_)
+                | Command::ParkReceipt(_)
+                | Command::Logout
         ) {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -123,13 +135,18 @@ impl Service {
         }
         let _ = self.tx.send(command);
     }
+    pub fn park(&self) -> mpsc::Receiver<Result<()>> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::ParkReceipt(tx));
+        rx
+    }
     pub fn snapshot(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
 }
 impl Drop for Service {
     fn drop(&mut self) {
-        if !self.snapshot().finished {
+        if !self.snapshot().finished && !self.parked.load(std::sync::atomic::Ordering::Acquire) {
             self.send(Command::Logout);
         }
     }
@@ -323,6 +340,7 @@ async fn run(
     let mut active: Option<Active> = None;
     let mut queued = None;
     let mut logout = revoke_only;
+    let mut park = false;
     let mut receipts: Vec<mpsc::Sender<Result<()>>> = Vec::new();
     let mut cleanup_result: Result<()> = Ok(());
     loop {
@@ -342,6 +360,12 @@ async fn run(
                 Command::Stop => {
                     queued = None;
                     stop = true;
+                }
+                Command::ParkReceipt(receipt) => {
+                    receipts.push(receipt);
+                    queued = None;
+                    stop = true;
+                    park = true;
                 }
                 Command::StopReceipt(receipt) => {
                     receipts.push(receipt);
@@ -432,6 +456,16 @@ async fn run(
             }
             return;
         }
+        if park {
+            let mut status = state.lock().unwrap();
+            status.finished = true;
+            status.busy = false;
+            status.cleanup_acknowledged = cleanup_result.is_ok();
+            for receipt in receipts.drain(..) {
+                let _ = receipt.send(cleanup_result.clone());
+            }
+            return;
+        }
         if active.is_none()
             && let Some((item, selection, queue)) = queued.take()
         {
@@ -474,6 +508,12 @@ async fn run(
                             Command::Stop => {
                                 canceled = true;
                                 queued = None;
+                            }
+                            Command::ParkReceipt(receipt) => {
+                                receipts.push(receipt);
+                                canceled = true;
+                                queued = None;
+                                park = true;
                             }
                             Command::StopReceipt(receipt) => {
                                 receipts.push(receipt);

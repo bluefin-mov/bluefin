@@ -34,6 +34,21 @@ fn progress(value: mesh::Progress) -> String {
             "origin":session.base,"user":session.user}),
     })
 }
+/// Protected source IDs only; descriptors and device keys remain in Rust custody.
+#[wasm_bindgen(js_name = webLinkedLibraries)]
+pub async fn linked_libraries() -> Result<String, JsValue> {
+    mesh::library_links::sources()
+        .await
+        .map(serialize)
+        .map_err(error)
+}
+#[wasm_bindgen(js_name = webLinkedLibraryOpen)]
+pub async fn open_linked_library(id: String) -> Result<String, JsValue> {
+    mesh::library_links::open_source(&id)
+        .await
+        .map(|session| progress(mesh::Progress::Connected(session)))
+        .map_err(error)
+}
 /// Read-only fixed public metadata. No account or media proxy is constructed.
 #[wasm_bindgen(js_name = webPublicLiveChannels)]
 pub fn public_live_channels() -> Result<String, JsValue> {
@@ -839,8 +854,11 @@ pub fn music_library_clear(request: &str) -> Result<String, JsValue> {
 
 /// Confirm reciprocal devices; the app worker then enrolls permitted libraries.
 #[wasm_bindgen(js_name=webDeviceLinksRestore)]
-pub async fn device_links_restore() -> Result<Option<String>,JsValue> {
-    crate::web_device_links::restore_remembered().await.map(|value|value.map(serialize)).map_err(error)
+pub async fn device_links_restore() -> Result<Option<String>, JsValue> {
+    crate::web_device_links::restore_remembered()
+        .await
+        .map(|value| value.map(serialize))
+        .map_err(error)
 }
 #[wasm_bindgen(js_name=webDeviceLinks)]
 pub async fn device_links(input: String, remember: bool) -> Result<String, JsValue> {
@@ -855,7 +873,9 @@ pub fn device_link_image(bytes: &[u8]) -> Result<String, JsValue> {
 }
 #[wasm_bindgen(js_name=webDeviceLinkCheck)]
 pub fn device_link_check(code: String) -> Result<(), JsValue> {
-    if mesh_connect::library_link::normalize_short_code(&code).is_ok() {return Ok(());}
+    if mesh_connect::library_link::normalize_short_code(&code).is_ok() {
+        return Ok(());
+    }
     crate::web_device_links::preview(&code)
         .map(|_| ())
         .map_err(error)

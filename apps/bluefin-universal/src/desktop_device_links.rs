@@ -289,7 +289,7 @@ impl Owner {
                 .profile
                 .pending
                 .as_ref()
-                .map(|p| (p.phase, p.invitation.expires_at_unix_ms)),
+                .map(|p| (p.phase, claim_deadline(p))),
             ..Default::default()
         };
         if let Some(host) = &self.host {
@@ -340,16 +340,9 @@ impl Owner {
         }
         self.directory_retry = Instant::now() + Duration::from_secs(30);
         let owner = crate::mesh::library_authorizer();
-        let directory = match option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON")
-            .filter(|value| !value.trim().is_empty())
-        {
-            Some(config) => {
-                match mesh_connect::connect_directory::ConnectDirectory::parse(config) {
-                    Ok(directory) => Some(directory),
-                    Err(_) => return,
-                }
-            }
-            None => None,
+        let directory = match mesh_connect::connect_directory::ConnectDirectory::compiled() {
+            Ok(value) => value,
+            Err(_) => return,
         };
         if directory.is_none() && owner.is_none() {
             return;
@@ -404,10 +397,10 @@ impl Owner {
 
     async fn resolve_short_code(&mut self, short_code: String) -> Result<Option<String>> {
         let owner = crate::mesh::library_authorizer();
-        let directory = if let Some(config) = option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON") {
-            mesh_connect::connect_directory::ConnectDirectory::parse(config)
-                .map_err(failure)?
-                .server_address
+        let directory = if let Some(directory) =
+            mesh_connect::connect_directory::ConnectDirectory::compiled().map_err(failure)?
+        {
+            directory.server_address
         } else {
             owner
                 .as_ref()
@@ -697,16 +690,17 @@ impl Owner {
             self.auto_resume = false;
             return Ok(());
         };
-        if pending.invitation.expires_at_unix_ms <= now_ms()? {
-            if pending.phase == Phase::Acknowledging {
-                let mut next = self.vault.profile.clone();
-                next.pending = None;
-                self.vault.commit(next)?;
-                self.auto_resume = false;
-                return Ok(());
-            }
-            return Err("The saved invitation expired. Clear it and scan a fresh code.".into());
-        }
+        let window_action = match pending.phase {
+            Phase::Preparing => ClaimAction::Prepare,
+            Phase::Confirming => ClaimAction::Confirm,
+            Phase::Acknowledging => ClaimAction::Acknowledge,
+        };
+        mesh_connect::device_link::validate_claim_window(
+            &pending.invitation,
+            window_action,
+            now_ms()?,
+        )
+        .map_err(|_| "The saved invitation expired. Clear it and scan a fresh code.".to_owned())?;
         #[cfg(not(test))]
         if pending.phase == Phase::Acknowledging
             && !self
@@ -978,9 +972,12 @@ async fn run(
             result
         };
         if let Err(value) = result {
-            owner.auto_resume = owner.vault.profile.pending.as_ref().is_some_and(|pending| {
-                now_ms().is_ok_and(|now| now < pending.invitation.expires_at_unix_ms)
-            });
+            owner.auto_resume = owner
+                .vault
+                .profile
+                .pending
+                .as_ref()
+                .is_some_and(|pending| now_ms().is_ok_and(|now| now < claim_deadline(pending)));
             error = value;
         }
         publish(&shared, &owner, &error);
@@ -990,6 +987,16 @@ async fn run(
     if let Err(error) = owner.shutdown().await {
         publish(&shared, &owner, &error);
     }
+}
+fn claim_deadline(pending: &mesh_connect::device_link_journal::Pending) -> u64 {
+    pending
+        .invitation
+        .expires_at_unix_ms
+        .saturating_add(if pending.phase == Phase::Preparing {
+            0
+        } else {
+            mesh_connect::device_link::DELIVERY_RETENTION_MS
+        })
 }
 pub fn label(peer: &Peer) -> String {
     format!("Bluefin {}", &hex(&peer.endpoint_id)[..8])
@@ -1034,6 +1041,35 @@ mod tests {
             relay_urls: vec![],
             direct_addresses: vec!["127.0.0.1:12345".parse().unwrap()],
         }
+    }
+    #[test]
+    fn desktop_library_confirmed_delivery_survives_the_displayed_code_deadline() {
+        let mut invite = invitation();
+        invite.expires_at_unix_ms = 100;
+        let preparing = Pending {
+            invitation: invite.clone(),
+            request_id: [7; 16],
+            phase: Phase::Preparing,
+        };
+        let confirming = Pending {
+            phase: Phase::Confirming,
+            ..preparing.clone()
+        };
+        let acknowledged = Pending {
+            phase: Phase::Acknowledging,
+            ..preparing.clone()
+        };
+        assert_eq!(claim_deadline(&preparing), 100);
+        assert!(claim_deadline(&confirming) > 101);
+        assert_eq!(claim_deadline(&confirming), claim_deadline(&acknowledged));
+        assert!(
+            mesh_connect::device_link::validate_claim_window(&invite, ClaimAction::Prepare, 101)
+                .is_err()
+        );
+        assert!(
+            mesh_connect::device_link::validate_claim_window(&invite, ClaimAction::Confirm, 101)
+                .is_ok()
+        );
     }
     #[test]
     fn desktop_import_keeps_library_codes_and_transitive_authority_out() {

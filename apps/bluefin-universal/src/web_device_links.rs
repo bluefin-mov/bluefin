@@ -308,6 +308,15 @@ impl Owner {
     }
     fn view(&self) -> Result<Value> {
         let mut value = self.profile.public();
+        if let Some(pending) = &self.profile.pending {
+            if pending.phase != Phase::Preparing {
+                value["pending"]["expiresAtUnixMs"] = pending
+                    .invitation
+                    .expires_at_unix_ms
+                    .saturating_add(mesh_connect::device_link::DELIVERY_RETENTION_MS)
+                    .into();
+            }
+        }
         value["remembered"] = self.remember.into();
         value["resources"] = self.resources.view()?;
         value["protocols"] = serde_json::to_value(self.protocols.snapshot())
@@ -333,6 +342,7 @@ impl Owner {
         Ok(value)
     }
     async fn issue(&mut self, lifetime_seconds: u64) -> Result<()> {
+        let consent_epoch = crate::mesh::library_links::consent_epoch();
         self.reconcile().await?;
         ensure_current()?;
         if self.host.is_some() {
@@ -353,7 +363,7 @@ impl Owner {
         let mut next = self.profile.clone();
         let operation = *uuid::Uuid::new_v4().as_bytes();
         next.issue = Some(operation);
-        crate::mesh::library_links::capture(&next, operation, self.remember).await?;
+        crate::mesh::library_links::capture(&next, operation, self.remember, consent_epoch).await?;
         self.commit(next).await?;
         ensure_current()?;
         match DeviceLinkHost::issue_durable_with_lifetime(&identity, relay_urls, lifetime_seconds)
@@ -393,6 +403,7 @@ impl Owner {
         self.reconcile().await
     }
     async fn begin(&mut self, code: String) -> Result<()> {
+        let consent_epoch = crate::mesh::library_links::consent_epoch();
         ensure_current()?;
         if self.host.is_some() || self.profile.issue.is_some() {
             return Err(
@@ -424,7 +435,8 @@ impl Owner {
                 request_id: operation,
                 phase: Phase::Preparing,
             });
-            crate::mesh::library_links::capture(&next, operation, self.remember).await?;
+            crate::mesh::library_links::capture(&next, operation, self.remember, consent_epoch)
+                .await?;
             self.commit(next).await?;
         }
         self.advance().await
@@ -433,15 +445,17 @@ impl Owner {
         let Some(pending) = self.profile.pending.clone() else {
             return Ok(());
         };
-        if pending.invitation.expires_at_unix_ms <= now_ms().map_err(failure)? {
-            if pending.phase == Phase::Acknowledging {
-                let mut next = self.profile.clone();
-                next.pending = None;
-                self.commit(next).await?;
-                return Ok(());
-            }
-            return Err("The saved invitation expired. Clear it and scan a fresh code.".into());
-        }
+        let window_action = match pending.phase {
+            Phase::Preparing => ClaimAction::Prepare,
+            Phase::Confirming => ClaimAction::Confirm,
+            Phase::Acknowledging => ClaimAction::Acknowledge,
+        };
+        mesh_connect::device_link::validate_claim_window(
+            &pending.invitation,
+            window_action,
+            now_ms().map_err(failure)?,
+        )
+        .map_err(|_| "The saved invitation expired. Clear it and scan a fresh code.".to_owned())?;
         if pending.phase == Phase::Acknowledging
             && !crate::mesh::library_links::ready(&self.profile, pending.request_id, pending.peer())
                 .await?
@@ -546,7 +560,17 @@ impl Owner {
                     .pending
                     .as_ref()
                     .ok_or("No saved claim exists.")?;
-                if pending.invitation.expires_at_unix_ms > now_ms().map_err(failure)? {
+                if mesh_connect::device_link::validate_claim_window(
+                    &pending.invitation,
+                    match pending.phase {
+                        Phase::Preparing => ClaimAction::Prepare,
+                        Phase::Confirming => ClaimAction::Confirm,
+                        Phase::Acknowledging => ClaimAction::Acknowledge,
+                    },
+                    now_ms().map_err(failure)?,
+                )
+                .is_ok()
+                {
                     return Err(
                         "The claim outcome is uncertain. Resume it or wait for its real expiry."
                             .into(),

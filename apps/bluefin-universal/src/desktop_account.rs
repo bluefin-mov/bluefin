@@ -979,7 +979,24 @@ async fn disconnect(base: &Url, token: &str) -> Result<()> {
         let checked =
             Shared.call(&json!({"operation":"meshNativeSession","session":saved["session"]}))?;
         if checked["mesh"] != owner.fields["mesh"] {
-            return Err("The saved account owner changed. It was not revoked.".into());
+            drop(slot);
+            drop(_operation);
+            if !crate::desktop_library_links::remove_session(&owner.fields["mesh"])? {
+                return Err("The saved account owner changed. It was not revoked.".into());
+            }
+            let mut active = active_slot()
+                .lock()
+                .map_err(|_| "The account owner is unavailable.")?;
+            if active
+                .as_ref()
+                .is_some_and(|active| active.token == owner.token)
+            {
+                GENERATION.fetch_add(1, Ordering::AcqRel);
+                *active = None;
+            }
+            drop(active);
+            network_changed();
+            return mesh_connect::account::close_resources();
         }
         // Commit before closing sockets: cleanup failures and process death must
         // leave a disconnecting journal, never an auto-restorable connection.
@@ -999,14 +1016,22 @@ async fn disconnect(base: &Url, token: &str) -> Result<()> {
             network_changed();
             mesh_connect::account::close_resources()
         })?;
-        if store.journal().is_null() {
-            return Ok(());
-        }
-        let provider = Platform::bundled(Parent::default());
-        match drive(store, &Shared, &provider, &cancel, false, None, false)? {
-            Flow::Empty | Flow::AccountUnavailable | Flow::ClaimExpired => Ok(()),
-            _ => Err("Sign-out is saved but not confirmed. Resume to finish disconnecting.".into()),
-        }
+        let result = if store.journal().is_null() {
+            Ok(())
+        } else {
+            let provider = Platform::bundled(Parent::default());
+            match drive(store, &Shared, &provider, &cancel, false, None, false)? {
+                Flow::Empty | Flow::AccountUnavailable | Flow::ClaimExpired => Ok(()),
+                _ => Err(
+                    "Sign-out is saved but not confirmed. Resume to finish disconnecting.".into(),
+                ),
+            }
+        };
+        drop(slot);
+        drop(_operation);
+        result?;
+        crate::desktop_library_links::retire_session(&owner.fields["mesh"])?;
+        Ok(())
     })
     .await
     .map_err(|_| "The sign-out worker stopped. Resume to finish disconnecting.")?
@@ -1051,6 +1076,11 @@ impl LibraryAuthorizer {
                 "Bluefin/Accounts/Mesh/DeviceAccess/Approve".to_owned(),
                 Some(fields),
             ),
+            "meshDeviceAccessWithdraw" => (
+                "POST",
+                "Bluefin/Accounts/Mesh/DeviceAccess/Withdraw".to_owned(),
+                Some(fields),
+            ),
             "meshDeviceAccessPreview" => (
                 "POST",
                 "Bluefin/Accounts/Mesh/DeviceAccess/Preview".to_owned(),
@@ -1084,6 +1114,25 @@ pub(crate) fn library_installation_seed() -> Result<String> {
         .installation_seed()?
         .to_string())
 }
+fn verify_library_session(session: &Value) -> Result<()> {
+    let checked = Shared.call(&json!({"operation":"meshNativeSession","session":session}))?;
+    let base = protocol::server(
+        checked["server"]
+            .as_str()
+            .ok_or("Missing saved library identity.")?,
+    )?;
+    let user = checked["userId"]
+        .as_str()
+        .ok_or("Missing saved library account.")?;
+    let fields = session_fields(
+        checked["mesh"].clone(),
+        &crate::desktop_device_links::account_policy()?,
+    );
+    let wire = mesh_connect::account::SessionConnection::new(&fields)?;
+    let target = protocol::api_url(&base, &format!("Users/{user}/Views"), &[])?;
+    wire.request("GET", &target, None)?;
+    Ok(())
+}
 pub(crate) fn library_adopt(session: &Value, request_id: &str) -> Result<bool> {
     let cancel = Arc::new(Cancellation::default());
     let _operation = Operation::enter(cancel)?;
@@ -1097,13 +1146,14 @@ pub(crate) fn library_adopt(session: &Value, request_id: &str) -> Result<bool> {
     let store = slot
         .as_mut()
         .ok_or("The protected account owner is unavailable.")?;
-    if !store.journal().is_null() {
-        let existing =
-            Shared.call(&json!({"operation":"meshNativeInspect","journal":store.journal()}))?;
-        return Ok(existing["session"] == *session && store.journal()["discardRequested"] != true);
-    }
     if session["deviceSeed"].as_str() != Some(store.installation_seed()?.as_str()) {
         return Err("The library grant belongs to a different installation.".into());
+    }
+    // A second source remains in the protected library journal. Verification
+    // uses that source's own session and never replaces the selected account.
+    verify_library_session(session)?;
+    if !store.journal().is_null() {
+        return Ok(true);
     }
     transition(
         store,
@@ -1111,8 +1161,37 @@ pub(crate) fn library_adopt(session: &Value, request_id: &str) -> Result<bool> {
         "meshNativeAdoptSession",
         json!({"session":session,"requestId":request_id}),
     )?;
-    status_set("Library access is saved. Connecting to your library.");
+    status_set("Library ready.");
     Ok(true)
+}
+pub(crate) fn library_primary_session() -> Result<Value> {
+    let slot = VAULT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "The protected account owner is unavailable.")?;
+    let store = slot
+        .as_ref()
+        .ok_or("The original library is not restored.")?;
+    let saved = Shared.call(&json!({"operation":"meshNativeInspect","journal":store.journal()}))?;
+    if saved["session"].is_null() || store.journal()["discardRequested"] == true {
+        return Err("The original library is not available.".into());
+    }
+    Ok(saved["session"].clone())
+}
+pub(crate) fn library_open(mut session: Value) -> Result<Session> {
+    verify_library_session(&session)?;
+    suspend();
+    if let Some(close) = operations().close_receipt()? {
+        close.wait()?;
+    }
+    let cancel = Arc::new(Cancellation::default());
+    let _operation = Operation::queued(cancel.clone())?;
+    let result = activate(session.clone(), &cancel);
+    erase(&mut session);
+    if let Ok(session) = &result {
+        adopt(&session.token);
+    }
+    result
 }
 
 #[cfg(test)]
