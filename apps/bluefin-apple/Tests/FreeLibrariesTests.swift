@@ -357,17 +357,20 @@ import XCTest
                     "https://localhost/art.png", "https://example.org:8443/art.png",
                     "https://example.org/art.png#private", "https://user:secret@example.org/art.png",
                     "https://example.org/art.png?access_token=secret"] {
-            let admitted = await FreeLibraryImages.admittedURL(for: artworkItem(raw))
-            XCTAssertNil(admitted, raw)
+            let image = await FreeLibraryImages.load(artworkItem(raw).artworkURL)
+            XCTAssertNil(image, raw)
         }
     }
 
     func testArtworkAdmissionKeepsCanonicalCreditedPublicURLAndRejectsMissingCredits() async {
         let raw = "https://images.example.org/art.png"
-        let admitted = await FreeLibraryImages.admittedURL(for: artworkItem(raw))
-        XCTAssertEqual(admitted?.absoluteString, raw)
-        let uncredited = await FreeLibraryImages.admittedURL(for: artworkItem(raw, credited: false))
-        XCTAssertNil(uncredited)
+        let selected = artworkItem(raw).artworkURL
+        XCTAssertEqual(selected?.absoluteString, raw)
+        let inspected: ExternalLibraryInspection? = try? await FreeLibraryAPI.request(
+            "externalSourceInspect",
+            fields: ["source": ["kind": "website", "url": raw], "country": "unselected"])
+        XCTAssertEqual(inspected?.descriptor.url, raw)
+        XCTAssertNil(artworkItem(raw, credited: false).artworkURL)
     }
 
     func testArtworkDelegateRejectsEveryRedirectIncludingSameOrigin() async throws {
