@@ -1,6 +1,6 @@
 //! Account-owned catalog queries shared by the canvas and semantic browser UI.
 use crate::protocol::{self, Item, Result, Session};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub const PAGE_SIZE: usize = 60;
@@ -119,16 +119,25 @@ impl Request {
             request.query.push(("ArtistIds", item.id.to_string()));
             request
         } else {
-            Self::items(
+            let mut request = Self::items(
                 user,
                 match item.kind.as_str() {
-                    "Series" | "Season" => "Episode",
                     "MusicAlbum" | "Playlist" => "Audio",
                     "BoxSet" => "Movie",
                     _ => "",
                 },
                 Some(item.id),
-            )
+            );
+            if item.kind == "BoxSet" {
+                request
+                    .query
+                    .retain(|(key, _)| !matches!(*key, "SortBy" | "SortOrder"));
+                request.query.extend([
+                    ("SortBy", "PremiereDate,SortName".into()),
+                    ("SortOrder", "Ascending".into()),
+                ]);
+            }
+            request
         }
     }
     pub fn page_query(&self, start: usize) -> Vec<(&'static str, String)> {
@@ -730,13 +739,11 @@ mod tests {
             broad.iter().map(|(lane, _)| *lane).collect::<Vec<_>>(),
             [Lane::Library, Lane::Artists, Lane::Programs, Lane::Channels]
         );
-        assert!(
-            !broad[0]
-                .1
-                .query
-                .iter()
-                .any(|(key, _)| *key == "IncludeItemTypes")
-        );
+        assert!(!broad[0]
+            .1
+            .query
+            .iter()
+            .any(|(key, _)| *key == "IncludeItemTypes"));
     }
     #[test]
     fn artist_navigation_uses_credits_and_preserves_them_across_pages() {
@@ -807,13 +814,11 @@ mod http_tests {
                         .unwrap()
                         .unwrap();
                     assert!(second.url().starts_with("/Movies/Recommendations?"));
-                    assert!(
-                        second
-                            .headers()
-                            .iter()
-                            .any(|header| header.field.equiv("Authorization")
-                                && header.value.as_str().contains(r#"Token="catalog-test""#))
-                    );
+                    assert!(second
+                        .headers()
+                        .iter()
+                        .any(|header| header.field.equiv("Authorization")
+                            && header.value.as_str().contains(r#"Token="catalog-test""#)));
                     second
                         .respond(tiny_http::Response::from_string("[]"))
                         .unwrap();

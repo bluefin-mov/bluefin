@@ -312,9 +312,8 @@
     pushBrowse();content.appendChild(el('h2',value.collection.title));content.appendChild(button('Back',backToBrowse));
     for(const record of value.results){
       var card=el('section',undefined,'detail');card.appendChild(el('h3',record.title+(record.year?' ('+record.year+')':'')));
-      var matches=await readCatalog(queryPath('/Users/'+viewer+'/Items',[['IncludeItemTypes','Movie'],['Recursive',true],['CollapseBoxSetItems',false],['AnyProviderIdEquals','Tmdb.'+record.id.value],['Fields','ProviderIds'],['Limit',200]]));
+      var owned=await loader.all(function(start,size){return loader.owned(record.id.value,start,size);});
       if(version!==epoch||account!==token||viewer!==user)throw accountCancelled();
-      var owned=rows(matches).filter(function(row){return row.Type==='Movie'&&Object.entries(row.ProviderIds||{}).some(function(entry){return entry[0].toLowerCase()==='tmdb'&&String(entry[1])===String(record.id.value);});});
       if(owned.length)owned.forEach(function(row){card.appendChild(button('Open in your library',function(){return details(row);}));});
       else card.appendChild(el('p','Catalog only — not available in this library.','muted'));
       content.appendChild(card);

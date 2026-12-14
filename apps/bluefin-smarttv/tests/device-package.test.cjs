@@ -12,6 +12,7 @@ function fixture(t){
  write('apps/bluefin-smarttv/platforms/tizen/config.xml','<widget/>');
  for(const name of ['bluefin-connect-light.svg','bluefin-connect-dark.svg'])write('apps/bluefin-universal/assets/'+name,'approved fixture bytes '+name);
  write('apps/bluefin-universal/media-worker.js','worker fixture');
+ write('apps/bluefin-universal/media-relationships.js','shared exact media relationships fixture');
  write('apps/bluefin-smarttv/vega/HLS-LICENSE.txt','retained HLS license fixture');
  write('apps/bluefin-universal/sports-discovery.js','shared sports discovery fixture');
  write('apps/bluefin-universal/mesh-policy.json','{"version":1,"enabled":false,"relays":[]}');
@@ -27,7 +28,7 @@ function fixture(t){
 }
 test('common-TV assembly includes the standalone engine, exact logos, media worker and Sports helper',t=>{
  const f=fixture(t),proof=stage(f.repo,f.wasm,f.engine,'tizen',f.out);
- for(const file of ['device-engine/bluefin-device-engine.js','device-engine/bluefin_universal_bg.wasm','device-links.js','peer-audio.js',proof.worker.path,'sports-presentation.js','sports-discovery.js','sports-discovery-ui.js','mesh-policy.json'])
+ for(const file of ['device-engine/bluefin-device-engine.js','device-engine/bluefin_universal_bg.wasm','device-links.js','peer-audio.js',proof.worker.path,'sports-presentation.js','sports-discovery.js','sports-discovery-ui.js','media-relationships.js','mesh-policy.json'])
   assert(proof.files.some(x=>x.path===file),file);
  for(const name of ['bluefin-connect-light.svg','bluefin-connect-dark.svg'])
   assert.deepEqual(fs.readFileSync(path.join(f.out,'assets',name)),fs.readFileSync(path.join(f.repo,'apps/bluefin-universal/assets',name)));
