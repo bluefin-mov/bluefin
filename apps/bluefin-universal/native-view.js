@@ -887,6 +887,19 @@ async function meshProgress(serialized,epoch,view,engine){
   else throw Error('The connection response is invalid. Resume the saved request.');
  }
 }
+// Library enrollment belongs to the application lifecycle, including when the
+// original Connect sheet closed. Recover the protected Rust result before UI use.
+window.addEventListener('bluefin-library-linked',event=>{
+ if(pageRetired||state.session||meshAuthentication)return;
+ const epoch=state.epoch,view=state.pairingView;
+ Promise.resolve().then(async()=>{
+  const engine=await runtime().engine();
+  if(pageRetired||state.session||epoch!==state.epoch)return;
+  const result=await engine.webMeshResume(false);
+  if(event.detail?.remembered===true)state.remember=true;
+  await meshProgress(result,epoch,view,engine);
+ }).catch(error=>{if(!pageRetired&&epoch===state.epoch){state.notice='Your library connection is saved. Resume it when the library is available.';render();}});
+});
 // One Connect action owns the saved key-bound request and presentation.
 function reserveMeshAuthentication(epoch,view){
  if(meshAuthentication)throw Error('A connection is still finishing. Resume it when the current request settles.');

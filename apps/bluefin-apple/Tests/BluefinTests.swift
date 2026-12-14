@@ -659,7 +659,7 @@ final class BluefinTests: XCTestCase {
             if source == "image" {
                 try await XCTUnwrap(model.decodeImage(Data([1]), owner: owner, store: store)).value
             } else {
-                try await XCTUnwrap(model.decode(source, owner: owner, linkAutomatically: true, store: store)).value
+                try await XCTUnwrap(model.decode("MC1-fixture-" + source, owner: owner, linkAutomatically: true, store: store)).value
             }
             XCTAssertEqual(sent.count, 1, source)
             XCTAssertEqual(keys, 1)
@@ -908,7 +908,7 @@ final class BluefinTests: XCTestCase {
         }
         let owner = UUID(), store = LibraryStore(loadSession: { nil })
         XCTAssertTrue(model.claimPresentation(owner))
-        let work = try XCTUnwrap(model.decode("original", owner: owner, store: store))
+        let work = try XCTUnwrap(model.decode("MC1-original-fixture", owner: owner, store: store))
         await fulfillment(of: [entered], timeout: 5)
         store.explore()
         reply?.resume(returning: preview)
@@ -950,7 +950,7 @@ final class BluefinTests: XCTestCase {
             XCTAssertTrue(model.claimPresentation(owner))
             XCTAssertTrue(model.restore(owner: owner, reconnectTarget: nil, reconnectContext: nil))
             let decode = source == "image" ? model.decodeImage(Data([1]), owner: owner, store: store) :
-                model.decode(source, owner: owner, linkAutomatically: true, store: store)
+                model.decode("MC1-fixture-" + source, owner: owner, linkAutomatically: true, store: store)
             try await XCTUnwrap(decode).value
             XCTAssertEqual(sent.count, 1, "A deliberate \(source) input continues the same native flow")
             XCTAssertEqual(identities, 1)

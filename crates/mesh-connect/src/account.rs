@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 mod mesh_approval_return;
+mod device_access;
+mod connect_directory;
+mod library_link;
 mod mesh_browser;
 mod mesh_connection;
 
@@ -107,7 +110,20 @@ pub fn call(value: &Value) -> Result<Value> {
     }
     let operation = text(value, "operation")?;
     let result = match operation {
+        "meshConnectDirectoryValidate" | "meshConnectOfferPublish" | "meshConnectOfferResolve" => connect_directory::call(value, operation),
+        "meshDeviceAccessRegister"
+        | "meshDeviceAccessResolve"
+        | "meshDeviceAccessApprove"
+        | "meshDeviceAccessPreview"
+        | "meshDeviceAccessSessionPrepare" => device_access::call(value, operation),
+        "meshLibraryLinkRoute"
+        | "meshLibraryLinkListen"
+        | "meshLibraryLinkExchange"
+        | "meshLibraryLinkStatus"
+        | "meshLibraryLinkAcknowledge"
+        | "meshLibraryLinkStop" => library_link::call(value, operation),
         "meshNativeCreate"
+        | "meshNativeAdoptSession"
         | "meshNativeInspect"
         | "meshNativeRequestAccess"
         | "meshNativeApprovalStatus"

@@ -5,6 +5,8 @@
 pub mod approval_return;
 #[path = "device_link_runtime.rs"]
 pub mod device_link;
+#[path = "library_link_runtime.rs"]
+pub mod library_link;
 #[path = "native/identity.rs"]
 mod identity;
 #[path = "native/installation.rs"]

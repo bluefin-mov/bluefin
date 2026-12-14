@@ -2,7 +2,7 @@
 use super::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy};
 use crate::MAX_CONNECT_WINDOW_SECONDS;
 use crate::device_link::{Claim, Enrollment, MAX_CONNECTIONS, Receipt, Reservation};
-pub use crate::device_link::{ClaimAction, ClaimState, IssueState, IssueStatus, Peer, SERVICE};
+pub use crate::device_link::{ClaimAction, ClaimState, IssueState, IssueStatus, IssuerSnapshot, Peer, SERVICE};
 use crate::{
     ConnectInvite, DEFAULT_CONNECT_WINDOW_SECONDS, Error, InviteIntent, Result, ServerAddress,
 };
@@ -13,7 +13,7 @@ use n0_future::{
 };
 use std::{
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +32,9 @@ struct Authority {
     enrollment: Mutex<Enrollment>,
     route_policy: RelayPolicy,
     peer_address: Mutex<Option<ServerAddress>>,
+    durable: bool,
+    revision: AtomicU64,
+    persisted_revision: AtomicU64,
 }
 
 pub struct DeviceLinkHost {
@@ -39,6 +42,7 @@ pub struct DeviceLinkHost {
     authority: Arc<Authority>,
     endpoint: PqcEndpoint,
     worker: JoinHandle<()>,
+    bind_address: Option<std::net::SocketAddr>,
 }
 
 impl DeviceLinkHost {
@@ -62,7 +66,7 @@ impl DeviceLinkHost {
             return Err(Error::InvalidFields);
         }
         let endpoint = PqcEndpoint::bind_server(identity, bind, relays, SERVICE).await?;
-        Self::issue_endpoint(endpoint, lifetime_seconds).await
+        Self::issue_endpoint(endpoint, lifetime_seconds, false).await
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -80,10 +84,26 @@ impl DeviceLinkHost {
             return Err(Error::InvalidFields);
         }
         let endpoint = PqcEndpoint::device_server(identity, relays, SERVICE).await?;
-        Self::issue_endpoint(endpoint, lifetime_seconds).await
+        Self::issue_endpoint(endpoint, lifetime_seconds, false).await
     }
 
-    async fn issue_endpoint(endpoint: PqcEndpoint, lifetime_seconds: u64) -> Result<Self> {
+    /// Receipt delivery is gated by explicit protected-journal acknowledgment.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn issue_durable_with_lifetime(identity: &DeviceIdentity, bind: SocketAddr,
+        relays: Vec<String>, lifetime_seconds: u64) -> Result<Self> {
+        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {return Err(Error::InvalidFields);}
+        let endpoint = PqcEndpoint::bind_server(identity, bind, relays, SERVICE).await?;
+        Self::issue_endpoint(endpoint, lifetime_seconds, true).await
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub async fn issue_durable_with_lifetime(identity: &DeviceIdentity,
+        relays: Vec<String>, lifetime_seconds: u64) -> Result<Self> {
+        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {return Err(Error::InvalidFields);}
+        let endpoint = PqcEndpoint::device_server(identity, relays, SERVICE).await?;
+        Self::issue_endpoint(endpoint, lifetime_seconds, true).await
+    }
+
+    async fn issue_endpoint(endpoint: PqcEndpoint, lifetime_seconds: u64, durable: bool) -> Result<Self> {
         let address = match endpoint.ready_peer_address().await {
             Ok(address) => address,
             Err(error) => {
@@ -116,14 +136,88 @@ impl DeviceLinkHost {
             enrollment: Mutex::new(Enrollment::Open),
             route_policy: endpoint.relay_policy.clone(),
             peer_address: Mutex::new(None),
+            durable,
+            revision: AtomicU64::new(1),
+            persisted_revision: AtomicU64::new(if durable {0} else {1}),
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        let bind_address = endpoint.endpoint.bound_sockets().into_iter().find(|address| address.is_ipv4())
+            .or_else(|| endpoint.endpoint.bound_sockets().into_iter().next());
+        #[cfg(target_arch = "wasm32")]
+        let bind_address = None;
         let worker = spawn(serve(endpoint.clone(), Arc::clone(&authority)));
         Ok(Self {
             invitation,
             authority,
             endpoint,
             worker,
+            bind_address,
         })
+    }
+
+    /// Restore the exact prior authority; never mint a replacement invitation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn restore(identity: &DeviceIdentity, bind: SocketAddr, relays: Vec<String>, snapshot: IssuerSnapshot) -> Result<Self> {
+        snapshot.validate()?;
+        Self::validate_restore_identity(identity, &snapshot)?;
+        let endpoint = PqcEndpoint::bind_server(identity, snapshot.bind_address.unwrap_or(bind), relays, SERVICE).await?;
+        Self::restore_endpoint(endpoint, snapshot)
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub async fn restore(identity: &DeviceIdentity, relays: Vec<String>, snapshot: IssuerSnapshot) -> Result<Self> {
+        snapshot.validate()?;
+        Self::validate_restore_identity(identity, &snapshot)?;
+        let endpoint = PqcEndpoint::device_server(identity, relays, SERVICE).await?;
+        Self::restore_endpoint(endpoint, snapshot)
+    }
+    fn validate_restore_identity(identity: &DeviceIdentity, snapshot: &IssuerSnapshot) -> Result<()> {
+        if snapshot.invitation.endpoint_id != identity.listener_endpoint_id()?
+            || snapshot.invitation.server_certificate_sha256 != identity.certificate_sha256() {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+    fn restore_endpoint(endpoint: PqcEndpoint, snapshot: IssuerSnapshot) -> Result<Self> {
+        let remaining = snapshot.invitation.expires_at_unix_ms.saturating_sub(now_ms()?);
+        let authority = Arc::new(Authority {
+            invitation_id:snapshot.invitation.invitation_id,secret:snapshot.invitation.secret,
+            deadline:Instant::now()+Duration::from_millis(remaining.min(MAX_CONNECT_WINDOW_SECONDS*1_000)),
+            enrollment:Mutex::new(snapshot.enrollment),route_policy:endpoint.relay_policy.clone(),
+            peer_address:Mutex::new(snapshot.peer_address),durable:true,
+            revision:AtomicU64::new(snapshot.revision),persisted_revision:AtomicU64::new(snapshot.revision),
+        });
+        let worker=spawn(serve(endpoint.clone(),authority.clone()));
+        Ok(Self {invitation:snapshot.invitation,authority,endpoint,worker,bind_address:snapshot.bind_address})
+    }
+    /// Capture before a protected store CAS, then call persisted with that exact
+    /// object. Callers must repeat if a concurrent network phase advances it.
+    pub fn snapshot(&self) -> Result<IssuerSnapshot> {
+        let enrollment = self.authority.enrollment.lock().map_err(|_|Error::Closed)?;
+        Ok(IssuerSnapshot {version:1,invitation:self.invitation.clone(),
+            revision:self.authority.revision.load(Ordering::Acquire),enrollment:*enrollment,
+            peer_address:self.authority.peer_address.lock().map_err(|_|Error::Closed)?.clone(),bind_address:self.bind_address})
+    }
+    /// Only the exact latest snapshot can authorize a wire receipt. A stale
+    /// revision returns InvalidMessage so the adapter can save the newer one.
+    pub fn persisted(&self, snapshot: &IssuerSnapshot) -> Result<()> {
+        snapshot.validate()?;
+        if snapshot.invitation != self.invitation {return Err(Error::Authentication);}
+        let enrollment=self.authority.enrollment.lock().map_err(|_|Error::Closed)?;
+        let revision=self.authority.revision.load(Ordering::Acquire);
+        if snapshot.revision<revision {return Err(Error::InvalidMessage);}
+        if snapshot.revision!=revision || snapshot.enrollment!=*enrollment
+            || snapshot.bind_address!=self.bind_address
+            || snapshot.peer_address!=*self.authority.peer_address.lock().map_err(|_|Error::Closed)?
+        {return Err(Error::Authentication);}
+        self.authority.persisted_revision.store(revision,Ordering::Release);
+        Ok(())
+    }
+    fn saved_status(&self, enrollment: Enrollment) -> IssueStatus {
+        let mut status=enrollment.status(Instant::now()>=self.authority.deadline);
+        if self.authority.durable && self.authority.persisted_revision.load(Ordering::Acquire)<self.authority.revision.load(Ordering::Acquire) {
+            status.replaceable=false;
+        }
+        status
     }
 
     pub fn invitation(&self) -> &ConnectInvite {
@@ -136,7 +230,7 @@ impl DeviceLinkHost {
             .enrollment
             .lock()
             .map_err(|_| Error::Closed)?;
-        Ok(enrollment.status(Instant::now() >= self.authority.deadline))
+        Ok(self.saved_status(*enrollment))
     }
 
     /// Actual paths observed on the authenticated, confirmed peer's channel.
@@ -168,8 +262,10 @@ impl DeviceLinkHost {
             .enrollment
             .lock()
             .map_err(|_| Error::Closed)?;
+        let before=*enrollment;
         enrollment.seal(saved_peer)?;
-        Ok(enrollment.status(Instant::now() >= self.authority.deadline))
+        if *enrollment!=before {self.authority.revision.fetch_add(1,Ordering::AcqRel);}
+        Ok(self.saved_status(*enrollment))
     }
 
     pub async fn retire(mut self) {
@@ -330,11 +426,13 @@ async fn accept(connection: &mut PqcConnection, authority: &Authority) -> Result
             .ok_or(Error::Authentication)?
             .certificate_sha256(),
     };
-    let state = {
+    let (state, revision) = {
         let mut enrollment = authority.enrollment.lock().map_err(|_| Error::Closed)?;
         if Instant::now() >= authority.deadline {
             return Err(Error::Expired);
         }
+        let before=*enrollment;
+        let mut changed=false;
         let state = enrollment.claim(
             Reservation {
                 peer,
@@ -345,11 +443,23 @@ async fn accept(connection: &mut PqcConnection, authority: &Authority) -> Result
         if enrollment.status(false).peer == Some(peer) {
             if let Some(address) = observed_peer_address(connection, &authority.route_policy, peer)
             {
-                *authority.peer_address.lock().map_err(|_| Error::Closed)? = Some(address);
+                let mut saved=authority.peer_address.lock().map_err(|_|Error::Closed)?;
+                changed=*saved!=Some(address.clone());
+                *saved=Some(address);
             }
         }
-        state
+        if changed || *enrollment!=before {authority.revision.fetch_add(1,Ordering::AcqRel);}
+        (state,authority.revision.load(Ordering::Acquire))
     };
+    if authority.durable {
+        timeout(Duration::from_secs(25),async {
+            while authority.persisted_revision.load(Ordering::Acquire)<revision {
+                if Instant::now()>=authority.deadline {return Err(Error::Expired);}
+                sleep_until(Instant::now()+Duration::from_millis(25)).await;
+            }
+            Ok(())
+        }).await.map_err(|_|Error::Timeout)??;
+    }
     let receipt = Receipt {
         invitation_id: claim.invitation_id,
         request_id: claim.request_id,

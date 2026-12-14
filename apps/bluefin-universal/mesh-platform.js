@@ -8,6 +8,7 @@ let storageMode = 'memory';
 let memoryJournal = {revision:0,value:null};
 let memoryInstallation = null;
 let memoryOutbox = {revision:0,value:null};
+let memoryLibraryLinks = {revision:0,value:null};
 let journalTouched = false;
 let accountRevision = 0;
 export function meshAccountRevision(){return Number.isSafeInteger(accountRevision)?accountRevision:NaN;}
@@ -21,6 +22,8 @@ export async function selectMeshStorage(remember) {
   }
   const pending=storageMode==='memory'?memoryOutbox:JSON.parse(await loadPersistentRecord('approval-outbox','bluefin-mesh-approval-outbox-v1'));
   if(pending.value!==null)throw Error('Resume the saved approval delivery before changing storage');
+  const links=storageMode==='memory'?memoryLibraryLinks:JSON.parse(await loadPersistentRecord('library-links','bluefin-library-links-v1'));
+  if(links.value!==null)throw Error('Resume the saved library connections before changing storage');
   if (remember) {await database();persistentLifecycle();} // Explicit opt-in only; failures stay visible.
   storageMode=next;journalTouched=false;accountRevision++;
 }
@@ -82,6 +85,7 @@ export function clearEphemeralMeshVault() {
     memoryJournal={revision:memoryJournal.revision+1,value:null};
     memoryInstallation=null;
     memoryOutbox={revision:memoryOutbox.revision+1,value:null};
+    memoryLibraryLinks={revision:memoryLibraryLinks.revision+1,value:null};
   }
 }
 
@@ -179,6 +183,21 @@ export async function saveMeshApprovalOutbox(expected, serialized) {
   if (memoryOutbox.revision!==expected) throw Error('Approval delivery changed in this tab');
   memoryOutbox={revision:expected+1,value:serialized};
 }
+// The independent handoff journal holds requests and public receipts, never
+// another device's session. Rust retains exact operation IDs across restarts.
+export async function loadMeshLibraryLinks() {
+  if(storageMode==='persistent')return loadPersistentRecord('library-links','bluefin-library-links-v1');
+  return JSON.stringify(memoryLibraryLinks);
+}
+export async function saveMeshLibraryLinks(expected,serialized) {
+  if(!Number.isSafeInteger(expected)||expected<0||expected>=Number.MAX_SAFE_INTEGER||
+      (serialized!==null&&(typeof serialized!=='string'||!serialized.length||new TextEncoder().encode(serialized).byteLength>journalLimit)))
+    throw Error('Invalid saved library connection');
+  if(storageMode==='persistent')return savePersistentRecord('library-links','bluefin-library-links-v1',expected,serialized);
+  if(memoryLibraryLinks.revision!==expected)throw Error('Library connections changed in this tab');
+  memoryLibraryLinks={revision:expected+1,value:serialized};
+}
+export function notifyLibraryLinked(){globalThis.dispatchEvent?.(new CustomEvent('bluefin-library-linked',{detail:{remembered:meshRemembered()}}));}
 export function takeMeshLaunch() {
   return globalThis.takeBluefinLaunch?.() || '';
 }

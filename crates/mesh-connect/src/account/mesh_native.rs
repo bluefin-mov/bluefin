@@ -745,6 +745,9 @@ where
 
 /// Apply one durable native onboarding transition; the adapter commits before proceeding.
 pub fn call(v: &Value, operation: &str) -> Result<Value> {
+    if operation == "meshNativeAdoptSession" || v["journal"]["kind"] == "device_access_session" {
+        return access::call(v, operation);
+    }
     let invoke = |op: &str, mut fields: Value| {
         fields["relayAllowlist"] = v["relayAllowlist"].clone();
         if op.starts_with("meshApprovalReturn") {
@@ -961,3 +964,10 @@ pub fn call(v: &Value, operation: &str) -> Result<Value> {
 #[cfg(test)]
 #[path = "mesh_native_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mesh_native_access_tests.rs"]
+mod access_tests;
+
+#[path = "mesh_native_access.rs"]
+mod access;

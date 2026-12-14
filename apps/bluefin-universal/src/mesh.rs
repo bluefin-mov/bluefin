@@ -20,6 +20,9 @@ use zeroize::Zeroize;
 
 #[path = "mesh_approval.rs"]
 mod approval;
+#[cfg(not(feature = "tv-web-host"))]
+#[path = "mesh_library_links.rs"]
+pub(crate) mod library_links;
 pub use approval::{deliver as deliver_approval, request_access, request_status, resume_delivery};
 
 const HANDLE_PREFIX: &str = "bluefin-mesh-v1:";
@@ -61,6 +64,8 @@ struct Policy {
     version: u16,
     enabled: bool,
     relays: Vec<String>,
+    #[serde(default)]
+    directory: Option<mesh_connect::connect_directory::ConnectDirectory>,
 }
 async fn relay_urls() -> Result<Vec<String>> {
     let value = read_policy()
@@ -1701,6 +1706,8 @@ async fn revoke_saved(vault: &mut Vault) -> Result<()> {
 /// Page retirement fences every request synchronously. Browsers can suspend a
 /// page before asynchronous work finishes, so this never claims remote revoke.
 pub(crate) fn retire_page() {
+    #[cfg(not(feature = "tv-web-host"))]
+    library_links::stop();
     approval::suspend();
     cancel_passkey();
     PAGE_RETIRED.with(|retired| retired.set(true));
@@ -1729,6 +1736,8 @@ pub(crate) async fn suspend(handle: &str) -> Result<()> {
     Ok(())
 }
 pub async fn logout(handle: &str) -> Result<()> {
+    #[cfg(not(feature = "tv-web-host"))]
+    library_links::account_changed();
     let session = connected(handle)?;
     // Stop local output and network resources before any fallible storage or
     // remote revocation step. Failure below retains an honest unknown outcome.

@@ -82,8 +82,61 @@ class CoreClient private constructor(private val context: Context?, store: Clean
         val app = checkNotNull(context) { "Protected device link storage is unavailable." }
         DeviceLinkCoordinator(DeviceLinkLedger(MeshVault.deviceLinks(app)), NativeDeviceLinkPort(::deviceLinkRequest),
             music = DevicePeerMusicResources(NativeDevicePeerMusicPort(::devicePeerMusicRequest), System::currentTimeMillis),
-            protocols = DeviceMeshProtocols(DeviceMeshPort(::deviceMeshProtocolRequest)))
+            protocols = DeviceMeshProtocols(DeviceMeshPort(::deviceMeshProtocolRequest)),
+            savedWork = { ConnectBackgroundWork.schedule(app) })
     }
+    internal val libraryLinks: DeviceLibraryLinks by lazy {
+        val app = checkNotNull(context) { "Protected library connection storage is unavailable." }
+        DeviceLibraryLinks(MeshVault.libraryLinks(app), object : DeviceLibraryPort {
+            override suspend fun pairing() = deviceLinks.libraryLinkSnapshot()
+            override suspend fun seed() = withContext(Dispatchers.IO) { installationIdentity.seed() }
+            override fun account() = this@CoreClient.account
+            override fun available() = !signOutInProgress && !cleanup.cleanupPending && !legacyAccountRetained
+            override fun directory(): JSONObject? {
+                val raw = app.getString(R.string.bluefin_connect_directory_json).trim()
+                if (raw.isEmpty()) return null
+                val config = JSONObject(raw)
+                require(config.keys().asSequence().toSet() == setOf("version", "serverAddress") && config.getInt("version") == 1)
+                val address = config.getJSONObject("serverAddress")
+                require(address.getString("service") == "bluefin/connect/1")
+                for (field in listOf("endpoint_id", "server_certificate_sha256")) {
+                    val pin = address.getJSONArray(field)
+                    require(pin.length() == 32 && (0 until pin.length()).all { pin.getInt(it) in 0..255 } &&
+                        (0 until pin.length()).any { pin.getInt(it) != 0 })
+                }
+                return address
+            }
+            override suspend fun receivePeer(code: String, expected: DeviceLinkPeer): Boolean {
+                val existing = deviceLinks.libraryLinkSnapshot()
+                if (expected in (existing?.peers ?: emptyList())) return true
+                if (existing != null) deviceLinks.closeCode()
+                val linked = deviceLinks.receive(code)
+                return !linked.pending && expected in linked.peers
+            }
+            override suspend fun canBegin() = meshOwned { !it.pendingOrUnavailable && cleanup.account == null }
+            override suspend fun call(operation: String, fields: JSONObject, owner: Account?): JSONObject {
+                if (owner == null) return withContext(NonCancellable + Dispatchers.IO) {
+                    val input = JSONObject(fields.toString())
+                    if (operation == "meshLibraryLinkExchange") input.optJSONObject("peerAddress")?.let {
+                        if (it.optJSONArray("relay_urls")?.length() == 0) it.put("relay_urls", meshRelays())
+                    }
+                    meshRequest(operation, input)
+                }
+                require(operation in setOf("meshLibraryLinkRoute", "meshDeviceAccessApprove", "meshDeviceAccessPreview", "meshConnectOfferPublish"))
+                return mutex.withLock {
+                    check(this@CoreClient.account == owner && !cleanup.cleanupPending) { "The library account changed." }
+                    withContext(NonCancellable + Dispatchers.IO) { request(operation, fields, owner) }
+                }
+            }
+            override suspend fun accept(session: JSONObject) = meshOwned { it.acceptPairedSession(session) }
+        }, savedWork = { ConnectBackgroundWork.schedule(app) })
+    }
+    internal suspend fun recoverConnectInBackground(): Boolean {
+        val link = deviceLinks.resume()
+        libraryLinks.advance()
+        return link.pending || libraryLinks.hasPending()
+    }
+
     // This device identity is independent of library accounts. Never use request(),
     // Account.json(), cacheRoot(), environment decoration or the account mutex here.
     internal fun deviceLinkRequest(operation: String, fields: JSONObject): JSONObject {

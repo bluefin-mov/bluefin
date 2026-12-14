@@ -28,6 +28,8 @@ import kotlinx.coroutines.withContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
     DisposableEffect(context, lifecycle, core) {
+        core.libraryLinks.resume()
+        ConnectBackgroundWork.schedule(context)
         val nearby = DevicePeerNearby(context, core.deviceLinks)
         val network = MeshNetworkObserver(context) {
             scope.launch {
@@ -48,7 +50,11 @@ import kotlinx.coroutines.withContext
     LaunchedEffect(core, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                try { core.deviceLinks.refreshMesh() }
+                try {
+                    core.deviceLinks.resume()
+                    core.libraryLinks.resume()
+                    core.deviceLinks.refreshMesh()
+                }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { /* Keep the protected identity for an explicit retry. */ }
                 delay(10_000)

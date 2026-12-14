@@ -1,4 +1,4 @@
-//! One desktop owner of standalone links. No account or library credentials enter it.
+//! One desktop owner of device links and the protected library handoff they authorize.
 use crate::{
     desktop_device_vault::Vault,
     device_link_journal::{MAX_PEERS, Pending, Phase, hex},
@@ -13,12 +13,14 @@ use mesh_connect::{
     },
 };
 use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -29,6 +31,7 @@ pub struct Snapshot {
     pub peers: Vec<Peer>,
     pub pending: Option<(Phase, u64)>,
     pub invitation: Option<ConnectInvite>,
+    pub short_code: Option<String>,
     pub waiting_for_receipt: bool,
     pub error: String,
     pub shared_songs: Vec<crate::desktop_peer_audio::SharedSong>,
@@ -37,7 +40,9 @@ pub struct Snapshot {
     pub protocols: crate::mesh_protocols::View,
 }
 pub enum Command {
-    Issue { lifetime_seconds: u64 },
+    Issue {
+        lifetime_seconds: u64,
+    },
     Retire,
     Claim(String),
     Resume,
@@ -227,13 +232,21 @@ pub fn image(bytes: &[u8]) -> Result<String> {
         .to_code()
         .map_err(failure)
 }
+struct DirectoryPublication {
+    invitation: String,
+    task: tokio::task::JoinHandle<Result<String>>,
+}
 struct Owner {
     vault: Vault,
     staged_audio: bool,
     host: Option<DeviceLinkHost>,
+    short_code: Option<String>,
+    publication: Option<DirectoryPublication>,
+    directory_retry: Instant,
     auto_resume: bool,
     resources: crate::desktop_peer_audio::Resources,
     protocols: crate::mesh_protocols::Manager,
+    library: crate::desktop_library_links::Manager,
 }
 impl Owner {
     fn open(directory: Option<std::path::PathBuf>) -> Result<Self> {
@@ -243,23 +256,29 @@ impl Owner {
             None => Vault::open()?,
         };
         DeviceIdentity::from_seed(vault.profile.seed).map_err(failure)?;
-        if vault.profile.issue.is_some() {
+        if vault.profile.issue.is_some() && vault.profile.issuer_state.is_none() {
             let mut next = vault.profile.clone();
             next.issue = None;
             vault.commit(next)?;
         }
+        let auto_resume = vault.profile.pending.is_some();
         Ok(Self {
             vault,
             staged_audio,
             host: None,
-            auto_resume: false,
+            auto_resume,
             resources: Default::default(),
+            library: Default::default(),
+            short_code: None,
+            publication: None,
+            directory_retry: Instant::now(),
             protocols: Default::default(),
         })
     }
     fn snapshot(&self) -> Result<Snapshot> {
         let mut result = Snapshot {
             loaded: true,
+            short_code: self.short_code.clone(),
             peers: self.vault.profile.peers.clone(),
             shared_songs: self.resources.shared(),
             song_preview: self.resources.previewed(),
@@ -283,7 +302,190 @@ impl Owner {
         }
         Ok(result)
     }
+
+    async fn poll_short_code(&mut self) {
+        if self
+            .publication
+            .as_ref()
+            .is_some_and(|work| work.task.is_finished())
+        {
+            let work = self
+                .publication
+                .take()
+                .expect("finished publication exists");
+            let current = self
+                .host
+                .as_ref()
+                .and_then(|host| host.invitation().to_code().ok());
+            if let Ok(Ok(code)) = work.task.await
+                && current.as_deref() == Some(work.invitation.as_str())
+            {
+                self.short_code = Some(code);
+            }
+        }
+        if self.short_code.is_some()
+            || self.publication.is_some()
+            || Instant::now() < self.directory_retry
+        {
+            return;
+        }
+        let Some(host) = &self.host else {
+            return;
+        };
+        if !host
+            .status()
+            .is_ok_and(|status| matches!(status.state, IssueState::Issued))
+        {
+            return;
+        }
+        self.directory_retry = Instant::now() + Duration::from_secs(30);
+        let Some(owner) = crate::mesh::library_authorizer() else {
+            return;
+        };
+        let Ok(route) = owner.route() else {
+            return;
+        };
+        if let Some(config) = option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON") {
+            let Ok(directory) = mesh_connect::connect_directory::ConnectDirectory::parse(config)
+            else {
+                return;
+            };
+            if directory.server_address.identity() != route.server_address.identity() {
+                return;
+            }
+        }
+        let Ok(invitation) = host.invitation().to_code() else {
+            return;
+        };
+        let expires = host.invitation().expires_at_unix_ms;
+        let exact = invitation.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let mut hash = Sha256::new();
+            hash.update(b"bluefin.desktop.connect-offer.v1\0");
+            hash.update(exact.as_bytes());
+            let request = hex(&hash.finalize());
+            let reply = owner.call(
+                "meshConnectOfferPublish",
+                json!({"requestId":request,"invitation":exact}),
+            )?;
+            if reply["requestId"] != request
+                || !reply["offerId"]
+                    .as_str()
+                    .is_some_and(mesh_connect::library_link::valid_id)
+                || !reply["expiresAtUnixMs"].as_u64().is_some_and(|deadline| {
+                    deadline <= expires && now_ms().is_ok_and(|now| now < deadline)
+                })
+            {
+                return Err("The saved short connection code could not be verified.".into());
+            }
+            let code = reply["shortCode"]
+                .as_str()
+                .ok_or("The short connection code is missing.")?;
+            let code = mesh_connect::library_link::normalize_short_code(code).map_err(failure)?;
+            Ok(format!("{}-{}", &code[..4], &code[4..]))
+        });
+        self.publication = Some(DirectoryPublication { invitation, task });
+    }
+
+    async fn resolve_short_code(&mut self, short_code: String) -> Result<Option<String>> {
+        let owner = crate::mesh::library_authorizer();
+        let directory = if let Some(config) = option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON") {
+            mesh_connect::connect_directory::ConnectDirectory::parse(config)
+                .map_err(failure)?
+                .server_address
+        } else {
+            owner
+                .as_ref()
+                .ok_or("Scan the other device's QR code to establish your first connection.")?
+                .route()?
+                .server_address
+        };
+        RelayPolicy::allowlist(account_policy()?)
+            .map_err(failure)?
+            .validate_server_address(&directory)
+            .map_err(failure)?;
+        let identity = DeviceIdentity::from_seed(self.vault.profile.seed).map_err(failure)?;
+        let mut hash = Sha256::new();
+        hash.update(b"bluefin.desktop.connect-lookup.v1\0");
+        hash.update(identity.listener_endpoint_id().map_err(failure)?);
+        hash.update(short_code.as_bytes());
+        hash.update(directory.endpoint_id);
+        let request_id = hex(&hash.finalize());
+        let relays = account_policy()?;
+        let mut fields = json!({"operation":"meshConnectOfferResolve","deviceSeed":hex(&self.vault.profile.seed),
+            "serverAddress":directory,"requestId":request_id,"shortCode":short_code,"relayAllowlist":relays});
+        let response = tokio::task::spawn_blocking(move || {
+            let result = mesh_connect::account::call(&fields);
+            crate::desktop_account_vault::erase(&mut fields);
+            result
+        })
+        .await
+        .map_err(|_| "The connection lookup worker stopped.")??;
+        match response["kind"].as_str() {
+            Some("resolved") => Ok(Some(
+                response["code"]
+                    .as_str()
+                    .ok_or("The connection capsule is missing.")?
+                    .into(),
+            )),
+            Some("not_found") => {
+                let owner =
+                    owner.ok_or("This code was not found. Check the code or scan the QR image.")?;
+                let lookup = owner.clone();
+                let preview = tokio::task::spawn_blocking(move || {
+                    lookup.call("meshDeviceAccessPreview", json!({"shortCode":short_code}))
+                })
+                .await
+                .map_err(|_| "The library code lookup stopped.")??;
+                self.library
+                    .approve_manual(&self.vault.profile, &owner, &preview)
+                    .await?;
+                Ok(None)
+            }
+            _ => Err("The connection code could not be verified. Retry the same code.".into()),
+        }
+    }
+
+    async fn restore_issuer(&mut self) -> Result<()> {
+        if self.host.is_none()
+            && let Some(snapshot) = self.vault.profile.issuer_state.clone()
+        {
+            let identity = DeviceIdentity::from_seed(self.vault.profile.seed).map_err(failure)?;
+            self.host = Some(
+                DeviceLinkHost::restore(&identity, ([0, 0, 0, 0], 0).into(), policy()?, snapshot)
+                    .await
+                    .map_err(failure)?,
+            );
+        }
+        Ok(())
+    }
+    fn persist_issuer(&mut self) -> Result<()> {
+        for _ in 0..4 {
+            let Some(host) = self.host.as_ref() else {
+                return Ok(());
+            };
+            let snapshot = host.snapshot().map_err(failure)?;
+            if self.vault.profile.issuer_state.as_ref() != Some(&snapshot) {
+                let mut next = self.vault.profile.clone();
+                if next.issue.is_none() {
+                    next.issue = Some(*uuid::Uuid::new_v4().as_bytes());
+                }
+                next.issuer_state = Some(snapshot.clone());
+                self.vault.commit(next)?;
+            }
+            match host.persisted(&snapshot) {
+                Ok(()) => return Ok(()),
+                Err(Error::InvalidMessage) => continue,
+                Err(error) => return Err(failure(error)),
+            }
+        }
+        Err("The device connection is still changing. Its receipt will resume shortly.".into())
+    }
+
     async fn reconcile(&mut self) -> Result<()> {
+        self.restore_issuer().await?;
+        self.persist_issuer()?;
+        self.poll_short_code().await;
         self.poll_protocols().await;
         self.resources.reconcile().await?;
         let Some(host) = self.host.as_ref() else {
@@ -299,14 +501,24 @@ impl Owner {
                 changed |=
                     next.remember_route(peer, address.relay_urls, address.direct_addresses)?;
             }
+            let snapshot = host.snapshot().map_err(failure)?;
+            changed |= next.issuer_state.as_ref() != Some(&snapshot);
+            next.issuer_state = Some(snapshot);
             if changed {
                 self.vault.commit(next)?;
             }
+            self.persist_issuer()?;
+            self.host
+                .as_ref()
+                .ok_or("The device listener has closed.")?
+                .seal(Some(peer))
+                .map_err(failure)?;
+            self.persist_issuer()?;
             status = self
                 .host
                 .as_ref()
                 .ok_or("The device listener has closed.")?
-                .seal(Some(peer))
+                .status()
                 .map_err(failure)?;
         }
         if status.replaceable {
@@ -315,11 +527,17 @@ impl Owner {
             }
             let mut next = self.vault.profile.clone();
             next.issue = None;
+            next.issuer_state = None;
             self.vault.commit(next)?;
+            self.short_code = None;
         }
         Ok(())
     }
     async fn poll_protocols(&mut self) {
+        #[cfg(not(test))]
+        if let Err(error) = self.library.update(&self.vault.profile) {
+            crate::desktop_library_links::unavailable(error);
+        }
         match policy() {
             Ok(relays) => {
                 self.protocols
@@ -364,16 +582,14 @@ impl Owner {
         let mut next = self.vault.profile.clone();
         next.issue = Some(*uuid::Uuid::new_v4().as_bytes());
         self.vault.commit(next)?;
-        match DeviceLinkHost::issue_with_lifetime(
-            &identity,
-            bind,
-            relays,
-            lifetime_seconds,
-        )
-        .await
+        match DeviceLinkHost::issue_durable_with_lifetime(&identity, bind, relays, lifetime_seconds)
+            .await
         {
             Ok(host) => {
                 self.host = Some(host);
+                self.persist_issuer()?;
+                self.directory_retry = Instant::now();
+                self.poll_short_code().await;
                 Ok(())
             }
             Err(error) => {
@@ -396,6 +612,14 @@ impl Owner {
                 "Close this device's displayed code before using another device's code.".into(),
             );
         }
+        let code = if let Ok(short) = mesh_connect::library_link::normalize_short_code(&code) {
+            let Some(code) = self.resolve_short_code(short).await? else {
+                return Ok(());
+            };
+            code
+        } else {
+            code
+        };
         let invite = preview(&code)?;
         let identity = DeviceIdentity::from_seed(self.vault.profile.seed).map_err(failure)?;
         if identity.listener_endpoint_id().map_err(failure)? == invite.endpoint_id {
@@ -588,15 +812,19 @@ impl Owner {
     }
     async fn shutdown(&mut self) -> Result<()> {
         self.auto_resume = false;
+        let library = self.library.shutdown().await;
         self.protocols.shutdown().await;
         let audio = self.resources.shutdown().await;
-        let links = self.retire().await;
+        let links = self.persist_issuer();
+        if let Some(work) = self.publication.take() {
+            let _ = work.task.await;
+        }
         if let Some(host) = self.host.take() {
             host.retire().await;
         }
         // Both shutdown paths acknowledge endpoint retirement before this
         // owner can drop its file lease. A timeout alone is never that proof.
-        audio.and(links)
+        library.and(audio).and(links)
     }
 }
 fn publish(shared: &Shared, owner: &Owner, error: &str) {
@@ -632,7 +860,9 @@ async fn run(
         }
     };
     let mut error = String::new();
-    owner.poll_protocols().await;
+    if let Err(value) = owner.reconcile().await {
+        error = value;
+    }
     publish(&shared, &owner, &error);
     shared.busy.store(false, Ordering::Release);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -663,7 +893,9 @@ async fn run(
             result
         };
         if let Err(value) = result {
-            owner.auto_resume = false;
+            owner.auto_resume = owner.vault.profile.pending.as_ref().is_some_and(|pending| {
+                now_ms().is_ok_and(|now| now < pending.invitation.expires_at_unix_ms)
+            });
             error = value;
         }
         publish(&shared, &owner, &error);
@@ -759,6 +991,10 @@ mod tests {
             host: None,
             auto_resume: false,
             resources,
+            library: Default::default(),
+            short_code: None,
+            publication: None,
+            directory_retry: Instant::now(),
             protocols: Default::default(),
         };
         let mut closing = tokio::spawn(async move {
@@ -797,6 +1033,20 @@ mod tests {
             Vault::open_at(fixture.0.clone()).expect("lease releases only after acknowledgement");
         drop(reopened);
     }
+    async fn pump_issuer<F, T>(issuer: &mut Owner, operation: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::pin!(operation);
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            tokio::select! {
+                result = &mut operation => return result,
+                _ = tick.tick() => issuer.reconcile().await.unwrap(),
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_device_pair_saves_both_peers_and_resumes_the_same_claim_after_restart() {
         struct Fixture(std::path::PathBuf);
@@ -811,64 +1061,61 @@ mod tests {
         let bind = ([127, 0, 0, 1], 0).into();
         let a = fixture.0.join("first");
         let b = fixture.0.join("second");
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut sender = Owner {
-                staged_audio: false,
-                vault: Vault::open_at(a).unwrap(),
-                host: None,
-                auto_resume: false,
-                resources: Default::default(),
-                protocols: crate::mesh_protocols::Manager::with_bind(bind),
-            };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut sender = Owner::open(Some(a.clone())).unwrap();
             sender
                 .issue(bind, mesh_connect::DEFAULT_CONNECT_WINDOW_SECONDS)
                 .await
                 .unwrap();
             let invitation = sender.host.as_ref().unwrap().invitation().clone();
-            let mut receiver = Owner {
-                staged_audio: false,
-                vault: Vault::open_at(b.clone()).unwrap(),
-                host: None,
-                auto_resume: false,
-                resources: Default::default(),
-                protocols: crate::mesh_protocols::Manager::with_bind(bind),
-            };
-            receiver.begin(invitation.to_code().unwrap()).await.unwrap();
+            let code = invitation.to_code().unwrap();
+            sender.shutdown().await.unwrap();
+            drop(sender);
+            let mut sender = Owner::open(Some(a.clone())).unwrap();
+            sender.reconcile().await.unwrap();
+            assert_eq!(
+                sender
+                    .host
+                    .as_ref()
+                    .unwrap()
+                    .invitation()
+                    .to_code()
+                    .unwrap(),
+                code,
+                "restart must restore the already displayed capsule"
+            );
+            let mut receiver = Owner::open(Some(b.clone())).unwrap();
+            pump_issuer(&mut sender, receiver.begin(code))
+                .await
+                .unwrap();
             let request = receiver.vault.profile.pending.as_ref().unwrap().request_id;
             assert_eq!(
                 receiver.vault.profile.pending.as_ref().unwrap().phase,
                 Phase::Confirming
             );
             assert!(receiver.vault.profile.peers.is_empty());
+            receiver.shutdown().await.unwrap();
             drop(receiver);
-            let mut receiver = Owner {
-                staged_audio: false,
-                vault: Vault::open_at(b).unwrap(),
-                host: None,
-                auto_resume: false,
-                resources: Default::default(),
-                protocols: crate::mesh_protocols::Manager::with_bind(bind),
-            };
+            // Restart both installations after Prepare was durably received.
+            sender.shutdown().await.unwrap();
+            drop(sender);
+            let mut sender = Owner::open(Some(a)).unwrap();
+            sender.reconcile().await.unwrap();
+            let mut receiver = Owner::open(Some(b)).unwrap();
+            assert!(receiver.auto_resume);
             assert_eq!(
                 receiver.vault.profile.pending.as_ref().unwrap().request_id,
                 request
             );
-            receiver.advance().await.unwrap();
-            assert!(receiver.vault.profile.peers.is_empty());
+            while receiver.vault.profile.pending.is_some() {
+                pump_issuer(&mut sender, receiver.advance()).await.unwrap();
+            }
             sender.reconcile().await.unwrap();
             assert_eq!(sender.vault.profile.peers.len(), 1);
-            assert!(sender.host.is_some());
-            receiver.advance().await.unwrap();
             assert_eq!(receiver.vault.profile.peers.len(), 1);
-            assert_eq!(
-                receiver.vault.profile.pending.as_ref().unwrap().phase,
-                Phase::Acknowledging
-            );
-            receiver.advance().await.unwrap();
-            assert!(receiver.vault.profile.pending.is_none());
-            sender.reconcile().await.unwrap();
             assert!(sender.host.is_none());
             assert!(sender.vault.profile.issue.is_none());
+            assert!(sender.vault.profile.issuer_state.is_none());
             assert_eq!(
                 receiver.vault.profile.peers[0].endpoint_id,
                 invitation.endpoint_id
@@ -877,6 +1124,6 @@ mod tests {
             sender.shutdown().await.unwrap();
         })
         .await
-        .expect("bounded desktop link handshake");
+        .expect("bounded durable desktop link handshake");
     }
 }

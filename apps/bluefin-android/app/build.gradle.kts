@@ -26,6 +26,8 @@ if (passkeyRelyingPartyId.isNotEmpty()) {
         "bluefinPasskeyRelyingPartyId must be a lowercase domain without a URL, port, wildcard or trailing dot"
     }
 }
+val connectDirectory = providers.gradleProperty("bluefinConnectDirectoryJSON").getOrElse("")
+check(connectDirectory.toByteArray().size <= 8192) { "The Connect directory configuration is too large." }
 android {
     namespace = "org.bluefin.android"
     compileSdk = 36
@@ -36,6 +38,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resValue("string", "bluefin_public_catalog_origin", publicCatalogOrigin)
         resValue("string", "bluefin_passkey_relying_party_id", passkeyRelyingPartyId)
+        resValue("string", "bluefin_connect_directory_json", connectDirectory.replace("\\", "\\\\").replace("\"", "\\\""))
         versionCode = 1
         versionName = "0.1.0-prealpha"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
@@ -57,6 +60,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
     implementation("androidx.media3:media3-exoplayer:1.6.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
     implementation("androidx.media3:media3-ui:1.6.1")

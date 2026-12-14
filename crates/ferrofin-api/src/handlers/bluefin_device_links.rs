@@ -70,6 +70,10 @@ pub struct Service {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    #[serde(default)]
+    issue: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer_state: Option<bluefin_mesh_connect::device_link::IssuerSnapshot>,
     peers: Vec<Peer>,
     pending: Option<Pending>,
     #[serde(default)]
@@ -258,14 +262,24 @@ impl Service {
         let mut profile = Profile::new(*identity.export_seed());
         profile.peers = saved.peers;
         profile.pending = saved.pending;
+        profile.issue = saved.issue;
+        profile.issuer_state = saved.issuer_state;
         profile.notification_groups = saved.notification_groups;
         profile.mesh_paused = saved.mesh_paused;
         profile.peer_routes = saved.peer_routes;
         profile.validate().map_err(storage)?;
+        let host = match profile.issuer_state.clone() {
+            Some(snapshot) => Some(
+                DeviceLinkHost::restore(&identity, bind, relays.clone(), snapshot)
+                    .await
+                    .map_err(network)?,
+            ),
+            None => None,
+        };
         let owner = Owner {
             profile,
             revision: row.try_get("Revision").map_err(storage)?,
-            host: None,
+            host,
             next_attempt: Instant::now(),
             error: None,
             protocols: Manager::with_bind(bind),
@@ -287,6 +301,8 @@ impl Service {
     async fn save(&self, owner: &mut Owner, profile: Profile) -> Result<(), ApiError> {
         profile.validate().map_err(storage)?;
         let serialized = serde_json::to_string(&Saved {
+            issue: profile.issue,
+            issuer_state: profile.issuer_state.clone(),
             peers: profile.peers.clone(),
             pending: profile.pending.clone(),
             notification_groups: profile.notification_groups.clone(),
@@ -312,7 +328,36 @@ impl Service {
         Ok(())
     }
 
+    async fn persist_issuer(&self, owner: &mut Owner) -> Result<(), ApiError> {
+        for _ in 0..4 {
+            let Some(host) = owner.host.as_ref() else {
+                return Ok(());
+            };
+            let snapshot = host.snapshot().map_err(network)?;
+            if owner.profile.issuer_state.as_ref() != Some(&snapshot) {
+                let mut next = owner.profile.clone();
+                if next.issue.is_none() {
+                    next.issue = Some(*uuid::Uuid::new_v4().as_bytes());
+                }
+                next.issuer_state = Some(snapshot.clone());
+                self.save(owner, next).await?;
+            }
+            match owner
+                .host
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .persisted(&snapshot)
+            {
+                Ok(()) => return Ok(()),
+                Err(Error::InvalidMessage) => continue,
+                Err(error) => return Err(network(error)),
+            }
+        }
+        Err(unavailable())
+    }
+
     async fn reconcile(&self, owner: &mut Owner) -> Result<(), ApiError> {
+        self.persist_issuer(owner).await?;
         let Some(host) = owner.host.as_ref() else {
             return Ok(());
         };
@@ -328,20 +373,35 @@ impl Service {
                     .remember_route(peer, address.relay_urls, address.direct_addresses)
                     .map_err(ApiError::Conflict)?;
             }
+            let snapshot = host.snapshot().map_err(network)?;
+            changed |= next.issuer_state.as_ref() != Some(&snapshot);
+            next.issuer_state = Some(snapshot);
             if changed {
                 self.save(owner, next).await?;
             }
-            status = owner
+            self.persist_issuer(owner).await?;
+            owner
                 .host
                 .as_ref()
                 .ok_or_else(unavailable)?
                 .seal(Some(peer))
+                .map_err(network)?;
+            self.persist_issuer(owner).await?;
+            status = owner
+                .host
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .status()
                 .map_err(network)?;
         }
         if status.replaceable
             && let Some(host) = owner.host.take()
         {
             host.retire().await;
+            let mut next = owner.profile.clone();
+            next.issue = None;
+            next.issuer_state = None;
+            self.save(owner, next).await?;
         }
         Ok(())
     }
@@ -479,6 +539,10 @@ impl Service {
             let _ = (&mut attempt.task).await;
         }
         owner.protocols.shutdown().await;
+        if let Err(error) = self.persist_issuer(&mut owner).await {
+            owner.error = Some(error.to_string());
+            let _ = self.publish(&owner);
+        }
         if let Some(host) = owner.host.take() {
             host.retire().await;
         }
@@ -548,7 +612,7 @@ impl Service {
                 }
                 if owner.host.is_none() {
                     owner.host = Some(
-                        DeviceLinkHost::issue_with_lifetime(
+                        DeviceLinkHost::issue_durable_with_lifetime(
                             &self.identity,
                             self.bind,
                             self.relays.clone(),
@@ -557,6 +621,7 @@ impl Service {
                         .await
                         .map_err(network)?,
                     );
+                    self.persist_issuer(owner).await?;
                 }
             }
             Command::Claim { code } => {
@@ -971,6 +1036,11 @@ mod tests {
         let db = database().await;
         let receiver = peer(db.clone(), 94).await;
         let issuer = peer(database().await, 95).await;
+        let (stop, signal) = watch::channel(false);
+        let issuer_worker = {
+            let issuer = issuer.clone();
+            tokio::spawn(async move { issuer.run(signal).await })
+        };
         let code = command(
             &issuer,
             Command::Issue {
@@ -1027,7 +1097,65 @@ mod tests {
             ));
             assert!(owner.profile.peers.is_empty());
         }
-        let host = issuer.owner.lock().await.host.take().unwrap();
-        host.retire().await;
+        stop.send_replace(true);
+        issuer_worker.await.unwrap();
+    }
+    #[tokio::test]
+    async fn the_issued_capsule_survives_service_restart_before_the_receiver_returns() {
+        let db = database().await;
+        let issuer = peer(db.clone(), 96).await;
+        let (stop, signal) = watch::channel(false);
+        let worker = {
+            let issuer = issuer.clone();
+            tokio::spawn(async move { issuer.run(signal).await })
+        };
+        let issued = command(
+            &issuer,
+            Command::Issue {
+                lifetime_seconds: 300,
+            },
+        )
+        .await;
+        let code = issued.code.unwrap();
+        let stored = issuer
+            .owner
+            .lock()
+            .await
+            .profile
+            .issuer_state
+            .clone()
+            .unwrap();
+        assert_eq!(stored.invitation.to_code().unwrap(), code);
+        stop.send_replace(true);
+        worker.await.unwrap();
+        drop(issuer);
+        let issuer = peer(db, 96).await;
+        assert_eq!(
+            issuer.current_view().unwrap().code.as_deref(),
+            Some(code.as_str())
+        );
+        assert!(issuer.owner.lock().await.profile.issuer_state.as_ref() == Some(&stored));
+        let receiver = peer(database().await, 97).await;
+        let (stop, signal) = watch::channel(false);
+        let start = |service: Arc<Service>| {
+            let signal = signal.clone();
+            tokio::spawn(async move { service.run(signal).await })
+        };
+        let issuer_worker = start(issuer.clone());
+        let receiver_worker = start(receiver.clone());
+        command(&receiver, Command::Claim { code }).await;
+        wait_link(&issuer, &receiver).await;
+        assert_eq!(
+            issuer.current_view().unwrap().peers[0].endpoint_id,
+            receiver.endpoint
+        );
+        assert_eq!(
+            receiver.current_view().unwrap().peers[0].endpoint_id,
+            issuer.endpoint
+        );
+        stop.send_replace(true);
+        issuer_worker.await.unwrap();
+        receiver_worker.await.unwrap();
+        assert!(issuer.owner.lock().await.profile.issuer_state.is_none());
     }
 }

@@ -69,6 +69,7 @@ fn device_link_operation(op: &str) -> bool {
             | "meshInviteQr"
             | "meshDeviceLinkIssue"
             | "meshDeviceLinkStatus"
+            | "meshDeviceLinkPersisted"
             | "meshDeviceLinkRetire"
             | "meshDeviceLinkClaimPrepare"
             | "meshDeviceLinkClaimConfirm"
@@ -81,8 +82,9 @@ fn validate_device_link_fields(v: &Value, op: &str) -> Result<(), String> {
         "meshInviteDecode" => &["code"],
         "meshInviteQr" => &["code", "appearance"],
         "meshDeviceLinkIssue" => &["deviceSeed", "requestId", "relayAllowlist", "lifetimeSeconds"],
-        "meshDeviceLinkStatus" => &["deviceSeed", "requestId"],
-        "meshDeviceLinkRetire" => &["deviceSeed", "requestId", "savedPeer"],
+        "meshDeviceLinkStatus" | "meshDeviceLinkPersisted" =>
+            &["deviceSeed", "requestId", "issuerState", "relayAllowlist"],
+        "meshDeviceLinkRetire" => &["deviceSeed", "requestId", "savedPeer", "issuerState", "relayAllowlist"],
         "meshDeviceLinkClaimPrepare"
         | "meshDeviceLinkClaimConfirm"
         | "meshDeviceLinkClaimAcknowledge" => {

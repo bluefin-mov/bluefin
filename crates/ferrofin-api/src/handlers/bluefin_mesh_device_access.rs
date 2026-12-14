@@ -1,0 +1,571 @@
+//! Durable device access through an already pinned library owner.
+//!
+//! The short code locates a request. Only an authenticated account can approve
+//! it, and only the original PQ-authenticated installation can obtain its grant.
+//! No receiving-device listener, invitation secret, or live approving client is
+//! needed once approval has committed.
+use super::*;
+use axum::extract::DefaultBodyLimit;
+use bluefin_mesh_connect::protocol::DeviceAccessStatus;
+use sqlx::sqlite::SqliteRow;
+
+const ACCESS_WINDOW_MS: i64 = 2 * 60 * 60 * 1000;
+const MAX_PENDING_PER_DEVICE: i64 = 4;
+const LOOKUP_WINDOW_MS: i64 = 60_000;
+const MAX_LOOKUPS_PER_WINDOW: i64 = 12;
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+fn invalid_code() -> ApiError {
+    ApiError::BadRequest("This connection code is unavailable or expired.".into())
+}
+
+fn id(value: &str) -> Result<[u8; 32], ApiError> {
+    if !id_valid(value) {
+        return Err(failed());
+    }
+    let mut bytes = [0; 32];
+    for (at, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[at * 2..at * 2 + 2], 16).map_err(|_| failed())?;
+    }
+    if bytes == [0; 32] {
+        return Err(failed());
+    }
+    Ok(bytes)
+}
+
+fn array(value: Vec<u8>) -> Result<[u8; 32], ApiError> {
+    value.try_into().map_err(|_| failed())
+}
+
+fn canonical_code(value: &str) -> Result<String, ApiError> {
+    bluefin_mesh_connect::library_link::normalize_short_code(value).map_err(|_| invalid_code())
+}
+
+fn new_code() -> Result<String, ApiError> {
+    let bytes = random()?;
+    let mut value = 0u64;
+    for byte in &bytes[..5] {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Ok((0..8)
+        .rev()
+        .map(|shift| char::from(ALPHABET[((value >> (shift * 5)) & 31) as usize]))
+        .collect())
+}
+
+fn display_code(code: &str) -> String {
+    format!("{}-{}", &code[..4], &code[4..])
+}
+
+fn registered_reply(row: &SqliteRow) -> Result<Value, ApiError> {
+    let response = Response::DeviceAccessRegistered {
+        request_id: array(row.get("RegisterRequestId"))?,
+        registration_id: array(row.get("Id"))?,
+        short_code: display_code(&row.get::<String, _>("ShortCode")),
+        expires_at_unix_ms: u64::try_from(row.get::<i64, _>("Expires")).map_err(storage)?,
+    };
+    serde_json::to_value(Envelope::new(response)).map_err(storage)
+}
+
+fn access_reply(
+    request_id: [u8; 32],
+    status: DeviceAccessStatus,
+    session: Option<Value>,
+) -> Result<Value, ApiError> {
+    serde_json::to_value(Envelope::new(Response::DeviceAccessState {
+        request_id,
+        state: status,
+        session,
+    }))
+    .map_err(storage)
+}
+
+fn approval_reply(row: &SqliteRow) -> Value {
+    json!({
+        "state":"approved",
+        "registrationId":hex(&row.get::<Vec<u8>, _>("Id")),
+        "recipientFingerprint":hex(&digest(&row.get::<Vec<u8>, _>("DevicePublicKey"))),
+        "expiresAtUnixMs":row.get::<Option<i64>, _>("ApprovedExpires").unwrap_or_else(|| row.get("Expires"))
+    })
+}
+
+impl Service {
+    fn access_authority_matches(&self, row: &SqliteRow) -> bool {
+        row.get::<Vec<u8>, _>("AuthorityId") == self.authority
+            && u64::try_from(row.get::<i64, _>("AuthorityGeneration")).ok() == Some(self.generation)
+    }
+
+    // The caller holds this process's mesh gate. The SQL epoch check also fences
+    // a replaced process before any durable effect.
+    pub(super) async fn register_access(
+        &self,
+        state: &AppState,
+        device: DeviceRequest<'_>,
+        label: &str,
+    ) -> Result<Value, ApiError> {
+        crate::mesh_transport::require_network(state)?;
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.live_tx(&mut tx).await?;
+        if let Some(row) =
+            sqlx::query("SELECT * FROM BluefinDeviceAccess WHERE RegisterRequestId=?")
+                .bind(device.request_id.to_vec())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?
+        {
+            if row.get::<Vec<u8>, _>("DevicePublicKey") != device.peer
+                || row.get::<Vec<u8>, _>("RegisterRequestHash") != device.request_hash
+                || !self.access_authority_matches(&row)
+            {
+                return Err(failed());
+            }
+            let response = registered_reply(&row)?;
+            tx.commit().await.map_err(storage)?;
+            return Ok(response);
+        }
+
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM BluefinMeshReceipts WHERE RequestId=?)",
+        )
+        .bind(device.request_id.to_vec())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if occupied {
+            return Err(failed());
+        }
+        let at = now();
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM BluefinDeviceAccess
+             WHERE (State='pending' AND Expires>?) OR (State='approved' AND ApprovedExpires>?)",
+        )
+        .bind(at)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let own: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM BluefinDeviceAccess
+             WHERE DevicePublicKey=? AND ((State='pending' AND Expires>?) OR (State='approved' AND ApprovedExpires>?))",
+        )
+        .bind(device.peer)
+        .bind(at).bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let retained: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BluefinDeviceAccess")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage)?;
+        if active >= MAX_PENDING as i64 || own >= MAX_PENDING_PER_DEVICE || retained >= MAX_RECORDS
+        {
+            return Err(ApiError::ServiceUnavailable(
+                "There are too many pending device connections. Try again later.".into(),
+            ));
+        }
+        let expires = at.checked_add(ACCESS_WINDOW_MS).ok_or_else(failed)?;
+        for _ in 0..8 {
+            let registration = random()?;
+            if registration == [0; 32] {
+                continue;
+            }
+            let short_code = new_code()?;
+            let changed = sqlx::query(
+                "INSERT INTO BluefinDeviceAccess
+                 (Id,RegisterRequestId,RegisterRequestHash,AuthorityId,AuthorityGeneration,
+                  DevicePublicKey,DeviceLabel,ShortCode,Created,Expires,State)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,'pending')
+                 ON CONFLICT(ShortCode) DO NOTHING",
+            )
+            .bind(registration.to_vec())
+            .bind(device.request_id.to_vec())
+            .bind(device.request_hash.to_vec())
+            .bind(self.authority.to_vec())
+            .bind(i64::try_from(self.generation).map_err(storage)?)
+            .bind(device.peer)
+            .bind(label)
+            .bind(short_code)
+            .bind(at)
+            .bind(expires)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?
+            .rows_affected();
+            if changed == 1 {
+                let row = sqlx::query("SELECT * FROM BluefinDeviceAccess WHERE Id=?")
+                    .bind(registration.to_vec())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                let response = registered_reply(&row)?;
+                tx.commit().await.map_err(storage)?;
+                return Ok(response);
+            }
+        }
+        Err(ApiError::ServiceUnavailable(
+            "Please retry the connection shortly.".into(),
+        ))
+    }
+
+    pub(super) async fn resolve_access(
+        &self,
+        state: &AppState,
+        device: DeviceRequest<'_>,
+        registration: [u8; 32],
+    ) -> Result<Value, ApiError> {
+        crate::mesh_transport::require_network(state)?;
+        let row = sqlx::query("SELECT * FROM BluefinDeviceAccess WHERE Id=?")
+            .bind(registration.to_vec())
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(storage)?
+            .ok_or_else(failed)?;
+        if row.get::<Vec<u8>, _>("DevicePublicKey") != device.peer {
+            return Err(failed());
+        }
+        let denied = || access_reply(device.request_id, DeviceAccessStatus::Denied, None);
+        if !self.access_authority_matches(&row) {
+            return denied();
+        }
+        let saved_state: String = row.get("State");
+        if saved_state == "denied" {
+            return denied();
+        }
+        let deadline = if saved_state == "approved" {
+            row.get::<Option<i64>, _>("ApprovedExpires")
+                .ok_or_else(failed)?
+        } else {
+            row.get::<i64, _>("Expires")
+        };
+        if saved_state != "consumed" && deadline <= now() {
+            return access_reply(device.request_id, DeviceAccessStatus::Expired, None);
+        }
+        if saved_state == "pending" {
+            return access_reply(device.request_id, DeviceAccessStatus::Pending, None);
+        }
+
+        // Match the existing account owner's mesh -> policy -> writer lock order.
+        let _policy_gate = state.account_gate.lock().await;
+        let user_text = row.get::<Option<String>, _>("UserId").ok_or_else(failed)?;
+        let user = Uuid::parse_str(&user_text).map_err(|_| failed())?;
+        match self.account_allowed(state, user).await {
+            Ok(()) => {}
+            Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) => return denied(),
+            Err(error) => return Err(error),
+        }
+
+        if saved_state == "consumed" {
+            if row.get::<Option<Vec<u8>>, _>("ResolveRequestId").as_deref()
+                != Some(device.request_id.as_slice())
+                || row
+                    .get::<Option<Vec<u8>>, _>("ResolveRequestHash")
+                    .as_deref()
+                    != Some(device.request_hash.as_slice())
+            {
+                return denied();
+            }
+            let session = row
+                .get::<Option<String>, _>("SessionId")
+                .ok_or_else(failed)?;
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM BluefinMeshSessions
+                 WHERE Id=? AND DevicePublicKey=? AND UserId=? AND Revoked=0 AND Expires>?)",
+            )
+            .bind(&session)
+            .bind(device.peer)
+            .bind(&user_text)
+            .bind(now())
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(storage)?;
+            if !active {
+                return denied();
+            }
+            let receipt = sqlx::query(
+                "SELECT DevicePublicKey,RequestHash,Response FROM BluefinMeshReceipts WHERE RequestId=?",
+            )
+            .bind(device.request_id.to_vec())
+            .fetch_optional(self.db.pool()).await.map_err(storage)?
+            .ok_or_else(failed)?;
+            if receipt.get::<Vec<u8>, _>("DevicePublicKey") != device.peer
+                || receipt.get::<Vec<u8>, _>("RequestHash") != device.request_hash
+            {
+                return Err(failed());
+            }
+            let saved: Value =
+                serde_json::from_str(&receipt.get::<String, _>("Response")).map_err(storage)?;
+            if saved["body"]["type"] != "device_access_state"
+                || saved["body"]["state"] != "approved"
+                || saved["body"]["session"]["id"] != session
+            {
+                return Err(failed());
+            }
+            return Ok(saved);
+        }
+        if saved_state != "approved" {
+            return denied();
+        }
+
+        let created = now();
+        let session_id = hex(&random()?);
+        let session = self
+            .descriptor(state, &session_id, user, created + SESSION_MS)
+            .await?;
+        let response = access_reply(
+            device.request_id,
+            DeviceAccessStatus::Approved,
+            Some(session),
+        )?;
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.live_tx(&mut tx).await?;
+        let changed = sqlx::query(
+            "UPDATE BluefinDeviceAccess
+             SET State='consumed',SessionId=?,ResolveRequestId=?,ResolveRequestHash=?
+             WHERE Id=? AND State='approved' AND UserId=? AND DevicePublicKey=? AND ApprovedExpires>?
+               AND AuthorityId=? AND AuthorityGeneration=?
+               AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=BluefinDeviceAccess.UserId AND Kind=? AND Value!=0)
+               AND EXISTS(SELECT 1 FROM Permissions WHERE UserId=BluefinDeviceAccess.UserId AND Kind=? AND Value!=0)",
+        )
+        .bind(&session_id).bind(device.request_id.to_vec()).bind(device.request_hash.to_vec())
+        .bind(registration.to_vec()).bind(user_text).bind(device.peer).bind(now())
+        .bind(self.authority.to_vec()).bind(i64::try_from(self.generation).map_err(storage)?)
+        .bind(i32::from(PermissionKind::IsDisabled))
+        .bind(i32::from(PermissionKind::EnableRemoteAccess))
+        .execute(&mut *tx).await.map_err(storage)?.rows_affected();
+        if changed != 1 {
+            return denied();
+        }
+        self.insert_session(
+            &mut tx,
+            &session_id,
+            user,
+            device.peer,
+            &row.get::<String, _>("DeviceLabel"),
+            created,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO BluefinMeshReceipts(RequestId,DevicePublicKey,RequestHash,Response)
+             VALUES(?,?,?,?)",
+        )
+        .bind(device.request_id.to_vec())
+        .bind(device.peer)
+        .bind(device.request_hash.to_vec())
+        .bind(serde_json::to_string(&response).map_err(storage)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(response)
+    }
+
+    async fn preview_access(
+        &self,
+        state: &AppState,
+        user: Uuid,
+        code: &str,
+    ) -> Result<Value, ApiError> {
+        let code = canonical_code(code)?;
+        let _gate = self.gate.lock().await;
+        let _policy_gate = state.account_gate.lock().await;
+        self.live().await?;
+        self.account_allowed(state, user).await?;
+        crate::mesh_transport::require_network(state)?;
+        let at = now();
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.live_tx(&mut tx).await?;
+        let attempts: i64 = sqlx::query_scalar(
+            "INSERT INTO BluefinDeviceAccessLookups(UserId,WindowStart,Attempts) VALUES(?,?,1)
+             ON CONFLICT(UserId) DO UPDATE SET
+               Attempts=CASE WHEN WindowStart<=? THEN 1 ELSE Attempts+1 END,
+               WindowStart=CASE WHEN WindowStart<=? THEN excluded.WindowStart ELSE WindowStart END
+             RETURNING Attempts",
+        )
+        .bind(guid_to_db(user))
+        .bind(at)
+        .bind(at - LOOKUP_WINDOW_MS)
+        .bind(at - LOOKUP_WINDOW_MS)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if attempts > MAX_LOOKUPS_PER_WINDOW {
+            tx.commit().await.map_err(storage)?;
+            return Err(ApiError::ServiceUnavailable(
+                "Too many connection code lookups. Try again shortly.".into(),
+            ));
+        }
+        let row = sqlx::query(
+            "SELECT * FROM BluefinDeviceAccess WHERE ShortCode=? AND Expires>?
+             AND State IN ('pending','approved') AND (UserId IS NULL OR UserId=?)",
+        )
+        .bind(code)
+        .bind(at)
+        .bind(guid_to_db(user))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
+        let row = row.ok_or_else(invalid_code)?;
+        if !self.access_authority_matches(&row) {
+            return Err(invalid_code());
+        }
+        Ok(json!({
+            "registrationId":hex(&row.get::<Vec<u8>, _>("Id")),
+            "recipientFingerprint":hex(&digest(&row.get::<Vec<u8>, _>("DevicePublicKey"))),
+            "deviceLabel":row.get::<String, _>("DeviceLabel"),
+            "expiresAtUnixMs":row.get::<i64, _>("Expires")
+        }))
+    }
+
+    async fn approve_access(
+        &self,
+        state: &AppState,
+        user: Uuid,
+        input: ApproveInput,
+    ) -> Result<Value, ApiError> {
+        let registration = id(&input.registration_id)?;
+        let operation = id(&input.request_id)?;
+        let fingerprint = id(&input.recipient_fingerprint)?;
+        let _gate = self.gate.lock().await;
+        let _policy_gate = state.account_gate.lock().await;
+        self.live().await?;
+        self.account_allowed(state, user).await?;
+        crate::mesh_transport::require_network(state)?;
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.live_tx(&mut tx).await?;
+        let row = sqlx::query("SELECT * FROM BluefinDeviceAccess WHERE Id=?")
+            .bind(registration.to_vec())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?
+            .ok_or_else(failed)?;
+        if !self.access_authority_matches(&row)
+            || digest(&row.get::<Vec<u8>, _>("DevicePublicKey")) != fingerprint
+        {
+            return Err(failed());
+        }
+        let own = guid_to_db(user);
+        let saved_state: String = row.get("State");
+        if matches!(saved_state.as_str(), "approved" | "consumed")
+            && row.get::<Option<String>, _>("UserId").as_deref() == Some(own.as_str())
+            && row
+                .get::<Option<Vec<u8>>, _>("ApprovalRequestId")
+                .as_deref()
+                == Some(operation.as_slice())
+        {
+            let result = approval_reply(&row);
+            tx.commit().await.map_err(storage)?;
+            return Ok(result);
+        }
+        if saved_state != "pending" || row.get::<i64, _>("Expires") <= now() {
+            return Err(used());
+        }
+        let reused: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM BluefinDeviceAccess WHERE ApprovalRequestId=?)",
+        )
+        .bind(operation.to_vec())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if reused {
+            return Err(failed());
+        }
+        let approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
+        let changed = sqlx::query(
+            "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?
+             WHERE Id=? AND State='pending' AND Expires>?
+               AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)
+               AND EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)",
+        )
+        .bind(&own).bind(operation.to_vec()).bind(approved_expires).bind(registration.to_vec()).bind(now())
+        .bind(&own).bind(i32::from(PermissionKind::IsDisabled))
+        .bind(&own).bind(i32::from(PermissionKind::EnableRemoteAccess))
+        .execute(&mut *tx).await.map_err(storage)?.rows_affected();
+        if changed != 1 {
+            return Err(failed());
+        }
+        let updated = sqlx::query("SELECT * FROM BluefinDeviceAccess WHERE Id=?")
+            .bind(registration.to_vec())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage)?;
+        let result = approval_reply(&updated);
+        tx.commit().await.map_err(storage)?;
+        Ok(result)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewInput {
+    short_code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApproveInput {
+    registration_id: String,
+    request_id: String,
+    recipient_fingerprint: String,
+}
+
+fn own_account(auth: &ferrofin_traits::options::AuthorizationInfo) -> Result<Uuid, ApiError> {
+    if auth.is_api_key {
+        return Err(failed());
+    }
+    auth.user
+        .as_ref()
+        .and_then(|user| Uuid::parse_str(&user.id).ok())
+        .ok_or_else(failed)
+}
+
+async fn preview(
+    State(state): State<AppState>,
+    RequireAuth(auth): RequireAuth,
+    Json(input): Json<PreviewInput>,
+) -> Result<Json<Value>, ApiError> {
+    let user = own_account(&auth)?;
+    Ok(Json(
+        owner(&state)?
+            .preview_access(&state, user, &input.short_code)
+            .await?,
+    ))
+}
+
+async fn approve(
+    State(state): State<AppState>,
+    RequireAuth(auth): RequireAuth,
+    Json(input): Json<ApproveInput>,
+) -> Result<Json<Value>, ApiError> {
+    let user = own_account(&auth)?;
+    Ok(Json(
+        owner(&state)?.approve_access(&state, user, input).await?,
+    ))
+}
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/Bluefin/Accounts/Mesh/DeviceAccess/Preview", post(preview))
+        .route("/Bluefin/Accounts/Mesh/DeviceAccess/Approve", post(approve))
+        .layer(DefaultBodyLimit::max(2048))
+}

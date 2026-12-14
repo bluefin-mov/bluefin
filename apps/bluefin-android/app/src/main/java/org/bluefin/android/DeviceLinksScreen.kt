@@ -158,6 +158,8 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
 
 @Composable internal fun DeviceLinksScreen(core: CoreClient, television: Boolean, issueRequest: Long,
     inbox: MeshIntentInbox?, issueHandled: (Long) -> Unit, account: () -> Unit, done: () -> Unit) {
+    val libraryProgress by core.libraryLinks.progress.collectAsState()
+    val shortOffer by core.libraryLinks.offerCode.collectAsState()
     var connectedLibrary by remember(core) { mutableStateOf(false) }
     if (connectedLibrary) {
         ConnectedLibraryDevicesScreen(core, television) { connectedLibrary = false }
@@ -217,6 +219,11 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
     suspend fun receive(raw: String) {
         val draft = memory.draft
         try {
+            if (normalizeLibraryShortCode(raw) != null) {
+                core.libraryLinks.approveShortCode(raw)
+                if (state.isAttached && memory.draft.revision == draft.revision) memory.clearDraft(draft.revision)
+                return
+            }
             val checked = coordinator.inspect(raw)
             if (!state.isAttached) return
             if (memory.draft.revision != draft.revision) {
@@ -335,7 +342,12 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             Text("Bluefin Connect", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
             TextButton(onClick = done) { Text("Done") }
         }
-        Text("Link two Bluefin devices directly. Each code can connect one device.")
+        Text("Connect once to link both devices and join the libraries your other device can share.")
+        if (libraryProgress.message.isNotEmpty()) Text(libraryProgress.message)
+        libraryProgress.shortCode?.let {
+            Text(it, style = MaterialTheme.typography.headlineSmall)
+            Text("Your linked device approves this automatically. You can close this screen.")
+        }
         if (state.busy || importing) LinearProgressIndicator(Modifier.fillMaxWidth())
         state.problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         memory.notice?.let { notice ->
@@ -345,6 +357,14 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         view?.notice?.let { Text(it) }
         if (invite != null) {
             key(invite.handle) { DeviceLinkQr(core, invite, television) }
+            shortOffer?.takeIf { it.first == invite.handle }?.second?.let { short ->
+                Text(short, style = MaterialTheme.typography.headlineLarge)
+                val clipboardContext = LocalContext.current
+                TextButton(onClick = {
+                    (clipboardContext.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                        .setPrimaryClip(ClipData.newPlainText("Bluefin connection code", short))
+                }) { Text("Copy connection code") }
+            }
             Text("Scan this code from Bluefin on your other device.")
             OutlinedButton(onClick = { scope.launch { state.closeCode() } }, enabled = !state.busy) { Text("Close code") }
         } else {
@@ -405,7 +425,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                 TextButton(onClick = { peerToForget = peer }, enabled = !state.busy && view?.pending != true) { Text("Remove") }
             }
         }
-        Text("A device link identifies this peer. Library and media access are granted separately.")
+        Text("Shared libraries connect directly to their server. Your other device does not need to stay open for playback.")
         DeviceMeshProtocolsPanel(coordinator, view, television, state.busy || importing) { state.refresh() }
         DevicePeerMusicPanel(core, coordinator, view, television, state.busy || importing) { state.refresh() }
 

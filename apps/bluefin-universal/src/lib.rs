@@ -15,6 +15,8 @@ mod desktop_device_links_view;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_device_vault;
 #[cfg(not(target_arch = "wasm32"))]
+mod desktop_library_links;
+#[cfg(not(target_arch = "wasm32"))]
 mod desktop_passkey;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod desktop_peer_audio;

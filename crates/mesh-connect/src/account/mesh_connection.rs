@@ -98,7 +98,7 @@ pub fn policy(v: &Value) -> Result<RelayPolicy> {
     };
     RelayPolicy::allowlist(urls).map_err(|_| err("The configured relay policy is invalid."))
 }
-async fn exchange(
+pub(super) async fn exchange(
     v: &Value,
     identity: &DeviceIdentity,
     server: &ServerAddress,
@@ -130,7 +130,7 @@ async fn exchange_at_generation(
 fn onboarding_retry_allowed(message: &Value) -> bool {
     matches!(
         message["body"]["type"].as_str(),
-        Some("begin" | "finish" | "status" | "device_enroll" | "device_enroll_resolve")
+        Some("begin" | "finish" | "status" | "device_enroll" | "device_enroll_resolve" | "device_access_register" | "device_access_resolve" | "connect_offer_resolve")
     )
 }
 async fn exchange_once(
@@ -339,9 +339,11 @@ pub fn close_resources() -> Result<()> {
         .block_on(pool::close_all())
         .map_err(pool::Failure::message);
     let approvals = super::mesh_approval_return::close_resources();
+    let library_links = super::library_link::close_resources();
     let proxies = super::mesh_proxy::stop_all();
     closed?;
     approvals?;
+    library_links?;
     proxies
 }
 fn device_enrollment_request(v: &Value) -> Result<(Request, ServerAddress)> {

@@ -812,10 +812,25 @@ impl Service {
             request_id,
             request_hash,
         };
+        match &envelope.body {
+            Request::ConnectOfferResolve { short_code, .. } => {
+                return self.resolve_offer(state, device, short_code).await;
+            }
+            Request::DeviceAccessRegister { device_label, .. } => {
+                return self.register_access(state, device, device_label).await;
+            }
+            Request::DeviceAccessResolve { registration_id, .. } => {
+                return self.resolve_access(state, device, *registration_id).await;
+            }
+            _ => {}
+        }
         if let Some(saved) = self.replay_receipt(state, device, &envelope.body).await? {
             return Ok(saved);
         }
         match envelope.body {
+            Request::ConnectOfferResolve { .. } | Request::DeviceAccessRegister { .. } | Request::DeviceAccessResolve { .. } => {
+                Err(failed())
+            }
             Request::DeviceEnroll {
                 request_id,
                 invitation,
@@ -2166,6 +2181,8 @@ async fn invite_status(
 pub(crate) fn routes() -> Router<AppState> {
     web::routes()
         .merge(device_requests::routes())
+        .merge(device_access::routes())
+        .merge(connect_offers::routes())
         .merge(super::bluefin_device_links::routes())
         .route("/Bluefin/Accounts/Mesh/Invite", post(issue))
         .route("/Bluefin/Accounts/Mesh/Invites/{id}", get(invite_status))
@@ -2235,3 +2252,9 @@ mod device_requests;
 
 #[path = "bluefin_mesh_device_enrollment.rs"]
 mod device_enrollment;
+
+#[path = "bluefin_mesh_device_access.rs"]
+mod device_access;
+
+#[path = "bluefin_connect_offers.rs"]
+mod connect_offers;

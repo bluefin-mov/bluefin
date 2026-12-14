@@ -1,0 +1,429 @@
+//! Page-owned, restartable library handoff. Presentation never owns a request.
+//! Each receiver operation is committed before transport, then recovered from
+//! the NAS directly before any attempt to wake its paired authorizing device.
+use super::*;
+use crate::device_link_journal::Profile;
+use mesh_connect::{device_link::Peer,
+    library_link::{LibraryRoute, Registration, RegistrationNotice},
+    browser::library_link::{LibraryLinkHost, exchange as peer_exchange},
+    protocol::DeviceAccessStatus};
+use sha2::{Digest, Sha256};
+
+#[wasm_bindgen(module = "/mesh-platform.js")]
+extern "C" {
+    #[wasm_bindgen(catch,js_name=loadMeshLibraryLinks)]
+    async fn load_links() -> std::result::Result<JsValue,JsValue>;
+    #[wasm_bindgen(catch,js_name=saveMeshLibraryLinks)]
+    async fn save_links(revision:f64,value:Option<String>) -> std::result::Result<JsValue,JsValue>;
+    #[wasm_bindgen(js_name=notifyLibraryLinked)]
+    fn notify_linked();
+}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+struct Receiver {
+    peer: Peer,
+    route: LibraryRoute,
+    request_id: [u8;32],
+    recipient_fingerprint: String,
+    registration_id: Option<[u8;32]>,
+    short_code: Option<String>,
+    state: DeviceAccessStatus,
+    session: Option<Descriptor>,
+    adopted: bool,
+}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+struct Approval {
+    notice: RegistrationNotice,
+    request_id: [u8;32],
+    issuer_session_id: String,
+    approved: bool,
+}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+struct Offer {invitation_id:[u8;32],request_id:[u8;32],issuer_session_id:String,short_code:Option<String>,expires_at_unix_ms:Option<u64>}
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+struct Lookup {short_code:String,request_id:[u8;32],directory:mesh_connect::connect_directory::ConnectDirectory,
+    recipient_fingerprint:String,code:Option<String>,peer:Option<Peer>,complete:bool}
+#[derive(Default,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+struct Journal {version:u16,receivers:Vec<Receiver>,approvals:Vec<Approval>,
+    #[serde(default)] offer:Option<Offer>,#[serde(default)] lookup:Option<Lookup>}
+
+struct Store {revision:u64,journal:Journal}
+impl Store {
+    async fn load() -> Result<Self> {
+        let raw=load_links().await.map_err(|_| "Saved library connections are unavailable.")?
+            .as_string().ok_or("Invalid saved library connections.")?;
+        let record:VaultReply=serde_json::from_str(&raw).map_err(|_| "Invalid saved library connections.")?;
+        let journal = match record.value {
+            Some(value) if value.len()<=131072 => serde_json::from_str(&value).map_err(|_| "Invalid saved library connections.")?,
+            Some(_) => return Err("Saved library connection limit.".into()),
+            None => Journal {version:1,..Default::default()},
+        };
+        let value=Self {revision:record.revision,journal};
+        value.validate()?;
+        Ok(value)
+    }
+    fn validate(&self) -> Result<()> {
+        if self.revision>=9_007_199_254_740_990 || self.journal.version!=1 || self.journal.receivers.len()>32 || self.journal.approvals.len()>64 {
+            return Err("Invalid saved library connection journal.".into());
+        }
+        for receiver in &self.journal.receivers {
+            receiver.route.validate().map_err(|_| failure())?;
+            if receiver.request_id==[0;32] || !valid_id(&receiver.recipient_fingerprint)
+                || receiver.registration_id==Some([0;32]) {return Err(failure());}
+            if let Some(session)=&receiver.session {
+                session.server.validate().map_err(|_|failure())?;
+                origin(&session.api_origin)?;
+                if session.kind!="session" || session.authentication!="mldsa65-device" || !valid_id(&session.id) {return Err(failure());}
+                if session.server.identity()!=receiver.route.server_address.identity() || session.user_id!=receiver.route.user_id {return Err(failure());}
+            }
+        }
+        for approval in &self.journal.approvals {
+            approval.notice.route.validate().map_err(|_| failure())?;
+            if approval.request_id==[0;32] || !valid_id(&approval.issuer_session_id)
+                || !valid_id(&approval.notice.registration_id) || !valid_id(&approval.notice.recipient_fingerprint) {return Err(failure());}
+        }
+        if let Some(offer)=&self.journal.offer {
+            if offer.invitation_id==[0;32] || offer.request_id==[0;32] || !valid_id(&offer.issuer_session_id) {return Err(failure());}
+            if let Some(code)=&offer.short_code {mesh_connect::library_link::normalize_short_code(code).map_err(|_|failure())?;}
+        }
+        if let Some(lookup)=&self.journal.lookup {
+            lookup.directory.validate().map_err(|_|failure())?;
+            mesh_connect::library_link::normalize_short_code(&lookup.short_code).map_err(|_|failure())?;
+            if lookup.request_id==[0;32] || !valid_id(&lookup.recipient_fingerprint) {return Err(failure());}
+            if let Some(code)=&lookup.code {
+                let invitation=ConnectInvite::parse(code).map_err(|_|failure())?;
+                invitation.require_service(mesh_connect::device_link::SERVICE).map_err(|_|failure())?;
+                if lookup.peer!=Some(Peer {endpoint_id:invitation.endpoint_id,certificate_sha256:invitation.server_certificate_sha256}) {return Err(failure());}
+            }
+        }
+        Ok(())
+    }
+    async fn save(&mut self) -> Result<()> {
+        self.validate()?;
+        let value = if self.journal.receivers.is_empty() && self.journal.approvals.is_empty() && self.journal.offer.is_none() && self.journal.lookup.is_none() {None}
+            else {Some(serde_json::to_string(&self.journal).map_err(|_| failure())?)};
+        save_links(self.revision as f64,value).await.map_err(|_| "Library connections changed. The exact request remains saved.")?;
+        self.revision+=1;
+        Ok(())
+    }
+}
+#[derive(Clone)]
+struct ProfileOwner {profile:Profile,remember:bool,suspended:bool}
+thread_local! {
+    static PROFILE: RefCell<Option<ProfileOwner>> = const {RefCell::new(None)};
+    static HOST: RefCell<Option<Rc<LibraryLinkHost>>> = const {RefCell::new(None)};
+    static RUNNING: Cell<bool> = const {Cell::new(false)};
+    static GENERATION: Cell<u64> = const {Cell::new(0)};
+    static NEXT_PEER: Cell<usize> = const {Cell::new(0)};
+    static OFFER_CODE: RefCell<Option<([u8;32],String)>> = const {RefCell::new(None)};
+}
+fn generation()->u64 {GENERATION.with(Cell::get)}
+fn current(stamp:u64)->Result<()> {
+    ensure_page()?;
+    if generation()!=stamp {return Err("The device or account connection changed.".into());}
+    Ok(())
+}
+/// Called immediately after profile commit, even when no Connect view is open.
+pub(crate) fn update_profile(profile:Profile,remember:bool,suspended:bool) {
+    let key_changed=PROFILE.with(|saved|saved.borrow().as_ref().is_some_and(|saved|saved.profile.seed!=profile.seed));
+    let changed=PROFILE.with(|saved| saved.borrow().as_ref().is_none_or(|saved|
+        saved.profile.seed!=profile.seed || saved.profile.peers!=profile.peers
+        || saved.profile.peer_routes!=profile.peer_routes || saved.profile.mesh_paused!=profile.mesh_paused
+        || saved.suspended!=suspended || saved.remember!=remember));
+    if changed {GENERATION.with(|value|value.set(value.get().wrapping_add(1)));}
+    let peers=if suspended || profile.mesh_paused {vec![]} else {profile.peers.clone()};
+    // Removal/backgrounding fences the already running listener synchronously.
+    if changed {HOST.with(|host| {if let Some(host)=host.borrow().as_ref(){let _=host.configure(peers,vec![]);}});}
+    if key_changed {HOST.with(|host|*host.borrow_mut()=None);}
+    PROFILE.with(|saved|*saved.borrow_mut()=Some(ProfileOwner {profile,remember,suspended}));
+    if !RUNNING.with(|running|running.replace(true)) {
+        wasm_bindgen_futures::spawn_local(async {
+            while ensure_page().is_ok() && PROFILE.with(|value|value.borrow().is_some()) {
+                let _=tick().await;
+                n0_future::time::sleep(Duration::from_secs(2)).await;
+            }
+            RUNNING.with(|value|value.set(false));
+        });
+    }
+}
+pub(crate) fn account_changed() {
+    GENERATION.with(|value|value.set(value.get().wrapping_add(1)));
+    HOST.with(|host|{if let Some(host)=host.borrow().as_ref(){let _=host.configure(vec![],vec![]);}});
+}
+pub(crate) fn stop() {
+    account_changed();
+    PROFILE.with(|value|*value.borrow_mut()=None);
+    HOST.with(|value|*value.borrow_mut()=None);
+}
+fn hex(value:&[u8])->String {crate::device_link_journal::hex(value)}
+async fn mailbox(identity:&DeviceIdentity,route:&LibraryRoute,request:Request)->Result<Response> {
+    route.validate().map_err(|_|failure())?;
+    request.validate().map_err(|_|failure())?;
+    let endpoint=PqcEndpoint::client_with_policy(identity,policy().await?).await.map_err(|_|failure())?;
+    let message=serde_json::to_value(Envelope::new(request)).map_err(|_|failure())?;
+    let response=exchange(&endpoint,&route.server_address,&message).await;
+    endpoint.close().await;
+    let response:Envelope<Response>=serde_json::from_value(response?).map_err(|_|failure())?;
+    response.require_version().map_err(|_|failure())?;
+    Ok(response.body)
+}
+async fn issuer(stamp:u64)->Result<Option<(String,LibraryRoute)>> {
+    let vault=Vault::load().await?;
+    let Some(saved)=vault.saved else {return Ok(None)};
+    let Phase::Connected {descriptor,logout_id:None}=&saved.state else {return Ok(None)};
+    let descriptor=descriptor.clone();
+    let handle=format!("{HANDLE_PREFIX}{}",descriptor.id);
+    if connected(&handle).is_err() {
+        let Ok(_operation)=Operation::enter() else {return Ok(None)};
+        current(stamp)?;
+        let _=install(saved,descriptor.clone(),PAIRING_GENERATION.with(Cell::get)).await?;
+        current(stamp)?;
+        notify_linked();
+    }
+    let session=connected(&handle)?;
+    ensure_current(&session).await?;
+    let route=LibraryRoute::new(descriptor.server,descriptor.user_id,"Library".to_owned()).map_err(|_|failure())?;
+    Ok(Some((handle,route)))
+}
+async fn tick()->Result<()> {
+    let owner=PROFILE.with(|value|value.borrow().clone()).ok_or("No linked device owner.")?;
+    if owner.suspended || owner.profile.mesh_paused {return Ok(());}
+    let stamp=generation();
+    // Remembered pairing already represents the user's storage choice. Avoid
+    // switching storage underneath an existing temporary account ceremony.
+    if owner.remember && !remembered_storage() && Vault::load().await?.saved.is_none() {
+        select_connection_storage(true).await?;
+    }
+    let seed=installation_identity().await?;
+    let enrollment=DeviceIdentity::from_seed(seed).map_err(|_|failure())?;
+    let recipient_fingerprint=hex(&Sha256::digest(enrollment.public_key()));
+    let pairing=DeviceIdentity::from_seed(owner.profile.seed).map_err(|_|failure())?;
+    let issuer=issuer(stamp).await?;
+    let routes=issuer.as_ref().map(|(_,route)|vec![route.clone()]).unwrap_or_default();
+    current(stamp)?;
+    let host=if let Some(host)=HOST.with(|value|value.borrow().clone()) {
+        host.configure(owner.profile.peers.clone(),routes.clone()).map_err(|_|failure())?;
+        host
+    }else {
+        let host=LibraryLinkHost::start(&pairing,relay_urls().await?,owner.profile.peers.clone(),routes.clone()).await.map_err(|_|failure())?;
+        current(stamp)?;
+        let host=Rc::new(host);
+        HOST.with(|value|*value.borrow_mut()=Some(host.clone()));
+        host
+    };
+    let mut store=Store::load().await?;
+    if let Some(offer)=&store.journal.offer {
+        if let Some(code)=&offer.short_code {OFFER_CODE.with(|value|*value.borrow_mut()=Some((offer.invitation_id,code.clone())));}
+    }
+    if let Some((handle,route))=&issuer {
+        if let Some(snapshot)=&owner.profile.issuer_state {
+            let _=publish_offer(&mut store,handle,route,&snapshot.invitation,stamp).await;
+        }
+        let session_id=handle.strip_prefix(HANDLE_PREFIX).ok_or("Invalid account handle.")?;
+        for notice in host.notices().map_err(|_|failure())? {
+            if notice.route.route_id!=route.route_id || !owner.profile.peers.contains(&notice.peer) {continue;}
+            if store.journal.approvals.iter().any(|prior|prior.notice.registration_id==notice.registration_id) {continue;}
+            if store.journal.approvals.len()>=64 {return Err("Saved library approval limit.".into());}
+            store.journal.approvals.push(Approval {notice,request_id:random()?,issuer_session_id:session_id.to_owned(),approved:false});
+            store.save().await?;
+        }
+        for i in 0..store.journal.approvals.len() {
+            let approval=store.journal.approvals[i].clone();
+            if approval.issuer_session_id!=session_id || approval.notice.route.route_id!=route.route_id
+                || !owner.profile.peers.contains(&approval.notice.peer) {continue;}
+            current(stamp)?;
+            if !approval.approved {
+                request(&restored_session(handle)?.base,handle,"POST","Bluefin/Accounts/Mesh/DeviceAccess/Approve",&[],Some(json!({
+                    "registrationId":approval.notice.registration_id,"requestId":hex(&approval.request_id),
+                    "recipientFingerprint":approval.notice.recipient_fingerprint}))).await?;
+                store.journal.approvals[i].approved=true;
+                store.save().await?;
+            }
+            host.acknowledge(&[approval.notice.registration_id]).map_err(|_|failure())?;
+        }
+    }
+    // Direct NAS recovery precedes all possibly unavailable paired-device dials.
+    for i in 0..store.journal.receivers.len() {
+        let mut receiver=store.journal.receivers[i].clone();
+        if receiver.adopted || !owner.profile.peers.contains(&receiver.peer)
+            || receiver.recipient_fingerprint!=recipient_fingerprint
+            || matches!(receiver.state,DeviceAccessStatus::Denied|DeviceAccessStatus::Expired) {continue;}
+        current(stamp)?;
+        if receiver.registration_id.is_none() {
+            let response=mailbox(&enrollment,&receiver.route,Request::DeviceAccessRegister {
+                request_id:receiver.request_id,device_label:"Bluefin browser".to_owned()}).await;
+            let Ok(Response::DeviceAccessRegistered {request_id,registration_id,short_code,..})=response else {continue};
+            if request_id!=receiver.request_id || registration_id==[0;32] {return Err(failure());}
+            mesh_connect::library_link::normalize_short_code(&short_code).map_err(|_|failure())?;
+            receiver.registration_id=Some(registration_id);receiver.short_code=Some(short_code);
+            store.journal.receivers[i]=receiver.clone();store.save().await?;
+        }
+        if receiver.session.is_none() {
+            current(stamp)?;
+            let response=mailbox(&enrollment,&receiver.route,Request::DeviceAccessResolve {
+                request_id:receiver.request_id,registration_id:receiver.registration_id.ok_or("Missing saved registration.")?}).await;
+            let Ok(Response::DeviceAccessState {request_id,state,session})=response else {continue};
+            if request_id!=receiver.request_id || (state==DeviceAccessStatus::Approved)!=session.is_some() {return Err(failure());}
+            if let Some(session)=session {
+                let descriptor:Descriptor=serde_json::from_value(session).map_err(|_|failure())?;
+                validate_descriptor(&descriptor)?;
+                if descriptor.server.identity()!=receiver.route.server_address.identity() || descriptor.user_id!=receiver.route.user_id {return Err(failure());}
+                receiver.session=Some(descriptor);
+            }
+            receiver.state=state;
+            store.journal.receivers[i]=receiver.clone();store.save().await?;
+        }
+        if let Some(descriptor)=receiver.session {
+            if descriptor.expires_at_unix_ms<=now_ms().map_err(|_|failure())? {
+                store.journal.receivers[i].state=DeviceAccessStatus::Expired;
+                store.journal.receivers[i].session=None;
+                store.save().await?;
+                continue;
+            }
+            current(stamp)?;
+            let Ok(_operation)=Operation::enter() else {continue};
+            let mut vault=Vault::load().await?;
+            // Preserve another explicitly selected account or pending ceremony.
+            if let Some(saved)=&vault.saved {
+                if matches!(&saved.state,Phase::Connected {descriptor:saved,..} if saved.id==descriptor.id) {
+                    store.journal.receivers[i].adopted=true;store.save().await?;
+                }
+                continue;
+            }
+            let saved=Saved {version:1,seed,state:Phase::Connected {descriptor:descriptor.clone(),logout_id:None},approval_return:None};
+            vault.saved=Some(saved.clone());vault.save().await?;
+            current(stamp)?;
+            let session=install(saved,descriptor,PAIRING_GENERATION.with(Cell::get)).await?;
+            request(&session.base,&session.token,"GET",&format!("Users/{}/Views",session.user),&[],None).await?;
+            current(stamp)?;
+            store.journal.receivers[i].adopted=true;store.save().await?;
+            notify_linked();
+        }
+    }
+    // At most one peer dial per cycle keeps a sleeping peer from delaying
+    // another already approved NAS request behind an entire peer roster.
+    // Lookup state is also resumed after the user closes its original sheet.
+    let _=resume_lookup().await;
+    store=Store::load().await?;
+    let next=NEXT_PEER.with(|value|{let next=value.get()%owner.profile.peers.len().max(1);value.set(next+1);next});
+    for peer in owner.profile.peers.iter().skip(next).take(1) {
+        current(stamp)?;
+        let Some(route)=owner.profile.peer_routes.iter().find(|route|route.peer==*peer) else {continue};
+        let Ok(address)=route.address(mesh_connect::library_link::SERVICE) else {continue};
+        let registrations=store.journal.receivers.iter().filter(|receiver| receiver.peer==*peer && receiver.state==DeviceAccessStatus::Pending)
+            .filter_map(|receiver|receiver.registration_id.map(|id|Registration {route_id:receiver.route.route_id.clone(),request_id:hex(&receiver.request_id),registration_id:hex(&id)})).collect();
+        let response=peer_exchange(&pairing,&enrollment,policy().await?,*peer,address,registrations).await;
+        let Ok(response)=response else {continue};
+        current(stamp)?;
+        for route in response.routes {
+            if routes.iter().any(|current|current.route_id==route.route_id)
+                || store.journal.receivers.iter().any(|saved|saved.route.route_id==route.route_id) {continue;}
+            if store.journal.receivers.len()>=32 {return Err("Saved library connection limit.".into());}
+            store.journal.receivers.push(Receiver {peer:*peer,route,request_id:random()?,recipient_fingerprint:recipient_fingerprint.clone(),
+                registration_id:None,short_code:None,state:DeviceAccessStatus::Pending,session:None,adopted:false});
+            // No registration or peer notification precedes this durable commit.
+            store.save().await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn published_short_code(invitation:[u8;32])->Option<String> {
+    OFFER_CODE.with(|value|value.borrow().as_ref().filter(|(id,_)|*id==invitation).map(|(_,code)|code.clone()))
+}
+async fn directory()->Result<Option<mesh_connect::connect_directory::ConnectDirectory>> {
+    let value=read_policy().await.map_err(|_|"The Connect directory configuration is unavailable.")?
+        .as_string().ok_or("Invalid Connect directory configuration.")?;
+    if value.len()>8192 {return Err(failure());}
+    let policy:Policy=serde_json::from_str(&value).map_err(|_|"Invalid Connect directory configuration.")?;
+    if policy.version!=1 || !policy.enabled {return Err("Connect is not enabled for this deployment.".into());}
+    if let Some(directory)=&policy.directory {directory.validate().map_err(|_|"Invalid configured Connect directory.")?;}
+    Ok(policy.directory)
+}
+async fn publish_offer(store:&mut Store,handle:&str,route:&LibraryRoute,invitation:&ConnectInvite,stamp:u64)->Result<()> {
+    let Some(directory)=directory().await? else {return Ok(());};
+    if directory.server_address.identity()!=route.server_address.identity() {return Ok(());}
+    if invitation.expires_at_unix_ms<=now_ms().map_err(|_|failure())? {return Ok(());}
+    let session_id=handle.strip_prefix(HANDLE_PREFIX).ok_or("Invalid account handle.")?;
+    if store.journal.offer.as_ref().is_none_or(|offer|offer.invitation_id!=invitation.invitation_id) {
+        store.journal.offer=Some(Offer {invitation_id:invitation.invitation_id,request_id:random()?,issuer_session_id:session_id.to_owned(),short_code:None,expires_at_unix_ms:None});
+        store.save().await?;
+    }
+    let offer=store.journal.offer.clone().ok_or("Missing saved offer.")?;
+    if offer.issuer_session_id!=session_id || offer.short_code.is_some() {return Ok(());}
+    current(stamp)?;
+    let response=request(&restored_session(handle)?.base,handle,"POST","Bluefin/Connect/Offers",&[],Some(json!({
+        "requestId":hex(&offer.request_id),"invitation":invitation.to_code().map_err(|_|failure())?}))).await?;
+    if response["requestId"].as_str()!=Some(hex(&offer.request_id).as_str()) {return Err(failure());}
+    let code=mesh_connect::library_link::normalize_short_code(response["shortCode"].as_str().ok_or("Invalid short code.")?).map_err(|_|failure())?;
+    let expires=response["expiresAtUnixMs"].as_u64().ok_or("Invalid code expiry.")?;
+    if expires>invitation.expires_at_unix_ms || expires<=now_ms().map_err(|_|failure())? {return Err(failure());}
+    let code=format!("{}-{}",&code[..4],&code[4..]);
+    let offer=store.journal.offer.as_mut().ok_or("Missing saved offer.")?;
+    offer.short_code=Some(code.clone());offer.expires_at_unix_ms=Some(expires);
+    store.save().await?;
+    OFFER_CODE.with(|value|*value.borrow_mut()=Some((invitation.invitation_id,code)));
+    Ok(())
+}
+/// Persist the directory, exact operation and actual installation key before
+/// lookup. A transport failure cannot be reinterpreted as a different code kind.
+pub(crate) async fn resolve_short_code(code:&str,remember:bool)->Result<String> {
+    let short_code=mesh_connect::library_link::normalize_short_code(code).map_err(|_|"Enter an eight-character Connect code.")?;
+    if remember && !remembered_storage() && Vault::load().await?.saved.is_none() {select_connection_storage(true).await?;}
+    let identity=DeviceIdentity::from_seed(installation_identity().await?).map_err(|_|failure())?;
+    let fingerprint=hex(&Sha256::digest(identity.public_key()));
+    let mut store=Store::load().await?;
+    if let Some(lookup)=&store.journal.lookup {
+        if !lookup.complete && (lookup.short_code!=short_code || lookup.recipient_fingerprint!=fingerprint) {
+            return Err("Resume the saved short-code lookup before entering another code.".into());
+        }
+    }
+    if store.journal.lookup.as_ref().is_none_or(|lookup|lookup.complete) {
+        let directory=directory().await?.ok_or("This deployment has no Connect directory. Scan the QR code or paste the full invitation.")?;
+        store.journal.lookup=Some(Lookup {short_code,request_id:random()?,directory,recipient_fingerprint:fingerprint,code:None,peer:None,complete:false});
+        store.save().await?;
+    }
+    resume_lookup().await?;
+    Store::load().await?.journal.lookup.and_then(|lookup|lookup.code).ok_or_else(||"The code was not found or has expired. Check it with the other device.".into())
+}
+async fn resume_lookup()->Result<()> {
+    let mut store=Store::load().await?;
+    let Some(mut lookup)=store.journal.lookup.clone() else {return Ok(());};
+    if lookup.complete || lookup.code.is_some() {return Ok(());}
+    let identity=DeviceIdentity::from_seed(installation_identity().await?).map_err(|_|failure())?;
+    if lookup.recipient_fingerprint!=hex(&Sha256::digest(identity.public_key())) {return Err(failure());}
+    let endpoint=PqcEndpoint::client_with_policy(&identity,policy().await?).await.map_err(|_|failure())?;
+    let message=serde_json::to_value(Envelope::new(Request::ConnectOfferResolve {request_id:lookup.request_id,short_code:lookup.short_code.clone()})).map_err(|_|failure())?;
+    let response=exchange(&endpoint,&lookup.directory.server_address,&message).await;
+    endpoint.close().await;
+    let response:Envelope<Response>=serde_json::from_value(response?).map_err(|_|failure())?;
+    response.require_version().map_err(|_|failure())?;
+    match response.body {
+        Response::ConnectOfferResolved {request_id,invitation,expires_at_unix_ms} if request_id==lookup.request_id => {
+            let invitation=mesh_connect::connect_directory::device_invitation(&invitation,now_ms().map_err(|_|failure())?).map_err(|_|failure())?;
+            if expires_at_unix_ms>invitation.expires_at_unix_ms || expires_at_unix_ms<=now_ms().map_err(|_|failure())? {return Err(failure());}
+            lookup.peer=Some(Peer {endpoint_id:invitation.endpoint_id,certificate_sha256:invitation.server_certificate_sha256});
+            lookup.code=Some(invitation.to_code().map_err(|_|failure())?);
+        },
+        Response::ConnectOfferNotFound {request_id} if request_id==lookup.request_id => {lookup.complete=true;},
+        _=>return Err("The Connect directory did not complete the saved lookup. Retry the same code.".into()),
+    }
+    store.journal.lookup=Some(lookup);store.save().await
+}
+/// The peer owner owns actual v2 claim/retry state. A resolved short code is
+/// retained until its exact peer is durably known, even across page restart.
+pub(crate) async fn pending_lookup_claim(profile:&Profile)->Result<Option<String>> {
+    let mut store=Store::load().await?;
+    let Some(lookup)=&store.journal.lookup else {return Ok(None);};
+    if lookup.complete {return Ok(None);}
+    if lookup.peer.is_some_and(|peer|profile.peers.contains(&peer)) {
+        store.journal.lookup.as_mut().ok_or("Missing lookup.")?.complete=true;
+        store.save().await?;
+        return Ok(None);
+    }
+    Ok(lookup.code.clone())
+}

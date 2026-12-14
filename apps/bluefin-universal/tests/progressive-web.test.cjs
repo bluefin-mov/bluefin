@@ -4838,7 +4838,7 @@ test('standalone Connect issues a local device QR without an account and returns
  })});testContext.after(()=>t.events.pagehide());
  t.ui.openBluefinConnect();assert.equal(t.ui.state.sheet,'devices');assert.equal(calls.length,0);
  await t.ui.deviceLinks.act('issue');assert.equal(t.ui.state.session,null);assert.equal(t.requests.length,0);
- assert.match(t.root.textContent,/Keep this page open/);const first=t.ui.deviceLinks.snapshot().invitation.code;
+ assert.match(t.root.textContent,/Pending connections are saved until this code is used, closed or expires/);assert.doesNotMatch(t.root.textContent,/Keep this page open/i);const first=t.ui.deviceLinks.snapshot().invitation.code;
  used=true;await t.ui.deviceLinks.act('status');
  assert(findElement(t.root,e=>e.id==='bluefin-device-fin'));
  assert.match(t.root.textContent,/This code has been used or retired/);assert.match(t.root.textContent,/Bluefin aaaaaaaa/);

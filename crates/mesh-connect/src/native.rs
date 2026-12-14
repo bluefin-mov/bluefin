@@ -4,6 +4,8 @@
 pub mod approval_return;
 #[path = "device_link_runtime.rs"]
 pub mod device_link;
+#[path = "library_link_runtime.rs"]
+pub mod library_link;
 mod identity;
 mod installation;
 #[cfg(feature = "mesh-protocols")]

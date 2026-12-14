@@ -83,24 +83,17 @@ struct BluefinQrCode: View {
             } else {
                 imageStatus
             }
-            if let connectionCode {
-                Button(showingConnectionCode ? "Hide manual code" : "Show manual code") {
-                    showingConnectionCode.toggle()
-                }.accessibilityIdentifier("bluefinShowManualCode")
+            if let connectionCode, BluefinShortCode.normalized(connectionCode) != nil {
+                Text(connectionCode)
+                    .font(.system(.title, design: .monospaced).bold())
+                    .accessibilityIdentifier("bluefinManualCode")
                 if let expiresAt {
                     Text("Code expires at \(expiresAt, style: .time)")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                if showingConnectionCode {
-                    Text(connectionCode)
-                        .font(.system(.footnote, design: .monospaced))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("bluefinManualCode")
-                    #if !os(tvOS)
-                    Button("Copy connection code") { copyText(connectionCode, message: "Connection code copied.") }
-                    #endif
-                }
+                #if !os(tvOS)
+                Button("Copy connection code") { copyText(connectionCode, message: "Connection code copied.") }
+                #endif
             }
             if let copyMessage { Text(copyMessage).font(.footnote).foregroundStyle(.secondary) }
         }

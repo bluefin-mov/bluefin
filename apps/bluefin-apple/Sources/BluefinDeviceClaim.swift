@@ -22,6 +22,7 @@ struct BluefinDeviceClaim: Codable {
     let requestId: String
     let code: String
     var phase: Phase
+    var expired: Bool? = nil
 
     var isComplete: Bool {
         if case .acknowledging = phase { return true }
@@ -29,6 +30,7 @@ struct BluefinDeviceClaim: Codable {
     }
 
     var canCancel: Bool {
+        if expired == true, !isComplete { return true }
         if case .preparing = phase { return true }
         return false
     }
