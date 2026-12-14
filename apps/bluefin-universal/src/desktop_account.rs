@@ -239,7 +239,6 @@ impl OperationQueue {
             );
         }
     }
-    #[cfg(all(target_os = "linux", feature = "vega-device-links"))]
     fn close_receipt(&self) -> Result<Option<Arc<ResourceClose>>> {
         self.state
             .lock()
@@ -1025,7 +1024,7 @@ async fn disconnect(base: &Url, token: &str) -> Result<()> {
             network_changed();
             mesh_connect::account::close_resources()
         })?;
-        let result = if store.journal().is_null() {
+        let result: Result<()> = if store.journal().is_null() {
             Ok(())
         } else {
             let provider = Platform::bundled(Parent::default());
