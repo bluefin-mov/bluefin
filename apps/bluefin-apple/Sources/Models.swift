@@ -46,6 +46,7 @@ struct MediaItem: Codable, Identifiable, Hashable {
     var RunTimeTicks: Int64?
     var SeriesName: String?
     var SeriesId: String?
+    var SeasonId: String?
     var SeriesPrimaryImageTag: String?
     var ParentId: String?
     var PlaylistItemId: String?

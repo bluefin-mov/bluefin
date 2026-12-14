@@ -2944,13 +2944,14 @@ struct ItemGrid: View {
     let parent: MediaItem?
     var query: String = ""
     var includeItemTypes: String? = nil
+    var relationship: RelatedMediaList? = nil
     var showsHeading = true
     @EnvironmentObject private var store: LibraryStore
     @StateObject private var model = PagedMediaModel()
     @State private var sort = LibrarySearchSort.titleAscending
     @ScaledMetric(relativeTo: .subheadline) private var textHeight: CGFloat = 76
     private var identity: String {
-        "\(parent?.Id ?? "")|\(query)|\(includeItemTypes ?? "")|\(sort.rawValue)|\(store.accountContext)"
+        "\(parent?.Id ?? "")|\(query)|\(includeItemTypes ?? "")|\(String(describing: relationship))|\(sort.rawValue)|\(store.accountContext)"
     }
     private var minimumWidth: CGFloat {
         #if os(tvOS)
@@ -2987,11 +2988,13 @@ struct ItemGrid: View {
                     }
                     Spacer(minLength: 24)
                     #endif
-                    Picker("Sort", selection: $sort) {
-                        ForEach(LibrarySearchSort.allCases.filter { (query.isEmpty && $0 != .relevance) || (!query.isEmpty && (store.supportsExplicitSearchSort || $0 == .relevance)) }) {
-                            Text($0.title).tag($0)
-                        }
-                    }.accessibilityIdentifier("librarySort")
+                    if relationship == nil {
+                        Picker("Sort", selection: $sort) {
+                            ForEach(LibrarySearchSort.allCases.filter { (query.isEmpty && $0 != .relevance) || (!query.isEmpty && (store.supportsExplicitSearchSort || $0 == .relevance)) }) {
+                                Text($0.title).tag($0)
+                            }
+                        }.accessibilityIdentifier("librarySort")
+                    }
                 }.padding(.horizontal, contentInset)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: count), alignment: .leading, spacing: 26) {
                     ForEach(model.window.pages) { page in
@@ -3032,7 +3035,7 @@ struct ItemGrid: View {
         .navigationTitle(title)
         #endif
         .task(id: identity) {
-            await store.loadSearchCapabilities()
+            if relationship == nil { await store.loadSearchCapabilities() }
             guard !Task.isCancelled else { return }
             if !query.isEmpty && !store.supportsExplicitSearchSort && sort != .relevance {
                 sort = .relevance
@@ -3042,6 +3045,7 @@ struct ItemGrid: View {
             let context = store.accountContext
             await model.start(identity: identity) { start, limit in
                 guard store.accountContext == context else { throw CancellationError() }
+                if let relationship { return try await store.relatedItems(relationship, start: start, limit: limit) }
                 return try await store.items(parent: parent, query: query, start: start,
                     includeItemTypes: includeItemTypes, limit: limit, filters: filters)
             }
@@ -3106,14 +3110,19 @@ struct DetailView: View {
                 Artwork(item: current, backdrop: true).aspectRatio(16 / 9, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 20))
                 Text(current.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                 if !current.subtitle.isEmpty { Text(current.subtitle).foregroundStyle(.secondary) }
-                if current.isContainer {
-                    MediaNavigationLink(destination: .collection(title: current.title, parent: current, types: nil)) { Label("Browse \(current.Type == "Series" ? "episodes" : "collection")", systemImage: "square.grid.2x2") }.buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill).foregroundStyle(BluefinStyle.onPrimary)
+                if current.Type == "Series" || current.Type == "Season" {
+                    SeriesContents(parent: current)
+                } else if current.isContainer {
+                    MediaNavigationLink(destination: .collection(title: current.title, parent: current, types: nil)) { Label("Browse collection", systemImage: "square.grid.2x2") }.buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill).foregroundStyle(BluefinStyle.onPrimary)
                 } else { playActions }
                 if let overview {
                     Text(overview).font(.body).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
                     LocalAssistanceSummary(item: current, description: overview, context: store.accountContext)
                 }
                 #endif
+                if ["Episode", "Season", "Movie"].contains(current.Type ?? ""), store.canBrowseLibrary {
+                    MediaRelationshipsSection(item: current).id(store.accountContext)
+                }
                 NativeIntegrationActions(item: current)
                 if let offer = CatalogOfferReference(item: current) {
                     VStack(alignment: .leading, spacing: 12) {
@@ -3133,10 +3142,19 @@ struct DetailView: View {
                 if let problem { Label(problem, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary) }
             }.padding(detailInset).frame(maxWidth: detailWidth).frame(maxWidth: .infinity)
         }
-        .task {
+        .task(id: "\(item.Id)|\(store.accountContext)") {
+            detail = nil; problem = nil
             favorite = item.UserData?.IsFavorite == true
-            do { detail = try await store.detail(item); favorite = current.UserData?.IsFavorite == true }
-            catch { problem = error.localizedDescription }
+            let context = store.accountContext
+            do {
+                let loaded = try await store.detail(item)
+                try Task.checkCancellation()
+                guard context == store.accountContext else { return }
+                detail = loaded; favorite = loaded.UserData?.IsFavorite == true
+            } catch is CancellationError {} catch {
+                guard context == store.accountContext, !Task.isCancelled else { return }
+                problem = error.localizedDescription
+            }
         }
         #if !os(tvOS)
         .toolbar {
