@@ -358,6 +358,7 @@ class MainActivity : ComponentActivity() {
                         }
                         if (model.sportsListings.isEmpty() && !model.busy) Text("No sports listings are available from this server.")
                     } else {
+                        if (model.canBrowseAllEpisodes) Action("All episodes", !model.busy) { model.allSeriesEpisodes() }
                         LazyVerticalGrid(columns = GridCells.Adaptive(if (television) 240.dp else 160.dp), modifier = Modifier.weight(1f),
                             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             items(model.rows, key = { it.id }) { item -> LibraryTile(item, model) { model.select(item) } }
@@ -630,6 +631,7 @@ class MainActivity : ComponentActivity() {
             Action("Add to queue") { model.add(item) }
         } else Action("Browse contents") { model.children(item) }
         if (item.audio) Action("Download audio", !model.busy) { model.download(item) }
+        MediaRelationshipsSection(item, model)
         item.catalogIdentity?.let { CatalogOffersSection(model.core, it) }
         item.providerLinks.forEach { (name, url) ->
             Action("Open $name") {

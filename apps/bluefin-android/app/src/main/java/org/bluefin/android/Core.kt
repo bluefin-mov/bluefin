@@ -823,7 +823,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
     }
 }
 
-data class LibraryItem(val id: String, val name: String, val type: String, val overview: String = "", val ticks: Long = 0, val providerLinks: List<Pair<String, String>> = emptyList(), val artworkSources: List<CatalogArtwork> = listOf(CatalogArtwork(id)), val imdbId: String? = null, val catalogIdentity: CatalogIdentity? = null) {
+data class LibraryItem(val id: String, val name: String, val type: String, val overview: String = "", val ticks: Long = 0, val providerLinks: List<Pair<String, String>> = emptyList(), val artworkSources: List<CatalogArtwork> = listOf(CatalogArtwork(id)), val imdbId: String? = null, val catalogIdentity: CatalogIdentity? = null, val seriesId: String? = null, val seasonId: String? = null, val parentId: String? = null, val seriesName: String? = null) {
     val playable get() = type in setOf("Movie", "Episode", "Audio", "TvChannel")
     val audio get() = type == "Audio"
     companion object {
@@ -839,7 +839,11 @@ data class LibraryItem(val id: String, val name: String, val type: String, val o
             } ?: emptyList(), catalogArtwork(v),
             v.optJSONObject("ProviderIds")?.let { it.optString("Imdb").ifBlank { it.optString("IMDb") } }
                 ?.takeIf { it.matches(Regex("tt[0-9]{7,12}")) },
-            libraryCatalogIdentity(v.optString("Type"), v.optJSONObject("ProviderIds")))
+            libraryCatalogIdentity(v.optString("Type"), v.optJSONObject("ProviderIds")),
+            (v.opt("SeriesId") as? String)?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,128}")) },
+            (v.opt("SeasonId") as? String)?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,128}")) },
+            (v.opt("ParentId") as? String)?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,128}")) },
+            (v.opt("SeriesName") as? String)?.takeIf { it.isNotBlank() && it.length <= 256 && it.none(Char::isISOControl) })
     }
 }
 fun JSONObject.items(): List<LibraryItem> {
