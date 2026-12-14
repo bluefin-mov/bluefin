@@ -243,7 +243,13 @@ impl Service {
             row.get::<i64, _>("Expires")
         };
         if saved_state != "consumed" && deadline <= now() {
-            return access_reply(device.request_id, DeviceAccessStatus::Expired, None);
+            // Only an unapproved request may renew automatically. A grant whose
+            // delivery retention elapsed must never become a new enrollment.
+            return if saved_state == "pending" {
+                access_reply(device.request_id, DeviceAccessStatus::Expired, None)
+            } else {
+                denied()
+            };
         }
         if saved_state == "pending" {
             return access_reply(device.request_id, DeviceAccessStatus::Pending, None);
