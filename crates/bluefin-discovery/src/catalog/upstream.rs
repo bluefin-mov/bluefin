@@ -736,6 +736,24 @@ impl CatalogClient {
             Err(status) => TmdbDocument::failure(status),
         }
     }
+    /// Exact movie collection metadata; collection IDs never pass through movie identity parsing.
+    pub async fn movie_collection(&self, id: u64) -> TmdbDocument {
+        if id == 0 || id >= 1_000_000_000_000_000 {
+            return TmdbDocument::failure(SourceStatus::UnsupportedIdentity);
+        }
+        let request = match self.tmdb_request(&format!("collection/{id}")) {
+            Ok(request) => request,
+            Err(status) => return TmdbDocument::failure(status),
+        };
+        match fetch_json(request).await {
+            Ok(body) => TmdbDocument {
+                body: Some(body),
+                observed_at: observed_at(),
+                status: SourceStatus::Complete,
+            },
+            Err(status) => TmdbDocument::failure(status),
+        }
+    }
     /// Retrieves exact movie, TV or person metadata; no free-text match chooses a detail identity.
     pub async fn metadata(&self, identity: &CatalogIdentity) -> TmdbDocument {
         let Some(resource) = metadata_resource(identity.kind) else {

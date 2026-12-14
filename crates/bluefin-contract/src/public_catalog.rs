@@ -65,6 +65,9 @@ pub struct CatalogRecord {
     pub artwork: Option<CatalogArtwork>,
     pub imdb_id: Option<String>,
     pub credits: Vec<CatalogCredit>,
+    /// Exact provider collection membership; it does not imply library ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie_collection: Option<CatalogMovieCollectionReference>,
     #[serde(default)]
     pub backdrop: Option<CatalogArtwork>,
     #[serde(default)]
@@ -72,6 +75,32 @@ pub struct CatalogRecord {
     #[serde(default)]
     pub credits_truncated: bool,
     #[serde(default)]
+    pub sources: Vec<SourceObservation>,
+}
+
+/// A collection identity is deliberately distinct from a movie identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum CatalogMovieCollectionId {
+    TmdbCollection(u64),
+}
+
+/// Exact provider relationship, independent of a materialized library BoxSet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogMovieCollectionReference {
+    pub id: CatalogMovieCollectionId,
+    pub title: String,
+}
+
+/// A page of public film metadata. Playability requires a separate authorized library join.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogMovieCollectionPage {
+    pub collection: CatalogMovieCollectionReference,
+    pub results: Vec<CatalogRecord>,
+    pub next_start_index: Option<u32>,
+    pub total_results: u32,
     pub sources: Vec<SourceObservation>,
 }
 

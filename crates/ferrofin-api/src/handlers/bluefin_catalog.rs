@@ -142,6 +142,34 @@ async fn metadata_details(
             .await,
     ))
 }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MovieCollectionQuery {
+    start_index: Option<u32>,
+    limit: Option<u32>,
+}
+impl crate::extract::QueryParameters for MovieCollectionQuery {
+    const COLLECTIONS: &'static [(&'static str, char)] = &[];
+}
+async fn metadata_movie_collection(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+    Query(query): Query<MovieCollectionQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    let discovery = state.discovery.as_ref().ok_or_else(unavailable)?;
+    Ok(metadata_response(
+        discovery
+            .catalog()
+            .ok_or_else(unavailable)?
+            .metadata_movie_collection(
+                id,
+                query.start_index.unwrap_or(0),
+                query.limit.unwrap_or(60),
+            )
+            .await,
+    ))
+}
+
 fn metadata_response<T: serde::Serialize>(
     result: Result<T, bluefin_contract::public_catalog::CatalogFailure>,
 ) -> axum::response::Response {
@@ -171,6 +199,10 @@ fn metadata_response<T: serde::Serialize>(
 pub fn register(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/Bluefin/Catalog/Search", get(metadata_search))
+        .route(
+            "/Bluefin/Catalog/MovieCollections/{id}",
+            get(metadata_movie_collection),
+        )
         .route(
             "/Bluefin/Catalog/Details/{kind}/{id}",
             get(metadata_details),

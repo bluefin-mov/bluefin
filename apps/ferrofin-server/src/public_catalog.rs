@@ -74,6 +74,10 @@ impl MetadataReader for SpecialistCatalog {
         })
     }
 
+    fn movie_collection(&self, id: u64) -> MetadataFuture<'_> {
+        Box::pin(async move { document(self.tmdb.catalog_collection_result(id).await) })
+    }
+
     fn details<'a>(&'a self, identity: &'a CatalogIdentity) -> MetadataFuture<'a> {
         Box::pin(async move {
             let video = match identity.kind {
