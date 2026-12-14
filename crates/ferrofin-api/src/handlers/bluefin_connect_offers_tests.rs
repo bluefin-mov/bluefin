@@ -183,6 +183,7 @@ async fn connect_offer_publication_requires_own_account_and_exact_peer_protocol(
     let mut bad = host.invitation().clone();
     bad.service = "bluefin/connect/1".into();
     bad.intent = InviteIntent::DeviceConnect;
+    bad.account_hint = Some([23; 32]);
     let input = json!({"requestId":hex(&[23;32]),"invitation":bad.to_code().unwrap()});
     assert!(
         !post_json(router(&f, Some(auth(&f, user, false).await)), OFFERS, input)
