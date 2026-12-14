@@ -659,6 +659,15 @@ impl Service {
     }
 
     async fn execute(&self, owner: &mut Owner, command: Command) -> Result<(), ApiError> {
+        self.execute_scoped(owner, command, None).await
+    }
+
+    async fn execute_scoped(
+        &self,
+        owner: &mut Owner,
+        command: Command,
+        consent: Option<library::LibraryConsent>,
+    ) -> Result<(), ApiError> {
         if !matches!(&command, Command::Protocols { .. }) {
             self.reconcile(owner).await?;
         }
@@ -684,6 +693,28 @@ impl Service {
                         .await
                         .map_err(network)?,
                     );
+                    if let Some(consent) = consent.as_ref() {
+                        let mut next = owner.profile.clone();
+                        next.issue.get_or_insert_with(new_request);
+                        next.issuer_state = Some(
+                            owner
+                                .host
+                                .as_ref()
+                                .ok_or_else(unavailable)?
+                                .snapshot()
+                                .map_err(network)?,
+                        );
+                        // The first durable issuer snapshot and its original
+                        // account consent commit in the same journal revision.
+                        if let Err(error) =
+                            self.save_library_profile(owner, next, Some(consent)).await
+                        {
+                            if let Some(host) = owner.host.take() {
+                                host.retire().await;
+                            }
+                            return Err(error);
+                        }
+                    }
                     self.persist_issuer(owner).await?;
                 }
             }
@@ -730,7 +761,9 @@ impl Service {
                     request_id: new_request(),
                     phase: Phase::Preparing,
                 });
-                self.save(owner, next).await?;
+                // No resumable claimant exists without its original consent.
+                self.save_library_profile(owner, next, consent.as_ref())
+                    .await?;
                 owner.next_attempt = Instant::now();
             }
             Command::Close => {

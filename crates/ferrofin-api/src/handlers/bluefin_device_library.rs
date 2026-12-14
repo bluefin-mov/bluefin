@@ -4,6 +4,18 @@ use bluefin_mesh_connect::library_link::{LibraryRoute, PeerLibraryRoutes, Regist
 use bluefin_mesh_connect::native::library_link::LibraryLinkHost;
 use uuid::Uuid;
 
+pub(super) struct LibraryConsent {
+    account: Uuid,
+    route: LibraryRoute,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SupersededApproval {
+    notice: RegistrationNotice,
+    approval_request: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct LibraryHandoff {
@@ -24,6 +36,8 @@ pub(super) struct LibraryHandoff {
     removed: bool,
     #[serde(default)]
     withdrawn: bool,
+    #[serde(default)]
+    superseded: Vec<SupersededApproval>,
 }
 impl LibraryHandoff {
     fn validate(&self) -> Result<(), ApiError> {
@@ -66,6 +80,22 @@ impl LibraryHandoff {
         } else if self.approval_request.is_some() || self.approved {
             return Err(unavailable());
         }
+        if self.superseded.len() > MAX_PEERS {
+            return Err(unavailable());
+        }
+        for previous in &self.superseded {
+            if self.peer != Some(previous.notice.peer)
+                || previous.notice.route.route_id != self.route.route_id
+                || !bluefin_mesh_connect::library_link::valid_id(&previous.notice.registration_id)
+                || !bluefin_mesh_connect::library_link::valid_id(&previous.notice.request_id)
+                || !bluefin_mesh_connect::library_link::valid_id(
+                    &previous.notice.recipient_fingerprint,
+                )
+                || !bluefin_mesh_connect::library_link::valid_id(&previous.approval_request)
+            {
+                return Err(unavailable());
+            }
+        }
         Ok(())
     }
 }
@@ -83,13 +113,18 @@ pub(super) fn validate(handoffs: &[LibraryHandoff]) -> Result<(), ApiError> {
     Ok(())
 }
 pub(super) fn pending(owner: &Owner) -> bool {
-    owner
+    owner.library_handoffs.iter().any(|handoff| {
+        (!handoff.approved && handoff.already_available.is_none() && !handoff.removed)
+            || (handoff.removed && !handoff.withdrawn)
+            || !handoff.superseded.is_empty()
+    })
+}
+pub(super) fn status(owner: &Owner) -> &'static str {
+    if owner
         .library_handoffs
         .iter()
         .any(|handoff| !handoff.approved && handoff.already_available.is_none() && !handoff.removed)
-}
-pub(super) fn status(owner: &Owner) -> &'static str {
-    if pending(owner) {
+    {
         "adding_libraries"
     } else if owner
         .library_handoffs
@@ -116,6 +151,74 @@ fn operation(profile: &Profile) -> Option<[u8; 16]> {
 }
 
 impl Service {
+    pub(super) async fn save_library_profile(
+        &self,
+        owner: &mut Owner,
+        profile: Profile,
+        consent: Option<&LibraryConsent>,
+    ) -> Result<(), ApiError> {
+        let Some(consent) = consent else {
+            return self.save(owner, profile).await;
+        };
+        let operation = operation(&profile).ok_or_else(unavailable)?;
+        let mut next = owner.library_handoffs.clone();
+        if let Some(saved) = next.iter().find(|item| item.operation == operation) {
+            if saved.removed
+                || saved.account != consent.account
+                || saved.route.route_id != consent.route.route_id
+            {
+                return Err(network(Error::Authentication));
+            }
+        } else {
+            next.retain(|item| !item.removed || !item.withdrawn || !item.superseded.is_empty());
+            next.push(LibraryHandoff {
+                operation,
+                account: consent.account,
+                route: consent.route.clone(),
+                peer: None,
+                notice: None,
+                approval_request: None,
+                approved: false,
+                already_available: None,
+                removed: false,
+                withdrawn: false,
+                superseded: vec![],
+            });
+        }
+        validate(&next)?;
+        let previous = std::mem::replace(&mut owner.library_handoffs, next);
+        if let Err(error) = self.save(owner, profile).await {
+            owner.library_handoffs = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn withdraw_superseded(
+        &self,
+        owner: &mut Owner,
+        state: &AppState,
+    ) -> Result<(), ApiError> {
+        let accounts = state.mesh_accounts().ok_or_else(unavailable)?;
+        for index in 0..owner.library_handoffs.len() {
+            while let Some(previous) = owner.library_handoffs[index].superseded.first().cloned() {
+                let account = owner.library_handoffs[index].account;
+                accounts
+                    .withdraw_local_library_handoff(
+                        state,
+                        account,
+                        &previous.notice,
+                        &previous.approval_request,
+                    )
+                    .await?;
+                let mut next = owner.library_handoffs.clone();
+                next[index].superseded.remove(0);
+                self.save_library_handoffs(owner, next).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn issue_local_library(
         self: Arc<Self>,
         state: AppState,
@@ -254,6 +357,7 @@ impl Service {
         if changed {
             self.save_library_handoffs(owner, next).await?;
         }
+        self.withdraw_superseded(owner, state).await?;
         // Persisted removal is terminal locally; retry the original account's
         // withdrawal independently until the server also commits its tombstone.
         for index in 0..owner.library_handoffs.len() {
@@ -343,7 +447,15 @@ impl Service {
                         continue;
                     }
                 } else {
-                    handoff.approval_request = None;
+                    // An approval may have committed before the journal's
+                    // approved flag. Never discard its cancellation identity.
+                    handoff.superseded.push(SupersededApproval {
+                        notice: previous.clone(),
+                        approval_request: handoff
+                            .approval_request
+                            .take()
+                            .ok_or_else(unavailable)?,
+                    });
                 }
             }
             handoff.notice = Some(notice.clone());
@@ -362,6 +474,8 @@ impl Service {
                 .acknowledge(&[notice.registration_id])
                 .map_err(network)?;
         }
+        // Retire unknown old outcomes before granting a renewed request.
+        self.withdraw_superseded(owner, state).await?;
         // Approval can resume from the journal even if its peer listener has
         // gone away. It is the original selected account, never a current login.
         for index in 0..owner.library_handoffs.len() {
@@ -431,29 +545,9 @@ pub(super) async fn operate_with_library(
                 ));
             }
         }
-        service.execute(&mut owner, command).await?;
-        let operation = operation(&owner.profile).ok_or_else(unavailable)?;
-        if !owner
-            .library_handoffs
-            .iter()
-            .any(|handoff| handoff.operation == operation)
-        {
-            let mut next = owner.library_handoffs.clone();
-            next.retain(|handoff| !handoff.removed || !handoff.withdrawn);
-            next.push(LibraryHandoff {
-                operation,
-                account,
-                route,
-                peer: None,
-                notice: None,
-                approval_request: None,
-                approved: false,
-                already_available: None,
-                removed: false,
-                withdrawn: false,
-            });
-            service.save_library_handoffs(&mut owner, next).await?;
-        }
+        service
+            .execute_scoped(&mut owner, command, Some(LibraryConsent { account, route }))
+            .await?;
         service.publish(&owner)
     })
     .await
