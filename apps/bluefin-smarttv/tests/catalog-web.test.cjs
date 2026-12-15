@@ -55,7 +55,7 @@ async function setup(reply,options={}){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/public.js'),'utf8'),context);
  }
   if(options.prepare)options.prepare({document,node,context});
-  vm.runInContext(source.replace(/\}\(\)\);\s*$/,"globalThis.contract={freeTV,playPublicTV,playPublicDirectory,playLibrary,handoffPublic,step,publicClient:function(){return publicSurface&&publicSurface.client;},stop,report,browse,show,search,searchMore,searchCall,homeRecommendations,holdPlaybackRetirement:function(wait){peerAudio={active:()=>false,stop:()=>wait};},setAccount:async function(code){if(code)await accountClient.begin(code);else await accountClient.discard();token=accountClient.session?.handle||'';user=accountClient.session?.user||'';},state:function(){return {epoch:epoch,viewName:viewName,searchState:searchState,publicPlaying:publicPlaying,current:current,controlsVisible:controlsVisible};}};}());"),context);
+  vm.runInContext(source.replace(/\}\(\)\);\s*$/,"globalThis.contract={renderItems,resumeAccount,freeTV,playPublicTV,playPublicDirectory,playLibrary,handoffPublic,step,publicClient:function(){return publicSurface&&publicSurface.client;},stop,report,browse,show,search,searchMore,searchCall,homeRecommendations,holdPlaybackRetirement:function(wait){peerAudio={active:()=>false,stop:()=>wait};},setAccount:async function(code){if(code)await accountClient.begin(code);else await accountClient.discard();token=accountClient.session?.handle||'';user=accountClient.session?.user||'';},state:function(){return {epoch:epoch,viewName:viewName,searchState:searchState,publicPlaying:publicPlaying,current:current,controlsVisible:controlsVisible};}};}());"),context);
  await ready;await until(()=>nativeCommands.some(command=>command.op==='resume'));await new Promise(setImmediate);
  await context.contract.setAccount(options.signedOut?'':'MC1-fixture-account');
  return {ui:context.contract,requests,nativeCommands,content:node('content'),nodes,user,context,document,events,ready};
@@ -906,4 +906,200 @@ test('antenna guide keeps embedded current airings through failure and replaces 
  fail=false;t.content.querySelectorAll('button').find(b=>b.textContent==='Retry programmes').onclick();
  await until(()=>t.content.textContent.includes('Corrected schedule'));
  assert.match(t.content.textContent,/Next airing/);assert.doesNotMatch(t.content.textContent,/Embedded current|Wrong-channel title/);
+});
+
+
+test('library video tiles start the admitted player once and keep Details independent',async()=>{
+ const id='88888888888848888888888888888888',grant='a'.repeat(64),plays=[],leases=[];
+ const movie={Id:id,Name:'One selection',Type:'Movie',UserData:{PlaybackPositionTicks:230000000}};
+ const t=await setup((url,options)=>{
+  if(url.pathname==='/Items/'+id)return json(movie);
+  if(url.pathname==='/Bluefin/TV/v1/leases'){
+   leases.push(JSON.parse(options.body));
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
+  }
+ },{apply:request=>request.op==='lease'?{playback:{startTicks:request.startTicks}}:{},prepare:({context})=>{
+  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());active=true;plays.push({path,kind});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:23,duration:60,paused:false})})};
+ }});
+ await t.ui.resumeAccount();
+ t.content.textContent='';t.ui.renderItems([movie],t.content);
+ const card=t.content.querySelector('.catalog-card');
+ const details=card.querySelectorAll('button').find(button=>button.textContent==='Details');
+ assert.equal(details.getAttribute('aria-label'),'Details for One selection');
+ details.onclick();await until(()=>t.content.querySelector('.detail'));
+ assert.equal(leases.length,0);
+ t.content.textContent='';t.ui.renderItems([movie],t.content);
+ t.content.querySelector('.tile').onclick();await until(()=>plays.length===1);
+ assert.equal(leases.length,1);assert.equal(leases[0].playback.startTicks,230000000);
+ assert.equal(plays[0].kind,'video');assert.equal(t.ui.state().current.Id,id);
+ await t.ui.stop();
+});
+
+test('a pending tile selection cannot begin playback after leaving its page',async()=>{
+ let finish;const id='99999999999949998999999999999999';
+ const movie={Id:id,Name:'Late selection',Type:'Movie'};
+ const t=await setup(async url=>{
+  if(url.pathname==='/Items/'+id){await new Promise(resolve=>finish=resolve);return json(movie);}
+ });
+ await t.ui.resumeAccount();t.content.textContent='';t.ui.renderItems([movie],t.content);
+ t.content.querySelector('.tile').onclick();await until(()=>finish);
+ await t.ui.show('music');finish();for(let n=0;n<8;n++)await new Promise(setImmediate);
+ assert.equal(t.requests.some(request=>request.url.pathname==='/Bluefin/TV/v1/leases'),false);
+ assert.equal(t.ui.state().current,null);
+});
+
+
+for(const kind of ['Video','Trailer'])test('library '+kind+' artwork uses the existing video lease',async()=>{
+ const id='88888888888848888888888888888888',grant='b'.repeat(64),plays=[],leases=[];
+ const item={Id:id,Name:'Selected '+kind,Type:kind,UserData:{PlaybackPositionTicks:120000000}};
+ const t=await setup((url,options)=>{
+  if(url.pathname==='/Items/'+id)return json(item);
+  if(url.pathname==='/Bluefin/TV/v1/leases'){
+   leases.push(JSON.parse(options.body));
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
+  }
+ },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
+  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());active=true;plays.push({path,kind});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:12,duration:60,paused:false})})};
+ }});
+ await t.ui.resumeAccount();t.content.textContent='';t.ui.renderItems([item],t.content);
+ t.content.querySelector('.tile').onclick();await until(()=>plays.length===1);
+ assert.equal(leases.length,1);assert.equal(leases[0].playback.kind,'video');assert.equal(leases[0].playback.startTicks,120000000);
+ assert.equal(plays[0].kind,'video');assert.equal(t.ui.state().current.Type,kind);await t.ui.stop();
+});
+
+
+for(const kind of ['movie','video','episode','musicVideo'])test('public TV '+kind+' artwork starts playback and keeps Details separate',async()=>{
+ const item={...movie,id:'direct-'+kind,title:'Public '+kind,kind},played=[],calls=[];
+ const t=await setup(undefined,{signedOut:true,public:true,apply:publicPolicy({apply:command=>{
+  calls.push(command);
+  if(command.request?.operation==='freeLibraryBrowse')return {response:{schema:1,sourceId:'blender',items:[item],nextCursor:null}};
+ }})});
+ t.nodes.get('utilities').hidden=true;
+ t.context.BluefinPlatform.playLibrary=plan=>{played.push(plan);return Promise.resolve();};
+ await t.ui.show('home');
+ const primary=()=>t.content.querySelectorAll('button').find(button=>button.getAttribute('data-public-item')===item.id);
+ const details=t.content.querySelectorAll('button').find(button=>button.getAttribute('aria-label')==='Details for '+item.title);
+ assert(primary());assert.equal(primary().getAttribute('aria-label'),'Play '+item.title);assert(details);
+ await details.onclick();assert.equal(played.length,0);assert.match(t.content.textContent,/A reviewed film/);
+ await t.ui.show('home');await primary().onclick();await until(()=>played.length===1);
+ assert.equal(played[0].itemId,item.id);assert.equal(calls.filter(command=>command.request?.operation==='freeLibraryPlan').length,1);
+ assert(t.content.querySelectorAll('button').some(button=>button.textContent==='Libraries & sources'));
+ t.ui.publicClient().setSource('blender',false);await new Promise(setImmediate);
+ assert.equal(t.ui.state().publicPlaying,false);assert.equal(t.ui.state().current,null);
+ await t.ui.show('home');assert.equal(primary(),undefined);t.events.pagehide();
+});
+
+test('public TV containers and titles without Play still open their details',async()=>{
+ for(const change of [{hasChildren:true},{permittedActions:['openSource']}]){
+  const item={...movie,...change},played=[];
+  const t=await setup(undefined,{signedOut:true,public:true,apply:publicPolicy({apply:command=>
+   command.request?.operation==='freeLibraryBrowse'?{response:{schema:1,sourceId:'blender',items:[item],nextCursor:null}}:undefined})});
+  t.nodes.get('utilities').hidden=true;
+  t.context.BluefinPlatform.playLibrary=plan=>{played.push(plan);return Promise.resolve();};
+  await t.ui.show('home');
+  const tile=t.content.querySelectorAll('button').find(button=>button.getAttribute('data-public-item')===item.id);
+  assert(tile);await tile.onclick();assert.match(t.content.textContent,/A reviewed film/);assert.equal(played.length,0);
+  assert(t.content.querySelectorAll('button').some(button=>button.textContent==='Libraries & sources'));
+  if(change.hasChildren)assert(t.content.querySelectorAll('button').some(button=>button.textContent==='Browse chapters or collection'));
+  else assert.equal(t.content.querySelectorAll('button').some(button=>button.textContent==='Play'),false);
+  t.events.pagehide();
+ }
+});
+
+
+test('public TV search defaults to enabled sources and keeps results during a failed source',async()=>{
+ let finish;const calls=[],found={...movie,sourceId:'librivox',id:'carefree',title:'Carefree'};
+ const t=await setup(url=>url.hostname==='slow.example.test'?new Promise(resolve=>finish=()=>resolve(json({},503))):undefined,
+  {signedOut:true,public:true,apply:publicPolicy({apply:command=>{
+   const request=command.request||{};
+   if(request.operation!=='freeLibraryBrowse'||!request.query)return;
+   calls.push(request);
+   if(request.sourceId==='blender')return {url:'https://slow.example.test/search',sourceId:'blender',maxBytes:2097152};
+   return {response:{schema:1,sourceId:request.sourceId,items:[found],nextCursor:null}};
+  }})});
+ t.ui.publicClient().setCountry('US');await t.ui.show('search');
+ const form=t.content.querySelector('form'),input=form.querySelector('input'),select=form.querySelector('select');
+ select.focus();let prevented=false;
+ select.onkeydown({key:'ArrowDown',preventDefault(){prevented=true;}});
+ assert.equal(prevented,false);assert.equal(t.document.activeElement,select);
+ select.onkeydown({key:'Unidentified',keyCode:39,preventDefault(){prevented=true;},stopPropagation(){}});
+ assert.equal(prevented,true);assert.equal(t.document.activeElement,input);
+ assert.equal(select.value,'');assert.match(select.textContent,/All enabled sources/);input.value='Carefree';
+ const work=form.onsubmit({preventDefault(){}});await until(()=>finish&&t.content.textContent.includes('Carefree'));
+ assert(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='carefree'));
+ assert.match(t.content.textContent,/Searching sources/);assert.equal(t.content.querySelector('input').value,'Carefree');
+ finish();await work;assert.match(t.content.textContent,/Some sources could not finish/);
+ assert(t.content.querySelectorAll('button').some(button=>button.textContent==='Retry Blender'));
+ assert.deepEqual(calls.map(request=>request.sourceId).sort(),['blender','librivox']);
+ const details=t.content.querySelectorAll('button').find(button=>button.getAttribute('aria-label')==='Details for Carefree');
+ await details.onclick();await t.content.querySelectorAll('button').find(button=>button.textContent==='Back').onclick();
+ assert.equal(t.content.querySelector('input').value,'Carefree');assert.equal(t.content.querySelector('select').value,'');
+ assert(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='carefree'));
+ const restored=t.content.querySelector('form');restored.querySelector('select').value='librivox';
+ await restored.onsubmit({preventDefault(){}});assert.equal(calls.at(-1).sourceId,'librivox');
+ assert.equal(calls.filter(request=>request.sourceId==='blender').length,1);
+ assert.equal(t.content.querySelector('select').value,'librivox');t.events.pagehide();
+});
+
+test('public TV search fences pending results on navigation and source opt-out',async()=>{
+ for(const change of ['navigate','source']){
+  let finish;const found={...movie,id:'carefree',title:'Carefree'};
+  const t=await setup(url=>url.hostname==='slow.example.test'?new Promise(resolve=>finish=()=>resolve(json({schema:1,sourceId:'blender',items:[found],nextCursor:null}))):undefined,
+   {signedOut:true,public:true,apply:publicPolicy({apply:command=>{
+    if(command.request?.operation==='freeLibraryBrowse'&&command.request.query){
+     if(command.body)return command.body;
+     return {url:'https://slow.example.test/search',sourceId:'blender',maxBytes:2097152};
+    }
+   }})});
+  await t.ui.show('search');const form=t.content.querySelector('form');form.querySelector('input').value='Carefree';
+  const work=form.onsubmit({preventDefault(){}});await until(()=>finish);
+  if(change==='navigate')await t.ui.show('home');else t.ui.publicClient().setSource('blender',false);
+  finish();await work;
+  assert.equal(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='carefree'),false);
+  if(change==='source')assert.match(t.content.textContent,/No enabled searchable sources/);
+  t.events.pagehide();
+ }
+});
+
+
+test('public TV search filters seeded sources without sending unsupported queries',async()=>{
+ const calls=[],found={...movie,id:'carefree',title:'Carefree'},other={...movie,id:'other',title:'Another film'};
+ const fallback=publicPolicy();
+ const t=await setup(undefined,{signedOut:true,public:true,apply:publicPolicy({apply:command=>{
+  const request=command.request||{};
+  if(request.operation==='freeLibrarySources'){
+   const response=fallback(command);response.response.sources[0].supportsSearch=false;return response;
+  }
+  if(request.operation==='freeLibraryBrowse'){
+   calls.push(request);return {response:{schema:1,sourceId:'blender',items:[found,other],nextCursor:null}};
+  }
+ }})});
+ await t.ui.show('search');const form=t.content.querySelector('form');form.querySelector('input').value='Carefree';
+ await form.onsubmit({preventDefault(){}});
+ assert(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='carefree'));
+ assert.equal(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='other'),false);
+ assert(calls.length>0);assert(calls.every(request=>request.query===undefined));t.events.pagehide();
+});
+
+
+test('public TV search retains seeded matches after provider failure and restores the selected control',async()=>{
+ const seed={...movie,id:'carefree',title:'Carefree'};
+ const t=await setup(url=>url.hostname==='offline.example.test'?json({},503):undefined,
+  {signedOut:true,public:true,apply:publicPolicy({apply:command=>{
+   const request=command.request||{};if(request.operation!=='freeLibraryBrowse')return;
+   if(request.query)return {url:'https://offline.example.test/search',sourceId:'blender',maxBytes:2097152};
+   return {response:{schema:1,sourceId:'blender',items:[seed],nextCursor:null}};
+  }})});
+ await t.ui.show('search');const form=t.content.querySelector('form');form.querySelector('input').value='Carefree';
+ await form.onsubmit({preventDefault(){}});
+ assert(t.content.querySelectorAll('button').some(button=>button.getAttribute('data-public-item')==='carefree'));
+ assert.match(t.content.textContent,/Some sources could not finish/);
+ const details=t.content.querySelectorAll('button').find(button=>button.getAttribute('aria-label')==='Details for Carefree');
+ details.focus();await details.onclick();await t.content.querySelectorAll('button').find(button=>button.textContent==='Back').onclick();
+ assert.equal(t.document.activeElement.getAttribute('aria-label'),'Details for Carefree');
+ assert.equal(t.document.activeElement.getAttribute('data-public-source'),'blender');
+ assert.equal(t.content.querySelector('input').value,'Carefree');
+ await t.content.querySelectorAll('button').find(button=>button.textContent==='Libraries & sources').onclick();
+ assert.equal(t.content.querySelectorAll('button').some(button=>button.textContent==='Libraries & sources'),false);
+ t.events.pagehide();
 });

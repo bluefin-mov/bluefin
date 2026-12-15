@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -103,7 +104,11 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
                 Text(source.title, style = MaterialTheme.typography.titleMedium)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(entries, key = { it.key }) { item ->
-                        FreeLibraryTile(item, television) { selected = item }
+                        val width = if (television) 220.dp else 156.dp
+                        FreeLibraryCard(item, access, ::current, play, details = { selected = item },
+                            modifier = Modifier.width(width)) {
+                            FreeLibraryTileContent(item)
+                        }
                     }
                 }
             }
@@ -119,18 +124,28 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
     }
 }
 
-@Composable private fun FreeLibraryTile(item: FreeLibraryItem, television: Boolean, select: () -> Unit) {
-    val width = if (television) 220.dp else 156.dp
-    Card(onClick = select, modifier = Modifier.width(width)) {
-        item.artwork?.let { FreeLibraryArtworkView(item, Modifier.fillMaxWidth().height(width * 0.66f)) }
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 3)
-            Text(item.creator, style = MaterialTheme.typography.bodySmall, maxLines = 2)
-            Text(if (item.hasChildren) { if (isExternalSourceId(item.sourceId)) "Browse catalog" else if (item.kind == "audiobook") "Audiobook · all chapters" else "Browse all files" }
-                else if ("read" in item.permittedActions && item.kind == "book") "Read in Bluefin"
-                else if ("play" in item.permittedActions) "Play in Bluefin" else "Open original source",
-                style = MaterialTheme.typography.labelSmall)
-        }
+@Composable private fun FreeLibraryCard(item: FreeLibraryItem, access: FreeLibraryAccess, current: () -> Boolean,
+    play: (FreeLibraryPlayback) -> Unit, details: () -> Unit, modifier: Modifier, browse: () -> Unit = details,
+    content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier) {
+        Card(onClick = {
+            if (current() && access.permits(item)) {
+                if (item.playsVideoOnSelection) play(FreeLibraryPlayback(item, access)) else browse()
+            }
+        }, modifier = Modifier.fillMaxWidth(), content = content)
+        if (item.playsVideoOnSelection) TextButton(onClick = details) { Text("Details") }
+    }
+}
+
+@Composable private fun FreeLibraryTileContent(item: FreeLibraryItem) {
+    item.artwork?.let { FreeLibraryArtworkView(item, Modifier.fillMaxWidth().aspectRatio(1.5f)) }
+    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 3)
+        Text(item.creator, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+        Text(if (item.hasChildren) { if (isExternalSourceId(item.sourceId)) "Browse catalog" else if (item.kind == "audiobook") "Audiobook · all chapters" else "Browse all files" }
+            else if ("read" in item.permittedActions && item.kind == "book") "Read in Bluefin"
+            else if ("play" in item.permittedActions) "Play in Bluefin" else "Open original source",
+            style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -339,19 +354,21 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
                 }
             }
             if (book == null && source.supportsSearch) {
-                TextEntry(draft, { draft = it.take(120) }, "Search " + source.title, television, Modifier.fillMaxWidth())
-                Button(onClick = { query = draft.trim().takeIf(String::isNotBlank); refresh++ }) { Text("Search") }
+                val submit = { query = draft.trim().takeIf(String::isNotBlank); refresh += 1 }
+                TextEntry(draft, { draft = it.take(120) }, "Search " + source.title, television, Modifier.fillMaxWidth(),
+                    imeAction = ImeAction.Search, submit = submit)
+                Button(onClick = submit) { Text("Search") }
             }
         }
         window.earlier?.let { earlier -> item(key = "earlier") {
             TextButton(onClick = { if (!loading && current()) { point = earlier; retry++ } }, enabled = !loading) { Text("Earlier titles") }
         } }
         items(rows.filter(access::permits), key = { it.key }) { item ->
-            Card(onClick = {
+            FreeLibraryCard(item, access, ::current, play, details = { selected = item }, modifier = Modifier.fillMaxWidth(), browse = {
                 if (item.hasChildren && isExternalSourceId(item.sourceId)) {
                     item.catalogCursor?.let { catalogs = catalogs + (it to item.title); query = null; draft = "" }
                 } else if (item.hasChildren) book = item else selected = item
-            }, modifier = Modifier.fillMaxWidth()) {
+            }) {
                 Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     item.artwork?.let { FreeLibraryArtworkView(item, Modifier.size(72.dp)) }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {

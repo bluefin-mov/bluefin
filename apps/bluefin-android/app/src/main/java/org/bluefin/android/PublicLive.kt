@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -207,8 +208,16 @@ object PublicLivePreference {
             Text(notice, style = MaterialTheme.typography.bodySmall)
             Text("Broadcaster country filter: " + if (access.country == "unselected") "All countries" else access.country)
             Text("Choose the content country in Libraries & sources. This filter does not grant regional viewing rights.", style = MaterialTheme.typography.bodySmall)
-            TextEntry(draft, { draft = it.take(120) }, "Find a channel or category", television, Modifier.fillMaxWidth())
-            Button(onClick = { query = draft.trim().takeIf(String::isNotBlank); revision++ }, enabled = access.enabled && access.directoryEnabled) { Text("Search channels") }
+            val canSearch = access.enabled && access.directoryEnabled
+            val submit = {
+                if (canSearch && current()) {
+                    query = draft.trim().takeIf(String::isNotBlank)
+                    revision += 1
+                }
+            }
+            TextEntry(draft, { draft = it.take(120) }, "Find a channel or category", television, Modifier.fillMaxWidth(),
+                imeAction = ImeAction.Search, submit = submit)
+            Button(onClick = submit, enabled = canSearch) { Text("Search channels") }
         }
         window.earlier?.let { earlier -> item {
             TextButton(onClick = { if (current() && !directoryLoading) point = earlier }, enabled = !directoryLoading) { Text("Earlier channels") }

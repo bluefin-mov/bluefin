@@ -36,6 +36,19 @@ test('fresh shelves are bundled, use the Rust registry and require explicit regi
  await f.model.setCountry('US');assert.equal(f.model.items().length,2);await f.model.setCountry('CA');assert.equal(f.model.items().length,1);
  assert(f.calls.every(call=>!Object.hasOwn(call,'account')&&!Object.hasOwn(call,'url')));
 });
+test('Home shelves keep root library titles while a search or selection is open',async t=>{
+ const f=fixture(t,{prepare:input=>{
+  if(input.operation!=='freeLibraryBrowse'||!input.query&&!input.cursor)return;
+  const id=input.query?'from-search':'root-page-two';
+  return {response:{schema:1,sourceId:input.sourceId,items:[item(input.sourceId,id)],nextCursor:null}};
+ }});
+ await f.model.refresh();
+ await f.model.browse('world',{cursor:'2'});
+ await f.model.browse('world',{query:'from-search'});
+ f.model.retain(item('world','selected'));
+ assert.deepEqual(clone(f.model.items({shelf:true}).map(row=>row.id)),['seed','root-page-two']);
+ assert(f.model.find('world','from-search'));assert(f.model.find('world','selected'));
+});
 test('master, source and per-source title removal persist and restore without a server',async t=>{
  const f=fixture(t);await f.model.refresh();await f.model.removeItem('world','seed');assert.equal(f.model.items().length,0);
  const second=fixture(t,{saved:f.saved});await second.model.refresh();assert.equal(second.model.items().length,0);

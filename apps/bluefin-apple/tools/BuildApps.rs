@@ -318,6 +318,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         for (key, value) in &configuration {
             command.arg(format!("{key}={value}"));
         }
+        // Match the selected core without overriding embedded Watch device architectures.
+        if name.ends_with("-sim") {
+            command.arg("ARCHS=arm64");
+        }
         if let Some(settings) = &release {
             command
                 .arg("CODE_SIGNING_ALLOWED=YES")

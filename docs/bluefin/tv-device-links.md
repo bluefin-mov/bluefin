@@ -46,7 +46,7 @@ Build the narrow engine from the existing universal crate with --no-default-feat
 
 Use Rust 1.99.1's shipped target features consistently. Disabling `reference-types`, `bulk-memory` or `multivalue` only in application flags does not remove those features from the shipped standard library and C objects, and can break the matching wasm-bindgen runtime. Record the actual linked module's feature requirements. This is not an MVP-only or old-firmware compatibility claim; the installed runtime must compile the qualified module. Unsupported runtimes fail with update/reinstallation guidance and have no alternative account transport.
 
-Run the pinned wasm-bindgen 0.2.126 tool with --target web. Then use:
+Run wasm-bindgen 0.2.126 with `--target web --out-name bluefin_universal` so the TV packager receives `bluefin_universal.js` and `bluefin_universal_bg.wasm`. Then run the packagers.
 
 ~~~text
 node apps/bluefin-smarttv/tools/bundle-device-engine.cjs \

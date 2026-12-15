@@ -33,7 +33,8 @@ function installPreview(lightVariables,darkVariables){
  const artwork=new Map();
  async function coverArt(id){
   if(artwork.has(id))return artwork.get(id);
-  const n=parseInt(id[0],16)%6,canvas=document.createElement('canvas');canvas.width=canvas.height=600;
+  const index=songs.findIndex((song,i)=>song.Id===id||albums[i].Id===id);
+  const n=Math.max(0,index),canvas=document.createElement('canvas');canvas.width=canvas.height=600;
   const ctx=canvas.getContext('2d'),colors=[['#243d4f','#b4c3c7'],['#315662','#d3d6cc'],['#746077','#ead7cd'],['#223853','#87a1b5'],['#74644d','#ddd3bb'],['#365650','#a5b9af']][n];
   const gradient=ctx.createLinearGradient(0,0,600,600);gradient.addColorStop(0,colors[0]);gradient.addColorStop(1,colors[1]);ctx.fillStyle=gradient;ctx.fillRect(0,0,600,600);
   ctx.fillStyle='rgba(240,240,227,.78)';ctx.beginPath();ctx.arc(370,210,105,0,Math.PI*2);ctx.fill();
@@ -90,6 +91,7 @@ const html=[
  '</style></head><body><div id="preview-tools"><span>Preview · synthetic media</span><button id="preview-theme">Light / Dark</button><button id="preview-clock">Advance song</button></div><div id="startup-status"></div><div id="app"></div><section id="media-host"><div id="media" hidden></div><p id="media-status"></p></section>',
  '<script>'+scriptSafe(mock)+'</script>',
  '<script>'+scriptSafe(read('local-music.js'))+'</script>',
+ '<script>'+scriptSafe(read('browse-window.js'))+'</script>',
  '<script>'+scriptSafe(native)+'</script>',
  '<script>'+scriptSafe(boot)+'</script>',
  '</body></html>'

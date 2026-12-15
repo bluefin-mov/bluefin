@@ -560,11 +560,42 @@ impl Item {
     pub fn playable(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "Movie" | "Episode" | "Audio" | "TvChannel"
+            "Movie" | "Episode" | "Video" | "MusicVideo" | "Trailer" | "Audio" | "TvChannel"
         ) || (matches!(self.kind.as_str(), "Program" | "LiveTvProgram")
             && self.channel_id.is_some_and(|id| !id.is_nil()))
     }
 }
+#[cfg(test)]
+#[test]
+fn music_video_is_playable_while_its_album_remains_a_collection() {
+    let mut item = Item {
+        kind: "MusicVideo".into(),
+        ..Default::default()
+    };
+    assert!(item.playable());
+    assert!(!item.folder());
+    item.kind = "MusicAlbum".into();
+    assert!(!item.playable());
+    assert!(item.folder());
+}
+
+#[cfg(test)]
+#[test]
+fn generic_video_and_trailer_are_playable_without_admitting_live_aliases() {
+    for kind in ["Video", "Trailer"] {
+        let item = Item {
+            kind: kind.into(),
+            ..Default::default()
+        };
+        assert!(item.playable());
+    }
+    let channel = Item {
+        kind: "LiveTvChannel".into(),
+        ..Default::default()
+    };
+    assert!(!channel.playable());
+}
+
 pub fn items(value: Value) -> Result<Vec<Item>> {
     let rows = value.get("Items").cloned().unwrap_or(value);
     let items: Vec<Item> = serde_json::from_value(rows).map_err(|_| "Invalid item list")?;

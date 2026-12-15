@@ -116,6 +116,8 @@ data class FreeLibraryItem private constructor(
     val hasChildren: Boolean, val catalogCursor: String? = null
 ) {
     val key get() = "$sourceId/$id"
+    val playsVideoOnSelection get() = !hasChildren && "play" in permittedActions &&
+        kind in setOf("movie", "episode", "musicVideo", "tvChannel")
     val libraryItem get() = LibraryItem(id, title,
         when (kind) { "audio", "audiobook" -> "Audio"; "episode" -> "Episode"; "musicVideo" -> "MusicVideo"; "tvChannel" -> "TvChannel"; "book" -> "Book"; "image" -> "Photo"; else -> "Movie" }, description,
         artworkSources = emptyList())

@@ -6,6 +6,19 @@ import XCTest
 #endif
 
 final class NativeFormatTests: XCTestCase {
+    func testVideoCardsPlayOnlyKnownVideoItemsAndKeepContainersBrowsable() {
+        for type in ["Movie", "Episode", "Video", "MusicVideo", "Trailer", "TvChannel"] {
+            var item = MediaItem(Id: type, Type: type)
+            XCTAssertTrue(item.playsVideoOnSelection, type)
+            item.IsFolder = true
+            XCTAssertFalse(item.playsVideoOnSelection, type)
+        }
+        for type in ["Series", "Season", "MusicAlbum", "MusicArtist", "CollectionFolder", "Folder", "BoxSet", "Playlist", "Audio", "Book", "Person", "Program", "LiveTvChannel", "Unknown"] {
+            XCTAssertFalse(MediaItem(Id: type, Type: type).playsVideoOnSelection, type)
+        }
+        XCTAssertFalse(MediaItem(Id: "untyped").playsVideoOnSelection)
+    }
+
     func testServerIrohAdvertisementRequiresSupportedProtocolAndIdentity() {
         let valid = ServerIrohTransport(version: 1, endpointId: String(repeating: "01", count: 32), directAddresses: ["127.0.0.1:32100"], alpn: "bluefin/http/1", directOnly: true)
         XCTAssertTrue(valid.supported)

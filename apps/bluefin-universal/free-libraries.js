@@ -116,9 +116,10 @@ function create(options={}){
   entry.promise=(async()=>{try{return await fn(controller.signal,stamp);}finally{clearTimeout(timer);parentSignal?.removeEventListener('abort',abort);if(pending.get(key)===entry){pending.delete(key);changed();}}})();
   return entry.promise;
  }
- function items({sourceId,query='',types}={}){
+ function items({sourceId,query='',types,shelf=false}={}){
   const term=String(query).normalize('NFKD').toLocaleLowerCase(),seen=new Set(),rows=[];
-  for(const item of [...[...seeds.values()].flat(),...[...pages.values()].flatMap(page=>page.items),...(selectedItem?[selectedItem]:[])]){
+  const visiblePages=[...pages.values()].filter(page=>!shelf||page.browseRoot);
+  for(const item of [...[...seeds.values()].flat(),...visiblePages.flatMap(page=>page.items),...(!shelf&&selectedItem?[selectedItem]:[])]){
    const key=itemKey(item);if(!allowedItem(item)||seen.has(key)||sourceId&&item.sourceId!==sourceId||types?.length&&!types.includes(item.kind))continue;
    if(term&&![item.title,item.creator,item.description].some(value=>String(value||'').normalize('NFKD').toLocaleLowerCase().includes(term)))continue;
    seen.add(key);rows.push(clone(item));
@@ -158,7 +159,7 @@ function create(options={}){
   return task('browse:'+key,async(signal,stamp)=>{
    const value=await call(request('freeLibraryBrowse',sourceId,fields),signal,stamp);current(stamp,signal);validatePage(value,sourceId);
    const result={...value,items:value.items.map(item=>allowedItem(item)?item:null)};
-   pages.delete(key);pages.set(key,{...value,items:value.items});while(pages.size>4)pages.delete(pages.keys().next().value);
+   pages.delete(key);pages.set(key,{items:value.items,browseRoot:!query&&!parentItemId});while(pages.size>4)pages.delete(pages.keys().next().value);
    changed();return clone(result);
   },signal,sourceId==='gutenberg'?40000:25000);
  }

@@ -248,6 +248,24 @@ sub selected()
     index = m.list.itemSelected
     if index < 0 or index >= m.actions.Count() then return
     action = m.actions[index]
+    if action.kind = "publicItem" and publicVideoOnSelection(action.item)
+        if not publicCurrent(action.item) then return
+        m.playbackScreen = screen()
+        publicPlay(action.item)
+        return
+    end if
+    if action.kind = "detail" and action.item <> invalid
+        item = action.item
+        if item.IsFolder <> true and (item.Type = "Movie" or item.Type = "Episode" or item.Type = "Video" or item.Type = "MusicVideo" or item.Type = "Trailer" or item.Type = "Audio" or item.Type = "TvChannel")
+            m.playbackScreen = screen()
+            resume = {startTicks:0}
+            if item.UserData <> invalid
+                if item.UserData.PlaybackPositionTicks <> invalid then resume.startTicks = item.UserData.PlaybackPositionTicks
+            end if
+            beginPlay(item, resume)
+            return
+        end if
+    end if
     activate(action)
 end sub
 sub activate(action as Object)
@@ -1204,6 +1222,15 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
             accountMenu()
             return true
         end if
+    else if key = "options" and m.lease = invalid and not m.publicPlaying and m.list.HasFocus()
+        index = m.list.itemFocused
+        if index >= 0 and index < m.actions.Count()
+            action = m.actions[index]
+            if action.kind = "detail" or action.kind = "publicItem"
+                activate(action)
+                return true
+            end if
+        end if
     else if key = "options" and m.lease <> invalid and m.player = m.video
         m.video.visible = false
         showTracks()
@@ -1582,6 +1609,7 @@ sub focusArtwork()
     if index >= 0 and index < m.actions.Count()
         action = m.actions[index]
         if action.kind = "publicItem"
+            if publicVideoOnSelection(action.item) then m.status.text = "Press OK to play; * for details."
             m.pendingArtwork = action.item
             m.artDebounce.control = "stop"
             m.artDebounce.control = "start"
@@ -1594,6 +1622,7 @@ sub focusArtwork()
     if index >= 0 and index < m.actions.Count()
         action = m.actions[index]
         if action.item <> invalid then candidate = action.item
+        if action.kind = "detail" then m.status.text = "Press * for details."
     end if
     if candidate = invalid
         for each action in m.actions
