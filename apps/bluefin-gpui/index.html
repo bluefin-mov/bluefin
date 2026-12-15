@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Bluefin</title>
+<style>
+  :root { color-scheme: light dark; color: #071828; background: #a2acb0; font: 16px system-ui }
+  @media (prefers-color-scheme: dark) { :root { color: #a2acb0; background: #071828 } }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden }
+  canvas { display: block }
+  #status { margin: 2rem }
+</style>
+<body>
+<div id="status" role="status">Opening Bluefin…</div>
+<script type="module">
+  const status = document.getElementById('status')
+  try {
+    const { default: start } = await import('./bluefin_gpui.js')
+    await start()
+    status.remove()
+  } catch {
+    status.textContent = 'Bluefin could not start. Check that WebAssembly and hardware acceleration are available, then reload.'
+  }
+</script>
+</body>
+</html>

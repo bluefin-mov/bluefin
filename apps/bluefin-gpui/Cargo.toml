@@ -1,0 +1,41 @@
+[package]
+name = "bluefin-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[features]
+render-tests = ["gpui_platform/bench-support","gpui/test-support"]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bluefin-catalog = { path = "../../crates/bluefin-catalog" }
+gpui = { package = "mhr-gpui", version = "=0.2.1", default-features = false }
+gpui_platform = { package = "mhr-gpui-platform", version = "=0.2.1", default-features = false, features = ["x11", "runtime_shaders"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+serde_json = "1"
+
+[target.'cfg(any(target_os="macos",target_os="windows",target_os="linux"))'.dependencies]
+bluefin-universal = { path = "../bluefin-universal", default-features = false }
+
+[target.'cfg(target_arch="wasm32")'.dependencies]
+epaint_default_fonts = "=0.33.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Window", "Document", "HtmlVideoElement", "HtmlMediaElement", "HtmlElement", "Element","Storage","Node","Navigator"] }
+[patch.crates-io]
+# One reviewed Iroh source supplies relay recovery on every client platform.
+iroh = { path = "../../vendor/iroh-server-1.4.2" }
+noq-proto = { path = "../bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0" }
+netdev = { path = "../bluefin-apple/iroh-modern/vendor/netdev-0.47.0" }
+netwatch = { path = "../bluefin-apple/iroh-modern/vendor/netwatch-0.20.2" }
+
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+strip = "debuginfo"
+panic = "abort"
