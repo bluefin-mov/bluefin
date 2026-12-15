@@ -744,11 +744,7 @@ struct FreeMediaBrowseView: View {
         GeometryReader { viewport in
             ScrollView {
                 VStack(alignment: .leading, spacing: 30) {
-                    #if os(tvOS)
-                    if isHome { BluefinTVBrandHeading() }
-                    #endif
-                    if isHome { HomePersonalSources() }
-                    FreeLibraryShelves(scope: scope)
+                    FreeLibraryShelves(scope: scope, featureViewport: isHome ? viewport.size : nil)
                     let other = samples
                     let videos = other.filter { $0.item.Type != "Audio" }
                     let songs = other.filter { $0.item.Type == "Audio" }
@@ -760,6 +756,7 @@ struct FreeMediaBrowseView: View {
                             .font(.headline).foregroundStyle(.secondary)
                             .padding(.horizontal, contentInset)
                     }
+                    if isHome { HomePersonalSources() }
                     libraryActions
                         .padding(.horizontal, contentInset)
                 }

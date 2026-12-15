@@ -125,17 +125,14 @@ internal fun freeLibraryRequestFields(operation: String, fields: JSONObject): JS
 
 @Composable internal fun FreeLibraryArtworkView(item: FreeLibraryItem, modifier: Modifier) {
     val artwork = item.artwork ?: return
-    if (!isExternalSourceId(item.sourceId) && isFreeLibraryArtwork(artwork.url)) {
-        PublicCatalogArtwork(artwork.url, modifier)
-        return
-    }
     var bitmap by remember(artwork.url) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(artwork.url) { bitmap = Artwork.publicSourcePortrait(artwork.url) }
+    LaunchedEffect(artwork.url) {
+        bitmap = if (!isExternalSourceId(item.sourceId) && isFreeLibraryArtwork(artwork.url))
+            Artwork.publicPortrait(artwork.url) else Artwork.publicSourcePortrait(artwork.url)
+    }
     if (bitmap != null) Image(bitmap!!.asImageBitmap(), contentDescription = null, modifier = modifier,
         contentScale = ContentScale.Crop)
-    else Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
-        Text(if (item.kind == "book") "Book" else "Artwork", style = MaterialTheme.typography.labelSmall)
-    }
+    else LibraryArtworkFallback(item, modifier)
 }
 
 @Composable internal fun AddExternalSource(core: CoreClient, context: Context,

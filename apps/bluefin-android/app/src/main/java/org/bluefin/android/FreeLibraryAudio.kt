@@ -46,13 +46,13 @@ import kotlinx.coroutines.launch
     val allowed = { model.core.account == owner && !model.core.cleanupPending &&
         MusicService.current()?.publicPlayback?.key == selection.key &&
         FreeLibraryPreferences.read(context) == selection.access }
-    ExpandedMusicPlayer(selection.item.title, selection.item.creator, issue ?: status, controller, allowed,
+    ExpandedMusicPlayer(model.core, selection.item.title, selection.item.creator, issue ?: status, controller, allowed,
         collapse = done, stop = {
             scope.launch {
                 if (MusicService.current()?.publicPlayback?.key == selection.key) MusicService.stopAndJoin()
                 done()
             }
         }, attribution = selection.item.attribution + "\n" + selection.item.licenseName,
-        artworkItem = selection.item.takeIf { it.artwork != null })
+        artworkItem = selection.item)
 
 }

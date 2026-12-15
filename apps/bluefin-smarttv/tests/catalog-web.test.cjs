@@ -911,7 +911,7 @@ test('antenna guide keeps embedded current airings through failure and replaces 
 
 test('library video tiles start the admitted player once and keep Details independent',async()=>{
  const id='88888888888848888888888888888888',grant='a'.repeat(64),plays=[],leases=[];
- const movie={Id:id,Name:'One selection',Type:'Movie',UserData:{PlaybackPositionTicks:230000000}};
+ const movie={Id:id,Name:'One selection',Type:'Movie',ProductionYear:2003,UserData:{PlaybackPositionTicks:230000000}};
  const t=await setup((url,options)=>{
   if(url.pathname==='/Users/11111111111141118111111111111111/Items/'+id)return json(movie);
   if(url.pathname==='/Bluefin/TV/v1/leases'){
@@ -925,6 +925,7 @@ test('library video tiles start the admitted player once and keep Details indepe
  t.content.textContent='';t.ui.renderItems([movie],t.content);
  const card=t.content.querySelector('.catalog-card');
  const details=card.querySelectorAll('button').find(button=>button.textContent==='Details');
+ assert.doesNotMatch(card.textContent,/2003/);
  assert.equal(details.getAttribute('aria-label'),'Details for One selection');
  details.onclick();await until(()=>t.content.querySelector('.detail'));
  assert.equal(leases.length,0);

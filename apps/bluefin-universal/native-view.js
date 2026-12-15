@@ -192,7 +192,7 @@ function librariesSourcesView(){
  if(!freeLibraries){main.append(empty('Library settings unavailable','Reload Bluefin to try again.'));return main;}
  const snapshot=freeLibraries.snapshot(),included=group('Included free libraries');
  included.append(freeSwitch('Show included free libraries',snapshot.preferences.enabled,value=>freeLibraries.setEnabled(value),'free-libraries-enabled'),
-  node('p','Browse and play free media without an account. Media streams when you choose Play. Your servers, accounts and local files keep their own settings.','secondary'));
+  node('p','Browse and play free media without an account. Media streams when you choose Play. Your libraries, accounts and local files keep their own settings.','secondary'));
  const countries='AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW'.split(' ').map(code=>[code,offerMarketName(code)]).sort((a,b)=>a[1].localeCompare(b[1]));
  included.append(searchChoice('Your region','free-library-country',snapshot.preferences.country||'',[['','Choose a region'],...countries],value=>freeTask(()=>freeLibraries.setCountry(value))));
  for(const source of snapshot.directory.sources.filter(source=>source.defaultEnabled&&!freeLibraries.descriptor(source.id)))included.append(freeSourceRow(source,snapshot));
@@ -227,11 +227,11 @@ function librariesSourcesView(){
  const submit=node('button','Add library','primary');submit.type='submit';submit.disabled=snapshot.pending.includes('add-source');
  form.append(kind,urlWrap,nameWrap,submit,node('p','Use a public HTTPS feed. Bluefin reads supported public catalogs without account credentials. Add authenticated media servers below.','secondary'));
  form.onsubmit=event=>{event.preventDefault();const input={kind:kind.value||'catalog',url:url.value.trim(),title:name.value.trim()},ownerRoute=state.route,ownerEpoch=state.epoch,ownerSession=state.session;freeTask(async()=>{if(input.kind==='youtube'){let identity;try{identity=await publicYouTube.prepareSource(input.url);}catch(_){identity=await publicYouTube.prepare(input.url);}input.url=identity.watchUrl;}if(pageRetired||state.route!==ownerRoute||state.epoch!==ownerEpoch||state.session!==ownerSession)throw aborted();const source=await freeLibraries.addSource(input);if(freeLibraries.sourceEnabled(source.id)&&!['website','youtube'].includes(freeLibraries.descriptor(source.id)?.kind))await openFreeSource(source.id);});};custom.append(form);main.append(custom);
- const own=group('Your servers and services');
+ const own=group('Connected libraries and services');
  for(const source of linkedLibraries){
   own.append(action(source.current?'Open '+source.label:source.label,()=>openLinkedLibrary(source.id),'','library'));
  }
- if(state.session)own.append(node('p',state.server||state.session.name||'Connected Bluefin server','secondary'),action('Manage server connection',()=>{state.sheet='connections';render();},'','qr'));
+ if(state.session)own.append(node('p',state.server||state.session.name||'Connected Bluefin library','secondary'),action('Manage connection',()=>{state.sheet='connections';render();},'','qr'));
  else own.append(action('Connect a media server',openAccountConnection,'','library'));
  own.append(action('Connect with Bluefin',()=>{state.sheet='invite';state.error='';render();},'','qr'),action('Music services',openMusicServices,'','music'),action('On this device',openLocalMusic,'','download'));main.append(own);
  if(snapshot.preferences.removedItemIds.length)main.append(freeAction('Restore hidden free titles',()=>freeLibraries.restoreItems(),'plain'));
@@ -2223,7 +2223,8 @@ function poster(item,shape='poster',open=null){
  const art=node('div',undefined,'artwork'+(square?' square':wide?' landscape':''));
  art.append(icon(square?'music':item.Type==='Series'?'shows':'movies'));bindArtwork(art,item,false,wide);
  const copy=node('span',undefined,'poster-copy');copy.append(node('strong',mediaTitle(item)));
- const detail=subtitle(item);
+ const categoryPoster=state.route?.kind==='catalog'&&['Movie','Series'].includes(item.Type);
+ const detail=categoryPoster?'':subtitle(item);
  if(detail)copy.append(node('small',detail));
  const duration=Number(item.RunTimeTicks),position=Number(item.UserData?.PlaybackPositionTicks);
  const progress=duration>0&&position>0?Math.min(100,Math.max(0,100*position/duration)):0;
@@ -3990,7 +3991,7 @@ function combinedResults(main,search){
  const works=route.resultYear?ranked.filter(work=>work.year===route.resultYear||literal&&searchableWords(work.title).join(' ')===literal):ranked;
  const resultControls=node('div',undefined,'result-controls');
  const years=[...new Set(ranked.map(work=>work.year).filter(year=>/^\d{4}$/.test(year)))].sort().reverse();
- if(years.length||route.resultYear){
+ if(route.kind==='search'&&(years.length||route.resultYear)){
   resultControls.append(searchChoice('Release year','combined-year',route.resultYear||'',[['','All years'],...years.map(year=>[year,year])],value=>{route.resultYear=value;route.literalYearTitle=false;route.combinedWindow=null;render();}));
  }
  if(years.length||route.resultYear||works.length)main.append(resultControls);

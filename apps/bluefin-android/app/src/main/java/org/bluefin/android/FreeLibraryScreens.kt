@@ -5,6 +5,18 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -39,8 +51,8 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
     play: (FreeLibraryPlayback) -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(20.dp),
         contentPadding = PaddingValues(bottom = 24.dp)) {
-        if (!television) item { Text(title, style = MaterialTheme.typography.headlineMedium) }
-        item { FreeLibraryShelves(core, television, kinds, manage, play) }
+        if (title == "My library") item { Text(title, style = MaterialTheme.typography.headlineMedium) }
+        item { FreeLibraryShelves(core, television, kinds, manage, play, spotlight = title == "Home") }
         item {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val actions: @Composable () -> Unit = {
@@ -58,7 +70,7 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
 private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter", "librivox", "loc", "gutenberg", "commons")
 
 @Composable internal fun FreeLibraryShelves(core: CoreClient, television: Boolean, kinds: Set<String>? = null,
-    manage: () -> Unit, play: (FreeLibraryPlayback) -> Unit, query: String = "") {
+    manage: () -> Unit, play: (FreeLibraryPlayback) -> Unit, query: String = "", spotlight: Boolean = false) {
     val context = LocalContext.current
     val access = rememberFreeLibraryAccess()
     val owner = core.account
@@ -112,18 +124,23 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
     }
     if (query.isNotEmpty() && (!access.masterEnabled || (!loading && shelves.none { it.second.isNotEmpty() } && problem == null))) return
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Free libraries", style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = manage) { Text("Sources", color = MaterialTheme.colorScheme.onSurface) }
+        val available = shelves.filter { access.permits(it.first.id) && it.second.isNotEmpty() }
+        val feature = if (spotlight) available.asSequence().flatMap { it.second.asSequence() }
+            .firstOrNull { it.playsVideoOnSelection && it.artwork != null } else null
+        if (feature != null) key(feature.key) {
+            FreeLibraryCard(feature, access, ::current, play, details = { selected = feature },
+                modifier = Modifier.fillMaxWidth()) { FeaturedFilm(feature, television) }
         }
+        if (query.isNotEmpty()) Text("Free libraries", style = MaterialTheme.typography.titleLarge)
         if (!access.masterEnabled) Text("Free libraries are turned off.")
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        shelves.filter { access.permits(it.first.id) }.forEach { (source, entries) ->
-            if (entries.isNotEmpty()) {
-                Text(source.title, style = MaterialTheme.typography.titleMedium)
+        available.forEach { (source, items) ->
+            val entries = if (feature != null) items.filterNot { it.key == feature.key } else items
+            if (entries.isNotEmpty()) key(source.id) {
+                Text(source.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(entries, key = { it.key }) { item ->
-                        val width = if (television) 220.dp else 156.dp
+                        val width = if (television) 206.dp else 154.dp
                         FreeLibraryCard(item, access, ::current, play, details = { selected = item },
                             modifier = Modifier.width(width)) {
                             FreeLibraryTileContent(item)
@@ -131,6 +148,9 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
                     }
                 }
             }
+        }
+        if ((query.isEmpty() && available.isNotEmpty()) || !access.masterEnabled || problem != null) {
+            TextButton(onClick = manage) { Text("Manage sources", color = MaterialTheme.colorScheme.onSurface) }
         }
         problem?.let { message ->
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -140,8 +160,20 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
         }
         if (query.isEmpty() && !loading && access.masterEnabled && problem == null &&
             shelves.none { it.second.isNotEmpty() }) {
-            Text(if (kinds?.contains("episode") == true) "No shows yet. Add a TV source or connect a library."
-                else "No titles here yet. Choose a source to get started.")
+            val shows = kinds?.contains("episode") == true
+            Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.onSurface.copy(alpha = .08f),
+                RoundedCornerShape(18.dp)).padding(if (television) 32.dp else 18.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+                if (television) Icon(painterResource(destinationIcon(if (shows) "TV Shows" else "Movies")),
+                    null, Modifier.size(80.dp), tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(if (shows) "Find your favorite shows" else "Build your library",
+                        style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                    Text(if (shows) "Add a feed with episodes or connect an existing library. Your shows will appear here."
+                        else "Choose the sources you want to browse on this device.")
+                    Button(onClick = manage) { Text("Add a source") }
+                }
+            }
         }
     }
     selected?.takeIf(access::permits)?.let { item ->
@@ -152,28 +184,89 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
 @Composable private fun FreeLibraryCard(item: FreeLibraryItem, access: FreeLibraryAccess, current: () -> Boolean,
     play: (FreeLibraryPlayback) -> Unit, details: () -> Unit, modifier: Modifier, browse: () -> Unit = details,
     content: @Composable ColumnScope.() -> Unit) {
-    Card(modifier = modifier.combinedClickable(
+    val immediate = item.playsVideoOnSelection ||
+        (item.kind == "audio" && !item.hasChildren && "play" in item.permittedActions)
+    var focused by remember(item.key) { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    val colors = MaterialTheme.colorScheme
+    Card(shape = shape, colors = CardDefaults.cardColors(containerColor = colors.onSurface.copy(alpha = if (focused) .18f else .055f),
+        contentColor = colors.onSurface), modifier = modifier.clip(shape)
+        .border(if (focused) 3.dp else 0.dp, if (focused) colors.onSurface else Color.Transparent, shape)
+        .onFocusChanged { focused = it.isFocused }.combinedClickable(
         onLongClickLabel = "Details",
-        onLongClick = if (item.playsVideoOnSelection) details else null,
+        onLongClick = if (immediate) details else null,
+        onClickLabel = if (immediate) "Play in Bluefin" else if (item.hasChildren) "Browse" else "Details",
         onClick = {
             if (current() && access.permits(item)) {
-                if (item.playsVideoOnSelection) play(FreeLibraryPlayback(item, access)) else browse()
+                if (immediate) play(FreeLibraryPlayback(item, access)) else browse()
             }
         }
     ), content = content)
 }
 
-@Composable private fun FreeLibraryTileContent(item: FreeLibraryItem) {
-    item.artwork?.let { FreeLibraryArtworkView(item, Modifier.fillMaxWidth().aspectRatio(1.5f)) }
-    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 3)
-        Text(item.creator, style = MaterialTheme.typography.bodySmall, maxLines = 2)
-        Text(if (item.hasChildren) { if (isExternalSourceId(item.sourceId)) "Browse catalog" else if (item.kind == "audiobook") "Audiobook · all chapters" else "Browse all files" }
-            else if ("read" in item.permittedActions && item.kind == "book") "Read in Bluefin"
-            else if ("play" in item.permittedActions) "Play in Bluefin" else "Open original source",
-            style = MaterialTheme.typography.labelSmall)
+@Composable private fun FeaturedFilm(item: FreeLibraryItem, wide: Boolean) {
+    val ink = Color(0xFF061727)
+    Box(Modifier.fillMaxWidth().heightIn(min = if (wide) 222.dp else 252.dp).background(ink)) {
+        Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+            FreeLibraryArtworkView(item, Modifier.fillMaxWidth(if (wide) .66f else 1f).fillMaxHeight())
+            val fade = if (wide) Brush.horizontalGradient(0f to ink, .34f to ink, .73f to Color.Transparent)
+                else Brush.verticalGradient(0f to Color.Transparent, .68f to ink.copy(alpha = .92f), 1f to ink)
+            Box(Modifier.fillMaxSize().background(fade))
+        }
+        Column(Modifier.align(if (wide) Alignment.CenterStart else Alignment.BottomStart)
+            .fillMaxWidth(if (wide) .54f else 1f).padding(if (wide) 30.dp else 20.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(item.title, color = Color(0xFFCCD0D3), fontWeight = FontWeight.Bold,
+                style = if (wide) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineMedium,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val subtitle = listOfNotNull(item.creator.takeIf(String::isNotBlank),
+                item.durationSeconds?.takeIf { it >= 60 }?.let { "${(it / 60).toInt()} min" }).joinToString("  ·  ")
+            if (subtitle.isNotEmpty()) Text(subtitle, color = Color(0xFFCCD0D3).copy(alpha = .86f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(6.dp))
+            Text("▶   Play", Modifier.background(Color(0xFFCCD0D3), RoundedCornerShape(50)).padding(horizontal = 26.dp, vertical = 10.dp),
+                color = ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        }
     }
 }
+
+/** Give offline and artwork-free sources a stable cover without fetching a third-party image. */
+@Composable internal fun LibraryArtworkFallback(item: FreeLibraryItem, modifier: Modifier) {
+    val seed = item.key.hashCode() and Int.MAX_VALUE
+    val hue = (seed % 360).toFloat()
+    val gradient = Brush.linearGradient(listOf(Color.hsl(hue, .56f, .46f),
+        Color.hsl((hue + 55f) % 360f, .68f, .16f)))
+    Box(modifier.clipToBounds().background(gradient), contentAlignment = Alignment.Center) {
+        androidx.compose.foundation.Canvas(Modifier.matchParentSize()) {
+            val center = androidx.compose.ui.geometry.Offset(size.width * (.25f + seed % 5 * .125f), size.height * .74f)
+            repeat(9) { ring ->
+                drawCircle(Color(0xFFCCD0D3).copy(alpha = .11f), size.width * (.09f + ring * .09f), center,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = size.width * .022f))
+            }
+        }
+        val icon = when (item.kind) {
+            "audio", "musicVideo", "audiobook" -> "Music"
+            "series", "episode" -> "TV Shows"
+            "tvChannel" -> "Live TV"
+            "movie" -> "Movies"
+            else -> null
+        }
+        if (icon != null) Icon(painterResource(destinationIcon(icon)), null, Modifier.fillMaxSize(.34f), tint = Color(0xFFCCD0D3))
+        else Text(item.title.take(1), style = MaterialTheme.typography.headlineLarge, color = Color(0xFFCCD0D3))
+    }
+}
+
+@Composable private fun FreeLibraryTileContent(item: FreeLibraryItem) {
+    val music = item.kind in setOf("audio", "musicVideo", "audiobook")
+    val size = Modifier.fillMaxWidth().aspectRatio(if (music) 1.2f else 16f / 9f)
+    if (item.artwork == null) LibraryArtworkFallback(item, size) else FreeLibraryArtworkView(item, size)
+    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(item.title, style = MaterialTheme.typography.titleMedium, minLines = if (music) 1 else 2, maxLines = if (music) 1 else 2,
+            overflow = TextOverflow.Ellipsis)
+        Text(item.creator.ifBlank { item.licenseName }, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = .78f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 
 @Composable internal fun FreeLibraryManager(core: CoreClient, television: Boolean,
     connect: () -> Unit, onDevice: () -> Unit, play: (FreeLibraryPlayback) -> Unit, done: () -> Unit) {
@@ -273,7 +366,7 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
                 style = MaterialTheme.typography.bodySmall)
         }
         item {
-            Text("Your servers", style = MaterialTheme.typography.titleLarge)
+            Text("Connected libraries", style = MaterialTheme.typography.titleLarge)
             OutlinedButton(onClick = connect) { Text("Connect or manage a library") }
             Text("Connect your own library for your movies, shows, music, and channels.",
                 style = MaterialTheme.typography.bodySmall)

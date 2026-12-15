@@ -3,7 +3,14 @@ package org.bluefin.android
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -24,7 +31,31 @@ internal fun destinationIcon(name: String): Int = when (name) {
     else -> R.drawable.bluefin_nav_music
 }
 
-/** Stable media destinations use the system navigation bar or rail at the current window size. */
+@Composable private fun LandscapeDestinations(selected: String, onSection: (String) -> Unit, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Row(Modifier.clip(CircleShape).background(colors.onSurface.copy(alpha = .08f))
+            .horizontalScroll(rememberScrollState()).focusGroup()
+            .semantics { contentDescription = "Landscape television navigation" }.padding(4.dp)) {
+            destinations.forEach { name ->
+                val active = selected == name
+                var focused by remember { mutableStateOf(false) }
+                val foreground = if (focused) colors.surface else colors.onSurface
+                Row(Modifier.clip(CircleShape)
+                    .background(colors.onSurface.copy(alpha = if (focused) 1f else if (active) .2f else 0f))
+                    .onFocusChanged { focused = it.isFocused }.semantics { this.selected = active }
+                    .clickable(role = Role.Tab) { onSection(name) }
+                    .heightIn(min = 42.dp).padding(horizontal = 13.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(painterResource(destinationIcon(name)), null, Modifier.size(18.dp), tint = foreground)
+                    Text(name, color = foreground, style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+/** Keep the same destinations within reach when a window changes orientation. */
 @Composable internal fun NativeNavigationScaffold(
     television: Boolean,
     selected: String,
@@ -39,34 +70,19 @@ internal fun destinationIcon(name: String): Int = when (name) {
     var menu by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val expanded = television || maxWidth > maxHeight
-        val railWidth = (maxWidth * 0.23f).coerceIn(104.dp, 180.dp)
-        val fullBrand = (if (expanded) maxWidth - railWidth else maxWidth) >= 438.dp
+        val fullBrand = !expanded && maxWidth >= 438.dp
         Row(Modifier.fillMaxSize()) {
-            if (expanded) {
-                NavigationRail(Modifier.width(railWidth).fillMaxHeight()
-                    .verticalScroll(rememberScrollState()).focusGroup()
-                    .semantics { contentDescription = "Landscape television navigation" }) {
-                    destinations.forEach { name ->
-                        NavigationRailItem(
-                            selected = selected == name,
-                            onClick = { onSection(name) },
-                            icon = { Icon(painterResource(destinationIcon(name)), contentDescription = null) },
-                            label = { Text(name) },
-                            alwaysShowLabel = true
-                        )
-                    }
-                }
-            }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = if (expanded && fullBrand) 28.dp else 16.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = if (expanded) 28.dp else 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(if (fullBrand) 12.dp else 4.dp)
                 ) {
                     DeviceLinkLogo(onLogo, Modifier.size(48.dp))
                     if (fullBrand) Text("Bluefin", style = MaterialTheme.typography.titleLarge, maxLines = 1)
-                    Spacer(Modifier.weight(1f))
-                    if (!connected) TextButton(onClick = onConnect) { Text("Connect", color = MaterialTheme.colorScheme.onSurface) }
+                    if (expanded) LandscapeDestinations(selected, onSection, Modifier.weight(1f))
+                    else Spacer(Modifier.weight(1f))
+                    if (!connected && !expanded) TextButton(onClick = onConnect) { Text("Connect", color = MaterialTheme.colorScheme.onSurface) }
                     IconButton(onClick = { onUtility("Search") }) {
                         Icon(painterResource(R.drawable.bluefin_nav_search), contentDescription = "Search")
                     }
