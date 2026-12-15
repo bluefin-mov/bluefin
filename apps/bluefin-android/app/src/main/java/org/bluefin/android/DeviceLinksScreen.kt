@@ -150,7 +150,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
 /** The same approved full fin is a real button in both window orientations. */
 @Composable internal fun DeviceLinkLogo(onClick: () -> Unit, modifier: Modifier = Modifier,
     enabled: Boolean = true, description: String = "Show one-use connection code") {
-    TextButton(onClick = onClick, enabled = enabled, modifier = modifier.semantics { contentDescription = description }) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.semantics { contentDescription = description }) {
         Image(painterResource(R.drawable.bluefin_official_logo), null,
             Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
     }
@@ -342,9 +342,10 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             Text("Bluefin Connect", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
             TextButton(onClick = done) { Text("Done") }
         }
-        Text("Connect once to link both devices and join the libraries your other device can share.")
+        Text("Scan the QR code or enter the eight characters shown on your other device.")
         if (libraryProgress.message.isNotEmpty()) Text(libraryProgress.message)
-        libraryProgress.shortCode?.let {
+        libraryProgress.shortCode?.takeIf { invite == null }?.let {
+            Text("Library approval code", style = MaterialTheme.typography.labelLarge)
             Text(it, style = MaterialTheme.typography.headlineSmall)
             Text("Your linked device approves this automatically. You can close this screen.")
         }
@@ -356,7 +357,6 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }
         view?.notice?.let { Text(it) }
         if (invite != null) {
-            key(invite.handle) { DeviceLinkQr(core, invite, television) }
             shortOffer?.takeIf { it.first == invite.handle }?.second?.let { short ->
                 Text(short, style = MaterialTheme.typography.headlineLarge)
                 val clipboardContext = LocalContext.current
@@ -365,18 +365,19 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                         .setPrimaryClip(ClipData.newPlainText("Bluefin connection code", short))
                 }) { Text("Copy connection code") }
             }
-            Text("Scan this code from Bluefin on your other device.")
-            OutlinedButton(onClick = { scope.launch { state.closeCode() } }, enabled = !state.busy) { Text("Close code") }
+            key(invite.handle) { DeviceLinkQr(core, invite, television) }
+            Text("You can leave this screen. Bluefin resumes when the devices are available.")
+            OutlinedButton(onClick = { scope.launch { state.closeCode() } }, enabled = !state.busy) { Text("Cancel one-time code") }
         } else {
             if (view?.pending != true) {
+                Button(onClick = { scope.launch { state.showCode(codeLifetime) } },
+                    enabled = view != null && !state.busy && !importing) {
+                    Text("Show my one-time code")
+                }
                 DeviceLinkLifetimePicker(codeLifetime, { codeLifetime = it }, !state.busy && !importing)
+            } else {
+                Text("Finish the saved connection before creating a new code.")
             }
-            DeviceLinkLogo({ scope.launch { state.showCode(codeLifetime) } },
-                Modifier.align(Alignment.CenterHorizontally).widthIn(max = if (television) 520.dp else 420.dp)
-                    .fillMaxWidth().height(if (television) 280.dp else 220.dp),
-                enabled = view != null && !state.busy && !importing)
-            Text(if (view?.pending == true) "Finish the saved connection before creating a new code."
-                else "Tap the Bluefin logo to show a fresh one-use code.")
         }
         if (view?.pending == true || view == null) {
             OutlinedButton(onClick = { scope.launch { state.resume() } }, enabled = !state.busy) { Text("Resume connection") }
@@ -387,8 +388,8 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             }
         }
         HorizontalDivider()
-        Text("Use a code from another device", style = MaterialTheme.typography.titleLarge)
-        TextEntry(memory.draft.code, { memory.editCode(it) }, "Connection code or Bluefin link", television,
+        Text("Enter a code", style = MaterialTheme.typography.titleMedium)
+        TextEntry(memory.draft.code, { memory.editCode(it) }, "XXXX-XXXX or invitation link", television,
             Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
         Button(onClick = { scope.launch { receive(memory.draft.code) } },
             enabled = !state.busy && !importing && memory.draft.code.isNotBlank()) { Text("Connect device") }

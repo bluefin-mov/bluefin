@@ -761,10 +761,12 @@ struct AppleMusicListenShelf: View {
                 .listRowBackground(BluefinStyle.background)
             }
         }
+        #if !os(tvOS)
         NavigationLink(destination: AppleMusicView(preferredSource: .library)) {
             Label(model.connected ? "Apple Music library" : "Connect Apple Music", systemImage: "music.note")
         }
         .listRowBackground(BluefinStyle.background)
+        #endif
     }
 }
 

@@ -18,3 +18,7 @@ iroh = { path = "../../../vendor/iroh-server-1.4.2" }
 noq-proto = { path = "../../bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0" }
 netdev = { path = "../../bluefin-apple/iroh-modern/vendor/netdev-0.47.0" }
 netwatch = { path = "../../bluefin-apple/iroh-modern/vendor/netwatch-0.20.2" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-verifier = { package = "jni", version = "0.22", default-features = false }
+rustls-platform-verifier = "0.7"

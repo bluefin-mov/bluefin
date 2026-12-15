@@ -1175,3 +1175,10 @@ input[type="checkbox"]:disabled{opacity:.55}
  .featured-catalogs > :only-child { grid-column: 1 / -1; }
  .featured-catalogs .public-home-posters { grid-template-columns: repeat(2,minmax(0,220px)); }
 }
+
+@media (hover: hover) and (pointer: fine) {
+ .video-tile:not(:hover):not(:focus-within) > .video-details {
+  opacity: 0;
+  pointer-events: none;
+ }
+}

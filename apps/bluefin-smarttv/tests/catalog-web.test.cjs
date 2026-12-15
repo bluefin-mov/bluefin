@@ -913,7 +913,7 @@ test('library video tiles start the admitted player once and keep Details indepe
  const id='88888888888848888888888888888888',grant='a'.repeat(64),plays=[],leases=[];
  const movie={Id:id,Name:'One selection',Type:'Movie',UserData:{PlaybackPositionTicks:230000000}};
  const t=await setup((url,options)=>{
-  if(url.pathname==='/Items/'+id)return json(movie);
+  if(url.pathname==='/Users/11111111111141118111111111111111/Items/'+id)return json(movie);
   if(url.pathname==='/Bluefin/TV/v1/leases'){
    leases.push(JSON.parse(options.body));
    return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
@@ -939,7 +939,7 @@ test('a pending tile selection cannot begin playback after leaving its page',asy
  let finish;const id='99999999999949998999999999999999';
  const movie={Id:id,Name:'Late selection',Type:'Movie'};
  const t=await setup(async url=>{
-  if(url.pathname==='/Items/'+id){await new Promise(resolve=>finish=resolve);return json(movie);}
+  if(url.pathname==='/Users/11111111111141118111111111111111/Items/'+id){await new Promise(resolve=>finish=resolve);return json(movie);}
  });
  await t.ui.resumeAccount();t.content.textContent='';t.ui.renderItems([movie],t.content);
  t.content.querySelector('.tile').onclick();await until(()=>finish);
@@ -953,7 +953,7 @@ for(const kind of ['Video','Trailer'])test('library '+kind+' artwork uses the ex
  const id='88888888888848888888888888888888',grant='b'.repeat(64),plays=[],leases=[];
  const item={Id:id,Name:'Selected '+kind,Type:kind,UserData:{PlaybackPositionTicks:120000000}};
  const t=await setup((url,options)=>{
-  if(url.pathname==='/Items/'+id)return json(item);
+  if(url.pathname==='/Users/11111111111141118111111111111111/Items/'+id)return json(item);
   if(url.pathname==='/Bluefin/TV/v1/leases'){
    leases.push(JSON.parse(options.body));
    return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});

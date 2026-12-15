@@ -574,9 +574,9 @@ impl View {
                     .require_service(mesh_connect::device_link::SERVICE)
                     .map_err(|_| "The library returned another code type.")?;
                 let theme = if dark {
-                    mesh_connect::QrTheme::bluefin_dark()
+                    mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Dark)
                 } else {
-                    mesh_connect::QrTheme::bluefin_light()
+                    mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Light)
                 };
                 let bytes = mesh_connect::qr_png(&invite, &theme)
                     .map_err(|_| "The device QR could not be rendered.")?;

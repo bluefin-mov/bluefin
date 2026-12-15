@@ -131,6 +131,11 @@ impl Cache {
             if generation != self.generation {
                 continue;
             }
+            if matches!(result, Err(protocol::ArtworkError::Unauthorized)) {
+                self.denied = true;
+                self.cancel_pending();
+                continue;
+            }
             self.active.remove(&key);
             self.clock = self.clock.wrapping_add(1);
             let mut asset = Asset {
@@ -154,9 +159,6 @@ impl Cache {
                     decoded.image,
                     egui::TextureOptions::LINEAR,
                 ));
-            } else if matches!(result, Err(protocol::ArtworkError::Unauthorized)) {
-                self.denied = true;
-                self.cancel_pending();
             } else if matches!(
                 result,
                 Err(protocol::ArtworkError::Denied | protocol::ArtworkError::Invalid)

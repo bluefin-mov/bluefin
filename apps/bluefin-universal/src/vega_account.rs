@@ -528,8 +528,11 @@ fn approval(mut value: Value) -> Result<Value> {
     let code = value["code"]
         .as_str()
         .ok_or("The approval request has no code.")?;
-    let image = mesh_connect::qr_png_for_text(code, &mesh_connect::QrTheme::bluefin_light())
-        .map_err(|_| "The approval image could not be rendered.")?;
+    let image = mesh_connect::qr_png_for_text(
+        code,
+        &mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Light),
+    )
+    .map_err(|_| "The approval image could not be rendered.")?;
     value["image"] = json!(format!("data:image/png;base64,{}", STANDARD.encode(image)));
     Ok(value)
 }

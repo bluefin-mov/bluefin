@@ -124,7 +124,7 @@ struct MeshConnectionsView: View {
                 MeshPairingView(initialCode: request.code, reconnectTarget: request.target,
                     reconnectContext: request.context, peerOnly: request.peerOnly,
                     automaticallyRequestApproval: request.automaticallyRequestApproval,
-                    embedded: true, returnToConnect: { pairing = nil },
+                    openCamera: request.openCamera, embedded: true, returnToConnect: { pairing = nil },
                     finishConnect: { pairing = nil; dismiss() })
                     .id(request.id)
             } else if managing {
@@ -184,8 +184,9 @@ struct MeshConnectionsView: View {
             .focusSection()
             #else
             VStack(spacing: 28) {
-                inviteControl
+                if visibleInvitation != nil { inviteControl }
                 connectActions
+                if visibleInvitation == nil { inviteControl }
             }
             .frame(maxWidth: 520).frame(maxWidth: .infinity)
             .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 32)
@@ -199,22 +200,32 @@ struct MeshConnectionsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Connect your devices")
                     .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Text("Connect once to link both devices and join the libraries your other device can share.")
+                Text("Scan the QR code shown on the other device, or enter its eight-character code.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            #if os(iOS) && !targetEnvironment(macCatalyst)
+            Button {
+                problem = nil
+                var request = MeshPairingPresentation.scanner(in: store)
+                request.openCamera = true
+                pairing = request
+            } label: {
+                Label("Scan QR code", systemImage: "qrcode.viewfinder")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .bluefinActionStyle(primary: true)
+            .disabled(busy || deviceLinks.busy || store.signingOut || store.preview)
+            .accessibilityIdentifier("bluefinConnectScan")
+            #endif
             Button {
                 problem = nil
                 pairing = .scanner(in: store)
             } label: {
-                #if os(tvOS)
                 Label("Enter a code", systemImage: "number")
-                #else
-                Label("Scan or enter code", systemImage: "qrcode.viewfinder")
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                #endif
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
-            .bluefinActionStyle(primary: true)
+            .bluefinActionStyle()
             .disabled(busy || deviceLinks.busy || store.signingOut || store.preview)
             .accessibilityIdentifier("bluefinConnectReceive")
 
@@ -245,10 +256,10 @@ struct MeshConnectionsView: View {
             }
             Text(libraryLinks.status ?? connectionStatus).font(.callout).foregroundStyle(.secondary)
                 .accessibilityIdentifier("meshConnectionStatus")
-            if let code = libraryLinks.shortCode {
-                Text(code).font(.title2.monospaced().bold())
-                    .accessibilityLabel("Library connection code " + code)
-                Text("Your linked device approves this automatically. You can close this screen.")
+            if let shortCode = libraryLinks.shortCode, visibleInvitation == nil {
+                Text("Library approval code").font(.headline)
+                Text(shortCode).font(.title2.monospaced().bold())
+                Text("Waiting for your linked device to approve library access. You can close this screen.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             if let issue = libraryLinks.problem {
@@ -412,13 +423,7 @@ struct MeshConnectionsView: View {
         }
     }
 
-    private var artworkWidth: CGFloat {
-        #if os(tvOS)
-        420
-        #else
-        420
-        #endif
-    }
+    private var artworkWidth: CGFloat { 460 }
 
     private var visibleInvitation: MeshIssuedInvite? { invitation ?? deviceLinks.invitation }
 
@@ -444,7 +449,9 @@ struct MeshConnectionsView: View {
             BluefinQrCode(text: visibleInvitation.map { "bluefin://connect/\($0.code)" },
                           expiresAt: visibleInvitation?.expiration,
                           compactControls: true, maximumArtworkWidth: artworkWidth,
-                          connectionCode: visibleInvitation?.handle == libraryLinks.pairingCodeHandle ? libraryLinks.pairingCode : nil,
+                          connectionCode: visibleInvitation.flatMap { invite in
+                              invite.handle == libraryLinks.pairingCodeHandle ? libraryLinks.pairingCode : nil
+                          },
                           showCode: showDeviceCode,
                           preparingCode: busy || deviceLinks.busy,
                           showCodeDisabled: store.preview || store.signingOut)
@@ -453,9 +460,13 @@ struct MeshConnectionsView: View {
                 if invitation.intent == "device_connect" || invitation.intent == "device_approval" {
                     Button("Hide code") { clearInvitation() }.bluefinActionStyle()
                 } else if invitation.intent == "deviceLink" {
-                    Text("This connection is saved. Bluefin continues when your devices are available.")
+                    if libraryLinks.pairingCodeHandle != invitation.handle || libraryLinks.pairingCode == nil {
+                        Text("No short code yet. Scan the QR code or share the invitation link.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Text("You can leave this screen. Bluefin resumes when the devices are available.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Button("Close device code") { changeSharing { try await deviceLinks.closeCode() } }
+                    Button("Cancel one-time code") { changeSharing { try await deviceLinks.closeCode() } }
                         .disabled(updatingShare || deviceLinks.busy)
                         .bluefinActionStyle()
                 }

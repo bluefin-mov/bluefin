@@ -49,7 +49,15 @@ android {
     packaging { jniLibs.useLegacyPackaging = false }
     sourceSets["main"].jniLibs.srcDir(providers.gradleProperty("bluefinJniDir").getOrElse("src/main/jniLibs"))
 }
+// Cargo pins the matching JVM component of the Android certificate verifier.
+val verifierVersion = providers.fileContents(rootProject.layout.projectDirectory.file("rust/Cargo.lock")).asText.map { lock ->
+    val lines = lock.lines()
+    val index = lines.indexOf("name = \"rustls-platform-verifier-android\"")
+    check(index >= 0) { "Missing Android certificate verifier in Cargo.lock" }
+    lines[index + 1].substringAfter('"').substringBefore('"')
+}
 dependencies {
+    implementation("org.rustls:rustls-platform-verifier:${verifierVersion.get()}")
     implementation("androidx.credentials:credentials:1.6.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.6.0")
     implementation(platform("androidx.compose:compose-bom:2025.04.01"))

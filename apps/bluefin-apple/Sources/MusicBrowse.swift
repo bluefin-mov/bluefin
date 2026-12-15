@@ -214,70 +214,84 @@ struct MusicHomeView: View {
         }
     }
     var body: some View {
-        let personalMusic = !recommendations.isEmpty || !recent.items.isEmpty || !store.musicQueue.isEmpty ||
-            store.deviceMusic.catalog?.items.isEmpty == false
-        return GeometryReader { viewport in
-        List {
-            if store.musicQueue.indices.contains(store.musicIndex), store.playback?.item.Type != "Audio" {
-                let index = store.musicIndex
-                let song = store.musicQueue[index]
-                Button {
-                    Task { await store.play(song, fromBeginning: true, queueIndex: index) }
-                } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Resume queue").font(.headline)
-                            Text(song.title).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    } icon: { Image(systemName: "play.fill") }
+        Group {
+            #if os(tvOS)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: BluefinTVLayout.sectionSpacing) {
+                    listenContent()
                 }
-                .disabled(store.startingPlayback)
-                .listRowBackground(BluefinStyle.background)
+                .padding(.horizontal, BluefinTVLayout.contentInset)
+                .padding(.vertical, BluefinTVLayout.controlSpacing)
             }
-            if !store.preview { AppleMusicListenShelf(model: store.appleMusic) }
-            if !personalMusic { freeMusic(viewport: viewport.size) }
-            Section {
-                Button(action: showLibrary) { Label("Your library", systemImage: "music.note.list") }
-                #if !os(tvOS)
-                if !store.preview {
-                    Button { store.deviceMusicVisible = true } label: {
-                        Label("Music on this device", systemImage: "internaldrive")
-                    }
-                    NavigationLink(destination: DeviceVideoLibraryView(kind: .musicVideo)) {
-                        Label("Music videos in Files", systemImage: "music.note.tv")
-                    }
-                }
-                #endif
-                Button(action: showSearch) { Label("Search music", systemImage: "magnifyingglass") }
-            }.listRowBackground(BluefinStyle.background)
-            if let featured = recommendations.first ?? recent.items.first {
-                Section {
-                    MusicFeaturedCard(item: featured, personalized: !recommendations.isEmpty)
-                }.listRowBackground(BluefinStyle.background)
-            }
-            if !recommendations.isEmpty { shelf("Picked for you", items: recommendations) }
-            if !recent.items.isEmpty { shelf("Recently added", items: recent.items) }
-            if personalMusic { freeMusic(viewport: viewport.size) }
-            if recent.problem != nil {
-                Button {
-                    Task { await load() }
-                } label: {
-                    Label("Retry recently added albums", systemImage: "arrow.clockwise")
-                        .font(.subheadline)
-                }
-                .listRowBackground(BluefinStyle.background)
-            }
+            #else
+            List { listenContent() }.listStyle(.plain)
+            #endif
         }
-        .listStyle(.plain)
         .bluefinScreenSurface()
         .task(id: store.accountContext) { await load() }
         .bluefinRefresh { await load() }
+    }
+
+    @ViewBuilder private func listenContent() -> some View {
+        let personalMusic = !recommendations.isEmpty || !recent.items.isEmpty || !store.musicQueue.isEmpty ||
+            store.deviceMusic.catalog?.items.isEmpty == false
+        if store.musicQueue.indices.contains(store.musicIndex), store.playback?.item.Type != "Audio" {
+            let index = store.musicIndex
+            let song = store.musicQueue[index]
+            Button {
+                Task { await store.play(song, fromBeginning: true, queueIndex: index) }
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Resume queue").font(.headline)
+                        Text(song.title).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                } icon: { Image(systemName: "play.fill") }
+            }
+            .disabled(store.startingPlayback)
+            .listRowBackground(BluefinStyle.background)
+        }
+        if !store.preview { AppleMusicListenShelf(model: store.appleMusic) }
+        if !personalMusic { freeMusic() }
+        #if !os(tvOS)
+        Section {
+            Button(action: showLibrary) { Label("Your library", systemImage: "music.note.list") }
+            if !store.preview {
+                Button { store.deviceMusicVisible = true } label: {
+                    Label("Music on this device", systemImage: "internaldrive")
+                }
+                NavigationLink(destination: DeviceVideoLibraryView(kind: .musicVideo)) {
+                    Label("Music videos in Files", systemImage: "music.note.tv")
+                }
+            }
+            Button(action: showSearch) { Label("Search music", systemImage: "magnifyingglass") }
+        }.listRowBackground(BluefinStyle.background)
+        #endif
+        let featured = recommendations.first ?? recent.items.first
+        if let featured {
+            Section {
+                MusicFeaturedCard(item: featured, personalized: !recommendations.isEmpty)
+            }.listRowBackground(BluefinStyle.background)
+        }
+        let picks = recommendations.filter { $0.Id != featured?.Id }
+        let albums = recent.items.filter { $0.Id != featured?.Id }
+        if !picks.isEmpty { shelf("Picked for you", items: picks) }
+        if !albums.isEmpty { shelf("Recently added", items: albums) }
+        if personalMusic { freeMusic() }
+        if recent.problem != nil {
+            Button {
+                Task { await load() }
+            } label: {
+                Label("Retry recently added albums", systemImage: "arrow.clockwise")
+                    .font(.subheadline)
+            }
+            .listRowBackground(BluefinStyle.background)
         }
     }
 
-    @ViewBuilder private func freeMusic(viewport: CGSize) -> some View {
+    @ViewBuilder private func freeMusic() -> some View {
         if !store.preview {
-            Section { FreeLibraryShelves(scope: .music, viewport: viewport) }
+            Section { FreeLibraryShelves(scope: .music) }
                 .listRowInsets(EdgeInsets()).listRowBackground(BluefinStyle.background)
         }
         PreloadedSampleShelf(scope: .music)

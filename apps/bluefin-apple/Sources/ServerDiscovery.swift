@@ -16,17 +16,40 @@ struct ServerActionReceipt: Decodable { let status: String; let message: String 
 
 struct ServerDiscoveryDetail: View {
     let item: ServerDiscoveryItem
+    var body: some View {
+        List { ServerDiscoverySections(item: item) }.navigationTitle(item.title)
+    }
+}
+
+struct ServerDiscoverySections: View {
+    let item: ServerDiscoveryItem
     @EnvironmentObject private var store: LibraryStore
     @State private var selected: ServerDiscoveryAction?
+
+    private var availability: String {
+        switch item.availability {
+        case "available": return "In the connected library"
+        case "requested": return "Already requested"
+        case "partiallyAvailable": return "Partially available"
+        default: return "Availability unknown"
+        }
+    }
+
     var body: some View {
-        List {
-            Section { Text(item.title).font(.title.bold()); if let year = item.year { Text(year).foregroundStyle(.secondary) }; if !item.overview.isEmpty { Text(item.overview) } }
-            Section("Catalog status") {
-                Text(item.availability == "available" ? "In the connected library" : item.availability == "requested" ? "Already requested" : item.availability == "partiallyAvailable" ? "Partially available" : "Availability unknown")
+        Section {
+            Text(item.title).font(.title2.bold())
+            if let year = item.year { Text(year).foregroundStyle(.secondary) }
+            if !item.overview.isEmpty { Text(item.overview) }
+            Text(availability).font(.subheadline.weight(.medium))
+                .sheet(item: $selected) { action in ServerActionView(action: action).environmentObject(store) }
+            ForEach(item.actions) { action in
+                Button(action.label) { selected = action }
             }
-            if !item.actions.isEmpty { Section { ForEach(item.actions) { action in Button(action.label) { selected = action } } } }
-            Text("Playback access is checked separately. A catalog entry does not authorize copying, sharing or recording.").font(.footnote).foregroundStyle(.secondary)
-        }.navigationTitle(item.title).sheet(item: $selected) { action in ServerActionView(action: action).environmentObject(store) }
+        } footer: {
+            if !item.actions.isEmpty {
+                Text("Your connected library handles approval and availability.")
+            }
+        }
     }
 }
 

@@ -267,9 +267,9 @@ impl Session {
                     }
                 }
                 let theme = if self.light {
-                    QrTheme::bluefin_light()
+                    QrTheme::scan(mesh_connect::QrAppearance::Light)
                 } else {
-                    QrTheme::bluefin_dark()
+                    QrTheme::scan(mesh_connect::QrAppearance::Dark)
                 };
                 let png = qr_png(invitation, &theme)
                     .map_err(|_| "The device QR could not be rendered.")?;

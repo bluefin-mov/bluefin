@@ -195,6 +195,35 @@ import SwiftUI
         XCTAssertEqual(MeshInviteFailure(BluefinError.message("Server request failed or timed out")), .retry)
     }
 
+    func testUniversalSearchOpensWithAnEditableFieldAtTheTop() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let old = scene.windows.first(where: \.isKeyWindow)
+        let store = LibraryStore(loadSession: { nil })
+        let host = UIHostingController(rootView: BluefinNavigation { SearchView() }.environmentObject(store))
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 760)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; old?.makeKey() }
+
+        func searchField(_ view: UIView) -> UITextField? {
+            if let field = view as? UITextField, field.placeholder == "Search all media" { return field }
+            for child in view.subviews {
+                if let field = searchField(child) { return field }
+            }
+            return nil
+        }
+
+        for _ in 0..<20 {
+            if searchField(window)?.isFirstResponder == true { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let field = try XCTUnwrap(searchField(window))
+        XCTAssertTrue(field.isFirstResponder)
+        XCTAssertFalse(field.isHidden)
+        XCTAssertLessThan(field.convert(field.bounds, to: window).midY, window.bounds.midY)
+    }
+
     func testMusicHeaderStaysFixedWhenSwitchingDestinations() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let oldWindow = scene.windows.first(where: \.isKeyWindow)

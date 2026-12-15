@@ -862,7 +862,8 @@ import SwiftUI
         teardownTask = task
         Task { [weak self] in
             do { try await task.value }
-            catch { self?.reportingFailure = "Playback cleanup could not be confirmed. Check your connection." }
+            catch is PlaybackReporter.HistoryFailure { self?.reportingFailure = "Watch history couldn’t sync." }
+            catch { self?.reportingFailure = "Couldn’t confirm that playback stopped. Check your connection." }
         }
         if let queue = player as? AVQueuePlayer { queue.removeAllItems() }
         else { player.replaceCurrentItem(with: nil) }

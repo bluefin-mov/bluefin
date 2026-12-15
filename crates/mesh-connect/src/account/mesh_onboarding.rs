@@ -112,14 +112,14 @@ pub fn call(v: &Value, operation: &str) -> Result<Value> {
     match operation {
         "meshInviteDecode" => describe(&invite),
         "meshInviteQr" => {
-            let theme = qr_theme(v)?;
-            // Preserve the existing ungrouped native payload, encoding it once
-            // for both formats. The returned grouped code and link stay intact.
+            let theme = QrTheme::scan(qr_theme(v)?.appearance);
+            // Preserve the grouped invitation for copy/share and provide a
+            // launchable native URL in the camera symbol.
             let compact = invite
                 .to_code()
                 .map_err(|_| err("The connection image could not be created."))?
                 .replace('-', "");
-            let renderer = QrRenderer::new(&compact)
+            let renderer = QrRenderer::new(&format!("bluefin://connect/{compact}"))
                 .map_err(|_| err("The connection image could not be created."))?;
             let png = renderer
                 .png(&theme)

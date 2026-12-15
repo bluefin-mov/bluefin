@@ -12,6 +12,7 @@ struct BluefinQrCode: View {
     var showCode: (() -> Void)? = nil
     var preparingCode = false
     var showCodeDisabled = false
+    @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var colorScheme
     @State private var image: BluefinQrImage?
     @State private var renderedKey: RenderKey?
@@ -21,12 +22,19 @@ struct BluefinQrCode: View {
     @State private var sharing = false
     @State private var sharedPng: Data?
     @State private var copyMessage: String?
-    @State private var showingConnectionCode = false
 
     private struct RenderKey: Hashable {
         let text: String
         let appearance: BluefinQrAppearance
         let retry: UUID
+    }
+
+    // Only MC1 / BR1 / BR2 capsule grouping is optional. Leave passkey URLs and
+    // web links intact because their punctuation is part of the credential.
+    static func scanPayload(_ text: String) -> String {
+        let prefix = "bluefin://connect/"
+        guard ["MC1-", "BR1-", "BR2-"].contains(where: { text.hasPrefix(prefix + $0) }) else { return text }
+        return text.replacingOccurrences(of: "-", with: "")
     }
 
     private var renderKey: RenderKey? {
@@ -39,9 +47,13 @@ struct BluefinQrCode: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            // This canvas stays in the hierarchy while issuing, loading, showing,
-            // and hiding the code. Only the fin's vector contents change.
-            BluefinVectorArtwork(qr: currentImage?.vector)
+            Group {
+                if let image = currentImage {
+                    artwork(image)
+                } else {
+                    BluefinVectorArtwork()
+                }
+            }
                 .frame(maxWidth: maximumArtworkWidth)
                 .padding(compactControls ? 0 : 12)
                 .background(BluefinStyle.background)
@@ -51,8 +63,20 @@ struct BluefinQrCode: View {
                     if text == nil, !preparingCode, !showCodeDisabled { showCode?() }
                 }
                 #endif
+            if let connectionCode, BluefinShortCode.normalized(connectionCode) != nil {
+                Text(connectionCode)
+                    .font(.system(.title, design: .monospaced).bold())
+                    .accessibilityIdentifier("bluefinManualCode")
+                if let expiresAt {
+                    Text("Code expires at \(expiresAt, style: .time)")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                #if !os(tvOS)
+                Button("Copy connection code") { copyText(connectionCode, message: "Connection code copied.") }
+                #endif
+            }
             if let image = currentImage, let text {
-                if compactControls { Text("Scan this QR code").font(.headline) }
+                if compactControls { Text("Scan with Bluefin Connect").font(.headline) }
                 else { wordmark }
                 if compactControls {
                     #if !os(tvOS)
@@ -83,18 +107,6 @@ struct BluefinQrCode: View {
             } else {
                 imageStatus
             }
-            if let connectionCode, BluefinShortCode.normalized(connectionCode) != nil {
-                Text(connectionCode)
-                    .font(.system(.title, design: .monospaced).bold())
-                    .accessibilityIdentifier("bluefinManualCode")
-                if let expiresAt {
-                    Text("Code expires at \(expiresAt, style: .time)")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                #if !os(tvOS)
-                Button("Copy connection code") { copyText(connectionCode, message: "Connection code copied.") }
-                #endif
-            }
             if let copyMessage { Text(copyMessage).font(.footnote).foregroundStyle(.secondary) }
         }
         .bluefinActionStyle()
@@ -105,7 +117,6 @@ struct BluefinQrCode: View {
         }
         .onChange(of: text) { _ in
             enlarged = false; sharing = false; sharedPng = nil
-            showingConnectionCode = false
         }
         .sheet(isPresented: $enlarged) {
             expandedCode
@@ -123,8 +134,19 @@ struct BluefinQrCode: View {
             .foregroundStyle(BluefinStyle.text).accessibilityHidden(true)
     }
 
-    private func artwork(_ drawing: BluefinQrDrawing) -> some View {
-        BluefinVectorArtwork(qr: drawing)
+    private func artwork(_ image: BluefinQrImage) -> some View {
+        GeometryReader { proxy in
+            let available = min(proxy.size.width, proxy.size.height)
+            let modules = CGFloat(image.image.width) / CGFloat(BluefinQrDrawing.pixelsPerModule)
+            let pitch = floor(available * scale / modules)
+            let size = pitch >= 3 ? pitch * modules / scale : available
+            Image(decorative: image.image, scale: 1)
+                .resizable().interpolation(.none)
+                .frame(width: size, height: size)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityHidden(true)
     }
 
     @ViewBuilder private var imageStatus: some View {
@@ -144,15 +166,14 @@ struct BluefinQrCode: View {
                 Button("Done") { enlarged = false }.bluefinActionStyle()
             }.padding(.horizontal, 20).padding(.top, 16)
             if let image = currentImage {
-                // The same vector canvas and locator clearance scale to any display size.
-                artwork(image.vector).frame(maxWidth: .infinity, maxHeight: .infinity)
+                artwork(image).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 imageStatus.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(.bottom, 16)
         #if os(tvOS)
-        // Canvas needs a finite ideal size for the TV sheet.
+        // Keep the enlarged symbol inside the TV sheet.
         .frame(
             width: min(640, max(1, UIScreen.main.bounds.width - 80)),
             height: min(800, max(1, UIScreen.main.bounds.height - 80))
@@ -167,10 +188,13 @@ struct BluefinQrCode: View {
         if renderedKey == key, image != nil { return }
         image = nil; renderedKey = nil; problem = nil; copyMessage = nil
         do {
-            let rendered = try await RustBridge.qrPresentation(for: key.text, appearance: key.appearance)
+            let rendered = try await RustBridge.qrPresentation(for: Self.scanPayload(key.text), appearance: key.appearance)
             try Task.checkCancellation()
             guard key == renderKey else { return }
-            image = rendered; renderedKey = key
+            let symbol = try rendered.vector.scanImage()
+            guard let png = UIImage(cgImage: symbol).pngData() else { throw BluefinQrVectorError.invalidDrawing }
+            image = BluefinQrImage(image: symbol, png: png, vector: rendered.vector)
+            renderedKey = key
         } catch is CancellationError {} catch {
             guard !Task.isCancelled, key == renderKey else { return }
             problem = error.localizedDescription

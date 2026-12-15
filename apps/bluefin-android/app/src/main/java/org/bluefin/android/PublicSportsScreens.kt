@@ -6,6 +6,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
@@ -19,6 +20,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
@@ -28,6 +31,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.time.LocalDate
+import java.time.Instant
 
 @Stable
 private class SportsLoad<T> {
@@ -62,6 +66,39 @@ private class SportsLoad<T> {
     return state
 }
 
+@Composable internal fun BroadcastShelf(model: LibraryModel, play: (LibraryItem) -> Unit) {
+    val owner = model.core.account ?: return
+    val games = model.sportsListings
+    if (games.isEmpty()) return
+    var now by remember { mutableStateOf(Instant.now()) }
+    LaunchedEffect(games) {
+        while (true) {
+            now = Instant.now()
+            kotlinx.coroutines.delay(30_000)
+        }
+    }
+    val visible = games.filter { it.end > now }
+    if (visible.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("On your sports channels", style = MaterialTheme.typography.titleLarge)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(visible, key = { it.key }) { game ->
+                Card(onClick = {
+                    if (model.core.account == owner && game in model.sportsListings) {
+                        if (game.airing(Instant.now())) play(game.channel) else model.select(game.channel)
+                    }
+                }, modifier = Modifier.width(252.dp)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(if (game.airing(now)) "Live now" else game.timeLabel(), style = MaterialTheme.typography.labelLarge)
+                        Text(game.title, style = MaterialTheme.typography.titleMedium, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text((if (game.airing(now)) "Watch " else "On ") + game.channel.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable internal fun PublicSportsScreen(model: LibraryModel, television: Boolean,
     connect: () -> Unit, selectLibraryChannel: (LibraryItem) -> Unit) {
     var explore by remember(model.core.account) { mutableStateOf(false) }
@@ -75,9 +112,12 @@ private class SportsLoad<T> {
     var date by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
     var selected by remember(model.core.account, leagueId) { mutableStateOf<PublicSportsEvent?>(null) }
     val following = rememberPublicSportsFollowing()
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Sports", style = MaterialTheme.typography.headlineMedium)
-        OutlinedButton(onClick = { explore = true }) { Text("Explore every reported sport and competition") }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (!television) Text("Sports", style = MaterialTheme.typography.headlineSmall)
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { explore = true }) { Text("All competitions") }
+        }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PublicSportsLeague.entries.forEach { value ->
                 FilterChip(selected = value == league, onClick = { leagueId = value.id },
@@ -107,6 +147,7 @@ private class SportsLoad<T> {
     val listingOwner = model.core.account
     var retry by remember { mutableIntStateOf(0) }
     var followedOnly by rememberSaveable { mutableStateOf(false) }
+    var datePicker by rememberSaveable { mutableStateOf(false) }
     var editDate by remember(date) { mutableStateOf(date) }
     var dateProblem by remember(date) { mutableStateOf<String?>(null) }
     val load = rememberSportsLoad(model.core, "scores/" + league.id + "/" + date, retry, active) { current ->
@@ -116,33 +157,39 @@ private class SportsLoad<T> {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { changeDate(LocalDate.parse(date).minusDays(1).toString()) },
-                    enabled = date > "1900-01-01") { Text("Previous day") }
-                Button(onClick = { changeDate(LocalDate.now().toString()) }) { Text("Today") }
-                OutlinedButton(onClick = { changeDate(LocalDate.parse(date).plusDays(1).toString()) },
-                    enabled = date < "2200-12-31") { Text("Next day") }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { changeDate(LocalDate.parse(date).minusDays(1).toString()) },
+                    enabled = date > "1900-01-01", modifier = Modifier.semantics { contentDescription = "Previous day" }) { Text("‹") }
+                TextButton(onClick = { datePicker = !datePicker }, modifier = Modifier.weight(1f)) {
+                    val day = LocalDate.parse(date)
+                    Text(if (day == LocalDate.now()) "Today" else day.format(java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)))
+                }
+                TextButton(onClick = { changeDate(LocalDate.parse(date).plusDays(1).toString()) },
+                    enabled = date < "2200-12-31", modifier = Modifier.semantics { contentDescription = "Next day" }) { Text("›") }
             }
-            Text(date, style = MaterialTheme.typography.titleLarge)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextEntry(editDate, { editDate = it.take(10) }, "Game date · YYYY-MM-DD", television, modifier = Modifier.weight(1f))
-                TextButton(onClick = {
-                    if (publicSportsDate(editDate)) { dateProblem = null; changeDate(editDate) }
-                    else dateProblem = "Enter a valid date from 1900 through 2200."
-                }) { Text("Go") }
+            if (datePicker) {
+                TextEntry(editDate, { editDate = it.take(10) }, "Game date · YYYY-MM-DD", television, modifier = Modifier.fillMaxWidth())
+                Row {
+                    TextButton(onClick = { changeDate(LocalDate.now().toString()); datePicker = false }) { Text("Today") }
+                    Button(onClick = {
+                        if (publicSportsDate(editDate)) { dateProblem = null; changeDate(editDate); datePicker = false }
+                        else dateProblem = "Enter a valid date from 1900 through 2200."
+                    }) { Text("Go") }
+                }
+                dateProblem?.let { Text(it) }
             }
-            dateProblem?.let { Text(it) }
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = !followedOnly, onClick = { followedOnly = false }, label = { Text("All games") })
-                FilterChip(selected = followedOnly, onClick = { followedOnly = true }, label = { Text("Followed teams") })
-                TextButton(onClick = { retry++ }, enabled = !load.loading) { Text("Refresh scores") }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(selected = followedOnly, onClick = { followedOnly = !followedOnly }, label = { Text("Followed teams") })
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { retry++ }, enabled = !load.loading) { Text("Refresh") }
             }
         }
+        item { BroadcastShelf(model, selectLibraryChannel) }
         item { SportsLoadStatus(load.loading, load.problem, load.feed?.fetchedAt, load.feed?.stale == true) { retry++ } }
         if (events != null && events.isEmpty()) item {
             Text(if (load.feed?.data?.isEmpty() == true)
                 "ESPN reports no " + league.title + " games for " + date + "."
-                else "No games for your followed teams on this date. Choose All games or follow teams.")
+                else "No games for your followed teams on this date. Turn off Followed teams to see all games.")
         }
         items(events.orEmpty(), key = { it.key }) { event ->
             Card(Modifier.fillMaxWidth()) {
@@ -155,20 +202,7 @@ private class SportsLoad<T> {
                 }
             }
         }
-        item {
-            Text("Your sports channels", style = MaterialTheme.typography.titleLarge)
-            Text("Scores do not grant access to a broadcast.")
-            if (model.core.account == null) TextButton(onClick = connect) { Text("Connect your library channels") }
-            else if (model.sportsListings.isEmpty()) Text(if (model.busy) "Loading your library listings…" else "No sports broadcasts were reported by your library.")
-        }
-        items(if (listingOwner == null) emptyList() else model.sportsListings, key = { it.first + "/" + it.second?.id }) { listing ->
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(listing.first)
-                listing.second?.let { channel ->
-                    OutlinedButton(onClick = { if (model.core.account == listingOwner) selectLibraryChannel(channel) }) { Text("View " + channel.name) }
-                }
-            }
-        }
+        if (listingOwner == null) item { TextButton(onClick = connect) { Text("Connect your library channels") } }
         item { SportsSource(league) }
     }
 }

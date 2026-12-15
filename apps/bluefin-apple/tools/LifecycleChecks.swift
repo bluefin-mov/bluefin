@@ -56,7 +56,15 @@ actor PlanGate {
         let failing = Events()
         await failing.setFailure()
         let failedReporter = PlaybackReporter(session: session, itemId: "item", plan: plan) { operation, _, _ in try await failing.record(operation) }
-        do { try await failedReporter.finish(ticks: 5, wasStarted: true); preconditionFailure("Expected reporting failure") } catch {}
+        do { try await failedReporter.finish(ticks: 5, wasStarted: true); preconditionFailure("Expected reporting failure") }
+        catch is PlaybackReporter.HistoryFailure {}
+        let releaseFailed = PlaybackReporter(session: session, itemId: "item", plan: plan) { operation, _, _ in
+            if operation == "stopped" || operation == "releasePlayback" { throw BluefinError.message(operation) }
+        }
+        do {
+            try await releaseFailed.finish(ticks: 1, wasStarted: true)
+            preconditionFailure("Expected release failure")
+        } catch let BluefinError.message(operation) { precondition(operation == "releasePlayback") }
         let failedOrder = await failing.snapshot()
         precondition(failedOrder == ["stopPlaybackProxy", "started", "stopped", "releasePlayback"])
 

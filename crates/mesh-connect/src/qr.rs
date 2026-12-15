@@ -101,6 +101,20 @@ impl QrTheme {
         }
     }
 
+    /// High contrast and full locator clearance for scanning across a room.
+    /// Keep the symbol positive even when the surrounding UI is dark.
+    pub fn scan(appearance: QrAppearance) -> Self {
+        Self {
+            foreground: [0; 3],
+            background: [255; 3],
+            accent: [0; 3],
+            module_pixels: 8,
+            quiet_zone_modules: 4,
+            bluefin_branding: false,
+            appearance,
+        }
+    }
+
     fn symbol_paper(&self) -> [u8; 3] {
         if self.bluefin_branding {
             BLUEFIN_MARK_PAPER

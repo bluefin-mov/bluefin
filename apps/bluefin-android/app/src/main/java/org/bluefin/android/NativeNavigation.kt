@@ -13,7 +13,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
-private val destinations = listOf("Home", "Sports", "TV Shows", "Movies", "Live TV", "Music")
+private val destinations = listOf("Home", "Movies", "TV Shows", "Live TV", "Sports", "Music")
 private val compactDestinations = listOf("Home", "TV Shows", "Movies", "Music")
 internal fun destinationIcon(name: String): Int = when (name) {
     "Home" -> R.drawable.bluefin_nav_home
@@ -38,10 +38,12 @@ internal fun destinationIcon(name: String): Int = when (name) {
 ) {
     var menu by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val expanded = television
+        val expanded = television || maxWidth > maxHeight
+        val railWidth = (maxWidth * 0.23f).coerceIn(104.dp, 180.dp)
+        val fullBrand = (if (expanded) maxWidth - railWidth else maxWidth) >= 438.dp
         Row(Modifier.fillMaxSize()) {
             if (expanded) {
-                NavigationRail(Modifier.width(if (television) 180.dp else 104.dp).fillMaxHeight()
+                NavigationRail(Modifier.width(railWidth).fillMaxHeight()
                     .verticalScroll(rememberScrollState()).focusGroup()
                     .semantics { contentDescription = "Landscape television navigation" }) {
                     destinations.forEach { name ->
@@ -57,15 +59,19 @@ internal fun destinationIcon(name: String): Int = when (name) {
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = if (television) 28.dp else 16.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = if (expanded && fullBrand) 28.dp else 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (fullBrand) 12.dp else 4.dp)
                 ) {
-                    DeviceLinkLogo(onLogo, Modifier.width(64.dp).height(48.dp))
-                    Text("Bluefin", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    if (!connected) Button(onClick = onConnect) { Text("Connect") }
+                    DeviceLinkLogo(onLogo, Modifier.size(48.dp))
+                    if (fullBrand) Text("Bluefin", style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                    Spacer(Modifier.weight(1f))
+                    if (!connected) TextButton(onClick = onConnect) { Text("Connect", color = MaterialTheme.colorScheme.onSurface) }
+                    IconButton(onClick = { onUtility("Search") }) {
+                        Icon(painterResource(R.drawable.bluefin_nav_search), contentDescription = "Search")
+                    }
                     Box {
-                        TextButton(onClick = { menu = true }) { Text("More") }
+                        TextButton(onClick = { menu = true }) { Text("More", color = MaterialTheme.colorScheme.onSurface) }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Bluefin Connect") }, onClick = { menu = false; onConnect() })
                             HorizontalDivider()
@@ -79,7 +85,7 @@ internal fun destinationIcon(name: String): Int = when (name) {
                                 }
                                 HorizontalDivider()
                             }
-                            listOf("Search", "Libraries & sources", "Collections", "Queue", "Downloads", "Settings").forEach { title ->
+                            listOf("Libraries & sources", "My library", "Queue", "Downloads", "Settings").forEach { title ->
                                 DropdownMenuItem(text = { Text(title) }, onClick = {
                                     menu = false
                                     onUtility(title)

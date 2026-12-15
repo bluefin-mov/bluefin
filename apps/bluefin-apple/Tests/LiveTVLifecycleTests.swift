@@ -221,13 +221,18 @@ import UIKit
         XCTAssertEqual(requests.filter { $0.path.lowercased().hasPrefix("/livetv/programs") }.count, 2)
     }
 
-    private func waitForGuideLayout(_ ready: () -> Bool) async throws {
+    private func waitForGuideLayout(file: StaticString = #filePath, line: UInt = #line, _ ready: () -> Bool) async throws {
         for _ in 0..<120 {
             window?.layoutIfNeeded()
             if ready() { return }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTFail("The populated guide did not reach its expected rendered state")
+        if let window, let scrolls = guideScrollViews(in: window) {
+            let labels = guideAccessibilityObjects(in: window).compactMap(\.accessibilityLabel).prefix(15)
+            XCTFail("Guide offsets \(scrolls.horizontal.contentOffset), \(scrolls.vertical.contentOffset), labels \(labels)", file: file, line: line)
+        } else {
+            XCTFail("Guide scroll views unavailable", file: file, line: line)
+        }
         throw NativePlaybackFixtures.Failure.invalid("Guide layout deadline")
     }
 

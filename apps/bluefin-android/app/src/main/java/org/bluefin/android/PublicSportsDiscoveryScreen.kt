@@ -457,12 +457,15 @@ private class DiscoveryNames {
             if (owner == null) TextButton(onClick = { retire(); connect() }) { Text("Connect your library channels") }
             else if (model.sportsListings.isEmpty()) Text(if (model.busy) "Loading your library listings…" else "No sports broadcasts were reported by your library.")
         }
-        items(if (owner == null) emptyList() else model.sportsListings, key = { "discovery-channel/" + it.first + "/" + it.second?.id }) { entry ->
+        items(if (owner == null) emptyList() else model.sportsListings, key = { "discovery-channel/" + it.key }) { entry ->
             Column {
-                Text(entry.first)
-                entry.second?.let { channel ->
-                    TextButton(onClick = { if (current()) { retire(); selectLibraryChannel(channel) } }) { Text("View " + channel.name) }
-                }
+                Text(entry.title)
+                TextButton(onClick = {
+                    if (current() && entry in model.sportsListings) {
+                        retire()
+                        if (entry.airing(java.time.Instant.now())) selectLibraryChannel(entry.channel) else model.select(entry.channel)
+                    }
+                }) { Text(entry.timeLabel() + " · " + entry.channel.name) }
             }
         }
     }

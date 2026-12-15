@@ -1383,6 +1383,7 @@ struct MeshPairingPresentation: Identifiable {
     var context: UUID? = nil
     var peerOnly = false
     var automaticallyRequestApproval = true
+    var openCamera = false
 
     @MainActor static func scanner(in store: LibraryStore) -> Self {
         // Fresh devices can receive either a peer link or library access.
@@ -1401,6 +1402,7 @@ struct MeshPairingView: View {
     @State private var code = ""
     @State private var importing = false
     @State private var camera = false
+    @State private var requestedCamera = false
     @State private var photos = false
     @State private var selectedNearby: MeshNearbyServer?
     @StateObject private var inputHandoff = MeshInputHandoff()
@@ -1414,6 +1416,7 @@ struct MeshPairingView: View {
     var reconnectContext: UUID? = nil
     var peerOnly = false
     var automaticallyRequestApproval = true
+    var openCamera = false
     var embedded = false
     var returnToConnect: (() -> Void)? = nil
     var finishConnect: (() -> Void)? = nil
@@ -1428,6 +1431,15 @@ struct MeshPairingView: View {
             visible = true
             claimPresentation()
         }
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        .task(id: restored && !model.busy) {
+            guard openCamera, !requestedCamera, restored, !model.busy, model.pending == nil,
+                  model.deviceRequest == nil, !model.deliveryPending, model.problem == nil,
+                  initialCode == nil, beginImageSelection() else { return }
+            requestedCamera = true
+            camera = true
+        }
+        #endif
         .task(id: model.approvalInvitation?.handle) { await model.expireDeviceApproval(owner: presentationID) }
         .onChange(of: model.deviceLinked) { connected in
             if connected, visible, model.ownsPresentation(presentationID) { linkedHere = true }
@@ -1615,7 +1627,7 @@ struct MeshPairingView: View {
                         #endif
                     }
                     Section("Enter code") {
-                        TextField("Connection code", text: $code).bluefinAddressInput()
+                        TextField("XXXX-XXXX or invitation link", text: $code).bluefinAddressInput()
                             .accessibilityIdentifier("meshConnectionCode")
                             .disabled(model.busy || inputOwner != nil)
                         Button("Connect") {

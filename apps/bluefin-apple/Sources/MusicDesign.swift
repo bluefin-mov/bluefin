@@ -6,11 +6,7 @@ import UIKit
 /// iOS content labels keep native text colors instead of inheriting link tint.
 struct MusicContentLinkStyle: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
-        #if os(iOS)
-        content.buttonStyle(.plain)
-        #else
-        content
-        #endif
+        content.bluefinMediaCardStyle()
     }
 }
 

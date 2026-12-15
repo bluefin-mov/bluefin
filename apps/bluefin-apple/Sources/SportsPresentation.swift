@@ -67,6 +67,26 @@ enum SportsSchedule {
         formatter.dateStyle = includeDate ? .medium : .none; formatter.timeStyle = .short
         return formatter.string(from: date)
     }
+    /// Prefer matched events over duplicate guide listings on the same channel.
+    static func broadcasts(_ feed: SportsFeed, now: Date) -> [SportsOption] {
+        var items = Set<String>(), slots = Set<String>()
+        let visible = (feed.games + feed.local_broadcasts).filter { item in
+            guard ![.cancelled, .postponed, .final].contains(item.status),
+                  item.kind != "RECORDING" else { return false }
+            let start = date(item.native_start ?? item.start) ?? item.scheduleDate
+            if let end = date(item.native_end ?? item.end), end <= now { return false }
+            guard item.isAiring(on: now) || item.status == .live || (start ?? .distantPast) > now else { return false }
+            guard items.insert(item.item_id).inserted else { return false }
+            if let channel = item.channel_id, !channel.isEmpty, let start {
+                return slots.insert("\(channel)|\(start.timeIntervalSince1970)").inserted
+            }
+            return true
+        }
+        let ordered = sorted(visible)
+        func current(_ item: SportsOption) -> Bool { item.isAiring(on: now) || item.status == .live }
+        return ordered.filter(current) + ordered.filter { !current($0) }
+    }
+
     static func sorted(_ options: [SportsOption]) -> [SportsOption] {
         options.sorted {
             let lhs = $0.scheduleDate ?? .distantFuture, rhs = $1.scheduleDate ?? .distantFuture

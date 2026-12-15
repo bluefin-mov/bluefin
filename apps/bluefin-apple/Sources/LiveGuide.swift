@@ -18,6 +18,8 @@ struct LiveGuideView: View {
     @State private var total = 0
     @State private var anchorOffset = 0
     @State private var hours = Self.initialHours
+    @Environment(\.scenePhase) private var phase
+    @State private var followsNow = true
     @State private var windowStart = Self.initialStart()
     @State private var favorites = false
     @State private var reload = UUID()
@@ -63,7 +65,7 @@ struct LiveGuideView: View {
     }
 
     private var nowButton: some View {
-        Button { windowStart = Self.initialStart(); reload = UUID() } label: {
+        Button { followsNow = true; windowStart = Self.initialStart(); reload = UUID() } label: {
             Label("Now", systemImage: "clock")
         }
         .accessibilityLabel("Now")
@@ -109,10 +111,19 @@ struct LiveGuideView: View {
         #if !os(tvOS)
         .navigationTitle("Guide")
         #endif
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("liveTVProgrammeGuide")
         .task(id: "\(identity)|\(active)") { startWindowIfNeeded() }
+        .task(id: active && phase == .active && followsNow) {
+            guard active, phase == .active, followsNow else { return }
+            while !Task.isCancelled {
+                let start = Self.initialStart()
+                if windowStart != start { windowStart = start }
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+            }
+        }
         .onDisappear { stopRequests() }
-        .bluefinRefresh { windowStart = Self.initialStart(); reload = UUID() }
+        .bluefinRefresh { followsNow = true; windowStart = Self.initialStart(); reload = UUID() }
         .sheet(item: $selectedProgram) { selection in
             BluefinNavigation { GuideProgramDetails(selection: selection) }
                 .environmentObject(store)
@@ -122,9 +133,9 @@ struct LiveGuideView: View {
     @ViewBuilder private var controls: some View {
         #if os(tvOS)
         HStack(spacing: BluefinTVLayout.controlSpacing) {
-            Button { windowStart = windowStart.addingTimeInterval(-7200) } label: { Label("Earlier", systemImage: "chevron.left") }
+            Button { followsNow = false; windowStart = windowStart.addingTimeInterval(-7200) } label: { Label("Earlier", systemImage: "chevron.left") }
             nowButton
-            Button { windowStart = windowStart.addingTimeInterval(7200) } label: { Label("Later", systemImage: "chevron.right") }
+            Button { followsNow = false; windowStart = windowStart.addingTimeInterval(7200) } label: { Label("Later", systemImage: "chevron.right") }
             Spacer()
             Text(windowStart.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary)
             Button(favorites ? "All channels" : "Favorites") { favorites.toggle() }
@@ -143,6 +154,7 @@ struct LiveGuideView: View {
                     ForEach(0..<7) { offset in
                         let day = Calendar.current.date(byAdding: .day, value: offset, to: Calendar.current.startOfDay(for: Date())) ?? Date()
                         Button {
+                            followsNow = offset == 0
                             windowStart = offset == 0 ? Self.initialStart() : day
                         } label: {
                             if Calendar.current.isDate(day, inSameDayAs: windowStart) {
@@ -170,13 +182,13 @@ struct LiveGuideView: View {
                 .accessibilityLabel(favorites ? "Show all channels" : "Show favorite channels")
             }
             HStack {
-                Button { windowStart = windowStart.addingTimeInterval(-Double(hours) * 3600) } label: {
+                Button { followsNow = false; windowStart = windowStart.addingTimeInterval(-Double(hours) * 3600) } label: {
                     Label("Earlier", systemImage: "chevron.left")
                 }
                 Spacer()
                 nowButton
                 Spacer()
-                Button { windowStart = windowStart.addingTimeInterval(Double(hours) * 3600) } label: {
+                Button { followsNow = false; windowStart = windowStart.addingTimeInterval(Double(hours) * 3600) } label: {
                     Label("Later", systemImage: "chevron.right")
                 }
             }
@@ -338,9 +350,10 @@ struct LiveGuideView: View {
     @ViewBuilder private func programCell(_ segment: GuideTimeline.Segment, channel: MediaItem, width: CGFloat, now: Date, loading: Bool) -> some View {
         let program = segment.program
         let active = program.map { ($0.start ?? .distantFuture) <= now && ($0.end ?? .distantPast) > now } ?? false
-        let title = program?.title ?? (loading ? "Loading schedule…" : "No guide data")
+        let title = program?.title ?? "Watch \(channel.title)"
         let episode = program?.EpisodeTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let subtitle = (episode?.isEmpty == false ? episode : nil) ?? (active ? "On now" : "")
+        let subtitle = program == nil ? (loading ? "Loading schedule…" : "Schedule unavailable")
+            : (episode?.isEmpty == false ? episode : nil) ?? (active ? "On now" : "")
         if width < 12 {
             Color.clear.frame(width: width, height: rowHeight)
         } else if let program {
@@ -359,7 +372,7 @@ struct LiveGuideView: View {
             Button { Task { await store.play(channel) } } label: {
                 programLabel(title: title, subtitle: subtitle, width: width, active: active)
             }.guideButtonStyle(inset: min(8, width / 2)).disabled(store.startingPlayback)
-                .accessibilityLabel("Watch \(title) on \(channel.title)" + (subtitle.isEmpty ? "" : ", \(subtitle)"))
+                .accessibilityLabel("\(title), \(subtitle)")
         }
     }
 

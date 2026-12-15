@@ -4,13 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -22,8 +21,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -42,29 +39,36 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
     play: (FreeLibraryPlayback) -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(20.dp),
         contentPadding = PaddingValues(bottom = 24.dp)) {
-        item { Text(title, style = MaterialTheme.typography.headlineMedium) }
+        if (!television) item { Text(title, style = MaterialTheme.typography.headlineMedium) }
         item { FreeLibraryShelves(core, television, kinds, manage, play) }
         item {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = search) { Text("Search all media") }
-                OutlinedButton(onClick = connect) { Text("Your library connection") }
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val actions: @Composable () -> Unit = {
+                    OutlinedButton(onClick = search) { Text("Search all media", color = MaterialTheme.colorScheme.onSurface) }
+                    OutlinedButton(onClick = connect) { Text("Connect a library", color = MaterialTheme.colorScheme.onSurface) }
+                }
+                if (maxWidth < 380.dp) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
+                else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
             }
         }
     }
 }
 
+// These first pages are included in Bluefin and need no network access.
+private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter", "librivox", "loc", "gutenberg", "commons")
+
 @Composable internal fun FreeLibraryShelves(core: CoreClient, television: Boolean, kinds: Set<String>? = null,
-    manage: () -> Unit, play: (FreeLibraryPlayback) -> Unit) {
+    manage: () -> Unit, play: (FreeLibraryPlayback) -> Unit, query: String = "") {
     val context = LocalContext.current
     val access = rememberFreeLibraryAccess()
     val owner = core.account
-    var shelves by remember(access, kinds, owner) { mutableStateOf<List<Pair<FreeLibrarySource, List<FreeLibraryItem>>>>(emptyList()) }
-    var loading by remember(access, kinds) { mutableStateOf(access.masterEnabled) }
-    var problem by remember(access, kinds) { mutableStateOf<String?>(null) }
+    var shelves by remember(access, kinds, owner, query) { mutableStateOf<List<Pair<FreeLibrarySource, List<FreeLibraryItem>>>>(emptyList()) }
+    var loading by remember(access, kinds, query) { mutableStateOf(access.masterEnabled) }
+    var problem by remember(access, kinds, query) { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     var selected by remember { mutableStateOf<FreeLibraryItem?>(null) }
     fun current() = core.account == owner && FreeLibraryPreferences.read(context) == access
-    LaunchedEffect(access, kinds, retry, owner) {
+    LaunchedEffect(access, kinds, retry, owner, query) {
         selected = selected?.takeIf(access::permits)
         loading = access.masterEnabled; problem = null
         if (!access.masterEnabled) return@LaunchedEffect
@@ -72,33 +76,48 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
             val sources = core.freeLibrarySources(access, ::current)
                 .filter { it.eligible && access.permits(it.id) && (kinds == null || it.mediaTypes.any(kinds::contains)) }
                 .sortedBy { !it.id.startsWith("custom-") }
-            val values = coroutineScope {
-                sources.map { source -> async {
+            val loaded = mutableMapOf<String, List<FreeLibraryItem>>()
+            val unavailable = mutableListOf<String>()
+            fun publish(source: FreeLibrarySource, entries: List<FreeLibraryItem>, searched: Boolean) {
+                if (!current()) return
+                val matches = entries.filter {
+                    access.permits(it) && (kinds == null || it.kind in kinds) &&
+                        (searched || it.title.contains(query, true) || it.creator.contains(query, true))
+                }
+                loaded[source.id] = (loaded[source.id].orEmpty() + matches).distinctBy { it.key }
+                shelves = sources.mapNotNull { entry -> loaded[entry.id]?.let { entry to it } }
+            }
+            coroutineScope {
+                for (source in sources) launch {
                     try {
-                        val page = core.freeLibraryBrowse(source.id, access, current = ::current)
-                        source to Result.success(page.items.filter { access.permits(it) && (kinds == null || it.kind in kinds) })
+                        val term = query.takeIf { it.isNotBlank() && source.supportsSearch && it.toByteArray().size <= 120 }
+                        if (term != null && source.id in bundledCatalogs) {
+                            val local = core.freeLibraryBrowse(source.id, access, current = ::current)
+                            publish(source, local.items, searched = false)
+                        }
+                        val page = core.freeLibraryBrowse(source.id, access, query = term, current = ::current)
+                        publish(source, page.items, searched = term != null)
                     } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (failure: Exception) { source to Result.failure<List<FreeLibraryItem>>(failure) }
-                } }.awaitAll()
+                    catch (_: Exception) { unavailable.add(source.title) }
+                }
             }
             currentCoroutineContext().ensureActive()
-            if (current()) {
-                shelves = values.mapNotNull { (source, result) -> result.getOrNull()?.let { source to it } }
-                val unavailable = values.filter { it.second.isFailure }.map { it.first.title }
-                problem = unavailable.takeIf { it.isNotEmpty() }?.joinToString(prefix = "Could not refresh: ", postfix = ". Other sources remain available.")
+            if (current() && unavailable.isNotEmpty()) {
+                problem = if (query.isNotEmpty()) "Some sources didn’t respond."
+                    else unavailable.joinToString(prefix = "Could not refresh: ", postfix = ".")
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { if (current()) problem = error.message ?: "Free libraries could not load." }
         finally { if (current()) loading = false }
     }
+    if (query.isNotEmpty() && (!access.masterEnabled || (!loading && shelves.none { it.second.isNotEmpty() } && problem == null))) return
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Free libraries", style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = manage) { Text("Libraries & sources") }
+            TextButton(onClick = manage) { Text("Sources", color = MaterialTheme.colorScheme.onSurface) }
         }
         if (!access.masterEnabled) Text("Free libraries are turned off.")
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        problem?.let { message -> Text(message); Button(onClick = { retry++ }) { Text("Try again") } }
         shelves.filter { access.permits(it.first.id) }.forEach { (source, entries) ->
             if (entries.isNotEmpty()) {
                 Text(source.title, style = MaterialTheme.typography.titleMedium)
@@ -113,11 +132,17 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
                 }
             }
         }
-        if (access.masterEnabled && access.country == "unselected")
-            Text("Choose a content country in Libraries & sources to check public-domain films, books and audiobooks.",
-                style = MaterialTheme.typography.bodySmall)
-        if (!loading && access.masterEnabled && shelves.isEmpty() && problem == null)
-            Text("Enable a source in Libraries & sources.")
+        problem?.let { message ->
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { retry++ }) { Text("Retry", color = MaterialTheme.colorScheme.onSurface) }
+            }
+        }
+        if (query.isEmpty() && !loading && access.masterEnabled && problem == null &&
+            shelves.none { it.second.isNotEmpty() }) {
+            Text(if (kinds?.contains("episode") == true) "No shows yet. Add a TV source or connect a library."
+                else "No titles here yet. Choose a source to get started.")
+        }
     }
     selected?.takeIf(access::permits)?.let { item ->
         FreeLibraryItemDialog(core, item, access, television, play) { selected = null }
@@ -127,14 +152,15 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
 @Composable private fun FreeLibraryCard(item: FreeLibraryItem, access: FreeLibraryAccess, current: () -> Boolean,
     play: (FreeLibraryPlayback) -> Unit, details: () -> Unit, modifier: Modifier, browse: () -> Unit = details,
     content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier) {
-        Card(onClick = {
+    Card(modifier = modifier.combinedClickable(
+        onLongClickLabel = "Details",
+        onLongClick = if (item.playsVideoOnSelection) details else null,
+        onClick = {
             if (current() && access.permits(item)) {
                 if (item.playsVideoOnSelection) play(FreeLibraryPlayback(item, access)) else browse()
             }
-        }, modifier = Modifier.fillMaxWidth(), content = content)
-        if (item.playsVideoOnSelection) TextButton(onClick = details) { Text("Details") }
-    }
+        }
+    ), content = content)
 }
 
 @Composable private fun FreeLibraryTileContent(item: FreeLibraryItem) {
