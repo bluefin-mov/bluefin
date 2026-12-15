@@ -47,13 +47,6 @@ import UIKit
                 } else {
                     normalEntry
                 }
-                #elseif DEBUG && os(tvOS) && targetEnvironment(simulator)
-                if let suite = ProcessInfo.processInfo.environment["BLUEFIN_TV_TEST_SUITE"],
-                   let id = UUID(uuidString: suite), let defaults = UserDefaults(suiteName: "BluefinUITests." + id.uuidString) {
-                    normalEntry.defaultAppStorage(defaults)
-                } else {
-                    normalEntry
-                }
                 #else
                 normalEntry
                 #endif
@@ -1799,6 +1792,17 @@ private struct LibraryFeedback: ViewModifier {
 #if os(tvOS)
 enum TVNavigationLayout: String, CaseIterable {
     static let preference = "bluefin.tv.navigation"
+    // Use the same key in the root and presented Settings. A fresh simulator
+    // test starts at the default while relaunches within that test keep its choice.
+    static var storageKey: String {
+        #if targetEnvironment(simulator)
+        if let suite = ProcessInfo.processInfo.environment["BLUEFIN_TV_TEST_SUITE"],
+           let id = UUID(uuidString: suite) {
+            return preference + "." + id.uuidString
+        }
+        #endif
+        return preference
+    }
     case topBar, sidebar
 
     var title: String { self == .topBar ? "Top bar" : "Sidebar" }
@@ -1818,7 +1822,7 @@ struct LibraryTabs: View {
     @State private var searchScope = UnifiedSearchScope.all
     @FocusState private var focusedSidebarCategory: Int?
     #if os(tvOS)
-    @AppStorage(TVNavigationLayout.preference) private var televisionLayout = TVNavigationLayout.topBar
+    @AppStorage(TVNavigationLayout.storageKey) private var televisionLayout = TVNavigationLayout.topBar
     @State private var topShelfItem: MediaItem?
     @State private var topShelfRequest: URL?
     @State private var previousTab = BluefinCategory.home.rawValue
@@ -3487,7 +3491,7 @@ struct SettingsView: View {
     @Environment(\.bluefinConnect) private var connect
     @AppStorage("bluefin.appearance") private var appearance = 0
     #if os(tvOS)
-    @AppStorage(TVNavigationLayout.preference) private var televisionLayout = TVNavigationLayout.topBar
+    @AppStorage(TVNavigationLayout.storageKey) private var televisionLayout = TVNavigationLayout.topBar
     @AppStorage(TopShelfSnapshot.preference) private var showTopShelf = true
     #endif
     @EnvironmentObject private var store: LibraryStore
