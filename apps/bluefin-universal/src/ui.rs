@@ -9,8 +9,13 @@ use bluefin_contract::{Capabilities, MusicQueue, PROTOCOL_VERSION, UpdateMusicQu
 use eframe::egui;
 #[path = "artwork.rs"]
 pub(crate) mod artwork;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "desktop_sing.rs"]
+mod desktop_sing;
 #[path = "font_licenses.rs"]
 mod font_licenses;
+#[path = "desktop_navigation.rs"]
+mod navigation;
 #[path = "theme.rs"]
 mod theme;
 use futures_util::future::{AbortHandle, Abortable};
@@ -146,6 +151,8 @@ pub struct Bluefin {
     artwork: artwork::Cache,
     brand_texture: Option<egui::TextureHandle>,
     #[cfg(not(target_arch = "wasm32"))]
+    sing: desktop_sing::Panel,
+    #[cfg(not(target_arch = "wasm32"))]
     device_links: crate::desktop_device_links_view::View,
     #[cfg(not(target_arch = "wasm32"))]
     connected_device: crate::desktop_connected_device::View,
@@ -223,6 +230,8 @@ impl Default for Bluefin {
             artwork: artwork::Cache::default(),
             brand_texture: None,
             #[cfg(not(target_arch = "wasm32"))]
+            sing: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             device_links: crate::desktop_device_links_view::View::default(),
             #[cfg(not(target_arch = "wasm32"))]
             connected_device: crate::desktop_connected_device::View::default(),
@@ -287,7 +296,7 @@ impl Default for Bluefin {
     }
 }
 
-fn paint_art(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect) {
+pub(crate) fn paint_art(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect) {
     let source = texture.size_vec2();
     let source_ratio = source.x / source.y;
     let target_ratio = rect.width() / rect.height();
@@ -307,6 +316,82 @@ fn paint_art(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect) {
     ui.painter()
         .image(texture.id(), rect, uv, egui::Color32::WHITE);
 }
+/// Same leading copy and fading landscape artwork for personal and public titles.
+pub(crate) fn feature_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    texture: Option<&egui::TextureHandle>,
+    play: Option<&str>,
+) -> (bool, bool) {
+    let width = ui.available_width();
+    let wide = width >= 490.0;
+    let mut result = (false, false);
+    let mut copy = |ui: &mut egui::Ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .size((width * 0.049).clamp(25.0, 62.0))
+                    .strong(),
+            )
+            .wrap(),
+        );
+        if !subtitle.is_empty() {
+            ui.add(egui::Label::new(subtitle).truncate());
+        }
+        ui.add_space(8.0);
+        if let Some(label) = play {
+            let button = theme::primary_button(ui, label)
+                .corner_radius(25)
+                .stroke(egui::Stroke::NONE);
+            result.0 = ui.add_sized([132.0, 44.0], button).clicked();
+        }
+        result.1 = ui
+            .add_sized(
+                [132.0, 44.0],
+                egui::Button::new("Details").corner_radius(25),
+            )
+            .clicked();
+    };
+    if wide {
+        let height = (width * 0.33).clamp(225.0, 440.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width * 0.42, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.add_space((height - 215.0).max(0.0) * 0.35);
+                    copy(ui);
+                },
+            );
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), height),
+                egui::Sense::hover(),
+            );
+            if let Some(texture) = texture {
+                paint_art(ui, texture, rect);
+                let mut fade = egui::Mesh::default();
+                let color = ui.visuals().panel_fill;
+                fade.colored_vertex(rect.left_top(), color);
+                fade.colored_vertex(rect.left_bottom(), color);
+                fade.colored_vertex(rect.center_top(), egui::Color32::TRANSPARENT);
+                fade.colored_vertex(rect.center_bottom(), egui::Color32::TRANSPARENT);
+                fade.add_triangle(0, 1, 2);
+                fade.add_triangle(2, 1, 3);
+                ui.painter().add(fade);
+            }
+        });
+    } else {
+        if let Some(texture) = texture {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width, width * 0.56), egui::Sense::hover());
+            paint_art(ui, texture, rect);
+        }
+        copy(ui);
+    }
+    result
+}
+
 pub fn configure(ctx: &egui::Context) {
     theme::configure(ctx);
 }
@@ -381,7 +466,7 @@ impl Bluefin {
                 egui::RichText::new("Bluefin")
                     .size(24.0)
                     .strong()
-                    .color(ui.visuals().hyperlink_color),
+                    .color(ui.visuals().text_color()),
             );
         });
     }
@@ -413,32 +498,38 @@ impl Bluefin {
         self.browse(ctx, None);
     }
     fn navigation(&mut self, ui: &mut egui::Ui, compact: bool) {
-        for (name, sections) in [
-            ("Categories", Section::PRIMARY.as_slice()),
-            ("Library tools", Section::UTILITIES.as_slice()),
-        ] {
-            if !compact && name == "Library tools" {
-                ui.add_space(16.0);
-                ui.small(name);
-            }
-            let mut entries = |ui: &mut egui::Ui| {
-                for section in sections {
-                    let response = ui.add_sized(
-                        [if compact { 94.0 } else { ui.available_width() }, 44.0],
-                        egui::Button::new(section.title()).selected(self.model.section == *section),
-                    );
-                    if !compact && response.gained_focus() {
-                        response.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    if response.clicked() {
-                        self.open_section(&ui.ctx().clone(), *section);
+        let current = self.model.section;
+        if compact {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.columns(5, |columns| {
+                for (col, dest) in columns.iter_mut().zip(navigation::TABS) {
+                    if navigation::entry(col, Some(dest), current, true).clicked() {
+                        self.open_section(col.ctx(), dest);
                     }
                 }
-            };
-            if compact {
-                ui.horizontal_wrapped(entries);
-            } else {
-                entries(ui);
+                let more = navigation::entry(&mut columns[4], None, current, true);
+                egui::Popup::menu(&more).width(176.0).show(|menu| {
+                    for dest in navigation::MORE {
+                        if navigation::entry(menu, Some(dest), current, false).clicked() {
+                            self.open_section(menu.ctx(), dest);
+                            menu.close();
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        for dest in Section::PRIMARY.into_iter().chain(Section::UTILITIES) {
+            if dest == Section::Search {
+                ui.add_space(16.0);
+                ui.small("Library tools");
+            }
+            let response = navigation::entry(ui, Some(dest), current, false);
+            if response.gained_focus() {
+                response.scroll_to_me(Some(egui::Align::Center));
+            }
+            if response.clicked() {
+                self.open_section(ui.ctx(), dest);
             }
         }
     }
@@ -624,66 +715,22 @@ impl Bluefin {
     }
     fn featured(&mut self, ui: &mut egui::Ui, item: &Item) {
         self.artwork.request(item.id, true);
-        let width = ui.available_width();
-        let height = (width * 0.46).clamp(260.0, 390.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 14.0, egui::Color32::from_rgb(6, 23, 39));
-        if let Some(texture) = self.artwork.texture(item.id, true) {
-            paint_art(ui, &texture, rect);
-        }
-        let footer =
-            egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 160.0), rect.max);
-        ui.painter().rect_filled(
-            footer,
-            10.0,
-            egui::Color32::from_rgba_unmultiplied(6, 23, 39, 225),
-        );
-        let content = footer.shrink(18.0);
-        let title = ui.painter().layout(
-            item.name.clone(),
-            egui::FontId::proportional(26.0),
-            egui::Color32::from_rgb(204, 208, 211),
-            content.width(),
-        );
-        ui.painter()
-            .with_clip_rect(egui::Rect::from_min_size(
-                content.min,
-                egui::vec2(content.width(), 76.0),
-            ))
-            .galley(content.min, title, egui::Color32::from_rgb(204, 208, 211));
-        let button_y = rect.bottom() - 62.0;
-        if item.playable()
-            && ui
-                .put(
-                    egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 18.0, button_y),
-                        egui::vec2(130.0, 42.0),
-                    ),
-                    theme::primary_button(
-                        ui,
-                        if item.progress() > 0.0 {
-                            "Continue"
-                        } else {
-                            "Play"
-                        },
-                    ),
-                )
-                .clicked()
-        {
+        let art = self.artwork.texture(item.id, true);
+        let play = item.playable().then_some(if item.progress() > 0.0 {
+            "Resume"
+        } else {
+            "Play"
+        });
+        let minutes = item
+            .run_time_ticks
+            .map(|t| t / 600_000_000)
+            .filter(|m| *m > 0)
+            .map(|m| format!("{m} min"))
+            .unwrap_or_default();
+        let (play, details) = feature_card(ui, &item.name, &minutes, art.as_ref(), play);
+        if play {
             self.play(item.clone());
-        }
-        let offset = if item.playable() { 160.0 } else { 18.0 };
-        if ui
-            .put(
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + offset, button_y),
-                    egui::vec2(110.0, 42.0),
-                ),
-                egui::Button::new("Details"),
-            )
-            .clicked()
-        {
+        } else if details {
             self.open_item(&ui.ctx().clone(), item.clone(), false);
         }
     }
@@ -956,6 +1003,8 @@ impl Bluefin {
         self.model.epoch = self.model.epoch.wrapping_add(1);
     }
     fn reset(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sing.clear();
         #[cfg(not(target_arch = "wasm32"))]
         self.connected_device.retire();
         let old_session = self.model.session.clone();
@@ -2320,7 +2369,7 @@ impl Bluefin {
                         ));
                     });
                 }
-                if crate::mpv::gl_active() {
+                if plan.item.kind != "Audio" && crate::mpv::gl_active() {
                     self.video = None;
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 300.0),
@@ -2380,6 +2429,16 @@ impl Bluefin {
                 {
                     service.send(PlaybackCommand::Seek(position));
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !public
+                && !self.model.fixture
+                && plan.item.kind == "Audio"
+                && let Some(session) = self.model.session.as_ref()
+            {
+                self.sing.show(ui, service, session, &plan, status.position);
+            } else {
+                self.sing.clear();
             }
             if !public {
                 let mut selection = plan.selection;
@@ -2455,6 +2514,26 @@ impl eframe::App for Bluefin {
             .window(ctx, self.model.session.as_ref());
         let connected = self.model.session.is_some() || self.model.fixture;
         let wide = ctx.content_rect().width() > ctx.content_rect().height();
+        if wide && (connected || cfg!(not(target_arch = "wasm32"))) {
+            egui::SidePanel::left("library-navigation")
+                .exact_width((ctx.content_rect().width() * 0.23).clamp(182.0, 310.0))
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.window_fill)
+                        .inner_margin(16),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("library-navigation-scroll")
+                        .show(ui, |ui| {
+                            ui.add_space(16.0);
+                            self.brand(ui);
+                            ui.add_space(12.0);
+                            self.navigation(ui, false);
+                        });
+                });
+        }
         egui::TopBottomPanel::top("toolbar")
             .frame(
                 egui::Frame::new()
@@ -2466,16 +2545,21 @@ impl eframe::App for Bluefin {
                     self.brand(ui);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if wide {
-                        self.brand(ui);
+                    if self.model.fixture {
+                        ui.small("Sample library");
                     }
-                    ui.small(if self.model.fixture {
-                        "Original synthetic fixtures"
-                    } else if connected {
-                        "Your library"
-                    } else {
-                        "Your media, in one place"
-                    });
+                    if wide && self.model.section == Section::Home && ui.available_width() > 620.0 {
+                        ui.add_space((ui.available_width() * 0.5 - 28.0).max(0.0));
+                        ui.heading("Home");
+                        ui.add_space((ui.available_width() - 246.0).max(0.0));
+                    }
+                    if wide
+                        && ui
+                            .add(egui::Button::new("Search").corner_radius(20))
+                            .clicked()
+                    {
+                        self.open_section(ctx, Section::Search);
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if ui.button("Connect").clicked() {
                         self.device_links.toggle();
@@ -2525,26 +2609,6 @@ impl eframe::App for Bluefin {
                     }
                 });
             });
-        if wide && (connected || cfg!(not(target_arch = "wasm32"))) {
-            egui::SidePanel::left("library-navigation")
-                .exact_width(208.0)
-                .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(ctx.style().visuals.window_fill)
-                        .inner_margin(16),
-                )
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("library-navigation-scroll")
-                        .show(ui, |ui| {
-                            ui.add_space(16.0);
-                            ui.small("LIBRARY");
-                            ui.add_space(12.0);
-                            self.navigation(ui, false);
-                        });
-                });
-        }
         #[cfg(not(target_arch = "wasm32"))]
         if !wide {
             egui::TopBottomPanel::bottom("portrait-navigation")
@@ -2560,6 +2624,10 @@ impl eframe::App for Bluefin {
             .as_ref()
             .map(|service| service as &dyn PlaybackView)
             .or(display);
+        #[cfg(not(target_arch = "wasm32"))]
+        if display.is_none_or(|s| s.snapshot().plan.is_none()) {
+            self.sing.clear();
+        }
         if let Some(service) = display {
             let status = service.snapshot();
             let height = if status.plan.is_none() {
@@ -2678,9 +2746,10 @@ impl eframe::App for Bluefin {
                 #[cfg(target_arch="wasm32")]
                 if !wide { self.navigation(ui, true); ui.add_space(12.0); }
                 ui.add_space(12.0);
-                ui.heading(Self::section_title(self.model.section));
-                ui.label(match self.model.section { Section::Home=>"Picked from your account, progress and preferences",Section::Sports=>"Your sports and local broadcasts",Section::Movies=>"Films in your library",Section::Shows=>"Series and episodes",Section::Music=>"Albums, artists and tracks",Section::Guide=>"Your live channels and program guide",Section::Search=>"Search your library and enabled catalogs",Section::Collections=>"Your libraries and custom groups",Section::Account=>"Your account and connected library",Section::Queue=>"Your music, up next",Section::Discovery=>"Search your server’s discovery catalog" });
-                ui.add_space(12.0);
+                if !Section::PRIMARY.contains(&self.model.section) {
+                    ui.heading(Self::section_title(self.model.section));
+                    ui.add_space(12.0);
+                }
                 if matches!(self.model.section,Section::Search|Section::Discovery) {
                     if self.search_field(ui) {
                         if self.model.section == Section::Search { self.run_search(ctx, true); }
@@ -3293,6 +3362,41 @@ mod layout_tests {
                         }
                         labels.extend(self::labels(&frame(&mut app, &ctx, width, vec![])));
                     }
+                }
+                if width <= 800.0 {
+                    let pos = labels
+                        .iter()
+                        .find(|(label, _)| label == "More")
+                        .expect("Portrait navigation includes More")
+                        .1
+                        .center();
+                    for pressed in [true, false] {
+                        let _ = frame(
+                            &mut app,
+                            &ctx,
+                            width,
+                            vec![
+                                egui::Event::PointerMoved(pos),
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                    let _ = frame(&mut app, &ctx, width, vec![]);
+                    let menu = self::labels(&frame(&mut app, &ctx, width, vec![]));
+                    for section in navigation::MORE {
+                        assert!(
+                            menu.iter().any(|(label, rect)| label == section.title()
+                                && rect.top() > 0.0
+                                && rect.bottom() < 800.0),
+                            "More hides {section:?} at {width}"
+                        );
+                    }
+                    labels.extend(menu);
                 }
                 for (text, rect) in &labels {
                     assert!(

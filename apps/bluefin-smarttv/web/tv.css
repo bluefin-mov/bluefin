@@ -190,3 +190,31 @@ header [data-view][aria-current=page]{background:rgba(130,137,165,.32);color:var
     opacity: 0; pointer-events: none;
   }
 }
+
+/* Keep the six destinations in the same order and geometry as Bluefin for iOS. */
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+header button svg{width:1.25em;height:1.25em;flex:none;vertical-align:middle;margin-right:.65em}
+@media(orientation:landscape){
+ body{--rail:clamp(190px,22vw,400px);padding:3vh 3vw 90px calc(var(--rail) + 3vw)}
+ body>header{display:flex;min-height:58px;justify-content:flex-end;gap:10px;margin-bottom:3vh}
+ body>header .brand,body>header #nav{position:fixed;left:0;width:var(--rail);border-radius:0;border:0;border-right:1px solid var(--line);background:var(--bg);z-index:2}
+ body>header .brand{top:0;height:13vh;justify-content:flex-start;padding:0 2.4vw;font-size:clamp(20px,2.25vw,42px)}
+ body>header #nav:not([hidden]){display:flex;top:13vh;bottom:0;flex-direction:column;flex-wrap:nowrap;align-items:stretch;justify-content:flex-start;gap:1vh;padding:6px 1vw;overflow-y:auto}
+ #nav button{display:flex;align-items:center;justify-content:flex-start;white-space:nowrap;flex:none;min-height:clamp(46px,6.7vh,82px);font-size:clamp(16px,1.65vw,34px);font-weight:650;border:0;border-radius:99px;padding:0 1.4vw;background:transparent}
+ #nav button[aria-current=page]{background:#8289a5;color:#061727}
+ #utilities button,#freeTV{padding:8px 18px;border:0;border-radius:99px;background:rgba(130,137,165,.17);font-size:clamp(16px,1.15vw,26px);min-height:44px}
+ #nav button:focus,#utilities button:focus,#freeTV:focus{background:var(--text);color:var(--bg);outline-offset:-3px;transform:none}
+ #content .public-feature{display:flex;position:relative;align-items:center;min-height:clamp(260px,32vw,600px);isolation:isolate;border:0;border-radius:0;color:var(--text);background:var(--bg)}
+ #content .public-feature-art{position:absolute;inset:0 0 0 auto;width:58%;height:100%;object-fit:cover;aspect-ratio:auto;z-index:-1;-webkit-mask-image:linear-gradient(to right,transparent,black 50%);mask-image:linear-gradient(to right,transparent,black 50%)}
+ #content .public-feature-copy{width:45%;padding:12px 0}
+ #content .public-feature-copy h2{font-size:clamp(32px,4vw,84px);letter-spacing:-.035em;line-height:1.08}
+ #content .public-feature-copy button{border-radius:99px;min-height:48px}
+ #content .public-card-art,#content .tile>img{border-radius:12px}
+ #content .shelf .grid{gap:clamp(16px,1.5vw,30px);padding-block:12px}
+}
+@media(prefers-reduced-motion:reduce){#content button:focus{transform:none;transition:none}}
+
+#tracklist.sing-lines{position:absolute;inset:6vh 8vw auto;display:block;max-height:68vh;overflow:auto;padding:2vh 3vw;border-radius:24px;background:#061727ed;color:#ccd0d3;z-index:2}
+.sing-lines p{margin:.35em 0;white-space:pre-wrap;font-size:clamp(26px,3vw,58px);line-height:1.16;opacity:.68}
+.sing-lines .current-lyric{font-weight:750;opacity:1}
+.sing-lines mark{background:#8289a5;color:#061727;border-radius:.18em}

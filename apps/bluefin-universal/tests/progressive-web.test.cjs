@@ -124,7 +124,7 @@ function setup({legacyFixture=false,storage,animations,unifiedMusic=false,meshFa
  vm.runInContext(source('public-youtube.js'),context);
  vm.runInContext(source('sports-discovery.js'),context);
  if(unifiedMusic)vm.runInContext(source('music-library.js'),context);
- const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={refreshLinkedLibraries,openLinkedLibrary,getLinkedLibraries:()=>linkedLibraries,isLibraryVideo,poster,featureView,followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
+ const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={refreshLinkedLibraries,openLinkedLibrary,getLinkedLibraries:()=>linkedLibraries,isLibraryVideo,poster,featureView,followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,leaveSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
  vm.runInContext(script,context);
  if(legacyFixture)Object.assign(context.contract,context.legacyAccountFixture);
  return {context,ui:context.contract,root,video,requests,reply,events,documentEvents,windowListeners,item,pending};
@@ -1172,11 +1172,15 @@ test('an obsolete browser continuation is rejected instead of reopening the fail
 });
 
 const jsonReply=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});
-test('moonlit six primary categories keep utilities outside the category bar',async()=>{
+test('the adaptive bar follows iOS landscape order and keeps More for portrait',async()=>{
  const t=setupLegacy();await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);t.ui.render();
  const nav=findElement(t.root,e=>e.tagName==='NAV');
  assert.deepEqual(nav.children.filter(e=>e.tagName==='BUTTON').map(e=>e.textContent.trim()),
-  ['Home','Sports','TV Shows','Movies','Live TV','Music']);
+  ['Home','Sports','TV Shows','Movies','Live TV','Music','More']);
+ assert.equal(findElement(nav,e=>e.id==='bluefin-navigation-library').textContent.trim(),'Library');
+ await findElement(nav,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='More').listeners.click();
+ assert.equal(t.ui.state.sheet,'more');
+ await findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='Done').listeners.click();
  await t.ui.navigate('Movies');
  assert(t.requests.some(r=>new URL(r.url).searchParams.get('IncludeItemTypes')==='Movie'));
  await t.ui.navigate('TV Shows');
@@ -2127,6 +2131,60 @@ test('Sing verifies the playing source and hashes before starting two stems on o
  assert.equal(stems.length,2);assert(stems.every(r=>new URL(r.url).searchParams.get('MediaSourceId')===t.sourceId));
  assert(stems.every(r=>r.options.headers.Authorization.includes('synthetic-private-bearer')&&!r.url.includes('synthetic-private-bearer')));
  await t.ui.signOut();assert.equal(context.state,'closed');assert.equal(t.ui.state.player,null);
+});
+test('Sing keeps paused playback paused and restores the absence of lyrics',async()=>{
+ const t=singFixture(),p=await playSingFixture(t);
+ await t.ui.prepareSing(p);t.video.pause();p.lyrics=null;
+ await t.ui.activateSing(p);
+ assert.equal(p.sing.paused,true);assert.equal(t.contexts[0].sources.length,0);
+ p.lyrics={status:'ready'};await t.ui.leaveSing(p);
+ assert.equal(p.lyrics,null);assert.equal(t.video.paused,true);
+ await t.ui.signOut();
+});
+test('an audio engine failure restores the same playing recording',async()=>{
+ const t=singFixture(),p=await playSingFixture(t);await t.ui.prepareSing(p);
+ t.contexts[0].resume=async()=>{throw Error('engine stopped');};
+ await assert.rejects(t.ui.activateSing(p),/engine stopped/);
+ assert.equal(t.video.paused,false);assert.equal(p.sing.active,false);assert.equal(t.contexts[0].state,'closed');
+ await t.ui.signOut();
+});
+test('Sing microphone is opt-in, local and released on collapse or a late permission',async()=>{
+ for(const late of [true,false]){
+  const t=singFixture(),p=await playSingFixture(t);await t.ui.prepareSing(p);
+  let grant,stopped=0,connected=0;
+  const track={stop(){stopped++;},addEventListener(){}};
+  t.context.navigator??={};
+  t.context.navigator.mediaDevices={getUserMedia:()=>new Promise(resolve=>{grant=()=>resolve({getTracks:()=>[track],getAudioTracks:()=>[track]});})};
+  t.contexts[0].createMediaStreamSource=()=>({connect(){connected++;},disconnect(){}});
+  await t.ui.activateSing(p);assert.equal(grant,undefined);
+  const button=findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.includes('Hear my voice'));
+  assert(button);const action=button.listeners.click();
+  if(!late){grant();await action;await until(()=>connected===1);}
+  t.ui.state.expanded=false;t.ui.render();
+  if(late){grant();await action;}
+  await until(()=>stopped===1);assert.equal(connected,late?0:1);assert.equal(p.sing.mic,null);
+  await t.ui.signOut();
+ }
+});
+test('Sing releases live input on pause and route changes and resumes without opening the mic',async()=>{
+ const t=singFixture(),p=await playSingFixture(t);await t.ui.prepareSing(p);
+ let changed,stopped=0;
+ const track={stop(){stopped++;},addEventListener(){}};
+ t.context.navigator??={};
+ t.context.navigator.mediaDevices={
+  getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]}),
+  addEventListener(event,listener){if(event==='devicechange')changed=listener;},
+  removeEventListener(event,listener){if(event==='devicechange'&&changed===listener)changed=null;}
+ };
+ t.contexts[0].createMediaStreamSource=()=>({connect(){},disconnect(){}});
+ const voice=()=>findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.includes('Hear my voice'));
+ await t.ui.activateSing(p);
+ await voice().listeners.click();await until(()=>!!changed);
+ await t.ui.runSing(p,.25,true);assert(voice().disabled);assert.equal(stopped,1);assert.equal(changed,null);
+ await t.ui.runSing(p,.25,false);assert(!voice().disabled);assert.equal(p.sing.mic,null);
+ await voice().listeners.click();await until(()=>!!changed);changed();
+ assert.equal(stopped,2);assert.equal(changed,null);assert.equal(p.sing.mic,null);
+ await t.ui.signOut();
 });
 test('Sing refuses a different edition or a missing playback source without disturbing the song',async()=>{
  for(const missing of [false,true]){

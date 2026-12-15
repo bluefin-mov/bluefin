@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <component name="BluefinScene" extends="Scene"><script type="text/brightscript" uri="BluefinScene.brs"/><script type="text/brightscript" uri="pkg:/source/public-policy.brs"/><script type="text/brightscript" uri="PublicCatalog.brs"/><script type="text/brightscript" uri="PublicPlayback.brs"/><script type="text/brightscript" uri="PublicSports.brs"/><script type="text/brightscript" uri="PublicSportsDiscovery.brs"/><script type="text/brightscript" uri="pkg:/source/sports-discovery-policy.brs"/><script type="text/brightscript" uri="PublicBooks.brs"/><script type="text/brightscript" uri="PublicDirectory.brs"/><script type="text/brightscript" uri="pkg:/source/youtube-policy.brs"/><script type="text/brightscript" uri="PublicYouTube.brs"/><children>
 <Poster id="brandMark" translation="[45,42]" width="44" height="44" loadWidth="44" loadHeight="44" loadDisplayMode="limitSize" uri="pkg:/images/bluefin-mark.png"/><Label id="brand" text="Bluefin" translation="[105,40]" width="1100" height="55" color="0xCCD0D3FF"><Font role="font" size="32"/></Label>
+<Rectangle translation="[304,32]" width="1" height="632" color="0x8289A580"/>
+<Timer id="singClock" duration="0.15" repeat="true"/>
 <LabelList id="categories" translation="[45,130]" itemSize="[240,56]" numRows="6" visible="false"/>
 <LabelList id="utilities" translation="[45,500]" itemSize="[240,46]" numRows="3" visible="false"/>
 <Label id="title" text="Bluefin" color="0xCCD0D3FF" translation="[70,115]" width="1130" height="80"><Font role="font" size="38"/></Label>

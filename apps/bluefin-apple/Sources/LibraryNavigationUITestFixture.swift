@@ -2,6 +2,21 @@
 import SwiftUI
 import UIKit
 
+/// A simulator-only guide with synthetic data from the UI test's loopback listener.
+enum GuideNavigationFixture {
+    static var port: UInt16? {
+        guard ProcessInfo.processInfo.arguments.contains("--bluefin-ui-guide") else { return nil }
+        return UInt16(ProcessInfo.processInfo.environment["BLUEFIN_TEST_GUIDE_PORT"] ?? "")
+    }
+
+    @MainActor static func makeStore(port: UInt16) -> LibraryStore {
+        let store = LibraryStore(loadSession: { nil })
+        store.session = .init(server: "http://127.0.0.1:\(port)", token: "native-test-only-token",
+                              userId: "live-fixture", username: "Synthetic Live TV", deviceId: "live-xctest", allowHttp: true)
+        return store
+    }
+}
+
 /// Only the explicit UI-test launch uses this fixture. Release and device builds
 /// retain the normal application entry point and cannot enter this screen.
 @available(iOS 17, *)

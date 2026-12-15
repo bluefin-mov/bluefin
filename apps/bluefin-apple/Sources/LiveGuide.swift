@@ -395,6 +395,7 @@ struct LiveGuideView: View {
         }
         .background(active ? (reduceTransparency ? BluefinStyle.hover : BluefinStyle.accent.opacity(0.18)) : Color.clear)
         .padding(.trailing, 1)
+        .contentShape(Rectangle())
         #endif
     }
 
@@ -631,7 +632,7 @@ private extension View {
 
 #if os(tvOS)
 struct TVGuideProgramText: View {
-    static let rowHeight: CGFloat = 112
+    static let rowHeight: CGFloat = 128
     let title: String
     let subtitle: String
 

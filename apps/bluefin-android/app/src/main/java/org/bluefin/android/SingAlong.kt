@@ -12,13 +12,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import kotlinx.coroutines.launch
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
-internal data class SingLine(val text: String, val startMs: Long?)
+internal data class SingCue(val from: Int, val to: Int, val startMs: Long, val endMs: Long)
+internal data class SingLine(val text: String, val startMs: Long?, val cues: List<SingCue> = emptyList())
 
 private fun ticks(value: Any?): Long? {
     if (value == null || value === JSONObject.NULL) return null
@@ -31,12 +37,34 @@ internal fun singLines(value: JSONObject): List<SingLine> {
     require(lines.length() <= 4096)
     val offset = ticks(value.optJSONObject("Metadata")?.opt("Offset")) ?: 0L
     var total = 0
+    var cueCount = 0
     return List(lines.length()) { index ->
         val line = lines.getJSONObject(index)
         val text = line.get("Text") as String
         total += text.length
         require(text.length <= 8192 && total <= 262144)
-        SingLine(text, ticks(line.opt("Start"))?.let { (it + offset) / 10000 })
+        val start = ticks(line.opt("Start"))?.let { (it + offset) / 10000 }
+        // Broken optional word timing must never hide otherwise useful lines.
+        val cues = runCatching {
+            val raw = line.getJSONArray("Cues")
+            cueCount += raw.length()
+            require(start != null && raw.length() <= 1000 && cueCount <= 16384)
+            var previous = 0
+            var previousEnd = Long.MIN_VALUE
+            List(raw.length()) { i ->
+                val cue = raw.getJSONObject(i)
+                val from = cue.getInt("Position")
+                val to = cue.getInt("EndPosition")
+                val begin = requireNotNull(ticks(cue.get("Start")))
+                val end = requireNotNull(ticks(cue.get("End")))
+                require(from >= previous && to > from && to <= text.length && begin >= previousEnd && end > begin)
+                require(!text[from].isLowSurrogate() && !text[to - 1].isHighSurrogate())
+                previous = to
+                previousEnd = end
+                SingCue(from, to, (begin + offset) / 10000, (end + offset) / 10000)
+            }
+        }.getOrDefault(emptyList())
+        SingLine(text, start, cues)
     }
 }
 
@@ -65,16 +93,28 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
     var stereo by remember(track) { mutableStateOf(false) }
     var amount by remember(track) { mutableFloatStateOf(0f) }
     var lyrics by remember(track) { mutableStateOf<List<SingLine>?>(null) }
+    val cache = LocalContext.current.cacheDir
+    val scope = rememberCoroutineScope()
+    var preparation by remember(track) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var mix by remember(track) { mutableStateOf<SingMix?>(null) }
+    var status by remember(track) { mutableStateOf("") }
+    var vocal by remember(track) { mutableFloatStateOf(.25f) }
+    var following by remember(track) { mutableStateOf(true) }
     DisposableEffect(track, service) {
-        onDispose { if (service.singTrack === track) processor.amount = 0f }
+        onDispose {
+            preparation?.cancel()
+            if (service.singTrack === track) processor.restore()
+        }
     }
     LaunchedEffect(track, service) {
         while (current()) {
             stereo = processor.stereo
             amount = processor.amount
+            if (mix !== processor.stems) mix = processor.stems
             delay(200)
         }
-        if (service.singTrack === track) processor.amount = 0f
+        preparation?.cancel()
+        if (service.singTrack === track) processor.restore()
     }
     LaunchedEffect(track, owner) {
         if (!current()) return@LaunchedEffect
@@ -89,7 +129,48 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
     val controls: @Composable () -> Unit = {
         Text(title, style = MaterialTheme.typography.headlineSmall, maxLines = 2)
         transport()
-        if (stereo) {
+        if (stereo && owner != null && track.libraryId != null && track.sourceId != null) {
+            when {
+                mix != null -> {
+                    Text("Lead vocal  ·  " + (vocal * 100).toInt() + "%", style = MaterialTheme.typography.titleMedium)
+                    Slider(value = vocal, onValueChange = {
+                        if (current()) { processor.vocal = it; vocal = it }
+                    }, modifier = Modifier.semantics { contentDescription = "Lead vocal level" })
+                    TextButton(onClick = {
+                        if (current()) { processor.restore(); mix = null; following = true }
+                    }) { Text("Original recording") }
+                }
+                preparation != null -> {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    TextButton(onClick = { preparation?.cancel() }) { Text("Cancel") }
+                }
+                else -> Button(onClick = {
+                    if (preparation == null && current()) {
+                        status = "Checking for vocals…"
+                        preparation = scope.launch {
+                            try {
+                                val ready = prepareSing(core, owner, track, cache, ::current) { status = it }
+                                if (current() && processor.stereo) {
+                                    processor.amount = 0f
+                                    processor.vocal = vocal
+                                    processor.stems = ready
+                                    mix = ready
+                                    following = true
+                                }
+                                status = ""
+                            } catch (cancelled: CancellationException) {
+                                status = ""
+                                throw cancelled
+                            } catch (_: Exception) {
+                                status = "Separate vocals unavailable. Try again or use center reduction."
+                            } finally { preparation = null }
+                        }
+                    }
+                }) { Text("Prepare separate vocals") }
+            }
+            if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodySmall)
+        }
+        if (stereo && mix == null) {
             Text("Reduce center  ·  " + (amount * 100).toInt() + "%", style = MaterialTheme.typography.titleMedium)
             Slider(value = amount, onValueChange = {
                 if (current() && processor.stereo) {
@@ -98,15 +179,20 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
                 }
             }, modifier = Modifier.semantics { contentDescription = "Reduce center" })
             Text("Softens centered vocals and instruments in stereo recordings.", style = MaterialTheme.typography.bodySmall)
-        } else Text("Center reduction needs stereo audio.", style = MaterialTheme.typography.bodyMedium)
+        } else if (!stereo) Text("Center reduction needs stereo audio.", style = MaterialTheme.typography.bodyMedium)
+        SingMicrophone(track, ::current)
+        if (!following) TextButton(onClick = { following = true }) { Text("Follow lyrics") }
         if (attribution.isNotBlank()) Text(attribution, style = MaterialTheme.typography.bodySmall)
     }
     val lines: @Composable (Modifier) -> Unit = { pane ->
-        val words = lyrics
+        val words = mix?.lines ?: lyrics
+        val now = position + track.startMs
         val state = rememberLazyListState()
         val active = words?.let { activeLyric(it, position + track.startMs) } ?: -1
-        LaunchedEffect(active) {
-            if (active >= 0) state.animateScrollToItem((active - 1).coerceAtLeast(0))
+        val dragging by state.interactionSource.collectIsDraggedAsState()
+        LaunchedEffect(dragging) { if (dragging) following = false }
+        LaunchedEffect(active, following, mix) {
+            if (following && active >= 0) state.animateScrollToItem((active - 1).coerceAtLeast(0))
         }
         LazyColumn(pane, state = state, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (words.isNullOrEmpty()) item {
@@ -119,12 +205,18 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
                 val style = if (active == index || line.startMs == null) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurface.copy(alpha = .68f)
                 val label: @Composable () -> Unit = {
-                    Text(line.text, Modifier.fillMaxWidth(), style = MaterialTheme.typography.headlineSmall,
+                    val cue = if (index == active) line.cues.firstOrNull { now >= it.startMs && now < it.endMs } else null
+                    val text = buildAnnotatedString {
+                        append(line.text)
+                        if (cue != null) addStyle(SpanStyle(color = MaterialTheme.colorScheme.onPrimary,
+                            background = MaterialTheme.colorScheme.primary), cue.from, cue.to)
+                    }
+                    Text(text, Modifier.fillMaxWidth(), style = MaterialTheme.typography.headlineSmall,
                         fontWeight = if (active == index) FontWeight.Bold else FontWeight.Normal, color = style)
                 }
                 if (enabled) TextButton(onClick = {
                     if (current() && target != null && player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM))
-                        player.seekTo(target)
+                        { following = true; player.seekTo(target) }
                 }) { label() } else label()
             }
         }

@@ -247,7 +247,7 @@ class MainActivity : ComponentActivity() {
     }
     NativeNavigationScaffold(
         television = television,
-        selected = model.section,
+        selected = if (deviceLinkScreen || librariesScreen || accountScreen || downloadsScreen || queueScreen) "" else model.section,
         connected = model.core.account != null,
         onSection = browse,
         onConnect = openConnection,
@@ -336,12 +336,23 @@ class MainActivity : ComponentActivity() {
                     if (item.audio) { offline = false; queueIndex = null; playing = item } else model.select(item)
                 }
                 else -> {
-                    if (!television || model.selected != null) Text(model.section, style = MaterialTheme.typography.headlineMedium)
+                    if (model.selected != null || model.section !in listOf("Home", "Movies", "TV Shows", "Music", "Sports", "Live TV")) Text(model.section, style = MaterialTheme.typography.headlineMedium)
                     val detail = model.selected
                     if (detail != null) {
                         Detail(detail, model, { offline = false; queueIndex = null; playing = detail })
                     } else if (model.section == "Home") {
+                        val feature = model.homeShelves.asSequence().flatMap { it.items.asSequence() }
+                            .firstOrNull { it.playable && !it.audio && it.type != "TvChannel" }
                         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                            if (feature != null) item {
+                                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                    val title = feature.seriesName ?: feature.name
+                                    val caption = if (feature.seriesName != null) feature.name else ""
+                                    HomeFeature(title, caption, television || maxWidth > 480.dp, feature.ticks > 0,
+                                        play = { offline = false; queueIndex = null; playing = feature },
+                                        details = { model.select(feature) }) { ItemArtwork(feature, model, it) }
+                                }
+                            }
                             items(model.homeShelves) { shelf ->
                                 Text(shelf.title, style = MaterialTheme.typography.titleLarge)
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -758,16 +769,39 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// QrTheme.scan encodes eight pixels per module, with a four-module border.
+// Avoid alternating widths within finder patterns when scaling on small displays.
+internal fun connectQrSide(source: Int, available: Int): Int {
+    val modules = source / 8
+    if (source % 8 != 0 || modules !in 29..185 || (modules - 29) % 4 != 0) return available
+    val pitch = available / modules
+    return if (pitch >= 2) pitch * modules else available
+}
+
+@Composable private fun QrArtwork(image: android.graphics.Bitmap, description: String,
+    connect: Boolean, modifier: Modifier) {
+    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+        val scale = if (connect && image.width == image.height) {
+            val available = minOf(constraints.maxWidth, constraints.maxHeight)
+            val side = connectQrSide(image.width, available)
+            Modifier.size(with(LocalDensity.current) { side.toDp() })
+        } else Modifier.fillMaxSize()
+        Image(image.asImageBitmap(), contentDescription = description,
+            filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
+            modifier = scale, contentScale = ContentScale.Fit)
+    }
+}
+
 @Composable internal fun PasskeyQrImage(image: android.graphics.Bitmap?, error: String, dark: Boolean, television: Boolean,
-    title: String = "Sign-in QR code", description: String = "Scan to sign in with a passkey") {
+    title: String = "Sign-in QR code", description: String = "Scan to sign in with a passkey", connect: Boolean = false) {
     var expanded by remember { mutableStateOf(false) }
     val enlargeFocus = remember { FocusRequester() }
     val doneFocus = remember { FocusRequester() }
     val minimumWidth = with(LocalDensity.current) { 320.toDp() }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val width = minOf(maxWidth, maxOf(if (television) 460.dp else 360.dp, minimumWidth))
-        if (image != null) Image(image.asImageBitmap(), contentDescription = description, filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
-            modifier = Modifier.width(width).aspectRatio(image.width.toFloat() / image.height), contentScale = ContentScale.Fit)
+    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val width = minOf(maxWidth, maxOf(if (television) 520.dp else 360.dp, minimumWidth))
+        if (image != null) QrArtwork(image, description, connect,
+            Modifier.width(width).aspectRatio(image.width.toFloat() / image.height))
         else Text(error.ifEmpty { "Preparing QR image…" })
     }
     Action("Show larger QR code", image != null, Modifier.focusRequester(enlargeFocus)) { expanded = true }
@@ -780,8 +814,8 @@ class MainActivity : ComponentActivity() {
                         Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                         Action("Done", modifier = Modifier.focusRequester(doneFocus)) { expanded = false }
                     }
-                    if (image != null) Image(image.asImageBitmap(), contentDescription = "Full-size " + description, filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
-                        modifier = Modifier.fillMaxWidth().weight(1f), contentScale = ContentScale.Fit)
+                    if (image != null) QrArtwork(image, "Full-size " + description, connect,
+                        Modifier.fillMaxWidth().weight(1f))
                     else Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         Text(error.ifEmpty { "Preparing QR image…" })
                     }

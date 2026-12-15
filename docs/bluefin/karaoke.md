@@ -7,14 +7,24 @@ depends on the recording, the library and the playback device.
   For an eligible library track, the player can also fetch separate backing
   and lead vocal tracks. Both use the original AVPlayer clock. If vocal
   controls are unavailable, the original track remains playable.
-- On Android and Android TV, Sing follows timed lyrics when the signed-in
-  library provides them. **Reduce center** mixes decoded 16-bit stereo audio
-  on the device. It can soften centered instruments along with the singer.
-  Mono and unsupported formats retain their original mix. Leaving Sing or
-  changing tracks restores the mix. Android has no microphone monitor or
-  separate lead vocal control.
-- The universal web player can use an eligible library's karaoke package.
-  Individual smart TV players and external music apps have different capabilities.
+- On Android and Android TV, Sing follows timed lyrics. Choose **Prepare
+  separate vocals** on an eligible library track to adjust the lead vocal.
+  **Reduce center** works on decoded 16-bit stereo and may soften centered
+  instruments too. Mono and unsupported formats keep the original mix.
+  **Hear my voice in headphones** requires a wired or USB headset and
+  microphone permission. Monitoring stops when you leave Sing, put Bluefin
+  in the background or disconnect the headset.
+- In a supported browser, start Sing with an eligible library track. Plug in
+  headphones before choosing **Hear my voice**. Pausing, hiding the page
+  or closing the player stops monitoring. You can sing without granting
+  microphone access. Monitoring on Android and the web uses short, local
+  audio buffers. Bluefin does not save or upload your voice.
+- In the native desktop player, follow timed lyrics, select a line to seek
+  or soften the center of a compatible stereo mix. This can affect instruments
+  as well as the lead vocal.
+- The smart TV web player, Vega and Roku can follow timed lyrics from a
+  connected library. They do not have the separate vocal or microphone
+  controls available on other devices.
 
 Bluefin does not invoke Apple Music Sing or extract audio from an external
 music service. An Apple Music subscription does not provide Bluefin with

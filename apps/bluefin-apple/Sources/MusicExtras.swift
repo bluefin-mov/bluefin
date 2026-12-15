@@ -9,6 +9,7 @@ struct MusicLyricsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var phase
     @State private var lyrics: BluefinLyrics?
     @State private var lyricRuns: [[LyricDisplayRun]] = []
     @State private var failure: String?
@@ -20,7 +21,9 @@ struct MusicLyricsView: View {
     @State private var preparationStatus: String?
     @State private var karaokeFailure: String?
     @State private var preparationID = UUID()
-    private var identity: String { "\(store.session?.server ?? "")|\(store.session?.userId ?? "")|\(playback.item.Id)" }
+    private var identity: String {
+        "\(store.accountContext)|\(playback.item.Id)|\(playback.selectedMediaSourceID ?? "")"
+    }
     private var hasWordTiming: Bool { lyricRuns.contains { $0.contains { $0.start != nil && $0.end != nil } } }
 
     var body: some View {
@@ -48,7 +51,15 @@ struct MusicLyricsView: View {
             }
         }
         .onAppear { if opensSing { singingControls = true } }
-        .onChange(of: identity) { _ in cancelPreparation(); playback.stopKaraokeMicrophones() }
+        .onChange(of: identity) { _ in
+            following = true
+            karaokeFailure = nil
+            cancelPreparation()
+            playback.stopKaraokeMicrophones()
+        }
+        .onChange(of: phase) { next in
+            if next == .background { playback.stopKaraokeMicrophones() }
+        }
         .onChange(of: singingControls) { shown in
             if !shown { cancelPreparation(); playback.stopKaraokeMicrophones() }
         }

@@ -8,7 +8,7 @@ import {SportsDiscoveryView} from './SportsDiscoveryView';
 
 type Palette = {background:string;panel:string;hover:string;text:string;muted:string;accent:string;line:string};
 type Props = {client:any;palette:Palette;onPlay:(item:any,queue:any[],parent:any|null)=>Promise<void>;onYouTubeOpen:(url:string,current:()=>boolean)=>Promise<void>;onConnect:()=>void;freeTV:()=>React.ReactNode;playing:boolean;initialSection?:string;onConnectedSports?:()=>Promise<void>};
-const categories=['Home','TV Shows','Movies','Music','Sports','Live TV','Search','Libraries & sources'];
+const categories=['Home','Sports','TV Shows','Movies','Live TV','Music','Search','Libraries & sources'];
 const utcDay=()=>new Date().toISOString().slice(0,10);
 const readable=(item:any)=>!item.hasChildren&&(item.kind==='book'&&item.permittedActions.includes('read')||item.kind==='image'&&item.permittedActions.includes('download'));
 const scope=(item:any,section:string)=>section==='Home'||section==='Search'||section==='Music'&&['audio','audiobook','musicVideo'].includes(item.kind)||section==='Movies'&&item.kind==='movie'||section==='TV Shows'&&item.kind==='episode';
@@ -65,8 +65,8 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
   function control(label:string,fn:()=>void,checked?:boolean){
     return <Pressable key={label} accessible accessibilityLabel={label} accessibilityRole={checked===undefined?'button':'checkbox'}
       accessibilityState={checked===undefined?undefined:{checked}} onFocus={()=>setFocused(label)} onPress={fn}
-      style={{padding:14,margin:5,borderWidth:2,borderColor:focused===label?palette.accent:palette.line,backgroundColor:checked||focused===label?palette.hover:palette.panel,borderRadius:10}}>
-      <Text style={{color:palette.text,fontSize:television?21:18}}>{label}</Text>
+      style={{padding:14,margin:5,borderWidth:2,borderColor:focused===label?palette.text:'transparent',backgroundColor:checked||focused===label?palette.accent:palette.panel,borderRadius:60}}>
+      <Text style={{color:checked||focused===label?'#061727':palette.text,fontWeight:'600',fontSize:television?21:18}}>{label}</Text>
     </Pressable>;
   }
   function textInput(label:string,value:string,update:(value:string)=>void,maxLength:number,onSubmit?:()=>void){
@@ -209,7 +209,7 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
         <Text style={{color:palette.text,fontSize:television?25:21}}>{entry.number}. {entry.value.title}</Text>
         {control('Open on YouTube: '+entry.value.title,()=>void action(()=>youtubeHandoff(entry.value.selection.watchUrl)))}
       </View>}
-      ListEmptyComponent={!busy?<Text style={{color:palette.muted,fontSize:20}}>No public videos are loaded in this view.</Text>:null}
+      ListEmptyComponent={!busy&&!feature?<Text style={{color:palette.muted,fontSize:20}}>No public videos are loaded in this view.</Text>:null}
       ListFooterComponent={<View>{busy&&<Text style={{color:palette.muted}}>Loading YouTube videos…</Text>}
         {valid&&youtube.next(route.window)&&control('More YouTube videos',()=>void action(()=>loadYouTube(route,youtube.next(route.window))))}
         {valid&&!!problem&&control('Retry YouTube page',()=>void action(()=>loadYouTube(route,youtube.next(route.window)||route.window.known[0])))}
@@ -293,6 +293,8 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
   function itemCard(item:any){
     return <View key={item.sourceId+'/'+item.id}><Pressable accessibilityRole="button" accessibilityLabel={item.title}
       onFocus={()=>setFocused(item.sourceId+'/'+item.id)} onPress={()=>void action(()=>selectPublicItem(client,item,play,openDetails))}
+      onLongPress={publicVideoOnSelection(item)?()=>void action(()=>openDetails(item)):undefined}
+      accessibilityHint={publicVideoOnSelection(item)?'Hold for details':undefined}
       style={{flexDirection:'row',padding:14,marginVertical:6,borderWidth:2,borderRadius:12,borderColor:focused===item.sourceId+'/'+item.id?palette.accent:palette.line,backgroundColor:palette.panel}}>
       {item.artwork?.url&&<Image source={{uri:item.artwork.url}} resizeMode="cover" style={{width:television?140:90,height:television?100:90,marginRight:16,borderRadius:8}}/>}
       <View style={{flex:1}}><Text style={{color:palette.text,fontSize:television?25:21,fontWeight:'600'}}>{item.title}</Text>
@@ -300,7 +302,6 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
         <Text numberOfLines={2} style={{color:palette.muted,fontSize:16}}>{item.license?.label||item.license?.name}</Text>
       </View>
     </Pressable>
-      {publicVideoOnSelection(item)&&control('Details for '+item.title,()=>void action(()=>openDetails(item)))}
     </View>;
   }
   async function refreshSports(signal:AbortSignal){
@@ -450,9 +451,19 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
     </ScrollView>;
   }
   const browseRoute=route.kind==='browse',searchRoute=route.kind==='search';
+  const feature=section==='Home'&&route.kind==='home'?rows.find(item=>item.artwork?.url&&publicVideoOnSelection(item)):null;
   const listHeader=<View>
-    <Text style={{color:palette.text,fontSize:32,marginBottom:12}}>{browseRoute?client.source(route.sourceId)?.title:section}</Text>
-    {searchRoute&&<><Text style={{color:palette.text,fontSize:30}}>Welcome to Bluefin</Text><Text style={{color:palette.muted,fontSize:21}}>Explore public movies, shows, music, Sports and Live TV.</Text>
+    {(browseRoute||section==='Home')&&<Text style={{color:palette.text,fontSize:28,fontWeight:'700',marginBottom:16,textAlign:'center'}}>{browseRoute?client.source(route.sourceId)?.title:section}</Text>}
+    {feature&&<View style={{flexDirection:television?'row-reverse':'column',alignItems:'center',marginBottom:22}}>
+      <Image source={{uri:feature.artwork.url}} resizeMode="cover" style={{width:television?'57%':'100%',aspectRatio:16/9}}/>
+      <View style={{width:television?'43%':'100%',padding:16,alignItems:'flex-start'}}>
+        <Text numberOfLines={3} style={{color:palette.text,fontSize:television?46:30,fontWeight:'800'}}>{feature.title}</Text>
+        <Text style={{color:palette.text,fontSize:21,marginVertical:12}}>{feature.creator}</Text>
+        {control('Play',()=>void action(()=>selectPublicItem(client,feature,play,openDetails)))}
+        {control('Details',()=>void action(()=>openDetails(feature)))}
+      </View>
+    </View>}
+    {searchRoute&&<>
       {textInput('Search public libraries',query,setQuery,160,()=>void action(search))}{control('Search public libraries',()=>void action(search))}
       {!route.queried&&<View><Text style={{color:palette.text,fontSize:27}}>Explore</Text>{['TV Shows','Movies','Music','Sports','Live TV'].map(value=>control(value,()=>navigate(value)))}</View>}</>}
     {browseRoute&&<View style={{flexDirection:'row',flexWrap:'wrap'}}>{control('Back',back)}{route.window.pages[0]?.index>0&&control('Previous titles',previousPage)}
@@ -484,14 +495,14 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
   const content=!client.ready?<Text style={{color:palette.text}}>Loading this device’s source settings…</Text>:
     route.kind==='youtube'?youtubeContent():route.kind==='reader'?bookReader():route.kind==='detail'?detail():route.kind==='sources'?sourceControls():section==='Sports'?sportsContent():
     section==='Live TV'?<ScrollView>{freeTV()}</ScrollView>:
-    <FlatList data={rows} keyExtractor={(item:any)=>item.sourceId+'/'+item.id} renderItem={({item})=>itemCard(item)}
+    <FlatList data={feature?rows.filter(item=>item!==feature):rows} keyExtractor={(item:any)=>item.sourceId+'/'+item.id} renderItem={({item})=>itemCard(item)}
       initialNumToRender={10} maxToRenderPerBatch={10} windowSize={5} removeClippedSubviews
       maintainVisibleContentPosition={{minIndexForVisible:0}} ListHeaderComponent={listHeader}
       onEndReached={browseRoute?nextPage:undefined} onEndReachedThreshold={0.7}
       onScroll={browseRoute?(event)=>{if(event.nativeEvent.contentOffset.y<80)previousPage();}:undefined} scrollEventThrottle={120}
       ListEmptyComponent={!busy?<Text style={{color:palette.muted,fontSize:21,marginVertical:20}}>{searchRoute&&!route.queried?'Choose an Explore category or enter a search.':'No available titles in this view. Review source and country settings or browse a source.'}</Text>:null}
       ListFooterComponent={<View>{busy&&<Text style={{color:palette.muted}}>Loading…</Text>}{browseRoute&&!route.window.error&&route.window.pages.length>0&&followingPage(route.window,route.window.pages.at(-1).index)&&control('More titles',nextPage)}</View>}/>;
-  const navigation=<ScrollView horizontal={!television} style={television?{width:240,flexGrow:0}:{flexGrow:0,maxHeight:80}}>
+  const navigation=<ScrollView horizontal={!television} style={television?{width:Math.min(320,dimensions.width*.22),flexGrow:0,borderRightWidth:1,borderColor:palette.accent}:{flexGrow:0,maxHeight:80}}>
     <View style={{flexDirection:television?'column':'row'}}>{categories.map(value=>control(value,()=>navigate(value),section===value))}
       {control('Connect a library',onConnect)}</View>
   </ScrollView>;

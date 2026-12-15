@@ -11,6 +11,34 @@ function route(input){
   if(query.some(([name])=>/^(api_?key|token|access_token|authorization|x-emby-token|x-emby-authorization)$/i.test(name)))throw Error('Credentials are not account query parameters.');
   return {path:url.pathname.slice(1),query};
 }
+// Preserve untimed lines and UTF-16 boundaries. An invalid word map falls
+// back to its whole line. Never synthesize timing from the track duration.
+function lyricLines(data){
+  const offset=data?.Metadata?.Offset??0;
+  if(!Number.isSafeInteger(offset)||!Array.isArray(data?.Lyrics)||data.Lyrics.length>4096)throw Error('Invalid lyrics.');
+  let length=0,count=0;
+  return data.Lyrics.map(raw=>{
+    const text=raw?.Text;
+    if(typeof text!=='string'||text.length>8192||(length+=text.length)>262144)throw Error('Invalid lyrics.');
+    const line={text,start:Number.isSafeInteger(raw.Start)?(raw.Start+offset)/1e7:null,cues:[]};
+    if(line.start===null||!Array.isArray(raw.Cues))return line;
+    if(raw.Cues.length>1000||(count+=raw.Cues.length)>16384)return line;
+    let last=0,end=-Infinity;
+    for(const cue of raw.Cues){
+      const {Start:a,End:b,Position:i,EndPosition:j}=cue||{};
+      if(![a,b,i,j].every(Number.isSafeInteger)||i<last||j<=i||j>text.length||a<end||a>=b||
+          /[\uDC00-\uDFFF]/.test(text[i])||/[\uD800-\uDBFF]/.test(text[j-1])){line.cues=[];break;}
+      line.cues.push({from:i,to:j,start:(a+offset)/1e7,end:(b+offset)/1e7});last=j;end=b;
+    }
+    return line;
+  });
+}
+function lyricFrame(lines,time){
+  let index=-1,start=-Infinity;
+  lines.forEach((line,i)=>{if(line.start!==null&&line.start<=time&&line.start>=start){index=i;start=line.start;}});
+  const line=lines[index],cue=line?.cues.find(c=>c.start<=time&&time<c.end);
+  return {index,cue};
+}
 function create({invoke,cancel=()=>{}}){
   if(typeof invoke!=='function')throw Error('The native PQ account port is unavailable.');
   let session=null,revision=0,transition=false,visible=true;
@@ -97,6 +125,11 @@ function create({invoke,cancel=()=>{}}){
     requestAccess(){return control('requestAccess');},approvalStatus(){return control('approvalStatus');},
     async discard(){revision++;session=null;cancelQueued();notify();cancel();return invoke({op:'discard'});},
     qr(code){return invoke({op:'qr',code});},
+    async lyrics(item,signal){
+      const id=String(item).replace(/-/g,'');
+      if(!/^[a-f0-9]{32}$/i.test(id))throw Error('Invalid song.');
+      return lyricLines(await request('/Audio/'+id+'/Lyrics','GET',undefined,signal));
+    },
     request,artwork(item,backdrop=false){return scoped('artwork',{item,backdrop});},
     media(path,kind){if(!['audio','video'].includes(kind))throw Error('Invalid TV media kind.');const value=route(path);if(value.query.length)throw Error('Invalid TV media route.');return scoped('media',{path:value.path,kind});},
     stopMedia(){return session?scoped('stopMedia'):Promise.resolve();},
@@ -127,6 +160,6 @@ function nativePort(port){
     }finally{signal?.removeEventListener('abort',abort);}
   }};
 }
-const api={create,nativePort,route};
+const api={create,nativePort,route,lyricLines,lyricFrame};
 if(typeof module==='object'&&module.exports)module.exports=api;else root.BluefinTVAccount=api;
 })(globalThis);

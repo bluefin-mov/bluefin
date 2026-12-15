@@ -49,4 +49,54 @@ class SingTest {
             singLines(JSONObject().put("Lyrics", org.json.JSONArray().put(JSONObject().put("Text", "a".repeat(8193)))))
         }
     }
+
+    private fun pcm(vararg samples: Int): ByteBuffer {
+        val b = ByteBuffer.allocate(44 + samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+        b.put("RIFF".toByteArray()).putInt(b.capacity() - 8).put("WAVEfmt ".toByteArray())
+        b.putInt(16).putShort(1).putShort(1).putInt(8000).putInt(16000).putShort(2).putShort(16)
+        b.put("data".toByteArray()).putInt(samples.size * 2)
+        samples.forEach { b.putShort(it.toShort()) }
+        b.flip()
+        return b
+    }
+
+    @Test fun separateVocalsMixOnThePlaybackClockWithoutChangingOriginalAudio() {
+        val backing = SingWave(pcm(100, 500, 32000, -32700), .0005)
+        val voice = SingWave(pcm(100, 400, 3000, -3000), .0005)
+        val mix = SingMix(backing, voice, 0, null)
+        fun output(timeUs: Long, gain: Float): List<Int> {
+            val input = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).putInt(0).putInt(0)
+            input.flip()
+            val result = ByteBuffer.allocate(8).order(input.order())
+            mix.render(input, result, timeUs, 8000, gain)
+            assertFalse(input.hasRemaining())
+            result.flip()
+            return List(4) { result.short.toInt() }
+        }
+        assertEquals(listOf(100,100,500,500), output(0, 0f))
+        assertEquals(listOf(700,700,32767,32767), output(125, .5f))
+        assertEquals(listOf(32767,32767,-32768,-32768), output(250, 1f))
+        assertEquals(listOf(200,200,900,900), output(0, 1f))
+        assertThrows(IllegalArgumentException::class.java) { SingWave(pcm(42), 1.0) }
+        assertThrows(IllegalArgumentException::class.java) { SingWave(pcm(42).putInt(40, 400), .000125) }
+    }
+
+    @Test fun preparedTimingRespectsOffsetsAndRejectsOverlaps() {
+        val manifest = JSONObject("""{"timingKind":"word","durationSeconds":2,"timeline":{"offsetSeconds":0.1,
+            "lines":[{"id":"one","tokens":[{"text":"Hi ","start":0,"end":0.5},{"text":"🎵","start":0.5,"end":1}]}]}}""")
+        val line = packageLines(manifest)!!.single()
+        assertEquals("Hi 🎵", line.text)
+        assertEquals(SingCue(3, 5, 600, 1100), line.cues.last())
+        manifest.getJSONObject("timeline").getJSONArray("lines").getJSONObject(0)
+            .getJSONArray("tokens").getJSONObject(1).put("start", .25)
+        assertThrows(IllegalArgumentException::class.java) { packageLines(manifest) }
+    }
+
+    @Test fun onlyPreparationActionsAcceptTheirOwnJobIdAndNeverAuthentication() {
+        val fields = JSONObject().put("requestId", java.util.UUID.randomUUID().toString())
+        validateAccountCall("prepareKaraoke", fields)
+        assertThrows(IllegalArgumentException::class.java) { validateAccountCall("playback", fields) }
+        assertThrows(IllegalArgumentException::class.java) { validateAccountCall("prepareKaraoke", fields.put("token", "other")) }
+        assertThrows(IllegalArgumentException::class.java) { validateAccountCall("cancelKaraokePreparation", JSONObject().put("requestId", "../")) }
+    }
 }

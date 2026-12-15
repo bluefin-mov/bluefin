@@ -36,6 +36,8 @@ test('shared remote geometry moves to nearest visible control and preserves inpu
   f.nodes.account={hidden:true};
   f.nodes.content={querySelector(){return null;}};
   Object.assign(f.context,{localStorage:{getItem:()=> 'synthetic_device'},setInterval:()=>0,setTimeout:()=>0,clearTimeout:()=>{},getComputedStyle:()=>({visibility:'visible'})});
+  vm.runInContext(readFileSync(new URL('../web/account-client.js',import.meta.url),'utf8'),f.context);
+  f.window.BluefinTVAccount=f.context.BluefinTVAccount;
   vm.runInContext(readFileSync(new URL('../web/app.js',import.meta.url),'utf8'),f.context);
   let prevented=0;
   f.docEvents.keydown({key:'ArrowRight',target:left,preventDefault:()=>prevented++}); assert.equal(f.document.activeElement,right);

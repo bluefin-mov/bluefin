@@ -23,10 +23,10 @@ schemes:REPLACE:
       targets:
         Bluefin: all
     test:
-      targets: [BluefinTests]
+      targets: [BluefinTests, BluefinUITests]
   BluefinTV:
     build:
       targets:
         BluefinTV: all
     test:
-      targets: [BluefinTVTests]
+      targets: [BluefinTVTests, BluefinTVUITests]

@@ -41,7 +41,7 @@ class MusicService : MediaLibraryService() {
         private set
 
     private fun endSing() {
-        singProcessor.amount = 0f
+        singProcessor.restore()
         singTrack = null
     }
 
@@ -413,7 +413,8 @@ class MusicService : MediaLibraryService() {
                         .setMediaMetadata(MediaMetadata.Builder().setTitle(item.name).build()).build())
                     singTrack = SingTrack(item.id.takeIf { !offline && owner != null && plan != null },
                         (plan?.optLong("startOffsetTicks") ?: 0L) / 10000,
-                        if (!offline && plan != null) item.artworkSources else emptyList())
+                        if (!offline && plan != null) item.artworkSources else emptyList(),
+                        plan?.optString("mediaSourceId")?.takeIf { it.isNotBlank() && it != "null" })
                     player.seekTo((item.ticks - (plan?.optLong("startOffsetTicks") ?: 0)).coerceAtLeast(0) / 10000); player.prepare(); player.play()
                     preparing = false
                     onUpdateNotification(session, true)

@@ -262,5 +262,5 @@ import org.json.JSONObject
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { if (owner.isCurrent) error = "QR image unavailable. Copy the manual connection code." }
     }
-    PasskeyQrImage(bitmap, error, dark, television, title = "Connect the library device", description = "One-use device code issued by the connected library")
+    PasskeyQrImage(bitmap, error, dark, television, title = "Connect the library device", description = "One-use device code issued by the connected library", connect = true)
 }
