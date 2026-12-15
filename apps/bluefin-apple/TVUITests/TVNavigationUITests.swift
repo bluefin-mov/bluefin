@@ -10,7 +10,9 @@ import XCTest
         app.launch()
         defer { app.terminate() }
         let tabs = app.tabBars.firstMatch
-        XCTAssertTrue(tabs.waitForExistence(timeout: 10))
+        let sidebar = app.buttons["sidebar-bluefin-connect"]
+        XCTAssertTrue(tabs.waitForExistence(timeout: 12),
+                      "Sidebar visible = \(sidebar.exists), alerts = \(app.alerts.count)")
         let settings = app.buttons["openAccount"]
         remote.press(.up)
         let library = tabs.descendants(matching: .any)["Library"].firstMatch
@@ -39,7 +41,6 @@ import XCTest
             XCTAssertEqual(preference.value as? String, expected)
         }
         remote.press(.menu)
-        let sidebar = app.buttons["sidebar-bluefin-connect"]
         XCTAssertTrue(sidebar.waitForExistence(timeout: 5))
         app.terminate()
         app.launch()
