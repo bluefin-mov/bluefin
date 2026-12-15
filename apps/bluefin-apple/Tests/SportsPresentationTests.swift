@@ -78,6 +78,36 @@ final class SportsPresentationTests: XCTestCase {
     }
 
     #if !SPORTS_STANDALONE
+    func testIndependentSportsCachesCannotRollAStartedOrCompletedGameBackward() {
+        let old = "2026-12-15T12:00:00Z", new = "2026-12-15T12:00:30Z"
+        XCTAssertFalse(SportsObservation.canReplace(date: new, state: "in", with: old, state: "in"))
+        XCTAssertFalse(SportsObservation.canReplace(date: old, state: "in", with: new, state: "pre"))
+        XCTAssertFalse(SportsObservation.canReplace(date: old, state: "post", with: new, state: "in"))
+        XCTAssertFalse(SportsObservation.canReplace(date: old, state: "in", with: new, state: "unknown"))
+        XCTAssertFalse(SportsObservation.canReplace(date: "unknown", state: "in", with: new, state: "in"))
+        XCTAssertTrue(SportsObservation.canReplace(date: old, state: "pre", with: new, state: "in"))
+        XCTAssertTrue(SportsObservation.canReplace(date: old, state: "in", with: new, state: "post"))
+        XCTAssertTrue(SportsObservation.canReplace(date: new, state: "in", with: new, state: "in"))
+    }
+
+    func testSupplementRequiresTheExactGameAndAFreshObservation() throws {
+        func detail(at date: String, id: String = "99", home: String = "10", league: String = "nfl",
+                    stale: Bool = false) throws -> SportsScoreDetail {
+            let json: [String: Any] = ["schema": 1, "provider": "ESPN", "league": league,
+                "fetchedAt": date, "stale": stale, "event": ["id": id, "league": league, "name": "Game",
+                    "status": ["state": "in"], "home": ["id": home, "name": "Home"],
+                    "away": ["id": "20", "name": "Away"]]]
+            return try JSONDecoder().decode(SportsScoreDetail.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+        let current = try detail(at: "2026-12-15T12:00:30Z")
+        XCTAssertTrue(try detail(at: "2026-12-15T12:01:00Z").canSupplement(current))
+        XCTAssertFalse(try detail(at: "2026-12-15T12:00:00Z").canSupplement(current))
+        XCTAssertFalse(try detail(at: "2026-12-15T12:01:00Z", id: "100").canSupplement(current))
+        XCTAssertFalse(try detail(at: "2026-12-15T12:01:00Z", home: "11").canSupplement(current))
+        XCTAssertFalse(try detail(at: "2026-12-15T12:01:00Z", league: "nba").canSupplement(current))
+        XCTAssertFalse(try detail(at: "2026-12-15T12:01:00Z", stale: true).canSupplement(current))
+    }
+
     func testManageFollowingUsesStableTeamAndLeagueIdentities() throws {
         let first = SportsScoreTeam(id: "1", name: "Wolves", shortName: nil, abbreviation: nil,
                                     logo: nil, color: nil, score: nil, record: nil)

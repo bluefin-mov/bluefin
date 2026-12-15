@@ -89,6 +89,10 @@ struct YouTubePublicButton: View {
             let value = try? await YouTubePublicSelection.parse(url.absoluteString)
             if !Task.isCancelled { selection = value }
         }
+        #elseif os(tvOS)
+        if YouTubeVideoButton.supports(url: url) {
+            YouTubeVideoButton(url: url, title: title, canOpen: canOpen).disabled(!canOpen())
+        }
         #endif
     }
 }
@@ -154,11 +158,13 @@ struct YouTubeVideoButton: View {
             .sheet(isPresented: $presented) {
                 YouTubeVideoSheet(url: url, title: title, publicSelection: publicSelection, canOpen: canOpen)
             }
-            #else
-            if Self.supports(url: url),
-               let destination = ProviderDestination.validated(name: "YouTube", rawURL: url.absoluteString) {
-                ProviderHandoffButton(destination: destination, label: "Open on YouTube",
-                                      canOpen: { canOpen() && Self.supports(url: url) })
+            #elseif os(tvOS)
+            if Self.supports(url: url) {
+                NavigationLink {
+                    YouTubeTVHandoffView(url: url, title: title, canOpen: canOpen)
+                } label: {
+                    Label("Watch in YouTube", systemImage: "play.rectangle")
+                }.disabled(!canOpen())
             } else {
                 Button { unavailable = true } label: {
                     Label("Open on YouTube", systemImage: "arrow.up.forward.app")
@@ -638,3 +644,69 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
     }
 }
 #endif
+
+/// The TV app's video route is a best-effort handoff, not a playback API. Keep
+/// the original HTTPS link for QR and universal-link fallback; an accepted URL
+/// says nothing about playback or the viewer's YouTube account.
+enum YouTubeTVRoute {
+    static func applicationURL(for url: URL) -> URL? {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "https", parts.user == nil, parts.password == nil,
+              parts.port == nil, parts.fragment == nil,
+              ["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"].contains(parts.host ?? "") else { return nil }
+        if YouTubeVideoButton.supports(url: url) {
+            guard (parts.queryItems ?? []).allSatisfy({
+                ["v", "t", "start", "list", "index", "si", "feature"].contains($0.name)
+            }) else { return nil }
+            let id: String?
+            if parts.host == "youtu.be" { id = parts.path.split(separator: "/").first.map(String.init) }
+            else if parts.path == "/watch" { id = parts.queryItems?.first { $0.name == "v" }?.value }
+            else { id = parts.path.split(separator: "/").last.map(String.init) }
+            return id.flatMap { URL(string: "youtube://watch/" + $0) }
+        }
+        // Public channel/playlist pages also have a usable exact-link QR handoff.
+        if parts.path.range(of: "^/channel/UC[A-Za-z0-9_-]{22}$", options: .regularExpression) != nil,
+           parts.query == nil { return URL(string: "youtube://") }
+        if parts.path == "/playlist", let query = parts.queryItems, query.count == 1,
+           query[0].name == "list", let id = query[0].value, (1...128).contains(id.utf8.count),
+           id.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+               (48...57).contains($0) || $0 == 45 || $0 == 95 }) { return URL(string: "youtube://") }
+        let accountPaths = ["/", "/feed/subscriptions", "/feed/you", "/feed/history", "/paid_memberships"]
+        if accountPaths.contains(parts.path), parts.query == nil { return URL(string: "youtube://") }
+        if parts.path == "/results", let query = parts.queryItems, query.count == 1,
+           query[0].name == "search_query", let value = query[0].value,
+           YouTubeSearchResults.validSearch(value) { return URL(string: "youtube://") }
+        return nil
+    }
+}
+
+@MainActor final class YouTubeTVLaunchModel: ObservableObject {
+    enum Phase: Equatable { case idle, opening, opened, unavailable }
+    typealias Opener = @MainActor (URL, Bool) async -> Bool
+    @Published private(set) var phase: Phase = .idle
+    private let opener: Opener
+    private var generation = UUID()
+    init(opener: Opener? = nil) {
+        self.opener = opener ?? { url, universal in
+            await withCheckedContinuation { continuation in
+                UIApplication.shared.open(url, options: universal ? [.universalLinksOnly: true] : [:]) {
+                    continuation.resume(returning: $0)
+                }
+            }
+        }
+    }
+    func open(_ url: URL, canOpen: @MainActor () -> Bool = { true }) async {
+        guard phase != .opening, canOpen(), let app = YouTubeTVRoute.applicationURL(for: url) else { return }
+        let owner = UUID(); generation = owner; phase = .opening
+        // Never discard a query or a channel by trying the bare app URL
+        // before the official universal link has had a chance to handle it.
+        let exactFirst = app.absoluteString == "youtube://" && url.path != "/"
+        let opened = await opener(exactFirst ? url : app, exactFirst)
+        guard generation == owner, !Task.isCancelled, canOpen() else { return }
+        if opened { phase = .opened; return }
+        let linked = await opener(exactFirst ? app : url, !exactFirst)
+        guard generation == owner, !Task.isCancelled, canOpen() else { return }
+        phase = linked ? .opened : .unavailable
+    }
+    func cancel() { generation = UUID(); phase = .idle }
+}

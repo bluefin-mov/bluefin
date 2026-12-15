@@ -6,6 +6,81 @@ import XCTest
 #endif
 
 @MainActor final class UnifiedSearchTests: XCTestCase {
+    func testBroadShowSearchKeepsTheRealParentAndCollapsesOnlyItsLinkedChildren() throws {
+        let series = MediaItem(Id: "show", Name: "Harbor Lights", Type: "Series")
+        var first = MediaItem(Id: "one", Name: "Pilot", Type: "Episode")
+        first.SeriesId = series.Id; first.SeriesName = series.title
+        let second = MediaItem(Id: "two", Name: "The Storm", Type: "Episode", SeriesName: series.title, SeriesId: series.Id)
+        let unrelated = MediaItem(Id: "other", Name: "Elsewhere", Type: "Episode", SeriesName: series.title, SeriesId: "different-show")
+        let hits = [first, second, series, unrelated].map(CatalogHit.library)
+        let rows = CatalogWork.grouped(hits, query: "harbor lights", sort: .relevance)
+        XCTAssertEqual(rows.map(\.id), ["library:show", "library:other"])
+        XCTAssertEqual(Set(rows[0].matchedChildren.map(\.id)), ["library:one", "library:two"])
+        XCTAssertEqual(rows[0].hits.map(\.id), ["library:show"])
+        XCTAssertEqual(CatalogWork.grouped(hits, query: "harbor lights", sort: .titleAscending).count, 4)
+        XCTAssertEqual(CatalogWork.grouped([.library(first)], query: "harbor lights", sort: .relevance).map(\.id), ["library:one"])
+    }
+
+    func testSpecificEpisodeNameAndNumberQueriesKeepExactDestinationsAndTheParent() {
+        let show = MediaItem(Id: "show", Name: "Harbor Lights", Type: "Series")
+        var episode = MediaItem(Id: "episode", Name: "The Storm", Type: "Episode", SeriesName: show.title, SeriesId: show.Id)
+        episode.ParentIndexNumber = 2; episode.IndexNumber = 3
+        var other = MediaItem(Id: "other", Name: "Another Day", Type: "Episode", SeriesName: show.title, SeriesId: show.Id)
+        other.ParentIndexNumber = 2; other.IndexNumber = 4
+        for query in ["The Storm", "Harbor Lights The Storm", "Harbor Lights S02E03", "Harbor Lights season 2 episode 3", "episode 3"] {
+            let rows = CatalogWork.grouped([.library(show), .library(other), .library(episode)], query: query, sort: .relevance)
+            XCTAssertEqual(rows.first?.id, "library:episode", query)
+            XCTAssertTrue(rows.contains { $0.id == "library:show" }, query)
+            XCTAssertFalse(rows.first?.matchedChildren.contains { $0.id == "library:show" } == true)
+        }
+        let direct = MediaItem(Id: "direct", Name: "Harbor Lights", Type: "Episode", SeriesName: show.title, SeriesId: show.Id)
+        XCTAssertEqual(CatalogWork.grouped([.library(show), .library(direct)], query: "Harbor Lights", sort: .relevance).count, 2)
+    }
+
+    func testSpecificSeasonKeepsTheActualSeasonAndItsMatchedEpisodes() {
+        let show = MediaItem(Id: "show", Name: "Harbor Lights", Type: "Series")
+        var season = MediaItem(Id: "season", Name: "Season 2", Type: "Season", SeriesName: show.title, SeriesId: show.Id)
+        season.IndexNumber = 2
+        let episode = MediaItem(Id: "episode", Name: "The Storm", Type: "Episode", SeriesName: show.title,
+                                SeriesId: show.Id, SeasonId: season.Id, ParentIndexNumber: 2, IndexNumber: 3)
+        for query in ["Harbor Lights S02", "Harbor Lights season 2"] {
+            let rows = CatalogWork.grouped([.library(show), .library(season), .library(episode)], query: query, sort: .relevance)
+            XCTAssertEqual(rows.first?.id, "library:season")
+            XCTAssertEqual(rows.first?.matchedChildren.map(\.id), ["library:episode"])
+            XCTAssertEqual(rows.count, 2)
+        }
+    }
+
+    func testBroadArtistSearchCollapsesLinkedAlbumsAndSongsButKeepsNamedSongs() throws {
+        let artist = MediaItem(Id: "artist", Name: "Aster", Type: "MusicArtist")
+        var album = MediaItem(Id: "album", Name: "Nightfall", Type: "MusicAlbum")
+        album.ArtistItems = [.init(Id: artist.Id, Name: artist.title)]; album.AlbumArtist = artist.title
+        var song = MediaItem(Id: "song", Name: "Beacon", Type: "Audio")
+        song.Album = album.title; song.AlbumId = album.Id; song.Artists = [artist.title]; song.ArtistItems = album.ArtistItems
+        let hits = [song, album, artist].map(CatalogHit.library)
+        let broad = CatalogWork.grouped(hits, query: "aster", sort: .relevance)
+        XCTAssertEqual(broad.map(\.id), ["library:artist"])
+        XCTAssertEqual(Set(broad[0].matchedChildren.map(\.id)), ["library:song", "library:album"])
+        for query in ["Beacon", "Aster Beacon"] {
+            XCTAssertEqual(CatalogWork.grouped(hits, query: query, sort: .relevance).first?.id, "library:song")
+        }
+        XCTAssertEqual(CatalogWork.grouped(hits, query: "Nightfall", sort: .relevance).first?.id, "library:album")
+        let noParent = CatalogWork.grouped([.library(song)], query: "aster", sort: .relevance)
+        XCTAssertEqual(noParent.map(\.id), ["library:song"])
+        // Display names alone cannot prove that two artists are the same entity.
+        song.ArtistItems = nil; song.AlbumId = nil
+        XCTAssertEqual(CatalogWork.grouped([.library(song), .library(artist)], query: "aster", sort: .relevance).count, 2)
+    }
+
+    func testLibrarySearchRankingDeduplicatesUUIDSpellingsAndPrefersDirectNames() {
+        let id = UUID(uuidString: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")!
+        let artist = MediaItem(Id: id.uuidString, Name: "Aster", Type: "MusicArtist")
+        let duplicate = MediaItem(Id: id.uuidString.replacingOccurrences(of: "-", with: "").lowercased(), Name: "Aster", Type: "MusicArtist")
+        let song = MediaItem(Id: "song", Name: "Beacon", Type: "Audio", Artists: ["Aster"])
+        XCTAssertEqual(LibrarySearchRelevance("aster").ranked([song, artist, duplicate]).map(\.Id), [artist.Id, song.Id])
+        XCTAssertEqual(LibrarySearchRelevance("beacon").ranked([artist, song]).first?.Id, song.Id)
+    }
+
     func testOwnedResultComesBeforeAnExactExternalMatch() {
         let owned = CatalogHit.library(.init(Id: "local", Name: "Stella and Sam", Type: "Series"))
         let remote = CatalogHit.discovery(.init(id: "catalog", title: "Stella", overview: "", year: "2005",

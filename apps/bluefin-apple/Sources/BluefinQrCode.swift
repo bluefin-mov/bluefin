@@ -48,7 +48,9 @@ struct BluefinQrCode: View {
     var body: some View {
         VStack(spacing: 12) {
             Group {
-                if let image = currentImage {
+                if text?.hasPrefix("bluefin://connect/") == true {
+                    BluefinVectorArtwork(qr: currentImage?.vector)
+                } else if let image = currentImage {
                     artwork(image)
                 } else {
                     BluefinVectorArtwork()
@@ -60,7 +62,8 @@ struct BluefinQrCode: View {
                 .contentShape(Rectangle())
                 #if !os(tvOS)
                 .onTapGesture {
-                    if text == nil, !preparingCode, !showCodeDisabled { showCode?() }
+                    if currentImage != nil { enlarged = true }
+                    else if text == nil, !preparingCode, !showCodeDisabled { showCode?() }
                 }
                 #endif
             if let connectionCode, BluefinShortCode.normalized(connectionCode) != nil {
@@ -167,6 +170,10 @@ struct BluefinQrCode: View {
             }.padding(.horizontal, 20).padding(.top, 16)
             if let image = currentImage {
                 artwork(image).frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let connectionCode, BluefinShortCode.normalized(connectionCode) != nil {
+                    Text(connectionCode).font(.title.monospaced().bold())
+                        .accessibilityIdentifier("bluefinManualCode")
+                }
             } else {
                 imageStatus.frame(maxWidth: .infinity, maxHeight: .infinity)
             }

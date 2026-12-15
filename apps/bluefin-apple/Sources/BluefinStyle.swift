@@ -96,8 +96,8 @@ enum BluefinGrain {
         var field = [Double](repeating: 0, count: side * side)
         var seed: UInt32 = 0xd31f7a6b
         let accent = color == BluefinStyle.periwinkle
-        let octaves = accent ? [(1, 1.14), (4, 5.3), (8, 5.7), (32, 1.3)]
-                              : [(1, 0.52), (4, 0.98), (16, 1.05), (64, 1.51)]
+        let octaves = accent ? [(1, 0.96), (4, 1.32), (8, 0.74), (32, 0.32)]
+                              : [(1, 0.52), (4, 0.66), (16, 0.55), (64, 0.35)]
         for (size, amplitude) in octaves {
             let n = side / size
             let values = (0..<(n*n)).map { _ -> Double in

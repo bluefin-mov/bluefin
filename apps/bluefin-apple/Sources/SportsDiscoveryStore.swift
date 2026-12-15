@@ -39,6 +39,15 @@ import SwiftUI
     var isStale: Bool { ordered.contains(where: \.isStale) || failure != nil || detailFailure != nil }
     var visiblePageCount: Int { pages.count }
     var canAutoContinue: Bool { canNext && emptyPageRun < 5 }
+    var displaysDetails: Bool {
+        guard let details, let response,
+              let current = response.contest, let incoming = details.contest,
+              !details.isStale || response.isStale else { return false }
+        return current.id == incoming.id
+            && SportsObservation.canReplace(date: response.fetchedAt, state: current.status.state,
+                with: details.fetchedAt, state: incoming.status.state)
+    }
+    var displayed: SportsDiscoveryResponse? { displaysDetails ? details : response }
 
     func invalidate() {
         generation = UUID(); detailGeneration = UUID()

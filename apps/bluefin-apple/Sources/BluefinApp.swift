@@ -2403,7 +2403,7 @@ struct LibraryTabs: View {
 
     @ViewBuilder private func categoryContent(_ category: BluefinCategory) -> some View {
         if let section = category.section {
-            MediaDestinationView(section: section, query: "")
+            MediaDestinationView(section: section, query: "").id(section)
         } else if category == .home && store.shouldShowPublicHome {
             FreeMediaBrowseView(title: category.title, scope: .all)
         } else if category == .sports {
@@ -3252,14 +3252,10 @@ struct LibrariesView: View {
     }
     @ViewBuilder private func choices(_ heading: String, labels: [String], byTag: Bool) -> some View {
         if !labels.isEmpty {
-            Text(heading).font(.title2.bold())
-            LazyVGrid(columns: columns, spacing: 18) {
+            CatalogRibbon(title: heading) {
                 ForEach(labels, id: \.self) { label in
                     let filters = byTag ? UnifiedSearchFilters(tag: label) : UnifiedSearchFilters(genre: label)
-                    NavigationLink(destination: ItemGrid(title: label, parent: nil, selection: filters)) {
-                        Text(label).font(.headline).lineLimit(2).frame(maxWidth: .infinity, minHeight: 62)
-                            .padding(.horizontal, 12).background(BluefinStyle.brand.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
-                    }.bluefinMediaCardStyle()
+                    CatalogDestinationTile(name: label, entity: nil, filters: filters)
                 }
             }
         }
@@ -3267,34 +3263,12 @@ struct LibrariesView: View {
     @ViewBuilder private func facetRow(_ title: String, options: [UnifiedSearchFacetOption], kind: String) -> some View {
         let visible = options.filter { matches($0.name) }
         if !visible.isEmpty {
-            Text(title).font(.title2.bold())
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 24) {
-                    ForEach(visible) { option in
-                        let item = MediaItem(Id: option.id, Name: option.name, Type: kind)
-                        let filters = kind == "BoxSet" ? UnifiedSearchFilters(collectionID: option.id) : UnifiedSearchFilters(studioID: option.id)
-                        NavigationLink(destination: ItemGrid(title: option.name, parent: nil, selection: filters)) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Artwork(item: item, contentMode: .fit, showsFallbackSymbol: false)
-                                    .background {
-                                        VStack { Image(systemName: kind == "BoxSet" ? "square.stack" : "film")
-                                            Text(option.name).lineLimit(2).font(.headline) }
-                                    }
-                                    .aspectRatio(16/9, contentMode: .fit)
-                                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                                Text(option.name).lineLimit(1).font(.headline)
-                            }
-                            #if os(tvOS)
-                            .frame(width: 345)
-                            #else
-                            .frame(width: 185)
-                            #endif
-                        }.bluefinMediaCardStyle()
-                    }
-                }.padding(12)
-                #if os(tvOS)
-                .focusSection()
-                #endif
+            CatalogRibbon(title: title) {
+                ForEach(visible) { option in
+                    let item = MediaItem(Id: option.id, Name: option.name, Type: kind)
+                    let filters = kind == "BoxSet" ? UnifiedSearchFilters(collectionID: option.id) : UnifiedSearchFilters(studioID: option.id)
+                    CatalogDestinationTile(name: option.name, entity: item, filters: filters)
+                }
             }
         }
     }
@@ -3751,6 +3725,7 @@ struct SettingsView: View {
     #if os(tvOS)
     @AppStorage(TVNavigationLayout.storageKey) private var televisionLayout = TVNavigationLayout.topBar
     @AppStorage(TopShelfSnapshot.preference) private var showTopShelf = true
+    @AppStorage(TopShelfSnapshot.previewPreference) private var libraryClips = false
     #endif
     @EnvironmentObject private var store: LibraryStore
     var body: some View {
@@ -3807,6 +3782,11 @@ struct SettingsView: View {
                     if TopShelfSnapshot.directory != nil {
                         Button { showTopShelf.toggle() } label: {
                             tile("Apple TV Home Screen", showTopShelf ? "Library previews on" : "Library previews off", "tv")
+                        }
+                        if showTopShelf {
+                            Button { libraryClips.toggle() } label: {
+                                tile("Video previews", libraryClips ? "Trailers and short library clips" : "Local trailers only", "film")
+                            }
                         }
                     }
                     NavigationLink(destination: preferences.bluefinBackNavigation()) {

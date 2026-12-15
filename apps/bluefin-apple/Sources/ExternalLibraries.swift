@@ -204,6 +204,17 @@ struct YouTubeSearchResults: Decodable, Sendable {
         }
     }
     let items: [Video]
+    var next: String? = nil
+    var nextCursor: String? {
+        guard let next, (1...256).contains(next.utf8.count), next.utf8.allSatisfy({
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) ||
+            $0 == 45 || $0 == 95 || $0 == 61
+        }) else { return nil }
+        return next
+    }
+    static func validSearch(_ term: String) -> Bool {
+        (2...160).contains(term.count) && !term.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
 
     static func webSearch(_ term: String) -> String {
         var parts = URLComponents(string: "https://www.youtube.com/results")!

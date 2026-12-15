@@ -135,6 +135,7 @@ pub struct Request {
     pub cursor: Option<String>,
     pub query: Option<String>,
     pub archive_shelf: Option<String>,
+    pub archive_topic: Option<String>,
     pub parent_item_id: Option<String>,
     pub item_id: Option<String>,
     pub action: String,
@@ -154,6 +155,7 @@ impl Request {
                     | "cursor"
                     | "query"
                     | "archiveShelf"
+                    | "archiveTopic"
                     | "parentItemId"
                     | "itemId"
                     | "action"
@@ -187,6 +189,7 @@ impl Request {
                 "cursor",
                 "query",
                 "archiveShelf",
+                "archiveTopic",
                 "parentItemId",
                 "itemId",
                 "action",
@@ -203,6 +206,7 @@ impl Request {
                 cursor: None,
                 query: None,
                 archive_shelf: None,
+                archive_topic: None,
                 parent_item_id: None,
                 item_id: None,
                 action: "play".into(),
@@ -235,6 +239,14 @@ impl Request {
                 || !matches!(shelf, "books" | "audiobooks"))
         {
             return Err("Choose a supported Archive shelf");
+        }
+        let archive_topic = optional_string(input, "archiveTopic", 32)?;
+        if let Some(topic) = archive_topic.as_deref()
+            && (archive_shelf.is_none()
+                || topic.trim().is_empty()
+                || !topic.bytes().all(|b| b.is_ascii_alphabetic() || b == b' '))
+        {
+            return Err("Choose an Archive topic on a book or audiobook shelf");
         }
         let action = optional_string(input, "action", 20)?.unwrap_or_else(|| "play".into());
         if !matches!(action.as_str(), "play" | "download" | "read") {
@@ -288,6 +300,7 @@ impl Request {
             cursor,
             query,
             archive_shelf,
+            archive_topic,
             parent_item_id,
             item_id,
             action,

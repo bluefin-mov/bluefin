@@ -1066,10 +1066,19 @@ pub fn call(v: &Value) -> Result<Value> {
         if !(2..=160).contains(&query.chars().count()) || query.chars().any(char::is_control) {
             return Err(err("Enter a YouTube search of 2 to 160 characters."));
         }
-        return api.get(
-            &["Bluefin", "YouTube", "Search"],
-            vec![("q", query.to_owned())],
-        );
+        let mut parameters = vec![("q", query.to_owned())];
+        if v.get("cursor").is_some() {
+            let cursor = text(v, "cursor")?;
+            if cursor.len() > 256
+                || !cursor
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-=".contains(&b))
+            {
+                return Err(err("Invalid YouTube search cursor."));
+            }
+            parameters.push(("cursor", cursor.to_owned()));
+        }
+        return api.get(&["Bluefin", "YouTube", "Search"], parameters);
     }
     if op == "youtubePrepare" {
         return youtube::prepare(&api);

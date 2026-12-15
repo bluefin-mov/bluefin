@@ -171,7 +171,7 @@ struct MeshConnectionsView: View {
                     .font(.largeTitle.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 HStack(alignment: .top, spacing: 56) {
-                    inviteControl.frame(maxWidth: 480, maxHeight: .infinity, alignment: .top)
+                    inviteControl.frame(maxWidth: 610, maxHeight: .infinity, alignment: .top)
                         .focusSection()
                     connectActions.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .focusSection()
@@ -423,7 +423,13 @@ struct MeshConnectionsView: View {
         }
     }
 
-    private var artworkWidth: CGFloat { 460 }
+    private var artworkWidth: CGFloat {
+        #if os(tvOS)
+        return 608
+        #else
+        return 460
+        #endif
+    }
 
     private var visibleInvitation: MeshIssuedInvite? { invitation ?? deviceLinks.invitation }
 

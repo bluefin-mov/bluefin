@@ -77,7 +77,7 @@ import XCTest
         XCTAssertTrue(channel.waitForExistence(timeout: 14))
         capture(app, "Guide")
         for _ in 0..<2 { remote.press(.down) }
-        for _ in 0..<6 where !channel.hasFocus {
+        for _ in 0..<20 where !channel.hasFocus {
             if app.debugDescription.split(separator: "\n").contains(where: { $0.contains("Focused") && $0.contains("guide-channel-") }) {
                 remote.press(.up)
             } else { remote.press(.left) }
@@ -88,9 +88,21 @@ import XCTest
         XCTAssertTrue(app.buttons["guideToggleFavorite"].waitForExistence(timeout: 4), focus())
         capture(app, "GuideActions")
         remote.press(.menu)
-        for _ in 0..<7 where initial == app.staticTexts["guideDate"].value as? String { remote.press(.right) }
+        for _ in 0..<20 where initial == app.staticTexts["guideDate"].value as? String {
+            remote.press(.right)
+        }
         capture(app, "GuideLater")
         XCTAssertNotEqual(initial, app.staticTexts["guideDate"].value as? String, focus())
+        let later = app.staticTexts["guideDate"].value as? String
+        for _ in 0..<20 where later == app.staticTexts["guideDate"].value as? String {
+            remote.press(.right)
+        }
+        XCTAssertNotEqual(later, app.staticTexts["guideDate"].value as? String, focus())
+        for _ in 0..<20 where later != app.staticTexts["guideDate"].value as? String {
+            remote.press(.left)
+        }
+        XCTAssertEqual(later, app.staticTexts["guideDate"].value as? String, focus())
+        capture(app, "GuideBack")
     }
 
     func testSportsReorderWithRemote() {
@@ -141,7 +153,15 @@ import XCTest
             app.launchEnvironment["BLUEFIN_CATEGORY_FIXTURE"] = String(id)
             app.launch()
             XCTAssertTrue(app.buttons["top-0"].waitForExistence(timeout: 12))
-            _ = app.buttons.element(boundBy: 13).waitForExistence(timeout: 9)
+            if id == 11 || id == 12 {
+                XCTAssertTrue(app.buttons["editionTopic"].waitForExistence(timeout: 8))
+                XCTAssertTrue(app.buttons["editionSort"].exists)
+                _ = app.staticTexts["Featured"].waitForExistence(timeout: 14)
+                XCTAssertFalse(app.staticTexts["News & conversation"].exists)
+            } else if id == 13 {
+                let video = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "youtubeVideo-")).firstMatch
+                _ = video.waitForExistence(timeout: 15)
+            } else { _ = app.buttons.element(boundBy: 13).waitForExistence(timeout: 9) }
             capture(app, title)
             app.terminate()
         }

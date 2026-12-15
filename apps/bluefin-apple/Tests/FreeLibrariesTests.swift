@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 #if os(tvOS)
 @testable import BluefinTV
 #else
@@ -6,6 +7,13 @@ import XCTest
 #endif
 
 @MainActor final class FreeLibrariesTests: XCTestCase {
+    func testArchiveCreditKeepsPublisherAndTitleSeparate() {
+        let book = FreeLibraryItem.byline(title: "Heart of Darkness by Joseph Conrad", creator: "Standard eBooks")
+        XCTAssertEqual(book.title, "Heart of Darkness")
+        XCTAssertEqual(book.author, "Joseph Conrad")
+        XCTAssertEqual(FreeLibraryItem.byline(title: "Stand by Me", creator: "A Writer").title, "Stand by Me")
+    }
+
     func testPublicProgressReloadIdentityClearAndSeekBackwards() throws {
         let (name, defaults) = try preferences()
         defer { defaults.removePersistentDomain(forName: name) }
@@ -433,6 +441,54 @@ final class SectionRoutingTests: XCTestCase {
     }
     #endif
 
+    func testAmbiguousSpokenWordLibrariesNeverLeakIntoBooks() {
+        let spoken = MediaItem(Id: "p", Name: "My Podcasts", CollectionType: "books")
+        let narrated = MediaItem(Id: "a", Name: "Audio Books", CollectionType: "books")
+        let printed = MediaItem(Id: "b", Name: "My Books", CollectionType: "books")
+        XCTAssertTrue(MediaSection.podcasts.linked(spoken))
+        XCTAssertFalse(MediaSection.books.linked(spoken))
+        XCTAssertTrue(MediaSection.audiobooks.linked(narrated))
+        XCTAssertFalse(MediaSection.books.linked(narrated))
+        XCTAssertTrue(MediaSection.books.linked(printed))
+        XCTAssertFalse(MediaSection.books.accepts(.init(Id: "a", Type: "Audio")))
+        XCTAssertFalse(MediaSection.books.accepts(.init(Id: "e", Type: "Episode")))
+        XCTAssertTrue(MediaSection.books.accepts(.init(Id: "b", Type: "Book")))
+    }
+
+    func testRelatedTitlesGroupBothMoviesAndSeriesAndPreserveSubgroups() throws {
+        let works = ["Star Wars", "LEGO Star Wars Holiday", "LEGO Star Wars Adventures", "Star Warship"].enumerated().map { i, title in
+            CatalogWork(hits: [.library(.init(Id: "\(i)", Name: title, Type: i == 2 ? "Series" : "Movie"))], ids: [:])
+        }
+        let family = try XCTUnwrap(CatalogFamily.matching("Star Wars", works: works, collections: []))
+        XCTAssertEqual(family.works.map(\.first.title), Array(works.prefix(3)).map(\.first.title))
+        XCTAssertEqual(family.children, ["lego star wars"])
+        XCTAssertNil(CatalogFamily.matching("War", works: works, collections: []))
+        XCTAssertNil(CatalogFamily.matching("Star Warship", works: works, collections: []))
+        XCTAssertNotNil(CatalogFamily.matching("Alien", works: [], collections: [.init(id: "abc", name: "Alien Collection")]))
+    }
+
+    #if os(tvOS)
+    func testTopShelfProducesPlayableBoundedVideoFromLocalAsset() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.mp4")
+        let file = root.appendingPathComponent("preview.mp4")
+        try await NativePlaybackFixtures.makeVideo(source, width: 320, height: 180, seconds: 4)
+        try await TVTopShelfSync.exportPreview(asset: AVURLAsset(url: source), file: file)
+        let size = try XCTUnwrap(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        XCTAssertGreaterThan(size, 0)
+        XCTAssertLessThanOrEqual(size, TopShelfSnapshot.maximumVideoSize)
+        let result = AVURLAsset(url: file)
+        let tracks = try await result.loadTracks(withMediaType: .video)
+        let dimension = try await XCTUnwrap(tracks.first).load(.naturalSize)
+        let length = try await result.load(.duration)
+        XCTAssertEqual(dimension.width / dimension.height, 16 / 9, accuracy: 0.06)
+        XCTAssertGreaterThan(length.seconds, 1.8)
+        XCTAssertLessThanOrEqual(length.seconds, 4.1)
+    }
+    #endif
+
     func testLegacyOrderKeepsPinsAndAppendsAllNewSectionsOnce() {
         let tabs = BluefinTabLayout(savedOrder: "6,2,5,4,1,0,4,99,-1")
         #if os(tvOS)
@@ -469,6 +525,422 @@ final class ChannelEntryTests: XCTestCase {
         XCTAssertEqual(cards.first?.url?.host, "www.youtube.com")
         XCTAssertTrue(ChannelEntries.parse(Data(("<!DOCTYPE feed>" + xml).utf8)).isEmpty)
         XCTAssertTrue(ChannelEntries.parse(Data(repeating: 0, count: 1_048_577)).isEmpty)
+    }
+}
+#endif
+
+final class YouTubeDiscoveryTests: XCTestCase {
+    func testGuestSearchUsesPublicFeedsWithoutAnAccount() {
+        let id = "UCLA_DiR1FfKNvjuUpBHmylQ"
+        let other = "UCHnyfMqiRRG1u-2MsSQLbXA"
+        let items: [YouTubeSearchResults.Video] = [
+            .init(id: "abcdefghijk", title: "Moon landing", channel: "NASA"),
+            .init(id: "98765432101", title: "Orbit", channel: "NASA"),
+            .init(id: "invalid", title: "Moon landing", channel: "NASA")
+        ]
+        let feeds = [id: items, other: [items[0]]]
+        XCTAssertEqual(YouTubeGuestCatalog.results("Nasa moon", feeds: feeds).map(\.id), ["abcdefghijk"])
+        XCTAssertEqual(YouTubeGuestCatalog.results("NASA", feeds: feeds).count, 2)
+        XCTAssertEqual(YouTubeGuestCatalog.results("Science", feeds: feeds).count, 2)
+        XCTAssertTrue(YouTubeGuestCatalog.results("Music", feeds: feeds).isEmpty)
+        XCTAssertEqual(YouTubeGuestCatalog.channels([id, id, "../bad", other]), [id, other])
+    }
+    func testCatalogStartingPointsAndAccountPagesStayOnYouTube() {
+        XCTAssertGreaterThanOrEqual(YouTubeDiscoveryTopic.all.count, 12)
+        let ids = Set(YouTubeDiscoveryTopic.all.flatMap(\.channels))
+        XCTAssertGreaterThan(ids.count, 4)
+        for id in ids {
+            XCTAssertNotNil(id.range(of: "^UC[A-Za-z0-9_-]{22}$", options: .regularExpression))
+        }
+        for topic in YouTubeDiscoveryTopic.all {
+            let parts = URLComponents(url: topic.url, resolvingAgainstBaseURL: false)!
+            XCTAssertEqual(parts.host, "www.youtube.com")
+            XCTAssertEqual(parts.path, "/results")
+            XCTAssertEqual(parts.queryItems?.first?.value, topic.search)
+        }
+        XCTAssertEqual(YouTubeAccountPage.subscriptions.url.path, "/feed/subscriptions")
+        XCTAssertEqual(YouTubeAccountPage.library.url.path, "/feed/you")
+        XCTAssertEqual(YouTubeAccountPage.account.url.path, "/paid_memberships")
+        XCTAssertTrue(YouTubeAccountPage.allCases.allSatisfy { $0.url.scheme == "https" && $0.url.host == "www.youtube.com" })
+    }
+    func testSearchPreservesTermsAndRejectsInvalidProviderCursors() throws {
+        let term = "C++ & space 🪐"
+        let url = URL(string: YouTubeSearchResults.webSearch(term))!
+        XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value, term)
+        XCTAssertTrue(YouTubeSearchResults.validSearch(term))
+        XCTAssertFalse(YouTubeSearchResults.validSearch("x"))
+        XCTAssertFalse(YouTubeSearchResults.validSearch("a\nb"))
+        for cursor in ["", "https://example.org/?token=secret", String(repeating: "x", count: 257)] {
+            let data = try JSONSerialization.data(withJSONObject: ["items": [], "next": cursor])
+            XCTAssertNil(try JSONDecoder().decode(YouTubeSearchResults.self, from: data).nextCursor)
+        }
+        let data = Data(#"{"items":[],"next":"PAGE_2-="}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(YouTubeSearchResults.self, from: data).nextCursor, "PAGE_2-=")
+    }
+    func testTVRoutesKeepProviderIdentityAndRejectCredentialLinks() {
+        for input in ["https://www.youtube.com/watch?v=abcdefghijk", "https://youtu.be/abcdefghijk?t=60",
+                      "https://www.youtube.com/shorts/abcdefghijk/"] {
+            XCTAssertEqual(YouTubeTVRoute.applicationURL(for: URL(string: input)!)?.absoluteString,
+                           "youtube://watch/abcdefghijk")
+        }
+        for input in ["https://www.youtube.com.evil.test/watch?v=abcdefghijk", "https://user:secret@www.youtube.com/",
+                      "https://www.youtube.com/?access_token=secret", "https://www.youtube.com/results?search_query=hello&token=secret",
+                      "https://www.youtube.com/watch?v=abcdefghijk&v=lmnopqrstuv", "http://www.youtube.com/"] {
+            XCTAssertNil(YouTubeTVRoute.applicationURL(for: URL(string: input)!), input)
+        }
+        XCTAssertNotNil(YouTubeTVRoute.applicationURL(for: YouTubeAccountPage.subscriptions.url))
+    }
+}
+
+@MainActor final class YouTubeSearchPagingTests: XCTestCase {
+    private func response(_ id: String, next: String? = nil) -> YouTubeSearchResults {
+        .init(items: [.init(id: id, title: "A video", channel: "Publisher")], next: next)
+    }
+    func testNativeSearchUsesProviderCursorsAndCanReturnToPreviousPage() async {
+        let model = YouTubeSearchModel()
+        var requests: [String?] = []
+        await model.start(term: "space") { _, cursor in
+            requests.append(cursor)
+            return cursor == nil ? self.response("abcdefghijk", next: "PAGE2") : self.response("lmnopqrstuv")
+        }
+        XCTAssertEqual(model.items.map(\.id), ["abcdefghijk"])
+        await model.nextPage()
+        XCTAssertEqual(model.items.map(\.id), ["lmnopqrstuv"])
+        XCTAssertEqual(model.page, 1)
+        XCTAssertTrue(model.hasPrevious)
+        await model.previousPage()
+        XCTAssertEqual(model.items.map(\.id), ["abcdefghijk"])
+        XCTAssertEqual(requests, [nil, "PAGE2", nil])
+    }
+    func testSearchCannotPublishAnEarlierQueryAfterItIsReset() async {
+        let model = YouTubeSearchModel()
+        var resume: CheckedContinuation<YouTubeSearchResults, Never>?
+        let request = Task {
+            await model.start(term: "old query") { _, _ in
+                await withCheckedContinuation { resume = $0 }
+            }
+        }
+        while resume == nil { await Task.yield() }
+        model.reset()
+        resume?.resume(returning: response("abcdefghijk"))
+        await request.value
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertFalse(model.loaded)
+        XCTAssertFalse(model.busy)
+    }
+    func testRepeatedSearchCursorCannotLoopThroughTheSamePage() async {
+        let model = YouTubeSearchModel()
+        await model.start(term: "space") { _, cursor in
+            self.response(cursor == nil ? "abcdefghijk" : "lmnopqrstuv", next: "PAGE2")
+        }
+        await model.nextPage()
+        XCTAssertFalse(model.hasNext)
+    }
+}
+
+@MainActor final class YouTubeTVLaunchTests: XCTestCase {
+    func testTVLaunchFallsBackToOriginalOfficialLink() async {
+        var attempts: [(URL, Bool)] = []
+        let model = YouTubeTVLaunchModel { url, universal in
+            attempts.append((url, universal)); return false
+        }
+        let url = URL(string: "https://www.youtube.com/watch?v=abcdefghijk")!
+        await model.open(url)
+        XCTAssertEqual(attempts.map { $0.0.absoluteString }, ["youtube://watch/abcdefghijk", url.absoluteString])
+        XCTAssertEqual(attempts.map { $0.1 }, [false, true])
+        XCTAssertEqual(model.phase, .unavailable)
+    }
+    func testSearchHandoffKeepsTheExactQueryBeforeOpeningTheApp() async {
+        let term = "C++ in space"
+        let expected = URL(string: YouTubeSearchResults.webSearch(term))!
+        var attempts = [URL]()
+        let model = YouTubeTVLaunchModel { url, universal in
+            attempts.append(url); return universal
+        }
+        await model.open(expected)
+        XCTAssertEqual(attempts, [expected])
+    }
+    func testTVLaunchOnlyRecordsAnOpenedApp() async {
+        var count = 0
+        let model = YouTubeTVLaunchModel { _, _ in count += 1; return true }
+        await model.open(YouTubeAccountPage.home.url)
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(model.phase, .opened)
+    }
+    func testRevokedSourceCannotOpenYouTube() async {
+        var count = 0
+        let model = YouTubeTVLaunchModel { _, _ in count += 1; return true }
+        await model.open(YouTubeAccountPage.home.url, canOpen: { false })
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(model.phase, .idle)
+    }
+    func testCancelledTVLaunchCannotAdvanceToFallback() async {
+        var resume: CheckedContinuation<Bool, Never>?
+        var count = 0
+        let model = YouTubeTVLaunchModel { _, _ in
+            count += 1
+            return await withCheckedContinuation { resume = $0 }
+        }
+        let task = Task { await model.open(YouTubeAccountPage.home.url) }
+        while resume == nil { await Task.yield() }
+        model.cancel()
+        resume?.resume(returning: false)
+        await task.value
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(model.phase, .idle)
+    }
+}
+
+#if os(iOS)
+@MainActor final class YouTubeOAuthTests: XCTestCase {
+    private let channel = "UCsooa4yRKGN_zEE8iknghZA"
+    private var configuration: YouTubeOAuthConfiguration {
+        YouTubeOAuthConfiguration.validated(clientID: "123456-test.apps.googleusercontent.com",
+            schemes: ["com.googleusercontent.apps.123456-test"])!
+    }
+    private final class Vault {
+        var token: YouTubeGoogleToken?
+        var failSave = false
+        var storage: YouTubeAccountStorage {
+            .init(load: { self.token }, save: {
+                if self.failSave { throw YouTubeAccountFailure.keychain }
+                self.token = $0
+            }, remove: { self.token = nil })
+        }
+    }
+    private func token(expired: Bool = false, write: Bool = false) -> YouTubeGoogleToken {
+        .init(clientID: configuration.clientID, accessToken: "fixture-access", refreshToken: "fixture-refresh",
+              expiresAt: Date().addingTimeInterval(expired ? -1 : 3600),
+              scopes: write ? [YouTubeAuthorizationAttempt.readScope, YouTubeAuthorizationAttempt.writeScope] : [YouTubeAuthorizationAttempt.readScope])
+    }
+    private func response(_ request: URLRequest, _ object: Any, status: Int = 200) throws -> (Data, HTTPURLResponse) {
+        (status == 204 ? Data() : try JSONSerialization.data(withJSONObject: object),
+         HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+    private func subscription(_ id: String) -> [String: Any] {
+        ["id": id, "snippet": ["title": "TED-Ed", "resourceId": ["channelId": channel],
+            "thumbnails": ["default": ["url": "https://yt3.ggpht.com/fixture"]]]]
+    }
+    private func callback(_ attempt: YouTubeAuthorizationAttempt) -> URL {
+        var parts = URLComponents(string: attempt.configuration.redirectURI)!
+        parts.queryItems = [.init(name: "code", value: "fixture-code"), .init(name: "state", value: attempt.state)]
+        return parts.url!
+    }
+    func testOAuthRequiresRegisteredCallbackAndUsesS256() throws {
+        XCTAssertNil(YouTubeOAuthConfiguration.validated(clientID: "$(CLIENT_ID)", schemes: []))
+        XCTAssertNil(YouTubeOAuthConfiguration.validated(clientID: configuration.clientID, schemes: []))
+        let attempt = YouTubeAuthorizationAttempt(configuration: configuration, state: "fixture-state",
+            verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", scopes: [YouTubeAuthorizationAttempt.readScope], expiresAt: Date().addingTimeInterval(60))
+        let query = URLComponents(url: attempt.authorizationURL, resolvingAgainstBaseURL: false)!.queryItems!
+        XCTAssertEqual(query.first { $0.name == "code_challenge" }?.value, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        XCTAssertEqual(query.first { $0.name == "code_challenge_method" }?.value, "S256")
+        XCTAssertEqual(query.first { $0.name == "redirect_uri" }?.value, configuration.redirectURI)
+        XCTAssertEqual(try attempt.code(from: callback(attempt)), "fixture-code")
+        for url in [configuration.redirectURI + "?code=x&state=other",
+                    configuration.redirectURI + "?code=x&state=fixture-state&state=fixture-state",
+                    configuration.callbackScheme + "://evil/oauth2callback?code=x&state=fixture-state",
+                    configuration.redirectURI + "?code=x&state=fixture-state#fragment"] {
+            XCTAssertThrowsError(try attempt.code(from: URL(string: url)!))
+        }
+        XCTAssertThrowsError(try attempt.code(from: callback(attempt), now: Date().addingTimeInterval(120)))
+    }
+    func testNativeOAuthSearchUsesHeaderCredentialsAndOpaquePaging() async throws {
+        let vault = Vault(); vault.token = token()
+        var requests: [URLRequest] = []
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            requests.append(request)
+            return try self.response(request, ["nextPageToken": "PAGE2", "items": [["id": ["videoId": "abcdefghijk"], "snippet": ["title": "A & B", "channelTitle": "Publisher"]]]])
+        })
+        let result = try await model.search(term: "C++ & space", cursor: "PAGE1")
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-access")
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!
+        XCTAssertEqual(query.first { $0.name == "q" }?.value, "C++ & space")
+        XCTAssertEqual(query.first { $0.name == "pageToken" }?.value, "PAGE1")
+        XCTAssertFalse(request.url!.absoluteString.contains("fixture-access"))
+        XCTAssertEqual(result.items.map(\.id), ["abcdefghijk"])
+        XCTAssertEqual(result.nextCursor, "PAGE2")
+    }
+    func testSubscriptionsUseTheAuthenticatedAccountAndProviderIDs() async {
+        let vault = Vault(); vault.token = token()
+        var requests: [URLRequest] = []
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            requests.append(request)
+            if request.url!.path.hasSuffix("/channels") { return try self.response(request, ["items": [["id": self.channel]]]) }
+            let next = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!.contains { $0.name == "pageToken" }
+            return try self.response(request, ["items": [self.subscription(next ? "subscription2" : "subscription1")], "nextPageToken": next ? "" : "PAGE2"])
+        })
+        await model.loadSubscriptions()
+        await model.loadSubscriptions(reset: false)
+        XCTAssertEqual(model.subscriptions.map(\.id), ["subscription1", "subscription2"])
+        XCTAssertEqual(model.subscriptions.first?.thumbnail?.host, "yt3.ggpht.com")
+        XCTAssertNil(model.subscriptionsCursor)
+        for request in requests.filter({ $0.url!.path.hasSuffix("/subscriptions") }) {
+            XCTAssertTrue(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!.contains { $0.name == "mine" && $0.value == "true" })
+        }
+    }
+    func testSubscribedUploadsResolveTheOfficialUploadsPlaylist() async throws {
+        let vault = Vault(); vault.token = token()
+        var urls: [URL] = []
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            urls.append(request.url!)
+            if request.url!.path.hasSuffix("/channels") {
+                return try self.response(request, ["items": [["id": self.channel, "contentDetails": ["relatedPlaylists": ["uploads": "UUsooa4yRKGN_zEE8iknghZA"]]]]])
+            }
+            return try self.response(request, ["items": [["contentDetails": ["videoId": "abcdefghijk"], "snippet": ["title": "New video", "channelTitle": "TED-Ed"]]]])
+        })
+        let result = try await model.uploads(channelID: channel)
+        XCTAssertEqual(result.items.map(\.id), ["abcdefghijk"])
+        XCTAssertTrue(urls.last!.absoluteString.contains("playlistId=UUsooa4yRKGN_zEE8iknghZA"))
+    }
+    func testSubscriptionChangesRequestSeparateWriteConsentAndUseOfficialMethods() async throws {
+        let vault = Vault(); vault.token = token()
+        var consent = 0, writes: [URLRequest] = []
+        var following = false
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            if request.url!.host == "oauth2.googleapis.com" {
+                return try self.response(request, ["token_type": "Bearer", "access_token": "write-access", "expires_in": 3600,
+                    "scope": YouTubeAuthorizationAttempt.readScope + " " + YouTubeAuthorizationAttempt.writeScope])
+            }
+            if request.url!.path.hasSuffix("/channels") { return try self.response(request, ["items": [["id": self.channel]]]) }
+            if request.httpMethod == "POST" { writes.append(request); following = true; return try self.response(request, self.subscription("subscription1")) }
+            if request.httpMethod == "DELETE" { writes.append(request); following = false; return try self.response(request, [:], status: 204) }
+            return try self.response(request, ["items": following ? [self.subscription("subscription1")] : []])
+        }, authorizer: { attempt in
+            consent += 1
+            XCTAssertTrue(attempt.scopes.contains(YouTubeAuthorizationAttempt.writeScope))
+            return self.callback(attempt)
+        })
+        await model.loadSubscriptions()
+        await model.subscribe(channelID: channel)
+        XCTAssertEqual(model.subscriptions.count, 1)
+        let sub = try XCTUnwrap(model.subscriptions.first)
+        await model.unsubscribe(sub)
+        XCTAssertEqual(consent, 1)
+        XCTAssertEqual(writes.map(\.httpMethod), ["POST", "DELETE"])
+        let body = try JSONSerialization.jsonObject(with: XCTUnwrap(writes.first?.httpBody)) as? [String: Any]
+        XCTAssertEqual(((body?["snippet"] as? [String: Any])?["resourceId"] as? [String: Any])?["channelId"] as? String, channel)
+        XCTAssertEqual(vault.token?.refreshToken, "fixture-refresh")
+        XCTAssertTrue(model.subscriptions.isEmpty)
+    }
+    func testDeniedWriteDoesNotRemoveASubscription() async throws {
+        let vault = Vault(); vault.token = token(write: true)
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            if request.httpMethod == "DELETE" { return try self.response(request, ["error": ["errors": [["reason": "insufficientPermissions"]]]], status: 403) }
+            if request.url!.path.hasSuffix("/channels") { return try self.response(request, ["items": [["id": self.channel]]]) }
+            return try self.response(request, ["items": [self.subscription("subscription1")]])
+        })
+        await model.loadSubscriptions()
+        await model.unsubscribe(try XCTUnwrap(model.subscriptions.first))
+        XCTAssertEqual(model.subscriptions.count, 1)
+        XCTAssertNotNil(model.failure)
+    }
+    func testKeychainFailureDoesNotPublishANewConnection() async {
+        let vault = Vault(); vault.failSave = true
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            try self.response(request, ["token_type": "Bearer", "access_token": "fixture-access", "expires_in": 3600])
+        }, authorizer: { self.callback($0) })
+        await model.connect()
+        XCTAssertFalse(model.connected)
+        XCTAssertNil(vault.token)
+        XCTAssertNotNil(model.failure)
+    }
+    func testDisconnectFencesLateAccountResponses() async {
+        let vault = Vault(); vault.token = token()
+        var pending: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var captured: URLRequest?
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            if request.url!.host == "oauth2.googleapis.com" { return try self.response(request, [:]) }
+            captured = request
+            return try await withCheckedThrowingContinuation { pending = $0 }
+        })
+        let load = Task { await model.loadSubscriptions() }
+        while pending == nil { await Task.yield() }
+        await model.disconnect()
+        pending?.resume(returning: try! response(captured!, ["items": [subscription("subscription1")]]))
+        await load.value
+        XCTAssertFalse(model.connected)
+        XCTAssertTrue(model.subscriptions.isEmpty)
+        XCTAssertNil(vault.token)
+    }
+    func testConcurrentRequestsShareOneRefreshAndKeepTokensOutOfURLs() async throws {
+        let vault = Vault(); vault.token = token(expired: true)
+        var refreshes = 0, calls = 0
+        let model = YouTubeAccountModel(configuration: configuration, storage: vault.storage, sender: { request in
+            if request.url!.host == "oauth2.googleapis.com" {
+                refreshes += 1; await Task.yield()
+                XCTAssertFalse(request.url!.absoluteString.contains("fixture-refresh"))
+                return try self.response(request, ["token_type": "Bearer", "access_token": "renewed", "expires_in": 3600])
+            }
+            calls += 1
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer renewed")
+            return try self.response(request, ["items": []])
+        })
+        async let first = model.search(term: "space")
+        async let second = model.search(term: "music")
+        _ = try await (first, second)
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(vault.token?.accessToken, "renewed")
+    }
+}
+#endif
+
+#if os(iOS)
+@MainActor final class YouTubeOAuthIsolationTests: XCTestCase {
+    private let configuration = YouTubeOAuthConfiguration.validated(clientID: "123456-test.apps.googleusercontent.com", schemes: ["com.googleusercontent.apps.123456-test"])!
+    func testDisconnectDuringBrowserConsentCannotSaveLateCredentials() async {
+        var saved: YouTubeGoogleToken?
+        var pending: CheckedContinuation<URL, Error>?
+        var attempt: YouTubeAuthorizationAttempt?
+        var requests = 0
+        let model = YouTubeAccountModel(configuration: configuration,
+            storage: .init(load: { nil }, save: { saved = $0 }, remove: { saved = nil }),
+            sender: { _ in requests += 1; throw YouTubeAccountFailure.unavailable },
+            authorizer: { value in
+                attempt = value
+                return try await withCheckedThrowingContinuation { pending = $0 }
+            })
+        let connect = Task { await model.connect() }
+        while pending == nil { await Task.yield() }
+        await model.disconnect()
+        var callback = URLComponents(string: configuration.redirectURI)!
+        callback.queryItems = [.init(name: "state", value: attempt!.state), .init(name: "code", value: "late-code")]
+        pending?.resume(returning: callback.url!)
+        await connect.value
+        XCTAssertNil(saved)
+        XCTAssertFalse(model.connected)
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(requests, 0)
+    }
+    func testWriteConsentCannotSwitchTheAccountOfASubscriptionMutation() async {
+        let first = "UCsooa4yRKGN_zEE8iknghZA", other = "UCLA_DiR1FfKNvjuUpBHmylQ"
+        var saved = YouTubeGoogleToken(clientID: configuration.clientID, accessToken: "read-access", refreshToken: "read-refresh",
+            expiresAt: Date().addingTimeInterval(3600), scopes: [YouTubeAuthorizationAttempt.readScope])
+        var writes = 0
+        let model = YouTubeAccountModel(configuration: configuration,
+            storage: .init(load: { saved }, save: { saved = $0 }, remove: {}), sender: { request in
+                let value: [String: Any]
+                if request.url!.host == "oauth2.googleapis.com" {
+                    value = ["access_token": "other-account", "token_type": "Bearer", "expires_in": 3600,
+                             "scope": YouTubeAuthorizationAttempt.writeScope]
+                } else if request.url!.path.hasSuffix("/channels") {
+                    value = ["items": [["id": request.value(forHTTPHeaderField: "Authorization") == "Bearer other-account" ? other : first]]]
+                } else {
+                    if request.httpMethod != "GET" { writes += 1 }
+                    value = ["items": []]
+                }
+                return (try JSONSerialization.data(withJSONObject: value), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }, authorizer: { attempt in
+                var url = URLComponents(string: attempt.configuration.redirectURI)!
+                url.queryItems = [.init(name: "state", value: attempt.state), .init(name: "code", value: "write-code")]
+                return url.url!
+            })
+        await model.loadSubscriptions()
+        await model.subscribe(channelID: first)
+        XCTAssertEqual(writes, 0)
+        XCTAssertEqual(saved.accessToken, "read-access")
+        XCTAssertNotNil(model.failure)
     }
 }
 #endif

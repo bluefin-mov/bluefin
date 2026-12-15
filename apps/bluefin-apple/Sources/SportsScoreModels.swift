@@ -261,6 +261,30 @@ struct SportsScoreDetail: Decodable, Sendable {
     let drives: [SportsFootballDrive]?
     var capability: SportsCompetitionCapability? = nil
     var coverage: SportsCoverageEvidence? = nil
+
+    func canSupplement(_ current: SportsScoreDetail) -> Bool {
+        schema == 1 && current.schema == 1 && provider == "ESPN" && current.provider == provider
+            && league == current.league && event.league == league && current.event.league == league
+            && event.id == current.event.id && event.home.id == current.event.home.id
+            && event.away.id == current.event.away.id && !stale
+            && SportsObservation.canReplace(date: current.fetchedAt, state: current.event.status.state,
+                with: fetchedAt, state: event.status.state)
+    }
+}
+
+/// Independent provider caches can arrive out of order. A richer summary may
+/// replace the scoreboard only when its observation is at least as recent.
+enum SportsObservation {
+    static func canReplace(date currentDate: String, state currentState: String?,
+                           with incomingDate: String, state incomingState: String?) -> Bool {
+        guard let current = SportsScoreDate.parse(currentDate),
+              let incoming = SportsScoreDate.parse(incomingDate), incoming >= current else { return false }
+        let phases = ["pre": 0, "in": 1, "post": 2]
+        if let phase = currentState.flatMap({ phases[$0] }) {
+            guard let next = incomingState.flatMap({ phases[$0] }), next >= phase else { return false }
+        }
+        return true
+    }
 }
 
 struct SportsFootballDrive: Decodable, Identifiable, Sendable {

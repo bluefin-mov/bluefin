@@ -166,6 +166,37 @@ async fn public_catalog(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
+/// One bounded, shared refresh for every visitor. Guests filter these uploads
+/// locally. A cold burst or a provider outage cannot fan out per viewer.
+async fn highlights(
+    Query(_): Query<NoQuery>,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, ApiError> {
+    use bluefin_catalog::youtube_feed::{self, Upload};
+    use std::time::{Duration, Instant};
+    use tokio::sync::Mutex;
+    if carries_account_authority(&headers) {
+        return Err(ApiError::BadRequest(
+            "This catalog accepts no account credentials.".into(),
+        ));
+    }
+    static CACHE: Mutex<Option<(Instant, Vec<Upload>)>> = Mutex::const_new(None);
+    let mut cached = tokio::time::timeout(Duration::from_secs(8), CACHE.lock())
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable("Refreshing YouTube uploads.".into()))?;
+    if cached.as_ref().is_none_or(|(at, items)| {
+        at.elapsed() >= Duration::from_secs(if items.is_empty() { 30 } else { 300 })
+    }) {
+        let items = youtube_feed::recent().await;
+        *cached = Some((Instant::now(), items));
+    }
+    let items = cached
+        .as_ref()
+        .map(|(_, items)| items.as_slice())
+        .unwrap_or_default();
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(items)).into_response())
+}
+
 /// Neither endpoint accepts a key or a provider URL from the client.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
     router.route("/Bluefin/YouTube/Search", get(search)).route(
@@ -179,6 +210,7 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 /// public catalog reads before mounting this route.
 pub fn public_router() -> Router<AppState> {
     Router::new()
+        .route("/Bluefin/Public/YouTube/Highlights", get(highlights))
         .route("/Bluefin/Public/YouTube/{kind}/{id}", get(public_prepare))
         .route(
             "/Bluefin/Public/YouTube/Catalog/{kind}/{id}",

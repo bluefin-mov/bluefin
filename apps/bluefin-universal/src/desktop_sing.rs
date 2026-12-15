@@ -23,6 +23,9 @@ pub(super) struct Panel {
     amount: f64,
     follow: bool,
     active: Option<usize>,
+    prepared: bool,
+    vocal: u8,
+    vocal_source: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -30,6 +33,120 @@ struct Line {
     text: String,
     start: Option<f64>,
     cues: Vec<(f64, f64, usize, usize)>,
+    voice: Option<Voice>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Voice {
+    Lead,
+    Partner,
+    Together,
+    Backing,
+}
+
+impl Line {
+    fn singing(&self, position: f64, latest: bool) -> bool {
+        if self.voice.is_none() {
+            return latest;
+        }
+        self.cues
+            .first()
+            .zip(self.cues.last())
+            .is_some_and(|(first, last)| first.0 <= position && position < last.1)
+    }
+}
+
+// Prepared timing describes the complete source, including overlapping duet parts.
+// Reject malformed optional timing and retain the ordinary lyric fallback.
+fn prepared(data: &Value, item: uuid::Uuid, source: &str) -> Option<Vec<Line>> {
+    if data["itemId"].as_str()?.parse::<uuid::Uuid>().ok()? != item
+        || data["mediaSourceId"].as_str()?.parse::<uuid::Uuid>().ok()?
+            != source.parse::<uuid::Uuid>().ok()?
+        || !(data["timingKind"].is_null()
+            || matches!(data["timingKind"].as_str(), Some("word" | "syllable")))
+    {
+        return None;
+    }
+    let duration = data["durationSeconds"].as_f64()?;
+    let timeline = &data["timeline"];
+    let offset = timeline["offsetSeconds"].as_f64()?;
+    let raw = timeline["lines"].as_array()?;
+    if !(0.0..=14400.0).contains(&duration)
+        || duration == 0.0
+        || !offset.is_finite()
+        || offset.abs() > 14400.0
+        || raw.is_empty()
+        || raw.len() > 4096
+    {
+        return None;
+    }
+    let mut ids = std::collections::HashSet::new();
+    let (mut count, mut size, mut previous) = (0, 0, -1.0);
+    let mut lines = Vec::new();
+    for raw in raw {
+        let id = raw["id"].as_str()?;
+        let tokens = raw["tokens"].as_array()?;
+        count += tokens.len();
+        if id.is_empty()
+            || id.len() > 128
+            || !ids.insert(id)
+            || tokens.is_empty()
+            || tokens.len() > 1000
+            || count > 16384
+        {
+            return None;
+        }
+        let voice = match if raw["voice"].is_null() {
+            "lead"
+        } else {
+            raw["voice"].as_str()?
+        } {
+            "lead" => Voice::Lead,
+            "partner" => Voice::Partner,
+            "together" => Voice::Together,
+            "backing" => Voice::Backing,
+            _ => return None,
+        };
+        let mut line = Line {
+            text: String::new(),
+            start: None,
+            cues: Vec::new(),
+            voice: Some(voice),
+        };
+        let mut last = 0.0;
+        for token in tokens {
+            let word = token["text"].as_str()?;
+            let start = token["start"].as_f64()?;
+            let end = token["end"].as_f64()?;
+            size += word.len();
+            if word.is_empty()
+                || word.len() > 4096
+                || line.text.len() + word.len() > 8192
+                || size > 262144
+                || !start.is_finite()
+                || !end.is_finite()
+                || start < last
+                || end <= start
+                || end + offset > duration + 0.05
+            {
+                return None;
+            }
+            if line.start.is_none() {
+                if start < previous {
+                    return None;
+                }
+                previous = start;
+                line.start = Some(start + offset);
+            }
+            let from = line.text.len();
+            line.text.push_str(word);
+            line.cues
+                .push((start + offset, end + offset, from, line.text.len()));
+            last = end;
+        }
+        lines.push(line);
+    }
+    Some(lines)
 }
 
 fn index(text: &str, units: u64) -> Option<usize> {
@@ -92,6 +209,7 @@ fn parse(data: &Value) -> Option<Vec<Line>> {
             text: text.to_owned(),
             start,
             cues,
+            voice: None,
         });
     }
     Some(lines)
@@ -106,6 +224,48 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    fn load(&mut self, ctx: egui::Context, session: &Session, plan: &Plan) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if let Ok(runtime) = crate::public_transport::runtime() {
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some(rx);
+            let session = session.clone();
+            let item = plan.item.id;
+            let source = plan.media_source.clone();
+            self.task = Some(runtime.spawn(async move {
+                let timing = protocol::request(
+                    &session.base,
+                    &session.token,
+                    "GET",
+                    &format!("Bluefin/Karaoke/{}", item.simple()),
+                    &[("mediaSourceId", source.clone())],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|v| prepared(&v, item, &source));
+                let lines = match timing {
+                    Some(lines) => Some(lines),
+                    None => protocol::request(
+                        &session.base,
+                        &session.token,
+                        "GET",
+                        &format!("Audio/{}/Lyrics", item.simple()),
+                        &[],
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| parse(&v)),
+                };
+                let _ = tx.send(lines);
+                ctx.request_repaint();
+            }));
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         if self.owner.is_some() {
             *self = Self::default();
@@ -142,22 +302,14 @@ impl Panel {
             }
             self.owner = Some(owner);
             self.follow = true;
-            if let Ok(runtime) = crate::public_transport::runtime() {
-                let (tx, rx) = mpsc::channel();
-                self.pending = Some(rx);
-                let session = session.clone();
-                let path = format!("Audio/{}/Lyrics", plan.item.id.simple());
-                let ctx = ui.ctx().clone();
-                self.task = Some(runtime.spawn(async move {
-                    let lines =
-                        protocol::request(&session.base, &session.token, "GET", &path, &[], None)
-                            .await
-                            .ok()
-                            .and_then(|v| parse(&v));
-                    let _ = tx.send(lines);
-                    ctx.request_repaint();
-                }));
-            }
+            self.prepared = plan.sing.is_some();
+            self.load(ui.ctx().clone(), session, plan);
+        }
+        if self.prepared != plan.sing.is_some() {
+            self.prepared = plan.sing.is_some();
+            // A newly prepared package can add word timing to a song that previously
+            // had only ordinary lyrics. Keep the displayed lines during the refresh.
+            self.load(ui.ctx().clone(), session, plan);
         }
         let reduce = |amount| {
             service.send(PlaybackCommand::ReduceCenter(
@@ -167,6 +319,9 @@ impl Panel {
         };
         if ui.button("Close Sing").clicked() {
             reduce(0.0);
+            if plan.sing.is_some() {
+                service.send(PlaybackCommand::LeadVocal(plan.play_session.clone(), None));
+            }
             self.clear();
             return;
         }
@@ -184,6 +339,21 @@ impl Panel {
                 }
             }
         });
+        if let Some((level, _)) = &plan.sing {
+            if self.vocal_source != Some(*level) {
+                self.vocal = *level;
+                self.vocal_source = Some(*level);
+            }
+            let response = ui.add(egui::Slider::new(&mut self.vocal, 0..=100).text("Lead vocal %"));
+            if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                service.send(PlaybackCommand::LeadVocal(
+                    plan.play_session.clone(),
+                    Some(self.vocal),
+                ));
+            }
+        } else {
+            self.vocal_source = None;
+        }
         if plan.sing.is_none()
             && let Some(audio) = service.diagnostics()
             && audio.audio_channels == 2
@@ -205,7 +375,9 @@ impl Panel {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.spinner();
-                    return;
+                    if self.lines.is_empty() {
+                        return;
+                    }
                 }
                 result => {
                     self.lines = result.ok().flatten().unwrap_or_default();
@@ -236,11 +408,11 @@ impl Panel {
             .max_height(240.0)
             .show(ui, |ui| {
                 for (i, line) in self.lines.iter().enumerate() {
-                    let current = Some(i) == active;
+                    let current = line.singing(position, Some(i) == active);
                     let mut text = egui::text::LayoutJob::default();
                     let format = egui::TextFormat {
                         font_id: egui::FontId::proportional(21.0),
-                        color: if current {
+                        color: if current || line.start.is_none() {
                             ui.visuals().text_color()
                         } else {
                             ui.visuals().text_color().gamma_multiply(0.7)
@@ -267,18 +439,33 @@ impl Panel {
                         text.append(&line.text, 0.0, format);
                     }
                     let target = line.start.filter(|&start| start >= plan.offset);
+                    if let Some(voice) = &line.voice {
+                        let (title, align) = match voice {
+                            Voice::Lead => ("Voice 1", egui::Align::Min),
+                            Voice::Partner => ("Voice 2", egui::Align::Max),
+                            Voice::Together => ("Together", egui::Align::Center),
+                            Voice::Backing => ("Backing", egui::Align::Min),
+                        };
+                        text.halign = align;
+                        ui.label(egui::RichText::new(title).small().color(if current {
+                            ui.visuals().selection.stroke.color
+                        } else {
+                            ui.visuals().weak_text_color()
+                        }));
+                    }
                     let response =
                         ui.add(egui::Label::new(text).wrap().sense(if target.is_some() {
                             egui::Sense::click()
                         } else {
                             egui::Sense::hover()
                         }));
-                    if current && self.follow && center {
+                    if Some(i) == active && self.follow && center {
                         response.scroll_to_me(Some(egui::Align::Center));
                     }
                     if response.clicked()
                         && let Some(start) = target
                     {
+                        self.follow = true;
                         service.send(PlaybackCommand::Seek(start));
                     }
                 }
@@ -299,5 +486,52 @@ mod tests {
         assert_eq!(lines[0].cues, vec![(1.0, 1.5, 5, 9)]);
         data["Lyrics"][0]["Cues"][0]["Position"] = json!(1);
         assert!(parse(&data).unwrap()[0].cues.is_empty());
+    }
+
+    fn duet() -> Value {
+        json!({"itemId":uuid::Uuid::nil(),"mediaSourceId":uuid::Uuid::nil(),"durationSeconds":3,"timingKind":"syllable",
+            "timeline":{"offsetSeconds":0.1,"lines":[
+                {"id":"one","voice":"lead","tokens":[{"text":"Go 🎵","start":0,"end":1}]},
+                {"id":"two","voice":"partner","tokens":[{"text":"Hello","start":0.5,"end":1.5}]}]}})
+    }
+
+    #[test]
+    fn prepared_duets_overlap_and_end_on_the_source_clock() {
+        let lines = prepared(&duet(), uuid::Uuid::nil(), &uuid::Uuid::nil().to_string()).unwrap();
+        assert_eq!(lines[0].start, Some(0.1));
+        assert_eq!(lines[0].cues, vec![(0.1, 1.1, 0, 7)]);
+        assert_eq!(lines[1].voice, Some(Voice::Partner));
+        assert!(lines[0].singing(0.7, false));
+        assert!(lines[1].singing(0.7, true));
+        assert!(!lines[0].singing(1.1, true));
+        assert!(!lines[1].singing(1.6, true));
+        assert!(!lines[1].singing(0.4, true));
+    }
+
+    #[test]
+    fn prepared_timing_falls_back_for_other_editions_or_invalid_tokens() {
+        let source = uuid::Uuid::nil().to_string();
+        assert!(prepared(&duet(), uuid::Uuid::new_v4(), &source).is_none());
+        assert!(
+            prepared(
+                &duet(),
+                uuid::Uuid::nil(),
+                &uuid::Uuid::new_v4().to_string()
+            )
+            .is_none()
+        );
+        for change in [
+            json!({"text":"Bad","start":1,"end":0.5}),
+            json!({"text":"Bad","start":0,"end":4}),
+        ] {
+            let mut data = duet();
+            data["timeline"]["lines"][0]["tokens"][0] = change;
+            assert!(prepared(&data, uuid::Uuid::nil(), &source).is_none());
+        }
+        let mut data = duet();
+        data["timeline"]["lines"][1]["voice"] = json!("unknown");
+        assert!(prepared(&data, uuid::Uuid::nil(), &source).is_none());
+        data["timingKind"] = json!("none");
+        assert!(prepared(&data, uuid::Uuid::nil(), &source).is_none());
     }
 }

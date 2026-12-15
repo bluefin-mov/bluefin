@@ -85,6 +85,23 @@ final class BluefinTests: XCTestCase {
                 let rendered = try await RustBridge.qrPresentation(for: sample.payload, appearance: appearance)
                 let image = try rendered.vector.scanImage()
                 var candidates = [image, rendered.image]
+                if sample.name == "device" {
+                    // Use the same canvas, pitch and silhouette shown by Bluefin Connect.
+                    for side in [460, 608, 960] {
+                        let format = UIGraphicsImageRendererFormat()
+                        format.scale = 1
+                        let size = CGSize(width: side, height: side)
+                        let fin = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                            BluefinBrandDrawing.draw(in: ctx.cgContext, rect: .init(origin: .zero, size: size),
+                                                     dark: appearance == .dark, qr: rendered.vector)
+                        }
+                        candidates.append(try XCTUnwrap(fin.cgImage))
+                        let shot = XCTAttachment(image: fin)
+                        shot.name = "ConnectFin-\(side)-\(appearance.rawValue)"
+                        shot.lifetime = .keepAlways
+                        add(shot)
+                    }
+                }
                 let originalSource = try XCTUnwrap(CGImageSourceCreateWithData(rendered.png as CFData, nil))
                 candidates.append(try XCTUnwrap(CGImageSourceCreateImageAtIndex(originalSource, 0, nil)))
                 let export = try XCTUnwrap(UIImage(cgImage: image).pngData())

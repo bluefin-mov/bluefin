@@ -25,6 +25,23 @@ struct LiveGuideView: View {
     @State private var loadedChannelScope: String?
     @State private var loadedReload: UUID?
     @State private var horizontalOffset: CGFloat = 0
+    @State private var returningFromRight = false
+    @State private var discovering = false
+    #if os(tvOS)
+    private struct GuideFocus: Hashable {
+        let channel: String
+        let slot: Int
+    }
+    @FocusState private var focus: GuideFocus?
+    @State private var restoreRow: String?
+    @State private var previousGuideFocus: GuideFocus?
+
+    private func step(_ direction: Int, channel: MediaItem) {
+        guard restoreRow == nil else { return }
+        restoreRow = channel.Id
+        moveWindow(direction)
+    }
+    #endif
     @State private var selectedProgram: GuideProgramSelection?
     @State private var selectedChannel: MediaItem?
     @State private var searching = false
@@ -89,6 +106,7 @@ struct LiveGuideView: View {
         }
     }
     private func moveWindow(_ direction: Int) {
+        returningFromRight = direction < 0
         followsNow = false
         windowStart = windowStart.addingTimeInterval(Double(direction * hours) * 3600)
     }
@@ -123,7 +141,7 @@ struct LiveGuideView: View {
     private var failure: String? { pages[anchorOffset]?.failure ?? pages[0]?.failure }
 
     private var nowButton: some View {
-        Button { followsNow = true; windowStart = Self.initialStart(); reload = UUID() } label: {
+        Button { returningFromRight = false; followsNow = true; windowStart = Self.initialStart(); reload = UUID() } label: {
             Label("Now", systemImage: "clock")
         }
         .accessibilityLabel("Now")
@@ -168,6 +186,15 @@ struct LiveGuideView: View {
         #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("liveTVProgrammeGuide")
+        #if os(tvOS)
+        .onChange(of: focus) { next in
+            defer { previousGuideFocus = next }
+            guard let next, next.slot == -2, restoreRow == nil,
+                  previousGuideFocus == GuideFocus(channel: next.channel, slot: -1) else { return }
+            restoreRow = next.channel
+            moveWindow(-1)
+        }
+        #endif
         .task(id: "\(identity)|\(active)") { startWindowIfNeeded() }
         .task(id: active && phase == .active && followsNow) {
             guard active, phase == .active, followsNow else { return }
@@ -203,6 +230,13 @@ struct LiveGuideView: View {
             selectedChannel = nil; selectedProgram = nil; changedFavorites = [:]; favoritePending = []
         }
         .onDisappear { stopRequests() }
+        .sheet(isPresented: $discovering) {
+            BluefinNavigation {
+                GuideDiscovery(channels: pages.keys.sorted().flatMap { pages[$0]?.channels ?? [] },
+                    programs: pages.values.flatMap { $0.programs.values.flatMap { $0 } },
+                    country: $country, configuration: configuration)
+            }
+        }
         .sheet(item: $selectedChannel) { channel in
             BluefinNavigation {
                 VStack(spacing: 24) {
@@ -269,6 +303,16 @@ struct LiveGuideView: View {
         }
     }
 
+    private var discoverButton: some View {
+        Button { discovering = true } label: {
+            #if os(tvOS)
+            Label("Explore", systemImage: "square.grid.2x2")
+            #else
+            Image(systemName: "square.grid.2x2")
+            #endif
+        }.accessibilityLabel("Explore live TV").accessibilityIdentifier("guideExplore")
+    }
+
     @ViewBuilder private var controls: some View {
         #if os(tvOS)
         HStack(spacing: BluefinTVLayout.controlSpacing) {
@@ -281,6 +325,7 @@ struct LiveGuideView: View {
                 .accessibilityValue(windowStart.ISO8601Format())
             Button(favorites ? "All channels" : "Favorites") { favorites.toggle() }
             guideSearch
+            discoverButton
             if store.sports.available {
                 NavigationLink("Sports", destination: NativeSportsGuide(sports: store.sports).bluefinBackNavigation())
             }
@@ -311,6 +356,7 @@ struct LiveGuideView: View {
                           systemImage: "calendar")
                 }.accessibilityIdentifier("guideDay")
                 Spacer(minLength: 8)
+                discoverButton
                 guideSearch
                 Picker("Guide window", selection: $hours) {
                     Text("2 hours").tag(2)
@@ -393,7 +439,19 @@ struct LiveGuideView: View {
                     }
                     .coordinateSpace(name: "bluefin-guide-horizontal")
                     .onPreferenceChange(GuideHorizontalOffset.self) { horizontalOffset = max(0, -$0) }
-                    .onChange(of: windowStart) { _ in timeline.scrollTo("guide-time-origin", anchor: .leading) }
+                    #if !os(tvOS)
+                    .simultaneousGesture(DragGesture(minimumDistance: 28).onEnded { gesture in
+                        let delta = gesture.translation
+                        guard abs(delta.width) > max(46, abs(delta.height) * 1.4) else { return }
+                        let extent = max(0, contentWidth - viewport.size.width)
+                        if delta.width < 0 && horizontalOffset >= extent - 1 { moveWindow(1) }
+                        else if delta.width > 0 && horizontalOffset <= 1 { moveWindow(-1) }
+                    })
+                    #endif
+                    .onChange(of: windowStart) { _ in
+                        timeline.scrollTo("guide-time-origin", anchor: returningFromRight ? .trailing : .leading)
+                        returningFromRight = false
+                    }
                     .onChange(of: hours) { _ in timeline.scrollTo("guide-time-origin", anchor: .leading) }
                     .onChange(of: reload) { _ in timeline.scrollTo("guide-time-origin", anchor: .leading) }
                 }
@@ -458,7 +516,24 @@ struct LiveGuideView: View {
         }
     }
 
-    private func channelLabel(_ channel: MediaItem, width: CGFloat) -> some View {
+    @ViewBuilder private func channelLabel(_ channel: MediaItem, width: CGFloat) -> some View {
+        #if os(tvOS)
+        HStack(spacing: 0) {
+            if !followsNow {
+                Button { step(-1, channel: channel) } label: {
+                    Image(systemName: "chevron.left").font(.caption).frame(width: 34, height: rowHeight - 16)
+                }.guideButtonStyle(inset: 0)
+                .accessibilityLabel("Earlier on " + channel.title)
+                .focused($focus, equals: GuideFocus(channel: channel.Id, slot: -2))
+
+            }
+            stationButton(channel, width: width - (followsNow ? 0 : 34))
+        }
+        #else
+        stationButton(channel, width: width)
+        #endif
+    }
+    private func stationButton(_ channel: MediaItem, width: CGFloat) -> some View {
         Button {
             if heldChannel != channel.Id { selectedChannel = channel }
         } label: {
@@ -497,7 +572,13 @@ struct LiveGuideView: View {
                 if heldChannel == channel.Id { heldChannel = nil }
             }
         })
-        .accessibilityHint("Select for options. Hold to change favorites.")
+        #if os(tvOS)
+        .focused($focus, equals: GuideFocus(channel: channel.Id, slot: -1))
+        .onMoveCommand { direction in
+            if direction == .left && followsNow { step(-1, channel: channel) }
+        }
+        #endif
+        .accessibilityHint("Select for options. Hold to change favorites. Move left for earlier listings.")
         .accessibilityIdentifier("guide-channel-" + channel.Id)
         .accessibilityLabel("\(channel.Number ?? "") \(channel.title)")
     }
@@ -513,18 +594,33 @@ struct LiveGuideView: View {
         let visibleEnd = min(width, visibleStart + visibleWidth)
         let nowPosition = width * timeline.fraction(at: now)
         let elapsedWidth = max(0, min(visibleEnd, nowPosition) - visibleStart)
+        let segments = timeline.segments(programs)
+        let slots = segments.indices.filter { index in
+            width * (timeline.fraction(at: segments[index].end) - timeline.fraction(at: segments[index].start)) >= 12
+        }
         return HStack(spacing: 0) {
-            ForEach(timeline.segments(programs)) { segment in
+            ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
                 let cellWidth = width * (timeline.fraction(at: segment.end) - timeline.fraction(at: segment.start))
                 programCell(segment, channel: channel, width: cellWidth, now: now, loading: loading)
                     #if os(tvOS)
+                    .focused($focus, equals: GuideFocus(channel: channel.Id, slot: index))
                     .onMoveCommand { direction in
-                        if direction == .right && segment.end == timeline.end { moveWindow(1) }
+                        if direction == .right && index == slots.last { step(1, channel: channel) }
                     }
+                    .accessibilityHint(index == slots.last ? "Move right for later listings." : "")
                     #endif
             }
         }
         .frame(width: width, height: rowHeight)
+        #if os(tvOS)
+        .task(id: windowStart) {
+            guard restoreRow == channel.Id, let first = slots.first else { return }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, restoreRow == channel.Id else { return }
+            focus = GuideFocus(channel: channel.Id, slot: first)
+            restoreRow = nil
+        }
+        #endif
         .background(alignment: .leading) {
             // Paint behind programme labels, only across the visible elapsed interval.
             Image(uiImage: BluefinGrain.accent).resizable(resizingMode: .tile)
@@ -728,6 +824,109 @@ struct LiveGuideView: View {
                     ? "The program schedule couldn’t refresh."
                     : "Channels couldn’t load from this connection."
             }
+        }
+    }
+}
+
+private struct GuideDiscovery: View {
+    let channels: [MediaItem]
+    let programs: [LiveProgram]
+    @Binding var country: String
+    let configuration: PublicLiveDirectoryConfiguration
+    @StateObject private var catalog = GuidePublicStore()
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var category = "All"
+    @State private var query = ""
+    @State private var order = "On now"
+    private let categories = ["All", "News", "Sports", "Movies", "Music", "Documentary",
+                              "Entertainment", "Education", "Kids", "Lifestyle", "Culture", "Travel"]
+    private var term: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    private var directoryQuery: String { term.isEmpty && category != "All" ? category : term }
+    private func lineup(_ now: Date) -> [(station: MediaItem, title: String?)] {
+        var seen = Set<String>()
+        let byChannel = Dictionary(grouping: programs, by: { MediaItem.identityKey($0.ChannelId ?? "") })
+        var result: [(station: MediaItem, title: String?)] = []
+        for station in channels + catalog.channels.map(\.item) {
+            let source = catalog.byID[station.Id]
+            let schedule = source == nil ? (byChannel[MediaItem.identityKey(station.Id)] ?? []) : catalog.programs(station.Id)
+            let airing = schedule.first { ($0.start ?? .distantFuture) <= now && now < ($0.end ?? .distantPast) }
+            let current = airing?.title ?? station.CurrentProgram?.title
+            let fields = [station.title, current ?? "", source?.country ?? "", source?.categories?.joined(separator: " ") ?? ""]
+            guard (term.isEmpty || fields.contains(where: { $0.localizedStandardContains(term) })),
+                  (category == "All" || fields.contains(where: { $0.localizedStandardContains(category) })),
+                  seen.insert(station.title.lowercased()).inserted else { continue }
+            result.append((station, current))
+        }
+        return result.sorted { a, b in
+            if order == "On now", (a.title == nil) != (b.title == nil) { return a.title != nil }
+            return a.station.title.localizedStandardCompare(b.station.title) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Text("Explore live TV").font(.title2.bold())
+                    Spacer()
+                    Button("Done") { dismiss() }.bluefinActionStyle()
+                }
+                #if os(tvOS)
+                TVSearchField(prompt: "Channel, show or region", text: $query)
+                #else
+                TextField("Channel, show or region", text: $query).textFieldStyle(.roundedBorder)
+                #endif
+                HStack {
+                    CatalogChoice(title: "Category", symbol: "rectangle.grid.2x2", selection: $category,
+                                  options: categories, name: { $0 })
+                    CatalogChoice(title: "Order", symbol: "arrow.up.arrow.down", selection: $order,
+                                  options: ["On now", "Channel A–Z"], name: { $0 })
+                }
+                if configuration.enabled && configuration.freeTVEnabled {
+                    PublicCountrySelectionLink(title: "Public channels", unselectedTitle: "Choose region", country: $country)
+                        .bluefinActionStyle()
+                }
+                TimelineView(.periodic(from: .now, by: 60)) { clock in
+                    let results = lineup(clock.date)
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(results, id: \.station.Id) { entry in
+                            Button {
+                                dismiss()
+                                Task { await store.play(entry.station) }
+                            } label: {
+                                HStack(spacing: 16) {
+                                    Group {
+                                        if let source = catalog.byID[entry.station.Id] { PublicStationArt(channel: source) }
+                                        else { Artwork(item: entry.station, thumbnailWidth: 180, contentMode: .fit) }
+                                    }.frame(width: 78, height: 52)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(entry.title ?? entry.station.title).font(.headline).lineLimit(2)
+                                        if entry.title != nil { Text(entry.station.title).font(.caption) }
+                                    }
+                                    Spacer()
+                                    Image(systemName: "play.fill")
+                                }
+                            }
+                            .bluefinActionStyle()
+                            .task(id: entry.station.Id + String(catalog.revision)) { await catalog.appeared(entry.station.Id) }
+                        }
+                        if results.isEmpty && !catalog.loading { Text("No matching stations here.") }
+                    }
+                }
+                if catalog.loading { ProgressView() }
+                else if catalog.hasNext {
+                    Button("More channels") { Task { await catalog.nextPage() } }.bluefinActionStyle()
+                }
+                if let failure = catalog.failure { Text(failure) }
+            }.padding(24)
+        }
+        .bluefinScreenSurface()
+        .task(id: "\(configuration)|\(directoryQuery)") {
+            do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+            await catalog.load(configuration, query: directoryQuery, favorites: nil)
         }
     }
 }

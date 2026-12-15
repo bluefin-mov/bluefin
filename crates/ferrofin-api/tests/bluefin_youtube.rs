@@ -282,7 +282,16 @@ async fn youtube_public_route_keeps_network_policy_without_resolving_account_cre
             None,
             StatusCode::SERVICE_UNAVAILABLE,
         ),
-        ("127.0.0.1:3000", Some("203.0.113.7"), None, StatusCode::OK),
+        // As with public catalog reads, configuring forwarding retains the
+        // default loopback proxies. A remote client remains remote.
+        (
+            "127.0.0.1:3000",
+            Some("203.0.113.7"),
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("127.0.0.1:3000", None, None, StatusCode::OK),
+        ("10.4.0.9:3000", Some("127.0.0.1"), None, StatusCode::OK),
         (
             "127.0.0.1:3000",
             None,
@@ -319,4 +328,40 @@ async fn youtube_public_route_keeps_network_policy_without_resolving_account_cre
     // The same fixture still observes ordinary account middleware, proving the
     // zero above is a route property rather than a disconnected test double.
     assert_account_middleware_observed(app, &calls).await;
+}
+
+#[tokio::test]
+async fn guest_uploads_reject_credentials_queries_and_arbitrary_targets() {
+    let (base, task) = serve(create_router(fake_state())).await;
+    let client = reqwest::Client::new();
+    let path = format!("{base}/Bluefin/Public/YouTube/Highlights");
+    for response in [
+        client
+            .get(&path)
+            .header("cookie", "user=private")
+            .send()
+            .await
+            .unwrap(),
+        client
+            .get(&path)
+            .header("authorization", "not-an-account")
+            .send()
+            .await
+            .unwrap(),
+        client
+            .get(&path)
+            .query(&[("url", "https://example.org")])
+            .send()
+            .await
+            .unwrap(),
+        client
+            .get(&path)
+            .query(&[("q", "private search")])
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    task.abort();
 }
