@@ -1,6 +1,8 @@
 //! Bluefin TV playback capabilities over the existing authenticated planner and
 //! stream handlers. Register once per router, before the normal IP/auth layers.
 //! Each lease retains a private source-bound state/router and job ownership.
+mod sing;
+
 use crate::{
     auth::{auth_request_context, user_authorization},
     ip_access::ResolvedClientAddress,
@@ -31,6 +33,10 @@ use uuid::Uuid;
 /// Returning a marker beside ordinary state is invalid.
 #[async_trait]
 pub trait LocalSourcePins: Send + Sync + 'static {
+    /// Use only the encoder selected by the running media runtime.
+    fn audio_encoder(&self) -> Option<String> {
+        None
+    }
     /// Compare/open, authorize and rebind every source consumer to the guard.
     async fn pin(
         &self,
@@ -101,6 +107,7 @@ impl Drop for PlaybackJobs {
 }
 /// Private credentials, state, router and job ownership never enter a DTO.
 struct PlaybackContext {
+    mix: Option<sing::Mix>,
     authorization: HeaderValue,
     viewer: Uuid,
     device: String,
@@ -568,8 +575,25 @@ impl PlaybackBackend for Backend {
         let root_uri = format!("{root_uri}&deviceid={job_device}");
         let device = auth.device_id.clone().unwrap();
         let viewer = auth.user_id();
+        let mix = if let Some(level) = request.playback.lead_vocal {
+            Some(
+                sing::Mix::admit(
+                    self,
+                    transport,
+                    viewer,
+                    item,
+                    &source_id,
+                    level,
+                    request.playback.start_ticks,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         Ok(Admission {
             session: PlaybackContext {
+                mix,
                 authorization,
                 viewer,
                 device: device.clone(),
@@ -613,6 +637,9 @@ impl PlaybackBackend for Backend {
             .require_operations(session.operations)
             .await?;
         let auth = self.reauthorize_identity(session, transport).await?;
+        if let Some(mix) = &session.mix {
+            mix.authorize(&self.state).await?;
+        }
         session
             .playback
             .local_source(&auth, transport, session.item, Some(&session.source))
@@ -637,6 +664,9 @@ impl PlaybackBackend for Backend {
             return Err(StatusCode::UNAUTHORIZED);
         }
         self.reauthorize(session, transport).await?;
+        if let Some(mix) = &session.mix {
+            return mix.serve(transport, method);
+        }
         let request = session
             .playback
             .request(transport, auth, method, uri, Body::empty())?;
@@ -1244,6 +1274,7 @@ mod permission_router_tests {
             let auth = self.0.identity(&authorization, t).await?;
             Ok(Admission {
                 session: PlaybackContext {
+                    mix: None,
                     authorization,
                     viewer: auth.user_id(),
                     device: "fixture-device".into(),

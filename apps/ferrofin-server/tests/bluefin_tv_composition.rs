@@ -490,6 +490,116 @@ async fn production_scoped_direct_head_and_ranges_keep_opened_bytes_after_replac
 }
 
 #[tokio::test]
+async fn sing_audio_uses_supplied_stems_and_expires_with_the_lease() {
+    let f = fixture().await;
+    let item = uuid::Uuid::parse_str(&f.item).unwrap();
+    let root = std::path::PathBuf::from(
+        f.wired
+            .state
+            .config
+            .application_paths()
+            .internal_metadata_path(),
+    )
+    .join("bluefin-karaoke")
+    .join(item.to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let source = f.temp.path().join("music/Original.wav");
+    fn hash(input: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        Sha256::digest(input)
+            .iter()
+            .fold(String::with_capacity(64), |mut text, byte| {
+                write!(text, "{byte:02x}").unwrap();
+                text
+            })
+    }
+    let original = hash(&std::fs::read(&source).unwrap());
+    let stem = root.join("accompaniment.wav");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-i"])
+            .arg(source)
+            .args(["-bitexact", "-c:a", "pcm_s16le"])
+            .arg(&stem)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let audio = std::fs::read(stem).unwrap();
+    let descriptor = json!({"sha256": hash(&audio),"bytes":audio.len()});
+    let manifest = json!({"itemId":item,"sourceSha256":original,"durationSeconds":18.,
+        "rightsReference":"Original synthetic fixture","timingKind":"none",
+        "accompaniment":descriptor,"leadVocal":descriptor});
+    std::fs::write(root.join("lead-vocal.wav"), audio).unwrap();
+    std::fs::write(
+        root.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let (status, package) = call(
+        &f.app,
+        "GET",
+        &format!("/Bluefin/Karaoke/{item}"),
+        &f.token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{package}");
+    let body = json!({"version":1,"itemId":f.item,"playback":{"kind":"audio","maxBitrate":320000,
+        "leadVocal":0,"startTicks":150_000_000}});
+    let (status, lease) = call(
+        &f.app,
+        "POST",
+        "/Bluefin/TV/v1/leases",
+        &f.token,
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{lease}");
+    let path = lease["mediaUrl"].as_str().unwrap();
+    let get = || request("GET", path, &f.token, Value::Null);
+    let response = f.app.clone().oneshot(get()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/mpeg");
+    let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    // 3 seconds at 128 kbit/s with MP3 encoder padding.
+    assert!((47_000..51_000).contains(&bytes.len()));
+    let mut partial = get();
+    partial
+        .headers_mut()
+        .insert(header::RANGE, "bytes=500-799".parse().unwrap());
+    let response = f.app.clone().oneshot(partial).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        to_bytes(response.into_body(), 300).await.unwrap(),
+        bytes.slice(500..800)
+    );
+    let (status, _) = call(
+        &f.app,
+        "DELETE",
+        lease["releaseUrl"].as_str().unwrap(),
+        &f.token,
+        Value::Null,
+    )
+    .await;
+    assert!(status.is_success());
+    assert!(
+        !f.app
+            .clone()
+            .oneshot(get())
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    std::fs::write(root.join("lead-vocal.wav"), b"corrupt").unwrap();
+    let (status, _) = call(&f.app, "POST", "/Bluefin/TV/v1/leases", &f.token, body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn authenticated_audio_lease_runs_actual_progressive_encoder_and_releases() {
     let f = fixture().await;
     let (status, info) = call(

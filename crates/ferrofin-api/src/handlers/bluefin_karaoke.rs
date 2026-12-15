@@ -142,7 +142,7 @@ async fn current_status(
     }
     Ok(status)
 }
-async fn admitted(
+pub(super) async fn admitted(
     state: AppState,
     session: Session,
     item: Uuid,
