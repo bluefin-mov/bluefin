@@ -70,6 +70,26 @@ pub(super) fn enrich_for_competition(
     let event = &detail.event;
     detail.capability = competition_capability(&event.league);
     detail.coverage = coverage;
+    if matches!(sport, "basketball" | "hockey" | "soccer") {
+        let rows =
+            if sport == "soccer" && raw["keyEvents"].as_array().is_some_and(|v| !v.is_empty()) {
+                &raw["keyEvents"]
+            } else {
+                &raw["plays"]
+            };
+        let locations: alloc::collections::BTreeMap<_, _> = rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .take(2048)
+            .filter_map(|play| Some((play["id"].as_str()?, play_location(sport, play)?)))
+            .collect();
+        for play in &mut detail.event.plays {
+            play.location = locations.get(play.id.as_str()).copied();
+        }
+    }
+    let event = &detail.event;
     let state = game_state(raw, event, sport);
     if let Some(progression) = detail.progression.as_mut() {
         progression.state = Some(state);
@@ -264,6 +284,7 @@ fn provider_plays(raw: &Value, event: &Event, sport: &str) -> Vec<Play> {
             let text =
                 bounded(&value["text"], 2048).or_else(|| bounded(&value["type"]["text"], 2048))?;
             Some(Play {
+                location: None,
                 id: id.into(),
                 text,
                 period: value["period"]["number"]
@@ -320,4 +341,54 @@ fn baseball_metrics(raw: &Value, event: &Event) -> Vec<EventStat> {
         })
     })
     .collect()
+}
+
+/// Coordinates identify a recorded action, not continuous player positions.
+/// ESPN basketball shots are relative to a single basket. Hockey is rink-centred.
+fn play_location(sport: &str, play: &Value) -> Option<[u16; 2]> {
+    let point = &play["coordinate"];
+    let (x, y) = match sport {
+        "basketball" if play["shootingPlay"] == true => {
+            let x = point["x"].as_f64()?;
+            let y = point["y"].as_f64()?;
+            if y < 0.0 || (x == 25.0 && y == 0.0) {
+                return None;
+            }
+            ((y + 5.25) / 94.0, x / 50.0)
+        }
+        "hockey" if play["shootingPlay"] == true || play["scoringPlay"] == true => (
+            (point["x"].as_f64()? + 100.0) / 200.0,
+            (42.5 - point["y"].as_f64()?) / 85.0,
+        ),
+        "soccer" => (
+            play["fieldPositionX"].as_f64()? / 100.0,
+            play["fieldPositionY"].as_f64()? / 100.0,
+        ),
+        _ => return None,
+    };
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) || (x == 0.0 && y == 0.0) {
+        return None;
+    }
+    Some([(x * 1000.0).round() as u16, (y * 1000.0).round() as u16])
+}
+
+#[test]
+fn play_locations_reject_sentinels_missing_and_unrelated_data() {
+    use serde_json::json;
+    let shot = json!({"shootingPlay":true,"coordinate":{"x":10,"y":20}});
+    assert_eq!(play_location("basketball", &shot), Some([269, 200]));
+    assert_eq!(play_location("hockey", &shot), Some([550, 265]));
+    assert_eq!(
+        play_location("soccer", &json!({"fieldPositionX":60,"fieldPositionY":25})),
+        Some([600, 250])
+    );
+    assert!(
+        play_location(
+            "hockey",
+            &json!({"shootingPlay":true,"coordinate":{"x":-214748340,"y":15}})
+        )
+        .is_none()
+    );
+    assert!(play_location("basketball", &json!({"coordinate":{"x":5,"y":5}})).is_none());
+    assert!(play_location("football", &shot).is_none());
 }

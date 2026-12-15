@@ -152,10 +152,11 @@ function create(options={}){
   if(value?.schema!==1||value.sourceId!==sourceId||!Array.isArray(value.items)||value.items.length>50||value.items.some(item=>item.sourceId!==sourceId)||
    value.nextCursor!=null&&(typeof value.nextCursor!=='string'||value.nextCursor.length>4096))throw Error('Invalid public library page.');
  }
- async function browse(sourceId,{cursor,query='',parentItemId,signal}={}){
+ async function browse(sourceId,{cursor,query='',parentItemId,archiveShelf,signal}={}){
   if(!sourceEnabled(sourceId))throw Error('Enable this library and choose an eligible region first.');
   const fields={};if(cursor)fields.cursor=cursor;if(query)fields.query=query;if(parentItemId&&!external.has(sourceId))fields.parentItemId=parentItemId;
-  const key=JSON.stringify([sourceId,query,parentItemId||'',cursor||'']);
+  if(sourceId==='internet-archive'&&['books','audiobooks'].includes(archiveShelf)&&!parentItemId)fields.archiveShelf=archiveShelf;
+  const key=JSON.stringify([sourceId,query,parentItemId||'',cursor||'',archiveShelf||'']);
   return task('browse:'+key,async(signal,stamp)=>{
    const value=await call(request('freeLibraryBrowse',sourceId,fields),signal,stamp);current(stamp,signal);validatePage(value,sourceId);
    const result={...value,items:value.items.map(item=>allowedItem(item)?item:null)};
@@ -445,7 +446,7 @@ function createDirectory(options={}){
   }finally{clearTimeout(timer);parentSignal?.removeEventListener('abort',abort);if(pending.get(identity)===controller)pending.delete(identity);}
  }
  async function guide(ids,signal){
-  if(!ids.length || ids.length>40 || options.enabled?.()===false || ids.some(id=>!/^public-live-(?:ebs(?:plus)?|iptv-[a-f0-9]{24})$/.test(id)))throw Error('Invalid guide channels.');
+  if(!ids.length || ids.length>40 || options.enabled?.()===false || ids.some(id=>!/^public-live-(?:ebs(?:plus)?|rp-(?:aac|rock|mellow|global)|iptv-[a-f0-9]{24})$/.test(id)))throw Error('Invalid guide channels.');
   return read('publicLiveGuide',{channelIds:ids},signal);
  }
  return Object.freeze({snapshot,cancel,guide,

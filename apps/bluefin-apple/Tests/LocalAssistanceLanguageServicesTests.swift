@@ -39,8 +39,12 @@ import XCTest
         await driver.waitForPermission()
         driver.available = false
         driver.completePermission(true)
-        await Task.yield()
-        await Task.yield()
+        // Resuming the permission continuation only schedules the main actor.
+        // Give it a bounded chance to finish even under simulator load.
+        for _ in 0..<200 {
+            if !model.busy { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertEqual(driver.starts, 0)
         XCTAssertFalse(model.busy)
     }

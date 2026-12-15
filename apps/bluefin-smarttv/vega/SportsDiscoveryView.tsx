@@ -211,7 +211,7 @@ export function SportsDiscoveryView({client, palette, backAction, onOpenSource, 
       onPress={onPress} style={{paddingHorizontal:16, paddingVertical:12, margin:5, minHeight:48,
         borderWidth:isFocused ? 3 : 2, borderRadius:10, borderColor:isFocused ? palette.accent : palette.line,
         backgroundColor:isFocused || options.checked ? palette.accent : palette.panel}}>
-      <Text style={{fontSize:20, color:isFocused || options.checked ? '#061727' : palette.text}}>{label}</Text>
+      <Text style={{fontSize:20, color:isFocused || options.checked ? '#071828' : palette.text}}>{label}</Text>
     </Pressable>;
   }
 
@@ -321,7 +321,7 @@ export function SportsDiscoveryView({client, palette, backAction, onOpenSource, 
         .map(([field, title]) => title + ' ' + bases[field]))}</Text>}
       {bases && baseNames.some(([field]) => bases[field] != null) && <View style={{flexDirection:'row'}}>
         {baseNames.map(([field, title]) => bases[field] == null ? null : <Text key={field}
-          style={{color:bases[field] ? '#061727' : palette.text, padding:8, margin:5, borderWidth:1, borderColor:palette.line,
+          style={{color:bases[field] ? '#071828' : palette.text, padding:8, margin:5, borderWidth:1, borderColor:palette.line,
             backgroundColor:bases[field] ? palette.accent : palette.panel}}>
           {title} base · {bases[field] ? 'Occupied' : 'Empty'}
         </Text>)}

@@ -1,7 +1,7 @@
 use super::*;
 const NOW: u64 = 1_795_000_000;
 fn raw(name: &str) -> Value {
-    serde_json::from_str(match name {
+    let mut raw: Value = serde_json::from_str(match name {
         "sports" => include_str!("fixtures/sports-index.json"),
         "soccer" => include_str!("fixtures/soccer-directory.json"),
         "metadata" => include_str!("fixtures/laliga-metadata.json"),
@@ -20,7 +20,18 @@ fn raw(name: &str) -> Value {
         "soccer-summary" => include_str!("fixtures/laliga-summary.json"),
         _ => panic!("unknown primary fixture"),
     })
-    .unwrap()
+    .unwrap();
+    // The minimized summary snapshots omit header.league. Restore it from
+    // the recorded endpoint so tests exercise the real identity checks.
+    let league = match name {
+        "football-summary" => ("college-football", "College Football"),
+        "basketball-summary" => ("womens-college-basketball", "Women's College Basketball"),
+        "soccer-summary" => ("esp.1", "LALIGA"),
+        _ => return raw,
+    };
+    raw["header"]["league"] = json!({"slug":league.0,"name":league.1});
+    raw["header"]["competitions"][0]["status"] = json!({"type":{"state":"post","completed":true}});
+    raw
 }
 fn run(input: &Value, raw: &Value) -> Result<Value> {
     complete(input, &serde_json::to_vec(raw).unwrap(), NOW)

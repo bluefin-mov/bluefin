@@ -66,7 +66,7 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
     return <Pressable key={label} accessible accessibilityLabel={label} accessibilityRole={checked===undefined?'button':'checkbox'}
       accessibilityState={checked===undefined?undefined:{checked}} onFocus={()=>setFocused(label)} onPress={fn}
       style={{padding:14,margin:5,borderWidth:2,borderColor:focused===label?palette.text:'transparent',backgroundColor:checked||focused===label?palette.accent:palette.panel,borderRadius:60}}>
-      <Text style={{color:checked||focused===label?'#061727':palette.text,fontWeight:'600',fontSize:television?21:18}}>{label}</Text>
+      <Text style={{color:checked||focused===label?'#071828':palette.text,fontWeight:'600',fontSize:television?21:18}}>{label}</Text>
     </Pressable>;
   }
   function textInput(label:string,value:string,update:(value:string)=>void,maxLength:number,onSubmit?:()=>void){

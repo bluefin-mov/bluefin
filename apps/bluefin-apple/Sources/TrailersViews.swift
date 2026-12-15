@@ -96,7 +96,10 @@ struct TrailersDetailView: View {
                 if busy { ProgressView("Preparing trailer…") }
                 if let failure { Text(failure); Button("Reload trailers") { retry += 1 } }
             }.padding(28)
-        }.navigationTitle("Trailers")
+        }
+        #if !os(tvOS)
+        .navigationTitle("Trailers")
+        #endif
         .task(id: "\(identity)|\(itemID)|\(retry)") { await load() }
         .task(id: "\(identity)|\(playID ?? "")") { if let playID { await play(playID) } }
         .bluefinBackNavigation(onBack)

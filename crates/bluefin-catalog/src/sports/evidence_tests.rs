@@ -140,7 +140,7 @@ fn actual_baseball_counts_grouped_stats_and_unknown_bases_are_preserved() {
         .iter()
         .find(|value| value["name"] == "batting.hits")
         .unwrap();
-    assert_eq!(hits["home"], "9");
+    assert_eq!(hits["home"], "7"); // Team 15, batting.hits in the captured box score.
     assert_eq!(hits["away"], "6");
 }
 #[test]

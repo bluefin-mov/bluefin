@@ -1242,6 +1242,7 @@ mod tests {
         feed.data.event.status.period = Some(2);
         feed.data.event.status.clock = Some("05:04".into());
         let play = bluefin_catalog::sports::Play {
+            location: None,
             id: "12301".into(),
             text: "é".repeat(150) + "\n",
             period: Some(2),
@@ -1320,6 +1321,7 @@ mod tests {
         )
         .unwrap();
         let play = bluefin_catalog::sports::Play {
+            location: None,
             id: "12301".into(),
             text: "Batter walked.".into(),
             period: Some(3),

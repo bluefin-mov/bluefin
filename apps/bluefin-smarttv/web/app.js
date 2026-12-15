@@ -151,7 +151,7 @@
     var version=epoch,account=token;
     accountClient.artwork(item.Id,backdrop).then(function(source){
       if(version!==epoch||account!==token||!source?.uri?.startsWith('data:image/'))return;
-      element.style.backgroundImage='linear-gradient(180deg,transparent,rgba(6,23,39,.92)),url("'+source.uri+'")';
+      element.style.backgroundImage='linear-gradient(180deg,transparent,rgba(7,24,40,.92)),url("'+source.uri+'")';
     }).catch(function(){});
   }
   function home(){
@@ -296,6 +296,7 @@
     cancelCatalog();content.removeAttribute('aria-label');browseHistory=[];viewName=name==='library'?'home':name;page=0;epoch++;searchState=null;content.textContent='';document.getElementById('tracklist').textContent='';
     var version=epoch;message('');
     Array.prototype.forEach.call(document.querySelectorAll('header [data-view]'),function(control){control.setAttribute('aria-current',control.dataset.view===viewName?'page':'false');});
+    if(moreButton&&order)moreButton.setAttribute('aria-current',order.indexOf(viewName)>=4?'page':'false');
     if(viewName==='connect')return connectionScreen();
     if(viewName==='settings'){
       if(token)viewName='account';
@@ -552,6 +553,9 @@
           if(document.hidden)return;
           var at=Date.now(),within=start<=at&&at<finish,past=Math.max(0,Math.min(1,(at-start)/duration))*100;
           grid.style.setProperty('--guide-now-position',past+'%');
+          Array.prototype.forEach.call(scale.children,function(tick,index){
+            if(index<4)tick.style.setProperty('--tick-fill',Math.max(0,Math.min(100,past*4-index*100))+'%');
+          });
           currentTime.hidden=!within;currentTime.style.left=past+'%';currentTime.classList.toggle('at-end',past>80);
           nowLabel.textContent='Now '+time(at);
           clockCells.forEach(function(entry){
@@ -1007,6 +1011,104 @@
   }
   function focusFirst(host){var target=host.querySelector('button,input,select');if(target)target.focus();}
   function move(key){var nodes=Array.prototype.filter.call(document.querySelectorAll('button,input,select,summary,a[href]'),function(node){return !node.disabled&&node.getClientRects().length&&getComputedStyle(node).visibility!=='hidden';});var active=document.activeElement;if(nodes.indexOf(active)<0){var visible=nodes.filter(function(node){var box=node.getBoundingClientRect();return box.bottom>0&&box.top<window.innerHeight&&box.right>0&&box.left<window.innerWidth;});var initial=visible.find(function(node){return node.getAttribute('aria-current')==='page';})||visible[0];if(initial)initial.focus();return;}var rect=active.getBoundingClientRect(),cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;var best=null,score=Infinity;nodes.forEach(function(node){if(node===active)return;var box=node.getBoundingClientRect(),dx=box.left+box.width/2-cx,dy=box.top+box.height/2-cy;var along=key==='ArrowRight'?dx:key==='ArrowLeft'?-dx:key==='ArrowDown'?dy:-dy,across=key==='ArrowLeft'||key==='ArrowRight'?Math.abs(dy):Math.abs(dx);if(along>5&&along+across*3<score){score=along+across*3;best=node;}});if(best){best.focus();best.scrollIntoView({block:'nearest',inline:'nearest'});}}
+  // Only store known destination IDs. Back cancels a pickup, then the edit.
+  var pins=['home','shows','movies','music','sports','guide'],navOrderKey='bluefin.tabOrder.v1';
+  var moreButton=node('navMore'),morePanel=node('navMenu'),tabButtons={},draft=null,picked=null,beforeMove=null;
+  var menuOpen=false;
+  function normalizeOrder(ids){
+    var order=[];
+    (Array.isArray(ids)?ids:[]).concat(pins).forEach(function(id){
+      if(pins.indexOf(id)>=0&&order.indexOf(id)<0)order.push(id);
+    });
+    return order;
+  }
+  var order=normalizeOrder([]);
+  function paintNav(){
+    var container=node('nav');
+    order.forEach(function(id,i){
+      var entry=tabButtons[id];if(!entry)return;
+      entry.hidden=i>=4;container.appendChild(entry);
+    });
+    container.appendChild(moreButton);
+    moreButton.setAttribute('aria-current',order.indexOf(viewName)>=4?'page':'false');
+  }
+  function hideMore(){
+    menuOpen=false;draft=null;picked=null;morePanel.hidden=true;
+    moreButton.setAttribute('aria-expanded','false');moreButton.focus();
+  }
+  function renderMore(focusId){
+    morePanel.textContent='';
+    var card=el('div',undefined,'nav-menu-card');
+    card.appendChild(el('h2',draft?'Edit navigation':'More'));
+    var items=[];
+    function entry(title,id,action){
+      var control=button(title,action);control.dataset.menuId=id;items.push(control);card.appendChild(control);
+      return control;
+    }
+    if(draft){
+      card.appendChild(el('p',picked?'Move with Up or Down. Select to drop. Back to undo.':'Select a section to move it. The first four are pinned.'));
+      draft.forEach(function(id,index){
+        var control=entry((index+1)+'   '+tabButtons[id].textContent.trim()+(index>=4?'   ·   More':''),id,function(){
+          if(!picked)beforeMove=draft.slice();
+          picked=picked?null:id;renderMore(id);
+        });
+        control.setAttribute('aria-pressed',String(picked===id));
+      });
+      entry('Done','done',function(){
+        if(picked)return;
+        order=draft;draft=null;
+        try{localStorage.setItem(navOrderKey,JSON.stringify(order));}
+        catch(_){message('Your changes will last until you close Bluefin.');}
+        paintNav();renderMore('edit');
+      });
+    }else{
+      order.slice(4).concat(['settings','collections','connect']).forEach(function(id){
+        if(tabButtons[id])entry(tabButtons[id].textContent.trim(),id,function(){hideMore();return show(id);});
+      });
+      entry('Edit navigation','edit',function(){draft=order.slice();renderMore(draft[0]);});
+      entry('Close','close',hideMore);
+    }
+    morePanel.appendChild(card);
+    var focus=items.find(function(item){return item.dataset.menuId===focusId;})||items[0];focus.focus();
+    if(focus.scrollIntoView)focus.scrollIntoView({block:'nearest'});
+  }
+  function menuKey(key,event){
+    if(!menuOpen)return false;
+    if(key==='Back'||key==='Escape'||key==='Backspace'){
+      event.preventDefault();
+      if(picked){var undo=picked;draft=beforeMove;picked=null;renderMore(undo);}
+      else if(draft){draft=null;renderMore('edit');}
+      else hideMore();
+    }else if(key==='Enter'){
+      event.preventDefault();if(!event.repeat&&morePanel.contains(document.activeElement))document.activeElement.click();
+    }else if(/^Arrow/.test(key)||key==='Tab'){
+      event.preventDefault();
+      var delta=key==='ArrowUp'||key==='ArrowLeft'||event.shiftKey?-1:1;
+      if(picked){
+        var index=draft.indexOf(picked),to=index+delta;
+        if(to>=0&&to<draft.length){draft.splice(index,1);draft.splice(to,0,picked);renderMore(picked);}
+      }else{
+        var entries=Array.prototype.slice.call(morePanel.querySelectorAll('button'));
+        var next=entries[Math.max(0,Math.min(entries.length-1,entries.indexOf(document.activeElement)+delta))];
+        if(next){next.focus();next.scrollIntoView({block:'nearest'});}
+      }
+    }
+    return true;
+  }
+  if(moreButton&&morePanel){
+    try{order=normalizeOrder(JSON.parse(localStorage.getItem(navOrderKey)));}catch(_){}
+    document.querySelectorAll('header [data-view]').forEach(function(item){
+      if(!item.dataset||!item.dataset.view)return;
+      tabButtons[item.dataset.view]=item;
+      if(['settings','collections','connect'].indexOf(item.dataset.view)>=0)item.hidden=true;
+    });
+    if(pins.every(function(id){return tabButtons[id];})){
+      paintNav();
+      moreButton.onclick=function(){
+        menuOpen=true;morePanel.hidden=false;moreButton.setAttribute('aria-expanded','true');renderMore();
+      };
+    }
+  }
   node('deviceConnect').onclick=function(){guard(function(){return show('connect').then(function(current){if(current&&viewName==='connect'&&!document.hidden)return ensureDeviceLinks().act('issue');});});};
   node('connect').onsubmit=connect;
   node('requestApproval').onclick=function(){guard(async function(){showApproval(await accountClient.requestAccess());});};
@@ -1037,7 +1139,7 @@
         return;
       }
     }
-    var key=(event.key&&event.key!=='Unidentified'?event.key:null)||({37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',13:'Enter',10009:'Back',461:'Back',415:'MediaPlay',19:'MediaPause',413:'MediaStop',412:'MediaRewind',417:'MediaFastForward',10232:'MediaTrackPrevious',10233:'MediaTrackNext',10252:'MediaPlayPause'}[event.keyCode]);if(/^Arrow/.test(key)){if(event.target.tagName==='SELECT')return;if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;event.preventDefault();move(key);}else if(key==='Back'||key==='Escape'||key==='Backspace'&&event.target.tagName!=='INPUT'){event.preventDefault();guard(remoteBack);}else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();if(key!=='MediaPlay')stopVoice(singView);guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(30);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
+    var key=(event.key&&event.key!=='Unidentified'?event.key:null)||({37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',13:'Enter',10009:'Back',461:'Back',415:'MediaPlay',19:'MediaPause',413:'MediaStop',412:'MediaRewind',417:'MediaFastForward',10232:'MediaTrackPrevious',10233:'MediaTrackNext',10252:'MediaPlayPause'}[event.keyCode]);if(menuKey(key,event))return;if(/^Arrow/.test(key)){if(event.target.tagName==='SELECT')return;if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;event.preventDefault();move(key);}else if(key==='Back'||key==='Escape'||key==='Backspace'&&event.target.tagName!=='INPUT'){event.preventDefault();guard(remoteBack);}else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();if(key!=='MediaPlay')stopVoice(singView);guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(30);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
   document.addEventListener('visibilitychange',function(){if(document.hidden){if(deviceLinks)deviceLinks.suspend().catch(showError);if(publicSurface)publicSurface.cancel();resetPlaybackControls();guard(stop);guard(suspendAccount);token='';user='';requestControllers.forEach(function(c){c.abort();});}else if(!pageExited){accountLifecycle++;if(deviceLinks)deviceLinks.resume().catch(showError);guard(function(){return resumeAccount();});if(publicSurface&&publicView)guard(function(){return publicSurface.render();});if(token){if(guideClock)guideClock.update();message('Playback stopped while Bluefin was in the background. Select Play to resume.');}}});
   window.addEventListener('bluefin-library-progress',function(event){
     if(!pageExited)connectionProgress(event.detail?.message);

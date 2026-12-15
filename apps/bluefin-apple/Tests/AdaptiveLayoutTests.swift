@@ -82,8 +82,8 @@ import SwiftUI
 
     func testCategoryRoutesPreserveWidgetMusicAndVideoFilters() {
         XCTAssertEqual(BluefinCategory.allCases.map(\.title),
-                       ["Home", "Sports", "TV Shows", "Movies", "Live TV", "Music"])
-        XCTAssertEqual(Set(BluefinCategory.allCases.map(\.rawValue)).count, 6)
+                       ["Home", "Sports", "TV Shows", "Movies", "Live TV", "Music", "Podcasts", "Audiobooks", "Books", "YouTube"])
+        XCTAssertEqual(Set(BluefinCategory.allCases.map(\.rawValue)).count, 10)
         XCTAssertEqual(BluefinCategory.movies.videoItemType, "Movie")
         XCTAssertEqual(BluefinCategory.shows.videoItemType, "Series")
         XCTAssertNil(BluefinCategory.home.videoItemType)
@@ -163,7 +163,7 @@ import SwiftUI
     func testReorderedTabsStayCompleteAndMapMoreToTheirRealDestination() {
         let original = BluefinTabLayout(savedOrder: "6,4,6,999")
         XCTAssertEqual(original.visible(compact: true), [.sports, .liveTV, .home, .shows])
-        XCTAssertEqual(Array(original.overflow), [.movies, .music])
+        XCTAssertEqual(Array(original.overflow), [.movies, .music, .podcasts, .audiobooks, .books, .youtube])
         XCTAssertEqual(original.selection(BluefinCategory.music.rawValue, compact: true), BluefinTabLayout.more)
         XCTAssertEqual(original.selection(BluefinCategory.liveTV.rawValue, compact: true), BluefinCategory.liveTV.rawValue)
         XCTAssertEqual(original.selection(BluefinCategory.music.rawValue, compact: false), BluefinCategory.music.rawValue)
@@ -174,7 +174,7 @@ import SwiftUI
 
     func testBrandPaletteUsesNavySilverAndPeriwinkle() {
         XCTAssertEqual([BluefinStyle.navy, BluefinStyle.silver, BluefinStyle.periwinkle],
-                       [0x061727, 0xCCD0D3, 0x8289A5])
+                       [0x071828, 0xA2ACB0, 0x8088A5])
     }
 
     func testNavigationUsesOrientationInsteadOfPlatformWidthCutoff() {

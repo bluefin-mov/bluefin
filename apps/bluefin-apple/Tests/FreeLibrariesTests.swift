@@ -393,3 +393,82 @@ import XCTest
     }
 
 }
+
+final class SectionRoutingTests: XCTestCase {
+    func testPublisherDestinationsRejectUntrustedLinks() {
+        let show = PodcastDirectory.Show(collectionId: 42, collectionName: "Show", artistName: nil,
+                                         feedUrl: "https://private:password@example.org/feed",
+                                         collectionViewUrl: "https://podcasts.apple.com.example.org/show")
+        XCTAssertNil(show.page)
+        XCTAssertNil(show.feed)
+        XCTAssertNil(YouTubeSearchResults.Video(id: "../?bad&id=", title: "Test", channel: "Channel").url)
+        XCTAssertEqual(YouTubeSearchResults.Video(id: "aa-1_2CC339", title: "Test", channel: "Channel").url?.absoluteString,
+                       "https://www.youtube.com/watch?v=aa-1_2CC339")
+        XCTAssertTrue(MediaSection.podcasts.includes(kind: "episode"))
+        XCTAssertTrue(MediaSection.podcasts.includes(kind: "audio"))
+        XCTAssertFalse(MediaSection.books.includes(kind: "audiobook"))
+        XCTAssertFalse(MediaSection.audiobooks.includes(kind: "audio"))
+    }
+
+    func testBroadcastUsesSpecificSymbolsWhenProgramAndChannelHaveNoImages() {
+        XCTAssertEqual(BroadcastSymbol.name("The Hoop Show"), "basketball.fill")
+        XCTAssertEqual(BroadcastSymbol.name("World Poker Tour"), "suit.spade.fill")
+        XCTAssertEqual(BroadcastSymbol.name("College Football"), "football.fill")
+        XCTAssertEqual(BroadcastSymbol.name("MLB Tonight"), "baseball.fill")
+    }
+
+    func testLandscapeEpisodeUsesStillBeforeSeries() {
+        let item = MediaItem(Id: "ep", Type: "Episode", SeriesId: "show", ImageTags: ["Primary":"still"])
+        XCTAssertEqual(ArtworkPlan.sources(for: item, backdrop: true).first, ArtworkSource(id: "ep", kind: "Primary", tag: "still"))
+        XCTAssertEqual(ArtworkPlan.sources(for: item, backdrop: false).first?.id, "show")
+    }
+
+    #if os(tvOS)
+    func testTopShelfOrdersByRelevanceAndKeepsOneEpisodePerSeries() {
+        let ep = MediaItem(Id: "one", Type: "Episode", SeriesId: "show")
+        let next = MediaItem(Id: "two", Type: "Episode", SeriesId: "show")
+        let movie = MediaItem(Id: "movie", Type: "Movie")
+        let home = HomePage(resume: [ep], latest: [MediaItem(Id: "song", Type: "Audio"),movie], nextUp: [next])
+        XCTAssertEqual(TVTopShelfSync.candidates(home).map { $0.0.Id }, ["one", "movie"])
+    }
+    #endif
+
+    func testLegacyOrderKeepsPinsAndAppendsAllNewSectionsOnce() {
+        let tabs = BluefinTabLayout(savedOrder: "6,2,5,4,1,0,4,99,-1")
+        #if os(tvOS)
+        XCTAssertEqual(tabs.visible(compact: true), [.sports, .music, .shows, .liveTV, .movies, .home])
+        XCTAssertEqual(Array(tabs.overflow), [.podcasts, .audiobooks, .books, .youtube])
+        #else
+        XCTAssertEqual(tabs.visible(compact: true), [.sports, .music, .shows, .liveTV])
+        XCTAssertEqual(Array(tabs.overflow), [.movies, .home, .podcasts, .audiobooks, .books, .youtube])
+        #endif
+        let saved = tabs.moving(from: IndexSet(integer: 9), to: 1)
+        let restored = BluefinTabLayout(savedOrder: saved)
+        #if os(tvOS)
+        XCTAssertEqual(restored.visible(compact: true), [.sports, .youtube, .music, .shows, .liveTV, .movies])
+        XCTAssertEqual(restored.selection(0, compact: true), BluefinTabLayout.more)
+        #else
+        XCTAssertEqual(restored.visible(compact: true), [.sports, .youtube, .music, .shows])
+        XCTAssertEqual(restored.selection(4, compact: true), BluefinTabLayout.more)
+        #endif
+        XCTAssertEqual(restored.order.count, BluefinCategory.allCases.count)
+    }
+}
+
+#if os(tvOS)
+final class ChannelEntryTests: XCTestCase {
+    func testOnlyPublicVideoIDsBecomeCards() {
+        let xml = """
+        <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015">
+            <entry><yt:videoId>aB2_Cd45-90</yt:videoId><title>Sky &amp; Space</title><author><name>Science</name></author></entry>
+            <entry><yt:videoId>../invalid</yt:videoId><title>Other</title><author><name>Science</name></author></entry>
+        </feed>
+        """
+        let cards = ChannelEntries.parse(Data(xml.utf8))
+        XCTAssertEqual(cards.map(\.title), ["Sky & Space"])
+        XCTAssertEqual(cards.first?.url?.host, "www.youtube.com")
+        XCTAssertTrue(ChannelEntries.parse(Data(("<!DOCTYPE feed>" + xml).utf8)).isEmpty)
+        XCTAssertTrue(ChannelEntries.parse(Data(repeating: 0, count: 1_048_577)).isEmpty)
+    }
+}
+#endif

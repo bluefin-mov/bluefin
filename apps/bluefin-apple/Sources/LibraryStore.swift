@@ -443,6 +443,16 @@ struct PublicPlaybackProgress {
         catch { return false }
     }
 
+    #if os(tvOS) && targetEnvironment(simulator)
+    func prepareFocusFixture() {
+        guard TVNavigationLayout.storageKey != TVNavigationLayout.preference,
+              ProcessInfo.processInfo.environment["BLUEFIN_HOME_FIXTURE"] == "1", session == nil else { return }
+        preview = true
+        let items = (1...6).map { MediaItem(Id: "focus-\($0)", Name: "Episode \($0)", Type: "Episode", SeriesName: "Series \($0)") }
+        home = .init(resume: items, latest: MediaItem.preview, nextUp: [])
+    }
+    #endif
+
     func explore() {
         guard canExploreSampleLibrary else { return }
         appleMusic.unbind()

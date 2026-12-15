@@ -101,6 +101,7 @@ pub(super) fn project(v: &Value) -> Value {
         "ChannelName",
         "ChannelNumber",
         "StartDate",
+        "TimerId",
         "EndDate",
         "IsLive",
         "IsNews",
@@ -243,6 +244,35 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
     let user = text(v, "userId")?;
     let mut q = vec![("userId", user.into())];
     match op {
+        "recordProgram" => {
+            let id = text(v, "programId")?;
+            let channel = text(v, "channelId")?;
+            let canonical = |s: &str| s.replace('-', "").to_ascii_lowercase();
+            // Use the connected DVR's schedule and padding. A stale or missing
+            // programme must never create a blank or arbitrary manual timer.
+            let mut timer = api.get(
+                &["LiveTv", "Timers", "Defaults"],
+                vec![("programId", id.into())],
+            )?;
+            if timer["ProgramId"].as_str().map(canonical) != Some(canonical(id))
+                || timer["ChannelId"].as_str().map(canonical) != Some(canonical(channel))
+                || !timer["StartDate"].is_string()
+                || !timer["EndDate"].is_string()
+                || timer["StartDate"] == timer["EndDate"]
+            {
+                return Err(err(
+                    "The schedule changed. Refresh the guide before recording.",
+                ));
+            }
+            let object = timer
+                .as_object_mut()
+                .ok_or_else(|| err("Invalid DVR response"))?;
+            object.remove("Id");
+            object.remove("SeriesTimerId");
+            object.insert("Type".into(), json!("Timer"));
+            api.post(&["LiveTv", "Timers"], timer)?;
+            Ok(json!({"scheduled": true}))
+        }
         "musicItems" | "liveChannels" | "livePrograms" => {
             q.extend([
                 (

@@ -217,6 +217,7 @@ fn plays(summary: &Value) -> Result<Vec<Play>> {
         };
         seen.insert(id.clone(), result.len());
         result.push(Play {
+            location: None,
             id,
             text,
             period: integer(&raw["period"]["number"]).or_else(|| integer(&raw["period"])),

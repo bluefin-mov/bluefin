@@ -49,13 +49,26 @@ struct TrailersProvider: Identifiable {
               let url = p.url else { return nil }
         let name: String
         switch host {
-        case "www.youtube.com", "youtube.com":
-            guard p.path == "/watch", let query = p.queryItems, query.count == 1,
-                  query[0].name == "v", let value = query[0].value, videoID(value) else { return nil }
-            name = "YouTube"
-        case "youtu.be":
-            guard p.query == nil, videoID(String(p.path.dropFirst())) else { return nil }
-            name = "YouTube"
+        case "www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be", "www.youtube-nocookie.com":
+            // Providers also return embeds, mobile links and shared timestamps.
+            // Discard provider tracking. Never forward arbitrary query parameters.
+            let params = p.queryItems ?? []
+            guard Set(params.map(\.name)).count == params.count, params.allSatisfy({
+                ["v","t","start","si","feature","rel"].contains($0.name) && ($0.value?.count ?? 0) <= 96
+            }) else { return nil }
+            let candidate: String
+            let parts = p.path.split(separator: "/")
+            if host == "youtu.be", parts.count == 1, !params.contains(where: { $0.name == "v" }) {
+                candidate = String(parts[0])
+            } else if host != "youtu.be", p.path == "/watch",
+                      let id = params.first(where: { $0.name == "v" })?.value {
+                candidate = id
+            } else if host != "youtu.be", parts.count == 2, ["embed","shorts","live"].contains(String(parts[0])),
+                      !params.contains(where: { $0.name == "v" }) {
+                candidate = String(parts[1])
+            } else { return nil }
+            guard videoID(candidate), let canonical = URL(string: "https://www.youtube.com/watch?v=" + candidate) else { return nil }
+            return Self(name: "YouTube", url: canonical)
         case "vimeo.com":
             let id = String(p.path.dropFirst())
             guard p.query == nil, !id.isEmpty, id.count <= 20, id.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }

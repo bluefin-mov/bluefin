@@ -225,7 +225,29 @@ pub(super) fn url(request: &Request) -> Result<Url> {
     }
     let mut url = Url::parse("https://archive.org/advancedsearch.php")
         .map_err(|_| "Invalid Archive provider")?;
-    let mut query="mediatype:(movies OR audio OR texts) AND licenseurl:(http*creativecommons.org*) AND NOT access-restricted-item:true".to_string();
+    // Ask for an actual shelf before paging. Filtering a small, mixed page
+    // locally can leave an entire destination empty. The file and rights
+    // checks still run independently at browse and playback time.
+    let mut query = match request.archive_shelf.as_deref() {
+        Some("books") if request.query.is_none() => "mediatype:texts AND collection:standardebooks",
+        Some("books") => "mediatype:texts",
+        Some("audiobooks") => "mediatype:audio AND collection:librivoxaudio",
+        _ => "mediatype:(movies OR audio OR texts)",
+    }
+    .to_string();
+    if request.archive_shelf.is_some() {
+        if request.query.is_none() && request.country.as_deref() != Some("US") {
+            query.push_str(" AND licenseurl:(http*creativecommons.org*zero*)");
+        } else {
+            query.push_str(" AND licenseurl:(http*creativecommons.org*)");
+        }
+        url.query_pairs_mut()
+            .append_pair("sort[]", "downloads desc")
+            .append_pair("sort[]", "identifier asc");
+    } else {
+        query.push_str(" AND licenseurl:(http*creativecommons.org*)");
+    }
+    query.push_str(" AND NOT access-restricted-item:true");
     if let Some(q) = &request.query {
         let q = media::literal(q);
         query.push_str(&format!(" AND (title:\"{q}\" OR creator:\"{q}\")"));
@@ -251,6 +273,28 @@ pub(super) fn url(request: &Request) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shelf_selection_scopes_the_upstream_query_before_paging() {
+        let mut input = serde_json::json!({"operation":"freeLibraryBrowse","sourceId":"internet-archive",
+            "country":"unselected","enabled":true,"freeLibrariesEnabled":true,"archiveShelf":"books"});
+        let query = |value: &Value| {
+            url(&Request::parse(value).unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        assert!(query(&input).contains("collection:standardebooks"));
+        input["archiveShelf"] = serde_json::json!("audiobooks");
+        assert!(query(&input).contains("collection:librivoxaudio"));
+        assert!(query(&input).contains("NOT access-restricted-item:true"));
+        input["archiveShelf"] = serde_json::json!("movies OR restricted");
+        assert!(Request::parse(&input).is_err());
+    }
+
     use serde_json::json;
     #[test]
     fn complete_work_preserves_every_file_and_excludes_private_assets() {

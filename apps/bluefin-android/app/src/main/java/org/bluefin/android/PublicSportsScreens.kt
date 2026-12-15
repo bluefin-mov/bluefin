@@ -99,26 +99,107 @@ private class SportsLoad<T> {
     }
 }
 
+internal data class SportsShortcut(val id: String, val title: String) {
+    val league get() = PublicSportsLeague.entries.find { legacyDiscoveryCompetition(it.id) == id }
+}
+
+internal object SportsShortcuts {
+    private const val KEY = "scoreboardOrder"
+    private fun prefs(context: android.content.Context) = context.getSharedPreferences("sports", 0)
+    fun read(context: android.content.Context): List<SportsShortcut> {
+        val defaults = PublicSportsLeague.entries.map { SportsShortcut(requireNotNull(legacyDiscoveryCompetition(it.id)), it.title) }
+        val rows = runCatching { org.json.JSONArray(prefs(context).getString(KEY, "[]")) }.getOrNull() ?: return defaults
+        val saved = (0 until rows.length()).mapNotNull { i ->
+            runCatching {
+                val row = rows.getJSONObject(i)
+                val key = row.getString("id")
+                DiscoveryContract.competition(key)
+                SportsShortcut(key, requireNotNull(DiscoveryContract.text(row, "title", 512)))
+            }.getOrNull()
+        }
+        return (saved + defaults).distinctBy { it.id }
+    }
+    fun save(context: android.content.Context, entries: List<SportsShortcut>) {
+        val rows = org.json.JSONArray()
+        entries.forEach { rows.put(org.json.JSONObject().put("id", it.id).put("title", it.title)) }
+        prefs(context).edit().putString(KEY, rows.toString()).apply()
+    }
+}
+
 @Composable internal fun PublicSportsScreen(model: LibraryModel, television: Boolean,
     connect: () -> Unit, selectLibraryChannel: (LibraryItem) -> Unit) {
+    val context = LocalContext.current
+    var shortcuts by remember { mutableStateOf(SportsShortcuts.read(context)) }
     var explore by remember(model.core.account) { mutableStateOf(false) }
+    var start by remember(model.core.account) { mutableStateOf<SportsShortcut?>(null) }
+    var more by remember { mutableStateOf(false) }
+    var leagueId by rememberSaveable { mutableStateOf(shortcuts.firstNotNullOf { it.league }.id) }
+    fun choose(item: SportsShortcut?) {
+        more = false
+        val league = item?.league
+        if (league != null) leagueId = league.id
+        else { start = item; explore = true }
+    }
     if (explore) {
-        PublicSportsDiscoveryScreen(model, television, connect, selectLibraryChannel) { explore = false }
+        PublicSportsDiscoveryScreen(model, television, connect, selectLibraryChannel, start) {
+            shortcuts = SportsShortcuts.read(context)
+            explore = false
+        }
         return
     }
-    var leagueId by rememberSaveable { mutableStateOf(PublicSportsLeague.NHL.id) }
+    if (more) Dialog(onDismissRequest = { more = false },
+        properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxWidth(if (television) 0.7f else 0.95f).heightIn(max = 620.dp), shape = MaterialTheme.shapes.extraLarge) {
+            var editing by remember { mutableStateOf(false) }
+            LazyColumn(Modifier.padding(16.dp)) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { if (editing) editing = false else more = false }) { Text("Done") }
+                        if (!editing) {
+                            TextButton(onClick = { choose(null) }) { Text("All competitions") }
+                            TextButton(onClick = { editing = true }) { Text("Edit") }
+                        }
+                    }
+                }
+                items(shortcuts, key = { it.id }) { item ->
+                    val index = shortcuts.indexOf(item)
+                    fun move(delta: Int) {
+                        val target = index + delta
+                        if (target !in shortcuts.indices || shortcuts.getOrNull(index) != item) return
+                        shortcuts = shortcuts.toMutableList().apply { removeAt(index); add(target, item) }
+                        SportsShortcuts.save(context, shortcuts)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (editing) {
+                            Text(item.title, Modifier.weight(1f), maxLines = 2)
+                            TextButton(onClick = { move(-1) }, enabled = index > 0) { Text("Up") }
+                            TextButton(onClick = { move(1) }, enabled = index < shortcuts.lastIndex) { Text("Down") }
+                            if (item.league == null) TextButton(onClick = {
+                                shortcuts = shortcuts - item
+                                SportsShortcuts.save(context, shortcuts)
+                            }) { Text("Remove") }
+                        } else TextButton(onClick = { choose(item) }, modifier = Modifier.fillMaxWidth()) { Text(item.title) }
+                    }
+                }
+            }
+        }
+    }
     val league = PublicSportsLeague.from(leagueId) ?: PublicSportsLeague.NHL
     var tab by rememberSaveable { mutableStateOf("Scores") }
     var date by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
     var selected by remember(model.core.account, leagueId) { mutableStateOf<PublicSportsEvent?>(null) }
     val following = rememberPublicSportsFollowing()
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PublicSportsLeague.entries.forEach { value ->
-                FilterChip(selected = value == league, onClick = { leagueId = value.id },
-                    label = { Text(value.title) })
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val visible = shortcuts.take(if (television) 6 else 4).toMutableList()
+                if (visible.none { it.league == league }) visible[visible.lastIndex] = shortcuts.first { it.league == league }
+                items(visible, key = { it.id }) { item ->
+                    FilterChip(selected = item.league == league, onClick = { choose(item) },
+                        label = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp)) })
+                }
             }
-            TextButton(onClick = { explore = true }) { Text("All competitions", color = MaterialTheme.colorScheme.onSurface) }
+            TextButton(onClick = { more = true }) { Text("More…") }
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Scores", "Standings", "Following").forEach { value ->

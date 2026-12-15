@@ -55,7 +55,7 @@ function readPublic(input as Dynamic) as Object
         if not m.freeTVEnabled or input.Count() <> 2 or Type(input.channelIds) <> "roArray" then return publicFailure("Invalid public guide selection.")
         if input.channelIds.Count() < 1 or input.channelIds.Count() > 40 then return publicFailure("Invalid guide window.")
         for each id in input.channelIds
-            if id <> "public-live-ebs" and id <> "public-live-ebsplus"
+            if id <> "public-live-ebs" and id <> "public-live-ebsplus" and id <> "public-live-rp-aac" and id <> "public-live-rp-rock" and id <> "public-live-rp-mellow" and id <> "public-live-rp-global"
                 if not m.prefs.directoryEnabled or not pDirectoryId(id) then return publicFailure("Invalid public guide channel.")
             end if
         end for

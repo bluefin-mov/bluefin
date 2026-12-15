@@ -70,7 +70,7 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
 private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter", "librivox", "loc", "gutenberg", "commons")
 
 @Composable internal fun FreeLibraryShelves(core: CoreClient, television: Boolean, kinds: Set<String>? = null,
-    manage: () -> Unit, play: (FreeLibraryPlayback) -> Unit, query: String = "", spotlight: Boolean = false) {
+    manage: () -> Unit, play: (FreeLibraryPlayback) -> Unit, query: String = "", spotlight: Boolean = false, podcasts: Boolean = false, sectionPage: Boolean = false) {
     val context = LocalContext.current
     val access = rememberFreeLibraryAccess()
     val owner = core.account
@@ -86,7 +86,8 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
         if (!access.masterEnabled) return@LaunchedEffect
         try {
             val sources = core.freeLibrarySources(access, ::current)
-                .filter { it.eligible && access.permits(it.id) && (kinds == null || it.mediaTypes.any(kinds::contains)) }
+                .filter { it.eligible && access.permits(it.id) &&
+                    (kinds == null || (access.customSources[it.id]?.descriptor?.kind == "rss") == podcasts && it.mediaTypes.any(kinds::contains)) }
                 .sortedBy { !it.id.startsWith("custom-") }
             val loaded = mutableMapOf<String, List<FreeLibraryItem>>()
             val unavailable = mutableListOf<String>()
@@ -107,7 +108,12 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
                             val local = core.freeLibraryBrowse(source.id, access, current = ::current)
                             publish(source, local.items, searched = false)
                         }
-                        val page = core.freeLibraryBrowse(source.id, access, query = term, current = ::current)
+                        val shelf = when (kinds?.singleOrNull()) {
+                            "book" -> "books"
+                            "audiobook" -> "audiobooks"
+                            else -> null
+                        }
+                        val page = core.freeLibraryBrowse(source.id, access, query = term, archiveShelf = shelf, current = ::current)
                         publish(source, page.items, searched = term != null)
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { unavailable.add(source.title) }
@@ -152,7 +158,7 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
                 }
             }
         }
-        if ((query.isEmpty() && available.isNotEmpty()) || !access.masterEnabled || problem != null) {
+        if (!sectionPage && ((query.isEmpty() && available.isNotEmpty()) || !access.masterEnabled || problem != null)) {
             TextButton(onClick = manage) { Text("Manage sources", color = MaterialTheme.colorScheme.onSurface) }
         }
         problem?.let { message ->
@@ -258,33 +264,30 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
 /** Give offline and artwork-free sources a stable cover without fetching a third-party image. */
 @Composable internal fun LibraryArtworkFallback(item: FreeLibraryItem, modifier: Modifier) {
     val seed = item.key.hashCode() and Int.MAX_VALUE
-    val hue = (seed % 360).toFloat()
-    val gradient = Brush.linearGradient(listOf(Color.hsl(hue, .56f, .46f),
-        Color.hsl((hue + 55f) % 360f, .68f, .16f)))
+    val gradient = Brush.linearGradient(listOf(Color(0xFF8088A5).copy(alpha = .72f + (seed % 27).toFloat() / 100f),
+        Color(0xFF071828)))
     Box(modifier.clipToBounds().background(gradient), contentAlignment = Alignment.Center) {
         androidx.compose.foundation.Canvas(Modifier.matchParentSize()) {
             val center = androidx.compose.ui.geometry.Offset(size.width * (.25f + seed % 5 * .125f), size.height * .74f)
             repeat(9) { ring ->
-                drawCircle(Color(0xFFCCD0D3).copy(alpha = .11f), size.width * (.09f + ring * .09f), center,
+                drawCircle(Color(0xFFA2ACB0).copy(alpha = .11f), size.width * (.09f + ring * .09f), center,
                     style = androidx.compose.ui.graphics.drawscope.Stroke(width = size.width * .022f))
             }
         }
-        val icon = when (item.kind) {
-            "audio", "musicVideo", "audiobook" -> "Music"
-            "series", "episode" -> "TV Shows"
-            "tvChannel" -> "Live TV"
-            "movie" -> "Movies"
-            else -> null
+        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .55f)))).padding(14.dp)) {
+            Text(item.title, style = MaterialTheme.typography.titleMedium, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                color = Color(0xFFA2ACB0), maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (item.creator.isNotBlank()) Text(item.creator, style = MaterialTheme.typography.labelSmall, color = Color(0xFFA2ACB0),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (icon != null) Icon(painterResource(destinationIcon(icon)), null, Modifier.fillMaxSize(.34f), tint = Color(0xFFCCD0D3))
-        else Text(item.title.take(1), style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onSurface)
     }
 }
 
 @Composable private fun FreeLibraryTileContent(item: FreeLibraryItem) {
     val music = item.kind in setOf("audio", "musicVideo", "audiobook")
     val size = Modifier.fillMaxWidth().aspectRatio(if (music) 1.2f else 16f / 9f)
-    if (item.artwork == null) LibraryArtworkFallback(item, size) else FreeLibraryArtworkView(item, size)
+    FreeLibraryArtworkView(item, size)
     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(item.title, style = MaterialTheme.typography.titleMedium, minLines = if (music) 1 else 2, maxLines = if (music) 1 else 2,
             overflow = TextOverflow.Ellipsis)
@@ -295,7 +298,7 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
 
 
 @Composable internal fun FreeLibraryManager(core: CoreClient, television: Boolean,
-    connect: () -> Unit, onDevice: () -> Unit, play: (FreeLibraryPlayback) -> Unit, done: () -> Unit) {
+    connect: () -> Unit, onDevice: () -> Unit, play: (FreeLibraryPlayback) -> Unit, section: String? = null, done: () -> Unit) {
     val context = LocalContext.current
     val access = rememberFreeLibraryAccess()
     var sources by remember(access.country) { mutableStateOf<List<FreeLibrarySource>>(emptyList()) }
@@ -323,10 +326,45 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
         return
     }
     BackHandler(onBack = done)
+    var mediaQuery by remember(section) { mutableStateOf("") }
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp),
         contentPadding = PaddingValues(bottom = 24.dp)) {
+        if (section != null && section != "YouTube") {
+            item {
+                OutlinedTextField(value = mediaQuery, onValueChange = { mediaQuery = it.take(160) },
+                    singleLine = true, label = { Text("Search $section") }, modifier = Modifier.fillMaxWidth())
+            }
+            item {
+                val types = when (section) {
+                    "Audiobooks" -> setOf("audiobook")
+                    "Books" -> setOf("book")
+                    else -> setOf("audio", "episode")
+                }
+                FreeLibraryShelves(core, television, types, manage = {}, play = play,
+                    query = mediaQuery.trim(), podcasts = section == "Podcasts", sectionPage = true)
+            }
+        }
         item {
-            Text("Libraries & sources", style = MaterialTheme.typography.headlineMedium)
+            if (section == null) Text("Libraries & sources", style = MaterialTheme.typography.headlineMedium)
+            if (section != null) {
+                Button(onClick = { addSource = true }) { Text(when (section) {
+                    "Podcasts" -> "Add RSS feed"
+                    "YouTube" -> "Add channel or playlist"
+                    "Books" -> "Add OPDS catalog"
+                    else -> "Add audiobook catalog"
+                }) }
+                if (section == "YouTube") {
+                    OutlinedButton(onClick = { youtube = "" to null }) { Text("Browse or play YouTube") }
+                    TextButton(onClick = { openFreeLibraryLink(context, "https://www.youtube.com/feed/subscriptions") { problem = it } }) {
+                        Text("Subscriptions and Premium in YouTube")
+                    }
+                }
+                if (section == "Books" || section == "Audiobooks") {
+                    for ((title, url) in listOf("Libby" to "https://libbyapp.com/", "hoopla" to "https://www.hoopladigital.com/")) {
+                        TextButton(onClick = { openFreeLibraryLink(context, url) { problem = it } }) { Text(title) }
+                    }
+                }
+            }
             TextButton(onClick = done) { Text("Done") }
             Text("A small catalog is ready immediately. More titles load as you browse. Media streams only when you choose it.")
         }
@@ -349,7 +387,16 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
             }
         }
         problem?.let { message -> item { Text(message); Button(onClick = { retry++ }) { Text("Try again") } } }
-        items(sources, key = { it.id }) { sourceRow ->
+        items(sources.filter { entry ->
+            val kind = access.customSources[entry.id]?.descriptor?.kind
+            when (section) {
+                "Podcasts" -> kind == "rss"
+                "YouTube" -> kind == "youtube"
+                "Books" -> kind != "rss" && "book" in entry.mediaTypes
+                "Audiobooks" -> kind != "rss" && "audiobook" in entry.mediaTypes
+                else -> true
+            }
+        }, key = { it.id }) { sourceRow ->
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -385,30 +432,30 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
                 }
             }
         }
-        item {
+        if (section == null) item {
             Button(onClick = { addSource = true }) { Text("Add source") }
             OutlinedButton(onClick = { youtube = "" to null }, enabled = access.masterEnabled) { Text("Browse or play YouTube") }
             Text("Add podcast RSS, OPDS books, PeerTube, M3U channels, public catalogs or YouTube sources. YouTube channels and playlists browse public videos in provider order; playback uses the official player after a fresh eligibility check.",
                 style = MaterialTheme.typography.bodySmall)
         }
-        item {
+        if (section == null) item {
             Text("Connected libraries", style = MaterialTheme.typography.titleLarge)
             OutlinedButton(onClick = connect) { Text("Connect or manage a library") }
             Text("Connect your own library for your movies, shows, music, and channels.",
                 style = MaterialTheme.typography.bodySmall)
         }
-        item {
+        if (section == null) item {
             Text("Music services", style = MaterialTheme.typography.titleLarge)
             MusicServicesHandoff(core.account, television)
         }
-        item {
+        if (section == null) item {
             Text("On this device", style = MaterialTheme.typography.titleLarge)
             OutlinedButton(onClick = onDevice) { Text("Open audio or video file") }
             Text("Choose one file with the system picker. Playback stays in this foreground screen.",
                 style = MaterialTheme.typography.bodySmall)
         }
     }
-    if (addSource) AddExternalSource(core, context, access) { addSource = false }
+    if (addSource) AddExternalSource(core, context, access, mediaSections[section] ?: "rss") { addSource = false }
     if (chooseCountry) {
         Dialog(onDismissRequest = { chooseCountry = false }) {
             Surface(shape = MaterialTheme.shapes.large) {
@@ -468,7 +515,7 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
         try {
             loadFreeLibraryPages(window, point, ::current,
                 fetch = { cursor -> core.freeLibraryBrowse(source.id, access, cursor,
-                    if (book == null) query else null, book?.id, ::current) },
+                    if (book == null) query else null, book?.id, current = ::current) },
                 publish = { pageRevision++ }, retryPoint = { retryPoint = it })
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { if (current()) problem = error.message ?: "This library could not load." }
@@ -515,7 +562,7 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
                 } else if (item.hasChildren) book = item else selected = item
             }) {
                 Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item.artwork?.let { FreeLibraryArtworkView(item, Modifier.size(72.dp)) }
+                    item.displayArtwork()?.let { FreeLibraryArtworkView(item, Modifier.size(72.dp)) }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(item.title, style = MaterialTheme.typography.titleMedium)
                         Text(item.creator, style = MaterialTheme.typography.bodySmall)
@@ -569,7 +616,7 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
                         item {
                             TextButton(onClick = done) { Text("Done") }
                             Text(item.title, style = MaterialTheme.typography.headlineMedium)
-                            item.artwork?.let { FreeLibraryArtworkView(item, Modifier.fillMaxWidth().height(220.dp)) }
+                            item.displayArtwork()?.let { FreeLibraryArtworkView(item, Modifier.fillMaxWidth().height(220.dp)) }
                             Text(item.creator, style = MaterialTheme.typography.titleMedium)
                             Text(item.description)
                             Text(item.attribution, style = MaterialTheme.typography.bodySmall)

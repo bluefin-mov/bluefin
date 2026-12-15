@@ -19,8 +19,8 @@ const CREDIT: &str = "Source: European Union audiovisual service. CC BY 4.0 unle
 const LICENSE: &str = "https://audiovisual.ec.europa.eu/en/conditions-of-use";
 
 /// Sources are the public EBS and EBS+ streams advertised by the European
-/// Commission's own corporate player. See docs/bluefin/free-live-tv.md.
-pub const CHANNELS: [PublicLiveChannel; 2] = [
+/// Commission’s own corporate player and Radio Paradise’s public AAC streams. See docs/bluefin/free-live-tv.md.
+pub const CHANNELS: [PublicLiveChannel; 6] = [
     PublicLiveChannel {
         id: "public-live-ebs",
         name: "EBS",
@@ -40,6 +40,46 @@ pub const CHANNELS: [PublicLiveChannel; 2] = [
         source_url: "https://audiovisual.ec.europa.eu/en/ebs/live/2",
         license_url: LICENSE,
         credit: CREDIT,
+    },
+    PublicLiveChannel {
+        id: "public-live-rp-aac",
+        name: "Radio Paradise Main Mix",
+        description: "Live radio · Main Mix from Radio Paradise.",
+        stream_url: "https://stream.radioparadise.com/aac-320",
+        source_url: "https://radioparadise.com/",
+        license_url: "https://radioparadise.com/listen/stream-links",
+        credit: "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+        artwork_url: "https://radioparadise.com/apple-touch-icon.png",
+    },
+    PublicLiveChannel {
+        id: "public-live-rp-mellow",
+        name: "Radio Paradise Mellow Mix",
+        description: "Live radio · Mellow Mix from Radio Paradise.",
+        stream_url: "https://stream.radioparadise.com/mellow-320",
+        source_url: "https://radioparadise.com/",
+        license_url: "https://radioparadise.com/listen/stream-links",
+        credit: "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+        artwork_url: "https://radioparadise.com/apple-touch-icon.png",
+    },
+    PublicLiveChannel {
+        id: "public-live-rp-rock",
+        name: "Radio Paradise Rock Mix",
+        description: "Live radio · Rock Mix from Radio Paradise.",
+        stream_url: "https://stream.radioparadise.com/rock-320",
+        source_url: "https://radioparadise.com/",
+        license_url: "https://radioparadise.com/listen/stream-links",
+        credit: "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+        artwork_url: "https://radioparadise.com/apple-touch-icon.png",
+    },
+    PublicLiveChannel {
+        id: "public-live-rp-global",
+        name: "Radio Paradise Global Mix",
+        description: "Live radio · Global Mix from Radio Paradise.",
+        stream_url: "https://stream.radioparadise.com/global-320",
+        source_url: "https://radioparadise.com/",
+        license_url: "https://radioparadise.com/listen/stream-links",
+        credit: "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+        artwork_url: "https://radioparadise.com/apple-touch-icon.png",
     },
 ];
 
@@ -87,6 +127,15 @@ mod tests {
         for channel in CHANNELS {
             let stream = url::Url::parse(channel.stream_url).unwrap();
             assert_eq!(stream.scheme(), "https");
+            if let Some(mix) = channel.id.strip_prefix("public-live-rp-") {
+                assert!(matches!(mix, "aac" | "global" | "mellow" | "rock"));
+                assert_eq!(
+                    channel.stream_url,
+                    alloc::format!("https://stream.radioparadise.com/{mix}-320")
+                );
+                assert_eq!(channel.source_url, "https://radioparadise.com/");
+                continue;
+            }
             assert_eq!(stream.host_str(), Some("streams.prd.commavservices.eu"));
             assert_eq!(stream.port(), None);
             assert!(stream.username().is_empty() && stream.password().is_none());
@@ -161,7 +210,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expected, android);
-        assert_eq!(expected.as_array().unwrap().len(), 2);
+        assert_eq!(expected.as_array().unwrap().len(), CHANNELS.len());
         assert!(!expected.to_string().contains("token"));
         assert!(!expected.to_string().contains("relay"));
     }

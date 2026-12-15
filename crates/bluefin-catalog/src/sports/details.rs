@@ -293,6 +293,7 @@ pub(super) fn parse_for_competition(
                 return None;
             }
             Some(Play {
+                location: None,
                 id: value.id,
                 text,
                 period: value

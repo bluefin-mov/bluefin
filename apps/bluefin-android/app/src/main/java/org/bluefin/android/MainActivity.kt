@@ -144,7 +144,7 @@ class MainActivity : ComponentActivity() {
     var offline by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf<LibraryItem?>(null) }
     var queueScreen by remember { mutableStateOf(false) }
-    var libraryLiveTV by rememberSaveable { mutableStateOf(false) }
+    var mediaSection by rememberSaveable { mutableStateOf<String?>(null) }
     var librariesScreen by rememberSaveable { mutableStateOf(false) }
     var freePlayback by remember { mutableStateOf<FreeLibraryPlayback?>(null) }
     var livePlayback by remember { mutableStateOf<PublicLivePlayback?>(null) }
@@ -234,7 +234,7 @@ class MainActivity : ComponentActivity() {
     val openConnection = { deviceLinkIssueRequest = 0; deviceLinkScreen = true; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false }
     val openAccount = { accountScreen = true; deviceLinkScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false }
     val showDeviceCode = { openConnection(); deviceLinkIssueSerial++; deviceLinkIssueRequest = deviceLinkIssueSerial }
-    val openLibraries = { librariesScreen = true; deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false }
+    val openLibraries = { mediaSection = null; librariesScreen = true; deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false }
     val playChannel: (PublicLivePlayback) -> Unit = { selection ->
         currentMusicOpen = false; freePlayback = null; livePlayback = selection
         offline = false; queueIndex = null; playing = selection.channel.item
@@ -243,11 +243,13 @@ class MainActivity : ComponentActivity() {
         currentMusicOpen = false; livePlayback = null; freePlayback = selection; offline = false; queueIndex = null; playing = selection.item.libraryItem
     }
     val browse: (String) -> Unit = { name ->
-        deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false; libraryLiveTV = false; model.openSection(name)
+        deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false
+        mediaSection = name.takeIf { it in mediaSections }
+        if (mediaSection != null) librariesScreen = true else model.openSection(name)
     }
     NativeNavigationScaffold(
         television = television,
-        selected = if (deviceLinkScreen || librariesScreen || accountScreen || downloadsScreen || queueScreen) "" else model.section,
+        selected = if (librariesScreen && mediaSection != null) mediaSection.orEmpty() else if (deviceLinkScreen || librariesScreen || accountScreen || downloadsScreen || queueScreen) "" else model.section,
         connected = model.core.account != null,
         onSection = browse,
         onConnect = openConnection,
@@ -256,7 +258,7 @@ class MainActivity : ComponentActivity() {
         onUtility = { name ->
             deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false
             when (name) {
-                "Libraries & sources" -> librariesScreen = true
+                "Libraries & sources" -> openLibraries()
                 "Search" -> model.openSection("Search")
                 "Collections" -> model.openSection("Library")
                 "Queue" -> queueScreen = true
@@ -275,7 +277,10 @@ class MainActivity : ComponentActivity() {
             when {
                 deviceLinkScreen -> DeviceLinksScreen(model.core, television, deviceLinkIssueRequest, meshInbox,
                     issueHandled = { request -> if (deviceLinkIssueRequest == request) deviceLinkIssueRequest = 0 }, account = openAccount) { deviceLinkScreen = false }
-                librariesScreen -> FreeLibraryManager(model.core, television, openConnection, openDeviceMedia, playFree) { librariesScreen = false }
+                librariesScreen && mediaSection == "YouTube" -> YouTubeBrowser { librariesScreen = false }
+                librariesScreen -> key(mediaSection) {
+                    FreeLibraryManager(model.core, television, openConnection, openDeviceMedia, playFree, mediaSection) { librariesScreen = false }
+                }
                 accountScreen -> AccountScreen(model, television, openLibraries, openConnection) { accountScreen = false }
                 downloadsScreen && disconnected -> ConnectionExplainer("Downloads", "Connect a library to save permitted audio for offline listening.", openConnection)
                 downloadsScreen -> Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -319,12 +324,12 @@ class MainActivity : ComponentActivity() {
                         search = { browse("Search") }, connect = openConnection, play = playFree)
                 publicBrowse && !model.demo && model.section in setOf("Movies", "TV Shows", "Music") && model.selected == null && model.query.isBlank() ->
                     FreeLibrariesHome(model.core, television, title = model.section,
-                        kinds = when (model.section) { "Movies" -> setOf("movie"); "TV Shows" -> setOf("series", "episode"); else -> setOf("audio", "audiobook", "musicVideo") },
+                        kinds = when (model.section) { "Movies" -> setOf("movie"); "TV Shows" -> setOf("series", "episode"); else -> setOf("audio", "musicVideo") },
                         manage = openLibraries, search = { browse("Search") }, connect = openConnection, play = playFree)
                 (model.section == "Search" || publicBrowse && model.section in setOf("Movies", "TV Shows", "Music")) && model.selected == null ->
                     SearchResultsScreen(model, television, browse, openLibraries, playFree, playChannel) { offline = false; queueIndex = null; playing = it }
-                model.section == "Live TV" && !model.demo && !libraryLiveTV -> PublicLiveScreen(model, television,
-                    openConnection, { libraryLiveTV = true }, playChannel)
+                model.section == "Live TV" && !model.demo -> PublicLiveScreen(model, television,
+                    openConnection, { offline = false; queueIndex = null; playing = it }, playChannel)
                 model.section == "Sports" && !model.demo && model.selected == null ->
                     PublicSportsScreen(model, television, openConnection) { offline = false; queueIndex = null; playing = it }
                 disconnected -> ConnectionExplainer(model.section, when (model.section) {
@@ -495,7 +500,7 @@ class MainActivity : ComponentActivity() {
                     MediaSearchScope.ALL -> null
                     MediaSearchScope.MOVIES -> setOf("movie")
                     MediaSearchScope.SHOWS -> setOf("series", "episode")
-                    MediaSearchScope.MUSIC -> setOf("audio", "audiobook", "musicVideo")
+                    MediaSearchScope.MUSIC -> setOf("audio", "musicVideo")
                     MediaSearchScope.LIVE -> setOf("tvChannel")
                 }
                 key(model.core.account, catalogQuery, filters.scope) {

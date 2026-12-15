@@ -44,10 +44,6 @@ import SwiftUI
     }
 }
 
-private enum SportsDay: String, CaseIterable, Identifiable {
-    case yesterday = "Yesterday", today = "Today", upcoming = "Upcoming"
-    var id: String { rawValue }
-}
 private enum SportsDetailTab: String, CaseIterable, Identifiable {
     case stats = "Stats", plays = "Play-by-Play", players = "Players", standings = "Standings"
     var id: String { rawValue }
@@ -60,7 +56,12 @@ struct SportsDashboard: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.bluefinCategoryIsActive) private var active
     @StateObject private var scores = SportsScoreStore()
-    @State private var league = SportsScoreLeague.nhl
+    @AppStorage(ScoreCompetition.storageKey) private var savedOrder = Data()
+    @State private var chosen: ScoreCompetition?
+    @State private var more = false
+    private var order: [ScoreCompetition] { ScoreCompetition.order(savedOrder) }
+    private var competition: ScoreCompetition { chosen ?? order[0] }
+    private var league: SportsScoreLeague { competition.legacy ?? .nhl }
     @State private var dayOffset = 0
     @State private var favoritesOnly = false
     @State private var selected: SportsScoreEvent?
@@ -69,115 +70,132 @@ struct SportsDashboard: View {
         sports.saved?.preferences ?? SportsPreferences.deviceFollowing(deviceFollowing)
     }
     private var date: Date { Calendar.autoupdatingCurrent.date(byAdding: .day, value: dayOffset, to: Date()) ?? Date() }
-    private var selection: Binding<SportsDay> {
-        Binding(get: { dayOffset < 0 ? .yesterday : dayOffset == 0 ? .today : .upcoming },
-                set: { dayOffset = $0 == .yesterday ? -1 : $0 == .today ? 0 : 1 })
-    }
     private var events: [SportsScoreEvent] {
         (scores.board?.events ?? []).filter { event in
             !favoritesOnly || event.isFollowed(in: followed)
         }
     }
     private var refreshKey: String {
-        "\(store.accountContext)|\(league.rawValue)|\(SportsScoreDate.key(date))|\(active)|\(scenePhase == .active)"
+        "\(store.accountContext)|\(competition.id)|\(SportsScoreDate.key(date))|\(active)|\(scenePhase == .active)"
     }
     var body: some View {
+        VStack(spacing: 12) {
+            if #available(iOS 16, tvOS 16, macCatalyst 16, *) {
+                ViewThatFits(in: .horizontal) {
+                #if os(tvOS)
+                bar(8)
+                #endif
+                bar(6)
+                bar(4)
+                bar(3)
+                bar(2)
+                bar(1)
+                }
+                #if os(tvOS)
+                .focusSection()
+                #endif
+            } else {
+                #if os(tvOS)
+                bar(5).focusSection()
+                #else
+                bar(2)
+                #endif
+            }
+            schedule
+            if competition.legacy != nil {
+                legacyBoard.id(competition.id)
+            } else {
+                SportsDiscoveryView(sports: sports, competition: competition, date: SportsScoreDate.key(date))
+                    .id(competition.id + SportsScoreDate.key(date))
+            }
+        }
+        .padding(.horizontal, 16)
+        .background(BluefinBackground())
+        .sheet(isPresented: $more) {
+            SportsChooser(order: order, active: competition, save: { rows in
+                if let data = try? JSONEncoder().encode(rows) {
+                    savedOrder = data
+                    if !rows.contains(where: { $0.id == competition.id }) { chosen = nil }
+                }
+            }, select: { chosen = $0; more = false })
+        }
+        .sheet(item: $selected) { event in SportsEventView(event: event, sports: sports).environmentObject(store) }
+        .task(id: store.accountContext) { await sports.connect(store.session) }
+        .task(id: refreshKey) {
+            guard competition.legacy != nil, active, scenePhase == .active, !store.preview else { return }
+            repeat {
+                await scores.load(store: store, league: league, date: date)
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+            } while !Task.isCancelled
+        }
+        .onChange(of: active) { if !$0 { selected = nil } }
+        .onChange(of: store.accountContext) { _ in selected = nil; favoritesOnly = false }
+    }
+
+    private func bar(_ count: Int) -> some View {
+        HStack(spacing: 10) {
+            ForEach(ScoreCompetition.visible(order, count: count, active: competition)) { item in
+                let selected = item.id == competition.id
+                Button { chosen = item } label: {
+                    Text(item.title).lineLimit(1).minimumScaleFactor(0.8)
+                }
+                #if os(tvOS)
+                .buttonStyle(TVActionStyle(primary: selected, bar: true))
+                #else
+                .bluefinActionStyle(primary: selected)
+                #endif
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("league-" + item.id)
+            }
+            Button("More…") { more = true }.bluefinActionStyle()
+                .accessibilityLabel("More sports").accessibilityIdentifier("sportsMore")
+                .layoutPriority(1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Scores and play-by-play")
+    }
+
+    private var schedule: some View {
+        HStack(spacing: 12) {
+            Button { dayOffset -= 1 } label: { Image(systemName: "chevron.left") }
+                .accessibilityLabel("Previous day").disabled(dayOffset <= -365)
+            Button { dayOffset = 0 } label: {
+                if dayOffset == 0 { Text("Today") }
+                else { Text(date, format: .dateTime.month(.abbreviated).day()) }
+            }.accessibilityHint("Return to today")
+            Button { dayOffset += 1 } label: { Image(systemName: "chevron.right") }
+                .accessibilityLabel("Next day").disabled(dayOffset >= 365)
+            Spacer()
+            #if os(tvOS)
+            Text(date, style: .date).font(.headline).lineLimit(1)
+            Spacer()
+            #endif
+            NavigationLink(destination: SportsGuideDashboard(sports: sports)) {
+                Image(systemName: "tv")
+            }.accessibilityLabel("Sports on your live TV")
+            if competition.legacy != nil {
+                Button { favoritesOnly.toggle() } label: {
+                    Image(systemName: favoritesOnly ? "star.fill" : "star")
+                }.accessibilityLabel("Following").accessibilityValue(favoritesOnly ? "Following only" : "All games")
+                NavigationLink(destination: SportsSettingsView(sports: sports)) {
+                    Image(systemName: "slider.horizontal.3")
+                }.accessibilityLabel("Manage following")
+            }
+        }
+        #if os(tvOS)
+        .buttonStyle(TVActionStyle(bar: true))
+        .focusSection()
+        #else
+        .frame(minHeight: 44)
+        .buttonStyle(.borderless)
+        #endif
+        .padding(.horizontal, 8)
+    }
+
+    private var legacyBoard: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                #if os(tvOS)
-                HStack(spacing: BluefinTVLayout.controlSpacing) {
-                    NavigationLink(destination: SportsDiscoveryView(sports: sports)) {
-                        Label("All sports", systemImage: "sportscourt")
-                    }
-                    .bluefinActionStyle()
-                    .accessibilityIdentifier("sportsExploreAll")
-                    NavigationLink(destination: SportsSettingsView(sports: sports)) {
-                        Label("Manage following", systemImage: "slider.horizontal.3")
-                    }.bluefinActionStyle()
-                    Spacer()
-                }.focusSection()
-                #else
-                NavigationLink(destination: SportsDiscoveryView(sports: sports)) {
-                    Label("Explore all sports and competitions", systemImage: "sportscourt")
-                        .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
-                }.buttonStyle(.bordered).accessibilityIdentifier("sportsExploreAll")
-                #endif
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 18) {
-                        ForEach(SportsScoreLeague.allCases) { item in
-                            Button { league = item } label: {
-                                #if os(tvOS)
-                                if league == item { Label(item.title, systemImage: "checkmark") }
-                                else { Text(item.title) }
-                                #else
-                                Text(item.title).font(.subheadline.weight(.semibold)).padding(.horizontal, 18).padding(.vertical, 12)
-                                    .background(league == item ? BluefinStyle.text.opacity(0.15) : .clear, in: Capsule())
-                                #endif
-                            }
-                            #if os(tvOS)
-                            .bluefinActionStyle(primary: league == item)
-                            #else
-                            .buttonStyle(.plain)
-                            #endif
-                            .accessibilityAddTraits(league == item ? .isSelected : [])
-                        }
-                    }
-                    #if os(tvOS)
-                    .padding(.vertical, 12)
-                    .focusSection()
-                    #endif
-                }
                 VStack(spacing: 0) {
-                    VStack(spacing: 16) {
-                        #if os(tvOS)
-                        HStack(spacing: 12) {
-                            ForEach(SportsDay.allCases) { day in
-                                Button(day.rawValue) { selection.wrappedValue = day }
-                                    .bluefinTVChoice(selected: selection.wrappedValue == day)
-                            }
-                        }
-                        .accessibilityElement(children: .contain)
-                        .accessibilityLabel("Schedule")
-                        .focusSection()
-                        #else
-                        Picker("Schedule", selection: selection) {
-                            ForEach(SportsDay.allCases) { Text($0.rawValue).tag($0) }
-                        }.pickerStyle(.segmented)
-                        #endif
-                        HStack {
-                            Button { dayOffset = max(-365, dayOffset - 1) } label: {
-                                Image(systemName: "chevron.left").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Previous day")
-                            Spacer()
-                            Text(date, style: .date).font(.headline)
-                            Spacer()
-                            Button { dayOffset = min(365, dayOffset + 1) } label: {
-                                Image(systemName: "chevron.right").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Next day")
-                        }
-                        #if os(tvOS)
-                        .bluefinActionStyle()
-                        #else
-                        .buttonStyle(.plain)
-                        #endif
-                        HStack {
-                            Button { favoritesOnly.toggle() } label: {
-                                Label("Following", systemImage: favoritesOnly ? "star.fill" : "star").font(.headline)
-                            }
-                            #if os(tvOS)
-                            .bluefinActionStyle(primary: favoritesOnly)
-                            #else
-                            .buttonStyle(.plain)
-                            #endif
-                            .accessibilityValue(favoritesOnly ? "Following teams and leagues" : "All games")
-                            Spacer()
-                            #if !os(tvOS)
-                            NavigationLink(destination: SportsSettingsView(sports: sports)) {
-                                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Manage following")
-                            #endif
-                        }
-                    }.padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 6)
                     ForEach(Array(events.enumerated()), id: \.element.id) { index, event in
                         if index > 0 { Divider().padding(.horizontal, 20) }
                         Button { selected = event } label: {
@@ -209,10 +227,6 @@ struct SportsDashboard: View {
                         if let updated = SportsScoreDate.parse(board.fetchedAt) { Text(updated, style: .time) }
                     }.font(.caption).foregroundStyle(.secondary)
                 }
-                NavigationLink(destination: SportsGuideDashboard(sports: sports)) {
-                    Label("Sports on your live TV", systemImage: "tv").font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                }.bluefinActionStyle()
             }
             #if os(tvOS)
             .padding(.horizontal, BluefinTVLayout.contentInset)
@@ -222,23 +236,7 @@ struct SportsDashboard: View {
             .padding(20).frame(maxWidth: 960).frame(maxWidth: .infinity)
             #endif
         }
-        .background(BluefinBackground())
-        #if !os(tvOS)
-        .navigationTitle("Sports")
-        #endif
-        .modifier(MusicNavigationTitle(large: true))
-        .sheet(item: $selected) { event in SportsEventView(event: event, sports: sports).environmentObject(store) }
-        .task(id: store.accountContext) { await sports.connect(store.session) }
-        .task(id: refreshKey) {
-            guard active, scenePhase == .active, !store.preview else { return }
-            repeat {
-                await scores.load(store: store, league: league, date: date)
-                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
-            } while !Task.isCancelled
-        }
         .bluefinRefresh { await scores.load(store: store, league: league, date: date) }
-        .onChange(of: active) { if !$0 { selected = nil } }
-        .onChange(of: store.accountContext) { _ in selected = nil; favoritesOnly = false }
     }
 }
 
@@ -282,7 +280,6 @@ private struct SportsScoreRow: View {
     let preferences: SportsPreferences?
     var body: some View {
         VStack(spacing: 14) {
-            Text(event.league.uppercased()).font(.caption.bold()).foregroundStyle(.secondary)
             HStack(alignment: .center, spacing: 10) {
                 team(event.away, trailing: false)
                 VStack(spacing: 6) {
@@ -586,30 +583,12 @@ struct SportsEventView: View {
                     .accessibilityValue(firstDownPosition == nil ? "" :
                         "Line to gain, \(football.firstDown?.yardsToGain ?? 0) yards ahead")
                     .accessibilityIdentifier("publicSportsLineToGain")
-                GeometryReader { proxy in
-                    let inset: CGFloat = 10
-                    let span = max(0, proxy.size.width - 2 * inset)
-                    ZStack(alignment: .leading) {
-                        Capsule().strokeBorder(BluefinStyle.accent)
-                        HStack(spacing: 0) {
-                            ForEach(0..<9) { _ in
-                                Spacer(minLength: 0)
-                                Rectangle().fill(BluefinStyle.accent)
-                                    .frame(width: 1, height: 10)
-                            }
-                            Spacer(minLength: 0)
-                        }.padding(.horizontal, inset)
-                        if let firstDownPosition {
-                            Rectangle().fill(BluefinStyle.text).frame(width: 2, height: 20)
-                                .offset(x: inset - 1 + span * firstDownPosition)
-                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.5), value: firstDownPosition)
-                        }
-                        Circle().fill(BluefinStyle.accent).frame(width: 16, height: 16)
-                            .overlay { Circle().strokeBorder(BluefinStyle.background, lineWidth: 2) }
-                            .offset(x: inset - 8 + span * position)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.5), value: position)
-                    }
-                }.frame(height: 24).accessibilityHidden(true)
+                SportsSurface(sport: "football", point: CGPoint(x: position, y: 0.5),
+                              gain: firstDownPosition, caption: "\(football.yardsToEndzone) yards to the end zone")
+            } else if let play = current.plays?.last(where: { $0.surfacePoint != nil }),
+                      let point = play.surfacePoint,
+                      let league = SportsScoreLeague(rawValue: current.league) {
+                SportsSurface(sport: league.sport, point: point, caption: SportsSurface.caption(league.sport, play))
             }
             if let state = providerState {
                 SportsProviderGameState(state: state, event: current)
@@ -939,5 +918,307 @@ struct SportsEventView: View {
             catch { try Task.checkCancellation() }
         }
         return try await publicFeed()
+    }
+}
+
+
+private struct SportsChooser: View {
+    @State var order: [ScoreCompetition]
+    let active: ScoreCompetition
+    let save: ([ScoreCompetition]) -> Void
+    let select: (ScoreCompetition) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var directory = SportsDiscoveryStore()
+    @State private var sport: SportsDiscoveryRecord?
+    @State private var editing = false
+    @State private var picked: String?
+    @FocusState private var editorFocus: String?
+    @State private var query = ""
+
+    private var unpinned: [ScoreCompetition] {
+        let pinned = Set(order.map(\.id))
+        return ScoreCompetition.suggestions.filter { !pinned.contains($0.id) }
+    }
+    private var directoryRequest: SportsDiscoveryRequest { SportsDiscoveryRequest(sport: sport?.sport) }
+    private var columns: [GridItem] {
+        #if os(tvOS)
+        [GridItem(.adaptive(minimum: 410), spacing: 32)]
+        #else
+        [GridItem(.adaptive(minimum: 280), spacing: 16)]
+        #endif
+    }
+    private func matches(_ text: String) -> Bool {
+        query.isEmpty || text.localizedCaseInsensitiveContains(query)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                if sport != nil {
+                    Button { sport = nil; query = "" } label: { Image(systemName: "chevron.left") }
+                        .bluefinActionStyle().accessibilityLabel("All sports")
+                }
+                if sport == nil && !editing {
+                    Button("Edit") { editing = true; query = "" }.bluefinActionStyle()
+                        .accessibilityIdentifier("sportsEdit")
+                }
+                Spacer()
+                Text(editing ? "Edit sports" : sport?.name.capitalized ?? "More sports").font(.title2.bold())
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                Spacer()
+                Button("Done") {
+                    if editing { picked = nil; editing = false }
+                    else { dismiss() }
+                }.bluefinActionStyle().accessibilityIdentifier("sportsDone")
+            }
+            #if os(tvOS)
+            .focusSection()
+            #endif
+            if editing {
+                editor
+            } else {
+                #if !os(tvOS)
+                TextField("Filter sports and leagues", text: $query).textFieldStyle(.roundedBorder)
+                #endif
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if sport == nil {
+                            let rows = order.filter { matches($0.title) }
+                            if !rows.isEmpty {
+                                Text("Your sports").font(.headline)
+                                choices(rows)
+                            }
+                        }
+                        Text(sport == nil ? "All sports" : "Leagues & competitions").font(.headline)
+                        directoryGrid
+                        if sport == nil {
+                            let others = unpinned.filter { matches($0.title) }
+                            if !others.isEmpty {
+                                Text("More leagues & tours").font(.headline)
+                                choices(others)
+                            }
+                        }
+                    }.padding(12)
+                }.id(sport?.id)
+            }
+        }
+        #if os(tvOS)
+        .frame(width: 1340)
+        #endif
+        .padding(24).background(BluefinBackground()).foregroundStyle(BluefinStyle.text)
+        .task(id: directoryRequest.key) {
+            let request = directoryRequest
+            await directory.activate(request) { request == directoryRequest && !Task.isCancelled }
+        }
+        .onDisappear { directory.invalidate() }
+        #if os(tvOS)
+        .onExitCommand {
+            if picked != nil { picked = nil }
+            else if editing { editing = false }
+            else if sport != nil { sport = nil }
+            else { dismiss() }
+        }
+        #endif
+    }
+
+    private var directoryGrid: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            LazyVGrid(columns: columns, spacing: 18) {
+                ForEach(directory.records) { row in
+                    let item = directory.names[row.id] ?? row
+                    if matches(item.name) {
+                        if sport == nil && item.slug == nil {
+                            Button { sport = item; query = "" } label: {
+                                HStack {
+                                    Label(item.name.capitalized, systemImage: BroadcastSymbol.name(item.name))
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                }.padding(14).contentShape(Rectangle())
+                            }.bluefinMediaCardStyle().accessibilityIdentifier("sport-" + item.sport)
+                        } else if item.slug != nil && item.sport == sport?.sport {
+                            choice(ScoreCompetition(item))
+                        }
+                    }
+                }
+            }
+            if directory.loading { ProgressView("Loading competitions") }
+            if let failure = directory.failure {
+                Text(failure).font(.callout)
+                Button("Try again") { Task { await directory.retry { !Task.isCancelled } } }.bluefinActionStyle()
+            } else if !directory.loading && directory.records.isEmpty && !directory.canNext {
+                Text("No competitions are listed right now.").font(.callout)
+            }
+            if directory.canPrevious || directory.canNext {
+                HStack {
+                    ForEach([-1, 1], id: \.self) { step in
+                        Button(step < 0 ? "Previous" : "More leagues") {
+                            Task { await directory.move(step) { !Task.isCancelled } }
+                        }.bluefinActionStyle()
+                            .disabled(directory.loading || !(step < 0 ? directory.canPrevious : directory.canNext))
+                    }
+                }
+            }
+        }
+    }
+    private func choices(_ items: [ScoreCompetition]) -> some View {
+        LazyVGrid(columns: columns, spacing: 18) {
+            ForEach(items) { item in choice(item) }
+        }
+    }
+    private func choice(_ item: ScoreCompetition) -> some View {
+        let pinned = order.contains { $0.id == item.id }
+        return HStack {
+            Button { select(item) } label: {
+                HStack {
+                    Text(item.title).lineLimit(2).minimumScaleFactor(0.8)
+                    Spacer()
+                    if active.id == item.id { Image(systemName: "checkmark") }
+                }.padding(12).frame(minHeight: 48).contentShape(Rectangle())
+            }.bluefinMediaCardStyle().accessibilityIdentifier("choose-" + item.id)
+            Button {
+                if pinned { order.removeAll { $0.id == item.id } }
+                else { order.insert(item, at: 0) }
+                save(order)
+            } label: { Image(systemName: pinned ? "pin.fill" : "pin").frame(minWidth: 32, minHeight: 36) }
+            .bluefinActionStyle()
+            .disabled(pinned ? order.count == 1 : order.count >= 128)
+            .accessibilityLabel((pinned ? "Unpin " : "Pin first ") + item.title)
+            .accessibilityIdentifier("pin-" + item.id)
+        }.background(BluefinStyle.secondaryBackground, in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    @ViewBuilder private var editor: some View {
+        #if os(tvOS)
+        Text("Select a league, move it up or down, then select again to place it. The first leagues appear on the bar.")
+            .font(.callout)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 12) {
+                    ForEach(order) { item in
+                        Button { picked = picked == item.id ? nil : item.id } label: {
+                            HStack {
+                                Text(item.title)
+                                Spacer()
+                                Image(systemName: picked == item.id ? "arrow.up.arrow.down" : "line.3.horizontal")
+                            }.frame(maxWidth: 920)
+                        }
+                        .buttonStyle(TVActionStyle(primary: picked == item.id, bar: true))
+                        .accessibilityIdentifier("move-" + item.id)
+                        .accessibilityValue(picked == item.id ? "Moving" : "Select to move")
+                        .id(item.id)
+                        .focused($editorFocus, equals: item.id)
+                        .onMoveCommand { direction in
+                            guard picked == item.id, direction == .up || direction == .down,
+                                  let index = order.firstIndex(where: { $0.id == item.id }) else { return }
+                            let next = index + (direction == .up ? -1 : 1)
+                            guard order.indices.contains(next) else { return }
+                            order.swapAt(index, next)
+                            save(order)
+                            proxy.scrollTo(item.id, anchor: .center)
+                            Task { @MainActor in
+                                await Task.yield()
+                                if picked == item.id { editorFocus = item.id }
+                            }
+                        }
+                    }
+                }.padding(16)
+            }
+            .onAppear { editorFocus = order.first?.id }
+        }
+        #else
+        Text("Drag leagues into order. The first ones appear on the bar. Pin more leagues in More sports.").font(.callout)
+        List {
+            ForEach(order) { item in
+                Text(item.title).listRowBackground(BluefinStyle.listSurface)
+            }.onMove { offsets, destination in
+                order.move(fromOffsets: offsets, toOffset: destination)
+                save(order)
+            }
+        }.environment(\.editMode, .constant(.active))
+        #endif
+    }
+}
+
+
+/// Only render coordinates with a provider-reported source. The label describes
+/// the point in time so an old shot cannot be mistaken for live tracking.
+struct SportsSurface: View {
+    let sport: String
+    let point: CGPoint
+    var gain: Double? = nil
+    let caption: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    static func caption(_ sport: String, _ play: SportsScoreEvent.Play) -> String {
+        let name = sport == "soccer" ? "Last reported action" : "Last reported shot"
+        return [name, play.clock].compactMap { $0 }.joined(separator: " · ")
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GeometryReader { proxy in
+                let width = proxy.size.width
+                let height = proxy.size.height
+                let radius: CGFloat = sport == "hockey" ? height * 0.27 : 8
+                ZStack {
+                    RoundedRectangle(cornerRadius: radius)
+                        .fill(BluefinStyle.accent.opacity(0.12))
+                        .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(BluefinStyle.text.opacity(0.7), lineWidth: 1.5))
+                    Canvas { context, size in
+                        func line(_ x: CGFloat, _ y: CGFloat, _ x2: CGFloat, _ y2: CGFloat, bold: Bool = false) {
+                            var path = Path()
+                            path.move(to: CGPoint(x: x * width, y: y * height))
+                            path.addLine(to: CGPoint(x: x2 * width, y: y2 * height))
+                            context.stroke(path, with: .color(BluefinStyle.text.opacity(bold ? 0.8 : 0.45)), lineWidth: bold ? 2 : 1)
+                        }
+                        func circle(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat) {
+                            let r = height * radius
+                            let path = Path(ellipseIn: CGRect(x: width * x - r, y: height * y - r, width: 2 * r, height: 2 * r))
+                            context.stroke(path, with: .color(BluefinStyle.text.opacity(0.55)), lineWidth: 1.5)
+                        }
+                        line(0.5, 0, 0.5, 1, bold: true)
+                        if sport == "football" {
+                            for index in 1..<20 {
+                                let x = CGFloat(index) / 20
+                                if index.isMultiple(of: 2) { line(x, 0, x, 1) }
+                                else { line(x, 0.28, x, 0.35); line(x, 0.65, x, 0.72) }
+                            }
+                        } else {
+                            circle(0.5, 0.5, 0.14)
+                            for end: CGFloat in [0, 1] {
+                                let sign: CGFloat = end == 0 ? 1 : -1
+                                if sport == "hockey" {
+                                    let zone = end + sign * 0.36
+                                    line(zone, 0, zone, 1, bold: true)
+                                    for y: CGFloat in [0.27, 0.73] { circle(end + sign * 0.19, y, 0.15) }
+                                } else {
+                                    let basketball = sport == "basketball"
+                                    let edge = end + sign * 0.18, inset: CGFloat = basketball ? 0.34 : 0.23
+                                    line(end, inset, edge, inset); line(edge, inset, edge, 1 - inset)
+                                    line(edge, 1 - inset, end, 1 - inset)
+                                    if basketball {
+                                        circle(edge, 0.5, 0.12)
+                                        circle(end + sign * 0.056, 0.5, 0.035)
+                                        circle(end + sign * 0.056, 0.5, 0.45)
+                                    } else {
+                                        line(end, 0.4, end + sign * 0.06, 0.4)
+                                        line(end + sign * 0.06, 0.4, end + sign * 0.06, 0.6)
+                                        line(end + sign * 0.06, 0.6, end, 0.6)
+                                    }
+                                }
+                            }
+                        }
+                    }.clipShape(RoundedRectangle(cornerRadius: radius))
+                    if let gain {
+                        Rectangle().fill(BluefinStyle.accent).frame(width: 3)
+                            .position(x: gain * width, y: height / 2)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: gain)
+                    }
+                    Circle().fill(BluefinStyle.accent)
+                        .overlay(Circle().stroke(BluefinStyle.deepNavy, lineWidth: 2))
+                        .frame(width: 18, height: 18).background(Circle().fill(BluefinStyle.accent.opacity(0.24)).padding(-7))
+                        .position(x: point.x * width, y: point.y * height)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.48), value: point)
+                }
+            }.aspectRatio(2.15, contentMode: .fit).frame(maxWidth: 520)
+            Text(caption).font(.caption.monospacedDigit())
+        }.padding(12).accessibilityElement(children: .combine)
     }
 }

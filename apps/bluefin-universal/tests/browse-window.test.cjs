@@ -5,7 +5,7 @@ const series='11111111111141118111111111111111',episode='22222222222242228222222
 test('episode presentation uses the series and retains exact episode identity',()=>{
  const item={Id:episode,Type:'Episode',Name:'The Big Quiet',SeriesName:'The Adventures of Pete & Pete',SeriesId:series,ParentIndexNumber:2,IndexNumber:4};
  assert.equal(title(item),'The Adventures of Pete & Pete');assert.equal(subtitle(item),'S2 E4 · The Big Quiet');
- assert.deepEqual(artwork(item,true),[{id:series,type:'Thumb'},{id:series,type:'Backdrop'},{id:series,type:'Primary'}]);
+ assert.deepEqual(artwork(item,true),[{id:episode,type:'Primary'},{id:series,type:'Thumb'},{id:series,type:'Backdrop'},{id:series,type:'Primary'}]);
  assert.equal(item.Id,episode);
  assert.deepEqual(artwork({...item,SeriesId:undefined}),[]);
 });

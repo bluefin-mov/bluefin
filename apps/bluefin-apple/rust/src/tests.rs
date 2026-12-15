@@ -984,3 +984,45 @@ fn approved_device_self_upgrade_keeps_internal_binding_and_primary_key_intent() 
         json!({"intent":"device_connect","lifetimeSeconds":1800,"includeImages":false})
     );
 }
+
+
+#[test]
+fn recording_checks_the_program_and_posts_only_its_timer() {
+    use std::io::Write;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}/", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let defaults = r#"{"Id":"template","ProgramId":"p","ChannelId":"c","StartDate":"2026-12-18T17:00:00Z","EndDate":"2026-12-18T18:00:00Z","PrePaddingSeconds":60}"#;
+        for (route, body) in [("GET /LiveTv/Timers/Defaults?programId=p", defaults), ("POST /LiveTv/Timers ", "")] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = String::new();
+            loop {
+                let mut bytes = [0; 4096];
+                let n = socket.read(&mut bytes).unwrap();
+                assert!(n > 0);
+                request.push_str(std::str::from_utf8(&bytes[..n]).unwrap());
+                if request.contains("\r\n\r\n") && (!body.is_empty() || request.ends_with('}')) {
+                    break;
+                }
+            }
+            assert!(request.starts_with(route));
+            if body.is_empty() {
+                let timer: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(timer["ProgramId"], "p");
+                assert_eq!(timer["Type"], "Timer");
+                assert_eq!(timer["PrePaddingSeconds"], 60);
+                assert!(timer.get("Id").is_none());
+            }
+            let status = if body.is_empty() { "204 No Content" } else { "200 OK" };
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut request = json!({"operation":"recordProgram","server":server,"allowLocalHttp":true,"token":"secret","userId":"u","channelId":"c","programId":"p"});
+    assert_eq!(call(&request).unwrap()["scheduled"], true);
+    worker.join().unwrap();
+    let (server, worker) = mock("200 OK", r#"{"ProgramId":"p","ChannelId":"other"}"#);
+    request["server"] = json!(server);
+    assert!(call(&request).unwrap_err().contains("schedule changed"));
+    worker.join().unwrap();
+}

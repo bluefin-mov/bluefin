@@ -134,6 +134,7 @@ pub struct Request {
     pub country: Option<String>,
     pub cursor: Option<String>,
     pub query: Option<String>,
+    pub archive_shelf: Option<String>,
     pub parent_item_id: Option<String>,
     pub item_id: Option<String>,
     pub action: String,
@@ -152,6 +153,7 @@ impl Request {
                     | "freeLibrariesEnabled"
                     | "cursor"
                     | "query"
+                    | "archiveShelf"
                     | "parentItemId"
                     | "itemId"
                     | "action"
@@ -184,6 +186,7 @@ impl Request {
                 "sourceId",
                 "cursor",
                 "query",
+                "archiveShelf",
                 "parentItemId",
                 "itemId",
                 "action",
@@ -199,6 +202,7 @@ impl Request {
                 country,
                 cursor: None,
                 query: None,
+                archive_shelf: None,
                 parent_item_id: None,
                 item_id: None,
                 action: "play".into(),
@@ -223,6 +227,15 @@ impl Request {
         let cursor = optional_string(input, "cursor", 40)?;
         let parent_item_id = optional_string(input, "parentItemId", 128)?;
         let item_id = optional_string(input, "itemId", 256)?;
+        let archive_shelf = optional_string(input, "archiveShelf", 16)?;
+        if let Some(shelf) = archive_shelf.as_deref()
+            && (operation != Operation::Browse
+                || source != "internet-archive"
+                || parent_item_id.is_some()
+                || !matches!(shelf, "books" | "audiobooks"))
+        {
+            return Err("Choose a supported Archive shelf");
+        }
         let action = optional_string(input, "action", 20)?.unwrap_or_else(|| "play".into());
         if !matches!(action.as_str(), "play" | "download" | "read") {
             return Err("This media action is unavailable");
@@ -274,6 +287,7 @@ impl Request {
             country,
             cursor,
             query,
+            archive_shelf,
             parent_item_id,
             item_id,
             action,

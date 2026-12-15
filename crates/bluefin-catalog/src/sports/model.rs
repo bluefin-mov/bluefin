@@ -164,6 +164,10 @@ pub struct Play {
     pub away_score: Option<String>,
     pub scoring: bool,
     pub team_id: Option<String>,
+    /// Last reported play location in thousandths of the playing surface.
+    /// No tracking or dead reckoning between reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<[u16; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

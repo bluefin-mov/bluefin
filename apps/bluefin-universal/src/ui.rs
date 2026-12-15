@@ -140,6 +140,8 @@ pub struct Bluefin {
     #[cfg(not(target_arch = "wasm32"))]
     native_focused: bool,
     model: Model,
+    tab_draft: Option<Vec<Section>>,
+    tabs: Vec<Section>,
     query: String,
     filters: SearchFilters,
     facets: Option<Facets>,
@@ -219,6 +221,11 @@ impl Default for Bluefin {
             #[cfg(not(target_arch = "wasm32"))]
             native_focused: false,
             model: Model::default(),
+            tab_draft: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            tabs: navigation::ordered(preferences.as_ref().map_or(&[], |prefs| prefs.tab_order.as_slice())),
+            #[cfg(target_arch = "wasm32")]
+            tabs: navigation::ordered(&[]),
             query: String::new(),
             filters: SearchFilters::default(),
             facets: None,
@@ -499,38 +506,63 @@ impl Bluefin {
     }
     fn navigation(&mut self, ui: &mut egui::Ui, compact: bool) {
         let current = self.model.section;
-        if compact {
+        let order = self.tabs.clone();
+        let pins = &order[..4];
+        let more = if compact {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.columns(5, |columns| {
-                for (col, dest) in columns.iter_mut().zip(navigation::TABS) {
-                    if navigation::entry(col, Some(dest), current, true).clicked() {
+                for (col, &dest) in columns.iter_mut().zip(pins) {
+                    if navigation::entry(col, Some(dest), current, true, pins).clicked() {
                         self.open_section(col.ctx(), dest);
                     }
                 }
-                let more = navigation::entry(&mut columns[4], None, current, true);
-                egui::Popup::menu(&more).width(176.0).show(|menu| {
-                    for dest in navigation::MORE {
-                        if navigation::entry(menu, Some(dest), current, false).clicked() {
-                            self.open_section(menu.ctx(), dest);
-                            menu.close();
-                        }
+                navigation::entry(&mut columns[4], None, current, true, pins)
+            })
+        } else {
+            for dest in pins.iter().copied().chain([Section::Search]) {
+                let response = navigation::entry(ui, Some(dest), current, false, pins);
+                if response.gained_focus() {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                }
+                if response.clicked() { self.open_section(ui.ctx(), dest); }
+            }
+            navigation::entry(ui, None, current, false, pins)
+        };
+        if more.gained_focus() { more.scroll_to_me(Some(egui::Align::Center)); }
+        egui::Popup::menu(&more).width(200.0).show(|menu| {
+            egui::ScrollArea::vertical().max_height((menu.ctx().content_rect().height() - 40.0).max(100.0)).show(menu, |menu| {
+                for dest in [Section::Account].into_iter().chain(order[4..].iter().copied())
+                    .chain([Section::Collections]).chain(compact.then_some(Section::Search)) {
+                    if navigation::entry(menu, Some(dest), current, false, pins).clicked() {
+                        self.open_section(menu.ctx(), dest);
+                        menu.close();
                     }
-                });
+                }
+                if menu.button("Edit navigation").clicked() {
+                    self.tab_draft = Some(order.clone());
+                    menu.close();
+                }
             });
-            return;
-        }
-        for dest in Section::PRIMARY.into_iter().chain(Section::UTILITIES) {
-            if dest == Section::Search {
-                ui.add_space(16.0);
-                ui.small("Library tools");
+        });
+        if let Some(draft) = &mut self.tab_draft {
+            let mut keep = true;
+            let mut save = false;
+            egui::Window::new("Edit navigation").open(&mut keep)
+                .collapsible(false).resizable(false).vscroll(true).show(ui.ctx(), |ui| {
+                    navigation::editor(ui, draft);
+                    save = ui.button("Done").clicked();
+                });
+            if save {
+                self.tabs = draft.clone();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.public_preferences.tab_order = draft.iter().map(|s| s.title().to_owned()).collect();
+                    if self.public_preferences.save().is_err() {
+                        self.error = "Couldn’t save navigation. This order will last until Bluefin closes.".into();
+                    }
+                }
             }
-            let response = navigation::entry(ui, Some(dest), current, false);
-            if response.gained_focus() {
-                response.scroll_to_me(Some(egui::Align::Center));
-            }
-            if response.clicked() {
-                self.open_section(ui.ctx(), dest);
-            }
+            if save || !keep { self.tab_draft = None; }
         }
     }
     fn open_item(&mut self, ctx: &egui::Context, mut item: Item, start_playback: bool) {
@@ -622,18 +654,18 @@ impl Bluefin {
         ui.painter().rect_filled(
             footer,
             if tile { 8.0 } else { 0.0 },
-            egui::Color32::from_rgba_unmultiplied(6, 23, 39, 235),
+            egui::Color32::from_rgba_unmultiplied(7, 24, 40, 235),
         );
         let name = ui.painter().layout(
             item.name.clone(),
             egui::FontId::proportional(16.0),
-            egui::Color32::from_rgb(204, 208, 211),
+            egui::Color32::from_rgb(162, 172, 176),
             footer.width() - 20.0,
         );
         ui.painter().with_clip_rect(footer.shrink(8.0)).galley(
             footer.min + egui::vec2(10.0, 8.0),
             name,
-            egui::Color32::from_rgb(204, 208, 211),
+            egui::Color32::from_rgb(162, 172, 176),
         );
         let kind_label = match item.kind.as_str() {
             "Movie" => "Movie",
@@ -662,7 +694,7 @@ impl Bluefin {
             egui::Align2::LEFT_CENTER,
             meta,
             egui::FontId::proportional(12.0),
-            egui::Color32::from_rgb(130, 137, 165),
+            egui::Color32::from_rgb(128, 136, 165),
         );
         if item.progress() > 0.0 {
             let track = egui::Rect::from_min_size(
@@ -670,7 +702,7 @@ impl Bluefin {
                 egui::vec2(rect.width() * item.progress(), 4.0),
             );
             ui.painter()
-                .rect_filled(track, 2.0, egui::Color32::from_rgb(130, 137, 165));
+                .rect_filled(track, 2.0, egui::Color32::from_rgb(128, 136, 165));
         }
         if response.hovered() || response.has_focus() {
             ui.painter().rect_stroke(
@@ -3202,7 +3234,7 @@ mod layout_tests {
                     .filter(|(_, rect)| response.rect.contains(rect.center()))
                     .map(|(label, _)| label)
                     .collect();
-                if names.iter().any(|name| name == "Settings") {
+                if names.iter().any(|name| name == "More") {
                     reached_account = true;
                     break;
                 }
@@ -3237,10 +3269,9 @@ mod layout_tests {
                 height,
                 vec![key(egui::Key::Enter, false)],
             );
-            assert!(
-                app.model.section == Section::Account,
-                "keyboard did not activate Account"
-            );
+            let output = frame_at(&mut app, &ctx, width, height, vec![]);
+            assert!(labels(&output).iter().any(|(text, _)| text == "Settings"),
+                    "keyboard did not reveal Settings through More");
         }
     }
     #[test]
@@ -3276,8 +3307,8 @@ mod layout_tests {
             }
             let rect = labels(&output)
                 .into_iter()
-                .find(|(text, _)| text == "Settings")
-                .unwrap_or_else(|| panic!("Account is unreachable at {width}x{height}"))
+                .find(|(text, _)| text == "More")
+                .unwrap_or_else(|| panic!("More is unreachable at {width}x{height}"))
                 .1;
             assert!(
                 rect.top() >= 0.0 && rect.bottom() <= height,
@@ -3298,10 +3329,14 @@ mod layout_tests {
                 vec![egui::Event::PointerMoved(pos), click(true)],
             );
             let _ = frame_at(&mut app, &ctx, width, height, vec![click(false)]);
-            assert!(
-                app.model.section == Section::Account,
-                "Account did not activate at {width}x{height}"
-            );
+            let _ = frame_at(&mut app, &ctx, width, height, vec![]);
+            let output = frame_at(&mut app, &ctx, width, height, vec![]);
+            let settings = labels(&output).into_iter().find(|(text, _)| text == "Settings").unwrap().1.center();
+            for pressed in [true, false] {
+                let _ = frame_at(&mut app, &ctx, width, height, vec![egui::Event::PointerMoved(settings),
+                    egui::Event::PointerButton {pos:settings, button:egui::PointerButton::Primary, pressed, modifiers:egui::Modifiers::NONE}]);
+            }
+            assert!(app.model.section == Section::Account, "Settings did not activate at {width}x{height}");
         }
     }
     #[test]
@@ -3370,7 +3405,7 @@ mod layout_tests {
                         labels.extend(self::labels(&frame(&mut app, &ctx, width, vec![])));
                     }
                 }
-                if width <= 800.0 {
+                {
                     let pos = labels
                         .iter()
                         .find(|(label, _)| label == "More")
@@ -3396,6 +3431,7 @@ mod layout_tests {
                     let _ = frame(&mut app, &ctx, width, vec![]);
                     let menu = self::labels(&frame(&mut app, &ctx, width, vec![]));
                     for section in navigation::MORE {
+                        if section == Section::Search && labels.iter().any(|(label, _)| label == "Search") { continue; }
                         assert!(
                             menu.iter().any(|(label, rect)| label == section.title()
                                 && rect.top() > 0.0

@@ -79,7 +79,7 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
     access: FreeLibraryAccess, sourceId: String?, wide: Boolean, recheck: () -> Unit, done: () -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val dark = MaterialTheme.colorScheme.background == Color(0xFF061727)
+    val dark = MaterialTheme.colorScheme.background == Color(0xFF071828)
     val owner = remember(target) { core.account }
     var revision by remember(target) { mutableIntStateOf(0) }
     var failure by remember(target) { mutableStateOf<String?>(null) }
@@ -94,7 +94,7 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
     val available = remember(target) {
         runCatching {
             WebView(context).apply {
-                setBackgroundColor(android.graphics.Color.parseColor(if (dark) "#061727" else "#CCD0D3"))
+                setBackgroundColor(android.graphics.Color.parseColor(if (dark) "#071828" else "#A2ACB0"))
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.allowFileAccess = false
@@ -199,7 +199,7 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
     }
     SideEffect {
         if (web != null && !closed) {
-            val color = if (dark) "#061727" else "#CCD0D3"
+            val color = if (dark) "#071828" else "#A2ACB0"
             web.setBackgroundColor(android.graphics.Color.parseColor(color))
             web.evaluateJavascript("document.documentElement.style.backgroundColor='" + color +
                 "';if(document.body)document.body.style.backgroundColor='" + color + "';", null)
@@ -282,4 +282,62 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
             controls()
         }
     }
+}
+
+
+/** Unmodified YouTube browsing with no Bluefin auth headers, JS bridge, file or content access. */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable internal fun YouTubeBrowser(close: () -> Unit) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var failure by remember { mutableStateOf(false) }
+    val web = remember(context) {
+        runCatching {
+            WebView(context).apply {
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    mediaPlaybackRequiresUserGesture = true
+                    javaScriptCanOpenWindowsAutomatically = false
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                        val url = request.url
+                        if (!request.isForMainFrame) return false
+                        return url.scheme != "https" || url.userInfo != null || url.port != -1 ||
+                            url.host !in setOf("m.youtube.com", "www.youtube.com", "youtube.com", "youtu.be",
+                                "consent.youtube.com", "consent.google.com", "music.youtube.com")
+                    }
+                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                        if (request.isForMainFrame) failure = true
+                    }
+                }
+                loadUrl("https://m.youtube.com/")
+            }
+        }.getOrNull()
+    }
+    BackHandler { if (web?.canGoBack() == true) web.goBack() else close() }
+    DisposableEffect(web, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) web?.onPause()
+            if (event == Lifecycle.Event.ON_RESUME) web?.onResume()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            web?.stopLoading()
+            web?.loadUrl("about:blank")
+            web?.destroy()
+        }
+    }
+    if (web == null || failure) {
+        Column(Modifier.padding(24.dp)) {
+            Text(if (web == null) "YouTube needs Android System WebView." else "YouTube couldn’t load.")
+            if (web != null) Button(onClick = { failure = false; web.reload() }) { Text("Try again") }
+            TextButton(onClick = close) { Text("Back") }
+        }
+    } else AndroidView(factory = { web }, modifier = Modifier.fillMaxSize())
 }

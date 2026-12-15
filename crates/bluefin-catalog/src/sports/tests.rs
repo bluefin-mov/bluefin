@@ -593,7 +593,10 @@ fn summary_pairs_named_stats_and_keeps_only_the_last_thousand_unique_plays() {
         0,
     )
     .unwrap();
-    assert_eq!(board.data.event.stats.len(), 49);
+    // 59 of the 60 rows still match. Pair before applying the 50-stat limit.
+    assert_eq!(board.data.event.stats.len(), 50);
+    assert_eq!(board.data.event.stats.first().unwrap().name, "stat1");
+    assert_eq!(board.data.event.stats.last().unwrap().name, "stat50");
     assert_eq!(board.data.event.plays.len(), 1);
 }
 

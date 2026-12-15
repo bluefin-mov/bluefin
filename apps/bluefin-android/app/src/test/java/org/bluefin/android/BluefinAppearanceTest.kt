@@ -5,9 +5,9 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BluefinAppearanceTest {
-    private val navy = Color(0xFF061727)
-    private val silver = Color(0xFFCCD0D3)
-    private val periwinkle = Color(0xFF8289A5)
+    private val navy = Color(0xFF071828)
+    private val silver = Color(0xFFA2ACB0)
+    private val periwinkle = Color(0xFF8088A5)
 
     @Test fun dayAndNightInvertTheExactNavyAndSilver() {
         val day = bluefinColorScheme(false)

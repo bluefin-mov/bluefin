@@ -44,7 +44,7 @@ impl Source {
                 media_source: channel.id.into(),
                 live_stream: None,
                 method: "Public broadcaster".into(),
-                hls: true,
+                hls: channel.stream_url.ends_with(".m3u8"),
                 live: true,
                 offset: 0.0,
                 selection: Selection::default(),
@@ -488,7 +488,8 @@ mod tests {
         for channel in bluefin_catalog::public_live::CHANNELS {
             let source = Source::live(channel.id).unwrap();
             assert_eq!(source.plan.url.as_str(), channel.stream_url);
-            assert!(source.plan.live && source.plan.hls);
+            assert!(source.plan.live);
+            assert_eq!(source.plan.hls, channel.stream_url.ends_with(".m3u8"));
             assert!(!source.plan.item.id.is_nil());
             assert_eq!(source.plan.media_source, channel.id);
             assert_ne!(

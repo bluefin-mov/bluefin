@@ -266,7 +266,7 @@ private struct AppleMusicContent: View {
                     Button("Retry connected catalog") { model.reload() }.disabled(model.loading)
                 }
             }
-            }.listRowBackground(BluefinStyle.secondaryBackground)
+            }.listRowBackground(BluefinStyle.listSurface)
         }
         .bluefinScreenSurface()
         #if os(iOS)
@@ -747,7 +747,7 @@ struct AppleMusicListenShelf: View {
                 } header: {
                     Text("From your Apple Music library")
                 }
-                .listRowBackground(BluefinStyle.background)
+                .listRowBackground(BluefinStyle.listSurface)
             }
             if !library.songs.isEmpty {
                 Section("Songs in your Apple Music library") {
@@ -758,14 +758,14 @@ struct AppleMusicListenShelf: View {
                         }
                     }
                 }
-                .listRowBackground(BluefinStyle.background)
+                .listRowBackground(BluefinStyle.listSurface)
             }
         }
         #if !os(tvOS)
         NavigationLink(destination: AppleMusicView(preferredSource: .library)) {
             Label(model.connected ? "Apple Music library" : "Connect Apple Music", systemImage: "music.note")
         }
-        .listRowBackground(BluefinStyle.background)
+        .listRowBackground(BluefinStyle.listSurface)
         #endif
     }
 }

@@ -8,7 +8,10 @@ import XCTest
 @MainActor final class PublicLiveTVTests: XCTestCase {
     func testActualCoreCatalogAndPlanNeedNoAccount() async throws {
         let channels = try await PublicLiveCatalog.channels()
-        XCTAssertEqual(channels.map(\.id), ["public-live-ebs", "public-live-ebsplus"])
+        XCTAssertEqual(channels.map(\.id), [
+            "public-live-ebs", "public-live-ebsplus", "public-live-rp-aac",
+            "public-live-rp-mellow", "public-live-rp-rock", "public-live-rp-global"
+        ])
         let name = "bluefin.freeTV.tests." + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { preferences.removePersistentDomain(forName: name) }

@@ -44,6 +44,24 @@ private struct SportsHomeCard: View {
     var body: some View {
         let airing = option.isAiring(on: now)
         VStack(alignment: .leading, spacing: 12) {
+            ZStack {
+                if let teams = option.event?.competitors, !teams.isEmpty {
+                    LinearGradient(colors: [BluefinStyle.brand.opacity(0.38), BluefinStyle.deepNavy],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                    HStack(spacing: width * 0.046) {
+                        ForEach(Array(teams.prefix(2).enumerated()), id: \.offset) { index, team in
+                            if index == 1 { Text("VS").font(.headline.bold()).foregroundStyle(BluefinStyle.moonSilver.opacity(0.7)) }
+                            SportsTeamLogo(team: team)
+                                .frame(width: width * 0.228, height: width * 0.228)
+                                .foregroundStyle(BluefinStyle.moonSilver)
+                        }
+                    }
+                } else {
+                    BroadcastArtwork(option: option)
+                }
+            }
+            .frame(width: width - 36, height: width * 0.36)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
             HStack {
                 if airing {
                     Label("On now", systemImage: "dot.radiowaves.left.and.right")
@@ -139,16 +157,79 @@ struct SportsBroadcastRow: View {
 
 private struct SportsTeamLogo: View {
     let team: SportsOption.Competitor
-    private var url: URL? {
-        guard let raw = team.logo, raw.count <= 1024, let p = URLComponents(string: raw),
-              p.scheme == "https", p.host == "a.espncdn.com", p.user == nil,
-              p.password == nil, p.port == nil, p.fragment == nil, p.query == nil else { return nil }
-        return p.url
-    }
+    @EnvironmentObject private var store: LibraryStore
+    @State private var logo: UIImage?
+    private var url: URL? { SportsLogoResource.publicURL(team.logo) }
     var body: some View {
-        AsyncImage(url: url) { image in image.resizable().scaledToFit() } placeholder: {
+        Group {
+            if let logo { Image(uiImage: logo).resizable().scaledToFit() }
+            else if let url {
+                AsyncImage(url: url) { image in image.resizable().scaledToFit() } placeholder: { initials }
+            } else { initials }
+        }.task(id: "\(store.accountContext)|\(team.logo ?? "")") {
+            logo = nil
+            guard let session = store.session, SportsLogoResource.hash(team.logo) != nil else { return }
+            let result = await Artwork.nativeSportsLogo(resource: team.logo, session: session)
+            if !Task.isCancelled { logo = result }
+        }.accessibilityHidden(true)
+    }
+    private var initials: some View {
+        Group {
             Text(String((team.abbreviation ?? team.name).prefix(3))).font(.caption2.bold())
                 .frame(maxWidth: .infinity, maxHeight: .infinity).background(.secondary.opacity(0.1), in: Circle())
         }.accessibilityHidden(true)
+    }
+}
+
+
+enum BroadcastSymbol {
+    static func name(_ title: String) -> String {
+        let text = " " + title.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + " "
+        let sports = [
+            ("basketball.fill", ["basketball", "nba", "wnba", "hoop", "hoops", "march madness"]),
+            ("suit.spade.fill", ["poker", "wpt", "holdem", "blackjack"]),
+            ("soccerball", ["soccer", "fifa", "epl", "mls", "premier league", "uefa"]),
+            ("football.fill", ["football", "nfl", "fantasy life", "gridiron", "super bowl"]),
+            ("baseball.fill", ["baseball", "mlb", "softball"]),
+            ("hockey.puck.fill", ["hockey", "nhl"]), ("tennisball.fill", ["tennis", "wimbledon"]),
+            ("flag.checkered", ["racing", "nascar", "formula", "indycar", "f1"]),
+            ("figure.golf", ["golf", "pga"]), ("figure.boxing", ["boxing", "ufc", "mma"]),
+            ("volleyball.fill", ["volleyball"]), ("figure.cricket", ["cricket"]),
+            ("figure.rugby", ["rugby"]), ("bicycle", ["cycling"]), ("figure.skiing.downhill", ["skiing"])
+        ]
+        return sports.first { _, words in words.contains { text.contains(" " + $0 + " ") } }?.0 ?? "sportscourt"
+    }
+}
+
+private struct BroadcastArtwork: View {
+    let option: SportsOption
+    @EnvironmentObject private var store: LibraryStore
+    @State private var art: UIImage?
+    @State private var channel = false
+    @State private var resolved = false
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [BluefinStyle.brand.opacity(0.45), BluefinStyle.deepNavy],
+                           startPoint: .topTrailing, endPoint: .bottomLeading)
+            if let art {
+                if channel { Image(uiImage: art).resizable().scaledToFit().padding(15) }
+                else { Color.clear.overlay(Image(uiImage: art).resizable().scaledToFill()).clipped() }
+            } else if resolved {
+                let symbol = BroadcastSymbol.name([option.displayTitle, option.channel_name ?? ""].joined(separator: " "))
+                Image(systemName: UIImage(systemName: symbol) != nil ? symbol : "sportscourt")
+                    .resizable().scaledToFit().padding(28).foregroundStyle(BluefinStyle.moonSilver)
+            }
+        }.accessibilityHidden(true)
+        .task(id: "\(store.accountContext)|\(option.id)|\(option.channel_id ?? "")") {
+            art = nil; resolved = false
+            defer { if !Task.isCancelled { resolved = true } }
+            guard let session = store.session else { return }
+            for (id, type) in [(option.item_id, "Program"), (option.channel_id ?? "", "TvChannel")] where !id.isEmpty {
+                let result = await Artwork.nativeImage(for: MediaItem(Id: id, Type: type), session: session,
+                                                       backdrop: type == "Program", thumbnailWidth: 640)
+                guard !Task.isCancelled else { return }
+                if let result { channel = type == "TvChannel"; art = result; return }
+            }
+        }
     }
 }
