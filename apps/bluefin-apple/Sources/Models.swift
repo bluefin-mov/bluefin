@@ -118,6 +118,10 @@ struct MediaItem: Codable, Identifiable, Hashable {
         return value
     }
     var isContainer: Bool { IsFolder == true || ["Series", "Season", "MusicAlbum", "MusicArtist", "CollectionFolder", "Folder", "BoxSet", "Playlist"].contains(Type ?? "") }
+    var playsVideoOnSelection: Bool {
+        !isContainer && ["Movie", "Episode", "Video", "MusicVideo", "Trailer", "TvChannel"]
+            .contains(Type ?? "")
+    }
     var subtitle: String {
         if let series = SeriesName { return "\(series) · S\(ParentIndexNumber ?? 1) E\(IndexNumber ?? 1)" }
         if Type == "Audio" || Type == "MusicAlbum" { return Artists?.joined(separator: ", ") ?? AlbumArtist ?? Album ?? "" }

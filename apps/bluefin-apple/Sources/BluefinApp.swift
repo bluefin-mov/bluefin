@@ -2797,7 +2797,7 @@ struct MediaShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: shelfSpacing) {
                     ForEach(items) { item in
-                        MediaNavigationLink(destination: .detail(item)) {
+                        MediaCardLink(item: item) {
                             if MediaShelfLayout.usesLandscape(type: item.Type, wide: usesLandscape) {
                                 LandscapeMediaTile(item: item).frame(width: landscapeWidth)
                             }
@@ -3003,7 +3003,7 @@ struct ItemGrid: View {
                                 if model.window.isDuplicate(at: index) {
                                     Color.clear.accessibilityHidden(true)
                                 } else if let item = model.window.item(at: index) {
-                                    MediaNavigationLink(destination: .detail(item)) { Poster(item: item) }.bluefinMediaCardStyle()
+                                    MediaCardLink(item: item) { Poster(item: item) }.bluefinMediaCardStyle()
                                 } else {
                                     VStack(alignment: .leading, spacing: 12) {
                                         RoundedRectangle(cornerRadius: 14).fill(.quaternary).aspectRatio(2 / 3, contentMode: .fit)
@@ -3069,7 +3069,10 @@ struct SearchView: View {
                 LocalAssistanceSpeechInput(text: $query, context: store.accountContext)
             }
         }
-        .onSubmit(of: .search) { Task { await store.recordHomeSearch(query: query) } }
+        .onSubmit(of: .search) {
+            committed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { await store.recordHomeSearch(query: query) }
+        }
         .task(id: query) {
             do { try await Task.sleep(nanoseconds: 350_000_000); try Task.checkCancellation(); committed = query.trimmingCharacters(in: .whitespacesAndNewlines) } catch {}
         }

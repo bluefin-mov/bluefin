@@ -6,6 +6,7 @@ import {Session, categories, searchScopes, searchLanes, mergeSearchPage} from '.
 import {createAdaptive as hlsPlayer, createPublicAdaptive, createPublicLibraryAdaptive} from './HlsPlayer';
 import publicChannels from './public-live.json';
 import {publicResource} from './media-policy.mjs';
+import {libraryItemOnSelection} from './catalog-selection.mjs';
 import {createPublicClient, publicMediaPlan, handoffAfterRetirement} from './public-client.mjs';
 import {PublicCatalogView} from './PublicCatalogView';
 import {PublicStationGuide,PublicLiveDirectoryView} from './PublicLiveDirectoryView';
@@ -113,7 +114,7 @@ export function App({deviceId}: Props) {
   function run(action: () => Promise<unknown>) {
     if (busy.current) return;
     busy.current = true;
-    action().catch(async () => { await stop(); setStatus('This action could not complete. Check sign-in or the negotiated media format.'); }).finally(() => { busy.current = false; });
+    action().catch(async (error:unknown) => { if((error as any)?.name==='AbortError')return;await stop(); setStatus('This action could not complete. Check sign-in or the negotiated media format.'); }).finally(() => { busy.current = false; });
   }
   function browseRequest() {
     browseController.current?.abort();const controller=new AbortController();browseController.current=controller;
@@ -121,7 +122,7 @@ export function App({deviceId}: Props) {
     return {client,signal:controller.signal,current:()=>serial===browseEpoch.current&&session.current===client&&active.current&&!controller.signal.aborted};
   }
   function browseAction(action:()=>Promise<unknown>) {
-    void action().catch((error:unknown)=>{if(active.current)setStatus(error instanceof Error?error.message:'This library request could not complete.');});
+    void action().catch((error:unknown)=>{if(active.current&&(error as any)?.name!=='AbortError')setStatus(error instanceof Error?error.message:'This library request could not complete.');});
   }
   async function chooseCategory(next:string) {
     const request=browseRequest();setCategory(next);setUtility(null);setSelected(null);setItems([]);setPages([]);
@@ -145,10 +146,14 @@ export function App({deviceId}: Props) {
     const found:Item[]=result.Items||[];setItems(previous=>mergeSearchPage({items:previous,next:page.next},result).items);
     const next=page.next+found.length;setCategoryPage({...page,next,total:found.length?Number(result.TotalRecordCount)||next:next});
   }
-  async function openItem(item:Item) {
+  async function openItem(item:Item, startPlayback=false) {
     const request=browseRequest();let key=item.Id;
     if(['Program','LiveTvProgram'].includes(item.Type)){if(!item.ChannelId)throw Error('This programme has no available channel.');key=item.ChannelId;}
-    const detail=await request.client.item(key.replace(/-/g,''),request.signal);if(request.current())setSelected(detail);
+    const detail=await request.client.item(key.replace(/-/g,''),request.signal);
+    if(!request.current())return;
+    if(startPlayback&&libraryItemOnSelection(detail)) {
+      await play(detail,detail.UserData?.PlaybackPositionTicks||0);
+    } else setSelected(detail);
   }
   async function openCollections(){
     const request=browseRequest();setUtility('collections');setSelected(null);setFilterPanel(null);setCategoryPage(null);setItems([]);setStatus('Loading collections…');
@@ -449,16 +454,18 @@ export function App({deviceId}: Props) {
   }
   function card(item:Item) {
     const progress=item.RunTimeTicks?Math.min(1,(item.UserData?.PlaybackPositionTicks||0)/item.RunTimeTicks):0;
-    return <Pressable key={item.Id} accessible accessibilityRole="button" accessibilityLabel={item.Name}
-      onFocus={()=>setFocused(item.Id)} onPress={()=>browseAction(()=>openItem(item))}
-      style={{width:190,height:item.Type==='MusicAlbum'?190:285,margin:10,backgroundColor:palette.panel,borderRadius:14,overflow:'hidden',
+    return <View key={item.Id} style={{width:210}}><Pressable accessible accessibilityRole="button" accessibilityLabel={item.Name}
+      onFocus={()=>setFocused(item.Id)} onPress={()=>run(()=>openItem(item,true))}
+      style={{width:190,height:['MusicAlbum','MusicArtist','Audio'].includes(item.Type)?190:['Movie','Series','Season'].includes(item.Type)?285:150,margin:10,backgroundColor:palette.panel,borderRadius:14,overflow:'hidden',
        borderWidth:3,borderColor:focused===item.Id?palette.accent:palette.line}}>
       <AccountArtwork client={session.current} item={item}/>
       <View style={{position:'absolute',bottom:0,left:0,right:0,padding:12,backgroundColor:'#061727dd'}}>
         <Text numberOfLines={3} style={{color:'#CCD0D3',fontSize:20,fontWeight:'600'}}>{item.Name}</Text>
         {progress>0&&<View style={{height:4,backgroundColor:'#CCD0D3',marginTop:8}}><View style={{height:4,width:(progress*100+'%') as any,backgroundColor:'#8289A5'}}/></View>}
       </View>
-    </Pressable>;
+    </Pressable>
+    {libraryItemOnSelection(item)&&control('Details for '+item.Name,()=>openItem(item),false,true)}
+    </View>;
   }
   function cards(values:Item[]){return <View style={{flexDirection:'row',flexWrap:'wrap'}}>{values.map(card)}</View>;}
   function filterChoices(){

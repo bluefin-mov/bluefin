@@ -622,3 +622,14 @@ test('Sports discovery uses the existing bounded anonymous route and excludes ar
   assert.deepEqual(JSON.parse(t.requests[0].options.body),request);
   assert.equal(t.requests[0].options.headers.Authorization,undefined);
 });
+
+test('reviewed public search works without an online service and obeys source country removal and master settings',async()=>{
+  const t=fixture({configuration:{schema:1,base:null}});await t.client.init();
+  const bunny=seeded('sample-bunny');assert(t.client.reviewedSearch('  '+bunny.title.toUpperCase()+'  ').some(item=>item.id===bunny.id));
+  assert.equal(t.requests.length,0);assert.deepEqual(t.client.reviewedSearch(' '),[]);
+  await t.client.remove(bunny);assert(!t.client.reviewedSearch(bunny.title).some(item=>item.id===bunny.id));
+  const book=seeded('book-253');assert(!t.client.reviewedSearch(book.title).some(item=>item.id===book.id));
+  await t.client.setCountry('US');assert(t.client.reviewedSearch(book.title).some(item=>item.id===book.id));
+  await t.client.setSource(book.sourceId,false);assert(!t.client.reviewedSearch(book.title).some(item=>item.id===book.id));
+  await t.client.setMaster(false);assert.deepEqual(t.client.reviewedSearch('a'),[]);
+});

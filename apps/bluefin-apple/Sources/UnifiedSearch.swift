@@ -414,7 +414,7 @@ struct SearchLaneRows<Row: View>: View {
                             MediaLoadingRow()
                         }
                     }
-                    .frame(height: rowHeight, alignment: .leading)
+                    .frame(minHeight: rowHeight, alignment: .leading)
                     .onAppear { model.appear(index) }
                     .onDisappear { model.disappear(index) }
                 }
@@ -650,7 +650,7 @@ struct UnifiedSearchResults: View {
         }
     }
     private func resultLink<LabelView: View>(_ item: MediaItem, @ViewBuilder label: @escaping () -> LabelView) -> some View {
-        MediaNavigationLink(destination: .searchResult(item, query: query, accountContext: store.accountContext), label: label)
+        MediaCardLink(item: item, query: query, label: label)
     }
 }
 
@@ -849,9 +849,7 @@ struct FreeMediaBrowseView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 14) {
                     ForEach(samples) { sample in
-                        NavigationLink {
-                            PreloadedSampleDetail(sample: sample) { remove(sample) }
-                        } label: {
+                        SampleCardLink(sample: sample, remove: { remove(sample) }) {
                             VStack(alignment: .leading, spacing: 7) {
                                 Color.clear.frame(width: width, height: width * 0.57)
                                     .overlay { FreeSampleArtwork(sample: sample) }
@@ -944,9 +942,7 @@ struct PreloadedSampleShelf: View {
         if !samples.isEmpty {
             Section("Preloaded Sample Pack") {
                 ForEach(samples) { sample in
-                    NavigationLink {
-                        PreloadedSampleDetail(sample: sample) { remove(sample) }
-                    } label: {
+                    SampleCardLink(sample: sample, remove: { remove(sample) }) {
                         Label {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(sample.item.title).font(.headline)
@@ -973,6 +969,36 @@ struct PreloadedSampleShelf: View {
         removed = PreloadedSample.removing(sample.id, from: removed)
     }
 
+}
+
+private struct SampleCardLink<CardLabel: View>: View {
+    let sample: PreloadedSample
+    let remove: () -> Void
+    @ViewBuilder let label: () -> CardLabel
+    @EnvironmentObject private var store: LibraryStore
+
+    var body: some View {
+        if sample.item.playsVideoOnSelection {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    Task { await store.play(sample.item, publicSample: true) }
+                } label: { label() }
+                .bluefinMediaCardStyle()
+                .disabled(store.startingPlayback)
+                .accessibilityHint(store.publicResumeTicks(sample.item) > 0 ? "Resumes video" : "Plays video")
+                NavigationLink {
+                    PreloadedSampleDetail(sample: sample, remove: remove)
+                } label: {
+                    Label("Details", systemImage: "info.circle").font(.caption)
+                }
+                .bluefinActionStyle()
+            }
+        } else {
+            NavigationLink {
+                PreloadedSampleDetail(sample: sample, remove: remove)
+            } label: { label() }
+        }
+    }
 }
 
 private struct PreloadedSampleDetail: View {

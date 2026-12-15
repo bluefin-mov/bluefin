@@ -665,17 +665,20 @@ private struct CatalogHitLink<Content: View>: View {
         case .library(let item):
             if item.Type == "Audio" {
                 Button {
+                    let context = store.accountContext
                     Task {
-                        if !query.isEmpty { await store.recordHomeSearch(query: query, selectedItem: item) }
+                        guard store.accountContext == context else { return }
                         await store.playMusic([item])
+                        if !query.isEmpty, store.accountContext == context {
+                            await store.recordHomeSearch(query: query, selectedItem: item)
+                        }
                     }
                 } label: { label() }
             } else {
-                MediaNavigationLink(destination: query.isEmpty ? .detail(item) :
-                        .searchResult(item, query: query, accountContext: store.accountContext), label: label)
+                MediaCardLink(item: item, query: query, label: label)
             }
         case .free(let source, let item):
-            NavigationLink(destination: FreeLibraryItemDetail(item: item, source: source), label: label)
+            FreeLibraryCardLink(item: item, source: source, label: label)
         case .hosted(let item):
             NavigationLink(destination: HostedCatalogDetail(item: item), label: label)
         case .music(let item):

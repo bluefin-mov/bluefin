@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {AppState, BackHandler, FlatList, Image, Linking, Pressable, ScrollView, Text, TextInput, useWindowDimensions, View} from 'react-native';
 import {bookSections, followingPage, leagues, loadCatalogPages, pageWindow, publicURL} from './public-client.mjs';
 import youtube from './youtube-catalog.cjs';
+import {publicVideoOnSelection, selectPublicItem} from './catalog-selection.mjs';
 import sports from './sports-presentation.cjs';
 import {SportsDiscoveryView} from './SportsDiscoveryView';
 
@@ -214,17 +215,18 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
         {valid&&!!problem&&control('Retry YouTube page',()=>void action(()=>loadYouTube(route,youtube.next(route.window)||route.window.known[0])))}
       </View>}/>;
   }
-  async function openItem(item:any){
+  async function openDetails(item:any){
     if(!client.visible(item))throw Error('This title is no longer available.');
     remember();request.current?.abort();++serial.current;setRoute({kind:'detail',item});setProblem('');
   }
   async function search(){
-    const text=query.trim();setRoute({kind:'search',queried:!!text});setRows([]);if(!text)return;
-    const owner=begin();setBusy(true);const found:any[]=[];let failures=0;
+    const text=query.trim(),owner=begin();setRoute({kind:'search',queried:!!text});setRows([]);setProblem('');
+    if(!text){setBusy(false);return;}
+    setBusy(true);const found:any[]=client.reviewedSearch(text),seen=new Set(found.map((item:any)=>item.sourceId+'/'+item.id));let failures=0;setRows(found.slice());
     try{
       for(const source of client.sources()){
         if(!client.enabled(source.id)||!source.supportsSearch)continue;
-        try{const page=await client.browse(source.id,{query:text},owner.signal);found.push(...page.items.filter((item:any)=>client.visible(item)));}
+        try{const page=await client.browse(source.id,{query:text},owner.signal);for(const item of page.items){const key=item.sourceId+'/'+item.id;if(found.length<200&&!seen.has(key)&&client.visible(item)){seen.add(key);found.push(item);}}}
         catch(error){if((error as any)?.name==='AbortError')throw error;failures++;}
         if(!owner.current())return;setRows(found.slice(0,200));
       }
@@ -289,15 +291,17 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
     </View>;
   }
   function itemCard(item:any){
-    return <Pressable key={item.sourceId+'/'+item.id} accessibilityRole="button" accessibilityLabel={item.title}
-      onFocus={()=>setFocused(item.sourceId+'/'+item.id)} onPress={()=>void action(()=>openItem(item))}
+    return <View key={item.sourceId+'/'+item.id}><Pressable accessibilityRole="button" accessibilityLabel={item.title}
+      onFocus={()=>setFocused(item.sourceId+'/'+item.id)} onPress={()=>void action(()=>selectPublicItem(client,item,play,openDetails))}
       style={{flexDirection:'row',padding:14,marginVertical:6,borderWidth:2,borderRadius:12,borderColor:focused===item.sourceId+'/'+item.id?palette.accent:palette.line,backgroundColor:palette.panel}}>
       {item.artwork?.url&&<Image source={{uri:item.artwork.url}} resizeMode="cover" style={{width:television?140:90,height:television?100:90,marginRight:16,borderRadius:8}}/>}
       <View style={{flex:1}}><Text style={{color:palette.text,fontSize:television?25:21,fontWeight:'600'}}>{item.title}</Text>
         <Text style={{color:palette.muted,fontSize:18}}>{item.creator}</Text>
         <Text numberOfLines={2} style={{color:palette.muted,fontSize:16}}>{item.license?.label||item.license?.name}</Text>
       </View>
-    </Pressable>;
+    </Pressable>
+      {publicVideoOnSelection(item)&&control('Details for '+item.title,()=>void action(()=>openDetails(item)))}
+    </View>;
   }
   async function refreshSports(signal:AbortSignal){
     if(sportsTab==='Standings'){

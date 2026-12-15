@@ -3,15 +3,18 @@
 <body><header><button id="deviceConnect" class="brand" type="button" aria-label="Create one-use Bluefin device link"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/bluefin-connect-dark.svg"><img src="assets/bluefin-connect-light.svg" alt="Bluefin"></picture><span>Bluefin</span></button><nav id="nav" aria-label="Categories" hidden><button data-view="home">Home</button><button data-view="sports">Sports</button><button data-view="shows">TV Shows</button><button data-view="movies">Movies</button><button data-view="guide">Live TV</button><button data-view="music">Music</button></nav><div id="utilities" class="utilities" hidden><button data-view="search">Search</button><button data-view="collections">Collections</button><button data-view="sources">Libraries &amp; sources</button><button data-view="connect">Connect</button></div><button id="freeTV" disabled>Free TV</button></header>
 <main id="content">
   <section class="signin">
-    <h1>Bluefin</h1>
-    <h2>Connect your library</h2>
-    <p>Use a device code from a signed-in Bluefin app, or ask that app to approve this TV.</p>
+    <div class="signin-intro">
+      <h1>Connect your library</h1>
+      <p>Use a device code from a signed-in Bluefin app, or ask that app to approve this TV.</p>
+    </div>
+    <div class="signin-controls">
     <form id="connect">
       <label>Bluefin connection code<input id="accountCode" placeholder="MC1-…" required autocomplete="off" maxlength="3072"></label>
       <button type="submit">Connect with code</button>
     </form>
     <div class="actions"><button id="requestApproval">Ask another Bluefin app to approve</button><button id="resumeAccount">Resume saved connection</button><button id="discardAccount">Cancel saved connection</button></div>
     <div id="deviceChallenge" hidden></div>
+    </div>
   </section>
 </main>
 <section id="now" hidden tabindex="-1" aria-label="Now playing"><div id="playerHost"><video id="video" playsinline></video></div><div class="playbar"><strong id="playingTitle"></strong><span id="clock"></span><button id="previous">Previous</button><button id="rewind">Back 10s</button><button id="pause">Pause</button><button id="forward">Forward 30s</button><button id="next">Next</button><button id="tracks">Tracks</button><button id="upNext" disabled>Playing Next</button><button id="stop">Stop</button></div><div id="tracklist"></div></section>

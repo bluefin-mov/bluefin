@@ -4,6 +4,18 @@ import org.junit.Test
 import org.json.JSONObject
 
 class SearchAndArtworkTest {
+    @Test fun musicVideoCanPlayWhileItsAlbumRemainsBrowsable() {
+        assertTrue(LibraryItem("video", "Video", "MusicVideo").playable)
+        assertFalse(LibraryItem("album", "Album", "MusicAlbum").playable)
+    }
+
+    @Test fun genericVideoAndTrailerUseVideoPlaybackWithoutAdmittingLiveAliases() {
+        listOf("Video", "Trailer").forEach { kind ->
+            assertTrue(LibraryItem("video", "Selected video", kind).playable)
+        }
+        assertFalse(LibraryItem("channel", "Channel", "LiveTvChannel").playable)
+    }
+
     @Test fun publicTvLinksUseProviderIdentityAndKnownArtwork() {
         val page = JSONObject("""{"results":[
             {"id":47,"title":"A Stage","year":"2025","sourceUrl":"https://unrelated.test",

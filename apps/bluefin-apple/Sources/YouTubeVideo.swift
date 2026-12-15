@@ -297,6 +297,12 @@ private struct YouTubePreparation {
         }
     }
 
+    func playerReady(_ source: WKWebView) {
+        guard source === webView else { return }
+        status = "YouTube player ready."
+        if active { source.evaluateJavaScript("window.bluefinStart?.()") }
+    }
+
     func setActive(_ value: Bool) {
         active = value
         if !value {
@@ -422,7 +428,9 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.allowsInlineMediaPlayback = true
         configuration.allowsPictureInPictureMediaPlayback = false
-        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        // This view is created only after an explicit Play selection and
+        // eligibility check. Preserve that play intent through provider loading.
+        configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.userContentController.add(context.coordinator, name: "bluefinYouTube")
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
@@ -470,21 +478,42 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
         <meta name="referrer" content="strict-origin-when-cross-origin">
         <style>html,body{margin:0;width:100%;height:100%}iframe{display:block;width:100%;height:100%;min-width:200px;min-height:200px;border:0}</style></head><body>
-        <iframe id="player" title="YouTube video" allow="encrypted-media; fullscreen" allowfullscreen
+        <iframe id="player" title="YouTube video" allow="autoplay; encrypted-media; fullscreen" allowfullscreen
         referrerpolicy="strict-origin-when-cross-origin"
         src="\(src)"></iframe>
         <script>
-        let player,ready=false,retired=false;
+        let player,ready=false,retired=false,startPending=true,startRequested=false,deadline=null,deadlineAt=0,retry=null,deadlineGeneration=0;
         const admitted=new Set([\(admittedIDs)]);
         const report=(kind,code)=>window.webkit.messageHandlers.bluefinYouTube.postMessage({kind,code});
-        const deadline=setTimeout(()=>{if(!ready&&!retired)report('error',0)},15000);
-        window.bluefinPause=()=>{try{player?.pauseVideo()}catch(_){}};
+        const clearDeadline=()=>{
+          deadlineGeneration++;
+          if(deadline!==null){clearTimeout(deadline);deadline=null}
+          if(retry!==null){clearTimeout(retry);retry=null}
+          deadlineAt=0;
+        };
         const retire=target=>{
           if(retired)return;
-          retired=true;clearTimeout(deadline);
+          retired=true;startPending=false;startRequested=false;clearDeadline();
           try{target?.stopVideo()}catch(_){}
           try{target?.destroy()}catch(_){}
         };
+        const failWait=()=>{
+          if(retired)return;
+          if(!ready||startPending&&startRequested){retire(player);report('error',0)}
+          else clearDeadline();
+        };
+        const waitForPlayback=()=>{
+          if(retired||deadline!==null)return;
+          const generation=++deadlineGeneration;
+          deadlineAt=performance.now()+15000;
+          deadline=setTimeout(()=>{
+            if(retired||generation!==deadlineGeneration)return;
+            failWait();
+          },15000);
+        };
+        waitForPlayback();
+        const cancelStart=()=>{startPending=false;startRequested=false;if(ready)clearDeadline()};
+        window.bluefinPause=()=>{cancelStart();try{player?.pauseVideo()}catch(_){}};
         window.bluefinDispose=()=>retire(player);
         const videoID=target=>{
           try{
@@ -507,18 +536,47 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
             return id?.length===11&&/^[A-Za-z0-9_-]{11}$/.test(id)?id:null;
           }catch(_){return null}
         };
-        const retireIfChanged=(target,playing=false)=>{
+        const retireIfChanged=(target,playing=false,identity)=>{
           if(retired)return true;
-          const id=videoID(target);
+          const id=identity===undefined?videoID(target):identity;
           if(id&&admitted.has(id))return false;
           if(!id&&!playing)return false;
           retire(target);
           report('selectionChanged',0);
           return true;
         };
+        const attemptStart=()=>{
+          if(!ready||retired||!startPending||!startRequested)return;
+          if(deadline!==null&&performance.now()>=deadlineAt){failWait();return}
+          const identity=videoID(player);
+          if(retireIfChanged(player,false,identity))return;
+          if(!identity){
+            waitForPlayback();
+            if(retry===null){
+              const generation=deadlineGeneration;
+              retry=setTimeout(()=>{
+                if(retired||generation!==deadlineGeneration)return;
+                retry=null;attemptStart();
+              },100);
+            }
+            return;
+          }
+          startPending=false;startRequested=false;clearDeadline();player.playVideo();
+        };
+        window.bluefinStart=()=>{
+          if(!ready||retired||!startPending)return;
+          startRequested=true;attemptStart();
+        };
         window.onYouTubeIframeAPIReady=()=>{if(retired)return;player=new YT.Player('player',{events:{
-          onReady:event=>{if(!retireIfChanged(event.target)){ready=true;clearTimeout(deadline);report('ready',0)}},
-          onStateChange:event=>{retireIfChanged(event.target,event.data===1)},
+          onReady:event=>{if(!retireIfChanged(event.target)){
+            if(!ready){ready=true;clearDeadline();report('ready',0)}
+            attemptStart();
+          }},
+          onStateChange:event=>{
+            if(retireIfChanged(event.target,event.data===1))return;
+            if(event.data===2)cancelStart();else attemptStart();
+          },
+          onAutoplayBlocked:()=>{if(!retired)report('autoplayBlocked',0)},
           onError:event=>{if(!retired)report('error',event.data)}
         }})};
         </script>
@@ -546,7 +604,8 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
             guard let source = message.webView, source === model?.webView,
                   message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else { return }
             switch body["kind"] as? String {
-            case "ready": model?.status = "Use YouTube’s controls to play."
+            case "ready": model?.playerReady(source)
+            case "autoplayBlocked": model?.status = "YouTube requires another tap. Use the player’s Play button."
             case "error": model?.providerFailed(code: body["code"] as? Int ?? 0)
             case "selectionChanged": model?.providerChangedSelection()
             default: break

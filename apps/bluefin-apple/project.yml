@@ -60,6 +60,9 @@ targets:
         SUPPORTS_MACCATALYST: NO
         CODE_SIGN_ENTITLEMENTS: Bluefin.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: BluefinIcon
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG"
     info:
       path: iOS-Info.plist
       properties:
