@@ -1,9 +1,43 @@
 # Bluefin
 
-Bluefin is this repository's Rust media-server fork of [Ferrofin](https://github.com/mangoleaf/ferrofin). It implements the Jellyfin HTTP API and retains the existing server, database adoption, media processing, and plugin implementation. Development and issues for Bluefin belong in [this repository](https://github.com/glopyglerky/bluefin).
+Bluefin brings movies, shows, music, live channels and sports together.
+Start with free sources, then add your own library when you want it. The
+library host is a Rust fork of [Ferrofin](https://github.com/mangoleaf/ferrofin)
+with a Jellyfin-compatible API. Report Bluefin issues in
+[this repository](https://github.com/glopyglerky/bluefin).
 
-The native Apple client lives in [apps/bluefin-apple](apps/bluefin-apple).
-It is in development. No App Store or TestFlight release has been submitted.
+## Using Bluefin
+
+**Start watching.** The Apple and Android apps can open Home and play eligible
+free titles without an account. Use the source controls to choose which
+collections appear. On Apple TV, select a playable Home card to play or
+resume it. Hold Select and choose **Details** for the full description.
+
+**Find something.** Search across the sources you have enabled. On Apple,
+open **Advanced search** to narrow by year, type or library. A channel can
+still play when its schedule is unavailable. For a game, the available
+watch options depend on the channel lineup and the event time.
+
+**Connect a library.** In Bluefin Connect, choose **Show my code** on one
+device. On the other, scan it in Bluefin or enter the eight characters
+shown with it. Confirm the device and which library to share. A short code
+needs a reachable library or configured directory. If lookup is unavailable,
+use the QR code or invitation link. Keep the library host reachable during
+playback. Media stays where the library stores it. Linking devices does
+not pool their disk space.
+
+**Request a title.** A library administrator can enable
+[discovery and requests](docs/bluefin/discovery-boundary.md). When an
+eligible result offers **Request**, open its details to submit it. Approval,
+acquisition and library import depend on the configured services. A submitted
+request does not mean the title is ready to play.
+
+**Sing along.** Open **Sing** in Now Playing. See the
+[device guide](docs/bluefin/karaoke.md) for timed lyrics, vocal controls
+and microphone support.
+
+The apps are in development and device support varies. No App Store or
+TestFlight release has been submitted.
 
 Bluefin's source and releases contain generic code and original demo samples,
 not an operator's media, accounts or private deployment configuration. The arr
@@ -42,6 +76,10 @@ Database adoption is one-way. Back up the entire data and configuration state, i
 
 | Path | Role |
 | --- | --- |
+| [apps/bluefin-apple](apps/bluefin-apple) | Apple apps and native playback |
+| [apps/bluefin-android](apps/bluefin-android) | Android and Android TV |
+| [apps/bluefin-universal](apps/bluefin-universal) | Desktop, web and shared browser player |
+| [apps/bluefin-smarttv](apps/bluefin-smarttv) | Smart TV interfaces |
 | [apps/ferrofin-server](apps/ferrofin-server) | Server executable, composition root, startup and configuration |
 | [crates/ferrofin-api](crates/ferrofin-api) | Jellyfin-compatible HTTP routes |
 | [crates/ferrofin-core](crates/ferrofin-core) | Core media-server behavior |
