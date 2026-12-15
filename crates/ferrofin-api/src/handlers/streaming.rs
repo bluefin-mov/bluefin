@@ -769,7 +769,7 @@ async fn serve_scoped_file(
         .map_err(|_| ApiError::BadRequest("local source response unavailable".into()))
 }
 
-fn scoped_range(value: &str, length: u64) -> Option<(u64, u64)> {
+pub(super) fn scoped_range(value: &str, length: u64) -> Option<(u64, u64)> {
     let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
     if length == 0 {
         return None;

@@ -561,6 +561,10 @@ impl MediaEncodingRuntime {
 
 #[async_trait]
 impl ferrofin_api::handlers::bluefin_tv_playback::LocalSourcePins for MediaEncodingRuntime {
+    fn audio_encoder(&self) -> Option<String> {
+        Some(self.encoder.encoder_path())
+    }
+
     async fn pin(
         &self,
         state: &ferrofin_api::AppState,
