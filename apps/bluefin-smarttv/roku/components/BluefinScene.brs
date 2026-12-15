@@ -182,7 +182,7 @@ sub menu()
         publicHome("Home")
     else
         m.utilityActions = ["search","publicSources","account"]
-        m.utilities.content = labelContent(["Search","Sources","Account"])
+        m.utilities.content = labelContent(["Search","Sources","Settings"])
         loadHome()
     end if
 end sub
@@ -350,7 +350,7 @@ sub activate(action as Object)
         loadLibrary("/Users/" + m.userId + "/Views?Limit=100", 0)
     else if action.kind = "account"
         rememberScreen()
-        rows("Account", ["Music queue", "Collections", "Libraries & sources", "Appearance", "Sign out", "Back"], [{kind:"queue"}, {kind:"collections"}, {kind:"publicSources"}, {kind:"appearance"}, {kind:"signout"}, {kind:"back"}])
+        rows("Settings", ["Music queue", "Collections", "Libraries & sources", "Appearance", "Sign out", "Back"], [{kind:"queue"}, {kind:"collections"}, {kind:"publicSources"}, {kind:"appearance"}, {kind:"signout"}, {kind:"back"}])
     else if action.kind = "appearance"
         rememberScreen()
         rows("Appearance", ["Dark", "Light", "Back"], [{kind:"setAppearance",value:"dark"},{kind:"setAppearance",value:"light"},{kind:"back"}])
@@ -481,6 +481,19 @@ sub activate(action as Object)
                 api("singLyrics", "/Audio/" + id + "/Lyrics", "GET", invalid)
             end if
         end if
+    else if action.kind = "vocals"
+        if m.lease = invalid or m.player <> m.audio then return
+        closeSing()
+        labels = ["Original", "Backing only", "25%", "50%", "75%", "100%", "Back"]
+        actions = [{kind:"mix",level:-1},{kind:"mix",level:0},{kind:"mix",level:25},{kind:"mix",level:50},{kind:"mix",level:75},{kind:"mix",level:100},{kind:"controls"}]
+        rows("Lead vocal", labels, actions)
+    else if action.kind = "mix"
+        if m.lease = invalid or m.player <> m.audio or m.task <> invalid then return
+        now = m.singOffset + m.audio.position
+        options = {kind:"audio", maxBitrate:320000, startTicks:Fix(now * 10000000#)}
+        if action.level >= 0 then options.leadVocal = action.level
+        m.status.text = "Preparing audio…"
+        api("singMix", "/Bluefin/TV/v1/leases", "POST", {version:1, itemId:m.current.Id.Replace("-", "").LCase(), playback:options})
     else if action.kind = "singLine"
         if action.position <> invalid and m.player = m.audio and m.lease <> invalid
             if action.position >= 0 then m.audio.seek = action.position
@@ -629,6 +642,13 @@ sub response()
             drainRequests()
             return
         end if
+        if m.requestKind = "singMix"
+            if m.requestContext.playbackGeneration = m.playbackGeneration and m.requestContext.accountGeneration = m.accountGeneration
+                m.status.text = "Separate vocals unavailable. Your audio is unchanged."
+            end if
+            drainRequests()
+            return
+        end if
         if Left(m.requestKind,4) = "home"
             if m.requestKind = "homeRecommendations" and result.status = 404
                 api("homeLegacy", "/Movies/Recommendations?UserId=" + m.userId + "&CategoryLimit=4&ItemLimit=12&Fields=Overview", "GET", invalid)
@@ -681,7 +701,7 @@ sub response()
         return
     end if
     data = result.data
-    if m.requestKind = "lease" and m.requestContext.playbackGeneration <> m.playbackGeneration
+    if (m.requestKind = "lease" or m.requestKind = "singMix") and (m.requestContext.playbackGeneration <> m.playbackGeneration or m.requestContext.accountGeneration <> m.accountGeneration)
         if Type(data) = "roAssociativeArray"
             if pString(data.releaseUrl,128)
                 if CreateObject("roRegex","^/Bluefin/TV/v1/leases/[a-f0-9]{64}$","").IsMatch(data.releaseUrl) then api("release",data.releaseUrl,"DELETE",{})
@@ -794,7 +814,7 @@ sub response()
         end if
         labels.Push("Back")
         actions.Push({kind:"back"})
-        title = "Library"
+        title = "Collections"
         if m.libraryTitle <> invalid then title = m.libraryTitle
         rows(title, labels, actions)
     else if m.requestKind = "details"
@@ -829,12 +849,20 @@ sub response()
         if m.guidePending then requestGuide(data)
     else if m.requestKind = "guidePrograms"
         if m.guidePending then showGuide(data)
-    else if m.requestKind = "lease"
+    else if m.requestKind = "lease" or m.requestKind = "singMix"
         route = CreateObject("roRegex", "^/Bluefin/TV/v1/media/[a-f0-9]{64}/[0-9]+$", "")
         releaseRoute = CreateObject("roRegex", "^/Bluefin/TV/v1/leases/[a-f0-9]{64}$", "")
         if not route.IsMatch(data.mediaUrl) or not releaseRoute.IsMatch(data.releaseUrl)
             m.status.text = "Server returned an unsafe playback route."
             return
+        end if
+        if m.requestKind = "singMix"
+            previous = m.lease.releaseUrl
+            requested = ParseJson(m.requestContext.body)
+            m.singOffset = requested.playback.startTicks / 10000000#
+            m.playbackGeneration += 1
+            m.audio.control = "stop"
+            api("release", previous, "DELETE", {})
         end if
         m.lease = data
         node = CreateObject("roSGNode", "ContentNode")
@@ -1226,7 +1254,7 @@ sub playbackControls()
     if m.player = m.video
         showNativeVideo()
     else
-        rows("Now playing: " + m.current.Name, ["Pause / resume", "Sing", "Back 10 seconds", "Forward 30 seconds", "Tracks", "Next queued song", "Stop"], [{kind:"pause"},{kind:"sing"},{kind:"seek",delta:-10},{kind:"seek",delta:30},{kind:"tracks"},{kind:"next"},{kind:"stop"}])
+        rows("Now playing: " + m.current.Name, ["Pause / resume", "Sing", "Lead vocal", "Back 10 seconds", "Forward 30 seconds", "Tracks", "Next queued song", "Stop"], [{kind:"pause"},{kind:"sing"},{kind:"vocals"},{kind:"seek",delta:-10},{kind:"seek",delta:30},{kind:"tracks"},{kind:"next"},{kind:"stop"}])
     end if
 end sub
 sub showTracks()
@@ -1248,7 +1276,7 @@ sub showTracks()
 end sub
 function playbackReport() as Object
     if m.lease = invalid or m.current = invalid then return {}
-    return {ItemId:m.current.Id, PlaySessionId:m.lease.playSessionId, PositionTicks:m.player.position*10000000, IsPaused:m.player.state="paused", CanSeek:m.player.duration>0, PlayMethod:"Transcode"}
+    return {ItemId:m.current.Id, PlaySessionId:m.lease.playSessionId, PositionTicks:(m.player.position+m.singOffset)*10000000#, IsPaused:m.player.state="paused", CanSeek:m.player.duration>0, PlayMethod:"Transcode"}
 end function
 sub reportProgress()
     if m.lease <> invalid and m.task = invalid then api("report", "/Sessions/Playing/Progress", "POST", playbackReport())
@@ -1311,7 +1339,7 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
             if m.publicActive.audio then publicPlayerVisible = Left(m.title.text,13) = "Now playing: " or m.title.text = "Playing next"
         end if
         if m.lease <> invalid or publicPlayerVisible
-            if m.title.text = "Source tracks" or m.singLines <> invalid
+            if m.title.text = "Source tracks" or m.title.text = "Lead vocal" or m.singLines <> invalid
                 playbackControls()
             else
                 leavePlayer()

@@ -218,3 +218,7 @@ header button svg{width:1.25em;height:1.25em;flex:none;vertical-align:middle;mar
 .sing-lines p{margin:.35em 0;white-space:pre-wrap;font-size:clamp(26px,3vw,58px);line-height:1.16;opacity:.68}
 .sing-lines .current-lyric{font-weight:750;opacity:1}
 .sing-lines mark{background:#8289a5;color:#061727;border-radius:.18em}
+
+.sing-lines .sing-status{font-weight:600;font-size:clamp(21px,1.65vw,36px);margin-bottom:.5em}
+.sing-lines .actions{display:flex;flex-wrap:wrap;gap:.5em;margin-bottom:1em}
+.sing-lines .actions button[aria-pressed=true]{background:#b6c5f5;color:#061727}

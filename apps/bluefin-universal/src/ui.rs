@@ -2436,7 +2436,14 @@ impl Bluefin {
                 && plan.item.kind == "Audio"
                 && let Some(session) = self.model.session.as_ref()
             {
-                self.sing.show(ui, service, session, &plan, status.position);
+                self.sing.show(
+                    ui,
+                    service,
+                    session,
+                    &plan,
+                    status.position,
+                    !status.paused && !status.busy && !status.finished && !status.revoked,
+                );
             } else {
                 self.sing.clear();
             }
@@ -3195,7 +3202,7 @@ mod layout_tests {
                     .filter(|(_, rect)| response.rect.contains(rect.center()))
                     .map(|(label, _)| label)
                     .collect();
-                if names.iter().any(|name| name == "Account") {
+                if names.iter().any(|name| name == "Settings") {
                     reached_account = true;
                     break;
                 }
@@ -3269,7 +3276,7 @@ mod layout_tests {
             }
             let rect = labels(&output)
                 .into_iter()
-                .find(|(text, _)| text == "Account")
+                .find(|(text, _)| text == "Settings")
                 .unwrap_or_else(|| panic!("Account is unreachable at {width}x{height}"))
                 .1;
             assert!(
@@ -3414,7 +3421,7 @@ mod layout_tests {
                         "Music",
                         "Search",
                         "Collections",
-                        "Account",
+                        "Settings",
                         "Sign out",
                     ]
                 } else if account {
@@ -3435,7 +3442,7 @@ mod layout_tests {
                         "Music",
                         "Search",
                         "Collections",
-                        "Account",
+                        "Settings",
                         "Connect",
                         "Free libraries",
                     ]

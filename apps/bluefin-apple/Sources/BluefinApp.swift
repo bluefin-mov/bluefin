@@ -2015,14 +2015,15 @@ struct LibraryTabs: View {
     }
 
     #if os(tvOS)
-    private static let libraryTab = -1
+    @State private var restoreLayoutFocus = false
+    private static let settingsTab = -1
     private static let searchTab = -2
     private var televisionCategories: [BluefinCategory] {
         [.home, .movies, .shows, .liveTV, .sports, .music]
     }
     private var televisionSelection: Binding<Int> {
         Binding(get: { selectedTab }, set: { tab in
-            if tab == Self.libraryTab || tab == Self.searchTab {
+            if tab == Self.settingsTab || tab == Self.searchTab {
                 selectedTab = tab
             } else {
                 select(tab)
@@ -2038,7 +2039,7 @@ struct LibraryTabs: View {
                         televisionTabContent(category)
                     } label: { Text(category.title) }
                 }
-                Tab(value: Self.libraryTab) { televisionLibrary } label: { Text("Library") }
+                Tab(value: Self.settingsTab) { televisionSettings } label: { Text("Settings") }
                 Tab(value: Self.searchTab) { televisionSearch } label: { Text("Search") }
             }
             .tabViewStyle(.tabBarOnly)
@@ -2049,7 +2050,7 @@ struct LibraryTabs: View {
                         .tabItem { Text(category.title) }
                         .tag(category.rawValue)
                 }
-                televisionLibrary.tabItem { Text("Library") }.tag(Self.libraryTab)
+                televisionSettings.tabItem { Text("Settings") }.tag(Self.settingsTab)
                 televisionSearch.tabItem { Text("Search") }.tag(Self.searchTab)
             }
         }
@@ -2113,9 +2114,12 @@ struct LibraryTabs: View {
                             Button { selectedTab = Self.searchTab } label: {
                                 Image(systemName: "magnifyingglass").frame(width: 58, height: 58)
                             }.accessibilityLabel("Search")
-                            Button { selectedTab = Self.libraryTab } label: {
-                                Image(systemName: "ellipsis.circle").frame(width: 58, height: 58)
-                            }.accessibilityLabel("More")
+                            Button { selectedTab = Self.settingsTab } label: {
+                                Image(systemName: "gearshape").frame(width: 58, height: 58)
+                            }
+                            .accessibilityLabel("Settings")
+                            .accessibilityIdentifier("sidebar-settings")
+                            .accessibilityAddTraits(selectedTab == Self.settingsTab ? .isSelected : [])
                         }
                         .buttonStyle(.plain)
                         .padding(.horizontal, 14).padding(.vertical, 4)
@@ -2126,7 +2130,7 @@ struct LibraryTabs: View {
                     .focusSection()
                     Group {
                         if selectedTab == Self.searchTab { televisionSearch }
-                        else if selectedTab == Self.libraryTab { televisionLibrary }
+                        else if selectedTab == Self.settingsTab { televisionSettings }
                         else if let category = BluefinCategory(rawValue: selectedTab) {
                             categoryNavigation(category)
                                 .accessibilityIdentifier("category-\(category.rawValue)")
@@ -2147,58 +2151,10 @@ struct LibraryTabs: View {
         }.id(store.accountContext)
     }
 
-    private var televisionLibrary: some View {
+    private var televisionSettings: some View {
         BluefinNavigation {
-            ScrollView {
-                HStack(alignment: .top, spacing: BluefinTVLayout.sectionSpacing) {
-                    VStack(alignment: .leading, spacing: BluefinTVLayout.controlSpacing) {
-                        MediaNavigationLink(destination: .collections) {
-                            televisionLibraryLabel("My library", symbol: "rectangle.stack")
-                        }
-                        .bluefinActionStyle(primary: true)
-                        .accessibilityIdentifier("openCollections")
-                        Button { utility = .addToLibrary } label: {
-                            televisionLibraryLabel("Sources", symbol: "line.3.horizontal.decrease")
-                        }
-                        .bluefinActionStyle()
-                        .accessibilityIdentifier("addToLibrary")
-                        Button { utility = .rooms } label: {
-                            televisionLibraryLabel("Watch together", symbol: "person.2")
-                        }
-                        .bluefinActionStyle()
-                        .accessibilityIdentifier("openWatchRooms")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .focusSection()
-                    VStack(alignment: .leading, spacing: BluefinTVLayout.controlSpacing) {
-                        Button { utility = .connect } label: {
-                            televisionLibraryLabel(store.signedIn ? "Bluefin Connect" : "Connect a library",
-                                                   symbol: "qrcode")
-                        }
-                        .bluefinActionStyle()
-                        .accessibilityIdentifier("connect")
-                        Button { utility = .account } label: {
-                            televisionLibraryLabel("Settings", symbol: "gearshape")
-                        }
-                        .bluefinActionStyle()
-                        .accessibilityIdentifier("openAccount")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .focusSection()
-                }
-                .padding(.horizontal, BluefinTVLayout.contentInset)
-                .padding(.vertical, 12)
-                .frame(maxWidth: 1200, alignment: .leading)
-                .frame(maxWidth: .infinity)
-            }
-            .background(BluefinBackground())
+            SettingsView(openRooms: { utility = .rooms }, restoreLayoutFocus: $restoreLayoutFocus)
         }.id(store.accountContext)
-    }
-
-    private func televisionLibraryLabel(_ title: String, symbol: String) -> some View {
-        Label(title, systemImage: symbol)
-            .font(.headline)
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
     }
     #else
     private var sidebarCategories: some View {
@@ -2378,7 +2334,13 @@ struct LibraryTabs: View {
             LiveTVView()
             #endif
         case .music:
-            MusicHubView(openSearch: { openSearch(category: .music) }, openSettings: { utility = .account })
+            MusicHubView(openSearch: { openSearch(category: .music) }, openSettings: {
+                #if os(tvOS)
+                selectedTab = Self.settingsTab
+                #else
+                utility = .account
+                #endif
+            })
         }
     }
 
@@ -2415,11 +2377,11 @@ struct LibraryTabs: View {
             }
             Button { openSearch() } label: { Label("Search", systemImage: "magnifyingglass") }
                 .accessibilityIdentifier("openSearch")
-            Button { utility = .collections } label: { Label("My library", systemImage: "square.stack") }
+            Button { utility = .collections } label: { Label("Collections", systemImage: "square.stack") }
                 .accessibilityIdentifier("openCollections")
             Button { utility = .rooms } label: { Label("Watch together", systemImage: "person.2") }
                 .accessibilityIdentifier("openWatchRooms")
-            Button { utility = .account } label: { Label("Account", systemImage: "person.crop.circle") }
+            Button { selectedTab = Self.settingsTab } label: { Label("Settings", systemImage: "gearshape") }
                 .accessibilityIdentifier("openAccount")
             #else
             Button { openSearch() } label: { Image(systemName: "magnifyingglass") }
@@ -2434,7 +2396,7 @@ struct LibraryTabs: View {
                 }
                 .accessibilityIdentifier("moreBluefinConnect")
                 addToLibraryButton
-                Button { utility = .collections } label: { Label("My library", systemImage: "square.stack") }
+                Button { utility = .collections } label: { Label("Collections", systemImage: "square.stack") }
                     .accessibilityIdentifier("openCollections")
                 Button { utility = .rooms } label: { Label("Watch together", systemImage: "person.2") }
                     .accessibilityIdentifier("openWatchRooms")
@@ -2660,7 +2622,7 @@ struct HomeView: View {
                         EmptyLibrary(title: "Browse your library", message: "Open Collections to see your libraries.", symbol: "square.stack")
                     }
                 }
-                if !store.preview { HomeSourcesAndSports(sports: sports) }
+                if store.preview { HomePersonalSources() } else { HomeSourcesAndSports(sports: sports) }
             }.padding(.vertical, 16)
         }
         }
@@ -2719,12 +2681,11 @@ struct HomePersonalSources: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if store.canBrowseLibrary, !store.libraries.isEmpty {
-                NavigationLink(destination: LibrariesView().bluefinBackNavigation()) {
-                    Label("Your libraries", systemImage: "square.stack")
-                }
-                .accessibilityIdentifier("homePersonalLibraries")
+            NavigationLink(destination: LibrariesView().bluefinBackNavigation()) {
+                Label("Collections", systemImage: "square.stack")
             }
+            .bluefinActionStyle()
+            .accessibilityIdentifier("homePersonalLibraries")
             #if !os(tvOS)
             HomeDeviceMedia(model: store.deviceMusic)
             #endif
@@ -3062,7 +3023,7 @@ struct LibrariesView: View {
                     MediaNavigationLink(destination: .channels) { Label("Live TV", systemImage: "dot.radiowaves.left.and.right") }
                 }
             }
-        }.navigationTitle("Library")
+        }.navigationTitle("Collections")
     }
 
     private var sourceLibraries: some View {
@@ -3488,6 +3449,16 @@ struct DetailView: View {
 }
 
 struct SettingsView: View {
+    private var version: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        return [version, build.map { "Build \($0)" }].compactMap { $0 }.joined(separator: " · ")
+    }
+    var openRooms: (() -> Void)? = nil
+    #if os(tvOS)
+    var restoreLayoutFocus: Binding<Bool> = .constant(false)
+    @FocusState private var navigationFocused: Bool
+    #endif
     @Environment(\.bluefinConnect) private var connect
     @AppStorage("bluefin.appearance") private var appearance = 0
     #if os(tvOS)
@@ -3501,15 +3472,23 @@ struct SettingsView: View {
                 NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
                     Label("Libraries & sources", systemImage: "rectangle.stack.badge.plus")
                 }.accessibilityIdentifier("settingsLibrariesAndSources")
-                NavigationLink(destination: MeshConnectionsView()) {
-                    Label("Bluefin Connect", systemImage: "qrcode")
+                if let connect {
+                    Button(action: connect) { Label("Bluefin Connect", systemImage: "qrcode") }
+                        .accessibilityIdentifier("connect")
+                } else {
+                    NavigationLink(destination: MeshConnectionsView()) {
+                        Label("Bluefin Connect", systemImage: "qrcode")
+                    }
+                }
+                if let openRooms {
+                    Button(action: openRooms) { Label("Watch together", systemImage: "person.2") }
+                        .accessibilityIdentifier("openWatchRooms")
                 }
                 if let session = store.session {
                     LabeledContentCompat("Account", value: session.username)
                     Text(session.server).font(.footnote).foregroundStyle(.secondary)
                 } else {
                     Text(store.preview ? "Sample library" : "No library connected").foregroundStyle(.secondary)
-                    if let connect { Button("Connect", action: connect) }
                 }
                 if store.signedIn {
                     Button(store.preview ? "Leave preview" : "Sign out") { Task { Artwork.clearCache(); await store.signOut() } }
@@ -3518,7 +3497,10 @@ struct SettingsView: View {
             if store.session != nil && !store.preview { HomeHistorySettings() }
             Section("Appearance") {
                 #if os(tvOS)
-                Button { televisionLayout = televisionLayout.alternate } label: {
+                Button {
+                    restoreLayoutFocus.wrappedValue = true
+                    televisionLayout = televisionLayout.alternate
+                } label: {
                     HStack(spacing: 20) {
                         Label("Navigation", systemImage: televisionLayout == .topBar ? "menubar.rectangle" : "sidebar.left")
                         Text(televisionLayout.title).foregroundStyle(.secondary)
@@ -3526,6 +3508,15 @@ struct SettingsView: View {
                         Text(televisionLayout.switchTitle)
                         Image(systemName: "arrow.left.arrow.right")
                     }
+                }
+                .focused($navigationFocused)
+                .task {
+                    // Changing navigation rebuilds the page. Keep the remote on the same control.
+                    guard restoreLayoutFocus.wrappedValue else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    navigationFocused = true
+                    restoreLayoutFocus.wrappedValue = false
                 }
                 .accessibilityLabel("Navigation")
                 .accessibilityValue(televisionLayout.title)
@@ -3572,12 +3563,15 @@ struct SettingsView: View {
             }
             Section("Bluefin") {
                 NavigationLink(destination: AuthorizedUseView()) { Label("Libraries and rights", systemImage: "checkmark.shield") }
-                LabeledContentCompat("Version", value: "0.1.0 · Development")
-                Text("Development build. No analytics or advertising. Bluefin is an independent client for Bluefin, Ferrofin and Jellyfin servers.").font(.footnote).foregroundStyle(.secondary)
+                if !version.isEmpty { LabeledContentCompat("Version", value: version) }
+                Text("Bluefin works with your own media, free sources and connected Bluefin, Ferrofin and Jellyfin libraries.").font(.footnote).foregroundStyle(.secondary)
                 NavigationLink("Software licenses", destination: SoftwareLicensesView())
                 Link("Project source", destination: URL(string: "https://github.com/glopyglerky/bluefin")!)
             }
-        }.navigationTitle("Settings")
+        }
+        #if !os(tvOS)
+        .navigationTitle("Settings")
+        #endif
     }
 }
 

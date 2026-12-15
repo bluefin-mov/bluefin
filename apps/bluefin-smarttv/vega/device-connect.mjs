@@ -94,7 +94,7 @@ export function encodeTextImport(text) {
 /**
  * @typedef {{peers: string[], busy: boolean, ready: boolean, issuer: boolean,
  * claim: {phase: string, expires: number} | null,
- * invitation: {code: string, expires: number, png: string, appearance: string} | null,
+ * invitation: {code: string, shortCode?: string | null, expires: number, png: string, appearance: string} | null,
  * receivedAudio?: {title: string} | null,
  * sharedAudio?: {id: string, title: string, code: string, expires: number, recipient: string}[],
  * audioOutput?: {id: string, title: string, url: string} | null,
@@ -131,6 +131,10 @@ export function createDeviceLinks(port) {
         const response = JSON.parse(await port.invoke(operation, text));
         if (response?.ok !== true || !response.value || typeof response.value.ready !== 'boolean') {
           throw Error(typeof response?.error === 'string' ? response.error : 'Standalone Connect could not finish.');
+        }
+        const manual = response.value.invitation?.shortCode;
+        if (manual != null && (typeof manual !== 'string' || !/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/.test(manual))) {
+          throw Error('The manual connection code is invalid.');
         }
         const output = response.value.audioOutput;
         if (output && (typeof output.id !== 'string' || !/^[a-f0-9]{64}$/.test(output.id)

@@ -551,6 +551,7 @@ mod tests {
             user: uuid::Uuid::from_u128(1),
         };
         let plan = Plan {
+            sing: None,
             item: protocol::Item {
                 id: uuid::Uuid::from_u128(1),
                 name: "Original test".into(),
@@ -714,6 +715,7 @@ mod mesh_media_tests {
                 user: uuid::Uuid::from_u128(1),
             }),
             plan: Plan {
+                sing: None,
                 item: protocol::Item {
                     id: uuid::Uuid::from_u128(1),
                     kind: "Video".into(),

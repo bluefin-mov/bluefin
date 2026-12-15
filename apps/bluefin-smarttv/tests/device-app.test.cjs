@@ -205,3 +205,15 @@ test('TV startup restores pending device work before selecting its remembered li
  assert(restored>=0&&restored<resumed);assert.equal(t.calls.some(call=>call.operation==='issue'),false);
  assert.equal(t.context.testTV.view(),'home');
 });
+
+test('a short code on the TV sign-in form uses the same device claim as Connect',async()=>{
+ const t=fixture();await tick();
+ const input=t.document.getElementById('accountCode');
+ input.value=' abcd-efgh ';
+ t.document.getElementById('connect').onsubmit({preventDefault(){}});
+ await until(()=>t.calls.some(c=>c.operation==='claim'));
+ assert.equal(input.value,'');
+ assert.equal(t.context.testTV.view(),'connect');
+ assert.deepEqual(t.calls.filter(c=>c.operation==='claim'),[{operation:'claim',code:'abcd-efgh'}]);
+ assert.equal(t.calls.some(c=>c.account?.op==='begin'),false);
+});

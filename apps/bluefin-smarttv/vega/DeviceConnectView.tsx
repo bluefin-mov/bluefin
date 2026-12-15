@@ -12,6 +12,7 @@ export const connectMark = {
 type Palette = {background: string; panel: string; hover: string; text: string; muted: string; accent: string; line: string};
 type AudioOutput = {id: string; title: string; url: string};
 type Props = {
+  pendingCode: {current: string};
   appearance: 'light' | 'dark';
   palette: Palette;
   onBack: () => void;
@@ -22,7 +23,7 @@ type Props = {
   onPauseAudio: (id: string, paused: boolean) => Promise<void>;
 };
 
-export function DeviceConnectView({appearance, palette, onBack, onAccount, connected, onPlayAudio, onStopAudio, onPauseAudio}: Props) {
+export function DeviceConnectView({pendingCode, appearance, palette, onBack, onAccount, connected, onPlayAudio, onStopAudio, onPauseAudio}: Props) {
   const [state, setState] = useState(links.snapshot());
   const [focused, setFocused] = useState('');
   const [typed, setTyped] = useState('');
@@ -45,17 +46,26 @@ export function DeviceConnectView({appearance, palette, onBack, onAccount, conne
   }, []);
 
   useEffect(() => {
-    if (AppState.currentState === 'active') void links.activate(appearance);
+    let live = true;
+    if (AppState.currentState === 'active') void links.activate(appearance).then(() => {
+      if (!live || !pendingCode.current || AppState.currentState !== 'active') return;
+      const code = pendingCode.current;
+      pendingCode.current = '';
+      const snapshot = links.snapshot();
+      if (snapshot.ready && !snapshot.busy && !snapshot.issuer && !snapshot.claim) void links.receive(code);
+      else setTyped(code);
+    });
     const listener = AppState.addEventListener('change', next => {
       if (next !== 'active') {
+        pendingCode.current = '';
         setShowText(false);
         setTyped('');
         setAudioCode('');
         setVisibleOffer('');
       }
     });
-    return () => listener.remove();
-  }, [appearance]);
+    return () => { live = false; listener.remove(); };
+  }, [appearance, pendingCode]);
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -112,7 +122,9 @@ export function DeviceConnectView({appearance, palette, onBack, onAccount, conne
           style={{width: imageSide, height: imageSide}}
           accessible accessibilityLabel="One-use Bluefin connection QR code" />
         <Text style={{color: palette.text, fontSize: 20}}>Scan with Bluefin Connect on the other device.</Text>
-        {button(showText ? 'Hide connection code' : 'Show connection code', () => setShowText(!showText))}
+        {current.shortCode && <Text selectable accessibilityLabel={'One-use code ' + current.shortCode}
+          style={{color: palette.text, fontSize: 36, letterSpacing: 3, padding: 8}}>{current.shortCode}</Text>}
+        {button(showText ? 'Hide full invitation' : 'Show full invitation', () => setShowText(!showText))}
         {showText && <Text selectable style={{color: palette.text, fontSize: 16, padding: 10}}>{current.code}</Text>}
       </> : <>
       <Pressable accessibilityRole="button" accessibilityLabel="Create a one-use device code" focusable
@@ -150,7 +162,7 @@ export function DeviceConnectView({appearance, palette, onBack, onAccount, conne
       {state.claim.phase !== 'acknowledge' && state.claim.expires <= clock
         && button('Discard expired request', () => { void links.discardExpired(); }, state.busy)}
     </View> : <>
-      <TextInput accessibilityLabel="Bluefin device connection code" value={typed}
+      <TextInput accessibilityLabel="Bluefin device connection code" value={typed} placeholder="XXXX-XXXX"
         onChangeText={setTyped} maxLength={maxDeviceCode} autoCapitalize="none"
         autoCorrect={false} secureTextEntry selectionColor={palette.accent} placeholderTextColor={palette.muted}
         editable={state.ready && !state.busy && !state.issuer}

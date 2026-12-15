@@ -36,6 +36,7 @@ impl Source {
         };
         Ok(Self {
             plan: Plan {
+                sing: None,
                 item,
                 url: url::Url::parse(channel.stream_url).map_err(|_| "Invalid public stream")?,
                 prefix: "/".into(),
@@ -101,6 +102,7 @@ impl Source {
         let credit = field("credit", 4096)?;
         Ok(Self {
             plan: Plan {
+                sing: None,
                 item: Item {
                     id: uuid::Uuid::new_v4(),
                     name: title.into(),
@@ -169,6 +171,7 @@ impl Source {
         };
         Ok(Self {
             plan: Plan {
+                sing: None,
                 item: native_item,
                 url,
                 prefix: "/".into(),
@@ -204,6 +207,7 @@ impl Source {
         };
         Ok(Self {
             plan: Plan {
+                sing: None,
                 item,
                 url: url::Url::parse(&output.url).map_err(|_| "Invalid local peer output.")?,
                 prefix: "/".into(),

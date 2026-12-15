@@ -70,7 +70,15 @@
   }
   function connect(event){event.preventDefault();if(busy)return;busy=true;
     const code=node('accountCode').value.trim();node('accountCode').value='';
-    guard(async function(){try{await acceptAccount(await accountClient.begin(code));}finally{busy=false;}});
+    guard(async function(){
+      try{
+        if(window.BluefinTVAccount.isDeviceCode(code)){
+          if(await show('connect')&&viewName==='connect'&&!document.hidden)await ensureDeviceLinks().act('claim',{code});
+          return;
+        }
+        await acceptAccount(await accountClient.begin(code));
+      }finally{busy=false;}
+    });
   }
   function showApproval(value){
     challenge=value;const panel=node('deviceChallenge');panel.hidden=false;panel.textContent='';
@@ -289,6 +297,16 @@
     var version=epoch;message('');
     Array.prototype.forEach.call(document.querySelectorAll('header [data-view]'),function(control){control.setAttribute('aria-current',control.dataset.view===viewName?'page':'false');});
     if(viewName==='connect')return connectionScreen();
+    if(viewName==='settings'){
+      if(token)viewName='account';
+      else{
+        content.appendChild(el('h2','Settings'));
+        content.appendChild(button('Libraries & sources',function(){return show('sources');}));
+        content.appendChild(button('Bluefin Connect',function(){return show('connect');}));
+        content.appendChild(button('Connect a library',function(){return show('account');}));
+        return Promise.resolve();
+      }
+    }
     if(viewName==='freeTV')return freeTV();
     if(viewName==='libraryDevice'&&token)return libraryDeviceScreen();
     if(!token&&viewName==='account')return libraryAccountScreen();
@@ -315,7 +333,7 @@
     if(viewName==='librarySports'||viewName==='sports')return sports();
     if(viewName==='collections')return collections().then(function(){return appendPublic(null,version);});
     if(viewName==='account'){
-      content.appendChild(el('h2','Account'));content.appendChild(button('Connected library device',function(){return show('libraryDevice');}));content.appendChild(button('Libraries & sources',function(){return show('sources');}));
+      content.appendChild(el('h2','Settings'));content.appendChild(button('Connected library device',function(){return show('libraryDevice');}));content.appendChild(button('Libraries & sources',function(){return show('sources');}));
       content.appendChild(el('p','Library sign-out closes account access. Direct device links and sharing permissions are managed separately in Connect.'));content.appendChild(button('Music queue',function(){return show('queue');}));content.appendChild(button('Sign out of library',signOut));focusFirst(content);return Promise.resolve();
     }
     var section={movies:['Movies','Movie'],shows:['TV Shows','Series'],music:['Music','Audio,MusicAlbum,MusicArtist,Playlist']}[viewName];
@@ -768,29 +786,43 @@
       .catch(function(error){if(version===playbackGeneration)return stop().then(function(){throw error;});throw error;})
       .finally(function(){busy=false;});
   }
-  function play(item,start,selection){
+  function play(item,start,selection,prepared){
     if(!leaseAvailable)throw Error('This library does not offer TV playback.');if(busy)return Promise.reject(Error('Wait for the current action.'));busy=true;
     const kind=item.Type==='Audio'?'audio':'video',opener=playbackOpener||document.activeElement,captured=accountClient.session;
-    let own;
-    return stop().then(function(){
-      own=playbackGeneration;playbackOpener=opener;
+    // Capture the stop we initiated. A second Stop while the old decoder drains
+    // must cancel this handoff even if a replacement was already authorized.
+    const stopping=stop(),own=playbackGeneration;
+    const valid=()=>captured===accountClient.session&&own===playbackGeneration&&!document.hidden;
+    let pending=prepared;
+    return stopping.then(function(){
+      if(!valid())throw Error('Playback was cancelled.');
+      playbackOpener=opener;
+      if(prepared)return prepared;
       const body=policy.apply({op:'lease',item:item.Id,kind:kind,startTicks:start||0});
       if(selection){body.playback.audioStreamIndex=selection.audio;body.playback.subtitleStreamIndex=selection.subtitle;}
       return request('/Bluefin/TV/v1/leases','POST',body);
     }).then(async function(result){
-      grantURL(result.releaseUrl,true);const path=grantURL(result.mediaUrl,false);
-      if(captured!==accountClient.session||own!==playbackGeneration||document.hidden){await request(result.releaseUrl,'DELETE').catch(function(){});throw Error('Playback was cancelled.');}
-      await accountClient.media(path,kind);lease=result;current=item;
+      grantURL(result.releaseUrl,true);pending=result;
+      const path=grantURL(result.mediaUrl,false);
+      if(!valid())throw Error('Playback was cancelled.');
+      lease=result;pending=null;current=item;
+      await accountClient.media(path,kind);
+      if(captured!==accountClient.session||own!==playbackGeneration||document.hidden)throw Error('Playback was cancelled.');
+      vocalLevel=selection?.leadVocal;
       node('sing').hidden=kind!=='audio';
       singOffset=kind==='audio'?(start||0)/1e7:0;
       accountMedia ||= window.BluefinTVAccountMedia.create({engine:window.BluefinTVDeviceEngine.load,account:accountClient,element:node('video'),
         ended:function(){guard(stop);},failed:function(error){guard(stop);showError(error);}});
       node('playingTitle').textContent=item.Name||'Now playing';node('now').hidden=false;document.body.classList.add('playing');
       await accountMedia.play(path,kind,function(){return captured===accountClient.session&&own===playbackGeneration&&!document.hidden;});
-      showPlaybackControls();node('pause').focus();message('Playing through your encrypted library connection.');return report('/Sessions/Playing');
-    }).catch(function(error){return stop().then(function(){throw error;});}).finally(function(){busy=false;});
+      showPlaybackControls();node('pause').focus();message('');return report('/Sessions/Playing');
+    }).catch(async function(error){
+      if(pending&&captured===accountClient.session)await request(grantURL(pending.releaseUrl,true),'DELETE').catch(()=>{});
+      if(lease&&own===playbackGeneration&&captured===accountClient.session)await stop();
+      throw error;
+    }).finally(function(){busy=false;});
   }
-  function report(path,keepalive){if(!lease||!current||!token)return Promise.resolve();var position=output().position();return request(path,'POST',{ItemId:current.Id,PlaySessionId:lease.playSessionId,PositionTicks:Math.round(position.position*10000000),IsPaused:!!position.paused,CanSeek:position.duration>0,PlayMethod:'Transcode'},keepalive).catch(function(){/* Reporting never elevates playback rights or retries account writes. */});}
+  function report(path,keepalive){if(!lease||!current||!token)return Promise.resolve();var position=output().position();return request(path,'POST',{ItemId:current.Id,PlaySessionId:lease.playSessionId,PositionTicks:Math.round((position.position+singOffset)*10000000),IsPaused:!!position.paused,CanSeek:position.duration>0,PlayMethod:'Transcode'},keepalive).catch(function(){/* Reporting never elevates playback rights or retries account writes. */});}
   function stop(){closeSing();node("sing").hidden=true;playbackGeneration++;var peerRetirement=Promise.all([peerAudio?peerAudio.stop():Promise.resolve(),accountMedia?accountMedia.stop():Promise.resolve()]);peerPlaying=false;if(publicSurface)publicSurface.client.cancel();publicPlaying=false;publicSelection=null;publicQueue=[];publicQueueIndex=0;publicParent=null;publicDirectory=null;node('next').disabled=false;node('previous').disabled=false;node('upNext').disabled=true;resetPlaybackControls();var previous=lease;var stopped=report('/Sessions/Playing/Stopped',true);lease=null;current=null;platform.stop();document.getElementById('now').hidden=true;document.body.classList.remove('playing');document.getElementById('tracklist').textContent='';if(playbackOpener && document.body.contains(playbackOpener))playbackOpener.focus();playbackOpener=null;if(previous)message('Playback stopped.');if(previous){grantURL(previous.releaseUrl,true);return Promise.all([peerRetirement,stopped,request(previous.releaseUrl,'DELETE',undefined,true).catch(function(){})]);}return peerRetirement;}
   function handoffPublic(url,verify){
     var account=token;
@@ -812,9 +844,87 @@
     if(end<items.length)host.appendChild(button('Later chapters',function(){showPublicQueue(end);}));
     host.appendChild(button('Back to player',closeTracks));showPlaybackControls();focusFirst(host);
   }
-  var singView=null,singOffset=0;
+  var singView=null,singOffset=0,vocalLevel;
+  async function changeVocal(view,level){
+    if(view!==singView||view.pending||busy||!lease||current?.Type!=='Audio'||level===vocalLevel)return;
+    const item=current,session=accountClient.session,generation=playbackGeneration;
+    const active=()=>view===singView&&session===accountClient.session&&generation===playbackGeneration&&!document.hidden;
+    const position=output().position();
+    const ticks=Math.round((singOffset+position.position)*1e7);
+    view.pending=true;
+    view.status.textContent='Preparing audio…';
+    let next;
+    try{
+      // Keep the current lease until the library has admitted the replacement.
+      const body=policy.apply({op:'lease',item:item.Id,kind:'audio',startTicks:ticks});
+      if(level!==undefined)body.playback.leadVocal=level;
+      next=await request('/Bluefin/TV/v1/leases','POST',body);
+      grantURL(next.releaseUrl,true);grantURL(next.mediaUrl,false);
+      if(!active()||busy)return;
+      const prepared=next;next=null;
+      await play(item,ticks,{leadVocal:level},prepared);
+      if(lease===prepared&&!document.hidden){
+        if(position.paused)await output().pause(true);
+        await showSing();
+      }
+    }catch(error){
+      if(!active())throw error;
+      view.status.textContent='Separate vocals are unavailable for this track. Your audio is unchanged.';
+    }finally{
+      view.pending=false;
+      if(next?.releaseUrl&&session===accountClient.session){
+        grantURL(next.releaseUrl,true);
+        await request(next.releaseUrl,'DELETE').catch(()=>{});
+      }
+    }
+  }
+  function stopVoice(view){
+    const mic=view?.mic;
+    if(!mic)return;
+    view.mic=null;
+    mic.stream?.getTracks().forEach(track=>track.stop());
+    window.navigator.mediaDevices.removeEventListener?.('devicechange',mic.stop);
+    mic.source?.disconnect();mic.gain?.disconnect();
+    if(mic.context)mic.context.close().catch(()=>{});
+    view.voice.textContent='Hear my voice in headphones';
+    view.voice.setAttribute('aria-pressed','false');
+  }
+  async function toggleVoice(view){
+    if(view!==singView||document.hidden)return;
+    if(view.mic){stopVoice(view);return;}
+    if(output().position().paused){view.status.textContent='Resume the song before turning on your microphone.';return;}
+    const devices=window.navigator.mediaDevices,mic=view.mic={};
+    mic.stop=()=>{if(view.mic===mic)stopVoice(view);};
+    view.voice.textContent='Cancel microphone';
+    view.status.textContent='Lead vocal';
+    try{
+      mic.context=new window.AudioContext({latencyHint:'interactive'});
+      const resumed=mic.context.resume();
+      resumed.catch(mic.stop);
+      const stream=await devices.getUserMedia({audio:{echoCancellation:true,autoGainControl:false},video:false});
+      if(view.mic!==mic){stream.getTracks().forEach(track=>track.stop());return;}
+      mic.stream=stream;
+      await resumed;
+      if(view.mic!==mic)return;
+      if(view!==singView||document.hidden||output().position().paused){mic.stop();return;}
+      const input=stream.getAudioTracks()[0];
+      if(!input||input.readyState==='ended')throw Error('No audio input');
+      input.addEventListener('ended',mic.stop,{once:true});
+      devices.addEventListener?.('devicechange',mic.stop);
+      mic.source=mic.context.createMediaStreamSource(stream);
+      mic.gain=mic.context.createGain();
+      mic.gain.gain.value=.12;
+      mic.source.connect(mic.gain);mic.gain.connect(mic.context.destination);
+      view.voice.textContent='Turn off microphone';
+      view.voice.setAttribute('aria-pressed','true');
+    }catch(_){
+      if(view.mic===mic){mic.stop();view.status.textContent='Check microphone access or continue without a microphone.';}
+    }
+  }
+  node('video').addEventListener('pause',()=>stopVoice(singView));
   function closeSing(){
     if(!singView)return;
+    stopVoice(singView);
     singView.controller.abort();clearInterval(singView.timer);singView=null;
     node('tracklist').classList.remove('sing-lines');node('tracklist').textContent='';
   }
@@ -824,6 +934,18 @@
     const view=singView={controller:new AbortController()},host=node('tracklist');
     host.classList.add('sing-lines');host.textContent='';
     const lyrics=el('div','Finding lyrics…');
+    const choices=el('div',undefined,'actions');
+    view.status=el('div','Lead vocal','sing-status');view.status.setAttribute('aria-live','polite');
+    for(const level of [undefined,0,25,50,75,100]){
+      const choice=button(level===undefined?'Original':level===0?'Backing only':level+'%',()=>changeVocal(view,level));
+      choice.setAttribute('aria-pressed',String(level===vocalLevel));choices.appendChild(choice);
+    }
+    host.appendChild(view.status);host.appendChild(choices);
+    if(window.isSecureContext&&window.navigator?.mediaDevices?.getUserMedia&&window.AudioContext){
+      view.voice=button('Hear my voice in headphones',()=>toggleVoice(view));
+      view.voice.setAttribute('aria-pressed','false');
+      host.appendChild(view.voice);
+    }
     host.appendChild(lyrics);host.appendChild(button('Close Sing',()=>{closeSing();node('sing').focus();showPlaybackControls();}));
     focusFirst(host);
     let lines;
@@ -865,9 +987,10 @@
     focusFirst(host);
   }
   function closeTracks() {
+    const back=singView?'sing':'tracks';
     closeSing();
     node('tracklist').textContent = '';
-    node('tracks').focus();
+    node(back).focus();
     showPlaybackControls();
   }
   function remoteBack() {
@@ -877,7 +1000,7 @@
       return stop();
     }
     if(publicSurface&&publicView){if(publicSurface.hasHistory())return publicSurface.back();return viewName==='home'?platform.exit():show('home');}
-    if(viewName==='freeTV'||viewName==='connect'||viewName==='libraryAccount'||viewName==='account'&&!token)return show('home');
+    if(viewName==='settings'||viewName==='freeTV'||viewName==='connect'||viewName==='libraryAccount'||viewName==='account'&&!token)return show('home');
     if (token) return backToBrowse();
     if(challenge){challenge=null;node('deviceChallenge').hidden=true;return;}
     return platform.exit();
@@ -890,7 +1013,7 @@
   node('resumeAccount').onclick=function(){guard(async function(){await acceptAccount(await accountClient.resume());});};
   node('discardAccount').onclick=function(){guard(async function(){await accountClient.discard();challenge=null;node('deviceChallenge').hidden=true;message('Saved connection retired.');});};
   document.querySelectorAll('[data-view]').forEach(function(node){node.onclick=function(){guard(function(){return show(node.dataset.view);});};});
-  document.getElementById('pause').onclick=function(){guard(function(){return output().pause();});};document.getElementById('stop').onclick=function(){guard(stop);};document.getElementById('rewind').onclick=function(){guard(function(){seek(-10);});};document.getElementById('forward').onclick=function(){guard(function(){seek(30);});};document.getElementById('next').onclick=function(){guard(function(){return step('next');});};document.getElementById('previous').onclick=function(){guard(function(){return step('previous');});};document.getElementById('tracks').onclick=function(){guard(tracks);};node('upNext').onclick=function(){showPublicQueue();};
+  document.getElementById('pause').onclick=function(){stopVoice(singView);guard(function(){return output().pause();});};document.getElementById('stop').onclick=function(){guard(stop);};document.getElementById('rewind').onclick=function(){guard(function(){seek(-10);});};document.getElementById('forward').onclick=function(){guard(function(){seek(30);});};document.getElementById('next').onclick=function(){guard(function(){return step('next');});};document.getElementById('previous').onclick=function(){guard(function(){return step('previous');});};document.getElementById('tracks').onclick=function(){guard(tracks);};node('upNext').onclick=function(){showPublicQueue();};
   async function signOut(){
     stopGuideClock();const cleanup=stop(),retirement=accountClient.logout();
     if(catalogController)catalogController.abort();epoch++;token='';user='';leaseAvailable=false;searchState=null;searchFacets=null;homeHistory=null;
@@ -914,7 +1037,7 @@
         return;
       }
     }
-    var key=(event.key&&event.key!=='Unidentified'?event.key:null)||({37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',13:'Enter',10009:'Back',461:'Back',415:'MediaPlay',19:'MediaPause',413:'MediaStop',412:'MediaRewind',417:'MediaFastForward',10232:'MediaTrackPrevious',10233:'MediaTrackNext',10252:'MediaPlayPause'}[event.keyCode]);if(/^Arrow/.test(key)){if(event.target.tagName==='SELECT')return;if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;event.preventDefault();move(key);}else if(key==='Back'||key==='Escape'||key==='Backspace'&&event.target.tagName!=='INPUT'){event.preventDefault();guard(remoteBack);}else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(30);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
+    var key=(event.key&&event.key!=='Unidentified'?event.key:null)||({37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',13:'Enter',10009:'Back',461:'Back',415:'MediaPlay',19:'MediaPause',413:'MediaStop',412:'MediaRewind',417:'MediaFastForward',10232:'MediaTrackPrevious',10233:'MediaTrackNext',10252:'MediaPlayPause'}[event.keyCode]);if(/^Arrow/.test(key)){if(event.target.tagName==='SELECT')return;if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;event.preventDefault();move(key);}else if(key==='Back'||key==='Escape'||key==='Backspace'&&event.target.tagName!=='INPUT'){event.preventDefault();guard(remoteBack);}else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();if(key!=='MediaPlay')stopVoice(singView);guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(30);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
   document.addEventListener('visibilitychange',function(){if(document.hidden){if(deviceLinks)deviceLinks.suspend().catch(showError);if(publicSurface)publicSurface.cancel();resetPlaybackControls();guard(stop);guard(suspendAccount);token='';user='';requestControllers.forEach(function(c){c.abort();});}else if(!pageExited){accountLifecycle++;if(deviceLinks)deviceLinks.resume().catch(showError);guard(function(){return resumeAccount();});if(publicSurface&&publicView)guard(function(){return publicSurface.render();});if(token){if(guideClock)guideClock.update();message('Playback stopped while Bluefin was in the background. Select Play to resume.');}}});
   window.addEventListener('bluefin-library-progress',function(event){
     if(!pageExited)connectionProgress(event.detail?.message);

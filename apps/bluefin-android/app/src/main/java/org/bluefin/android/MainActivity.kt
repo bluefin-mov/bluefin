@@ -258,7 +258,7 @@ class MainActivity : ComponentActivity() {
             when (name) {
                 "Libraries & sources" -> librariesScreen = true
                 "Search" -> model.openSection("Search")
-                "My library" -> model.openSection("Library")
+                "Collections" -> model.openSection("Library")
                 "Queue" -> queueScreen = true
                 "Downloads" -> { downloadsScreen = true; if (model.core.account != null) model.downloads() }
                 else -> accountScreen = true
@@ -276,7 +276,7 @@ class MainActivity : ComponentActivity() {
                 deviceLinkScreen -> DeviceLinksScreen(model.core, television, deviceLinkIssueRequest, meshInbox,
                     issueHandled = { request -> if (deviceLinkIssueRequest == request) deviceLinkIssueRequest = 0 }, account = openAccount) { deviceLinkScreen = false }
                 librariesScreen -> FreeLibraryManager(model.core, television, openConnection, openDeviceMedia, playFree) { librariesScreen = false }
-                accountScreen -> AccountScreen(model, television, openLibraries) { accountScreen = false }
+                accountScreen -> AccountScreen(model, television, openLibraries, openConnection) { accountScreen = false }
                 downloadsScreen && disconnected -> ConnectionExplainer("Downloads", "Connect a library to save permitted audio for offline listening.", openConnection)
                 downloadsScreen -> Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Offline audio", style = MaterialTheme.typography.headlineMedium)
@@ -312,7 +312,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 model.section == "Library" && publicBrowse && !model.demo && model.selected == null ->
-                    FreeLibrariesHome(model.core, television, title = "My library", manage = openLibraries,
+                    FreeLibrariesHome(model.core, television, title = "Collections", manage = openLibraries,
                         search = { browse("Search") }, connect = openConnection, play = playFree)
                 model.section == "Home" && !model.demo && model.selected == null && model.homeShelves.isEmpty() ->
                     FreeLibrariesHome(model.core, television, manage = openLibraries,
@@ -714,7 +714,7 @@ class MainActivity : ComponentActivity() {
         Action("Back", click = model::goBack)
     }
 }
-@Composable private fun AccountScreen(model: LibraryModel, television: Boolean, libraries: () -> Unit, done: () -> Unit) {
+@Composable private fun AccountScreen(model: LibraryModel, television: Boolean, libraries: () -> Unit, connect: () -> Unit, done: () -> Unit) {
     val accountScope = rememberCoroutineScope()
     val meshInbox = (LocalContext.current as? MainActivity)?.meshInbox
     val mesh = rememberMeshConnection(model.core, meshInbox) { visible ->
@@ -729,9 +729,10 @@ class MainActivity : ComponentActivity() {
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = if (television) 800.dp else 560.dp).fillMaxWidth()
             .verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(if (model.core.account == null) "Connect" else "Settings", style = MaterialTheme.typography.headlineMedium)
+            Text("Settings", style = MaterialTheme.typography.headlineMedium)
             TextButton(onClick = done) { Text("Done") }
             Action("Libraries & sources") { libraries() }
+            Action("Bluefin Connect") { connect() }
             Action("Software licenses") { licenses = true }
             if (model.demo) {
                 Text("You are exploring a sample library.")

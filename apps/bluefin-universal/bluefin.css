@@ -136,7 +136,7 @@ body{background:var(--bg)}
 button.lyric-line{cursor:pointer}
 .lyric-line[aria-current=true]{color:var(--text)}
 .lyric-line.untimed{font-size:clamp(1.25rem,4.8vw,1.65rem);font-weight:550;letter-spacing:0;color:var(--text);padding-block:8px}
-.lyric-line[aria-current=true] .lyric-word{background:linear-gradient(90deg,var(--text) var(--word-progress,0%),var(--lyric-upcoming) var(--word-progress,0%));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lyric-line[aria-current=true] .lyric-word,.lyric-line[data-singing=true] .lyric-word{background:linear-gradient(90deg,var(--text) var(--word-progress,0%),var(--lyric-upcoming) var(--word-progress,0%));-webkit-background-clip:text;background-clip:text;color:transparent}
 .lyrics-message{max-width:420px;margin:auto;padding:30px 12px;text-align:center;color:var(--muted)}
 .lyrics-message h2{color:var(--text);font-size:1.23529rem}.lyrics-message p{font-size:0.94118rem}.lyrics-message button{margin-top:12px}
 .queue-scroll{padding:0 0 20px}.queue-track{display:flex;align-items:center;gap:12px;padding:10px 0;background:transparent;border:0;border-radius:0;border-bottom:1px solid var(--line);margin:0}.queue-track .artwork{width:48px;height:48px;flex:none;border-radius:8px}.queue-track .grow{min-width:0;flex:1}.queue-track strong,.queue-track small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.queue-track strong{font-size:0.94118rem;font-weight:600}.queue-track small{font-size:0.76471rem;margin-top:2px}
@@ -145,7 +145,7 @@ button.lyric-line{cursor:pointer}
 @media(max-height:650px) and (orientation:portrait){.now-art{width:min(100%,28svh,280px)}.now-playing-sheet .toolbar{margin-bottom:12px}.now-layout{gap:14px}.now-controls{gap:8px}.now-panel{height:36svh;min-height:200px}.transport{min-height:56px}.player-options{margin-top:0}}
 @media(prefers-reduced-motion:reduce){.lyrics-scroll{scroll-behavior:auto}.lyric-line,.lyric-word{transition:none;animation:none}}
 @media(prefers-reduced-transparency:reduce){.tabbar,.mini-player{background:var(--secondary);-webkit-backdrop-filter:none;backdrop-filter:none}.lyrics-scroll{mask-image:none;-webkit-mask-image:none}}
-@media(forced-colors:active){.tabbar,.mini-player,.now-playing-sheet{background:Canvas;color:CanvasText;border:1px solid CanvasText;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none}.poster.album .poster-copy strong,.poster.album .poster-copy small,.lyric-line{color:CanvasText}.lyric-line[aria-current=true]{outline:2px solid Highlight}.lyric-line[aria-current=true] .lyric-word{background:none;color:CanvasText}.lyrics-scroll{mask-image:none;-webkit-mask-image:none}.player-options button[aria-pressed=true]{background:Highlight;color:HighlightText}}
+@media(forced-colors:active){.tabbar,.mini-player,.now-playing-sheet{background:Canvas;color:CanvasText;border:1px solid CanvasText;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none}.poster.album .poster-copy strong,.poster.album .poster-copy small,.lyric-line{color:CanvasText}.lyric-line[aria-current=true]{outline:2px solid Highlight}.lyric-line[aria-current=true] .lyric-word,.lyric-line[data-singing=true] .lyric-word{background:none;color:CanvasText}.lyrics-scroll{mask-image:none;-webkit-mask-image:none}.player-options button[aria-pressed=true]{background:Highlight;color:HighlightText}}
 
 @media(max-width:400px){.player-options{justify-content:space-around}.player-options button>span{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}}
 
@@ -506,8 +506,13 @@ svg{stroke-width:1.9}
 .now-panel-heading h2{font-size:1.05882rem}
 .lyrics-scroll{padding:12px 0 50%;scrollbar-width:none}
 .lyric-line{padding:12px 4px;font-size:clamp(1.70588rem,7vw,2.11765rem);font-weight:760;line-height:1.25;color:var(--lyric-upcoming);opacity:.72;letter-spacing:-.03em;transition:color .15s ease,opacity .15s ease}
-.lyric-line[aria-current=true]{color:var(--text);opacity:1}
-.lyric-line[aria-current=true] .lyric-word{background:linear-gradient(90deg,var(--text) var(--word-progress,0%),var(--lyric-upcoming) var(--word-progress,0%));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lyric-line[data-voice=partner]{text-align:right;padding-left:8%}
+.lyric-line[data-voice=lead]{padding-right:8%}
+.lyric-line[data-voice=together]{text-align:center}
+.lyric-voice{display:block;font-size:.88rem;font-weight:650;letter-spacing:.06em;margin-bottom:5px;color:var(--muted)}
+.lyric-line[data-singing=true] .lyric-voice{color:var(--accent)}
+.lyric-line[aria-current=true],.lyric-line[data-singing=true]{color:var(--text);opacity:1}
+.lyric-line[aria-current=true] .lyric-word,.lyric-line[data-singing=true] .lyric-word{background:linear-gradient(90deg,var(--text) var(--word-progress,0%),var(--lyric-upcoming) var(--word-progress,0%));-webkit-background-clip:text;background-clip:text;color:transparent}
 .queue-track{border-radius:0;padding:10px 0;border-bottom:1px solid var(--line)}
 .sing-controls{margin:6px 0 0;padding:14px 16px;border:1px solid var(--chrome-border);border-radius:20px;background:var(--chrome)}
 .sing-controls label{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:0.82353rem}
@@ -586,7 +591,7 @@ svg{stroke-width:1.9}
  .tabbar,.mini-player,.rail-search button,.hero,.browse-tile,.sing-controls,.sports-card{background:Canvas!important;color:CanvasText!important;border:1px solid CanvasText;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none}
  .poster-copy strong,.poster-copy small,.hero-overview,.hero-meta,.hero-eyebrow,.lyric-line{color:CanvasText}
  .tabbar button[aria-current=page],.search-scopes button[aria-pressed=true],.player-options button[aria-pressed=true]{background:Highlight!important;color:HighlightText!important}
- .lyric-line[aria-current=true]{outline:2px solid Highlight}.lyric-line[aria-current=true] .lyric-word{background:none;color:CanvasText}
+ .lyric-line[aria-current=true]{outline:2px solid Highlight}.lyric-line[aria-current=true] .lyric-word,.lyric-line[data-singing=true] .lyric-word{background:none;color:CanvasText}
 }
 
 /* Scores and game details use provider data, with account-owned follows. */

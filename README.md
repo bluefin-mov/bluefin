@@ -13,10 +13,13 @@ free titles without an account. Use the source controls to choose which
 collections appear. On Apple TV, select a playable Home card to play or
 resume it. Hold Select and choose **Details** for the full description.
 
-**Choose Apple TV navigation.** The top bar is the default. Go to
-**Library → Settings → Appearance** and select **Use sidebar** on the
-Navigation row. To switch back, open **More (…) → Settings → Appearance**
-and select **Use top bar**.
+**Find your collections.** Open **Collections** on Home to browse your saved
+media. Open **Settings** to manage sources, Bluefin Connect, appearance and
+playback.
+
+**Choose Apple TV navigation.** The top bar is the default. In **Settings**,
+find **Navigation** under **Appearance** and select **Use sidebar**. To switch
+back, open the gear beside Search and choose **Use top bar** on the same row.
 Bluefin remembers this choice on that Apple TV.
 
 **Find something.** Search across the sources you have enabled. On Apple,

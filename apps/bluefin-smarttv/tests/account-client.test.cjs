@@ -98,3 +98,9 @@ test('saved library list accepts bounded opaque identities and rejects duplicate
  assert.equal((await owner.libraries()).libraries[0].id,row.id);
  assert.throws(()=>owner.openLibrary('https://server.invalid'),/Invalid saved library/);
 });
+
+test('the TV code selector accepts eight-character aliases and keeps full invitations on their old path',()=>{
+ const {isDeviceCode}=require('../web/account-client.js');
+ for(const input of ['ABCD-EFGH','7iol 8bxt','12345678'])assert.equal(isDeviceCode(input),true);
+ for(const input of ['MC1-ABCDEFGH','1234567','ABCD-EFGU',null,'A'.repeat(40),'0000-💚-0951'])assert.equal(isDeviceCode(input),false);
+});
