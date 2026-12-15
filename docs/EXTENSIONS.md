@@ -31,6 +31,8 @@ pub trait Extension: Send + Sync {
     fn descriptor(&self) -> PluginDescriptor;              // name, version, description
     fn default_config(&self) -> Vec<u8>;                   // seed config on first run
     fn config_pages(&self) -> Vec<PluginConfigPage> { … }  // its settings page(s)
+    fn config_save(&self)
+        -> Option<fn(&mut Map<String, Value>)> { … }       // cleans a posted config before it is stored
     fn media_segment_providers(&self, cx: &ExtensionContext)
         -> Vec<Arc<dyn MediaSegmentProvider>> { … }        // intro/credit producers
     fn auth_providers(&self, cx: &ExtensionContext)
@@ -46,11 +48,16 @@ An extension receives **only manager trait objects**, never concrete types — a
 `MergeVersionsManager`, `UserManager`, the `ExternalIdentityStore` (which outside identity,
 such as an LDAP uid, belongs to which user), the `RemoteImageFetcher` (image downloads under
 the server's limits: no private address unless `image_private_http_allow` lists it, and
-`image_download_max_mb`), an optional audio `Fingerprinter`, and a per-extension cache dir. It
-is the same dependency-injection seam the rest of the server uses (see
+`image_download_max_mb`), an optional audio `Fingerprinter`, a per-extension cache dir, and
+the core "Media Segment Scan" task as a `ScheduledTask` (the Intro Skipper's scan runs it
+after detection). It is the same dependency-injection seam the rest of the server uses (see
 [`ARCHITECTURE.md`](ARCHITECTURE.md)), so an extension can do real work — scan the library,
 persist media segments, register background tasks — without reaching into implementation
-crates.
+crates. The contracts an extension implements (`Extension`'s `ScheduledTask` and
+`PluginConfigPage`) come from `ferrofin-traits`, and so does every manager an extension calls;
+the helpers it shares with core sit below core (`ferrofin-common`, `ferrofin-db`). A new
+extension adds no `ferrofin-core` import: the crate takes core only as a dev-dependency, for
+its tests.
 
 The curated set is registered **statically** in one place (`builtin_extensions()`); there is
 no discovery, no filesystem scan, no dynamic loading. Consequences:
@@ -60,12 +67,19 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
   their settings page (served via `GET /web/ConfigurationPage`).
 - **Runtime enable/disable, no restart.** The persisted enabled flag lives in the
   `PluginManager`; each extension self-gates on it (disabled → its routes return `404`, its
-  scheduled tasks no-op).
+  scheduled tasks no-op). OpenSubtitles, registered by the server rather than as an
+  extension, follows it too: disabled, its subtitle provider is gone from searches,
+  downloads, its login check and the library options' subtitle fetchers, as Jellyfin's
+  unloaded plugin is. After an enable that turns a plugin on (LDAP-Auth's adoption import at the
+  first boot on an adopted database is one), `GET /Plugins` reports it as `Restart` until the
+  next start, although it already runs: jellyfin-web's plugin page shows its switch on
+  after an enable only for that status, as Jellyfin reports it, and greys the switch out until
+  the restart. A disable reports `Disabled` at once.
 - **Vendored settings pages.** The upstream plugin's HTML settings page is committed into
   `crates/ferrofin-extensions/assets/<name>/` at build time, so normal builds are hermetic
   (no network fetch). Refresh with `FERROFIN_REFRESH_PLUGIN_ASSETS=1 cargo build -p ferrofin-extensions`.
-  The Ferrofin Settings extension's own page is the exception: it is authored here
-  ([below](#the-ferrofin-settings-extension)).
+  Ferrofin's own extensions, Ferrofin Settings ([below](#the-ferrofin-settings-extension)) and
+  Single Sign-On (`assets/sso/settings.html`), are the exception: their pages are authored here.
 - **Authentication providers join sign-in late.** The user manager is built before the
   extensions, so the composition root hands it every extension's `auth_providers` once
   they are wired (`register_auth_providers`). Sign-in consults them after the built-in
@@ -74,7 +88,9 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
   user's administrator flag in its result rather than saving the user's policy itself
   (which would wait forever on the login lock it is called under). The user manager applies
   it through `UserManager::apply_external_administrator`, which sign-in paths outside the
-  password flow call too, and never demotes the last administrator.
+  password flow call too, and never demotes the last administrator. A provider that refuses
+  every password (Single Sign-On's) answers `false` from `counts_failed_passwords`, so a
+  refused password never counts toward its accounts' lockout.
 - **Password-reset providers join the same way.** `register_auth_providers` also hands the
   user manager every extension's `password_reset_providers`. A forgotten-password request
   goes to the enabled provider a user's `PasswordResetProviderId` names, and to the
@@ -144,9 +160,9 @@ An adopted Jellyfin's `plugins/configurations/LDAP-Auth.xml` is imported on the 
 with its uid map, and the plugin is turned on only when a user's saved authentication provider
 is LDAP-Auth's ([INSTALL.md](INSTALL.md) lists the file to copy). A file that cannot be read is
 a warning, and the next start tries again. The file itself is never changed, and changes made in
-Ferrofin never reach it. Adoption is one-way: the database Ferrofin migrates may not open under
-Jellyfin again, and going back means restoring `jellyfin.db.pre-ferrofin`, the copy taken before
-the first change ([INSTALL.md](INSTALL.md)).
+Ferrofin never reach it. On the way back to Jellyfin
+([INSTALL.md](INSTALL.md#export-to-jellyfin)), the export's loss report says what it wrote of
+LDAP-Auth's settings and uid map for Jellyfin's LDAP-Auth plugin.
 
 To try it, [`contrib/ldap-test-directory/`](../contrib/ldap-test-directory/README.md) starts a
 throwaway OpenLDAP directory with test users and prints the settings to enter. It has been
@@ -164,11 +180,36 @@ proven against OpenLDAP only: Active Directory has not been tested.
 > must also be unique: two entries sharing a `cn` would otherwise share the account until it is
 > linked.
 
+### Single Sign-On
+
+Beside the ports, two extensions are Ferrofin's own. The first, **Single Sign-On**
+(`crates/ferrofin-extensions/src/sso.rs` and `sso/`), signs users in with an OpenID Connect
+identity provider: a "Sign in with" button on jellyfin-web's login page, accounts created and
+linked by issuer and subject, roles from a claim (a required role, the administrator flag,
+libraries and Live TV), linking and unlinking, profile pictures, and native apps signed in by
+approving their Quick Connect code through the same sign-in. It is **off by default**; its own
+settings page (`assets/sso/settings.html`) holds the providers. Its admin guide is
+[`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md).
+
+It ports no plugin: it has its own id (`67a29a1d-e02b-4aaa-bba0-4b2275e765d0`) and routes, and
+is not the community SSO-Auth plugin, whose settings and links are not imported. Its
+authentication provider (`Ferrofin.SingleSignOn.SsoAuthenticationProvider`) refuses every
+password, and its refusals never count toward lockout. Its routes are in
+`handlers::PLUGIN_ROUTES` and answer `404` while the plugin is off, and all but the provider
+settings and `/sso/admin/links` also while it holds no usable provider: the provider settings
+(`/sso/admin/oidc/providers`, `/sso/admin/oidc/providers/{provider}`), the sign-in
+(`/sso/oidc/{provider}/start`, `/sso/oidc/{provider}/callback`, `/sso/oidc/exchange`), Quick
+Connect approval (`/sso/quickconnect`), and linking (`/sso/link`, `/sso/links`,
+`/sso/links/{provider}`, `/sso/oidc/{provider}/link`, `/sso/admin/links`). The client secrets
+live in the plugin's private file, which no route serves. To try it,
+[`contrib/oidc-test-realm/`](../contrib/oidc-test-realm/README.md) holds a Keycloak test realm;
+it has been proven against Keycloak only.
+
 ### The Ferrofin Settings extension
 
-Beside the ports, one extension is Ferrofin's own: **Ferrofin Settings**
-(`crates/ferrofin-extensions/src/ferrofin_settings.rs`). It ports no plugin and has no tasks,
-hooks or providers; it gives the server's own settings (`GET` and `POST /Ferrofin/Settings`, see
+The second of Ferrofin's own extensions is **Ferrofin Settings**
+(`crates/ferrofin-extensions/src/ferrofin_settings.rs`), which
+ports no plugin and has no tasks, hooks or providers; it gives the server's own settings (`GET` and `POST /Ferrofin/Settings`, see
 [`CONFIG.md`](CONFIG.md#seeing-what-is-set)) a plugin identity and an enabled flag, so the
 dashboard's Disable toggle turns them off. Its version is the server's release.
 `FERROFIN_DISABLE_EXTENSIONS` leaves it registered: it has nothing to fire inside a benchmark.
@@ -177,9 +218,9 @@ Its settings page, the Settings link under Dashboard → Plugins → Ferrofin Se
 menu's **Ferrofin Settings** entry, lists every setting that route reports, in a tab per group in a
 pane on the left, with a search box across every tab and filters (changed, hide read-only) above
 the tabs. Each setting has a readable name with the `config.toml` key, environment variable, flag
-and default below it, a badge for what sets it (`config.toml`, environment or flag) when anything
-does, and, for a setting the page may not change, its value as text with a lock, the reason and
-where it is changed instead. Secrets are shown to the administrator, marked as secrets. A setting
+and default below it, a badge for what sets it (`config.toml`, the Networking page, environment
+or flag) when anything does, and, for a setting the page may not change, its value as text with a
+lock, the reason and where it is changed instead. Secrets are shown to the administrator, marked as secrets. A setting
 the page may change is edited on one line: a field for its kind showing the default, muted, when
 nothing sets it, its unit and **Reset to default**. Each tab counts its unsaved edits; Save posts
 the changed ones of every tab, a refused value shows the server's message next to it, and **Restart
@@ -249,6 +290,24 @@ config write is guest input. On boot each component is compiled,
 interrogated for its identity (`descriptor`), seed config, and task list, and then
 registered through the same plugin manager as compiled-in extensions — same dashboard
 entry, same enable/disable toggle, same `/Plugins/{id}/Configuration` storage.
+The boot also removes the segment output (`{data_dir}/plugins/{id}.segments/`) of every
+plugin id no `*.wasm` file in that directory carries, so a plugin installed again starts
+without it. It removes none while a `*.wasm` file fails to load or the directory cannot be
+listed. A plugin taken out by moving its file away or renaming it to something other than
+`*.wasm` loses its segment output the same way and has to analyse the library again.
+
+An uninstall that cannot delete the plugin's file (a read-only `{data_dir}/plugins/`, say)
+still succeeds, as on Jellyfin: the file is marked in `{config_dir}/plugins/state.json`, and
+each start deletes it before loading the directory and does not load it while it cannot.
+
+**The plugin's image.** A package whose repository entry has an `imageUrl` gets that image
+as its dashboard icon, as on Jellyfin: the install downloads it into the plugin's directory
+(`{config_dir}/plugins/{id}/`), and a catalog fetch downloads it for an installed plugin
+that has none. The start that loads the plugin serves it at `GET /Plugins/{id}/{version}/Image`
+and reports `HasImage`. It is fetched over HTTPS, like the artifact, and as artwork is: no
+private address unless `image_private_http_allow` lists it, no more than
+`image_download_max_mb`, and only an image is kept. A failed download leaves the plugin
+without an icon until a later catalog fetch gets it. Uninstalling the plugin removes it.
 
 **"Disabled" and load.** Enable/disable governs the runtime work — tasks don't run, events
 aren't delivered, and metadata lookups are skipped for a disabled plugin. But a disabled
@@ -271,6 +330,18 @@ discovery and fetch alike — the kill switch disarms the browser-side surface
 too, matching Jellyfin (a disabled plugin is never instantiated there). One
 caveat belongs in the trust section below: page content runs in the admin's
 browser, not in the sandbox.
+
+**What a save fills from the default.** A configuration save is bound against the
+plugin's `default-config` document, the way Jellyfin binds it into the plugin's
+configuration class: a key the save omits takes the default's value, at the top level and
+in every nested object outside a list (a list's elements are never filled). So an entry
+that a nested object's default ships comes back after a save that removed it. Give a map
+whose entries a user may remove (per-library settings keyed by id, say) an empty default,
+`{}`: an empty object has nothing to fill from and is stored exactly as posted. Jellyfin
+replaces a settable `Dictionary` property outright, but a JSON default cannot tell a map
+from a class, and upstream's nested settings are classes in practice. A read fills the
+same way, so a configuration saved by an older version of the plugin is read back with the
+keys a newer `default-config` added, nested ones included.
 
 **The sandbox is the point.** A WASM plugin gets *no filesystem, no direct network, no
 environment, no stdio* — its only capabilities are the functions the WIT `host` interface
@@ -316,8 +387,8 @@ date says, so media moved or copied in with old file times, unpacked from an arc
 or a photo with an old EXIF date is offered like any other. An item is left for a later
 pass while its library turns the plugin's segments off (Media segment providers in the
 library's settings), or when the server refused the plugin's segment write for it. When
-the plugin's circuit breaker stops a pass, the items it did not reach are offered after
-the restart. Offers are recorded a page of items at a time, so a server that stops
+the plugin's circuit breaker or a lost call stops a pass, the items it did not reach are
+offered after the restart. Offers are recorded a page of items at a time, so a server that stops
 partway through a page offers that page's items again: analysis must be idempotent.
 Uninstalling a plugin forgets what it was offered, so installed again it is offered the
 whole library. Servers before this record kept a watermark instead, the newest creation
@@ -482,12 +553,14 @@ and size-capped:
 
 - **`set-user-data`** — updates played/favorite/resume-position for a named user+item.
   TRUST NOTE: this mutates **real watch state for ANY user** — the strongest write a
-  plugin has (it exists for scrobble-sync plugins like Trakt). Every call is logged with
-  the plugin, user, and item named; install plugins that declare it in their
-  documentation and that you trust. A finer-grained per-plugin grant is planned (same
-  status as the egress-`*` UX).
+  plugin has (it exists for scrobble-sync plugins like Trakt). Each plugin call that
+  writes logs one info line with the plugin named and the number of writes, and each
+  write is logged at debug with the plugin, user, and item named; install plugins that
+  declare it in their documentation and that you trust. A finer-grained per-plugin
+  grant is planned (same status as the egress-`*` UX).
 - **`write-lyrics` / `write-subtitles`** — save a sidecar next to the media file
-  (payload ≤ `FERROFIN_WASM_WRITE_CONTENT_MB`, default 2 MiB). The host sanitizes the
+  (payload ≤ `FERROFIN_WASM_WRITE_CONTENT_MB`, default 2 MiB). A saved subtitle
+  queues the item's refresh, whose probe lists it as a stream. The host sanitizes the
   file name: the format is allowlisted to real lyric/subtitle extensions and the
   language reduced to a plain tag, so a plugin can never choose a path or drop a
   scanner-authoritative file (`.nfo`, `.strm`) next to your media.
@@ -503,9 +576,15 @@ Each plugin runs on its own runtime thread under an enforced
 per-call deadline (`FERROFIN_WASM_CALL_TIMEOUT_SECS`, default 30 s) and linear-memory cap
 (`FERROFIN_WASM_MEMORY_LIMIT_MB`, default 128 MiB). The deadline also holds while the guest
 waits on a WASI clock (`std::thread::sleep`, `poll`): the wait is cut to the time the call
-has left. A trap or overrun fails that one call
+has left. So do `http-fetch`, the extraction functions and the library reads: one still
+waiting when the call's time is up is cut there, and the call fails as an overrun. A trap or
+overrun fails that one call
 and the instance is rebuilt; three consecutive failures trip a circuit breaker that
-sidelines the plugin until restart. The server never goes down with a plugin.
+sidelines the plugin until restart. A call still stuck in a host function
+`FERROFIN_WASM_CALL_GRACE_SECS` (default 10 s) past its deadline disables the plugin until
+restart at once, and its thread is abandoned; the same watch skips a plugin stuck while
+loading at startup and refuses one stuck during install validation. The server never goes
+down with a plugin.
 
 ### What the sandbox does — and does not — protect against
 
@@ -530,12 +609,13 @@ destinations** (your LAN, cloud metadata services, Tailscale/tailnet ranges, Fer
 itself), which
 removes the server-as-network-pivot risk; grant a specific trusted plugin private-network
 access with `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` (comma-separated plugin UUIDs, or `*`).
-The private-address check also **pins the vetted address on the connection
-itself** (the request resolves to the address that was checked, not a second
+The private-address check also **pins the vetted addresses on the connection
+itself** (the request resolves to the addresses that were checked, not a second
 DNS answer), closing the classic DNS-rebinding TOCTOU. When the server's
 environment sets an HTTP proxy (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`), the proxy
 resolves the destination itself: the check then runs on the server's own DNS answer before
-the request is sent, and the pin covers the hosts the proxy settings exclude. (Referencing plugins by
+the request is sent, and a host the server reaches directly (one `NO_PROXY` lists, or of a scheme
+no proxy variable covers) is checked again, and pinned, when the server connects to it. (Referencing plugins by
 UUID in the allowlist is acknowledged UX debt — accepting plugin names is a
 planned improvement.)
 
@@ -559,9 +639,12 @@ does not make strangers trustworthy.** Install plugins you have some reason to t
 
 **What the memory limit means (and costs).** The 128 MiB is a **per-plugin ceiling, not an
 allocation**: it is the point past which a plugin's `memory.grow` is refused (and the size
-past which an `http-fetch` response is rejected). Nothing reserves that memory. Measured
-real usage (printed by the `wasm_hello_guest` test on every CI run): with no plugins
-installed the host costs almost nothing; the **first** loaded plugin pages in wasmtime's
+past which an `http-fetch` response is rejected). Nothing reserves that memory. With no
+`.wasm` file in `plugins/` the server boots without any of the WASM runtime: no engine, no
+thread, no plugin HTTP client (the `idle_host` test checks it). An install builds an engine
+to check the download and drops it after; the HTTP client that check needs is built on the
+first install and kept. Measured real usage once a plugin is installed (printed by the
+`wasm_hello_guest` test on every CI run): the **first** loaded plugin pages in wasmtime's
 JIT machinery, ~58 MiB **once per server process**; each **additional** plugin adds only a
 few MiB (the 49 KiB reference plugin measures ~6 MiB as an upper bound). So ten
 well-behaved plugins cost on the order of 120 MiB total — not 10 × 128 MiB. Raise the
@@ -605,7 +688,9 @@ host capabilities are issues on this repository and land as additive WIT changes
 - **Internet channels** (Jellyfin's `IChannel`) — upstream's channel backends are .NET
   plugins; neither tier supplies one, so Ferrofin registers no channels. The
   `RefreshInternetChannels` scheduled task exists for API parity and, like a Jellyfin with
-  no channel plugin, hides itself while the channel set is empty.
+  no channel plugin, hides itself while the channel set is empty. Its 24 h run still does
+  upstream's `ChannelPostScanTask` cleanup: the channels an adopted Jellyfin database kept
+  from a channel plugin, and their items, are deleted (their media files are left alone).
 
 ## Updating installed plugins
 

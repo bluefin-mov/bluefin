@@ -12,9 +12,15 @@ for 1.4.0 and earlier predate this format, and 1.4.1's notes sit in the 1.4.0 se
 
 Ferrofin's own database upgrades in place: start the new version against the same data directory
 and its migrations run on boot. Back up the data directory before a major-version upgrade. If you
-skip releases, read the section of every release you skip. Adopting a Jellyfin database is
-one-way: going back to Jellyfin means restoring the `jellyfin.db.pre-ferrofin` copy taken at
-adoption.
+skip releases, read the section of every release you skip.
+
+Adopting a Jellyfin database migrates it in place, and Jellyfin is not guaranteed to open it
+again: never start Jellyfin on it. There are two ways back to Jellyfin, with their steps and what
+is and is not tested in [Export to Jellyfin](INSTALL.md#export-to-jellyfin). One is
+`ferrofin-server export-jellyfin` (Ferrofin 1.6.0 or later): it copies a stopped data directory,
+without changing it, into a new one that Jellyfin 12.4's docker image starts on, and lists what
+it leaves behind in a loss report. The other is restoring the `jellyfin.db.pre-ferrofin` copy
+taken at adoption, which loses everything done in Ferrofin since.
 
 ### Kubernetes: stop the old pod first for heavy migrations
 
@@ -46,6 +52,275 @@ is marked failed while the migration goes on running. Do not use `--atomic` or
 database the new one has already migrated.
 
 Back up the data directory first, as for any major upgrade.
+
+## 1.6.0
+
+**Before you upgrade**
+
+- **A long first start.** Migrations 0050 to 0055 and several one-time repairs run at the first
+  start, before the server listens. On Kubernetes,
+  [stop the old pod first](#kubernetes-stop-the-old-pod-first-for-heavy-migrations).
+  - Migration 0050 rewrites the date text of most items in one transaction: about 4.4 s for
+    300,000 items, roughly 15 s for a million. The WAL file grows by about the size of the
+    `BaseItems` table meanwhile, beside the snapshot a migrating boot takes, so leave that much free
+    disk.
+  - Genres, music genres and studios an earlier Ferrofin created take Jellyfin's ids, at about a
+    second per thousand rows.
+  - The sort keys of non-Latin titles are romanised, at about 10 s per 10,000 Chinese or Japanese
+    titles. Clean and sort names with combining marks are rewritten too.
+  - Stored paths under the data and metadata directories are rewritten in Jellyfin's tokenised form,
+    videos an earlier version probed get `HasSubtitles`, and each playlist folder under
+    `{data}/playlists` gets a `playlist.xml`.
+- **Adopted from Jellyfin:** every plugin whose settings were never saved in Ferrofin takes the
+  Jellyfin settings still in `plugins/configurations/` at the first start. These are TMDb, OMDb,
+  MusicBrainz, AudioDB, Studio Images, Intro Skipper, Merge Versions, File Transformation and
+  OpenSubtitles. Watch Intro Skipper, whose next analysis runs with the old exclusions and
+  durations, and TMDb, whose "import missing episodes" comes back on if it was on in Jellyfin. To
+  keep Ferrofin's defaults for a plugin, save its settings page once before upgrading. Installs
+  migrated with `scripts/migrate-jellyfin.sh` are not affected.
+- **OpenSubtitles:** a plugin disabled under Dashboard → Plugins now stops searching and downloading,
+  as an unloaded Jellyfin plugin does. If you disabled it and still rely on its subtitles, enable it
+  again.
+- **https URLs that redirect to http** now fail, as in Jellyfin: a Live TV tuner or guide, a plugin
+  repository, a remote stream or a remote subtitle. Point each at the URL it redirects to.
+- **Building from source** needs `scripts/libjpeg-turbo.sh` once per checkout (curl, cmake, and
+  nasm on x86-64) and Rust 1.100.1. The image, the `.deb` and the release archives need nothing new.
+
+**If scripts or other API clients use the server**
+
+- Genre, music genre and studio ids that an earlier Ferrofin created change once. A saved
+  `/Items/{id}` or image URL, a `GenreIds` or `StudioIds` filter, or a script holding an old id
+  loses that link: fetch the new ids from item DTOs. Display preferences and activity-log entries
+  stay on the old ids.
+- Live TV recording ids become their library item ids (the ones `/Items` already answered). A client
+  holding an old recording id gets `404` until it reloads the list, and watch state saved against
+  an old recording id is not carried over.
+- A tuner, guide-provider or channel-mapping write now runs the Refresh Guide task itself, and
+  starting a task that is running is refused. A script that starts Refresh Guide after such a write
+  must wait for the task to be idle.
+- A configuration save no longer clears `IsStartupWizardCompleted`. To start the wizard over, stop
+  the server and set the flag to `false` in `system.json`, and also in `system.xml` on an install
+  adopted from Jellyfin.
+- A user who is not an administrator now plays an `rtsp://`, `rtp://` or `udp://` M3U channel
+  through the server's transcode (its `TranscodingUrl`), not from the channel's URL. Plan for the
+  transcode load.
+
+**Monitoring and reverse proxies**
+
+- Log queries that filter on the `item` or `person` field must filter on `item_id`. Intro
+  Skipper's rescan line's `season_id` is now `item_id`. The `album_covers` scan pass is gone, so a
+  dashboard or alert of your own on `pass="album_covers"` or `album_covers_ms` goes silent.
+- **Single Sign-On behind a reverse proxy:** list the proxy under **Known proxies** (Dashboard →
+  Networking). Otherwise every user has the proxy's address and shares one pace of 10 sign-ins a
+  minute.
+
+**Libraries**
+
+- **Music:** the first scan gives each track with an embedded picture its own copy of it and each
+  audiobook with one its cover, with one ffmpeg run each. Until then tracks show the album's cover.
+  A track without an embedded picture has no image of its own, and clients show the album's.
+  Nothing writes to `<metadata>/library/album-covers/` any more, and its files are kept.
+- **Adopted from Jellyfin 10.11:** the first scan refreshes every local alternate version once more
+  (one ffprobe each, plus its metadata providers) and resets its name where it is still the file
+  name 10.11 gave it.
+- **TS and M2TS videos** an earlier version probed, Live TV recordings included, are probed once
+  more at the next scan. An export to Jellyfin taken before that scan lacks their `Timestamp`.
+- **Home videos and photos:** a folder content-type override applies from the next scan. Its movies
+  become videos and its images photos, and its audio goes.
+- **TMDb series in a grouped display order** keep the episode titles, overviews and stills they were
+  given in aired order. To look them up again, refresh each such series with "Replace all metadata",
+  and tick "Replace existing images" for the stills.
+- **Very large progressive JPEGs** (over about 89 megapixels with the default
+  `image_decode_max_memory_mb` of 512) are served unresized. Raise the setting to resize them.
+- **Resume positions** on songs and on trailer, sample and theme-video extras are cleared by
+  migration 0054. That includes a position a client set through `POST /UserItems/{itemId}/UserData`
+  since 1.4.0, which cannot be told apart from the stale ones.
+
+**After you upgrade**
+
+- **Run Refresh Guide once** (Scheduled Tasks), or wait for its daily run. Until it runs, the
+  `isMovie`, `isSeries` and `isKids` channel filters list no channel, and an export carries no
+  channel numbers to Jellyfin. That first run rewrites every stored programme once. On a guide with
+  padded text or unusual XMLTV times, programme and series ids can change: check the DVR timers and
+  series timers that use it afterwards.
+- **Re-add Live TV tuners or guides** that an adoption by an earlier release dropped, in the
+  dashboard.
+- **Debian installs migrated with `scripts/migrate-jellyfin.sh`** before this release lack
+  Jellyfin's trickplay images. Copy them once:
+  `sudo rsync -a --ignore-existing --chown=ferrofin:ferrofin /var/lib/jellyfin/data/trickplay/ <data_dir>/data/trickplay/`.
+- **Export to Jellyfin:** `export-jellyfin` refuses a data directory that the exporting release
+  has not started. Start 1.6.0 once before you export.
+
+## 1.5.3
+
+**If scripts or other API clients use the server**
+
+- An HLS segment request that names neither a `PlaySessionId` nor a `DeviceId` now stops the other
+  transcodes that have no `DeviceId`, as in Jellyfin, so scripts that run several such streams at
+  once stop each other's. Give each its own `DeviceId` or `PlaySessionId`.
+
+## 1.5.2
+
+**Before you upgrade**
+
+- **Networking page Base URL.** A Base URL saved on Dashboard → Networking (typed there when it did
+  nothing, or imported from an adopted Jellyfin `network.xml`) now takes effect unless
+  `FERROFIN_BASE_URL` is set, and wins over a different `config.toml` `base_url`. Every URL moves
+  under it, so clients and reverse-proxy rules must use it; `/health/live` and `/health/ready` stay
+  at the root. Clear the field, or set `FERROFIN_BASE_URL`, to keep the current mount.
+- **Networking page ports.** A non-default **Local HTTP port number** saved there now applies unless
+  `FERROFIN_PORT` or `--port` is set, and a non-default **Local HTTPS port number** applies with
+  HTTPS on unless `FERROFIN_HTTPS_PORT` is set. The container image sets `FERROFIN_PORT=8096`, so
+  only its HTTPS port can move.
+- **Old numeric IPv4 spellings** in network settings (`10.6`, `0x0a000005`, an octal part such as
+  `010`), ignored with a warning until now, take effect. Check `KnownProxies`,
+  `LocalNetworkSubnets` and `RemoteIPFilter`: a `RemoteIPFilter` allow list that held only such
+  entries starts filtering, and such a block-list entry starts blocking.
+- **A blank directory value** (`FERROFIN_DATA_DIR=""`, `FERROFIN_CACHE_DIR=""`, `cache_dir = ""`)
+  stops the server at startup with an error naming the setting, where it used the working directory.
+  Unset it or give it a path. Docker, the Helm chart and the Debian package are not affected.
+- **Windows:** the free-space floors now apply, as in Jellyfin. The server refuses to start or apply
+  a restore with less than 2 GiB free on the data, cache or program-data folder, and
+  `POST /Backup/Create` is refused with less than 5 GB free in the backups folder.
+- **DVR series timers with a Keep up to limit** now enforce it: when one of the series' recordings
+  starts, the finished recordings past the limit are deleted, and so are other video files in that
+  series' recording folder past the same count, as in Jellyfin. Raise or clear the limit first to
+  keep them.
+- **HDHomeRun tuners:** channel mappings made in Ferrofin stop applying (mappings Jellyfin saved
+  now do), and the first guide refresh removes one-off recordings scheduled on HDHomeRun airings.
+  Note both first, then re-make the mappings and re-schedule those recordings. Series timers
+  schedule again by themselves, and M3U tuners are not affected.
+- **One-time repairs at the first start.** Each runs only where it finds work, after copying the
+  database to the snapshot named below. That copy is the only way back, and it is safe to delete
+  once the server runs well. On Kubernetes, upgrading from 1.3.x,
+  [stop the old pod first](#kubernetes-stop-the-old-pod-first-for-heavy-migrations).
+  - Playlists made before 1.4.0 that hold an album, series or other container as one entry get it
+    replaced by its tracks or episodes, under new entry ids (`<database>.pre-playlist-containers`).
+  - Playlists whose owner was deleted go to a user they were shared with, or are deleted if private
+    (`<database>.pre-orphaned-playlists`).
+  - Collections made by Ferrofin 1.3.2 or older get new ids, so a client holding an old id must look
+    the collection up again (`<database>.pre-box-set-folders`).
+- **A WASM plugin set aside by moving or renaming its `.wasm`** loses its segment output at the
+  first start, and so does one taken out that way later. To keep the output, put the file back and
+  disable the plugin from the dashboard instead.
+- **Server name.** An install that never named itself (no name under Dashboard → General, no
+  `FERROFIN_SERVER_NAME`) now advertises its machine name instead of `ferrofin`, or instead of a
+  container's full dotted host name. Clients keep a saved server by its id; set a name to keep the
+  old one.
+- New similar-items cache entries are written `0600`: a job that reads the server's cache directory
+  as another user can no longer read them.
+
+**If scripts or other API clients use the server**
+
+- The OpenSubtitles provider is now named `Open Subtitles`, as the plugin names it. A library that
+  disabled it through the API as `opensubtitles` must use `Open Subtitles`, and a subtitle search
+  made before the upgrade cannot be downloaded after it (`400`): search again.
+
+**Monitoring and reverse proxies**
+
+- Behind a proxy listed under **Known proxies** with **Enable published server URI by request** on,
+  published addresses take the proxy's `X-Forwarded-Host`: check that the proxy sends the right host.
+  `GET /System/Endpoint` now tells forwarded clients `IsLocal: false`.
+- Request headers over 32 KB in total, or more than 100 header lines, are refused with `431` and the
+  connection closed, as on Jellyfin. Check a reverse proxy that forwards very large cookies. Request
+  lines up to 64 KB are still accepted.
+- The server log is now `log_yyyyMMdd.log` by the local date (it was `log.yyyy-MM-dd.log` by the UTC
+  date). Log shippers and scripts that read `{data_dir}/log/log.*.log` must read `log_*.log`.
+- Helm chart with `networkPolicy.enabled`, `networkPolicy.ingress.allowExternal: false`, ingress
+  selectors, metrics and the ServiceMonitor: only pods labelled `app.kubernetes.io/name=prometheus`
+  may scrape. An override of `networkPolicy.metrics.podSelector` must put its labels under
+  `matchLabels:`, and null the default's label (`app.kubernetes.io/name: null`) unless your
+  Prometheus pods carry it.
+
+**Libraries**
+
+- **Photos:** the next scan of a Home Videos & Photos library adds `.tif`, `.avif` and camera raw
+  files as photos, and removes the photo entries of `.svg` files and, on a database adopted from
+  Jellyfin 10.11, of `.aiff` files, with their favourite and played state. The files stay on disk.
+- **TV:** the first scan removes the episodes earlier scans made from sample-named videos beside real
+  episodes (`Show S01E01 sample.mkv`), with their played state.
+- **One-time scan cost:** the first scan opens each `.cbz`, `.cb7`, `.cbt` and PDF book once to count
+  its pages, and probes each DVD folder rip that has no media info yet (one ffprobe per `.vob` of its
+  main feature). On network storage that scan takes longer. A Blu-ray ISO that never probed is tried
+  again, which needs an ffprobe built with libbluray.
+- **RAR comics (`.cbr`)** on a bare-metal or `.deb` install need `7z` with its RAR plugin
+  (`7zip-rar` or `p7zip-rar`) or `bsdtar` (`libarchive-tools`) on `PATH` for their covers; restart
+  after installing one. The Docker image carries `7z` with its RAR plugin.
+- **Collections:** a Collections folder that exists but is empty, such as an empty bind mount,
+  removes every box set at the next scan, as in Jellyfin. A box set whose
+  `{data}/collections/<name> [boxset]` folder was deleted by hand is removed too.
+- **Encoding thread count:** a positive count under Playback → Transcoding now also limits
+  library-scan probes and frame extractions, so a large scan can take longer. Set it to Auto to keep
+  the old behaviour.
+- **Alternate versions:** where no file is named after the folder and the version labels differ only
+  in case or punctuation, the next scan may make a different version the primary, once. A favourite
+  on the old primary stays on that version: set it again on the movie or episode.
+- **NFO libraries** download the artwork and actor photos their NFOs name by URL, from the hosts
+  named, the next time each NFO is read (a first scan, a changed NFO, a full refresh), whatever the
+  library's image fetchers are set to.
+- **Existing `.nfo` files:** a library with no metadata saver list (seeded from
+  `FERROFIN_LIBRARY_ROOTS` or `library_roots`, created through the API without `MetadataSavers`, or
+  adopted from an `options.xml` without `<MetadataSavers>`) no longer rewrites the `.nfo` files
+  already in its media folders when an item is edited. To keep them in step, turn on "Save artwork
+  into media folders" or tick the Nfo saver for that library.
+
+**After you upgrade**
+
+- Run the **Refresh People** scheduled task once, or wait for its weekly run. Two spellings with the
+  same clean name (`H. Jon Benjamin`, `H Jon Benjamin`) are now two people; until the run, the second
+  spelling's credits are missing from `People[]` and `/Persons`. The run deletes a shared person item
+  whose own spelling is no longer credited, with any favourite or played state on it, unless the item
+  is locked.
+
+## 1.5.1
+
+**Before you upgrade**
+
+- **Recording post-processors.** A `RecordingPostProcessor` and its arguments that earlier releases
+  ignored now run on every completed DVR recording. Check the executable, the service account's
+  permissions and the argument template first. Templates use POSIX shell-word quoting without a
+  shell, and `"{path}"` passes the recording path as one argument.
+- **Playback-decision history.** The first **Optimize database** run after upgrading (within 6
+  hours, once nothing is playing and no library scan runs) permanently deletes
+  `FerrofinPlaybackSessions` rows older than `ActivityLogRetentionDays` (30 days by default). To keep
+  older transcode-reason history, copy the table out before upgrading, or unset
+  `ActivityLogRetentionDays`, which also leaves Clean Activity Log without a window, as in Jellyfin.
+- **Stop timing.** A stop can now take up to twice `shutdown_timeout_secs` (default 30 s): the drain
+  and then the wait for transcodes and recordings each have that bound. A container stop grace
+  period shorter than that can cut the teardown short.
+
+**If scripts or other API clients use the server**
+
+- `ferrofin-server --version` prints the release (`ferrofin-server v1.5.1`) where it printed the
+  crate placeholder (`ferrofin-server 0.4.1`).
+
+**Monitoring and reverse proxies**
+
+- Log-based alerts: a failed request's `response failed` line now has target
+  `ferrofin_api::router` and fields `http.response.status_code` and `elapsed_ms`, where it had
+  `tower_http::trace::on_failure`, `classification` and `latency`. It is not written again for a 5xx
+  that an `ApiError`, the panic boundary or the IP filter already logged.
+- Trace dashboards that filter on `service.version="0.4.1"` see the release instead (`v1.5.1`, the
+  value `/health/live` reports).
+- `cargo audit bin` on a release binary reports RUSTSEC-2026-0459 and exits 1. That is the accepted
+  advisory, not a new problem.
+
+**Libraries**
+
+- A thumb or photo that an earlier version left truncated is not repaired; it stays until it is
+  deleted or replaced.
+- A user whose profile blocks unrated Live TV channels, or sets allowed tags, now sees an empty or
+  shorter channel list, as on Jellyfin. Clear the setting in that user's parental controls to show
+  the channels again.
+
+**After you upgrade**
+
+- Run the **Refresh Guide** scheduled task once, or wait for its next 24-hour run. Until then, guide
+  airings stored by an earlier version have no parental score: a rating-limited user still sees
+  them, and a user who blocks unrated programmes sees an empty guide.
+- Review any Intro Skipper chapter-name patterns an admin entered: a lookbehind with a backreference
+  or an atomic group now compiles instead of matching nothing, and `\xHH` above `0x7F` matches the
+  character, not a raw byte. The defaults are unaffected.
 
 ## 1.5.0
 

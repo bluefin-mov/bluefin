@@ -99,13 +99,6 @@ macro_rules! fake_library_manager {
             ) -> Result<Vec<BaseItemEntity>, ServiceError> {
                 unimplemented!("fake")
             }
-            async fn create_items(
-                &self,
-                _items: &[BaseItemEntity],
-                _parent_id: Option<Uuid>,
-            ) -> Result<(), ServiceError> {
-                unimplemented!("fake")
-            }
             async fn update_items(
                 &self,
                 _items: &[BaseItemEntity],

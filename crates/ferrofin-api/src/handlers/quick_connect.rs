@@ -273,7 +273,5 @@ async fn managed_exchange(
         return Err(ServiceError::unauthorized("pairing disabled").into());
     }
     let result = managed(&state)?.exchange(&proof).await?;
-    Ok(Json(
-        crate::handlers::users::authentication_result(&state, result).await,
-    ))
+    Ok(Json(crate::handlers::users::authentication_result(result)))
 }

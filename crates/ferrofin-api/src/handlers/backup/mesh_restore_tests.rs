@@ -16,11 +16,14 @@ use ferrofin_db::{Database, store::guid_to_db};
 use sqlx::Connection as _;
 use tower::ServiceExt as _;
 
-use super::super::{BackupOptions, TreeRoots, apply_pending_restore, write_backup};
 use crate::{
     handlers::bluefin_mesh_accounts::{SERVICE, Service},
     state::AppState,
 };
+use ferrofin_core::backup::{
+    TreeRoots, apply_pending_restore, mesh_restore::invalidate_staged, write_backup,
+};
+use ferrofin_model::backup::BackupOptions;
 
 const MESH_TOKEN: &str = "synthetic-restored-mesh-token";
 const ORDINARY_TOKEN: &str = "synthetic-unrelated-device-token";
@@ -135,6 +138,7 @@ async fn archived(db: &Database, directory: &Path) -> (TreeRoots, PathBuf) {
         BackupOptions::default(),
         chrono::Utc::now(),
         Some(&snapshot),
+        env!("CARGO_PKG_VERSION"),
     )
     .unwrap();
     let archive = PathBuf::from(manifest.path);
@@ -283,7 +287,7 @@ async fn database_without_mesh_tables_keeps_its_content() {
         .unwrap();
     connection.close().await.unwrap();
     let staged = path.clone();
-    tokio::task::spawn_blocking(move || super::invalidate_staged(&staged))
+    tokio::task::spawn_blocking(move || invalidate_staged(&staged))
         .await
         .unwrap()
         .unwrap();
@@ -317,7 +321,7 @@ async fn orphan_mesh_bearers_are_removed_without_session_tables() {
         .execute(&mut connection).await.unwrap();
     connection.close().await.unwrap();
     let staged = path.clone();
-    tokio::task::spawn_blocking(move || super::invalidate_staged(&staged))
+    tokio::task::spawn_blocking(move || invalidate_staged(&staged))
         .await
         .unwrap()
         .unwrap();
@@ -353,7 +357,7 @@ async fn a_devices_table_without_device_identity_cannot_be_restored() {
     connection.close().await.unwrap();
     let staged = path.clone();
     assert!(
-        tokio::task::spawn_blocking(move || super::invalidate_staged(&staged))
+        tokio::task::spawn_blocking(move || invalidate_staged(&staged))
             .await
             .unwrap()
             .is_err()
@@ -377,7 +381,7 @@ async fn revocation_table_without_core_mesh_schema_is_not_legacy() {
     connection.close().await.unwrap();
     let staged = path.clone();
     assert!(
-        tokio::task::spawn_blocking(move || super::invalidate_staged(&staged))
+        tokio::task::spawn_blocking(move || invalidate_staged(&staged))
             .await
             .unwrap()
             .is_err()

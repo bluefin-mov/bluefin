@@ -1,8 +1,8 @@
 //! `BaseItem` domain behavior, ported as free functions over [`BaseItemKind`].
 //!
 //! In Jellyfin the `BaseItem` → `Folder` → `Video` (etc.) class hierarchy carries
-//! virtual boolean properties — `IsFolder`, `SupportsThemeMedia`,
-//! `SupportsPlayedStatus`, … — that each concrete subclass overrides. Ferrofin has no
+//! virtual boolean properties — `IsFolder`, `SupportsPlayedStatus`, … — that
+//! each concrete subclass overrides. Ferrofin has no
 //! `BaseItem` object graph: item rows are [`ferrofin_db::entities::base_items::BaseItemEntity`]
 //! and their *kind* is a [`BaseItemKind`]. The OOP behavior therefore lives here
 //! as pure functions keyed on the kind.
@@ -12,8 +12,7 @@
 //!   (`Folder`/`AggregateFolder`/`BoxSet`/`Series`/`Season`/`MusicAlbum`/… plus the
 //!   `BasePluginFolder` line);
 //! - `Video` and its subclasses (`Movie`/`Episode`/`MusicVideo`/`Trailer`/`Video`)
-//!   override `SupportsThemeMedia` and `SupportsInheritedParentImages` to
-//!   `true`;
+//!   override `SupportsInheritedParentImages` to `true`;
 //! - the `IItemByName` kinds (`Genre`/`MusicGenre`/`Studio`/`Year`/`Person`/
 //!   `MusicArtist`) are the by-name items.
 //!
@@ -22,8 +21,8 @@
 //! field too: [`supports_played_status`] the row's `MediaType` (a playlist),
 //! [`supports_position_ticks_resume`] its `ExtraType` (a video extra).
 
-use ferrofin_model::data::{BaseItemKind, CollectionType, MediaType, UnratedItem};
-use ferrofin_model::entities::{CollectionTypeOptions, ExtraType};
+use ferrofin_model::data::{BaseItemKind, MediaType, UnratedItem};
+use ferrofin_model::entities::ExtraType;
 use uuid::Uuid;
 
 /// The class-specific `GetBlockUnratedType` overrides. Audio depends on its source.
@@ -162,7 +161,7 @@ pub fn presentation_unique_key(
     }
     if kind == BaseItemKind::Season {
         return match (series_key.filter(|k| !k.is_empty()), index_number) {
-            (Some(series), Some(index)) => format!("{series}-{index:03}"),
+            (Some(series), Some(index)) => season_presentation_key(series, index),
             _ => own,
         };
     }
@@ -179,6 +178,17 @@ pub fn presentation_unique_key(
             ferrofin_db::presentation_key::by_name_presentation_key(type_name, name)
         })
         .unwrap_or(own)
+}
+
+/// A `Season`'s `PresentationUniqueKey`: its series' key, `-`, and its index
+/// in C#'s `"000"` format (`Season.CreatePresentationUniqueKey`), so `-1` is
+/// `-001`.
+#[must_use]
+pub fn season_presentation_key(series_key: &str, index: i64) -> String {
+    format!(
+        "{series_key}-{}",
+        ferrofin_util::string_extensions::zero_padded(index, 3)
+    )
 }
 
 /// The user-data keys of a `Series` — C# `Series.GetUserDataKeys()` (v12.0
@@ -271,20 +281,22 @@ pub fn series_presentation_unique_key(
     key
 }
 
-/// Whether this kind is an "item by name" — a genre, studio, year, person, or
-/// artist that groups other items rather than being real media
-/// (C# `IItemByName`).
+/// The "item by name" kinds — a genre, studio, year, person, or artist that
+/// groups other items rather than being real media (the C# classes that
+/// implement `IItemByName`).
+pub const ITEM_BY_NAME_KINDS: [BaseItemKind; 6] = [
+    BaseItemKind::Genre,
+    BaseItemKind::MusicGenre,
+    BaseItemKind::Studio,
+    BaseItemKind::Year,
+    BaseItemKind::Person,
+    BaseItemKind::MusicArtist,
+];
+
+/// Whether this kind is one of [`ITEM_BY_NAME_KINDS`] (C# `IItemByName`).
 #[must_use]
 pub fn is_item_by_name(kind: BaseItemKind) -> bool {
-    matches!(
-        kind,
-        BaseItemKind::Genre
-            | BaseItemKind::MusicGenre
-            | BaseItemKind::Studio
-            | BaseItemKind::Year
-            | BaseItemKind::Person
-            | BaseItemKind::MusicArtist
-    )
+    ITEM_BY_NAME_KINDS.contains(&kind)
 }
 
 /// Whether `CreateSortName` builds the alphanumeric sort key for this kind
@@ -402,13 +414,6 @@ pub fn implements_has_media_sources(kind: BaseItemKind) -> bool {
         || matches!(kind, BaseItemKind::LiveTvChannel | BaseItemKind::TvChannel)
 }
 
-/// Whether items of this kind can have theme songs/videos
-/// (C# `BaseItem.SupportsThemeMedia`, `true` for `Folder` and `Video`).
-#[must_use]
-pub fn supports_theme_media(kind: BaseItemKind) -> bool {
-    is_folder(kind) || is_video(kind)
-}
-
 /// Whether items of this kind inherit parent images — the C#
 /// `BaseItem.SupportsInheritedParentImages` override table (v12.0-rc7):
 ///
@@ -481,14 +486,6 @@ pub fn default_primary_image_aspect_ratio(kind: BaseItemKind) -> f64 {
         BaseItemKind::Episode | BaseItemKind::Studio => 16.0 / 9.0,
         _ => 0.0,
     }
-}
-
-/// Whether items of this kind participate in the ancestor closure
-/// (C# `BaseItem.SupportsAncestors`, `true` by default; the by-name grouping
-/// kinds do not).
-#[must_use]
-pub fn supports_ancestors(kind: BaseItemKind) -> bool {
-    !is_item_by_name(kind)
 }
 
 /// Whether an item of this kind may be deleted at all — the kind half of
@@ -764,30 +761,6 @@ pub fn photo_auto_orients(orientation: Option<&str>) -> bool {
     !orientation.is_some_and(|o| o.eq_ignore_ascii_case("TopLeft"))
 }
 
-/// Maps a library's configured [`CollectionTypeOptions`] to the
-/// [`CollectionType`] its `CollectionFolder` reports (C#
-/// `CollectionFolder.CollectionType`, parsed from the `<type>.collection`
-/// marker). `mixed` has no single type and maps to `None` — exactly what
-/// Jellyfin does for a mixed-content library.
-///
-/// The API crate carries the same table (`handlers::user_views::
-/// map_collection_type`) because handlers may not import `ferrofin-core`; the
-/// one home that would serve both is `ferrofin-model`, which this crate does
-/// not own. Keep the two in step (both are pinned by an exhaustive test).
-#[must_use]
-pub fn collection_type_of(options: CollectionTypeOptions) -> Option<CollectionType> {
-    Some(match options {
-        CollectionTypeOptions::movies => CollectionType::movies,
-        CollectionTypeOptions::tvshows => CollectionType::tvshows,
-        CollectionTypeOptions::music => CollectionType::music,
-        CollectionTypeOptions::musicvideos => CollectionType::musicvideos,
-        CollectionTypeOptions::homevideos => CollectionType::homevideos,
-        CollectionTypeOptions::boxsets => CollectionType::boxsets,
-        CollectionTypeOptions::books => CollectionType::books,
-        CollectionTypeOptions::mixed => return None,
-    })
-}
-
 #[cfg(test)]
 mod people_tests {
     use super::supports_people;
@@ -832,16 +805,13 @@ mod people_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        collection_type_of, has_media_sources, implements_has_media_sources, is_folder,
-        is_item_by_name, is_video, latest_items_index_container_kind, photo_auto_orients,
-        presentation_unique_key, saved_sort_name, series_presentation_unique_key,
-        series_user_data_keys, supports_adding_to_playlist, supports_ancestors,
-        supports_inherited_parent_images, supports_played_status, supports_position_ticks_resume,
-        supports_similarity, supports_theme_media,
+        has_media_sources, implements_has_media_sources, is_folder, is_item_by_name, is_video,
+        latest_items_index_container_kind, photo_auto_orients, presentation_unique_key,
+        saved_sort_name, series_presentation_unique_key, series_user_data_keys,
+        supports_adding_to_playlist, supports_inherited_parent_images, supports_played_status,
+        supports_position_ticks_resume, supports_similarity,
     };
-    use ferrofin_model::data::MediaType;
-    use ferrofin_model::data::{BaseItemKind, CollectionType};
-    use ferrofin_model::entities::CollectionTypeOptions;
+    use ferrofin_model::data::{BaseItemKind, MediaType};
     use ferrofin_model::entities::ExtraType;
     use rstest::rstest;
 
@@ -984,6 +954,14 @@ mod tests {
         SERIES_KEY,
         None,
         "0000000000000000000000000000002a"
+    )]
+    // a negative index pads its digits, sign in front: C#'s `ToString("000")`
+    #[case(
+        BaseItemKind::Season,
+        Some("Season -1"),
+        SERIES_KEY,
+        Some(-1),
+        "595f611d217e8273327033dd5d500d81--001"
     )]
     fn presentation_keys_match_the_ones_jellyfin_stores(
         #[case] kind: BaseItemKind,
@@ -1134,22 +1112,6 @@ mod tests {
         assert_eq!(latest_items_index_container_kind(kind), expected);
     }
 
-    #[rstest]
-    #[case(CollectionTypeOptions::movies, Some(CollectionType::movies))]
-    #[case(CollectionTypeOptions::tvshows, Some(CollectionType::tvshows))]
-    #[case(CollectionTypeOptions::music, Some(CollectionType::music))]
-    #[case(CollectionTypeOptions::musicvideos, Some(CollectionType::musicvideos))]
-    #[case(CollectionTypeOptions::homevideos, Some(CollectionType::homevideos))]
-    #[case(CollectionTypeOptions::boxsets, Some(CollectionType::boxsets))]
-    #[case(CollectionTypeOptions::books, Some(CollectionType::books))]
-    #[case(CollectionTypeOptions::mixed, None)]
-    fn collection_type_maps_library_options_to_the_folder_type(
-        #[case] options: CollectionTypeOptions,
-        #[case] expected: Option<CollectionType>,
-    ) {
-        assert_eq!(collection_type_of(options), expected);
-    }
-
     // The controller guard: `item is Episode || (item is IItemByName &&
     // item is not MusicArtist)` short-circuits; everything else proceeds.
     #[test]
@@ -1189,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn videos_support_theme_media() {
+    fn videos_support_inherited_parent_images() {
         for kind in [
             BaseItemKind::Movie,
             BaseItemKind::Episode,
@@ -1198,14 +1160,8 @@ mod tests {
             BaseItemKind::Trailer,
         ] {
             assert!(is_video(kind));
-            assert!(supports_theme_media(kind));
             assert!(supports_inherited_parent_images(kind));
         }
-    }
-
-    #[test]
-    fn folders_support_theme_media() {
-        assert!(supports_theme_media(BaseItemKind::Series));
     }
 
     /// `IHasMediaSources` is implemented by `Video`, `Audio` and
@@ -1412,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn by_name_kinds_do_not_support_ancestors_or_played_status() {
+    fn by_name_kinds_do_not_support_played_status() {
         for kind in [
             BaseItemKind::Genre,
             BaseItemKind::MusicGenre,
@@ -1422,10 +1378,8 @@ mod tests {
             BaseItemKind::MusicArtist,
         ] {
             assert!(is_item_by_name(kind));
-            assert!(!supports_ancestors(kind));
             assert!(!supports_played_status(kind, MediaType::Unknown));
         }
-        assert!(supports_ancestors(BaseItemKind::Movie));
         assert!(supports_played_status(
             BaseItemKind::Movie,
             MediaType::Unknown

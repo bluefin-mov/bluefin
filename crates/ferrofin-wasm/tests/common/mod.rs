@@ -105,6 +105,10 @@ pub struct OneMovieLibrary {
     pub seen: Mutex<Option<InternalItemsQuery>>,
 }
 
+/// The ids of the items a [`OneMovieLibrary`] was asked to refresh, in the
+/// test process that asked.
+pub static QUEUED_REFRESHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 #[async_trait::async_trait]
 #[allow(clippy::unimplemented)]
 impl LibraryManager for OneMovieLibrary {
@@ -126,6 +130,14 @@ impl LibraryManager for OneMovieLibrary {
             run_time_ticks: Some(5_000_000_000),
             ..BaseItemEntity::default()
         }))
+    }
+    async fn queue_item_refresh(
+        &self,
+        item: &BaseItemEntity,
+        _options: &ferrofin_traits::providers::MetadataRefreshOptions,
+    ) -> Result<(), ServiceError> {
+        QUEUED_REFRESHES.lock().unwrap().push(item.id.clone());
+        Ok(())
     }
     async fn query_items(
         &self,
@@ -167,13 +179,6 @@ impl LibraryManager for OneMovieLibrary {
         _query: &InternalItemsQuery,
         _collection_type: ferrofin_model::data::CollectionType,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        unimplemented!("stub")
-    }
-    async fn create_items(
-        &self,
-        _items: &[BaseItemEntity],
-        _parent_id: Option<Uuid>,
-    ) -> Result<(), ServiceError> {
         unimplemented!("stub")
     }
     async fn update_items(
@@ -361,9 +366,6 @@ impl ferrofin_traits::library::UserManager for StubUsers {
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
         unimplemented!("stub")
     }
-    async fn get_user_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        unimplemented!("stub")
-    }
     async fn initialize(&self) -> Result<(), ServiceError> {
         unimplemented!("stub")
     }
@@ -412,6 +414,13 @@ impl ferrofin_traits::library::UserManager for StubUsers {
     ) -> Result<Option<UserEntity>, ServiceError> {
         unimplemented!("stub")
     }
+    async fn ensure_sign_in_allowed(
+        &self,
+        _user: &UserEntity,
+        _remote_endpoint: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
     async fn get_authentication_providers(&self) -> Result<Vec<NameIdPair>, ServiceError> {
         unimplemented!("stub")
     }
@@ -444,7 +453,8 @@ impl ferrofin_traits::library::UserManager for StubUsers {
     }
 }
 
-/// Panic-on-call stub — only the methods a test exercises matter.
+/// Panic-on-call stub — only the methods a test exercises matter. A save
+/// succeeds and keeps nothing.
 pub struct StubUserData;
 
 #[async_trait::async_trait]
@@ -455,7 +465,7 @@ impl ferrofin_traits::library::UserDataManager for StubUserData {
         _item_id: Uuid,
         _user_data: &UpdateUserItemDataDto,
     ) -> Result<(), ServiceError> {
-        unimplemented!("stub")
+        Ok(())
     }
     async fn get_user_data_dto(
         &self,
@@ -845,6 +855,9 @@ impl ferrofin_traits::subtitles::SubtitleManager for StubSubtitles {
     async fn delete_subtitles(&self, _item_id: Uuid, _index: i32) -> Result<(), ServiceError> {
         unimplemented!("stub")
     }
+    async fn drop_missing_subtitle_rows(&self, _item_id: Uuid) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
     async fn get_supported_providers(
         &self,
         _item_id: Uuid,
@@ -912,6 +925,14 @@ impl ferrofin_traits::collections::CollectionManager for StubCollections {
         &self,
         _create_if_needed: bool,
     ) -> Result<Option<BaseItemEntity>, ServiceError> {
+        unimplemented!("stub")
+    }
+
+    async fn resolve_box_set_folders(
+        &self,
+        _location: &str,
+        _folders: &[String],
+    ) -> Result<Option<Vec<Uuid>>, ServiceError> {
         unimplemented!("stub")
     }
 }

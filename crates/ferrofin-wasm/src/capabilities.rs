@@ -2,7 +2,7 @@
 //! interface: host-mediated HTTP, read-only item queries, and media-segment
 //! writes. Each is called synchronously from a plugin's runtime thread (a
 //! plain OS thread — safe to block); async manager calls go through the
-//! runtime [`Handle`] captured at wiring time.
+//! runtime `Handle` captured at wiring time.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -14,12 +14,13 @@ use uuid::Uuid;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_providers::destination::{
-    DestinationRefused, PublicOnlyResolver, environment_proxy, is_private_address,
+    DestinationRefused, PublicOnlyResolver, environment_proxies, is_private_address,
 };
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_util::file_helper::FileStamp;
+use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 
 use crate::bindings::types::{HttpRequest, HttpResponse, ItemQuery, ItemSummary, MediaSegment};
 
@@ -28,6 +29,35 @@ use crate::bindings::types::{HttpRequest, HttpResponse, ItemQuery, ItemSummary, 
 /// needs more should issue narrower queries (by parent id or kind).
 /// Self-protective cap, not a tuning knob.
 pub const MAX_QUERY_ROWS: u32 = 1000;
+
+/// What a host function answers once the guest call it serves has no time
+/// left. The guest's epoch deadline falls at or before that moment, so the
+/// guest is interrupted at its next check and the call fails as an overrun;
+/// only a guest that returns without one sees this text.
+pub const OUT_OF_TIME: &str = "the plugin call is out of time";
+
+/// `cx.handle.block_on(work)`, held to the guest call's `deadline`, so a host
+/// wait never outlives the call it serves (and never trips the runtime's
+/// watchdog). Past the deadline `work` is
+/// dropped: a permit wait is abandoned, an ffmpeg child is killed. For reads
+/// only: a write cancelled half-way is worse than one that runs over, so
+/// writes keep their own bound and the runtime's watchdog covers them.
+///
+/// # Errors
+/// [`OUT_OF_TIME`] once the deadline passes.
+fn block_on_until<T>(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    if deadline <= std::time::Instant::now() {
+        return Err(OUT_OF_TIME.to_owned());
+    }
+    // The timer is made inside the runtime: the plugin thread has no context.
+    cx.handle
+        .block_on(async { tokio::time::timeout_at(deadline.into(), work).await })
+        .map_err(|_| OUT_OF_TIME.to_owned())
+}
 
 /// The manager handles a plugin's host functions call into. Installed once
 /// by the composition root after the managers exist (plugin **loading**
@@ -117,8 +147,8 @@ impl EgressPolicy {
 /// plugin and every call, so connections are pooled and no call spawns a
 /// client runtime of its own.
 ///
-/// Both clients refuse redirects (any destination policy would be bypassed
-/// by a 302; a guest can follow `Location` itself) and present the plugin
+/// Every client refuses redirects (any destination policy would be bypassed
+/// by a 302; a guest can follow `Location` itself) and presents the plugin
 /// user agent. They differ in how a hostname is resolved:
 /// - `open` resolves as the system does and honours an environment proxy.
 ///   It serves plugins the admin granted private-network access
@@ -132,9 +162,13 @@ impl EgressPolicy {
 ///   TOCTOU).
 ///
 /// A proxy resolves the destination itself, out of the resolver's sight. So
-/// when the environment configures one (`environment_proxy`), a hostname
-/// fetch under the policy is vetted before it is sent and goes through a
-/// one-off client pinned to the vetted address, as before this type existed.
+/// when the environment configures one (`environment_proxies`), a hostname
+/// fetch under the policy is vetted before it is sent, and goes through a
+/// third client, `proxied`, whose resolver
+/// ([`PublicOnlyResolver::except_proxies`], the image downloads' too) vets
+/// every name it resolves (a host it reaches directly: one `NO_PROXY` lists,
+/// or of a scheme no proxy variable covers) the way `vetted`'s does; only the
+/// proxies' own names resolve as the system does.
 ///
 /// MUST be built on a blocking thread: `reqwest::blocking::Client`
 /// construction (and drop) panics inside an async runtime context.
@@ -142,11 +176,14 @@ impl EgressPolicy {
 pub struct GuestHttp {
     open: reqwest::blocking::Client,
     vetted: reqwest::blocking::Client,
-    environment_proxy: bool,
+    /// Built only when the environment configures a proxy.
+    proxied: Option<reqwest::blocking::Client>,
+    /// The address test both the vetted resolver and the proxied path refuse on.
+    refused: fn(std::net::IpAddr) -> bool,
 }
 
 impl GuestHttp {
-    /// Builds the two clients, each bounded by `call_timeout` unless a
+    /// Builds the clients, each bounded by `call_timeout` unless a
     /// request sets its own.
     ///
     /// # Errors
@@ -156,26 +193,41 @@ impl GuestHttp {
         Self::with_policy(
             call_timeout,
             is_private_address,
-            environment_proxy(|name: &str| std::env::var_os(name)),
+            environment_proxies(|name: &str| std::env::var_os(name)),
         )
     }
 
-    /// [`new`](Self::new) with the address test the vetted client refuses
-    /// on and whether a proxy is configured, so a test can point the client
-    /// at a loopback server or take the proxied path.
+    /// [`new`](Self::new) with the address test the vetted client and the
+    /// proxied path's vet refuse on, and the configured proxies' hosts if
+    /// any, so a test can point the clients at a loopback server or take the
+    /// proxied path.
     fn with_policy(
         call_timeout: std::time::Duration,
         refused: fn(std::net::IpAddr) -> bool,
-        environment_proxy: bool,
+        proxy_hosts: Option<Vec<String>>,
     ) -> Result<Self, String> {
         let build = |builder: reqwest::blocking::ClientBuilder| {
             builder
                 .timeout(call_timeout)
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("ferrofin-wasm/", env!("CARGO_PKG_VERSION")))
+                // The guest gets the body as sent: nothing decoded for it.
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .user_agent(format!(
+                    "ferrofin-wasm/{}",
+                    ferrofin_health::RELEASE_VERSION
+                ))
                 .build()
                 .map_err(|e| format!("building the guest http client: {e}"))
         };
+        let proxied = proxy_hosts
+            .map(|proxy_hosts| {
+                build(reqwest::blocking::Client::builder().dns_resolver(Arc::new(
+                    PublicOnlyResolver::except_proxies(Arc::new(refused), proxy_hosts),
+                )))
+            })
+            .transpose()?;
         Ok(Self {
             open: build(reqwest::blocking::Client::builder())?,
             vetted: build(
@@ -183,45 +235,34 @@ impl GuestHttp {
                     .no_proxy()
                     .dns_resolver(Arc::new(PublicOnlyResolver::new(Arc::new(refused)))),
             )?,
-            environment_proxy,
+            proxied,
+            refused,
         })
     }
 }
 
 /// Enforces the private-destination policy for one hostname before a
 /// proxied request: every address the host resolves to must be public.
-/// Returns the vetted address for the caller to pin the connection to.
-fn check_destination(url: &reqwest::Url, plugin_name: &str) -> Result<std::net::IpAddr, String> {
+fn check_destination(
+    url: &reqwest::Url,
+    plugin_name: &str,
+    refused: fn(std::net::IpAddr) -> bool,
+) -> Result<(), String> {
     let host = url.host_str().ok_or("url has no host")?;
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+    // shortcut: this lookup is bounded by the system resolver, not by the
+    // guest call's deadline (http-fetch's request is); resolve under the
+    // deadline if a slow resolver behind a proxy ever trips the watchdog.
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
         .map_err(|e| format!("could not resolve `{host}`: {e}"))?
-        .map(|sa| sa.ip())
         .collect();
     if addrs.is_empty() {
         return Err(format!("`{host}` resolved to no addresses"));
     }
-    if let Some(private) = addrs.iter().find(|a| is_private_address(**a)) {
-        return Err(private_destination(host, *private, plugin_name));
+    if let Some(private) = addrs.iter().find(|a| refused(a.ip())) {
+        return Err(private_destination(host, private.ip(), plugin_name));
     }
-    Ok(addrs[0])
-}
-
-/// A one-off client whose connections to `host` go to `vetted`: the
-/// proxied path's DNS-rebinding pin, for hosts the proxy settings exclude.
-fn pinned_client(
-    call_timeout: std::time::Duration,
-    host: &str,
-    vetted: std::net::IpAddr,
-) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(call_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("ferrofin-wasm/", env!("CARGO_PKG_VERSION")))
-        // Port 0 = "keep the URL's port"; only the address pins.
-        .resolve(host, std::net::SocketAddr::new(vetted, 0))
-        .build()
-        .map_err(|e| format!("building pinned http client: {e}"))
+    Ok(())
 }
 
 /// The guest-visible refusal of a private destination: the address class
@@ -236,15 +277,30 @@ fn private_destination(host: &str, address: std::net::IpAddr, plugin_name: &str)
 
 /// The guest-visible text for a failed request: the resolver's refusal when
 /// the vetted client refused the destination, the transport error otherwise.
+/// A refusal or a failed lookup for a name other than the request's, which
+/// can only be the proxy's own, is the server's business: the transport
+/// error.
 fn request_failure(error: &reqwest::Error, plugin_name: &str) -> String {
+    let requested = error
+        .url()
+        .and_then(reqwest::Url::host_str)
+        .unwrap_or_default();
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = cause {
         if let Some(refusal) = current.downcast_ref::<DestinationRefused>() {
             return match refusal {
-                DestinationRefused::Private { host, address } => {
+                DestinationRefused::Private { host, address }
+                    if host.eq_ignore_ascii_case(requested) =>
+                {
                     private_destination(host, *address, plugin_name)
                 }
-                other => other.to_string(),
+                DestinationRefused::Unresolvable { host: name, .. }
+                | DestinationRefused::Empty { host: name }
+                    if name.eq_ignore_ascii_case(requested) =>
+                {
+                    refusal.to_string()
+                }
+                _ => break,
             };
         }
         cause = current.source();
@@ -298,7 +354,8 @@ pub fn http_fetch(
     // - an IP literal never reaches a resolver, so it is vetted here;
     // - a hostname is vetted by the vetted client's resolver at connect time;
     // - unless a proxy is configured, which resolves the hostname itself:
-    //   then it is vetted here, before sending, and pinned.
+    //   then it is vetted here, before sending (and by the proxied client's
+    //   resolver at connect, if the proxy settings do not cover the host).
     let literal = host
         .trim_matches(['[', ']'])
         .parse::<std::net::IpAddr>()
@@ -309,15 +366,13 @@ pub fn http_fetch(
     {
         return Err(private_destination(host, literal, plugin_name));
     }
-    let pinned = if !private_http_allowed && literal.is_none() && http.environment_proxy {
-        let vetted = check_destination(&url, plugin_name)?;
-        Some(pinned_client(call_timeout, host, vetted)?)
-    } else {
-        None
-    };
-    let client = match &pinned {
-        Some(pinned) => pinned,
-        None if private_http_allowed || http.environment_proxy => &http.open,
+    let client = match &http.proxied {
+        Some(proxied) if !private_http_allowed && literal.is_none() => {
+            check_destination(&url, plugin_name, http.refused)?;
+            proxied
+        }
+        Some(_) => &http.open,
+        None if private_http_allowed => &http.open,
         None => &http.vetted,
     };
     let method: reqwest::Method = request
@@ -418,10 +473,16 @@ pub fn download_image(
 /// Executes `query-items` for a guest: filters → `InternalItemsQuery`,
 /// entities → the small stable [`ItemSummary`] projection.
 ///
+/// The reads are held to `deadline`, the guest call's.
+///
 /// # Errors
-/// Unknown kind names, an unparsable parent id, or a repository failure —
-/// as the guest-visible error string.
-pub fn query_items(cx: &Collaborators, query: &ItemQuery) -> Result<Vec<ItemSummary>, String> {
+/// Unknown kind names, an unparsable parent id, a repository failure, or
+/// [`OUT_OF_TIME`] — as the guest-visible error string.
+pub fn query_items(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    query: &ItemQuery,
+) -> Result<Vec<ItemSummary>, String> {
     let mut internal = InternalItemsQuery::default();
     for kind in &query.kinds {
         let parsed: BaseItemKind = serde_json::from_value(serde_json::Value::String(kind.clone()))
@@ -462,9 +523,7 @@ pub fn query_items(cx: &Collaborators, query: &ItemQuery) -> Result<Vec<ItemSumm
             let uid: Uuid = raw
                 .parse()
                 .map_err(|_| format!("user-id `{raw}` is not a valid UUID"))?;
-            let user = cx
-                .handle
-                .block_on(cx.users.get_user_by_id(uid))
+            let user = block_on_until(cx, deadline, cx.users.get_user_by_id(uid))?
                 .map_err(|e| format!("user lookup failed: {e}"))?
                 .ok_or_else(|| format!("no such user {uid}"))?;
             internal.set_user(Arc::new(user));
@@ -473,9 +532,7 @@ pub fn query_items(cx: &Collaborators, query: &ItemQuery) -> Result<Vec<ItemSumm
         None => None,
     };
 
-    let entities = cx
-        .handle
-        .block_on(cx.library.get_item_list(&internal))
+    let entities = block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
         .map_err(|e| format!("item query failed: {e}"))?;
 
     // Per-user enrichment: one batch read for all returned items.
@@ -485,8 +542,7 @@ pub fn query_items(cx: &Collaborators, query: &ItemQuery) -> Result<Vec<ItemSumm
                 .iter()
                 .filter_map(|e| Uuid::parse_str(&e.id).ok())
                 .collect();
-            cx.handle
-                .block_on(cx.user_data.get_user_data_batch(&ids, uid))
+            block_on_until(cx, deadline, cx.user_data.get_user_data_batch(&ids, uid))?
                 .map_err(|e| format!("user data read failed: {e}"))?
         }
         None => std::collections::HashMap::new(),
@@ -523,7 +579,7 @@ pub(crate) fn summarize(
     ItemSummary {
         id: Uuid::parse_str(&e.id).map_or_else(|_| e.id.clone(), |u| u.to_string()),
         name: e.name.clone().unwrap_or_default(),
-        kind: ferrofin_core::item_type_lookup::kind_from_type_name(&e.type_)
+        kind: ferrofin_model::data::BaseItemKind::from_stored_type_name(&e.type_)
             .map_or_else(|| e.type_.clone(), |k| format!("{k:?}")),
         path: e.path.clone(),
         parent_id: e
@@ -532,16 +588,12 @@ pub(crate) fn summarize(
             .and_then(|p| Uuid::parse_str(p).ok())
             .map(|u| u.to_string()),
         run_time_ticks: e.run_time_ticks,
-        genres: e
-            .genres
-            .as_deref()
-            .map(|g| {
-                g.split('|')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        genres: e.genres.as_deref().map_or_default(|g| {
+            g.split('|')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }),
         premiere_date: e.premiere_date.map(|d| d.to_rfc3339()),
         date_created: e.date_created.map(|d| d.to_rfc3339()),
         community_rating: e.community_rating,
@@ -555,9 +607,17 @@ pub(crate) fn summarize(
 
 /// Executes `next-up` for a guest: the user's next episodes, in order.
 ///
+/// The reads are held to `deadline`, the guest call's.
+///
 /// # Errors
-/// Invalid user id, or a manager failure — as the guest-visible string.
-pub fn next_up(cx: &Collaborators, user_id: &str, limit: u32) -> Result<Vec<ItemSummary>, String> {
+/// Invalid user id, a manager failure, or [`OUT_OF_TIME`] — as the
+/// guest-visible string.
+pub fn next_up(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    user_id: &str,
+    limit: u32,
+) -> Result<Vec<ItemSummary>, String> {
     let uid: Uuid = user_id
         .parse()
         .map_err(|_| format!("user-id `{user_id}` is not a valid UUID"))?;
@@ -566,13 +626,13 @@ pub fn next_up(cx: &Collaborators, user_id: &str, limit: u32) -> Result<Vec<Item
         limit: Some(i32::try_from(limit.min(MAX_QUERY_ROWS)).unwrap_or(i32::MAX)),
         ..Default::default()
     };
-    let result = cx
-        .handle
-        .block_on(
-            cx.tv
-                .get_next_up(&query, &ferrofin_traits::options::DtoOptions::default()),
-        )
-        .map_err(|e| format!("next-up failed: {e}"))?;
+    let result = block_on_until(
+        cx,
+        deadline,
+        cx.tv
+            .get_next_up(&query, &ferrofin_traits::options::DtoOptions::default()),
+    )?
+    .map_err(|e| format!("next-up failed: {e}"))?;
     // The NextUp trait returns wire DTOs; re-fetch the entities by id so the
     // projection stays entity-based (one code path for summaries).
     let ids: Vec<String> = result.items.iter().map(|d| d.id.to_string()).collect();
@@ -581,6 +641,7 @@ pub fn next_up(cx: &Collaborators, user_id: &str, limit: u32) -> Result<Vec<Item
     }
     let ordered = query_items(
         cx,
+        deadline,
         &ItemQuery {
             kinds: Vec::new(),
             parent_id: None,
@@ -720,7 +781,7 @@ fn write_media_segments_using_provider(
                 return Ok(SegmentWriteOutcome::PolicySkipped);
             }
             Some(std::sync::Arc::new(
-                ferrofin_core::CachedMediaSegmentProvider::new(
+                ferrofin_providers::cached_media_segment_provider::CachedMediaSegmentProvider::new(
                     provider_name.to_owned(),
                     id,
                     std::sync::Arc::clone(&cx.plugins),
@@ -769,18 +830,18 @@ const AUDIO_WINDOW_MAX_SECS: f64 = 60.0;
 const FRAMES_PER_CALL_MAX: usize = 16;
 /// Longest output edge for a sampled frame, in pixels.
 const FRAME_DIMENSION_MAX: u32 = 320;
-/// Ticks per second (Jellyfin's 100 ns unit).
-const TICKS_PER_SEC: f64 = 10_000_000.0;
 
 /// Resolves a guest-named library item to its filesystem path — the ONLY
 /// way media bytes are ever addressed (a guest never supplies paths).
-fn resolve_media_path(cx: &Collaborators, item_id: &str) -> Result<String, String> {
+fn resolve_media_path(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    item_id: &str,
+) -> Result<String, String> {
     let id: Uuid = item_id
         .parse()
         .map_err(|_| format!("item-id `{item_id}` is not a valid UUID"))?;
-    let entity = cx
-        .handle
-        .block_on(cx.library.get_item_by_id(id))
+    let entity = block_on_until(cx, deadline, cx.library.get_item_by_id(id))?
         .map_err(|e| format!("item lookup failed: {e}"))?
         .ok_or_else(|| format!("no such library item {id}"))?;
     let path = entity
@@ -792,30 +853,33 @@ fn resolve_media_path(cx: &Collaborators, item_id: &str) -> Result<String, Strin
 
 /// Executes `media-info` for a guest.
 ///
+/// The reads are held to `deadline`, the guest call's.
+///
 /// # Errors
-/// Unknown/pathless item or repository failure, as the guest-visible string.
+/// Unknown/pathless item, repository failure, or [`OUT_OF_TIME`], as the
+/// guest-visible string.
 pub fn media_info(
     cx: &Collaborators,
+    deadline: std::time::Instant,
     item_id: &str,
 ) -> Result<crate::bindings::types::MediaTechnicalInfo, String> {
     let id: Uuid = item_id
         .parse()
         .map_err(|_| format!("item-id `{item_id}` is not a valid UUID"))?;
-    let entity = cx
-        .handle
-        .block_on(cx.library.get_item_by_id(id))
+    let entity = block_on_until(cx, deadline, cx.library.get_item_by_id(id))?
         .map_err(|e| format!("item lookup failed: {e}"))?
         .ok_or_else(|| format!("no such library item {id}"))?;
-    let streams = cx
-        .handle
-        .block_on(cx.media_streams.get_media_streams(
-            &ferrofin_traits::persistence::MediaStreamQuery {
+    let streams = block_on_until(
+        cx,
+        deadline,
+        cx.media_streams
+            .get_media_streams(&ferrofin_traits::persistence::MediaStreamQuery {
                 item_id: id,
                 stream_type: None,
                 index: None,
-            },
-        ))
-        .map_err(|e| format!("stream lookup failed: {e}"))?;
+            }),
+    )?
+    .map_err(|e| format!("stream lookup failed: {e}"))?;
     // Stream-type discriminants per the DB mapping: 0 = Audio, 1 = Video.
     Ok(crate::bindings::types::MediaTechnicalInfo {
         duration_ticks: entity.run_time_ticks.unwrap_or(0),
@@ -834,8 +898,10 @@ pub fn media_info(
 /// Executes `extract-audio` for a guest: caps the window, clamps the spec,
 /// resolves the item, and decodes under the global analysis budget.
 ///
+/// The permit wait and the decode are held to `deadline`, the guest call's.
+///
 /// # Errors
-/// Cap violations, unknown items, or decode failures.
+/// Cap violations, unknown items, decode failures, or [`OUT_OF_TIME`].
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -844,10 +910,11 @@ pub fn media_info(
 // any cast, so precision/truncation cannot bite.
 pub fn extract_audio(
     cx: &Collaborators,
+    deadline: std::time::Instant,
     memory_limit_bytes: usize,
     window: &crate::bindings::types::AudioWindow,
 ) -> Result<crate::bindings::types::AudioChunk, String> {
-    let duration_secs = window.duration_ticks as f64 / TICKS_PER_SEC;
+    let duration_secs = window.duration_ticks as f64 / TICKS_PER_SECOND_F64;
     if !(0.0..=AUDIO_WINDOW_MAX_SECS).contains(&duration_secs) || duration_secs == 0.0 {
         return Err(format!(
             "audio window must be 0..{AUDIO_WINDOW_MAX_SECS} seconds (got {duration_secs:.1})"
@@ -867,17 +934,15 @@ pub fn extract_audio(
             "decoded window (~{decoded_bytes} bytes) exceeds the plugin's analysis budget ({bytes_cap} bytes) — request a shorter window or lower rate"
         ));
     }
-    let path = resolve_media_path(cx, &window.item_id)?;
-    let start_secs = (window.start_ticks.max(0)) as f64 / TICKS_PER_SEC;
-    let samples = cx
-        .handle
-        .block_on(async {
-            let _permit = cx.analysis.acquire().await;
-            cx.extractor
-                .extract_audio(&path, start_secs, duration_secs, spec)
-                .await
-        })
-        .map_err(|e| format!("audio extraction failed: {e}"))?;
+    let path = resolve_media_path(cx, deadline, &window.item_id)?;
+    let start_secs = (window.start_ticks.max(0)) as f64 / TICKS_PER_SECOND_F64;
+    let samples = block_on_until(cx, deadline, async {
+        let _permit = cx.analysis.acquire().await;
+        cx.extractor
+            .extract_audio(&path, start_secs, duration_secs, spec)
+            .await
+    })?
+    .map_err(|e| format!("audio extraction failed: {e}"))?;
     Ok(crate::bindings::types::AudioChunk {
         spec: crate::bindings::types::AudioSpec {
             sample_rate: spec.sample_rate,
@@ -888,14 +953,16 @@ pub fn extract_audio(
     })
 }
 
-/// Executes `extract-frames` for a guest.
+/// Executes `extract-frames` for a guest. The permit wait and the decode
+/// are held to `deadline`, the guest call's.
 ///
 /// # Errors
-/// Cap violations, unknown items, or decode failures.
+/// Cap violations, unknown items, decode failures, or [`OUT_OF_TIME`].
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 // tick↔second conversions on bounded timestamps.
 pub fn extract_frames(
     cx: &Collaborators,
+    deadline: std::time::Instant,
     request: &crate::bindings::types::FrameRequest,
 ) -> Result<Vec<crate::bindings::types::VideoFrame>, String> {
     if request.timestamps_ticks.is_empty() {
@@ -909,25 +976,23 @@ pub fn extract_frames(
     }
     let max_dimension = request.max_dimension.clamp(16, FRAME_DIMENSION_MAX);
     let jpeg = matches!(request.format, crate::bindings::types::FrameFormat::Jpeg);
-    let path = resolve_media_path(cx, &request.item_id)?;
+    let path = resolve_media_path(cx, deadline, &request.item_id)?;
     let timestamps: Vec<f64> = request
         .timestamps_ticks
         .iter()
-        .map(|t| (*t).max(0) as f64 / TICKS_PER_SEC)
+        .map(|t| (*t).max(0) as f64 / TICKS_PER_SECOND_F64)
         .collect();
-    let frames = cx
-        .handle
-        .block_on(async {
-            let _permit = cx.analysis.acquire().await;
-            cx.extractor
-                .extract_frames(&path, &timestamps, max_dimension, jpeg)
-                .await
-        })
-        .map_err(|e| format!("frame extraction failed: {e}"))?;
+    let frames = block_on_until(cx, deadline, async {
+        let _permit = cx.analysis.acquire().await;
+        cx.extractor
+            .extract_frames(&path, &timestamps, max_dimension, jpeg)
+            .await
+    })?
+    .map_err(|e| format!("frame extraction failed: {e}"))?;
     Ok(frames
         .into_iter()
         .map(|f| crate::bindings::types::VideoFrame {
-            ticks: (f.seconds * TICKS_PER_SEC) as i64,
+            ticks: (f.seconds * TICKS_PER_SECOND_F64) as i64,
             width: f.width,
             height: f.height,
             format: if f.jpeg {
@@ -941,24 +1006,24 @@ pub fn extract_frames(
 }
 
 /// Executes `extract-subtitle-track`. `size_cap` bounds the extracted
-/// track (`FERROFIN_WASM_SUBTITLE_EXTRACT_MB`).
+/// track (`FERROFIN_WASM_SUBTITLE_EXTRACT_MB`); the permit wait and the
+/// decode are held to `deadline`, the guest call's.
 ///
 /// # Errors
-/// Unknown item, decode failure, or an over-cap track.
+/// Unknown item, decode failure, an over-cap track, or [`OUT_OF_TIME`].
 pub fn extract_subtitle_track(
     cx: &Collaborators,
+    deadline: std::time::Instant,
     size_cap: usize,
     item_id: &str,
     stream_index: u32,
 ) -> Result<Vec<u8>, String> {
-    let path = resolve_media_path(cx, item_id)?;
-    let bytes = cx
-        .handle
-        .block_on(async {
-            let _permit = cx.analysis.acquire().await;
-            cx.extractor.extract_subtitle(&path, stream_index).await
-        })
-        .map_err(|e| format!("subtitle extraction failed: {e}"))?;
+    let path = resolve_media_path(cx, deadline, item_id)?;
+    let bytes = block_on_until(cx, deadline, async {
+        let _permit = cx.analysis.acquire().await;
+        cx.extractor.extract_subtitle(&path, stream_index).await
+    })?
+    .map_err(|e| format!("subtitle extraction failed: {e}"))?;
     if bytes.len() > size_cap {
         return Err(format!("extracted track exceeds the {size_cap}-byte cap"));
     }
@@ -1061,7 +1126,9 @@ pub fn get_state(path: Option<&std::path::Path>, key: &str) -> Option<Vec<u8>> {
 }
 
 /// Executes `set-state` for a guest: `None` deletes; writes are atomic
-/// (temp + rename) and capped (key/value/total).
+/// (a temporary file of their own, renamed in), serialised with another
+/// server on the same data directory (a lock file), and capped
+/// (key/value/total).
 ///
 /// # Errors
 /// Cap violations or I/O failures, as the guest-visible string.
@@ -1143,20 +1210,65 @@ pub fn set_state_capped(
     let mut kept = slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The slot serialises this process's writers; the lock file, another
+    // server's on the same data directory too (a rolling update runs two).
+    let _other_servers = lock_state_file(path);
     let map = state_after_set(path, &mut kept, key, value, total_cap)?;
     let bytes = serde_json::to_vec(&map).map_err(|e| format!("serialize state: {e}"))?;
     let crc = crc32fast::hash(&bytes);
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write state: {e}"))?;
-    // Stamped before the rename, which keeps length, modified time and
-    // inode: the stamp is this write's file even if another server renames
-    // its own over it straight after.
-    let stamp = state_stamp(&tmp);
-    std::fs::rename(&tmp, path).map_err(|e| format!("commit state: {e}"))?;
+    let mut written = None;
+    // A temporary file of this write's own, renamed over the state file.
+    ferrofin_util::file_helper::atomic_write_with(path, |file| {
+        use std::io::Write as _;
+        file.write_all(&bytes)?;
+        // Stamped before the rename, which keeps length, modified time and
+        // inode: the stamp is this write's file even if a server without the
+        // lock file (an older version) renames its own over it straight after.
+        written = file.metadata().ok();
+        Ok(())
+    })
+    .map_err(|e| format!("write state: {e}"))?;
     // Keep what was just written: the next read or write needs no parse, and a
     // rewrite inside one modified-time tick cannot pass for the old file.
-    *kept = stamp.map(|stamp| KeptState { stamp, crc, map });
+    *kept = written
+        .filter(|meta| meta.modified().is_ok())
+        .map(|meta| KeptState {
+            stamp: FileStamp::of(&meta),
+            crc,
+            map,
+        });
     Ok(())
+}
+
+/// Locks `{id}.state.lock` beside the state file at `path` for one write,
+/// released when the returned file drops. `None` when the lock cannot be
+/// taken (a filesystem without `flock`): the write goes ahead under the
+/// in-process lock alone, so a plugin's state never stops saving over it.
+fn lock_state_file(path: &Path) -> Option<std::fs::File> {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let lock = path.with_extension("lock");
+    let taken = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .and_then(|file| file.lock().map(|()| file));
+    match taken {
+        Ok(file) => Some(file),
+        Err(error) if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) => {
+            tracing::warn!(
+                path = %lock.display(),
+                %error,
+                "cannot lock a plugin state file; its writes are not serialised with \
+                 another server sharing this data directory"
+            );
+            None
+        }
+        Err(error) => {
+            debug!(path = %lock.display(), %error, "cannot lock a plugin state file");
+            None
+        }
+    }
 }
 
 /// The would-be state map after setting `key` to `value`, refused at the
@@ -1214,8 +1326,10 @@ fn parse_uuid(what: &str, raw: &str) -> Result<Uuid, String> {
         .map_err(|_| format!("{what} `{raw}` is not a valid UUID"))
 }
 
-/// Executes `set-user-data` — the strongest write a plugin has; logged
-/// per call with the plugin named (see the WIT trust note).
+/// Executes `set-user-data` — the strongest write a plugin has; logged at
+/// debug with the plugin named, and counted in the guest call's info line
+/// ([`HostState::log_user_data_writes`](crate::bindings::HostState::log_user_data_writes);
+/// see the WIT trust note).
 ///
 /// # Errors
 /// Invalid ids or a manager failure, as the guest-visible string.
@@ -1228,10 +1342,10 @@ pub fn set_user_data(
 ) -> Result<(), String> {
     let uid = parse_uuid("user-id", user_id)?;
     let iid = parse_uuid("item-id", item_id)?;
-    tracing::info!(
+    tracing::debug!(
         plugin = plugin_name,
-        user = %uid,
-        item = %iid,
+        user_id = %uid,
+        item_id = %iid,
         played = ?update.played,
         favorite = ?update.favorite,
         position = ?update.playback_position_ticks,
@@ -1272,10 +1386,13 @@ pub fn write_lyrics(
 }
 
 /// Executes `write-subtitles`. `size_cap` bounds the payload
-/// (`FERROFIN_WASM_WRITE_CONTENT_MB`).
+/// (`FERROFIN_WASM_WRITE_CONTENT_MB`). The save records no stream, so the
+/// item's refresh is queued after it, as the subtitle upload route does: its
+/// probe records the file. A refresh that cannot be queued is logged and the
+/// write still succeeds: the file is saved, and the next scan records it.
 ///
 /// # Errors
-/// Cap violations or a manager failure.
+/// Cap violations or a failed save.
 pub fn write_subtitles(
     cx: &Collaborators,
     size_cap: usize,
@@ -1297,7 +1414,21 @@ pub fn write_subtitles(
     };
     cx.handle
         .block_on(cx.subtitles.upload_subtitle(iid, &response))
-        .map_err(|e| format!("subtitle write failed: {e}"))
+        .map_err(|e| format!("subtitle write failed: {e}"))?;
+    // A retry after a saved file would write a second one (`{name}.0.srt`).
+    let queued = cx.handle.block_on(async {
+        match cx.library.get_item_by_id(iid).await? {
+            Some(item) => {
+                let options = ferrofin_traits::providers::MetadataRefreshOptions::default();
+                cx.library.queue_item_refresh(&item, &options).await
+            }
+            None => Ok(()),
+        }
+    });
+    if let Err(error) = queued {
+        tracing::warn!(item_id = %iid, %error, "subtitle saved, but its item refresh was not queued");
+    }
+    Ok(())
 }
 
 /// The plugin's owned-collection ledger (host-reserved state).
@@ -1343,7 +1474,6 @@ pub fn create_collection(
         name: name.to_owned(),
         parent_id: None,
         is_locked: false,
-        provider_ids: std::collections::HashMap::new(),
         item_id_list: ids,
         user_ids: Vec::new(),
     };
@@ -1418,11 +1548,41 @@ mod tests {
     use super::{EgressPolicy, GuestHttp, http_fetch};
     use crate::bindings::types::HttpRequest;
 
+    /// A listener on `127.0.0.1`, and a socket that holds the same port on
+    /// `::1` (gl-1522; `ferrofin-providers`' `mock_http::loopback_listener`).
+    /// Keep the socket as long as the listener.
+    ///
+    /// A client given `localhost` tries `::1` first. The held port is bound and
+    /// never listening, so it refuses that connection at once, and the client
+    /// goes on to `127.0.0.1`. A free port there could be another test
+    /// process's listener, or a host service that listens on IPv6 only, and
+    /// that one would get the request instead.
+    ///
+    /// The hold is exclusive only while its socket does not set
+    /// `SO_REUSEADDR`, which a `TcpSocket` does not. The socket is `None` on a
+    /// host with no IPv6 loopback, where no listener can take the port either.
+    fn loopback_listener() -> (std::net::TcpListener, Option<tokio::net::TcpSocket>) {
+        loop {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let Ok(held) = tokio::net::TcpSocket::new_v6() else {
+                return (listener, None);
+            };
+            match held.bind((std::net::Ipv6Addr::LOCALHOST, port).into()) {
+                Ok(()) => return (listener, Some(held)),
+                // Already taken on `::1`: take another port.
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(_) => return (listener, None),
+            }
+        }
+    }
+
     /// A loopback HTTP/1.1 server that keeps connections open and answers
-    /// every request `200 ok`. Returns its port and how many connections it
-    /// has accepted.
-    fn keep_alive_server() -> (u16, Arc<AtomicUsize>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    /// every request `200 ok`. Returns its port, how many connections it has
+    /// accepted, and its port's hold on `::1` ([`loopback_listener`]), which
+    /// the caller keeps while it fetches.
+    fn keep_alive_server() -> (u16, Arc<AtomicUsize>, Option<tokio::net::TcpSocket>) {
+        let (listener, ipv6) = loopback_listener();
         let port = listener.local_addr().expect("addr").port();
         let accepted = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&accepted);
@@ -1454,7 +1614,7 @@ mod tests {
                 });
             }
         });
-        (port, accepted)
+        (port, accepted, ipv6)
     }
 
     fn get(url: String) -> HttpRequest {
@@ -1473,9 +1633,9 @@ mod tests {
     /// the production path.
     #[test]
     fn vetted_fetches_to_one_host_share_a_connection() {
-        let (port, accepted) = keep_alive_server();
+        let (port, accepted, _ipv6) = keep_alive_server();
         let http =
-            GuestHttp::with_policy(Duration::from_secs(5), |_| false, false).expect("clients");
+            GuestHttp::with_policy(Duration::from_secs(5), |_| false, None).expect("clients");
         let egress = EgressPolicy::parse(&["localhost".to_owned()]);
         for path in ["first", "second"] {
             let response = http_fetch(
@@ -1497,6 +1657,99 @@ mod tests {
         );
     }
 
+    /// With a proxy configured, hostname fetches under the policy go through
+    /// one client too, so the second reuses the first's connection instead of
+    /// building a client per call; each is still vetted first. (No proxy is set
+    /// in the test's environment, so the client reaches the host directly, as
+    /// one the proxy settings do not cover, and its resolver vets it.)
+    #[test]
+    fn proxied_fetches_to_one_host_share_a_connection() {
+        let (port, accepted, _ipv6) = keep_alive_server();
+        let http = GuestHttp::with_policy(Duration::from_secs(5), |_| false, Some(Vec::new()))
+            .expect("clients");
+        let egress = EgressPolicy::parse(&["localhost".to_owned()]);
+        for path in ["first", "second"] {
+            let response = http_fetch(
+                &http,
+                "test-plugin",
+                1024,
+                false,
+                &egress,
+                Duration::from_secs(5),
+                &get(format!("http://localhost:{port}/{path}")),
+            )
+            .expect("fetch");
+            assert_eq!(response.body, b"ok");
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the second fetch reuses the first one's connection"
+        );
+    }
+
+    /// gl-1795: the proxied client vets every name it resolves itself (a host
+    /// it reaches directly) at connect, so nothing is kept per host the guest
+    /// names: a loopback name is refused, and nothing is sent. (No proxy is
+    /// set in the test's environment, so the client reaches `localhost`
+    /// directly.)
+    #[test]
+    fn the_proxied_client_vets_a_name_it_connects_to() {
+        let (port, accepted, _ipv6) = keep_alive_server();
+        let http = GuestHttp::with_policy(
+            Duration::from_secs(5),
+            super::is_private_address,
+            Some(Vec::new()),
+        )
+        .expect("clients");
+        let proxied = http.proxied.as_ref().expect("a proxied client");
+        let error = proxied
+            .get(format!("http://localhost:{port}/x"))
+            .send()
+            .expect_err("a loopback name is refused");
+        let text = super::request_failure(&error, "test-plugin");
+        assert!(
+            text.starts_with("destination `localhost` resolves to the private/loopback address"),
+            "{text}"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    }
+
+    /// A proxy whose own name does not resolve, or is refused because the
+    /// proxied resolver was not told it is the proxy's, fails the request with
+    /// the transport error: the proxy's name, which the guest never chose, is
+    /// not told to it.
+    #[test]
+    fn a_proxy_that_fails_is_not_named_to_the_guest() {
+        for (proxy, exempt) in [
+            (
+                "http://proxy.invalid:3128",
+                vec!["proxy.invalid".to_owned()],
+            ),
+            ("http://localhost:9", Vec::new()),
+        ] {
+            let client = reqwest::blocking::Client::builder()
+                .proxy(reqwest::Proxy::all(proxy).expect("proxy"))
+                .dns_resolver(Arc::new(super::PublicOnlyResolver::except_proxies(
+                    Arc::new(super::is_private_address as fn(std::net::IpAddr) -> bool),
+                    exempt,
+                )))
+                .build()
+                .expect("client");
+            let error = client
+                .get("http://example.test/")
+                .send()
+                .expect_err("the proxy fails");
+            let text = super::request_failure(&error, "test-plugin");
+            assert!(
+                text.starts_with("request failed:")
+                    && !text.contains("proxy.invalid")
+                    && !text.contains("localhost"),
+                "{proxy}: {text}"
+            );
+        }
+    }
+
     /// With a proxy configured, the proxy would resolve a hostname out of the
     /// resolver's sight, so it is vetted before anything is sent.
     #[test]
@@ -1504,8 +1757,12 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
         let port = listener.local_addr().expect("addr").port();
-        let http = GuestHttp::with_policy(Duration::from_secs(5), super::is_private_address, true)
-            .expect("clients");
+        let http = GuestHttp::with_policy(
+            Duration::from_secs(5),
+            super::is_private_address,
+            Some(Vec::new()),
+        )
+        .expect("clients");
         let err = http_fetch(
             &http,
             "untrusted-plugin",
@@ -1590,5 +1847,79 @@ mod tests {
         std::fs::remove_file(&path).expect("remove");
         super::set_state(Some(&path), "e", Some(b"5".to_vec())).expect("set e");
         assert_eq!(read(&path), r#"{"e":"35"}"#);
+    }
+
+    /// gl-1155: two servers on one data directory (a rolling update) write
+    /// one plugin's state under two per-process locks. The second spelling
+    /// of the path, through a symlinked directory, gets a lock of its own as
+    /// the other server's process would, while naming the same files. Every
+    /// write lands, none tears the file, and no temporary file is left.
+    #[cfg(unix)]
+    #[test]
+    fn set_state_holds_between_two_servers_writing_one_file() {
+        const WRITES: usize = 100;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("other")).expect("symlink");
+        let paths = [
+            dir.path().join("plugin.state.json"),
+            dir.path().join("other").join("plugin.state.json"),
+        ];
+        std::thread::scope(|scope| {
+            for (server, path) in paths.iter().enumerate() {
+                scope.spawn(move || {
+                    for write in 0..WRITES {
+                        super::set_state(Some(path), &format!("{server}-{write}"), Some(vec![1]))
+                            .expect("set");
+                    }
+                });
+            }
+        });
+        let map: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&read(&paths[0])).expect("a whole file");
+        assert_eq!(map.len(), 2 * WRITES, "every write kept");
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["other", "plugin.state.json", "plugin.state.lock"]);
+    }
+
+    /// gl-1155: a lock file that cannot be taken (here a directory, which no
+    /// open for writing gets) leaves each write to its process's own lock, as
+    /// an older server without the lock file writes. Two such writers may
+    /// drop each other's updates, but every write succeeds, the file stays
+    /// whole, and no temporary file is left: each write has a temporary file
+    /// of its own.
+    #[cfg(unix)]
+    #[test]
+    fn set_state_stays_whole_without_the_lock_file() {
+        const WRITES: usize = 100;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("other")).expect("symlink");
+        std::fs::create_dir(dir.path().join("plugin.state.lock")).expect("unlockable");
+        let paths = [
+            dir.path().join("plugin.state.json"),
+            dir.path().join("other").join("plugin.state.json"),
+        ];
+        std::thread::scope(|scope| {
+            for (server, path) in paths.iter().enumerate() {
+                scope.spawn(move || {
+                    for write in 0..WRITES {
+                        super::set_state(Some(path), &format!("{server}-{write}"), Some(vec![1]))
+                            .expect("set");
+                    }
+                });
+            }
+        });
+        let map: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&read(&paths[0])).expect("a whole file");
+        assert!(!map.is_empty());
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["other", "plugin.state.json", "plugin.state.lock"]);
     }
 }

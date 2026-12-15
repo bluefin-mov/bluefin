@@ -507,6 +507,7 @@ struct RegisteredJob {
     /// counts it ([`EncodingJobInfo::encodes_any_stream`]).
     encodes: bool,
     /// A stopping entry reserves capacity but is never reused or evicted.
+    superseded: bool,
     phase: JobPhase,
     /// Serializes registration and teardown without holding the registry lock.
     lifecycle: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -969,6 +970,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             running: None,
             user_id: None,
             encodes: false,
+            superseded: false,
             phase: JobPhase::Active,
             lifecycle: std::sync::Arc::default(),
             private_input: false,
@@ -1025,6 +1027,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             running: None,
             user_id: user,
             encodes,
+            superseded: false,
             phase: JobPhase::Active,
             lifecycle,
             private_input,
@@ -1136,6 +1139,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             job_type: state.transcoding_type,
             device_id: state.device_id.clone(),
             live_stream_id: state.base_request.live_stream_id.clone(),
+            media_source: (!transcoder.has_private_input())
+                .then(|| std::sync::Arc::new(state.media_source.clone())),
+            user_id,
         };
 
         // 0. Admission, ahead of everything else: a refused job leaves no
@@ -1147,6 +1153,11 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // reaper must not kill the job this request is waiting on. A guard, not
         // a count that stays: a start cancelled by a client disconnect drops
         // it, so its job is still reaped.
+        if self.is_superseded(&handle) {
+            self.stop_job(&handle, false, false)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         let registration = self
             .admit_encoding(
                 &handle,
@@ -1369,7 +1380,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         target: &Path,
         deadline: Instant,
     ) -> Result<(), String> {
-        let waiter = FsWaiter::new(target);
+        let waiter = FsWaiter::new(target).await;
         loop {
             // The job was killed while it started (a stop report, a device's
             // jobs killed): nothing will ever write the target.
@@ -1511,7 +1522,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         if seg.exists() {
             return true;
         }
-        let waiter = FsWaiter::new(&seg);
+        let waiter = FsWaiter::new(&seg).await;
 
         loop {
             if seg.exists() {
@@ -2257,8 +2268,179 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManager for TranscodeManagerIm
         }
         Ok(())
     }
+}
+impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
+    /// Return the file extension for segments of the selected job.
+    pub fn segment_extension(&self, handle: &TranscodingJobHandle) -> Option<String> {
+        self.with_running(handle, |running| running.segment_extension.clone())
+    }
 
-    async fn report_transcoding_progress(
+    /// Whether the running job behind `handle` has served a segment at or past
+    /// `index`, its own or one an earlier job left. Rolling deletion removes
+    /// segments only up to one the job has served, so until then every segment
+    /// it wrote from `index` on is still on disk. `false` when no process is
+    /// attached to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    /// Check whether this job served a segment starting at or beyond the given index.
+    pub fn has_served_segment_from(&self, handle: &TranscodingJobHandle, index: i32) -> bool {
+        self.with_running(handle, |running| {
+            running
+                .served_segments
+                .lock()
+                .expect("served_segments lock poisoned")
+                .keys()
+                .any(|&served| served >= i64::from(index))
+        })
+        .unwrap_or(false)
+    }
+    /// List unfinished jobs belonging to the requested playback session.
+    pub fn unfinished_jobs_of(
+        &self,
+        device_id: Option<&str>,
+        play_session_id: Option<&str>,
+    ) -> Vec<TranscodingJobHandle> {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter()
+            .filter(|j| {
+                !j.is_stopping()
+                    && !j.superseded
+                    && kill_selects(&j.handle, device_id, play_session_id)
+            })
+            .filter(|j| {
+                j.running
+                    .as_ref()
+                    .is_none_or(|running| !running.child.has_exited())
+            })
+            .map(|j| j.handle.clone())
+            .collect()
+    }
+    /// Retire a previous job before a new playback generation takes over.
+    pub async fn supersede(&self, handle: &TranscodingJobHandle) {
+        let process = {
+            let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+            jobs.iter_mut()
+                .find(|j| {
+                    !j.is_stopping()
+                        && j.handle.job_type == handle.job_type
+                        && j.handle.path.eq_ignore_ascii_case(&handle.path)
+                })
+                .and_then(|job| {
+                    let running = job.running.as_mut()?;
+                    // Stop rolling deletion with the process, as a teardown does.
+                    drop(running.segment_cleaner.take());
+                    job.superseded = true;
+                    // Its idle countdown starts over: the reaper must not take it,
+                    // and the live stream with it, under the start it was stopped for.
+                    job.last_activity = std::time::Instant::now();
+                    Some((
+                        std::sync::Arc::clone(&running.child),
+                        std::sync::Arc::clone(&running.controller),
+                    ))
+                })
+        };
+        let Some((child, controller)) = process else {
+            self.kill_and_remove(handle, false, false).await;
+            return;
+        };
+        tracing::info!(
+            path = %handle.path,
+            play_session_id = handle.play_session_id.as_deref().unwrap_or(""),
+            device_id = handle.device_id.as_deref().unwrap_or(""),
+
+            "transcode job superseded by a later start; its files stay until a stop or its idle timeout"
+        );
+        Self::stop_process(handle, &child, &controller).await;
+    }
+
+    async fn stop_process(
+        handle: &TranscodingJobHandle,
+        child: &std::sync::Arc<dyn TranscodeChild>,
+        controller: &std::sync::Arc<tokio::sync::Mutex<ThrottleController>>,
+    ) {
+        let stop = async {
+            let mut controller = controller.lock().await;
+            controller.stopped = true;
+            if controller.paused
+                && let Some(keys) = controller.keys
+            {
+                match child.write_stdin(keys.resume()).await {
+                    Ok(()) => controller.paused = false,
+                    Err(error) => {
+                        tracing::error!(path = %handle.path, %error, "resuming transcode before teardown failed");
+                    }
+                }
+            }
+            if let Err(error) = child.kill().await {
+                tracing::error!(path = %handle.path, %error, "killing ffmpeg at teardown failed; it may still be running");
+            }
+        };
+        if let Err(payload) =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(stop)).await
+        {
+            tracing::error!(
+                path = %handle.path,
+                play_session_id = handle.play_session_id.as_deref().unwrap_or(""),
+                panic = ferrofin_util::panic::message(payload.as_ref()),
+                "stopping ffmpeg at teardown panicked; it may still be running"
+            );
+        }
+    }
+    /// Report whether this job has been replaced.
+    pub fn is_superseded(&self, handle: &TranscodingJobHandle) -> bool {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter().any(|j| {
+            j.superseded
+                && j.handle.job_type == handle.job_type
+                && j.handle.path.eq_ignore_ascii_case(&handle.path)
+        })
+    }
+    /// Bind a reader progress callback to the active output file.
+    pub fn request_progress_for_file(
+        self: &std::sync::Arc<Self>,
+        file_path: &Path,
+        job_type: TranscodingJobType,
+    ) -> Option<std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeStreamProgress>>
+    where
+        S: 'static,
+        C: 'static,
+    {
+        // A case-insensitive prefix test on the raw bytes: it runs once per
+        // live job on every legacy segment request, so the test allocates
+        // nothing.
+        let stem = file_path.file_stem()?.as_encoded_bytes();
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let job = jobs
+            .iter_mut()
+            .filter(|j| !j.is_stopping() && j.handle.job_type == job_type)
+            .find(|j| {
+                Path::new(&j.handle.path).file_stem().is_some_and(|s| {
+                    let s = s.as_encoded_bytes();
+                    stem.get(..s.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(s))
+                })
+            })?;
+        let running = job.running.as_ref()?;
+        let observer = DownloadObserver {
+            manager: std::sync::Arc::downgrade(self),
+            handle: job.handle.clone(),
+            child: std::sync::Arc::clone(&running.child),
+            progress: std::sync::Arc::clone(&running.progress),
+            ending_ticks: running.segment_endings.get(file_path).copied(),
+            segment_index: None,
+            served_segments: std::sync::Arc::clone(&running.served_segments),
+            completed: std::sync::atomic::AtomicBool::new(false),
+        };
+        job.active_request_count += 1;
+        job.last_activity = Instant::now();
+        Some(std::sync::Arc::new(observer))
+    }
+
+    /// Apply progress to the job writing this output.
+    pub async fn report_transcoding_progress(
         &self,
         job: &TranscodingJobHandle,
         progress: TranscodingProgress,
@@ -2272,7 +2454,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManager for TranscodeManagerIm
         Ok(())
     }
 
-    async fn on_transcode_begin_request(
+    /// Register a reader on the selected transcoding job.
+    pub async fn on_transcode_begin_request(
         &self,
         path: &str,
         job_type: TranscodingJobType,
@@ -2292,7 +2475,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManager for TranscodeManagerIm
         }))
     }
 
-    async fn on_transcode_end_request(
+    /// Release a reader and start the idle timer when appropriate.
+    pub async fn on_transcode_end_request(
         &self,
         job: &TranscodingJobHandle,
     ) -> Result<(), ServiceError> {
@@ -2339,6 +2523,8 @@ mod tests {
             job_type,
             device_id: Some(device.to_owned()),
             live_stream_id: None,
+            user_id: None,
+            media_source: None,
         }
     }
 
@@ -2778,6 +2964,8 @@ mod start_ffmpeg_tests {
                 play_session_id: Some("same-session".into()),
                 job_type: TranscodingJobType::Hls,
                 live_stream_id: None,
+                user_id: None,
+                media_source: None,
             };
             manager
                 .register_job_for_user(&handle, Some(owner), true, false)
@@ -2835,7 +3023,6 @@ mod start_ffmpeg_tests {
             output_audio_bitrate: None,
             output_audio_channels: None,
             output_container: None,
-            output_video_sync: None,
             output_file_path: output_path.to_string_lossy().into_owned(),
             input_container: None,
             is_input_video: true,
@@ -3847,12 +4034,13 @@ mod start_ffmpeg_tests {
 #[cfg(test)]
 pub(super) mod throttle_tests {
     use super::super::progress::FfmpegProgress;
-    use super::super::throttler::{PauseKeys, TICKS_PER_SECOND, ThrottleProgress};
+    use super::super::throttler::{PauseKeys, ThrottleProgress};
     use super::*;
     use crate::{BaseEncodingJobOptions, TranscodeDisplayNames};
     use ferrofin_model::branding::BrandingOptions;
     use ferrofin_model::configuration::{EncodingOptions, ServerConfiguration};
     use ferrofin_model::dto::MediaSourceInfo;
+    use ferrofin_util::ticks::TICKS_PER_SECOND;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3980,7 +4168,6 @@ pub(super) mod throttle_tests {
             output_audio_bitrate: None,
             output_audio_channels: None,
             output_container: Some("ts".to_owned()),
-            output_video_sync: None,
             output_file_path: path.to_string_lossy().into_owned(),
             input_container: None,
             is_input_video: true,
@@ -4716,5 +4903,24 @@ pub(super) mod throttle_tests {
         );
         drop(observer);
         assert_eq!(manager.jobs.lock().unwrap()[0].active_request_count, 0);
+    }
+}
+
+fn kill_selects(
+    job: &TranscodingJobHandle,
+    device_id: Option<&str>,
+    play_session_id: Option<&str>,
+) -> bool {
+    match (play_session_id, device_id) {
+        (Some(psid), _) if !psid.trim().is_empty() => job
+            .play_session_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(psid)),
+        (_, Some(device)) => job
+            .device_id
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(device)),
+        // A blank one is none: the binder reads an empty `DeviceId` as null.
+        (_, None) => job.device_id.as_deref().is_none_or(|d| d.trim().is_empty()),
     }
 }

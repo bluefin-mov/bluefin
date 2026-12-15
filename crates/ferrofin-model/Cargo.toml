@@ -20,6 +20,7 @@ uuid = { workspace = true, default-features = true, features = ["serde", "v4"] }
 chrono.workspace = true
 bitflags.workspace = true
 thiserror = { workspace = true, default-features = true }
+url = { workspace = true, default-features = true }
 
 [dev-dependencies]
 rstest.workspace = true

@@ -95,7 +95,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ferrofin_core::{PluginConfigPage, ScheduledTask};
 use ferrofin_model::ldap::{
     LdapFilterResponse, LdapTestErrorResponse, ServerConnectionInfo, ServerTestResponse,
     UserFilterInfo, UserSearchAttributes, UserSearchResponse,
@@ -103,8 +102,9 @@ use ferrofin_model::ldap::{
 use ferrofin_model::secret::Secret;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::ldap::{LdapManager, LdapTestAnswer};
-use ferrofin_traits::plugins::{PluginDescriptor, PluginManager};
+use ferrofin_traits::plugins::{PluginConfigPage, PluginDescriptor, PluginManager};
 use ferrofin_traits::security::{AuthenticationManager, PasswordResetManager};
+use ferrofin_traits::tasks::ScheduledTask;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -217,7 +217,7 @@ impl<'de> Deserialize<'de> for ProfileImageFormat {
 /// upstream's C# properties behave for every check that reads them
 /// (`string.IsNullOrEmpty`). A key that is absent keeps the container's
 /// default, upstream's constructor value.
-fn null_as_empty<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn null_as_empty<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de> + Default,
@@ -1206,6 +1206,7 @@ impl Extension for LdapAuthExtension {
             name: "LDAP-Auth".to_owned(),
             bytes: include_bytes!(concat!(env!("OUT_DIR"), "/ldapauth/configPage.html")).to_vec(),
             enable_in_main_menu: false,
+            content_type: None,
         }]
     }
 

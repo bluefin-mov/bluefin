@@ -12,26 +12,28 @@ workspace = true
 [dependencies]
 # `M3uParser.KeyValueRegex`, ported verbatim.
 regex.workspace = true
-ferrofin-util.workspace = true
+ferrofin-util = { workspace = true, features = ["reqwest"] }
 ferrofin-traits.workspace = true
 ferrofin-model.workspace = true
 ferrofin-common.workspace = true
 ferrofin-db.workspace = true
+ferrofin-health.workspace = true
 async-trait = { workspace = true, default-features = true }
 crc32fast.workspace = true
-icu_collator.workspace = true
 quick-xml.workspace = true
 chrono.workspace = true
 sqlx.workspace = true
 serde = { workspace = true, default-features = true, features = ["derive"] }
 serde_json = { workspace = true, default-features = true }
+sha2 = { workspace = true, default-features = true }
 thiserror = { workspace = true, default-features = true }
-reqwest = { workspace = true, default-features = false, features = ["json", "query", "rustls", "stream"] }
+reqwest = { workspace = true, default-features = false, features = ["json", "query", "rustls", "stream", "gzip", "brotli", "deflate"] }
 # Gzipped XMLTV guides (`XmlTvListingsProvider.UnzipIfNeededAndCopy`).
 flate2 = { workspace = true, default-features = true }
 # XMLTV guides in the encoding they declare (`XmlReader`'s decoding).
 encoding_rs.workspace = true
 tracing.workspace = true
+shlex.workspace = true
 tokio = { workspace = true, default-features = true, features = ["full"] }
 # The recording listing's file checks, as many at a time as there are usable cores.
 futures-util = { workspace = true, default-features = true }

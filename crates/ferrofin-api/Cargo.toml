@@ -47,7 +47,7 @@ ferrofin-networking.workspace = true
 ferrofin-common.workspace = true
 # `guid_extensions::parse_dotnet_guid` — the .NET `Guid.TryParse` format set
 # ASP.NET binds a `Guid?` query parameter with, which is not `Uuid::parse_str`'s.
-ferrofin-util.workspace = true
+ferrofin-util = { workspace = true, features = ["reqwest"] }
 # The manager traits return `ferrofin-db` entity types (`UserEntity`,
 # `BaseItemEntity`, …); the real handlers name them when projecting to DTOs, so
 # this is a plain (non-optional) dependency.
@@ -67,6 +67,8 @@ reqwest = { workspace = true, default-features = false, features = ["http2", "js
 futures-core.workspace = true
 futures-util = { workspace = true, default-features = true }
 httpdate.workspace = true
+# `GET /Playback/BitrateTest`'s body: random bytes no compressing hop can shrink.
+rand.workspace = true
 async-trait = { workspace = true, default-features = true }
 serde = { workspace = true, default-features = true, features = ["derive"] }
 serde_urlencoded.workspace = true
@@ -82,7 +84,6 @@ tracing.workspace = true
 # exporter here — that lives in ferrofin-server; these are API-only helpers.
 opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true
-zip = { workspace = true, default-features = false, features = ["deflate", "time"] }  # backup archives; `time` stamps entries with now
 
 [dev-dependencies]
 # Decode the actual invitation image so native app routing cannot regress.

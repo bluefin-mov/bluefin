@@ -16,6 +16,7 @@ use ferrofin_api::test_support::{
     FakeFileSystem, FakeLibrary, FakeLocalization, FakeLyrics, FakeMediaSources, FakeMusic,
     FakePaths, FakePlaylists, FakeProviders, FakeSearch, FakeSessions, FakeSimilarItems,
     FakeSubtitles, FakeSystem, FakeTrickplay, FakeTvSeries, FakeUserData, FakeUserViews, FakeUsers,
+    FixedAuth,
 };
 use ferrofin_model::branding::BrandingOptions;
 use ferrofin_model::configuration::ServerConfiguration;
@@ -393,6 +394,15 @@ impl ferrofin_traits::intro_skipper::IntroSkipperAnalysis for FakeAnalysis {
     async fn support_bundle(&self) -> String {
         String::new()
     }
+    fn operating_system(&self) -> String {
+        String::new()
+    }
+    async fn create_or_replace_segment(
+        &self,
+        _segment: &MediaSegmentDto,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
     /// The extension's typed settings, as its parse of the plugin config
     /// above (`SkipbuttonHideDelay` 11) gives them.
     async fn settings(&self) -> ferrofin_traits::intro_skipper::IntroSkipperSettings {
@@ -567,6 +577,10 @@ async fn plugin_metadata_and_support_bundle() {
     assert!(body.contains("Runs on:"));
     // The analysis reports the rest (the detached seam says it is absent).
     assert!(body.contains("Jellyfin version: "), "{body}");
+    assert!(
+        body.contains(&format!("(Ferrofin {})", ferrofin_health::RELEASE_VERSION)),
+        "{body}"
+    );
     assert!(
         body.ends_with("* The intro skipper extension is not attached\n"),
         "{body}"
@@ -770,8 +784,15 @@ async fn analyzer_actions_bind_like_the_mvc_binder() {
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
     for body in ["[]", "5", r#"{"AnalyzerActions":{"Nope":"Default"}}"#] {
-        let (status, _) = send(app.clone(), "POST", uri, body).await;
+        let (status, problem) = send(app.clone(), "POST", uri, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // gl-1673: the plugin's `[FromBody] … request` is named beside it.
+        let problem: serde_json::Value = serde_json::from_str(&problem).unwrap();
+        assert_eq!(
+            problem["errors"]["request"],
+            serde_json::json!(["The request field is required."]),
+            "{body}"
+        );
     }
     // `SetAnalyzerActionAsync`: each named mode is replaced, the rest kept.
     let nil = app
@@ -846,24 +867,16 @@ async fn plugin_routes_are_elevated_as_upstream() {
 
 /// An administrator whose account may not connect from outside the local
 /// network.
-struct AdminWithoutRemoteAccess;
-
-#[async_trait]
-impl ferrofin_traits::net::AuthService for AdminWithoutRemoteAccess {
-    async fn authenticate(
-        &self,
-        _request: &ferrofin_traits::net::RequestContext,
-    ) -> Result<ferrofin_traits::options::AuthorizationInfo, ServiceError> {
-        Ok(ferrofin_traits::options::AuthorizationInfo {
-            is_authenticated: true,
-            user: Some(Arc::new(ferrofin_api::test_support::sample_user())),
-            user_policy: Some(Arc::new(ferrofin_model::users::UserPolicy {
-                is_administrator: true,
-                ..Default::default()
-            })),
+fn admin_without_remote_access() -> FixedAuth {
+    FixedAuth(ferrofin_traits::options::AuthorizationInfo {
+        is_authenticated: true,
+        user: Some(Arc::new(ferrofin_api::test_support::sample_user())),
+        user_policy: Some(Arc::new(ferrofin_model::users::UserPolicy {
+            is_administrator: true,
             ..Default::default()
-        })
-    }
+        })),
+        ..Default::default()
+    })
 }
 
 /// `SkipIntroController` is `[Authorize]` too, so its three elevated writes
@@ -879,7 +892,7 @@ async fn skip_intro_writes_check_remote_access_as_upstream() {
             started: Mutex::new(Vec::new()),
         }),
         Arc::new(MemConfig::default()),
-        Arc::new(AdminWithoutRemoteAccess),
+        Arc::new(admin_without_remote_access()),
     );
     let id = Uuid::from_u128(1);
     for (method, uri, want) in [

@@ -77,13 +77,6 @@ impl SessionManager for Sessions {
     ) -> Result<SessionInfoDto, ServiceError> {
         unimplemented!("fake")
     }
-    async fn update_device_name(
-        &self,
-        _session_id: &str,
-        _reported_device_name: &str,
-    ) -> Result<(), ServiceError> {
-        unimplemented!("fake")
-    }
     async fn on_playback_start(&self, _info: &PlaybackStartInfo) -> Result<(), ServiceError> {
         unimplemented!("fake")
     }
@@ -160,14 +153,6 @@ impl SessionManager for Sessions {
         // delivery is covered by ferrofin-core's tests.
         Ok(())
     }
-    async fn send_message_to_user_device_sessions(
-        &self,
-        _device_id: &str,
-        _message_type: SessionMessageType,
-        _data: &str,
-    ) -> Result<(), ServiceError> {
-        unimplemented!("fake")
-    }
     async fn send_restart_required_notification(&self) -> Result<(), ServiceError> {
         unimplemented!("fake")
     }
@@ -197,6 +182,7 @@ impl SessionManager for Sessions {
         _request: &AuthenticationRequest,
     ) -> Result<AuthenticationResultData, ServiceError> {
         Ok(AuthenticationResultData {
+            user: Default::default(),
             session: SessionInfoDto::default(),
             access_token: FAKE_ACCESS_TOKEN.into(),
         })
@@ -206,6 +192,7 @@ impl SessionManager for Sessions {
         _request: &AuthenticationRequest,
     ) -> Result<AuthenticationResultData, ServiceError> {
         Ok(AuthenticationResultData {
+            user: Default::default(),
             session: SessionInfoDto::default(),
             access_token: FAKE_ACCESS_TOKEN.into(),
         })

@@ -5,7 +5,7 @@
 //! country are read from live configuration when resolving a value.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use ferrofin_model::entities_media::{ParentalRating, ParentalRatingScore};
 use ferrofin_model::globalization::{CountryInfo, CultureDto, LocalizationOption};
@@ -43,25 +43,25 @@ mod core_dictionaries;
 /// `LocalizationManager.DefaultCulture`.
 const DEFAULT_CULTURE: &str = "en-US";
 
-/// The parsed core dictionaries, keyed by the resource's culture code (e.g.
-/// `de`, `pt-BR`, `es_419`), each case-insensitive on the phrase key like the
-/// C# `Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)`. Built once
-/// per process (`_cultureOnlyDictionaries`).
-static CORE_DICTIONARY_DATA: LazyLock<HashMap<&'static str, HashMap<String, String>>> =
-    LazyLock::new(|| {
-        core_dictionaries::CORE_DICTIONARIES
-            .iter()
-            .map(|(code, json)| {
-                let parsed: HashMap<String, String> = serde_json::from_str(json)
-                    .unwrap_or_else(|e| panic!("embedded core dictionary {code}.json: {e}"));
-                let lowered = parsed
-                    .into_iter()
-                    .map(|(k, v)| (k.to_lowercase(), v))
-                    .collect();
-                (*code, lowered)
-            })
-            .collect()
-    });
+/// The parsed core dictionaries, one slot per entry of
+/// `core_dictionaries::CORE_DICTIONARIES`, each parsed on its culture's first
+/// lookup and kept for the process (`_cultureOnlyDictionaries.GetOrAdd`), so a
+/// server holds only the cultures it is asked for. Each is case-insensitive on
+/// the phrase key like the C# `Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)`.
+static CORE_DICTIONARY_DATA: [OnceLock<HashMap<String, String>>;
+    core_dictionaries::CORE_DICTIONARIES.len()] =
+    [const { OnceLock::new() }; core_dictionaries::CORE_DICTIONARIES.len()];
+
+/// Parses the embedded dictionary `json` of culture `code`, its phrase keys
+/// lower-cased.
+fn parse_core_dictionary(code: &str, json: &str) -> HashMap<String, String> {
+    let parsed: HashMap<String, String> = serde_json::from_str(json)
+        .unwrap_or_else(|e| panic!("embedded core dictionary {code}.json: {e}"));
+    parsed
+        .into_iter()
+        .map(|(k, v)| (k.to_lowercase(), v))
+        .collect()
+}
 
 /// `_bcp47ToJellyfinMap`: hyphenated BCP-47 spellings of the resources that use
 /// an underscore (`ar-SA` → `ar_SA`, `es-419` → `es_419`, …), case-insensitive.
@@ -90,10 +90,11 @@ fn normalize_culture_code(culture: &str) -> String {
 /// code, or `None` when no resource ships for it (the C# logs and falls back).
 fn core_dictionary(culture: &str) -> Option<&'static HashMap<String, String>> {
     let file = normalize_culture_code(culture);
-    CORE_DICTIONARY_DATA
+    let index = core_dictionaries::CORE_DICTIONARIES
         .iter()
-        .find(|(code, _)| **code == file)
-        .map(|(_, dict)| dict)
+        .position(|(code, _)| *code == file)?;
+    let (code, json) = core_dictionaries::CORE_DICTIONARIES[index];
+    Some(CORE_DICTIONARY_DATA[index].get_or_init(|| parse_core_dictionary(code, json)))
 }
 
 /// Native labels captured from .NET 10 `CultureInfo.NativeName` for the pinned
@@ -148,10 +149,9 @@ static LOCALIZATION_OPTION_LIST: LazyLock<Vec<LocalizationOption>> = LazyLock::n
         name: "English".to_owned(),
         value: DEFAULT_CULTURE.to_owned(),
     });
+    // `string.Compare(…, OrdinalIgnoreCase)` orders by scalar value, the key's byte order.
     options.sort_by_cached_key(|option| {
-        ferrofin_util::string_extensions::upper_invariant(&option.name)
-            .encode_utf16()
-            .collect::<Vec<_>>()
+        ferrofin_util::string_extensions::ordinal_ignore_case_key(&option.name)
     });
     options
 });
@@ -807,10 +807,10 @@ fn load_culture_data() -> CultureData {
 /// (built from `ordered`) and `get_rating_score` (which reads `by_name`) reporting the
 /// same score for the same rating. The vendored data has no repeated rating string, so
 /// this branch is unreachable today and the emitted order is unchanged either way.
-/// The `by_name` key for a rating string: .NET invariant uppercase, so the
+/// The `by_name` key for a rating string: the `OrdinalIgnoreCase` fold, so the
 /// table behaves like `Dictionary<…>(StringComparer.OrdinalIgnoreCase)`.
 fn rating_key(rating: &str) -> String {
-    ferrofin_util::string_extensions::upper_invariant(rating)
+    ferrofin_util::string_extensions::ordinal_ignore_case_key(rating)
 }
 
 fn load_rating_table(json: &str) -> RatingTable {
@@ -847,15 +847,13 @@ fn build_parental_ratings(metadata_country_code: &str) -> Vec<ParentalRating> {
 /// drive it with a synthetic rating system. `None` means the country has no vendored
 /// table and only the back-fill applies.
 fn build_parental_ratings_from(table: Option<&RatingTable>) -> Vec<ParentalRating> {
-    let mut ratings: Vec<ParentalRating> = table
-        .map(|table| {
-            table
-                .ordered
-                .iter()
-                .map(|(name, score)| ParentalRating::new(name.clone(), Some(*score)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut ratings: Vec<ParentalRating> = table.map_or_default(|table| {
+        table
+            .ordered
+            .iter()
+            .map(|(name, score)| ParentalRating::new(name.clone(), Some(*score)))
+            .collect()
+    });
 
     let has_score = |ratings: &[ParentalRating], target: i32| {
         ratings
@@ -910,23 +908,19 @@ fn build_parental_ratings_from(table: Option<&RatingTable>) -> Vec<ParentalRatin
     ratings
 }
 
-/// An item's parental rating score — `BaseItem.GetParentalRatingScore`
-/// (`BaseItem.cs:1916-1931`) over the item's OWN ratings: its custom rating
-/// when it has one, else its official rating, scored by the localization
-/// tables against the server's metadata country; `None` when it has neither
-/// or the rating is unknown.
+/// The score of an item's OWN ratings: its custom rating when it has one,
+/// else its official rating, scored by the localization tables against the
+/// item's own metadata country, else the server's; `None` when it has
+/// neither or the rating is unknown.
 ///
-/// TODO(parity, open work item): upstream reads `CustomRatingForComparison`
-/// and `OfficialRatingForComparison`, which fall back to the item's
-/// `DisplayParent` (an episode or season with no rating of its own takes its
-/// series'), and scores against `GetPreferredMetadataCountryCode()` (the
-/// item's, else its library's, else the server's country). Here only the
-/// item's own ratings count and the server's country is used. Un-defer path:
-/// pass the display parent's ratings (one batched read of the series per
-/// scan pass, as the series-key read) and the library's preferred country
-/// into this function, and apply it in the scan, the owned-video copy and
-/// the boot repair (`repair_rating_levels`) together, so no writer disagrees
-/// with another.
+/// This is not `BaseItem.GetParentalRatingScore` (`BaseItem.cs:1949-1964`),
+/// which takes the rating along the item's `DisplayParent` and scores it
+/// against `GetPreferredMetadataCountryCode()`, the library's country
+/// included. Every stored score follows that rule
+/// (`ItemVisibility::update_rating_scores`: the scan, a refresh, a metadata
+/// edit and the owned-video copies). This is the library scan's fallback for
+/// a rated item whose hierarchy cannot be read, and for a scanner wired
+/// without that resolver.
 #[must_use]
 pub fn parental_rating_score(
     item: &ferrofin_db::entities::base_items::BaseItemEntity,
@@ -1049,6 +1043,81 @@ mod tests {
         assert_eq!(server.get_localized_string("Default"), "Standard");
     }
 
+    /// An activity entry's text is the server culture's template, filled
+    /// positionally, even inside a French request; a culture whose template
+    /// .NET cannot format (Cornish `LabelIpAddressValue`, where Jellyfin 12.4
+    /// throws `FormatException` and writes no entry), or one naming an argument
+    /// upstream never passes (Maltese `AuthenticationSucceededWithUserName`),
+    /// takes the en-US one.
+    #[rstest]
+    #[case::german("de", "FailedLoginAttemptWithUserName", &["bob"], "Anmeldung von bob fehlgeschlagen")]
+    #[case::french("fr", "UserOnlineFromDevice", &["bob", "TV"], "bob s'est connecté depuis TV")]
+    #[case::three_args(
+        "de",
+        "UserStartedPlayingItemWithValues",
+        &["bob", "Dune", "TV"],
+        "bob hat die Wiedergabe von Dune auf TV gestartet"
+    )]
+    #[case::english_default("", "UserCreatedWithName", &["bob"], "User bob has been created")]
+    #[case::malformed_template_takes_en_us("kw", "LabelIpAddressValue", &["1.2.3.4"], "IP address: 1.2.3.4")]
+    #[case::an_argument_upstream_never_passes(
+        "mt",
+        "AuthenticationSucceededWithUserName",
+        &["bob"],
+        "bob successfully authenticated"
+    )]
+    #[case::unknown_phrase("de", "NoSuchPhrase", &["bob"], "NoSuchPhrase")]
+    #[tokio::test]
+    async fn activity_text_is_the_server_cultures_template_filled_positionally(
+        #[case] culture: &str,
+        #[case] phrase: &str,
+        #[case] args: &[&str],
+        #[case] expected: &str,
+    ) {
+        let server = LocalizationManager::default().with_ui_culture(culture);
+        let via_trait: &dyn LocalizationManagerTrait = &server;
+        let in_a_french_request =
+            ferrofin_util::current_culture::scope_with_ui("fr".into(), Some("fr".into()), async {
+                via_trait.format_server_localized(phrase, args)
+            })
+            .await;
+        assert_eq!(in_a_french_request, expected);
+    }
+
+    /// On an en-US server each activity entry's text is what Ferrofin wrote
+    /// before it was localized, byte for byte.
+    #[rstest]
+    #[case("FailedLoginAttemptWithUserName", &["bob"], "Failed login attempt from bob")]
+    #[case("LabelIpAddressValue", &["1.2.3.4"], "IP address: 1.2.3.4")]
+    #[case("AuthenticationSucceededWithUserName", &["bob"], "bob successfully authenticated")]
+    #[case("UserOnlineFromDevice", &["bob", "TV"], "bob is online from TV")]
+    #[case("UserOfflineFromDevice", &["bob", "TV"], "bob has disconnected from TV")]
+    #[case("UserCreatedWithName", &["bob"], "User bob has been created")]
+    #[case("UserDeletedWithName", &["bob"], "User bob has been deleted")]
+    #[case("UserPasswordChangedWithName", &["bob"], "Password has been changed for user bob")]
+    #[case("UserLockedOutWithName", &["bob"], "User bob has been locked out")]
+    #[case("ScheduledTaskFailedWithName", &["Scan"], "Scan failed")]
+    #[case("UserStartedPlayingItemWithValues", &["bob", "Dune", "TV"], "bob is playing Dune on TV")]
+    #[case(
+        "UserStoppedPlayingItemWithValues",
+        &["bob", "Dune", "TV"],
+        "bob has finished playing Dune on TV"
+    )]
+    #[case(
+        "SubtitleDownloadFailureFromForItem",
+        &["Open Subtitles", "Dune"],
+        "Subtitles failed to download from Open Subtitles for Dune"
+    )]
+    fn activity_text_on_an_english_server_is_unchanged(
+        #[case] phrase: &str,
+        #[case] args: &[&str],
+        #[case] expected: &str,
+    ) {
+        let server = LocalizationManager::default();
+        let via_trait: &dyn LocalizationManagerTrait = &server;
+        assert_eq!(via_trait.format_server_localized(phrase, args), expected);
+    }
+
     /// `GetLocalizedString`: the server UI culture, BCP-47 → resource mapping,
     /// case-insensitive phrase keys, en-US fallback, then the phrase itself.
     /// Expected values are the vendored `Core/*.json` entries.
@@ -1088,8 +1157,46 @@ mod tests {
                 .get_localized_string("HearingImpaired"),
             "Hearing Impaired"
         );
-        // Every embedded dictionary parses (the lazy table panics otherwise).
-        assert!(CORE_DICTIONARY_DATA.len() > 100);
+    }
+
+    /// The position of culture `code` in the embedded table.
+    fn index(code: &str) -> usize {
+        core_dictionaries::CORE_DICTIONARIES
+            .iter()
+            .position(|(c, _)| *c == code)
+            .unwrap()
+    }
+
+    /// Every embedded dictionary parses, with its phrase keys lower-cased: a
+    /// corrupt one would panic on its culture's first lookup, so CI fails here.
+    #[test]
+    fn every_embedded_dictionary_parses() {
+        for (code, json) in core_dictionaries::CORE_DICTIONARIES {
+            let parsed = parse_core_dictionary(code, json);
+            assert!(
+                parsed.keys().all(|key| *key == key.to_lowercase()),
+                "{code}"
+            );
+        }
+        let en = parse_core_dictionary(
+            "en-US",
+            core_dictionaries::CORE_DICTIONARIES[index("en-US")].1,
+        );
+        assert_eq!(
+            en.get("hearingimpaired").map(String::as_str),
+            Some("Hearing Impaired")
+        );
+    }
+
+    /// Looking a culture up parses that culture's dictionary and no other
+    /// (`GetOrAdd` per culture): the unused cultures cost nothing.
+    #[test]
+    fn a_lookup_parses_only_its_own_culture() {
+        // `zu` and `kk` are looked up by no other test in this process.
+        assert!(core_dictionary("zu").is_some());
+        assert!(CORE_DICTIONARY_DATA[index("zu")].get().is_some());
+        assert!(CORE_DICTIONARY_DATA[index("kk")].get().is_none());
+        assert!(core_dictionary("xx-YY").is_none());
     }
 
     /// The manager as the HTTP layer actually holds it: an `Arc<dyn …>` behind the

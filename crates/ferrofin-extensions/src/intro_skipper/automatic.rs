@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ferrofin_core::TaskProgress;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::tasks::TaskProgress;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -86,6 +86,9 @@ pub struct Runtime {
     /// after each save. A tokio lock held across the read, so a save landing
     /// mid-read still ends with the cache empty, never stale.
     pub(super) config: tokio::sync::Mutex<Option<Arc<super::IntroSkipperConfig>>>,
+    /// The episodes a season's analysis is working on, so a changed file's
+    /// prune meanwhile is applied again once it has stored its results.
+    pub(super) analyses: ferrofin_util::change_watch::ChangeWatch<Uuid>,
 }
 
 /// `PluginWarning.InvalidChromaprintFingerprint`: a fingerprint failed.
@@ -281,7 +284,14 @@ impl DetectSegmentsTask {
             return;
         }
         let task = self.clone();
-        auto.run = Some(tokio::spawn(async move { task.run_automatic().await }));
+        auto.run = Some(tokio::spawn(tracing::Instrument::instrument(
+            async move { task.run_automatic().await },
+            tracing::info_span!(
+                parent: None,
+                "intro_skipper_automatic",
+                trigger = "library_change"
+            ),
+        )));
     }
 
     /// `PerformAnalysisAsync`: analyse the queued seasons under the latch,
@@ -314,7 +324,7 @@ impl DetectSegmentsTask {
             let config = self.load_config().await;
             match self.queue(&config, Some(&seasons)).await {
                 Ok(queue) => {
-                    self.analyze_queue(&queue, &config, &TaskProgress::default())
+                    self.analyze_queue(queue, &config, &TaskProgress::default())
                         .await;
                 }
                 Err(err) => {
@@ -587,6 +597,32 @@ mod tests {
             }
         }
         assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+    }
+
+    /// The run logs in an `intro_skipper_automatic` root span tagged with its
+    /// trigger, whatever span started it (LOGGING.md, rule 4).
+    #[tokio::test]
+    async fn the_automatic_run_logs_in_a_root_span_of_its_own() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let logs = crate::tests::CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        tracing::info_span!("request").in_scope(|| h.task.start_run());
+        let run = h.task.runtime.automatic.lock().expect("lock").run.take();
+        run.expect("a run").await.expect("the run");
+        let text = logs.text();
+        let started = text
+            .lines()
+            .find(|line| line.contains("automatic analysis started"))
+            .unwrap_or_else(|| panic!("no start line:\n{text}"));
+        assert!(
+            started.contains(r#" intro_skipper_automatic{trigger="library_change"}: "#),
+            "{started}"
+        );
     }
 
     /// A run after the plugin was turned off does nothing.

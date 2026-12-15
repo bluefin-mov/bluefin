@@ -19,12 +19,14 @@
 //!   becomes [`AuthenticationManager::id`], beside the display
 //!   [`name`](AuthenticationManager::name).
 //! - [`QuickConnect::get_authorized_request`] returns the
-//!   [`AuthenticationResultData`] (session and token) of the C#
-//!   `AuthenticationResult`; the API layer adds its `User` and `ServerId`.
+//!   [`AuthenticationResultData`] of the C# `AuthenticationResult`; the API
+//!   layer rebuilds its `User` at the exchange and adds `ServerId`.
 //! - `Task<T>` → `async fn -> Result<T, ServiceError>`; the `IsEnabled` property
 //!   becomes an `async fn` so implementations may consult live configuration.
 //!
 //! Every trait is object-safe and carries an `_assert_object_safe_*` assertion.
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::entities::users::UserEntity;
@@ -112,6 +114,18 @@ pub trait AuthenticationManager: Send + Sync {
     /// The default policy to apply to users newly created by this provider, if
     /// it dictates one (folding in `IHasNewUserPolicy`).
     fn new_user_policy(&self) -> Option<UserPolicy>;
+
+    /// Whether a password refused for an account this provider owns counts
+    /// toward the account's lockout (`InvalidLoginAttemptCount`). `true`, as
+    /// upstream counts every refused password. A provider that refuses every
+    /// password answers `false`: no password can be right for its accounts,
+    /// so counting would only let anyone who knows a name lock one out (D20
+    /// of the OIDC sign-in milestone). The user manager reads it for the
+    /// provider the account names, enabled or not; the login backoff paces
+    /// the caller either way.
+    fn counts_failed_passwords(&self) -> bool {
+        true
+    }
 }
 
 fn _assert_object_safe_authentication_manager(_: &dyn AuthenticationManager) {}
@@ -162,6 +176,20 @@ pub trait PasswordResetManager: Send + Sync {
 
 fn _assert_object_safe_password_reset_manager(_: &dyn PasswordResetManager) {}
 
+/// Where the authentication and password-reset providers compiled-in
+/// extensions contribute are registered: the user manager's late slots,
+/// filled once by the composition root after the extensions are wired.
+pub trait AuthProviderRegistry: Send + Sync {
+    /// Registers the extensions' authentication providers, consulted after
+    /// the built-in ones, in the order given. A second call is a no-op.
+    fn set_extension_providers(&self, providers: Vec<Arc<dyn AuthenticationManager>>);
+    /// Registers the extensions' password-reset providers, offered after the
+    /// built-in one, in the order given. A second call is a no-op.
+    fn set_extension_reset_providers(&self, providers: Vec<Arc<dyn PasswordResetManager>>);
+}
+
+fn _assert_object_safe_auth_provider_registry(_: &dyn AuthProviderRegistry) {}
+
 /// Drives the Quick Connect pairing flow.
 ///
 /// Port of `IQuickConnect`. The `AuthorizationInfo` initiator argument is the
@@ -187,9 +215,10 @@ pub trait QuickConnect: Send + Sync {
     /// Authorizes a request to connect as the given user, by its short code.
     async fn authorize_request(&self, user_id: Uuid, code: &str) -> Result<bool, ServiceError>;
 
-    /// Gets the authentication result (session and access token) opened when
-    /// the request's code was authorized (C# `GetAuthorizedRequest`). The
-    /// secret exchange returns it as is and never authenticates again.
+    /// Gets the authentication result (user, session and access token) opened
+    /// when the request's code was authorized (C# `GetAuthorizedRequest`). The
+    /// secret exchange answers its session and token as they are and never
+    /// authenticates again.
     async fn get_authorized_request(
         &self,
         secret: &str,

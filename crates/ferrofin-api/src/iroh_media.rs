@@ -442,10 +442,18 @@ async fn capture_item(
     .await?;
     let chosen = state
         .media_sources
-        .get_stream_media_source(item, query.source.as_deref(), None)
+        .get_stream_media_source(item, query.source.as_deref(), None, None)
         .await?;
     let selected = chosen.id.filter(|id| !id.is_empty()).ok_or_else(missing)?;
-    let input = static_source(state, item, query.source.as_deref(), None).await?;
+    let input = static_source(
+        state,
+        item,
+        query.source.as_deref(),
+        None,
+        None,
+        Some(current.user),
+    )
+    .await?;
     if input.protocol != MediaProtocol::File
         || input.is_live_stream
         || input.is_infinite_stream
@@ -466,7 +474,7 @@ async fn capture_item(
             "source context unavailable".into(),
         ));
     }
-    let input = static_source(&view, item, Some(&selected), None).await?;
+    let input = static_source(&view, item, Some(&selected), None, None, Some(current.user)).await?;
     let input_owner = view.clone();
     let file = view
         .blocking_file_system(move |_| {

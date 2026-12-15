@@ -132,18 +132,34 @@ impl ItemVisibility {
             return Ok(Vec::new());
         }
         let libraries = self.rating_libraries().await?;
-        let context = self.load(items, Some(user), &libraries.set).await?;
-        items
+        // A repeated id is one context row (`Context::row`: the last copy, as the
+        // map keeps it), so it takes no slot of the context and one answer.
+        let mut seen = HashSet::new();
+        let distinct: Vec<&BaseItemEntity> = items
+            .iter()
+            .rev()
+            .filter(|item| seen.insert(row_id(item)))
+            .collect();
+        let context = self
+            .load_known(distinct.iter().copied(), &[], Some(user), &libraries.set)
+            .await?;
+        let answers = distinct
             .iter()
             .map(|item| {
+                let id = row_id(item);
                 let item = context.row(item);
-                if standalone {
-                    context.standalone(item)
+                let answer = if standalone {
+                    context.standalone(item)?
                 } else {
-                    context.visible(item, false)
-                }
+                    context.visible(item, false)?
+                };
+                Ok((id, answer))
             })
-            .collect()
+            .collect::<Result<HashMap<_, _>, ServiceError>>()?;
+        Ok(items
+            .iter()
+            .map(|item| answers.get(&row_id(item)).copied().unwrap_or(false))
+            .collect())
     }
 
     /// `LibraryManager.GetItemById(id, user)`: the item when `user` may see it standalone, else
@@ -164,9 +180,9 @@ impl ItemVisibility {
     }
 
     /// [`Self::visible_item`], with the rows the check read: the item's chain, item
-    /// included, without the placeholder row and with their paths expanded, as
-    /// `ItemRepository::retrieve_item` returns them. A caller takes a row above the item
-    /// from it instead of reading that row again (gl-982).
+    /// included, without the placeholder row or a row of an unknown stored `Type` and with
+    /// their paths expanded, as `ItemRepository::retrieve_item` returns them. A caller takes
+    /// a row above the item from it instead of reading that row again (gl-982).
     ///
     /// # Errors
     /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
@@ -196,6 +212,9 @@ impl ItemVisibility {
         let Some(index) = chain.iter().position(|row| row_id(row) == id) else {
             return Ok(None);
         };
+        if !crate::item_repository::has_known_type(&chain[index]) {
+            return Ok(None);
+        }
         let libraries = self.rating_libraries().await?;
         let context = self
             .load_known(
@@ -216,7 +235,9 @@ impl ItemVisibility {
         // which reads the stored rows.
         let (mut item, mut kept) = if keep_chain {
             let item = chain[index].clone();
-            chain.retain(|row| row_id(row) != placeholder);
+            chain.retain(|row| {
+                row_id(row) != placeholder && crate::item_repository::has_known_type(row)
+            });
             (item, chain)
         } else {
             (chain.swap_remove(index), Vec::new())
@@ -611,7 +632,7 @@ impl ItemVisibility {
     /// already followed, so a later call reads only what its own `wanted` adds.
     async fn load_hierarchy(
         &self,
-        rows: &mut HashMap<Uuid, Cow<'_, BaseItemEntity>>,
+        rows: &mut HashMap<Uuid, RowRef<'_>>,
         links: &mut HashMap<Uuid, Vec<Uuid>>,
         examined: &mut HashSet<Uuid>,
         mut wanted: HashSet<Uuid>,
@@ -633,7 +654,8 @@ impl ItemVisibility {
                     self.hierarchy_rows
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     // What the caller passed (an item with unsaved changes, the cached libraries) wins.
-                    rows.entry(row_id(&row)).or_insert(Cow::Owned(row));
+                    rows.entry(row_id(&row))
+                        .or_insert_with(|| RowRef::Owned(Box::new(row)));
                 }
             }
             let fresh: Vec<_> = rows
@@ -669,7 +691,7 @@ impl ItemVisibility {
     }
 
     /// Every reader sees the expanded path; a borrowed row is copied only when it changes.
-    fn expand_paths(&self, rows: &mut HashMap<Uuid, Cow<'_, BaseItemEntity>>) {
+    fn expand_paths(&self, rows: &mut HashMap<Uuid, RowRef<'_>>) {
         for row in rows.values_mut() {
             let expanded = match row.path.as_deref().map(|path| self.paths.expand_cow(path)) {
                 Some(Cow::Owned(path)) => Some(path),
@@ -781,14 +803,14 @@ impl ItemVisibility {
         } else {
             (Vec::new(), Vec::new())
         };
-        let mut rows: HashMap<Uuid, Cow<'a, BaseItemEntity>> = libraries
+        let mut rows: HashMap<Uuid, RowRef<'a>> = libraries
             .rows
             .iter()
             .chain(items)
-            .map(|row| (row_id(row), Cow::Borrowed(row)))
+            .map(|row| (row_id(row), RowRef::Borrowed(row)))
             .collect();
         for row in known.iter().chain(&libraries.ancestors) {
-            rows.entry(row_id(row)).or_insert(Cow::Borrowed(row));
+            rows.entry(row_id(row)).or_insert(RowRef::Borrowed(row));
         }
         let (mut links, mut examined) = (HashMap::new(), HashSet::new());
         self.load_hierarchy(&mut rows, &mut links, &mut examined, HashSet::new())
@@ -934,12 +956,46 @@ pub(crate) async fn library_set(
     }))
 }
 
+/// A [`Context`] row: borrowed from the caller or the library set, or owned. The owned row is
+/// boxed so a map slot is two words, not a whole entity as `Cow<BaseItemEntity>`'s is, when
+/// nearly every row of a large folder is borrowed (gl-1493).
+enum RowRef<'a> {
+    Borrowed(&'a BaseItemEntity),
+    Owned(Box<BaseItemEntity>),
+}
+
+const _: () = assert!(std::mem::size_of::<RowRef<'static>>() <= 16);
+
+impl RowRef<'_> {
+    /// The row, copied first when it is borrowed: `Cow::to_mut`.
+    fn to_mut(&mut self) -> &mut BaseItemEntity {
+        if let Self::Borrowed(row) = *self {
+            *self = Self::Owned(Box::new(row.clone()));
+        }
+        match self {
+            Self::Owned(row) => row,
+            Self::Borrowed(_) => unreachable!("made owned above"),
+        }
+    }
+}
+
+impl std::ops::Deref for RowRef<'_> {
+    type Target = BaseItemEntity;
+
+    fn deref(&self) -> &BaseItemEntity {
+        match self {
+            Self::Borrowed(row) => row,
+            Self::Owned(row) => row,
+        }
+    }
+}
+
 struct Context<'a> {
     service: &'a ItemVisibility,
     user: Option<&'a UserEntity>,
     /// Every row the checks read, by id, its path expanded: borrowed from the caller and the
     /// library set, owned when [`ItemVisibility::load_hierarchy`] read it or its path changed.
-    rows: HashMap<Uuid, Cow<'a, BaseItemEntity>>,
+    rows: HashMap<Uuid, RowRef<'a>>,
     /// Every library's id, in the set's order, with its `PhysicalLocationsList` expanded.
     library_locations: Vec<(Uuid, Vec<Cow<'a, str>>)>,
     links: HashMap<Uuid, Vec<Uuid>>,
@@ -1019,10 +1075,10 @@ impl Context<'_> {
             };
             next.extend(references(&row));
             match row {
-                Cow::Borrowed(_) => {
+                RowRef::Borrowed(_) => {
                     borrowed.insert(id);
                 }
-                Cow::Owned(row) => owned.push(row),
+                RowRef::Owned(row) => owned.push(*row),
             }
         }
         (borrowed, owned)
@@ -1621,6 +1677,59 @@ mod tests {
                 .expect("lookup")
                 .is_none()
         );
+    }
+
+    /// A row passed more than once, as a playlist lists a repeated member, is
+    /// answered in each place it holds (gl-1492).
+    #[tokio::test]
+    async fn a_repeated_row_is_answered_in_each_place() {
+        let f = Fixture::new().await;
+        let allowed = f
+            .item(
+                40,
+                BaseItemKind::CollectionFolder,
+                Some("/views/allowed"),
+                None,
+            )
+            .await;
+        let hidden = f
+            .item(
+                41,
+                BaseItemKind::CollectionFolder,
+                Some("/views/hidden"),
+                None,
+            )
+            .await;
+        let folder = f
+            .item(42, BaseItemKind::Folder, Some("/media/a"), Some(&allowed))
+            .await;
+        let seen = f
+            .item(
+                43,
+                BaseItemKind::Movie,
+                Some("/media/a/seen.mkv"),
+                Some(&folder),
+            )
+            .await;
+        let unseen = f
+            .item(
+                44,
+                BaseItemKind::Movie,
+                Some("/media/b/unseen.mkv"),
+                Some(&hidden),
+            )
+            .await;
+        set_permission(&f.db, &f.user.id, PermissionKind::EnableAllFolders, false)
+            .await
+            .expect("permission");
+        f.pref(PreferenceKind::EnabledFolders, &[&allowed.id]).await;
+        let rows = [&seen, &unseen, &seen, &unseen, &seen].map(Clone::clone);
+        let answers = f
+            .service
+            .visible(&rows, &f.user, true)
+            .await
+            .expect("visibility");
+        assert_eq!(answers, [true, false, true, false, true]);
     }
 
     /// `visible_item_with_chain` answers as `visible_item` does and hands back the rows its
@@ -2914,6 +3023,46 @@ mod tests {
         );
     }
 
+    /// gl-425: `GetItemById(id, user)` finds nothing for a row whose stored `Type` names no
+    /// kind (`DeserializeBaseItem` returns null for it), and the chain handed back leaves such
+    /// an ancestor out, as `retrieve_item` does.
+    #[tokio::test]
+    async fn visible_item_skips_a_row_of_an_unknown_type() {
+        let f = Fixture::new().await;
+        let library = f
+            .item(90, BaseItemKind::CollectionFolder, Some("/media"), None)
+            .await;
+        let mut folder = f
+            .item(
+                91,
+                BaseItemKind::Folder,
+                Some("/media/gone"),
+                Some(&library),
+            )
+            .await;
+        let movie = f
+            .item(
+                92,
+                BaseItemKind::Movie,
+                Some("/media/gone/a.mkv"),
+                Some(&folder),
+            )
+            .await;
+        folder.type_ = "Jellyfin.Plugin.Gone.Folder".to_owned();
+        f.save(&folder).await;
+
+        let gone = f.service.visible_item(row_id(&folder), &f.user).await;
+        assert!(gone.expect("lookup").is_none());
+        let (_, chain) = f
+            .service
+            .visible_item_with_chain(row_id(&movie), &f.user)
+            .await
+            .expect("lookup")
+            .expect("visible");
+        assert!(chain.iter().all(|row| row_id(row) != row_id(&folder)));
+        assert!(chain.iter().any(|row| row_id(row) == row_id(&library)));
+    }
+
     /// A layout under a server rooted at `/server` whose library row and root row store
     /// `%AppDataPath%` paths, the token Jellyfin writes for a row under its data directory (a box
     /// set's or a playlist's, in a real database), to give every path reader a token to expand:
@@ -3036,11 +3185,12 @@ mod tests {
 
     /// The context holds the caller's rows and the cached library set's rows themselves, not
     /// copies; a cached row whose stored path holds a token is the one copied, its path expanded,
-    /// and the cached set keeps the stored path (gl-1001).
+    /// and the cached set keeps the stored path (gl-1001). A row only the hierarchy walk read is
+    /// owned, beside the borrowed and the copied ones in the same context (gl-1493).
     #[tokio::test]
     async fn the_context_borrows_caller_and_cached_rows() {
         let mut f = Fixture::new().await;
-        let [root, user_root, shared, other, _, movie] = virtual_path_layout(&mut f).await;
+        let [root, user_root, shared, other, physical, movie] = virtual_path_layout(&mut f).await;
         let libraries = f.service.rating_libraries().await.expect("libraries");
         let items = [movie];
         let context = f
@@ -3076,6 +3226,15 @@ mod tests {
             assert_eq!(held(row).path.as_deref(), Some(expanded));
             assert_eq!(cached(row).path, row.path, "the stored path stays cached");
         }
+        assert!(
+            matches!(context.rows[&row_id(&physical)], RowRef::Owned(_)),
+            "read by the hierarchy walk"
+        );
+        assert_eq!(
+            held(&physical).path,
+            physical.path,
+            "a path without a token"
+        );
         assert_eq!(
             context.libraries(&items[0]).expect("libraries"),
             [row_id(&shared)]

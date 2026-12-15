@@ -11,8 +11,13 @@
 //! - [`OptimizeDatabaseTask`] — `OptimizeDatabaseTask` (`OptimizeDatabaseTask`)
 //! - [`CleanupUserDataTask`] — `CleanupUserDataTask` (`CleanupUserDataTask`)
 //!
-//! The C# `IProgress<double>` maps to [`TaskProgress`]; `CancellationToken`s are
-//! dropped (a queued run is cancelled by aborting its tokio task).
+//! The C# `IProgress<double>` and `CancellationToken` both map to
+//! [`TaskProgress`]: the file sweeps check
+//! [`TaskProgress::stop_requested`] before each file, as upstream's
+//! `ThrowIfCancellationRequested` does, since a sweep on the blocking pool
+//! outlives a dropped body. Optimize database and Clean up user data check it
+//! before their first statement, and Migrate Trickplay Image Location before
+//! each item, where upstream's token is first observed (gl-2004).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,25 +39,10 @@ use uuid::Uuid;
 use crate::db_error::db_err;
 use crate::translate_query::PLACEHOLDER_ID;
 
-use super::{ScheduledTask, TaskProgress};
-
-/// 100-nanosecond ticks per second (the `TaskTriggerInfo` time unit).
-const TICKS_PER_SECOND: i64 = 10_000_000;
-
-/// Ticks per hour, for trigger intervals.
-const TICKS_PER_HOUR: i64 = 3600 * TICKS_PER_SECOND;
+use super::{ScheduledTask, TaskProgress, interval_hours};
 
 /// The upstream Maintenance category's localization key.
 const MAINTENANCE: &str = "TasksMaintenanceCategory";
-
-/// An interval trigger firing every `hours` hours.
-fn interval_hours(hours: i64) -> TaskTriggerInfo {
-    TaskTriggerInfo {
-        type_: TaskTriggerInfoType::IntervalTrigger,
-        interval_ticks: Some(hours * TICKS_PER_HOUR),
-        ..TaskTriggerInfo::default()
-    }
-}
 
 /// A startup trigger.
 fn startup() -> TaskTriggerInfo {
@@ -66,8 +56,11 @@ fn startup() -> TaskTriggerInfo {
 // file-sweep helpers (the C# FileSystemHelper used by the cleanup tasks)
 // ---------------------------------------------------------------------------
 
-/// Recursively collects every file under `dir` (missing dir = empty).
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+/// Recursively collects the files under `dir` that `wanted` accepts (missing
+/// dir = empty). The filter runs during the walk, so a sweep holds only the
+/// paths it acts on, not one per file in the tree (upstream's lazy
+/// `GetFiles(…).Where(…).ToList()`).
+fn files_under(dir: &Path, wanted: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -78,7 +71,7 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             match entry.file_type() {
                 Ok(t) if t.is_dir() => stack.push(path),
-                Ok(t) if t.is_file() => files.push(path),
+                Ok(t) if t.is_file() && wanted(&path) => files.push(path),
                 _ => {}
             }
         }
@@ -106,7 +99,7 @@ pub fn delete_encoded_media_cache(paths: &dyn ServerApplicationPaths) -> u64 {
         }
     };
     let mut deleted = 0;
-    for file in files_under(&dir) {
+    for file in files_under(&dir, &|_| true) {
         match std::fs::remove_file(&file) {
             Ok(()) => deleted += 1,
             Err(e) => tracing::warn!(path = %file.display(), error = %e, "failed to delete file"),
@@ -119,6 +112,7 @@ pub fn delete_encoded_media_cache(paths: &dyn ServerApplicationPaths) -> u64 {
 /// empty subdirectories (the root is kept). Returns how many files were
 /// deleted. Per-file failures are logged and skipped (the C# helper's
 /// swallow-and-log behavior). `keep` filters which file names are eligible.
+/// A stop request ends the sweep before its next file, the pruning skipped.
 fn delete_files_older_than(
     dir: &Path,
     cutoff: SystemTime,
@@ -127,18 +121,21 @@ fn delete_files_older_than(
     progress_span: f64,
     keep: &dyn Fn(&Path) -> bool,
 ) -> u64 {
-    let candidates: Vec<PathBuf> = files_under(dir)
-        .into_iter()
-        .filter(|f| !keep(f))
-        .filter(|f| {
-            std::fs::metadata(f)
+    if progress.stop_requested() {
+        return 0;
+    }
+    let candidates = files_under(dir, &|f| {
+        !keep(f)
+            && std::fs::metadata(f)
                 .and_then(|m| m.modified())
                 .is_ok_and(|modified| modified < cutoff)
-        })
-        .collect();
+    });
     let total = candidates.len();
     let mut deleted = 0u64;
     for (index, file) in candidates.iter().enumerate() {
+        if progress.stop_requested() {
+            return deleted;
+        }
         match std::fs::remove_file(file) {
             Ok(()) => deleted += 1,
             Err(e) => tracing::warn!(path = %file.display(), error = %e, "failed to delete file"),
@@ -327,20 +324,23 @@ impl ScheduledTask for DeleteCacheFileTask {
 /// Port of `DeleteLogFileTask`.
 pub struct DeleteLogFileTask {
     config: Arc<dyn ServerConfigurationManager>,
-    /// The retention formatted into the description, read at boot (the C#
-    /// formats `TaskCleanLogsDescription` with the live value on every read;
-    /// the sync accessor cannot read the async configuration seam).
-    retention_days: i32,
+    /// Reads the live retention the description is formatted with, as the C#
+    /// formats `TaskCleanLogsDescription` with `LogFileRetentionDays` on every
+    /// read (the async configuration seam has no synchronous read).
+    retention_days: Box<dyn Fn() -> i32 + Send + Sync>,
 }
 
 impl DeleteLogFileTask {
-    /// Builds the task over the config seam; `retention_days` (the boot-time
-    /// `log_file_retention_days`) is formatted into the description.
+    /// Builds the task over the config seam; `retention_days` reads the live
+    /// `log_file_retention_days` formatted into the description.
     #[must_use]
-    pub fn new(config: Arc<dyn ServerConfigurationManager>, retention_days: i32) -> Self {
+    pub fn new(
+        config: Arc<dyn ServerConfigurationManager>,
+        retention_days: impl Fn() -> i32 + Send + Sync + 'static,
+    ) -> Self {
         Self {
             config,
-            retention_days,
+            retention_days: Box::new(retention_days),
         }
     }
 }
@@ -364,7 +364,7 @@ impl ScheduledTask for DeleteLogFileTask {
         "TaskCleanLogsDescription"
     }
     fn description_argument(&self) -> Option<String> {
-        Some(self.retention_days.to_string())
+        Some((self.retention_days)().to_string())
     }
     fn category(&self) -> &str {
         MAINTENANCE
@@ -475,11 +475,44 @@ impl ScheduledTask for DeleteTranscodeFileTask {
 
 /// "Optimize database" — compacts the database and truncates free space. Port
 /// of `OptimizeDatabaseTask` + the SQLite provider's `RunScheduledOptimisation`
-/// (`PRAGMA optimize`, `VACUUM`, WAL checkpoint truncation).
+/// (WAL checkpoint truncation, `VACUUM`, truncation again). Before the
+/// vacuum the task also prunes Ferrofin's own `FerrofinPlaybackSessions` rows
+/// (no upstream equivalent) older than `ActivityLogRetentionDays`.
+///
+/// Upstream sets `temp_store=1` around its vacuum to undo its connections'
+/// in-memory default. Ferrofin's bundled SQLite keeps temporary files on disk
+/// already, so its vacuum copy goes to SQLite's temporary directory as
+/// upstream's does (pinned by `ferrofin-db`'s `temp_store_stays_on_disk`).
+///
+/// Accepted divergence (owner decision, 2026-11-11): Jellyfin 12.x's
+/// `OptimizeAsync` also runs a full `ANALYZE` (under `analysis_limit=0`, once
+/// the library holds items), as its `RefreshDatabaseStatisticsPostScanTask`
+/// does after every library scan, and Ferrofin deliberately does neither. Its
+/// plan pins and `EXPLAIN QUERY PLAN` tests assume the planner has no
+/// statistics (`sqlite_stat1` never exists). `PRAGMA optimize` is not run
+/// either: it analyses every populated, indexed table that has none.
+/// Statistics an earlier version left behind are dropped at boot
+/// (`ferrofin-db`'s `Database::connect_tuned`).
+///
+/// Accepted divergence (owner decision, 2026-11-19): upstream's
+/// `ExecuteAsync` catches whatever `RunScheduledOptimisation` throws and only
+/// logs it, so a failed vacuum or checkpoint ends its run `Completed`.
+/// Ferrofin returns the error, so the run is recorded `Failed` with its
+/// message and a `TaskFailed` activity entry, as every release up to v1.5.1
+/// did: the dashboard's "(Failed)" and Alerts entry are an administrator's
+/// only sign that the database is not being compacted (a full disk, the
+/// write lock held past the busy timeout). No client acts on the status.
+///
+/// Jellyfin bug not ported: the same `catch` records a run stopped before its
+/// optimisation `Completed`; Ferrofin records it `Cancelled` (the
+/// `DELETE /ScheduledTasks/Running/{taskId}` parity row). The run checks its
+/// stop at its first statement only; upstream's token also reaches each later
+/// statement (gl-2006).
 pub struct OptimizeDatabaseTask {
     db: Database,
     sessions: Arc<dyn SessionManager>,
     library: Arc<dyn LibraryManager>,
+    config: Arc<dyn ServerConfigurationManager>,
 }
 
 impl OptimizeDatabaseTask {
@@ -487,18 +520,21 @@ impl OptimizeDatabaseTask {
     /// snapshot holds its maintenance turn), the session manager (the
     /// vacuum is skipped while anything is playing — `VACUUM` and the
     /// truncating checkpoint take exclusive locks that fail live requests; a
-    /// real mid-playback black-screen traced to exactly this window) and the
-    /// library manager (skipped, as upstream, while a library scan runs).
+    /// real mid-playback black-screen traced to exactly this window), the
+    /// library manager (skipped, as upstream, while a library scan runs) and
+    /// the config (the playback-metrics retention window).
     #[must_use]
     pub fn new(
         db: Database,
         sessions: Arc<dyn SessionManager>,
         library: Arc<dyn LibraryManager>,
+        config: Arc<dyn ServerConfigurationManager>,
     ) -> Self {
         Self {
             db,
             sessions,
             library,
+            config,
         }
     }
 }
@@ -555,14 +591,49 @@ impl ScheduledTask for OptimizeDatabaseTask {
             tracing::info!("skipping database optimization: a database snapshot is running");
             return Ok(());
         };
-        tracing::info!("optimizing and vacuuming the database");
-        for (statement, pct) in [("PRAGMA optimize", 25.0), ("VACUUM", 75.0)] {
-            sqlx::query(statement)
-                .execute(self.db.writer())
-                .await
-                .map_err(db_err)?;
-            progress.report(pct);
+        // `RunScheduledOptimisation(cancellationToken)` throws for a run already
+        // stopped. Upstream's `catch (Exception)` then logs it as an error and
+        // records the run Completed; here it is Cancelled (gl-2004). The
+        // statements below take no token (gl-2006).
+        if progress.stop_requested() {
+            return Ok(());
         }
+        // Playback-decision rows hold per-user, per-device history: they expire
+        // with the activity log (unset keeps both), before the vacuum reclaims
+        // their pages. Clean Activity Log has no default trigger; this task does.
+        // A window reaching past chrono's earliest date keeps every row too.
+        let retention = self
+            .config
+            .configuration()
+            .await?
+            .activity_log_retention_days;
+        if let Some((days, cutoff)) = retention.filter(|d| *d >= 0).and_then(|days| {
+            Utc::now()
+                .checked_sub_signed(chrono::Duration::days(i64::from(days)))
+                .map(|cutoff| (days, cutoff))
+        }) {
+            // Ferrofin's own side job: a failure must not cost the optimize.
+            match crate::playback_sessions_repository::prune(&self.db, cutoff).await {
+                Ok(removed) => tracing::info!(removed, days, "pruned playback-decision metrics"),
+                Err(err) => tracing::warn!(
+                    %err,
+                    "could not prune playback-decision metrics; optimizing anyway"
+                ),
+            }
+        }
+        tracing::info!("optimizing and vacuuming the database");
+        // Unlike upstream's `ExecuteAsync`, a failure below is returned, so
+        // the run is recorded `Failed`: see the type's doc.
+        // `OptimizeAsync` empties the log before the vacuum, which then
+        // writes its copy of the database into it.
+        self.db.truncate_wal().await.map_err(ServiceError::from)?;
+        // Unlike upstream, no `ANALYZE`, and no `PRAGMA optimize` either:
+        // see the type's doc.
+        sqlx::query("VACUUM")
+            .execute(self.db.writer())
+            .await
+            .map_err(db_err)?;
+        progress.report(75.0);
         // `PRAGMA wal_checkpoint(TRUNCATE)`, in turn with the background
         // checkpoints: the vacuum's commit has just started one, which the
         // truncation would otherwise answer busy against.
@@ -615,6 +686,12 @@ impl ScheduledTask for CleanupUserDataTask {
         true
     }
     async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
+        // Upstream's first call that observes the token is
+        // `ExecuteDeleteAsync(cancellationToken)`, after two counts it only
+        // logs: a run already stopped deletes nothing (gl-2004).
+        if progress.stop_requested() {
+            return Ok(());
+        }
         let detached: i64 =
             sqlx::query_scalar(r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1"#)
                 .bind(PLACEHOLDER_ID)
@@ -691,12 +768,16 @@ impl ScheduledTask for MoveTrickplayImagesTask {
                 .collect();
             seen.dedup();
             for item_id in seen {
+                // `ThrowIfCancellationRequested()` before each item (gl-2004).
+                if progress.stop_requested() {
+                    return Ok(());
+                }
                 if let Err(e) = self
                     .trickplay
                     .move_generated_library_trickplay_data(item_id)
                     .await
                 {
-                    tracing::warn!(item = %item_id, error = %e, "error moving trickplay files");
+                    tracing::warn!(%item_id, error = %e, "error moving trickplay files");
                 } else {
                     moved += 1;
                 }
@@ -728,6 +809,7 @@ mod tests {
     use ferrofin_traits::error::ServiceError;
 
     use super::*;
+    use crate::playback_sessions_repository::test_rows;
     use crate::scheduled_tasks::TaskProgress;
     use crate::test_support::test_db;
     use ferrofin_db::entities::security::DeviceEntity;
@@ -745,6 +827,25 @@ mod tests {
     /// unreachable (the tasks only consult the guard).
     struct FakePlaybackSessions(bool);
 
+    /// A stop request ends a sweep before its next file, the empty-folder
+    /// pruning included, as upstream's `ThrowIfCancellationRequested` before
+    /// each delete does: a sweep on the blocking pool outlives its dropped body.
+    #[test]
+    fn a_sweep_stops_before_its_next_file_once_asked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("old.tmp"), b"x").expect("write");
+        std::fs::create_dir(dir.path().join("empty")).expect("mkdir");
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        let everything = SystemTime::now() + std::time::Duration::from_secs(3600);
+        let deleted =
+            delete_files_older_than(dir.path(), everything, &progress, 0.0, 100.0, &|_| false);
+        assert_eq!(deleted, 0);
+        assert!(dir.path().join("old.tmp").exists());
+        assert!(dir.path().join("empty").exists(), "nothing pruned either");
+        assert!(progress.was_stopped(), "the run is recorded Cancelled");
+    }
+
     #[allow(unused_variables)] // stub bodies are unreachable!(), params deliberately unused
     #[async_trait]
     impl ferrofin_traits::session::SessionManager for FakePlaybackSessions {
@@ -760,13 +861,6 @@ mod tests {
             remote_endpoint: &str,
             user: Option<&UserEntity>,
         ) -> Result<SessionInfoDto, ServiceError> {
-            unreachable!("not used by maintenance tasks")
-        }
-        async fn update_device_name(
-            &self,
-            session_id: &str,
-            reported_device_name: &str,
-        ) -> Result<(), ServiceError> {
             unreachable!("not used by maintenance tasks")
         }
         async fn on_playback_start(&self, info: &PlaybackStartInfo) -> Result<(), ServiceError> {
@@ -827,14 +921,6 @@ mod tests {
         async fn send_message_to_user_sessions(
             &self,
             user_ids: &[Uuid],
-            message_type: SessionMessageType,
-            data: &str,
-        ) -> Result<(), ServiceError> {
-            unreachable!("not used by maintenance tasks")
-        }
-        async fn send_message_to_user_device_sessions(
-            &self,
-            device_id: &str,
             message_type: SessionMessageType,
             data: &str,
         ) -> Result<(), ServiceError> {
@@ -939,6 +1025,19 @@ mod tests {
 
     fn playing_sessions() -> Arc<dyn ferrofin_traits::session::SessionManager> {
         Arc::new(FakePlaybackSessions(true))
+    }
+
+    /// Seeds a playback-decision row a year old, past any test's retention.
+    async fn seed_old_session(db: &Database) {
+        test_rows::insert(db, "old", Utc::now() - chrono::Duration::days(365)).await;
+    }
+
+    /// A config whose `ActivityLogRetentionDays` is `days`; the database
+    /// task never touches its paths.
+    fn retention_days(days: Option<i32>) -> Arc<dyn ServerConfigurationManager> {
+        Arc::new(FakeConfig::over(std::path::Path::new("unused"), |c| {
+            c.activity_log_retention_days = days;
+        }))
     }
 
     // -- fakes ------------------------------------------------------------
@@ -1115,6 +1214,36 @@ mod tests {
         assert!(cache.exists(), "cache root should remain");
     }
 
+    /// The walk lists only the files its filter accepts, so a sweep over a
+    /// large cache holds the paths it deletes, not one per file in the tree:
+    /// neither a younger file nor a keep-listed old one is listed.
+    #[test]
+    fn files_under_lists_only_the_wanted_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = touch(dir.path(), "images/ab/old.webp");
+        backdate(&old, 31);
+        let kept = touch(dir.path(), "temp/old.tmp");
+        backdate(&kept, 31);
+        for rel in ["images/ab/fresh.webp", "images/cd/fresh.webp", "top.bin"] {
+            touch(dir.path(), rel);
+        }
+        let cutoff = SystemTime::now() - CACHE_FILE_MAX_AGE;
+        let temp = dir.path().join("temp");
+        let wanted = |f: &Path| {
+            !f.starts_with(&temp)
+                && std::fs::metadata(f)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|modified| modified < cutoff)
+        };
+
+        assert_eq!(files_under(dir.path(), &wanted), vec![old]);
+        assert_eq!(files_under(dir.path(), &|_| true).len(), 5);
+        assert_eq!(
+            files_under(&dir.path().join("missing"), &|_| true),
+            Vec::<PathBuf>::new()
+        );
+    }
+
     #[tokio::test]
     async fn clean_logs_respects_retention_and_serilog_exclusion() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1129,7 +1258,7 @@ mod tests {
         backdate(&managed, 40);
         let fresh = touch(&logs, "ferrofin-today.log");
 
-        let task = Arc::new(DeleteLogFileTask::new(config, 3));
+        let task = Arc::new(DeleteLogFileTask::new(config, || 3));
         assert_eq!(task.key(), "CleanLogFiles");
         // `string.Format(GetLocalizedString("TaskCleanLogsDescription"), days)`.
         let registry = crate::scheduled_tasks::FerrofinTaskManager::new();
@@ -1219,24 +1348,72 @@ mod tests {
             db.clone(),
             idle_sessions(),
             crate::test_support::library_manager_over(db),
+            retention_days(Some(30)),
         );
         assert_eq!(task.key(), "OptimizeDatabaseTask");
         assert_eq!(
             task.default_triggers()[0].interval_ticks,
-            Some(6 * TICKS_PER_HOUR)
+            Some(216_000_000_000)
         );
         let progress = TaskProgress::default();
         task.execute(&progress).await.expect("run");
         assert!((progress.current() - 100.0).abs() < f64::EPSILON);
     }
 
+    /// gl-2004: a run stopped before the optimisation runs none of it, not
+    /// even the prune, and is recorded Cancelled, where upstream's `catch`
+    /// records it Completed.
+    #[tokio::test]
+    async fn a_stopped_optimisation_runs_nothing() {
+        let db = test_db().await;
+        seed_old_session(&db).await;
+        let task = OptimizeDatabaseTask::new(
+            db.clone(),
+            idle_sessions(),
+            crate::test_support::library_manager_over(db.clone()),
+            retention_days(Some(30)),
+        );
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert!(progress.reported().is_none(), "nothing reported");
+        assert!(progress.was_stopped(), "recorded Cancelled");
+        assert_eq!(test_rows::remaining(&db).await, ["old"], "nor the prune");
+    }
+
+    /// Ferrofin's plan pins assume the planner has no statistics, so the
+    /// run takes none, over populated, indexed tables (Jellyfin 12.x runs a
+    /// full `ANALYZE` here).
+    #[tokio::test]
+    async fn optimize_database_leaves_no_planner_statistics() {
+        let db = test_db().await;
+        // The placeholder `BaseItems` row is there too.
+        seed_old_session(&db).await;
+        test_rows::insert(&db, "recent", Utc::now()).await;
+        let task = OptimizeDatabaseTask::new(
+            db.clone(),
+            idle_sessions(),
+            crate::test_support::library_manager_over(db.clone()),
+            retention_days(Some(30)),
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        assert_eq!(
+            test_rows::remaining(&db).await,
+            ["recent"],
+            "the run went through"
+        );
+        assert_eq!(test_rows::stat_tables(&db).await, Vec::<String>::new());
+    }
+
     #[tokio::test]
     async fn optimize_database_skips_while_playback_is_active() {
         let db = test_db().await;
+        seed_old_session(&db).await;
         let task = OptimizeDatabaseTask::new(
             db.clone(),
             playing_sessions(),
-            crate::test_support::library_manager_over(db),
+            crate::test_support::library_manager_over(db.clone()),
+            retention_days(Some(30)),
         );
         let progress = TaskProgress::default();
         task.execute(&progress).await.expect("skip is Ok");
@@ -1244,6 +1421,7 @@ mod tests {
             progress.current().abs() < f64::EPSILON,
             "guarded run must not have executed the vacuum steps"
         );
+        assert_eq!(test_rows::remaining(&db).await, ["old"], "nor the prune");
     }
 
     /// `OptimizeDatabaseTask.ExecuteAsync` returns at once while a library
@@ -1253,10 +1431,12 @@ mod tests {
     #[tokio::test]
     async fn optimize_database_skips_while_a_library_scan_runs() {
         let db = test_db().await;
+        seed_old_session(&db).await;
         let task = OptimizeDatabaseTask::new(
             db.clone(),
             idle_sessions(),
-            crate::test_support::library_manager_mid_scan(db).await,
+            crate::test_support::library_manager_mid_scan(db.clone()).await,
+            retention_days(Some(30)),
         );
         let progress = TaskProgress::default();
         task.execute(&progress).await.expect("skip is Ok");
@@ -1264,6 +1444,7 @@ mod tests {
             progress.current().abs() < f64::EPSILON,
             "a run during a library scan must not have executed the vacuum steps"
         );
+        assert_eq!(test_rows::remaining(&db).await, ["old"], "nor the prune");
     }
 
     /// While a backup snapshot holds the database's maintenance turn, the
@@ -1276,7 +1457,9 @@ mod tests {
             db.clone(),
             idle_sessions(),
             crate::test_support::library_manager_over(db.clone()),
+            retention_days(Some(30)),
         );
+        seed_old_session(&db).await;
         let snapshot = db.try_maintenance_turn().expect("free");
         let progress = TaskProgress::default();
         task.execute(&progress).await.expect("skip is Ok");
@@ -1284,9 +1467,146 @@ mod tests {
             progress.current().abs() < f64::EPSILON,
             "a run during a snapshot must not have executed the vacuum steps"
         );
+        assert_eq!(test_rows::remaining(&db).await, ["old"], "nor the prune");
         drop(snapshot);
         task.execute(&progress).await.expect("run");
         assert!((progress.current() - 100.0).abs() < f64::EPSILON);
+        assert_eq!(test_rows::remaining(&db).await, Vec::<String>::new());
+    }
+
+    /// A failed prune is Ferrofin's own side job: it is logged, and the
+    /// upstream optimize steps still run to the end.
+    #[tokio::test]
+    async fn optimize_database_runs_on_when_the_prune_fails() {
+        let db = test_db().await;
+        test_rows::drop_table(&db).await;
+        let task = OptimizeDatabaseTask::new(
+            db.clone(),
+            idle_sessions(),
+            crate::test_support::library_manager_over(db),
+            retention_days(Some(30)),
+        );
+        let progress = TaskProgress::default();
+        task.execute(&progress).await.expect("run");
+        assert!((progress.current() - 100.0).abs() < f64::EPSILON);
+    }
+
+    /// A failed vacuum is returned, so the runner records the run `Failed`
+    /// (accepted divergence: upstream's `ExecuteAsync` catches it and ends
+    /// `Completed`; see the type's doc). The runner logs it, the task does
+    /// not. `OptimizeAsync` empties the write-ahead log before the vacuum.
+    /// The vacuum fails here and the trailing truncation never runs, so an
+    /// empty log can only come from the leading one.
+    #[tokio::test]
+    async fn optimize_database_fails_when_the_vacuum_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("jellyfin.db");
+        let db = Database::connect(&format!("sqlite://{}?mode=rwc", file.display()))
+            .await
+            .expect("connect");
+        db.run_migrations().await.expect("migrate");
+        test_rows::insert(&db, "recent", Utc::now()).await;
+        let wal = dir.path().join("jellyfin.db-wal");
+        assert!(
+            std::fs::metadata(&wal).expect("wal").len() > 0,
+            "the log holds the last write"
+        );
+        let task = OptimizeDatabaseTask::new(
+            db.clone(),
+            idle_sessions(),
+            crate::test_support::library_manager_over(db.clone()),
+            retention_days(None),
+        );
+        // On the one writer connection: the checkpoints still run, the vacuum
+        // cannot write.
+        test_rows::query_only_writer(&db).await;
+        let logs = crate::test_support::CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let progress = TaskProgress::default();
+        let error = task
+            .execute(&progress)
+            .await
+            .expect_err("a failed vacuum fails the run");
+        assert!(error.to_string().contains("readonly"), "{error}");
+        assert_eq!(progress.reported(), None, "the vacuum did not go through");
+        assert_eq!(
+            std::fs::metadata(&wal).expect("wal").len(),
+            0,
+            "the log was emptied before the vacuum"
+        );
+        assert!(
+            !logs.text().contains("ERROR"),
+            "the runner logs the failure, the task does not: {}",
+            logs.text()
+        );
+    }
+
+    /// A failed checkpoint fails the run as a failed vacuum does.
+    #[tokio::test]
+    async fn optimize_database_fails_when_the_checkpoint_fails() {
+        let db = test_db().await;
+        let task = OptimizeDatabaseTask::new(
+            db.clone(),
+            idle_sessions(),
+            crate::test_support::library_manager_over(db.clone()),
+            retention_days(None),
+        );
+        db.writer().close().await;
+        let progress = TaskProgress::default();
+        task.execute(&progress)
+            .await
+            .expect_err("a failed checkpoint fails the run");
+        assert_eq!(progress.reported(), None, "no step went through");
+    }
+
+    /// Ferrofin's playback-decision rows expire with the activity log: the
+    /// optimize run drops those decided before `ActivityLogRetentionDays`,
+    /// and `null` keeps every row, as it keeps the log.
+    #[tokio::test]
+    async fn optimize_database_prunes_playback_sessions_past_activity_log_retention() {
+        let db = test_db().await;
+        test_rows::insert(&db, "old", Utc::now() - chrono::Duration::days(11)).await;
+        test_rows::insert(&db, "recent", Utc::now() - chrono::Duration::days(9)).await;
+        let task = |days| {
+            OptimizeDatabaseTask::new(
+                db.clone(),
+                idle_sessions(),
+                crate::test_support::library_manager_over(db.clone()),
+                retention_days(days),
+            )
+        };
+
+        task(None)
+            .execute(&TaskProgress::default())
+            .await
+            .expect("run");
+        assert_eq!(test_rows::remaining(&db).await, ["old", "recent"]);
+
+        // A window past chrono's earliest date keeps every row, and the
+        // optimize still runs to the end.
+        let progress = TaskProgress::default();
+        task(Some(i32::MAX)).execute(&progress).await.expect("run");
+        assert!((progress.current() - 100.0).abs() < f64::EPSILON);
+        assert_eq!(test_rows::remaining(&db).await, ["old", "recent"]);
+
+        // A negative window keeps every row, as unset does; its cutoff would
+        // otherwise lie in the future and take them all.
+        task(Some(-1))
+            .execute(&TaskProgress::default())
+            .await
+            .expect("run");
+        assert_eq!(test_rows::remaining(&db).await, ["old", "recent"]);
+
+        task(Some(10))
+            .execute(&TaskProgress::default())
+            .await
+            .expect("run");
+        assert_eq!(test_rows::remaining(&db).await, ["recent"]);
     }
 
     #[tokio::test]
@@ -1338,12 +1658,12 @@ mod tests {
                 db.clone(),
                 Arc::new(crate::ItemTypeLookup::new()),
             )),
-            Arc::new(crate::FerrofinMediaStreamRepository::new(db)),
+            Arc::new(crate::FerrofinMediaStreamRepository::new(db.clone())),
             Arc::new(NoExtract),
             Arc::new(ferrofin_drawing::ImageCrateEncoder::new()),
         ));
 
-        let task = MoveTrickplayImagesTask::new(trickplay);
+        let task = MoveTrickplayImagesTask::new(trickplay.clone());
         assert_eq!(task.key(), "MoveTrickplayImages");
         assert_eq!(task.name(), "TaskMoveTrickplayImages");
         let default_triggers = task.default_triggers();
@@ -1353,9 +1673,46 @@ mod tests {
         let progress = TaskProgress::default();
         task.execute(&progress).await.expect("run");
         assert!((progress.current() - 100.0).abs() < f64::EPSILON);
+
+        // gl-2004: with a stored row, a stopped run moves nothing: it stops
+        // before the item, and reports no page.
+        let item = uuid::Uuid::from_u128(0x7A);
+        crate::test_support::seed_item(&db, item, ferrofin_model::data::BaseItemKind::Movie).await;
+        ferrofin_traits::trickplay::TrickplayManager::save_trickplay_info(
+            trickplay.as_ref(),
+            &ferrofin_db::entities::playback::TrickplayInfoEntity {
+                item_id: ferrofin_db::store::guid_to_db(item),
+                width: 320,
+                bandwidth: 0,
+                height: 180,
+                interval: 10_000,
+                thumbnail_count: 1,
+                tile_height: 10,
+                tile_width: 10,
+            },
+        )
+        .await
+        .expect("trickplay row");
+        let stopped = TaskProgress::default();
+        stopped.cancel_token().cancel();
+        task.execute(&stopped).await.expect("stopped run");
+        assert!(stopped.reported().is_none(), "no page reported");
+        assert!(stopped.was_stopped(), "recorded Cancelled");
     }
 
     // -- User data cleanup -------------------------------------------------
+
+    /// gl-2004: a run stopped before it starts purges nothing and is
+    /// recorded Cancelled.
+    #[tokio::test]
+    async fn a_stopped_user_data_cleanup_does_nothing() {
+        let task = CleanupUserDataTask::new(test_db().await);
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert!(progress.reported().is_none(), "nothing reported");
+        assert!(progress.was_stopped(), "recorded Cancelled");
+    }
 
     #[tokio::test]
     async fn user_data_cleanup_removes_expired_detached_rows() {

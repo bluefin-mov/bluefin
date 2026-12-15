@@ -299,7 +299,7 @@ impl Backend {
         let selected = self
             .state
             .media_sources
-            .get_stream_media_source(item, None, None)
+            .get_stream_media_source(item, None, None, None)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let selected_id = selected
@@ -307,9 +307,16 @@ impl Backend {
             .clone()
             .filter(|id| !id.is_empty())
             .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-        let local = super::streaming::static_source(&self.state, item, Some(&selected_id), None)
-            .await
-            .map_err(failure)?;
+        let local = super::streaming::static_source(
+            &self.state,
+            item,
+            Some(&selected_id),
+            None,
+            None,
+            Some(auth.user_id()),
+        )
+        .await
+        .map_err(failure)?;
         // No pre-pin PlaybackInfo/preparation: unsupported input fails before
         // negotiation can allocate a session or start source-dependent work.
         let scoped = self
@@ -324,7 +331,7 @@ impl Backend {
             let captured = playback
                 .state
                 .media_sources
-                .get_stream_media_source(item, Some(&selected_id), None)
+                .get_stream_media_source(item, Some(&selected_id), None, None)
                 .await
                 .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
             if captured.video_stream().is_none_or(|stream| {
@@ -412,9 +419,16 @@ impl PlaybackView {
         )
         .await
         .map_err(failure)?;
-        let source = super::streaming::static_source(&self.state, item, source, None)
-            .await
-            .map_err(failure)?;
+        let source = super::streaming::static_source(
+            &self.state,
+            item,
+            source,
+            None,
+            None,
+            Some(auth.user_id()),
+        )
+        .await
+        .map_err(failure)?;
         if source.protocol != MediaProtocol::File
             || source.is_live_stream
             || source.is_infinite_stream
@@ -512,7 +526,7 @@ impl PlaybackBackend for Backend {
         let captured = playback
             .state
             .media_sources
-            .get_stream_media_source(item, Some(&selected_id), None)
+            .get_stream_media_source(item, Some(&selected_id), None, None)
             .await
             .map_err(|error| failure(error.into()))?;
         let operations = RequiredOperations {
@@ -851,11 +865,17 @@ mod permission_router_tests {
                 ..UserDto::default()
             })
         }
+        async fn ensure_sign_in_allowed(
+            &self,
+            user: &UserEntity,
+            remote_endpoint: &str,
+        ) -> Result<(), ServiceError> {
+            FakeUsers
+                .ensure_sign_in_allowed(user, remote_endpoint)
+                .await
+        }
         async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
             FakeUsers.get_users().await
-        }
-        async fn get_user_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-            FakeUsers.get_user_ids().await
         }
         async fn initialize(&self) -> Result<(), ServiceError> {
             FakeUsers.initialize().await
@@ -1025,13 +1045,6 @@ mod permission_router_tests {
         ) -> Result<Vec<BaseItemEntity>, ServiceError> {
             unimplemented!("fake")
         }
-        async fn create_items(
-            &self,
-            _items: &[BaseItemEntity],
-            _parent_id: Option<Uuid>,
-        ) -> Result<(), ServiceError> {
-            unimplemented!("fake")
-        }
         async fn update_items(
             &self,
             _items: &[BaseItemEntity],
@@ -1113,11 +1126,7 @@ mod permission_router_tests {
     }
 
     use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
-    use ferrofin_model::{
-        devices::DeviceInfo,
-        dto::{ClientCapabilitiesDto, DeviceInfoDto},
-        session::ClientCapabilities,
-    };
+    use ferrofin_model::{dto::DeviceInfoDto, session::ClientCapabilities};
     use ferrofin_traits::devices::{DeviceManager, DeviceQuery};
     struct SessionDevices;
     #[async_trait]
@@ -1171,12 +1180,6 @@ mod permission_router_tests {
                     .collect(),
             ))
         }
-        async fn get_device_infos(
-            &self,
-            _query: &DeviceQuery,
-        ) -> Result<QueryResult<DeviceInfo>, ServiceError> {
-            unimplemented!("fake")
-        }
         async fn get_devices_for_user(
             &self,
             _user_id: Option<Uuid>,
@@ -1207,12 +1210,6 @@ mod permission_router_tests {
             &self,
             _device_id: &str,
         ) -> Result<Option<DeviceOptionsEntity>, ServiceError> {
-            unimplemented!("fake")
-        }
-        async fn to_client_capabilities_dto(
-            &self,
-            _capabilities: &ClientCapabilities,
-        ) -> Result<ClientCapabilitiesDto, ServiceError> {
             unimplemented!("fake")
         }
     }

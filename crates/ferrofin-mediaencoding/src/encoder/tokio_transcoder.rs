@@ -14,7 +14,6 @@
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::transcoding::retained_input::redact_inputs as redact_urls_in;
 use async_trait::async_trait;
 use ferrofin_model::configuration::ProcessPriorityClass;
 use ferrofin_util::process_priority::{ProcessPriority, set_process_priority};
@@ -22,6 +21,7 @@ use tokio::io::AsyncWriteExt as _;
 
 use super::encoding_utils::split_args;
 use super::transcoder::{ProcessOutput, Transcoder};
+use crate::transcoding::shown_argument_line;
 
 /// The production [`Transcoder`]: spawns ffmpeg/ffprobe with `tokio::process`.
 ///
@@ -121,17 +121,17 @@ impl TokioTranscoder {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Scheduled-task cancellation is `JoinHandle::abort` — the future is
-            // dropped, and a tokio `Child` outlives its future unless told not
-            // to. Upstream kills the process on the cancellation token; this is
-            // the same contract (observed: a stopped trickplay task left its 4K
+            // A scheduled task that does not stop when asked has its future
+            // dropped (and shutdown aborts it), and a tokio `Child` outlives its
+            // future unless told not to. Upstream kills the process on the
+            // cancellation token; this is the same contract (observed: a stopped trickplay task left its 4K
             // ffmpeg running to completion).
             .kill_on_drop(true);
 
         let mut child = command.spawn().map_err(|e| {
             format!(
                 "failed to spawn `{path} {}`: {e}",
-                redact_urls_in(arguments)
+                shown_argument_line(arguments)
             )
         })?;
         lower_priority(&child, path);
@@ -148,10 +148,12 @@ impl TokioTranscoder {
                 .map_err(|e| format!("failed to write test key to `{path}`: {e}"))?;
         }
 
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("failed to run `{path} {}`: {e}", redact_urls_in(arguments)))?;
+        let output = child.wait_with_output().await.map_err(|e| {
+            format!(
+                "failed to run `{path} {}`: {e}",
+                shown_argument_line(arguments)
+            )
+        })?;
 
         let bytes = if read_stderr {
             &output.stderr
@@ -369,10 +371,10 @@ mod tests {
         assert!(!run.success, "exit 3 is a failure");
     }
 
-    /// The scheduled-task cancel path is `JoinHandle::abort`, i.e. the future
-    /// running the child is dropped. The child must die with it — otherwise a
-    /// stopped trickplay task leaves its ffmpeg burning CPU to completion
-    /// (observed live).
+    /// A scheduled task's run can end by its future being dropped (a stop it
+    /// does not answer in time, or shutdown's abort). The child must die with
+    /// it — otherwise a stopped trickplay task leaves its ffmpeg burning CPU to
+    /// completion (observed live).
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn aborting_the_caller_kills_the_child_process() {
@@ -474,6 +476,28 @@ mod tests {
             .expect_err("no such program");
         assert!(err.contains("http://origin.example"), "{err}");
         for secret in ["acct-user", "info-secret", "path-secret", "query-secret"] {
+            assert!(!err.contains(secret), "{secret} shown in: {err}");
+        }
+    }
+
+    /// A probe that cannot start hides the values of its header flags as the
+    /// transcode log does: a tuner's `User-Agent` can be its credential
+    /// (gl-1407).
+    #[tokio::test]
+    async fn a_failed_start_hides_header_flag_values() {
+        use crate::encoder::Transcoder as _;
+
+        let arguments = r#"-user_agent "Box/1.0 token=ua-secret" -headers "Cookie: hdr-secret" -i "http://origin.example/live/1.ts" -f null -"#;
+        let err = super::TokioTranscoder
+            .get_process_output("/nonexistent/ffprobe", arguments, false, None, &[])
+            .await
+            .expect_err("no such program");
+        assert!(
+            err.contains("-user_agent <redacted> -headers <redacted>"),
+            "{err}"
+        );
+        assert!(err.contains("http://origin.example"), "{err}");
+        for secret in ["ua-secret", "hdr-secret"] {
             assert!(!err.contains(secret), "{secret} shown in: {err}");
         }
     }

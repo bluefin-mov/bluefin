@@ -23,9 +23,10 @@ Full native Rust conversion and 100% memory-safe Rust using Lustr/BlueFe are fut
 
 ## Start from source
 
-From a clone of this repository, with the pinned Rust toolchain and the required native build dependencies available:
+Use the pinned Rust toolchain and install CMake and NASM on x86-64. The build script verifies and compiles the pinned libjpeg-turbo release.
 
 ```sh
+scripts/libjpeg-turbo.sh
 cargo run --locked -p ferrofin-server -- --data-dir ./data --bind 127.0.0.1 --port 8096
 ```
 

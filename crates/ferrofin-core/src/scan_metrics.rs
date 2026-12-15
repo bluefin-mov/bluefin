@@ -68,12 +68,11 @@ pub const METRIC_NAMES: &[&str] = &[
 ];
 
 /// The closing passes of a library validation, in the order they run — the
-/// `pass` label set of [`SCAN_PASS_DURATION_SECONDS`] (the fields of the
-/// "post-scan passes complete" log line, without their `_ms`).
-pub const SCAN_PASSES: [&str; 12] = [
+/// `pass` label set of [`SCAN_PASS_DURATION_SECONDS`] (the per-pass fields of
+/// the "post-scan passes complete" log line, without their `_ms`; its
+/// `elapsed_ms` is the whole phase).
+pub const SCAN_PASSES: [&str; 10] = [
     "music",
-    "album_covers",
-    "years",
     "artists",
     "dead_by_name",
     "aggregates",

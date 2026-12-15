@@ -47,7 +47,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         # Same master-commit pin as binaries (see the note there).
         with:
-          toolchain: 1.99.1 # = rust-toolchain.toml
+          toolchain: 1.100.1 # = rust-toolchain.toml
       - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-deny@0.22.2
@@ -244,7 +244,7 @@ jobs:
         include:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-latest,  target: aarch64-unknown-linux-gnu, cross: true }
-          - { os: macos-latest,   target: aarch64-apple-darwin,     experimental: true }
+          - { os: macos-latest,   target: aarch64-apple-darwin, deployment_target: "11.0", experimental: true }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,   experimental: true }
     runs-on: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER_ROUTES || '{}')[matrix.os] || matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
@@ -266,10 +266,10 @@ jobs:
           fetch-depth: 0 # the .deb's changelog is rendered from history + tags
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         # A master commit, deliberately without a ref comment: dtolnay rebuilds
-        # the 1.99.1 branch on every master merge (orphaning its SHAs) and moves
+        # the 1.100.1 branch on every master merge (orphaning its SHAs) and moves
         # master and v1, so any ref named here goes stale. The input picks Rust.
         with:
-          toolchain: 1.99.1 # = rust-toolchain.toml
+          toolchain: 1.100.1 # = rust-toolchain.toml
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -279,16 +279,51 @@ jobs:
       # the same version as the Dockerfile's.
       - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
-          tool: cargo-auditable@0.7.7
+          tool: cargo-auditable@0.7.8
+      - run: cargo install --locked --features cli cargo-about@0.9.3
+      # scripts/libjpeg-turbo.sh (below) builds libjpeg-turbo with cmake (on the macOS and
+      # Windows images already). Its x86-64 SIMD is assembled with nasm, which the script
+      # makes a hard requirement; aarch64 uses Neon intrinsics.
+      - if: contains(matrix.target, 'linux')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake nasm
+      - if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+      - if: matrix.target == 'x86_64-apple-darwin'
+        run: brew install nasm
       # Linux builds use zig as the C toolchain, linked against GLIBC_FLOOR (the
       # aarch64 cross-build also needs it for the C in bundled SQLite and aws-lc-sys).
+      # Before each build, scripts/libjpeg-turbo.sh builds the libjpeg-turbo the binary
+      # links, from the official release it pins and checks: with the same zig and glibc
+      # floor on Linux, and with the runner's compiler elsewhere.
       - if: contains(matrix.target, 'linux')
         run: |
           # The pair v1.3.2's aarch64 build used; move both together, deliberately.
           pip install cargo-zigbuild==0.23.4 ziglang==0.16.0
+          target="${{ matrix.target }}"
+          scripts/libjpeg-turbo.sh --zig-target "${target/-unknown/}.$GLIBC_FLOOR"
           cargo auditable zigbuild --locked --release -p ferrofin-server --target "${{ matrix.target }}.$GLIBC_FLOOR"
       - if: ${{ !contains(matrix.target, 'linux') }}
-        run: cargo auditable build --locked --release -p ferrofin-server --target ${{ matrix.target }}
+        shell: bash # the script is bash; Windows' default shell is PowerShell
+        run: |
+          # cmake reads the variable: the library is built for the oldest macOS that Rust's target
+          # runs on (`rustc --print deployment-target`: 11.0 for aarch64, 10.12 for x86_64), which
+          # each macOS row's deployment_target carries, not for the runner's own. Nothing reads it
+          # on Windows, and the cargo build below does not get it.
+          MACOSX_DEPLOYMENT_TARGET=${{ matrix.deployment_target }} scripts/libjpeg-turbo.sh
+          cargo auditable build --locked --release -p ferrofin-server --target ${{ matrix.target }}
+      # What ships must link the pinned libjpeg-turbo, whatever the runner offered.
+      - name: check the linked libjpeg-turbo
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/ferrofin-server"
+          [ -x "$bin" ] || bin="$bin.exe"
+          scripts/libjpeg-turbo.sh --check "$bin"
+      - name: third-party notices
+        shell: bash
+        run: scripts/third-party-notices.sh
       # The .deb depends on jellyfin-ffmpeg8 + jellyfin-web (the same runtime the
       # image bundles); package metadata and contents live in the server manifest.
       - name: build the Debian package
@@ -392,7 +427,7 @@ jobs:
           set -eu
           name="ferrofin-$GITHUB_REF_NAME-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp LICENSE README.md "dist/$name/"
+          cp LICENSE README.md contrib/debian/copyright target/THIRD-PARTY-NOTICES.txt "dist/$name/"
           case "${{ matrix.target }}" in
             *windows*) cp "target/${{ matrix.target }}/release/ferrofin-server.exe" "dist/$name/"
                        (cd dist && 7z a -bd "$name.zip" "$name" > /dev/null && sha256sum "$name.zip" > "$name.zip.sha256") ;;

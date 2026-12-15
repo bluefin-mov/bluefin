@@ -71,6 +71,11 @@ redundant_clone = "warn"
 needless_collect = "warn"
 or_fun_call = "warn"
 
+# cargo-vet's store. A configured path is used as written, so it resolves against the directory
+# `cargo vet` runs in: run it from the repository root (CONTRIBUTING.md, "Dependencies").
+[workspace.metadata.vet]
+store = { path = "gates/supply-chain" }
+
 [workspace.dependencies]
 # Shared definitions carry no optional feature union. Each member keeps its own
 # defaults and features so standalone Apple, Android and Wasm graphs stay bounded.
@@ -139,12 +144,18 @@ axum = { version = "0.8", default-features = false }
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.7.1", features = ["fs", "trace", "cors", "compression-gzip", "compression-br"] }
 httpdate = "1.0.3"
-# Decoders for the response-compression tests only (the server never decodes a
-# response it just encoded). Streaming readers validate the wire response.
-flate2 = { version = "1.1.11", default-features = false }
-zip = { version = "=9.1.3", default-features = false }  # .cbz/.epub archives (ferrofin-providers books); backup archives (ferrofin-api, which adds `time`)
-tar = { version = "0.4.46", default-features = false }  # .cbt comic covers (ferrofin-providers books); read-only, so no `xattr`
+# zlib/gzip: the response-compression tests' decoders (the server never decodes
+# a response it just encoded), gzipped Live TV guides (ferrofin-livetv), a
+# PDF's compressed cross-reference and object streams (ferrofin-providers books),
+# and a PNG photo's compressed text chunks (ferrofin-drawing).
+flate2 = "1.1.11"
+zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }   # .cbz/.epub archives (ferrofin-providers books); backup archives (ferrofin-core, which adds `time`)
+tar = { version = "0.4.46", default-features = false }   # .cbt comic covers (ferrofin-providers books); read-only, so no `xattr`
 sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["bzip2", "deflate", "ppmd"] }   # .cb7 comic covers (ferrofin-providers books)
+# A PDF book's Standard security handler with the empty user password
+# (ferrofin-providers books page counts): AES-128/256 and MD5 key derivation.
+aes = "0.9.4"
+md-5 = "0.11.0"
 brotli = "9.1.1"
 tokio = { version = "1", default-features = false }
 socket2 = "0.6"
@@ -212,6 +223,11 @@ ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-
 # The system's trusted roots for an LDAP-Auth TLS configuration Ferrofin builds
 # itself (a client certificate, or the default checks): what ldap3 reads too.
 rustls-native-certs = "0.8.5"
+# The Single Sign-On extension's OpenID Connect client. No default features: they
+# bring a second reqwest (0.12) with ring, which deny.toml bans; its HTTP goes
+# through the extension's own adapter over the reqwest above. It needs rsa 0.9
+# (RUSTSEC-2023-0071, ignored in deny.toml with its reason).
+openidconnect = { version = "4.1.0", default-features = false, features = ["timing-resistant-secret-traits"] }
 # A certificate's validity period, for LDAP-Auth's check of a server certificate
 # given as its own root CA (already built for ldap3 and p12-keystore).
 x509-parser = { version = "0.18.1", default-features = false }
@@ -242,7 +258,7 @@ prometheus = { version = "0.14", default-features = false }
 # so the list is the sandbox's grant (`threads`, `gc` with exceptions,
 # `component-model-async` and `stack-switching` stay off, and so do the
 # profiling, cache, coredump and pooling extras). Only WASIp2 is linked.
-wasmtime = { version = "50.0.1", default-features = false, features = [
+wasmtime = { version = "50.0.4", default-features = false, features = [
     "addr2line",
     "anyhow",
     "backtrace",
@@ -254,21 +270,22 @@ wasmtime = { version = "50.0.1", default-features = false, features = [
     "std",
 ] }
 # Locked-down empty WASI ctx (no preopens/sockets) so std guests link.
-wasmtime-wasi = { version = "50.0.1", default-features = false, features = ["p2"] }
+wasmtime-wasi = { version = "50.0.4", default-features = false, features = ["p2"] }
 wat = "1.263.0"            # dev-only in practice: inline-WAT test fixtures (no committed .wasm)
 
 # ── domain helpers ─────────────────────────────────────────────────
-uuid = { version = "1.29.1", default-features = false }
+uuid = { version = "1.29.2", default-features = false }
 url = { version = "2.5.9", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 unicode-normalization = "0.1.26"
-rand = "0.10.3"           # ShuffleExtensions (ferrofin-util `shuffle`), password salts (ferrofin-common)
+rand = "0.10.3"           # ShuffleExtensions (ferrofin-util `shuffle`), password salts (ferrofin-common), QuickConnect secrets (ferrofin-core)
 # Legacy text encodings (subtitles, playlist files) — C# `UtfUnknown`.
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"
 shlex = "2"              # ffmpeg command strings → argv (ferrofin-mediaencoding `split_args`)
 async-trait = { version = "0.1.92", default-features = false }
 libc = { version = "0.2", default-features = false }
+dunce = "1.0.5"            # canonical paths without Windows' `\\?\` prefix (ferrofin-core storage probe)
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
@@ -282,9 +299,10 @@ sha1 = "0.11.0"            # PBKDF2-HMAC-SHA1 (legacy "PBKDF2" hash id)
 image = { version = "=0.25.10", default-features = false }
 kamadak-exif = "0.6.2"                                      # photo EXIF (ferrofin-drawing PhotoProvider)
 webp = { version = "0.3", default-features = false }  # LOSSY WebP encode via libwebp (BSD-3) — image-webp is lossless-only; Skia parity needs Google's encoder
-jpeg-encoder = "0.7"     # JPEG encode with 4:2:0 chroma subsampling — the `image` crate's encoder is hardcoded 4:4:4; Skia's SkJpegEncoder defaults to 4:2:0
-jpeg-decoder = { version = "0.3.2", default-features = false }  # DCT-scaled JPEG decode (1/2, 1/4, 1/8) for blur hashes and thumbnails, like Skia's GetScaledDimensions; zune-jpeg (the `image` crate's decoder) cannot scale. In maintenance mode upstream. No rayon: without it a decode wider than 128 px runs one short-lived thread per colour component, inside the encode permits that bound concurrent decodes to the cores (a failed spawn falls back to the full decode)
+turbojpeg = { version = "1.5.1", default-features = false }  # JPEG decode and encode with libjpeg-turbo, the codec inside Skia. No features: turbojpeg-sys then builds nothing itself (the libjpeg-turbo it vendors is older) and links, statically, the library in TURBOJPEG_LIB_DIR (.cargo/config.toml), which scripts/libjpeg-turbo.sh builds from the pinned official release (no pkg-config, no runtime library)
+jpeg-encoder = "0.7"     # tests only: writes JPEGs in the layouts cameras and other encoders use (a scan per component, progressive, 4:2:2, CMYK), which the decode tests read
 blurhash = "0.2"         # ImageBlurHashes — functionally-valid hashes (not byte-identical to Jellyfin's Skia)
+fast_image_resize = { version = "6.1.0", features = ["image"] }  # SIMD (SSE4.1/AVX2/NEON, picked at runtime) Lanczos3 and bilinear resampling, 8-12x the `image` crate's scalar resize for the same output
 config = { version = "0.15.27", default-features = false, features = ["toml"] }   # config.toml is TOML only
 clap = { version = "4.6.7", features = ["derive"] }
 clap_mangen = "0.3.3"      # renders the .deb man page from the clap definition (test-maintained)
@@ -295,14 +313,14 @@ bitflags = "2.13.2"
 # transitive dependency of flate2/zip, so it adds no new compilation. The WASM
 # host also uses it to tell whether a plugin's state file still holds the bytes
 # its kept map came from.
-crc32fast = "1.5.4"
+crc32fast = "1.5.5"
 regex = "1"
 percent-encoding = "2.3.2"
 # Base64 with .NET's rules (`Base64.IsValid`, `Convert.FromBase64String`) for
 # LDAP-Auth's profile images. Already in the lock file as a transitive dependency.
 base64 = "0.23.1"
-# CLDR root collation — the port of .NET `StringComparison.InvariantCulture`
-# used by the Live TV name sort. ICU4X 2.x is already in the tree (icu_normalizer
+# CLDR root collation — the port of .NET's invariant and current-culture string
+# comparers (name sorts, search). ICU4X 2.x is already in the tree (icu_normalizer
 # via idna), so this shares icu_collections/icu_provider/zerovec.
 icu_collator = "2.4.0"
 icu_casemap = "2.4.0"
@@ -311,9 +329,14 @@ icu_collections = "2.4.0"
 icu_locale_fallback = "2.4.0"
 icu_normalizer = "2.4.0"
 icu_provider = "2.4.0"
+# `Script` of each character: the script runs of upstream's `Any-Latin` sort-name step.
+icu_properties = "2.4.0"
+# CLDR's `<Script>-Latin` and `Latin-ASCII` transforms for the sort name's transliteration
+# (upstream's ICU `Any-Latin; Latin-Ascii; …`). Unstable 0.x: it moves with the ICU4X 2.4 above.
+icu_experimental = "0.7.0"
 zerovec = "0.11.9"
-fancy-regex = "0.20.0"    # for C# regexes that use lookaround
-quick-xml = { version = "0.42.0", features = ["serialize"] }   # NFO/XBMC metadata parsing (ferrofin-providers)
+fancy-regex = "0.20.1"    # for C# regexes that use lookaround
+quick-xml = { version = "0.42.0", features = ["serialize"] }   # NFO/XBMC metadata parsing (ferrofin-providers); a photo's XMP packet (ferrofin-drawing)
 # Embedded lyric tags read from the file (ID3v2 SYLT, frame order), which
 # ffprobe's tag map cannot give — the scan's port of ATL's `Track.Lyrics`.
 lofty = "0.25.5"
@@ -323,6 +346,17 @@ rstest = "0.28.0"         # [Theory]/[InlineData] → #[case] transliteration
 tempfile = { version = "3.27", default-features = false }  # temp SQLite files for ferrofin-db tests
 
 # ── build profiles ─────────────────────────────────────────────────
+# Dev and test builds (`test` inherits `dev`): line tables for workspace code, so
+# backtraces keep file:line, and no DWARF for dependencies. Full debuginfo made a
+# server test binary 1.2 GB and a workspace test run fill ~80 GB of target/.
+# For a debugger session with locals: CARGO_PROFILE_DEV_DEBUG=2 and
+# --config 'profile.dev.package."*".debug=2'.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Release-speed binary with full debug info, for samply/perf/heaptrack
 # symbolization (PLAN_OPTIMIZE_HOTSPOTS phase 0). Never shipped: release
 # stays lean; this exists so profiling is one flag, not a Cargo.toml edit.

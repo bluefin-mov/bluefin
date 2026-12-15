@@ -8,7 +8,7 @@
 //! `LibraryStructureController`.
 //!
 //! A "virtual folder" is a directory under
-//! [`ServerApplicationPaths::default_user_views_path`]; inside it Jellyfin keeps:
+//! `ServerApplicationPaths::default_user_views_path`; inside it Jellyfin keeps:
 //! - one `.mblink` **shortcut** file per media path — a plain-text file whose
 //!   whole content is the target path (see `MbLinkShortcutHandler`);
 //! - an optional `<type>.collection` marker naming the collection type;
@@ -49,6 +49,7 @@ use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository};
 
 use crate::item_type_lookup;
+use crate::library_monitor::trim_separators;
 use crate::user_root_folder::UserRootFolderStore;
 
 /// The shortcut-file extension Jellyfin uses (`MbLinkShortcutHandler.Extension`).
@@ -62,6 +63,85 @@ const OPTIONS_FILE: &str = "options.json";
 /// [`OPTIONS_FILE`] yet, and converted — see
 /// [`FerrofinVirtualFolderManager::load_options`].
 const JELLYFIN_OPTIONS_FILE: &str = "options.xml";
+
+/// The [`OPTIONS_FILE`]s and [`JELLYFIN_OPTIONS_FILE`]s whose failure has been
+/// logged at error and that have not loaded since, so a listing repeated on
+/// every dashboard load names a damaged file once. A file that loads again is
+/// forgotten, so a later failure is logged anew, and so is an XML that is gone
+/// or that an [`OPTIONS_FILE`] beside it, usable or not, has taken over from.
+/// Also the library folders whose adopted XML could not be saved as an
+/// [`OPTIONS_FILE`] (logged at warn), keyed by the folder so a torn
+/// [`OPTIONS_FILE`] is still reported apart, and forgotten once a save
+/// succeeds or an [`OPTIONS_FILE`] appears.
+static UNUSABLE_OPTIONS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Records that `path` failed to load (a library folder: that its adopted
+/// options failed to save): `true` the first time since it last loaded or
+/// saved, when the failure is logged at error (warn) rather than debug.
+fn first_options_failure(path: &Path) -> bool {
+    UNUSABLE_OPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_path_buf())
+}
+
+/// Forgets a file that loaded (a library folder: whose adopted options saved
+/// or gained an options.json), so its next failure is logged anew.
+fn forget_options_failure(path: &Path) {
+    UNUSABLE_OPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(path);
+}
+
+/// The adopted [`JELLYFIN_OPTIONS_FILE`]s that converted with fields left at
+/// their defaults, and those fields. Every read converts the XML again while no
+/// [`OPTIONS_FILE`] is saved beside it, so each file's loss is logged at warn
+/// once and at debug after; a file is forgotten once it converts whole, fails
+/// to convert, is gone, or an [`OPTIONS_FILE`] takes over.
+static UNIMPORTED_OPTIONS: std::sync::Mutex<
+    std::collections::BTreeMap<PathBuf, crate::config_import::Unimported>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Logs the fields the adopted XML at `xml_path` converted without: at warn
+/// the first time for that file and those fields, at debug while it converts
+/// the same way. An empty `unimported` forgets the file.
+fn report_unimported_options(xml_path: &Path, unimported: &crate::config_import::Unimported) {
+    let mut reported = UNIMPORTED_OPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if unimported.is_empty() {
+        reported.remove(xml_path);
+        return;
+    }
+    let first = reported.get(xml_path) != Some(unimported);
+    if first {
+        reported.insert(xml_path.to_path_buf(), unimported.clone());
+    }
+    drop(reported);
+    unimported.log("LibraryOptions", Some(xml_path), first);
+}
+
+/// Converts the adopted XML read from `xml_path`, reporting the fields it
+/// converts without through [`report_unimported_options`].
+fn import_jellyfin_options(xml_path: &Path, xml: &str) -> Result<LibraryOptions, String> {
+    match crate::config_import::import_reporting(
+        &LibraryOptions::default(),
+        xml,
+        "LibraryOptions",
+        &[],
+    ) {
+        Ok((options, unimported)) => {
+            report_unimported_options(xml_path, &unimported);
+            Ok(options)
+        }
+        Err(error) => {
+            report_unimported_options(xml_path, &crate::config_import::Unimported::default());
+            Err(error.to_string())
+        }
+    }
+}
 
 /// Whether `path` is a shortcut: its .NET extension (`Path.GetExtension`,
 /// which counts a leading dot — `.mblink` is one) is `.mblink`, compared
@@ -453,6 +533,7 @@ impl FerrofinVirtualFolderManager {
                 id,
                 *aggregate,
                 &self.id_derivation,
+                &self.virtual_paths,
             )
             .await?;
         }
@@ -530,8 +611,7 @@ impl FerrofinVirtualFolderManager {
                 .await?;
         let file_name = |path: &Path| {
             path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|n| n.to_string_lossy().into_owned())
         };
         let (Some(old_id), Some(new_id)) = (
             stored
@@ -764,10 +844,13 @@ impl FerrofinVirtualFolderManager {
 
     /// Records the library's locations on its `CollectionFolder` row as
     /// Jellyfin keeps them (`CollectionFolder.PhysicalLocationsList` and
-    /// `PhysicalFolderIds`): the folder's own path then each location, and
-    /// the id of the `Folder` row the scan keeps for each location (owner
-    /// decision D1) — what every library read resolves a library's items
-    /// through.
+    /// `PhysicalFolderIds`): the folder's own path then each location, in the
+    /// order the folder lists their shortcuts, unsorted, as
+    /// `CollectionFolder.CreateResolveArgs` gathers them
+    /// ([`Self::read_locations`]), and the id of the `Folder` row the scan
+    /// keeps for each location (owner decision D1), in the same order
+    /// (`GetPhysicalFolders`) — what every library read resolves a library's
+    /// items through.
     ///
     /// With `track`, a row whose recorded locations or folder ids differ from
     /// these (compared in order, as `SequenceEqual`, the stored ones expanded)
@@ -782,7 +865,7 @@ impl FerrofinVirtualFolderManager {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
-        let locations = self.resolve_locations(folder_path).await?;
+        let locations = self.read_locations(folder_path).await?.0;
         let trimmed = |location: &str| match location.trim_end_matches('/') {
             "" => "/".to_owned(),
             rest => rest.to_owned(),
@@ -869,8 +952,7 @@ impl FerrofinVirtualFolderManager {
         let stored_ids = data
             .get("PhysicalFolderIds")
             .and_then(serde_json::Value::as_array)
-            .map(|values| as_ids(values))
-            .unwrap_or_default();
+            .map_or_default(|values| as_ids(values));
         !stored_paths
             .iter()
             .map(String::as_str)
@@ -896,8 +978,7 @@ impl FerrofinVirtualFolderManager {
         };
         let name = folder_path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
         row.sort_name = Some(ferrofin_util::sort_name::create_sort_name(&name));
         row.name = Some(name);
         row.path = Some(folder_path.to_string_lossy().into_owned());
@@ -1140,7 +1221,7 @@ impl FerrofinVirtualFolderManager {
     }
 
     /// Reads the [`LibraryOptions`] stored in a folder's `options.json`, or the
-    /// default when the file is absent or unreadable (matching C#
+    /// default when the file is absent or unusable (matching C#
     /// `LoadLibraryOptions`, which falls back to `new LibraryOptions()`).
     ///
     /// An adopted Jellyfin library folder has no `options.json` but does have
@@ -1149,87 +1230,164 @@ impl FerrofinVirtualFolderManager {
     /// `options.json`, so the library keeps its metadata downloaders, image
     /// fetchers and path settings instead of silently reverting to defaults.
     /// The XML is never touched again, and an `options.json` that exists always
-    /// wins.
+    /// wins, even one that cannot be read or parsed ([`Self::stored_options`]).
     ///
     /// Every `PathInfos[].Path` is expanded as `CollectionFolder.LoadLibraryOptions`
     /// expands it, so a media path Jellyfin stored as `%AppDataPath%/…` or
     /// `%MetadataPath%/…` is served and compared as the real path, including
     /// from an `options.json` an earlier adoption persisted with the tokens.
     async fn load_options(&self, folder_path: &Path) -> LibraryOptions {
-        let options_path = folder_path.join(OPTIONS_FILE);
-        let mut options = match tokio::fs::read(&options_path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Self::adopt_jellyfin_options(folder_path, &self.virtual_paths)
+        let mut options = if let Some(options) = Self::stored_options(folder_path).await {
+            options
+        } else {
+            // Persisted only while no structure change runs: the save would
+            // recreate a folder a removal or rename just moved away. A change
+            // reading the options saves them itself.
+            let no_change = self.structure_change.try_read();
+            Self::adopt_jellyfin_options(folder_path, &self.virtual_paths, no_change.is_ok())
                 .await
-                .unwrap_or_default(),
+                .unwrap_or_default()
         };
         expand_path_infos(&mut options, &self.virtual_paths);
         options
     }
 
+    /// The options in a folder's `options.json`: `None` when there is none, and
+    /// the defaults when it cannot be read or parsed, which is logged as
+    /// `LoadLibraryOptions` logs "Error loading library options": at error the
+    /// first time, at debug while it stays unusable, since the dashboard's
+    /// listing reads it on every load.
+    async fn stored_options(folder_path: &Path) -> Option<LibraryOptions> {
+        let path = folder_path.join(OPTIONS_FILE);
+        let read = tokio::fs::read(&path).await;
+        if matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+            return None;
+        }
+        // An options.json, usable or not, wins over the XML, so a damage the
+        // XML had, a failure to save it as JSON, or fields it lost, are moot.
+        let xml_path = folder_path.join(JELLYFIN_OPTIONS_FILE);
+        forget_options_failure(&xml_path);
+        forget_options_failure(folder_path);
+        report_unimported_options(&xml_path, &crate::config_import::Unimported::default());
+        let error = match read {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(options) => {
+                    forget_options_failure(&path);
+                    return Some(options);
+                }
+                Err(error) => error.to_string(),
+            },
+            Err(error) => error.to_string(),
+        };
+        if first_options_failure(&path) {
+            tracing::error!(
+                path = %path.display(),
+                error,
+                "could not load the library options; the library runs on the default options \
+                 until they are saved again, which replaces the file"
+            );
+        } else {
+            tracing::debug!(
+                path = %path.display(),
+                error,
+                "library options still unusable; serving the defaults"
+            );
+        }
+        Some(LibraryOptions::default())
+    }
+
     /// Reads options for access checks without writing an adoption sidecar or
-    /// provisioning library rows. Missing/unreadable options use upstream defaults.
+    /// provisioning library rows. Missing/unusable options use upstream defaults,
+    /// reported once as the listing reports them ([`Self::adopt_jellyfin_options`]).
     /// `PathInfos` are expanded through `paths`, as [`Self::load_options`] does.
     pub(crate) async fn read_options(
         folder_path: &Path,
         paths: &crate::virtual_paths::VirtualPathExpander,
     ) -> LibraryOptions {
-        let mut options = if let Ok(bytes) = tokio::fs::read(folder_path.join(OPTIONS_FILE)).await {
-            serde_json::from_slice(&bytes).unwrap_or_default()
-        } else if let Ok(xml) =
-            tokio::fs::read_to_string(folder_path.join(JELLYFIN_OPTIONS_FILE)).await
-        {
-            crate::config_import::import_over(
-                &LibraryOptions::default(),
-                &xml,
-                "LibraryOptions",
-                &[],
-            )
-            .unwrap_or_default()
+        let mut options = if let Some(options) = Self::stored_options(folder_path).await {
+            options
         } else {
-            LibraryOptions::default()
+            Self::adopt_jellyfin_options(folder_path, paths, false)
+                .await
+                .unwrap_or_default()
         };
         expand_path_infos(&mut options, paths);
         options
     }
 
-    /// Imports a Jellyfin `options.xml` beside a missing `options.json` and
-    /// persists the result as `options.json`, its `PathInfos` expanded through
-    /// `paths` first so the persisted file holds real paths. `None` when there
-    /// is no XML; the default (and a warning) when the XML cannot be read or
-    /// converted, so one damaged file never blocks listing the library.
+    /// Imports a Jellyfin `options.xml` beside a missing `options.json` and,
+    /// when `persist`, persists the result as `options.json`, its `PathInfos`
+    /// expanded through `paths` first so the persisted file holds real paths.
+    /// `None` when there is no XML; the default when it cannot be read or
+    /// converted, so one damaged file never blocks listing the library. That
+    /// failure is logged as `LoadLibraryOptions` logs "Error loading library
+    /// options": at error the first time, at debug while it stays so, since the
+    /// dashboard's listing reads it on every load. A save that fails (a
+    /// read-only folder) is logged the same way, at warn, and so are the fields
+    /// the XML converts without ([`report_unimported_options`]).
     async fn adopt_jellyfin_options(
         folder_path: &Path,
         paths: &crate::virtual_paths::VirtualPathExpander,
+        persist: bool,
     ) -> Option<LibraryOptions> {
         let xml_path = folder_path.join(JELLYFIN_OPTIONS_FILE);
-        let xml = tokio::fs::read_to_string(&xml_path).await.ok()?;
-        let imported = match crate::config_import::import_over(
-            &LibraryOptions::default(),
-            &xml,
-            "LibraryOptions",
-            &[],
-        ) {
+        let converted = match tokio::fs::read_to_string(&xml_path).await {
+            Ok(xml) => import_jellyfin_options(&xml_path, &xml),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                forget_options_failure(&xml_path);
+                report_unimported_options(&xml_path, &crate::config_import::Unimported::default());
+                return None;
+            }
+            Err(error) => {
+                report_unimported_options(&xml_path, &crate::config_import::Unimported::default());
+                Err(error.to_string())
+            }
+        };
+        let imported = match converted {
             Ok(mut options) => {
+                forget_options_failure(&xml_path);
                 expand_path_infos(&mut options, paths);
                 options
             }
-            Err(err) => {
-                tracing::warn!(
-                    path = %xml_path.display(),
-                    error = %err,
-                    "could not adopt the jellyfin library options; using defaults"
-                );
+            Err(error) => {
+                // Nothing is persisted, so every listing imports it again.
+                if first_options_failure(&xml_path) {
+                    tracing::error!(
+                        path = %xml_path.display(),
+                        error,
+                        "could not adopt the jellyfin library options; using defaults"
+                    );
+                } else {
+                    tracing::debug!(
+                        path = %xml_path.display(),
+                        error,
+                        "jellyfin library options still unusable; using defaults"
+                    );
+                }
                 return Some(LibraryOptions::default());
             }
         };
+        if !persist {
+            return Some(imported);
+        }
         if let Err(err) = Self::save_options(folder_path, &imported).await {
-            tracing::warn!(
-                path = %folder_path.join(OPTIONS_FILE).display(),
-                error = %err,
-                "adopted jellyfin library options but could not persist them; they will be re-imported on the next read"
-            );
+            // Nothing is persisted, so every listing converts and fails to
+            // save again: warn once per folder, then debug.
+            if first_options_failure(folder_path) {
+                tracing::warn!(
+                    path = %folder_path.join(OPTIONS_FILE).display(),
+                    error = %err,
+                    "adopted jellyfin library options but could not persist them; they will be re-imported on the next read"
+                );
+            } else {
+                tracing::debug!(
+                    path = %folder_path.join(OPTIONS_FILE).display(),
+                    error = %err,
+                    "adopted jellyfin library options still cannot be persisted; re-imported them"
+                );
+            }
         } else {
+            forget_options_failure(folder_path);
             tracing::info!(
                 path = %xml_path.display(),
                 "adopted jellyfin library options"
@@ -1256,7 +1414,9 @@ impl FerrofinVirtualFolderManager {
         Ok(())
     }
 
-    /// Writes `options` to a folder's `options.json` (C# `SaveLibraryOptions`).
+    /// Writes `options` to a folder's `options.json` (C# `SaveLibraryOptions`),
+    /// replacing it whole, so a crash or a full disk mid-save leaves the
+    /// previous file in place rather than a truncated one.
     async fn save_options(
         folder_path: &Path,
         options: &LibraryOptions,
@@ -1264,22 +1424,40 @@ impl FerrofinVirtualFolderManager {
         let options_path = folder_path.join(OPTIONS_FILE);
         let json = serde_json::to_vec_pretty(options)
             .map_err(|e| ServiceError::backend(format!("serialize library options: {e}")))?;
-        tokio::fs::write(&options_path, json)
-            .await
-            .map_err(|e| Self::io_err("write options.json", &e))
+        tokio::task::spawn_blocking(move || {
+            ferrofin_util::file_helper::atomic_write(&options_path, &json)
+        })
+        .await
+        .map_err(|e| ServiceError::backend(format!("options writer: {e}")))?
+        .map_err(|e| Self::io_err("write options.json", &e))
     }
 
     /// Lists the resolved `.mblink` shortcut targets in a folder, expanded,
     /// as `GetVirtualFolderInfo` builds `VirtualFolderInfo.Locations`: a
     /// shortcut that cannot be read is logged and left out. They are sorted
-    /// ordinally here, because this list is also persisted and read by
-    /// background work; [`get_virtual_folders`](VirtualFolderManager::get_virtual_folders)
+    /// ordinally here, because the libraries' snapshot built from this list is
+    /// also read by background work; [`get_virtual_folders`](VirtualFolderManager::get_virtual_folders)
     /// re-sorts its response in the request's culture, as upstream's `.Order()` does.
+    /// The library's row records them unsorted ([`Self::sync_physical_folders`]).
     async fn resolve_locations(&self, folder_path: &Path) -> Result<Vec<String>, ServiceError> {
+        let mut locations = self.read_locations(folder_path).await?.0;
+        locations.sort();
+        Ok(locations)
+    }
+
+    /// [`Self::resolve_locations`] in the order the folder lists its
+    /// shortcuts, as `FileData.GetFilteredFileSystemEntries` adds them to the
+    /// root's and a library's locations, with the first shortcut that resolved to no
+    /// location: one that could not be read, or an empty one.
+    async fn read_locations(
+        &self,
+        folder_path: &Path,
+    ) -> Result<(Vec<String>, Option<PathBuf>), ServiceError> {
         let mut locations = Vec::new();
+        let mut unresolved = None;
         let mut dir = match tokio::fs::read_dir(folder_path).await {
             Ok(dir) => dir,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(locations),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((locations, None)),
             Err(e) => return Err(Self::io_err("read folder", &e)),
         };
         while let Some(entry) = dir
@@ -1292,17 +1470,42 @@ impl FerrofinVirtualFolderManager {
                 continue;
             }
             match Self::resolve_shortcut(&path).await {
-                Ok(target) => {
+                Ok(Some(target)) => {
                     self.forget_unreadable_shortcut(&path);
-                    if let Some(target) = target {
-                        locations.push(self.virtual_paths.expand(&target));
-                    }
+                    locations.push(self.virtual_paths.expand(&target));
                 }
-                Err(error) => self.report_unreadable_shortcut(&path, &error),
+                Ok(None) => {
+                    self.forget_unreadable_shortcut(&path);
+                    unresolved.get_or_insert(path);
+                }
+                Err(error) => {
+                    self.report_unreadable_shortcut(&path, &error);
+                    unresolved.get_or_insert(path);
+                }
             }
         }
-        locations.sort();
-        Ok(locations)
+        Ok((locations, unresolved))
+    }
+
+    /// Whether a library folder's options say it has no media path: its
+    /// `options.json`, or failing that the `options.xml` Jellyfin wrote, reads
+    /// and lists none. `false` when neither exists or the one read fails.
+    /// The same precedence as [`Self::stored_options`] and
+    /// [`Self::adopt_jellyfin_options`], which serve the defaults for a file
+    /// that fails where this must say so.
+    async fn configured_without_location(folder_path: &Path) -> bool {
+        let options = match tokio::fs::read(folder_path.join(OPTIONS_FILE)).await {
+            Ok(bytes) => serde_json::from_slice::<LibraryOptions>(&bytes).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let xml_path = folder_path.join(JELLYFIN_OPTIONS_FILE);
+                match tokio::fs::read_to_string(&xml_path).await {
+                    Ok(xml) => import_jellyfin_options(&xml_path, &xml).ok(),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+        options.is_some_and(|options| options.path_infos.is_empty())
     }
 
     /// Logs a shortcut [`Self::resolve_shortcut`] could not read, as
@@ -1405,20 +1608,20 @@ impl FerrofinVirtualFolderManager {
             .map_err(|e| Self::io_err("write shortcut", &e))
     }
 
-    /// Deletes the `.mblink` shortcut in `folder_path` that resolves to `target`,
-    /// if one exists (C# `RemoveMediaPath` shortcut cleanup). Returns whether a
-    /// shortcut was removed.
+    /// Deletes every `.mblink` shortcut in `folder_path` that resolves to
+    /// `target` (C# `RemoveMediaPath` shortcut cleanup). Returns whether a
+    /// shortcut was removed. `target` and each shortcut's target are compared
+    /// past their trailing separators, as [`remove_media_path`](VirtualFolderManager::remove_media_path)
+    /// compares the `PathInfos` entries, and every match goes, as every
+    /// matching entry does, so no shortcut outlives its entry; upstream
+    /// compares the raw `target` and deletes the first match (gl-1871).
     async fn delete_shortcut_for(
         &self,
         folder_path: &Path,
         target: &str,
     ) -> Result<bool, ServiceError> {
-        // A filesystem root must retain its separator to match the shortcut.
-        let target = if Path::new(target).has_root() && Path::new(target).parent().is_none() {
-            target
-        } else {
-            target.trim_end_matches(['/', '\\'])
-        };
+        let target = trim_separators(target);
+        let mut removed = false;
         let mut dir = tokio::fs::read_dir(folder_path)
             .await
             .map_err(|e| Self::io_err("read folder", &e))?;
@@ -1432,23 +1635,30 @@ impl FerrofinVirtualFolderManager {
                 continue;
             }
             // Upstream's `FirstOrDefault` over `ResolveShortcut` throws on an
-            // unreadable shortcut met before the match.
-            let found = Self::resolve_shortcut(&path)
-                .await
-                .map_err(|e| Self::io_err(&format!("read shortcut {}", path.display()), &e))?;
+            // unreadable shortcut met before the match, and reads none after it.
+            let found = match Self::resolve_shortcut(&path).await {
+                Ok(found) => found,
+                Err(_) if removed => continue,
+                Err(e) => {
+                    return Err(Self::io_err(
+                        &format!("read shortcut {}", path.display()),
+                        &e,
+                    ));
+                }
+            };
             if found.is_some_and(|found| {
                 ferrofin_util::string_extensions::equals_ordinal_ignore_case(
-                    &self.virtual_paths.expand(&found),
+                    trim_separators(&self.virtual_paths.expand(&found)),
                     target,
                 )
             }) {
                 tokio::fs::remove_file(&path)
                     .await
                     .map_err(|e| Self::io_err("delete shortcut", &e))?;
-                return Ok(true);
+                removed = true;
             }
         }
-        Ok(false)
+        Ok(removed)
     }
 
     /// Errors when `name` does not resolve to an existing directory directly
@@ -1675,6 +1885,55 @@ impl VirtualFolderManager for FerrofinVirtualFolderManager {
         let folders: Arc<[VirtualFolderInfo]> = self.list_libraries().await?.into();
         self.store_libraries(generation, Arc::clone(&folders));
         Ok(folders)
+    }
+
+    /// Reads every library folder as [`Self::list_libraries`] does, in one
+    /// pass, so a shortcut that fails between two reads cannot drop out of the
+    /// list unnoticed, and outside a structure change, whose half-done folder
+    /// (a rename's) could. What stops the removal is logged here, naming the
+    /// library. The libraries and each one's shortcuts come in the order their
+    /// folders list them, unsorted, as `AggregateFolder.CreateResolveArgs`
+    /// gathers the root's locations.
+    async fn locations_for_removal(&self) -> Result<Option<Vec<String>>, ServiceError> {
+        let _no_change = self.structure_change.read().await;
+        let mut dir = match tokio::fs::read_dir(&self.root).await {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Self::io_err("read user-views root", &e)),
+        };
+        let mut locations = Vec::new();
+        let mut libraries = 0_usize;
+        while let Some(entry) = dir
+            .next_entry()
+            .await
+            .map_err(|e| Self::io_err("iterate user-views root", &e))?
+        {
+            if !Self::is_directory(&entry).await {
+                continue;
+            }
+            libraries += 1;
+            let path = entry.path();
+            let library = path.file_name().unwrap_or_default().to_string_lossy();
+            let (listed, unresolved) = self.read_locations(&path).await?;
+            if let Some(shortcut) = unresolved {
+                tracing::warn!(
+                    %library,
+                    path = %shortcut.display(),
+                    "a library shortcut resolves to no location; not pruning removed locations' folders"
+                );
+                return Ok(None);
+            }
+            if listed.is_empty() && !Self::configured_without_location(&path).await {
+                tracing::warn!(
+                    %library,
+                    "a library lists no location and has no readable options listing none; \
+                     not pruning removed locations' folders"
+                );
+                return Ok(None);
+            }
+            locations.extend(listed);
+        }
+        Ok((libraries > 0).then_some(locations))
     }
 
     /// Port of `LibraryController.GetPhysicalPaths`
@@ -1991,7 +2250,9 @@ impl VirtualFolderManager for FerrofinVirtualFolderManager {
         self.delete_shortcut_for(&folder_path, path).await?;
 
         let mut options = self.load_options(&folder_path).await;
-        options.path_infos.retain(|i| i.path != path);
+        options
+            .path_infos
+            .retain(|i| trim_separators(&i.path) != trim_separators(path));
         Self::save_options(&folder_path, &options).await?;
         self.record_changed_locations(&folder_path).await;
         Ok(())
@@ -2006,15 +2267,26 @@ impl VirtualFolderManager for FerrofinVirtualFolderManager {
         let _snapshot = self.invalidate_on_drop();
         let folder_path = self.require_folder(virtual_folder_name).await?;
         let existing = self.load_options(&folder_path).await;
+        let new_paths = || {
+            options
+                .path_infos
+                .iter()
+                .filter(|p| !existing.path_infos.iter().any(|i| i.path == p.path))
+        };
+
+        // Upstream's CreateShortcut throws on an empty target and
+        // RemoveContentTypeOverrides on a blank path, so the options are never
+        // saved; refusing before the loop also keeps the earlier new paths'
+        // shortcuts unwritten.
+        if new_paths().any(|p| p.path.trim().is_empty()) {
+            return Err(ServiceError::invalid_input("path must not be empty"));
+        }
 
         // Create a shortcut for any newly-referenced media path (C# loops the
         // request's PathInfos and `CreateShortcut`s the ones not already present).
-        for path_info in &options.path_infos {
-            let already = existing.path_infos.iter().any(|i| i.path == path_info.path);
-            if !already {
-                self.create_shortcut(&folder_path, path_info).await?;
-                self.remove_content_type_overrides(&path_info.path).await?;
-            }
+        for path_info in new_paths() {
+            self.create_shortcut(&folder_path, path_info).await?;
+            self.remove_content_type_overrides(&path_info.path).await?;
         }
 
         Self::save_options(&folder_path, options).await?;
@@ -2785,7 +3057,8 @@ mod tests {
     /// Every shortcut Jellyfin reads is a location: a dotfile `.mblink`
     /// (what a path entered with a trailing slash names) and any case of
     /// the extension count, and a target written with `ReverseVirtualPath`
-    /// is expanded; removing the path finds the shortcut the same way.
+    /// is expanded; removing the path, in any case, finds the shortcut the
+    /// same way.
     #[tokio::test]
     async fn jellyfin_shortcuts_resolve_as_jellyfin_reads_them() {
         let (tmp, mgr) = manager();
@@ -2821,7 +3094,7 @@ mod tests {
         want.sort();
         assert_eq!(folders[0].locations, want);
 
-        mgr.remove_media_path("Educational", &format!("{data}/Collections/"))
+        mgr.remove_media_path("Educational", &format!("{data}/Collections"))
             .await
             .expect("remove");
         assert!(!folder.join("collections.mblink").exists());
@@ -3034,6 +3307,62 @@ mod tests {
         );
     }
 
+    /// The locations a prune reads are read under the structure-change lock:
+    /// a rename moves a library folder, and a read mid-move could leave its
+    /// locations out. A read started during a change waits for it and takes
+    /// the lock before it reads, so no change slips in first. No step depends
+    /// on timing: the read cannot finish while the change holds the lock, and
+    /// tokio's fair lock hands the released permit to the queued read inside
+    /// the guard's drop (`batch_semaphore` `add_permits_locked`).
+    #[tokio::test]
+    async fn locations_for_removal_hold_out_a_structure_change() {
+        use futures_util::FutureExt as _;
+        let (tmp, mgr) = manager();
+        let media = media_dir(&tmp, "movies");
+        mgr.add_virtual_folder(
+            "Movies",
+            None,
+            &opts_with_paths(std::slice::from_ref(&media)),
+        )
+        .await
+        .expect("add");
+        let change = mgr.structure_change.write().await;
+        let mut read = Box::pin(mgr.locations_for_removal());
+        assert!(
+            (&mut read).now_or_never().is_none(),
+            "the read waits for the change"
+        );
+        drop(change);
+        assert!(
+            mgr.structure_change.try_write().is_err(),
+            "the queued read holds the lock once the change releases it"
+        );
+        assert_eq!(read.await.expect("read"), Some(vec![media]));
+    }
+
+    /// A library folder reads as created with no folder only from options that
+    /// read and list none: an `options.json`, or Jellyfin's `options.xml`
+    /// beside none. Missing or damaged options say nothing.
+    #[tokio::test]
+    async fn only_readable_options_listing_no_path_say_a_library_has_no_location() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let folder = tmp.path();
+        let without = || FerrofinVirtualFolderManager::configured_without_location(folder);
+        assert!(!without().await, "no options");
+        let xml = folder.join(super::JELLYFIN_OPTIONS_FILE);
+        std::fs::write(&xml, JELLYFIN_OPTIONS_XML).expect("xml");
+        assert!(!without().await, "Jellyfin's options naming a path");
+        std::fs::write(&xml, "<LibraryOptions><PathInfos /></LibraryOptions>").expect("xml");
+        assert!(without().await, "Jellyfin's options naming none");
+        std::fs::write(&xml, "<LibraryOptions>").expect("xml");
+        assert!(!without().await, "Jellyfin's options damaged");
+        let json = folder.join(super::OPTIONS_FILE);
+        std::fs::write(&json, "{}").expect("json");
+        assert!(without().await, "an options.json naming none wins");
+        std::fs::write(&json, "{").expect("json");
+        assert!(!without().await, "an options.json damaged");
+    }
+
     #[tokio::test]
     async fn a_damaged_jellyfin_options_xml_yields_defaults_without_failing_the_listing() {
         let (tmp, mgr) = manager();
@@ -3052,6 +3381,510 @@ mod tests {
             "unreadable XML falls back to defaults"
         );
         assert!(!folder.join(super::OPTIONS_FILE).exists());
+    }
+
+    /// gl-1510: a damaged `options.xml` with no `options.json` is imported
+    /// again on every listing and by the access checks' reader. It is logged at
+    /// error once and then at debug, as `LoadLibraryOptions` logs "Error loading
+    /// library options", and is forgotten once an `options.json` takes over,
+    /// even a torn one, so the damage is logged at error again when that file
+    /// goes away.
+    #[tokio::test]
+    async fn a_damaged_options_xml_is_logged_once_until_an_options_json_takes_over() {
+        let (tmp, mgr) = manager();
+        let folder = tmp.path().join("default").join("Damaged");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(
+            folder.join(super::JELLYFIN_OPTIONS_FILE),
+            "<NotLibraryOptions/>",
+        )
+        .expect("xml");
+        let json_path = folder.join(super::OPTIONS_FILE);
+
+        let logs = crate::test_support::CapturedLogs::default();
+        let count = |level: &str| {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains(level) && line.contains("Damaged/options.xml"))
+                .count()
+        };
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .finish(),
+            );
+            for _ in 0..3 {
+                let folders = mgr.get_virtual_folders().await.expect("list");
+                assert_eq!(folders[0].library_options, Some(LibraryOptions::default()));
+            }
+            assert_eq!(
+                FerrofinVirtualFolderManager::read_options(&folder, &mgr.virtual_paths).await,
+                LibraryOptions::default(),
+                "the access checks read the same defaults"
+            );
+            assert!(!json_path.exists(), "nothing persisted");
+            assert_eq!(count(" ERROR "), 1, "{}", logs.text());
+            assert_eq!(count(" DEBUG "), 3, "{}", logs.text());
+
+            std::fs::write(&json_path, br#"{"EnableRealtimeMonitor":tr"#).expect("torn json");
+            mgr.get_virtual_folders().await.expect("list");
+            std::fs::remove_file(&json_path).expect("remove json");
+            mgr.get_virtual_folders().await.expect("list");
+        }
+        assert_eq!(count(" ERROR "), 2, "{}", logs.text());
+        assert_eq!(count(" DEBUG "), 3, "{}", logs.text());
+    }
+
+    /// gl-1510: an `options.xml` that cannot be read (here a directory, which
+    /// fails as an unreadable file would, even for root) is reported like one
+    /// that does not convert, and one that converts again or goes away is
+    /// forgotten, so a later damage is logged at error anew. Listed during a
+    /// structure change, so the converted options are not persisted and the
+    /// XML is read each time.
+    #[tokio::test]
+    async fn an_options_xml_that_converts_again_is_forgotten() {
+        let (tmp, mgr) = manager();
+        let folder = tmp.path().join("default").join("Flaky");
+        let xml_path = folder.join(super::JELLYFIN_OPTIONS_FILE);
+        std::fs::create_dir_all(&xml_path).expect("unreadable xml");
+
+        let logs = crate::test_support::CapturedLogs::default();
+        let count = |level: &str| {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains(level) && line.contains("Flaky/options.xml"))
+                .count()
+        };
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .finish(),
+            );
+            let change = mgr.structure_change.write().await;
+            for _ in 0..2 {
+                let folders = mgr.get_virtual_folders().await.expect("list");
+                assert_eq!(folders[0].library_options, Some(LibraryOptions::default()));
+            }
+            std::fs::remove_dir(&xml_path).expect("remove");
+            std::fs::write(&xml_path, JELLYFIN_OPTIONS_XML).expect("xml");
+            let folders = mgr.get_virtual_folders().await.expect("list");
+            assert_ne!(folders[0].library_options, Some(LibraryOptions::default()));
+            std::fs::write(&xml_path, "<NotLibraryOptions/>").expect("damaged xml");
+            mgr.get_virtual_folders().await.expect("list");
+            std::fs::remove_file(&xml_path).expect("remove xml");
+            mgr.get_virtual_folders().await.expect("list");
+            std::fs::write(&xml_path, "<NotLibraryOptions/>").expect("damaged xml");
+            mgr.get_virtual_folders().await.expect("list");
+            drop(change);
+        }
+        assert!(
+            !folder.join(super::OPTIONS_FILE).exists(),
+            "nothing persisted"
+        );
+        assert_eq!(count(" ERROR "), 3, "{}", logs.text());
+        assert_eq!(count(" DEBUG "), 1, "{}", logs.text());
+    }
+
+    /// gl-271: an `options.json` that does not parse (a save torn by a crash)
+    /// serves the defaults, as `LoadLibraryOptions` does, logged at error the
+    /// first time and at debug while it stays so, and an `options.xml` beside
+    /// it is not imported over it. A save replaces the file whole: a new file
+    /// renamed in, never the old one truncated and rewritten.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unparseable_options_json_is_logged_once_and_a_save_replaces_it() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (tmp, mgr) = manager();
+        let folder = tmp.path().join("default").join("Torn");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let json_path = folder.join(super::OPTIONS_FILE);
+        let torn = br#"{"EnableRealtimeMonitor":tr"#;
+        std::fs::write(&json_path, torn).expect("torn json");
+        std::fs::write(
+            folder.join(super::JELLYFIN_OPTIONS_FILE),
+            JELLYFIN_OPTIONS_XML,
+        )
+        .expect("xml");
+
+        let logs = crate::test_support::CapturedLogs::default();
+        let count = |level: &str| {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains(level) && line.contains("Torn/options.json"))
+                .count()
+        };
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .finish(),
+            );
+            for _ in 0..3 {
+                let folders = mgr.get_virtual_folders().await.expect("list");
+                assert_eq!(folders[0].library_options, Some(LibraryOptions::default()));
+            }
+            assert_eq!(
+                FerrofinVirtualFolderManager::read_options(&folder, &mgr.virtual_paths).await,
+                LibraryOptions::default(),
+                "the access checks read the same defaults"
+            );
+        }
+        assert_eq!(count(" ERROR "), 1, "{}", logs.text());
+        assert_eq!(count(" DEBUG "), 3, "{}", logs.text());
+        assert_eq!(
+            std::fs::read(&json_path).expect("json"),
+            torn,
+            "not replaced"
+        );
+
+        let before = std::fs::metadata(&json_path).expect("meta").ino();
+        let saved = LibraryOptions {
+            season_zero_display_name: "Extras".to_owned(),
+            ..LibraryOptions::default()
+        };
+        mgr.update_library_options("Torn", &saved)
+            .await
+            .expect("save");
+        assert_ne!(
+            std::fs::metadata(&json_path).expect("meta").ino(),
+            before,
+            "a new file renamed in"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&folder)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["options.json", "options.xml"],
+            "no temporary file left"
+        );
+        let folders = mgr.get_virtual_folders().await.expect("list");
+        assert_eq!(folders[0].library_options, Some(saved));
+    }
+
+    /// gl-271: an `options.json` that cannot be read (here a directory, which
+    /// fails as an unreadable file would, even for root) serves the defaults,
+    /// never the `options.xml` beside it.
+    #[tokio::test]
+    async fn an_unreadable_options_json_serves_the_defaults_not_the_xml() {
+        let (tmp, mgr) = manager();
+        let folder = tmp.path().join("default").join("Locked");
+        std::fs::create_dir_all(folder.join(super::OPTIONS_FILE)).expect("unreadable");
+        std::fs::write(
+            folder.join(super::JELLYFIN_OPTIONS_FILE),
+            JELLYFIN_OPTIONS_XML,
+        )
+        .expect("xml");
+        assert_eq!(mgr.load_options(&folder).await, LibraryOptions::default());
+        assert_eq!(
+            FerrofinVirtualFolderManager::read_options(&folder, &mgr.virtual_paths).await,
+            LibraryOptions::default()
+        );
+        assert!(folder.join(super::OPTIONS_FILE).is_dir(), "left alone");
+    }
+
+    /// gl-271: a listing during a structure change serves an adopted library's
+    /// `options.xml` without persisting it, since the save would recreate a
+    /// folder the change removed or renamed; the next listing persists it.
+    #[tokio::test]
+    async fn adopted_options_are_persisted_only_outside_a_structure_change() {
+        let (tmp, mgr) = manager();
+        let folder = tmp.path().join("default").join("Shows");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(
+            folder.join(super::JELLYFIN_OPTIONS_FILE),
+            JELLYFIN_OPTIONS_XML,
+        )
+        .expect("xml");
+        let json_path = folder.join(super::OPTIONS_FILE);
+
+        let change = mgr.structure_change.write().await;
+        let listed = mgr.get_virtual_folders().await.expect("list");
+        let options = listed[0].library_options.as_ref().expect("options");
+        assert_eq!(
+            options.preferred_metadata_language.as_deref(),
+            Some("en"),
+            "the XML served"
+        );
+        assert!(!json_path.exists(), "nothing persisted mid-change");
+
+        drop(change);
+        mgr.get_virtual_folders().await.expect("list");
+        assert!(json_path.exists(), "the next listing persists it");
+    }
+
+    /// gl-1807: an adopted `options.xml` whose converted `options.json` cannot
+    /// be saved (here a read-only library folder) is served converted on every
+    /// listing, the failed save logged at warn the first time and at debug while
+    /// it keeps failing. An `options.json` that appears or a save that succeeds
+    /// forgets it, so a later failure is logged at warn again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_adoption_that_cannot_be_saved_is_logged_once_until_it_is_saved() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (tmp, mgr) = manager();
+        let folder = tmp.path().join("default").join("ReadOnly");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(
+            folder.join(super::JELLYFIN_OPTIONS_FILE),
+            JELLYFIN_OPTIONS_XML,
+        )
+        .expect("xml");
+        let json_path = folder.join(super::OPTIONS_FILE);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        set_mode(0o555);
+        // Running as root ignores the mode bits: only assert when the folder
+        // really cannot be written by this uid.
+        if std::fs::File::create(folder.join("probe")).is_ok() {
+            set_mode(0o755);
+            eprintln!("skipped: the read-only folder is still writable (running as root?)");
+            return;
+        }
+
+        let logs = crate::test_support::CapturedLogs::default();
+        let count = |level: &str| {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains(level) && line.contains("ReadOnly/options.json"))
+                .count()
+        };
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .finish(),
+            );
+            for _ in 0..3 {
+                let folders = mgr.get_virtual_folders().await.expect("list");
+                let options = folders[0].library_options.as_ref().expect("options");
+                assert_eq!(
+                    options.preferred_metadata_language.as_deref(),
+                    Some("en"),
+                    "the XML served"
+                );
+            }
+            assert!(!json_path.exists(), "nothing persisted");
+            assert_eq!(count(" WARN "), 1, "{}", logs.text());
+            assert_eq!(count(" DEBUG "), 2, "{}", logs.text());
+
+            // An options.json that appears takes over and forgets it. Its own
+            // failure is keyed apart, so a torn one is still logged at error.
+            set_mode(0o755);
+            std::fs::write(&json_path, br#"{"EnableRealtimeMonitor":tr"#).expect("torn json");
+            mgr.get_virtual_folders().await.expect("list");
+            assert_eq!(count(" ERROR "), 1, "{}", logs.text());
+            std::fs::remove_file(&json_path).expect("remove json");
+            set_mode(0o555);
+            mgr.get_virtual_folders().await.expect("list");
+
+            // A save that succeeds forgets it too.
+            set_mode(0o755);
+            mgr.get_virtual_folders().await.expect("list");
+            assert!(json_path.exists(), "persisted once writable");
+            std::fs::remove_file(&json_path).expect("remove json");
+            set_mode(0o555);
+            mgr.get_virtual_folders().await.expect("list");
+        }
+        set_mode(0o755);
+        assert_eq!(count(" WARN "), 3, "{}", logs.text());
+        assert_eq!(count(" DEBUG "), 2, "{}", logs.text());
+    }
+
+    /// gl-1960: an adopted `options.xml` that converts with fields left at
+    /// their defaults (Jellyfin 10.10's `MediaSegmentProvideOrder`, which
+    /// Ferrofin has no field for, and an `AllowEmbeddedSubtitles` value no
+    /// reading converts) names them and the file at warn the first time, and at
+    /// debug while every read converts it again because its `options.json`
+    /// cannot be saved. Another library with the same leftovers is reported
+    /// apart, and an `options.json` that takes over forgets the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_adopted_xml_s_unimported_fields_are_reported_once_per_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const IGNORED: &str = "have no ferrofin counterpart";
+        const REJECTED: &str = "keeping ferrofin's default";
+        let (tmp, mgr) = manager();
+        let xml = JELLYFIN_OPTIONS_XML.replace(
+            "<AllowEmbeddedSubtitles>AllowAll<",
+            "<AllowEmbeddedSubtitles>Sometimes<",
+        );
+        let folder = tmp.path().join("default").join("ReadOnly");
+        let writable = tmp.path().join("default").join("Writable");
+        for dir in [&folder, &writable] {
+            std::fs::create_dir_all(dir).expect("folder");
+            std::fs::write(dir.join(super::JELLYFIN_OPTIONS_FILE), &xml).expect("xml");
+        }
+        let json_path = folder.join(super::OPTIONS_FILE);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        set_mode(0o555);
+        // Running as root ignores the mode bits: only assert when the folder
+        // really cannot be written by this uid.
+        if std::fs::File::create(folder.join("probe")).is_ok() {
+            set_mode(0o755);
+            eprintln!("skipped: the read-only folder is still writable (running as root?)");
+            return;
+        }
+
+        let logs = crate::test_support::CapturedLogs::default();
+        let count = |level: &str, message: &str, file: &str| {
+            logs.text()
+                .lines()
+                .filter(|line| {
+                    line.contains(level) && line.contains(message) && line.contains(file)
+                })
+                .count()
+        };
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .finish(),
+            );
+            for _ in 0..3 {
+                mgr.get_virtual_folders().await.expect("list");
+            }
+            // An access check's read shares the listing's report.
+            FerrofinVirtualFolderManager::read_options(&folder, &mgr.virtual_paths).await;
+            assert!(!json_path.exists(), "nothing persisted");
+            for message in [IGNORED, REJECTED] {
+                assert_eq!(count(" WARN ", message, ""), 2, "{}", logs.text());
+                assert_eq!(
+                    count(" WARN ", message, "ReadOnly/options.xml"),
+                    1,
+                    "{}",
+                    logs.text()
+                );
+                assert_eq!(
+                    count(" DEBUG ", message, "ReadOnly/options.xml"),
+                    3,
+                    "{}",
+                    logs.text()
+                );
+                assert_eq!(
+                    count(" WARN ", message, "Writable/options.xml"),
+                    1,
+                    "{}",
+                    logs.text()
+                );
+            }
+
+            // An options.json that takes over forgets the file, so a later
+            // adoption of it is reported anew.
+            set_mode(0o755);
+            std::fs::write(&json_path, b"{}").expect("json");
+            mgr.get_virtual_folders().await.expect("list");
+            std::fs::remove_file(&json_path).expect("remove json");
+            set_mode(0o555);
+            mgr.get_virtual_folders().await.expect("list");
+        }
+        set_mode(0o755);
+        for message in [IGNORED, REJECTED] {
+            assert_eq!(
+                count(" WARN ", message, "ReadOnly/options.xml"),
+                2,
+                "{}",
+                logs.text()
+            );
+        }
+    }
+
+    /// gl-1960: the once-per-file report of an adopted `options.xml`'s
+    /// leftovers, through reads that never persist (an access check's, the
+    /// prune path's): warned again when what the file loses changes, and after
+    /// the file converts whole or is gone, so a later loss is a new finding.
+    #[tokio::test]
+    async fn an_adopted_xml_s_unimported_fields_are_reported_anew_when_they_change() {
+        const IGNORED: &str = "have no ferrofin counterpart";
+        let (tmp, mgr) = manager();
+        let folder = tmp.path().join("default").join("Adopted");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let xml_path = folder.join(super::JELLYFIN_OPTIONS_FILE);
+        let whole = JELLYFIN_OPTIONS_XML.replace("<MediaSegmentProvideOrder />", "");
+        let other = JELLYFIN_OPTIONS_XML.replace(
+            "<MediaSegmentProvideOrder />",
+            "<MediaSegmentProvideOrder /><LegacyField>1</LegacyField>",
+        );
+        let logs = crate::test_support::CapturedLogs::default();
+        let count = |level: &str| {
+            logs.text()
+                .lines()
+                .filter(|line| {
+                    line.contains(level)
+                        && line.contains(IGNORED)
+                        && line.contains("Adopted/options.xml")
+                })
+                .count()
+        };
+        let read = || FerrofinVirtualFolderManager::read_options(&folder, &mgr.virtual_paths);
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .finish(),
+            );
+            std::fs::write(&xml_path, JELLYFIN_OPTIONS_XML).expect("xml");
+            read().await;
+            read().await;
+            FerrofinVirtualFolderManager::configured_without_location(&folder).await;
+            assert_eq!(
+                (count(" WARN "), count(" DEBUG ")),
+                (1, 2),
+                "{}",
+                logs.text()
+            );
+
+            // What it loses changes: a new finding.
+            std::fs::write(&xml_path, &other).expect("xml");
+            read().await;
+            assert_eq!(count(" WARN "), 2, "{}", logs.text());
+
+            // It converts whole, then loses a field again.
+            std::fs::write(&xml_path, &whole).expect("xml");
+            read().await;
+            std::fs::write(&xml_path, &other).expect("xml");
+            read().await;
+            assert_eq!(count(" WARN "), 3, "{}", logs.text());
+
+            // It is gone, then comes back.
+            std::fs::remove_file(&xml_path).expect("remove xml");
+            read().await;
+            std::fs::write(&xml_path, &other).expect("xml");
+            read().await;
+        }
+        assert_eq!(
+            (count(" WARN "), count(" DEBUG ")),
+            (4, 2),
+            "{}",
+            logs.text()
+        );
+        assert!(
+            logs.text()
+                .contains("fields=MediaSegmentProvideOrder, LegacyField"),
+            "{}",
+            logs.text()
+        );
     }
 
     #[tokio::test]
@@ -3121,6 +3954,56 @@ mod tests {
         let _other_listing = mgr.structure_change.read().await;
         mgr.get_virtual_folders().await.expect("list");
         assert!(row().await, "the next listing heals the row");
+    }
+
+    /// gl-1933: a library's row records its locations in the order its folder
+    /// lists their shortcuts, as `CollectionFolder.CreateResolveArgs` gathers
+    /// them (`FileData.GetFilteredFileSystemEntries`, unsorted), and its folder
+    /// ids in that order (`GetPhysicalFolders`), so a Jellyfin reading the
+    /// folder computes the same lists and does not save the row again.
+    #[tokio::test]
+    async fn a_librarys_row_records_its_locations_in_listing_order() {
+        use ferrofin_traits::persistence::ItemRepository as _;
+        let (tmp, db, mgr) = manager_with_store().await;
+        let items = crate::item_repository::FerrofinItemRepository::new(
+            db,
+            Arc::new(crate::item_type_lookup::ItemTypeLookup::new()),
+        );
+        // Added out of path order, as in Jellyfin 12.4's run (gl-1933): where
+        // the folder lists by creation order, its shortcuts list unsorted.
+        let paths = [media_dir(&tmp, "shows"), media_dir(&tmp, "extra")];
+        mgr.add_virtual_folder("Mixed", None, &opts_with_paths(&paths))
+            .await
+            .expect("add");
+        let folder = tmp.path().join("default").join("Mixed");
+        let id = mgr.collection_folder_id(&folder).expect("id");
+        let listed: Vec<String> = std::fs::read_dir(&folder)
+            .expect("folder")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "mblink"))
+            .map(|path| std::fs::read_to_string(path).expect("shortcut"))
+            .collect();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+
+        let row = items.retrieve_item(id).await.expect("read").expect("row");
+        let data = crate::item_data::parse_data(row.data.as_deref());
+        let locations: Vec<String> = std::iter::once(folder.to_string_lossy().into_owned())
+            .chain(listed.iter().cloned())
+            .collect();
+        assert_eq!(data["PhysicalLocationsList"], serde_json::json!(locations));
+        let ids: Vec<String> = listed
+            .iter()
+            .map(|location| {
+                crate::item_type_lookup::derive_item_id(
+                    ferrofin_model::data::BaseItemKind::Folder,
+                    location,
+                )
+                .expect("id")
+                .simple()
+                .to_string()
+            })
+            .collect();
+        assert_eq!(data["PhysicalFolderIds"], serde_json::json!(ids));
     }
 
     /// A media-path change records the library's locations on its row before
@@ -3259,12 +4142,6 @@ mod tests {
             Ok(self.saved.lock().expect("saved").contains(&id))
         }
         async fn set_ancestors(&self, _: uuid::Uuid, _: &[uuid::Uuid]) -> Result<(), ServiceError> {
-            self.write()
-        }
-        async fn save_images(
-            &self,
-            _: &ferrofin_db::entities::base_items::BaseItemEntity,
-        ) -> Result<(), ServiceError> {
             self.write()
         }
         async fn reattach_user_data(
@@ -4089,9 +4966,21 @@ mod tests {
 
     #[tokio::test]
     async fn add_rejects_missing_media_path_and_empty_name() {
-        let (_tmp, mgr) = manager();
+        let (tmp, mgr) = manager();
         let bad = opts_with_paths(&["/does/not/exist".to_owned()]);
         assert!(mgr.add_virtual_folder("X", None, &bad).await.is_err());
+        // A blank `paths` piece binds as "" (`CommaDelimitedCollectionModelBinder`),
+        // and upstream's `Directory.Exists("")` refuses it.
+        let blank = opts_with_paths(&[media_dir(&tmp, "real"), String::new()]);
+        assert!(matches!(
+            mgr.add_virtual_folder("Y", None, &blank).await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert_eq!(
+            mgr.get_virtual_folders().await.unwrap().len(),
+            0,
+            "no library"
+        );
         assert!(
             mgr.add_virtual_folder("   ", None, &LibraryOptions::default())
                 .await
@@ -4313,6 +5202,79 @@ mod tests {
         assert!(locations.is_empty(), "{locations:?}");
     }
 
+    /// The shortcut and the `PathInfos` entry are matched with their trailing
+    /// separators trimmed, so the request removes both: a folder added with
+    /// a trailing slash and removed with that stored path (what jellyfin-web
+    /// sends, gl-1871), and either side spelled with or without one
+    /// (gl-1205). Upstream compares the raw path with both, which keeps the
+    /// shortcut of a folder stored with a slash.
+    #[rstest::rstest]
+    #[case::stored_with_a_slash("/", "/")]
+    #[case::requested_without("/", "")]
+    #[case::requested_with("", "/")]
+    #[case::requested_with_two("", "//")]
+    #[tokio::test]
+    async fn remove_media_path_matches_past_trailing_separators(
+        #[case] stored: &str,
+        #[case] requested: &str,
+    ) {
+        let (tmp, mgr) = manager();
+        let m1 = media_dir(&tmp, "one");
+        let m2 = media_dir(&tmp, "two");
+        mgr.add_virtual_folder(
+            "Lib",
+            None,
+            &opts_with_paths(&[format!("{m1}{stored}"), m2.clone()]),
+        )
+        .await
+        .unwrap();
+        mgr.remove_media_path("Lib", &format!("{m1}{requested}"))
+            .await
+            .unwrap();
+        let folder = mgr.get_virtual_folders().await.unwrap().remove(0);
+        assert_eq!(folder.locations, std::slice::from_ref(&m2));
+        let paths: Vec<String> = folder
+            .library_options
+            .unwrap()
+            .path_infos
+            .into_iter()
+            .map(|info| info.path)
+            .collect();
+        assert_eq!(paths, [m2]);
+    }
+
+    /// A folder added twice has two shortcuts and two `PathInfos` entries;
+    /// removing it drops both entries, so both shortcuts go too, or the
+    /// folder would stay scanned with no entry left to remove. Upstream
+    /// deletes the first shortcut only.
+    #[rstest::rstest]
+    #[case::twice_as_typed("")]
+    #[case::again_with_a_slash("/")]
+    #[tokio::test]
+    async fn remove_media_path_deletes_every_matching_shortcut(#[case] again: &str) {
+        let (tmp, mgr) = manager();
+        let m1 = media_dir(&tmp, "one");
+        let m2 = media_dir(&tmp, "two");
+        mgr.add_virtual_folder(
+            "Lib",
+            None,
+            &opts_with_paths(&[m1.clone(), format!("{m1}{again}"), m2.clone()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mgr.get_virtual_folders().await.unwrap()[0].locations.len(),
+            3
+        );
+        mgr.remove_media_path("Lib", &m1).await.unwrap();
+        let folder = mgr.get_virtual_folders().await.unwrap().remove(0);
+        assert_eq!(folder.locations, std::slice::from_ref(&m2));
+        assert_eq!(
+            folder.library_options.unwrap().path_infos,
+            [MediaPathInfo { path: m2 }]
+        );
+    }
+
     /// A case-only rename that differs in a non-ASCII letter is case-only as
     /// C#'s `OrdinalIgnoreCase` sees it, so a case-insensitive filesystem,
     /// where the target spelling already exists, is not a conflict. (On a
@@ -4463,6 +5425,62 @@ mod tests {
         expected.sort();
         assert_eq!(locs, expected);
         assert!(folder.library_options.unwrap().enable_realtime_monitor);
+    }
+
+    /// A new path that is empty or blank is refused, and nothing is written:
+    /// upstream's `CreateShortcut` throws on an empty target and
+    /// `RemoveContentTypeOverrides` on a blank path, so its options are never
+    /// saved (gl-1206). A blank path the stored options already hold is skipped
+    /// as upstream skips it, so such a library can still be saved.
+    #[tokio::test]
+    async fn update_library_options_refuses_a_blank_new_path_and_writes_nothing() {
+        let (tmp, mgr) = manager();
+        let m1 = media_dir(&tmp, "one");
+        let m2 = media_dir(&tmp, "two");
+        mgr.add_virtual_folder("Lib", None, &opts_with_paths(std::slice::from_ref(&m1)))
+            .await
+            .unwrap();
+        let folder = tmp.path().join("default").join("Lib");
+        let before = mgr.get_virtual_folders().await.unwrap();
+        let options_before = std::fs::read(folder.join(OPTIONS_FILE)).unwrap();
+        for blank in ["", "  "] {
+            let mut new_opts = opts_with_paths(&[m1.clone(), m2.clone(), blank.to_owned()]);
+            new_opts.enable_realtime_monitor.toggle();
+            let error = mgr
+                .update_library_options("Lib", &new_opts)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ServiceError::InvalidInput(_)),
+                "{blank:?}: {error:?}"
+            );
+            assert_eq!(
+                mgr.get_virtual_folders().await.unwrap(),
+                before,
+                "{blank:?}"
+            );
+            assert_eq!(
+                std::fs::read(folder.join(OPTIONS_FILE)).unwrap(),
+                options_before,
+                "{blank:?}"
+            );
+            let mut files: Vec<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            assert_eq!(files, ["one.mblink", OPTIONS_FILE], "{blank:?}");
+        }
+
+        // A blank path already stored is not new, so it neither fails nor gets a shortcut.
+        let stored = opts_with_paths(&[m1.clone(), String::new()]);
+        std::fs::write(
+            folder.join(OPTIONS_FILE),
+            serde_json::to_vec(&stored).unwrap(),
+        )
+        .unwrap();
+        mgr.update_library_options("Lib", &stored).await.unwrap();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     }
 
     #[tokio::test]

@@ -35,14 +35,13 @@ pub struct TunerChannel {
     /// the channel's internal GUID. A pure function of the tuner and the
     /// lineup entry, never of this server instance.
     pub external_id: String,
-    /// The key the XMLTV guide joins on.
+    /// `ChannelInfo.TunerChannelId`, the second key the guide match tries.
     ///
-    /// `ListingsManager.GetEpgChannelFromTunerChannel` (v10.11.8
-    /// ListingsManager.cs:353-400) tries `ChannelInfo.Id`, then
-    /// `TunerChannelId`, then `Number`. Ferrofin stores the one key that can
-    /// actually match — `tvg-id` for M3U (which is upstream's
-    /// `TunerChannelId`), the guide number for HDHomeRun (whose `ChannelInfo`
-    /// leaves `TunerChannelId` unset, so `Number` is the leg that fires).
+    /// `ListingsManager.GetEpgChannelFromTunerChannel` (v12.4
+    /// ListingsManager.cs:390-458) tries `ChannelInfo.Id`, then
+    /// `TunerChannelId`, then `Number`, then the name. It is the playlist's
+    /// guide id for M3U (`tvg-id` first), and empty for HDHomeRun, whose
+    /// `ChannelInfo` leaves it unset.
     pub guide_key: String,
     /// `ChannelInfo.Name`.
     pub name: String,
@@ -211,7 +210,7 @@ pub(crate) fn m3u_external_channel_id(tuner_url: &str, stream_url: &str) -> Stri
 /// The M3U playlist tuner.
 ///
 /// Port of `M3UTunerHost` (v10.11.8 `src/Jellyfin.LiveTv/TunerHosts/M3UTunerHost.cs`)
-/// over the existing [`parse_m3u`] port: the lineup is the playlist, and every
+/// over the existing `parse_m3u` port: the lineup is the playlist, and every
 /// stream is a plain HTTP one.
 pub struct M3uTunerHost {
     /// The HTTP/file seam the playlist is read through.

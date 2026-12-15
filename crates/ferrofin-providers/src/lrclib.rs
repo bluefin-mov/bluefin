@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use ferrofin_model::lyrics::{LyricMetadata, LyricSearchRequest};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::stubs::{LyricProvider, LyricResponse, RemoteLyricInfo};
+use ferrofin_util::ticks::TICKS_PER_SECOND;
 use serde::Deserialize;
 
 /// The provider's display name. Port of `LrcLibPlugin.Name` — the lyric
@@ -44,14 +45,12 @@ const SYNCED_FORMAT: &str = "lrc";
 const PLAIN_FORMAT: &str = "txt";
 
 /// The descriptive `User-Agent` lrclib.net asks API consumers to send.
-const USER_AGENT: &str = concat!(
-    "Ferrofin/",
-    env!("CARGO_PKG_VERSION"),
-    " (Jellyfin-compatible media server)"
-);
-
-/// The number of .NET ticks (100 ns) per second.
-const TICKS_PER_SECOND: i64 = 10_000_000;
+static USER_AGENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{} (Jellyfin-compatible media server)",
+        ferrofin_health::USER_AGENT
+    )
+});
 
 /// The provider's search behavior. Port of the plugin's `PluginConfiguration`
 /// (upstream defaults: strict search on, artist/album included).
@@ -239,7 +238,7 @@ impl LrcLibProvider {
     #[must_use]
     pub fn with_config(config: LrcLibConfig) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             limiter: RateLimiter::new("lrclib"),
             config,
             base_url: BASE_URL.to_owned(),
@@ -264,7 +263,7 @@ impl LrcLibProvider {
             .http
             .get(format!("{}{path}", self.base_url))
             .query(query)
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .header(reqwest::header::USER_AGENT, USER_AGENT.as_str())
             .send_limited(&self.limiter)
             .await;
         let response = match result {
