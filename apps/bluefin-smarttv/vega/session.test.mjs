@@ -144,3 +144,19 @@ test('a stalled or failed media stop cannot prevent the account logout fence',as
   assert(retired,'logout must start before decoder drain completes');release();
   await assert.rejects(logout,/Decoder drain failed/);await assert.rejects(s.library());
 });
+
+test('Sing is opt-in, preserves the song clock, and only accepts valid audio levels',async()=>{
+  const {s,calls}=fixture();await s.connect('MC1-FIXTURE');
+  await s.acquire(id,'audio',30e7,{leadVocal:0});
+  const request=JSON.parse(calls.find(c=>c.path.endsWith('/leases')).body);
+  assert.equal(request.playback.leadVocal,0);
+  await s.report(7,true);
+  assert.equal(JSON.parse(calls.find(c=>c.path.endsWith('/Progress')).body).PositionTicks,37e7);
+  for(const level of [-1,1.2,101,'50',null])await assert.rejects(s.acquire(id,'audio',0,{leadVocal:level}));
+  await assert.rejects(s.acquire(id,'video',0,{leadVocal:0}));
+  assert.equal(calls.filter(c=>c.method==='DELETE').length,0);
+  await s.acquire(id,'audio',37e7);
+  assert.equal(calls.filter(c=>c.method==='DELETE').length,1);
+  assert(!('leadVocal' in JSON.parse(calls.filter(c=>c.path.endsWith('/leases')).at(-1).body).playback));
+  await s.stop();
+});

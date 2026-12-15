@@ -13,17 +13,12 @@ fn bridge(listener: &TcpListener) -> Bridge {
     let id = uuid::Uuid::from_u128(1);
     let prefix = format!("/Videos/{}/", id.simple());
     let plan = Plan {
+        sing: None,
         item: Item {
             id,
             name: "Original byte fixture".into(),
             kind: "Movie".into(),
-            overview: String::new(),
-            start_date: None,
-            end_date: None,
-            channel_name: None,
-            channel_id: None,
-            run_time_ticks: None,
-            user_data: None,
+            ..Item::default()
         },
         url: base.join(&format!("{prefix}stream")).unwrap(),
         prefix,

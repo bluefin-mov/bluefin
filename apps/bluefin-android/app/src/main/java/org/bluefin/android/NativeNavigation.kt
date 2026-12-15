@@ -97,7 +97,7 @@ internal fun destinationIcon(name: String): Int = when (name) {
                         }
                         Box {
                             IconButton(onClick = { menu = true }) {
-                                Icon(painterResource(R.drawable.bluefin_more), contentDescription = "Library tools")
+                                Icon(painterResource(R.drawable.bluefin_more), contentDescription = "More")
                             }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 DropdownMenuItem(text = { Text("Bluefin Connect") }, onClick = { menu = false; onConnect() })
@@ -112,7 +112,7 @@ internal fun destinationIcon(name: String): Int = when (name) {
                                     }
                                     HorizontalDivider()
                                 }
-                                listOf("Libraries & sources", "My library", "Queue", "Downloads", "Settings").forEach { title ->
+                                listOf("Libraries & sources", "Collections", "Queue", "Downloads", "Settings").forEach { title ->
                                     DropdownMenuItem(text = { Text(title) }, onClick = {
                                         menu = false
                                         onUtility(title)
@@ -146,7 +146,7 @@ internal fun destinationIcon(name: String): Int = when (name) {
                     }
                     if (more) AlertDialog(onDismissRequest = { more = false }, title = { Text("More") },
                         text = { Column {
-                            listOf("Sports", "Live TV", "My library", "Search", "Libraries & sources", "Bluefin Connect", "Settings").forEach { name ->
+                            listOf("Sports", "Live TV", "Collections", "Search", "Libraries & sources", "Bluefin Connect", "Settings").forEach { name ->
                                 TextButton(onClick = {
                                     more = false
                                     when (name) {

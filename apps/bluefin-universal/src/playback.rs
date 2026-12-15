@@ -34,6 +34,9 @@ pub struct Track {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
+    /// Native-only mix level and validated release path. Never serialize a release capability.
+    #[serde(skip)]
+    pub sing: Option<(u8, String)>,
     pub item: Item,
     pub url: Url,
     pub prefix: String,
@@ -319,6 +322,7 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         }
     }
     Ok(Plan {
+        sing: None,
         item,
         url,
         prefix,
@@ -386,7 +390,69 @@ async fn close_live(session: &Session, live: &str) -> Result<()> {
     .await
     .map(|_| ())
 }
+#[cfg(not(target_arch = "wasm32"))]
+fn mix_paths(response: &Value) -> Result<(String, String)> {
+    let grant = response["releaseUrl"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("/Bluefin/TV/v1/leases/"))
+        .filter(|g| {
+            g.len() == 64
+                && g.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or("Invalid audio release route")?;
+    let path = format!("Bluefin/TV/v1/media/{grant}/0");
+    if response["version"] != 1 || response["mediaUrl"] != format!("/{path}") {
+        return Err("Invalid audio stream route".into());
+    }
+    Ok((path, format!("Bluefin/TV/v1/leases/{grant}")))
+}
+
+/// Prepare the complete song so a backward lyric seek can cross the switch point.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn vocal_mix(session: &Session, playing: &Plan, level: u8) -> Result<Plan> {
+    if playing.live || playing.item.kind != "Audio" || level > 100 {
+        return Err("Select a song in your library".into());
+    }
+    let body = json!({"version":1,"itemId":playing.item.id.simple().to_string(),
+        "playback":{"kind":"audio","maxBitrate":320000,"startTicks":0,"leadVocal":level}});
+    let response = protocol::request(
+        &session.base,
+        &session.token,
+        "POST",
+        "Bluefin/TV/v1/leases",
+        &[],
+        Some(body),
+    )
+    .await?;
+    let (path, retire) = mix_paths(&response)?;
+    let play = id(&response, "playSessionId");
+    let url = protocol::api_url(&session.base, &path, &[]);
+    let (Ok(play_session), Ok(url)) = (play, url) else {
+        let _ =
+            protocol::request(&session.base, &session.token, "DELETE", &retire, &[], None).await;
+        return Err("Invalid audio session".into());
+    };
+    let mut plan = playing.clone();
+    plan.sing = Some((level, retire));
+    plan.play_session = play_session;
+    plan.prefix = url.path().to_owned();
+    plan.url = url;
+    plan.method = "Transcode".into();
+    plan.offset = 0.;
+    plan.hls = false;
+    plan.tracks.clear();
+    plan.selection.audio = None;
+    plan.selection.subtitle = None;
+    Ok(plan)
+}
+
 pub async fn release(session: &Session, plan: &Plan) -> Result<()> {
+    if let Some((_, path)) = &plan.sing {
+        return protocol::request(&session.base, &session.token, "DELETE", path, &[], None)
+            .await
+            .map(|_| ());
+    }
     let mut errors = Vec::new();
     if let Some(live) = &plan.live_stream
         && let Err(e) = close_live(session, live).await
@@ -606,5 +672,22 @@ mod tests {
         for _ in 0..24 {
             assert!(run.advance(8).is_some());
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn native_sing_requires_one_matching_media_and_release_capability() {
+    let grant = "a".repeat(64);
+    let mut response = json!({"version":1,"mediaUrl":format!("/Bluefin/TV/v1/media/{grant}/0"),
+        "releaseUrl":format!("/Bluefin/TV/v1/leases/{grant}")});
+    assert!(mix_paths(&response).is_ok());
+    for path in [
+        "/Bluefin/TV/v1/media/b/0",
+        "https://example.invalid/0",
+        "/Audio/1/stream.mp3",
+    ] {
+        response["mediaUrl"] = json!(path);
+        assert!(mix_paths(&response).is_err());
     }
 }

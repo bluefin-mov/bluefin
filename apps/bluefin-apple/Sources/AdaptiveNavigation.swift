@@ -810,7 +810,7 @@ struct TVHomeView: View {
                             Button("Refresh library") { Task { await store.refresh() } }.disabled(store.loading)
                         }.padding(.horizontal, BluefinTVLayout.contentInset)
                     }
-                    if !store.preview { HomeSourcesAndSports(sports: sports) }
+                    if store.preview { HomePersonalSources() } else { HomeSourcesAndSports(sports: sports) }
                 }.padding(.vertical, 24)
             }
         }

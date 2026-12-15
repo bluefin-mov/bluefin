@@ -11,13 +11,7 @@ fn item(id: u128, kind: &str) -> Item {
         id: uuid::Uuid::from_u128(id),
         name: "Original generated fixture".into(),
         kind: kind.into(),
-        overview: String::new(),
-        start_date: None,
-        end_date: None,
-        channel_name: None,
-        channel_id: None,
-        run_time_ticks: None,
-        user_data: None,
+        ..Item::default()
     }
 }
 #[test]

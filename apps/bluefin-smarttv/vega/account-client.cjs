@@ -160,6 +160,10 @@ function nativePort(port){
     }finally{signal?.removeEventListener('abort',abort);}
   }};
 }
-const api={create,nativePort,route,lyricLines,lyricFrame};
+// Only select the handler here. The native Connect owner normalizes and verifies the invitation.
+function isDeviceCode(value){
+  return typeof value==='string'&&value.length<=32&&/^[0-9A-TV-Z]{8}$/i.test(value.replace(/[-\t\n\r\f ]/g,''));
+}
+const api={create,nativePort,route,lyricLines,lyricFrame,isDeviceCode};
 if(typeof module==='object'&&module.exports)module.exports=api;else root.BluefinTVAccount=api;
 })(globalThis);

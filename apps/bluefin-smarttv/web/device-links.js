@@ -248,7 +248,7 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer}
    if(Date.now()>=state.pending.expiresAtUnixMs)pending.append(button('Clear expired request',()=>act('clearExpired'),'plain'));result.append(pending);
   }else{
    const receive=node('section',undefined,'group');receive.append(node('h3','Scan or enter another device’s code'));
-   const form=node('form'),label=node('label','Device connection code'),input=node('input');input.id='bluefin-device-code';input.type='password';input.autocomplete='off';input.spellcheck=false;input.maxLength=3072;input.value=code;label.htmlFor=input.id;input.oninput=()=>{code=input.value;};
+   const form=node('form'),label=node('label','Device connection code'),input=node('input');input.id='bluefin-device-code';input.placeholder='XXXX-XXXX';input.type='password';input.autocomplete='off';input.spellcheck=false;input.maxLength=3072;input.value=code;label.htmlFor=input.id;input.oninput=()=>{code=input.value;};
    const submit=node('button','Link devices','primary');submit.type='submit';submit.disabled=busy;form.append(label,input,submit);
    form.onsubmit=event=>{event.preventDefault();const value=input.value.trim();input.value='';act('claim',{code:value});};receive.append(form);
    for(const [label,capture]of [['Open QR image or screenshot',false],['Scan with camera',true]]){

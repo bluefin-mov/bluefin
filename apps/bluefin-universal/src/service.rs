@@ -33,6 +33,8 @@ pub enum Command {
     Volume(f64),
     #[cfg(not(target_arch = "wasm32"))]
     ReduceCenter(String, f64),
+    #[cfg(not(target_arch = "wasm32"))]
+    LeadVocal(String, Option<u8>),
     Stop,
     /// Per-command receipt; a previous cleanup flag cannot acknowledge this stop.
     StopReceipt(mpsc::Sender<Result<()>>),
@@ -348,7 +350,19 @@ async fn run(
     let mut cleanup_result: Result<()> = Ok(());
     loop {
         let mut stop = false;
-        for command in rx.try_iter() {
+        let mut prepared: Option<Plan> = None;
+        while let Ok(command) = rx.try_recv() {
+            if matches!(
+                &command,
+                Command::Play(..)
+                    | Command::Stop
+                    | Command::StopReceipt(_)
+                    | Command::Logout
+                    | Command::ParkReceipt(_)
+            ) && let Some(retired) = prepared.take()
+            {
+                let _ = playback::release(&session, &retired).await;
+            }
             match command {
                 Command::Play(item, selection, queue) => {
                     queued = Some((
@@ -410,6 +424,46 @@ async fn run(
                         && amount.is_finite()
                     {
                         let _ = a.backend.control("reduce-center", amount.clamp(0.0, 1.0));
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Command::LeadVocal(owner, level) => {
+                    if !stop
+                        && !fixture
+                        && let Some(a) = &active
+                        && a.plan.play_session == owner
+                        && a.plan.item.kind == "Audio"
+                        && a.plan.sing.as_ref().map(|mix| mix.0) != level
+                    {
+                        state.lock().unwrap().busy = true;
+                        let result = match level {
+                            Some(level) => playback::vocal_mix(&session, &a.plan, level).await,
+                            None => {
+                                playback::negotiate(
+                                    &session,
+                                    a.plan.item.clone(),
+                                    Selection::default(),
+                                    Platform::Native,
+                                )
+                                .await
+                            }
+                        };
+                        state.lock().unwrap().busy = false;
+                        match result {
+                            Ok(mut plan) => {
+                                let clock = a.backend.sample();
+                                plan.selection.position = clock.position + a.plan.offset;
+                                plan.selection.start_paused = clock.paused;
+                                queued = Some((plan.item.clone(), plan.selection, a.queue.clone()));
+                                prepared = Some(plan);
+                                stop = true;
+                            }
+                            Err(_) => {
+                                state.lock().unwrap().message =
+                                    "This mix is unavailable. The current audio is unchanged."
+                                        .into()
+                            }
+                        }
                     }
                 }
                 Command::Volume(value) => {
@@ -494,7 +548,11 @@ async fn run(
             let platform = Platform::Native;
             #[cfg(target_arch = "wasm32")]
             let platform = Platform::Browser;
-            match playback::negotiate(&session, item, selection, platform).await {
+            let negotiated = match prepared {
+                Some(plan) => Ok(plan),
+                None => playback::negotiate(&session, item, selection, platform).await,
+            };
+            match negotiated {
                 Ok(plan) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     let cancellation = {

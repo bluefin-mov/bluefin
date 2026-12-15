@@ -8,8 +8,14 @@ use eframe::egui;
 use serde_json::Value;
 use std::sync::mpsc;
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[path = "desktop_microphone.rs"]
+mod microphone;
+
 #[derive(Default)]
 pub(super) struct Panel {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    microphone: microphone::Monitor,
     owner: Option<(String, String, uuid::Uuid)>,
     pending: Option<mpsc::Receiver<Option<Vec<Line>>>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -113,12 +119,20 @@ impl Panel {
         session: &Session,
         plan: &Plan,
         position: f64,
+        _playing: bool,
     ) {
         let owner = (
             plan.play_session.clone(),
             plan.media_source.clone(),
             plan.item.id,
         );
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|old| old.2 == owner.2 && old.1 == owner.1)
+        {
+            self.owner = Some(owner.clone());
+        }
         if self.owner.as_ref() != Some(&owner) {
             self.clear();
         }
@@ -156,7 +170,22 @@ impl Panel {
             self.clear();
             return;
         }
-        if let Some(audio) = service.diagnostics()
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Lead vocal");
+            let active = plan.sing.as_ref().map(|mix| mix.0);
+            for level in [None, Some(0), Some(25), Some(50), Some(75), Some(100)] {
+                let title = match level {
+                    None => "Original".to_owned(),
+                    Some(0) => "Backing only".to_owned(),
+                    Some(n) => format!("{n}%"),
+                };
+                if ui.selectable_label(level == active, title).clicked() && level != active {
+                    service.send(PlaybackCommand::LeadVocal(plan.play_session.clone(), level));
+                }
+            }
+        });
+        if plan.sing.is_none()
+            && let Some(audio) = service.diagnostics()
             && audio.audio_channels == 2
         {
             let response =
@@ -170,6 +199,8 @@ impl Panel {
                 ui.small("Softens centered vocals and instruments together.");
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.microphone.show(ui, _playing);
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {

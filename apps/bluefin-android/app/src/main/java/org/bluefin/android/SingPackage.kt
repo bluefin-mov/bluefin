@@ -101,7 +101,14 @@ internal fun packageLines(manifest: JSONObject): List<SingLine>? {
             text.append(word)
             SingCue(from, text.length, ((start + offset) * 1000).roundToLong(), ((end + offset) * 1000).roundToLong())
         }
-        SingLine(text.toString(), cues.first().startMs, cues)
+        val voice = when (line.optString("voice", "lead")) {
+            "lead" -> SingVoice.Lead
+            "partner" -> SingVoice.Partner
+            "together" -> SingVoice.Together
+            "backing" -> SingVoice.Backing
+            else -> throw IllegalArgumentException("Unknown singing part")
+        }
+        SingLine(text.toString(), cues.first().startMs, cues, voice)
     }
 }
 

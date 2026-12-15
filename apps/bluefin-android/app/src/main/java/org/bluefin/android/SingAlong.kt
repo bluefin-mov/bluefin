@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -24,7 +25,19 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 internal data class SingCue(val from: Int, val to: Int, val startMs: Long, val endMs: Long)
-internal data class SingLine(val text: String, val startMs: Long?, val cues: List<SingCue> = emptyList())
+internal enum class SingVoice(val title: String) {
+    Lead("Voice 1"), Partner("Voice 2"), Together("Together"), Backing("Backing")
+}
+
+internal data class SingLine(
+    val text: String, val startMs: Long?, val cues: List<SingCue> = emptyList(),
+    val voice: SingVoice? = null
+) {
+    fun singing(now: Long, latest: Boolean): Boolean {
+        if (voice == null || cues.isEmpty()) return latest
+        return now >= cues.first().startMs && now < cues.last().endMs
+    }
+}
 
 private fun ticks(value: Any?): Long? {
     if (value == null || value === JSONObject.NULL) return null
@@ -202,17 +215,30 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
             itemsIndexed(words.orEmpty()) { index, line ->
                 val target = line.startMs?.minus(track.startMs)
                 val enabled = target != null && target >= 0 && player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                val style = if (active == index || line.startMs == null) MaterialTheme.colorScheme.onSurface
+                val singing = line.singing(now, index == active)
+                val style = if (singing || line.startMs == null) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurface.copy(alpha = .68f)
                 val label: @Composable () -> Unit = {
-                    val cue = if (index == active) line.cues.firstOrNull { now >= it.startMs && now < it.endMs } else null
+                    val cue = if (singing) line.cues.firstOrNull { now >= it.startMs && now < it.endMs } else null
                     val text = buildAnnotatedString {
                         append(line.text)
                         if (cue != null) addStyle(SpanStyle(color = MaterialTheme.colorScheme.onPrimary,
                             background = MaterialTheme.colorScheme.primary), cue.from, cue.to)
                     }
-                    Text(text, Modifier.fillMaxWidth(), style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = if (active == index) FontWeight.Bold else FontWeight.Normal, color = style)
+                    val align = when (line.voice) {
+                        SingVoice.Partner -> TextAlign.End
+                        SingVoice.Together -> TextAlign.Center
+                        else -> TextAlign.Start
+                    }
+                    Column(Modifier.fillMaxWidth()) {
+                        line.voice?.let { part ->
+                            Text(part.title, Modifier.fillMaxWidth(), textAlign = align,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (singing) MaterialTheme.colorScheme.primary else style)
+                        }
+                        Text(text, Modifier.fillMaxWidth(), style = MaterialTheme.typography.headlineSmall,
+                            textAlign = align, fontWeight = if (singing) FontWeight.Bold else FontWeight.Normal, color = style)
+                    }
                 }
                 if (enabled) TextButton(onClick = {
                     if (current() && target != null && player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM))

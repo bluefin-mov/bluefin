@@ -55,7 +55,7 @@ async function setup(reply,options={}){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/public.js'),'utf8'),context);
  }
   if(options.prepare)options.prepare({document,node,context});
-  vm.runInContext(source.replace(/\}\(\)\);\s*$/,"globalThis.contract={renderItems,resumeAccount,freeTV,playPublicTV,playPublicDirectory,playLibrary,handoffPublic,step,publicClient:function(){return publicSurface&&publicSurface.client;},stop,report,browse,show,search,searchMore,searchCall,homeRecommendations,holdPlaybackRetirement:function(wait){peerAudio={active:()=>false,stop:()=>wait};},setAccount:async function(code){if(code)await accountClient.begin(code);else await accountClient.discard();token=accountClient.session?.handle||'';user=accountClient.session?.user||'';},state:function(){return {epoch:epoch,viewName:viewName,searchState:searchState,publicPlaying:publicPlaying,current:current,controlsVisible:controlsVisible};}};}());"),context);
+  vm.runInContext(source.replace(/\}\(\)\);\s*$/,"globalThis.contract={play,showSing,voice:()=>toggleVoice(singView),vocal:level=>changeVocal(singView,level),renderItems,resumeAccount,freeTV,playPublicTV,playPublicDirectory,playLibrary,handoffPublic,step,publicClient:function(){return publicSurface&&publicSurface.client;},stop,report,browse,show,search,searchMore,searchCall,homeRecommendations,holdPlaybackRetirement:function(wait){peerAudio={active:()=>false,stop:()=>wait};},setAccount:async function(code){if(code)await accountClient.begin(code);else await accountClient.discard();token=accountClient.session?.handle||'';user=accountClient.session?.user||'';},state:function(){return {epoch:epoch,viewName:viewName,searchState:searchState,publicPlaying:publicPlaying,current:current,controlsVisible:controlsVisible};}};}());"),context);
  await ready;await until(()=>nativeCommands.some(command=>command.op==='resume'));await new Promise(setImmediate);
  await context.contract.setAccount(options.signedOut?'':'MC1-fixture-account');
  return {ui:context.contract,requests,nativeCommands,content:node('content'),nodes,user,context,document,events,ready};
@@ -64,7 +64,7 @@ const json=(value,status=200)=>new Response(JSON.stringify(value),{status,header
 test('smart TV primary navigation has the six requested categories with separate utilities',()=>{
  const nav=html.match(/<nav id="nav"[\s\S]*?<\/nav>/)[0];
  assert.deepEqual([...nav.matchAll(/<button[^>]*><svg[^>]*>.*?<\/svg>([^<]*)<\/button>/g)].map(match=>match[1]),['Home','Sports','TV Shows','Movies','Live TV','Music']);
- assert.match(html,/id="utilities"/);assert.match(html,/data-view="collections"/);
+ assert.match(html,/id="utilities"/);assert.match(html,/data-view="collections">Collections/);assert.match(html,/data-view="settings">Settings/);
 });
 test('smart TV refined search queries every server page and counts duplicate source rows',async()=>{
  const a={Id:'22222222222242228222222222222222',Name:'A',Type:'Movie'},b={Id:'33333333333343338333333333333333',Name:'B',Type:'Movie'};
@@ -1116,4 +1116,87 @@ test('TV Sing follows offsets, boundaries and backward seeks on the playback clo
  line.Cues[0].Position=1;
  assert.deepEqual(lyricLines({Lyrics:[line]})[0].cues,[]);
  assert.throws(()=>lyricLines({Lyrics:[{Text:'X'.repeat(8193)}]}));
+});
+
+test('TV Sing keeps the current audio on refusal and switches levels at the song position',async()=>{
+ const id='88888888888848888888888888888888',leases=[],plays=[];
+ const t=await setup((url,options)=>{
+  if(url.pathname==='/Bluefin/TV/v1/leases'){
+   const body=JSON.parse(options.body);leases.push(body.playback);
+   if(body.playback.leadVocal===25)return json({},404);
+   const grant=String(leases.length).repeat(64);
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'session'});
+  }
+  if(url.pathname.endsWith('/Lyrics'))return json({Lyrics:[]});
+ },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
+  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());active=true;plays.push(path);},
+    stop:async()=>{active=false;},active:()=>active,position:()=>({position:3,duration:60,paused:false})})};
+ }});
+ await t.ui.resumeAccount();await t.ui.play({Id:id,Type:'Audio',Name:'Song'},10e7);
+ await t.ui.showSing();
+ assert.match(t.nodes.get('tracklist').textContent,/Backing only/);
+ await t.ui.vocal(25);assert.equal(plays.length,1);
+ assert.match(t.nodes.get('tracklist').textContent,/unchanged/);
+ await t.ui.vocal(0);
+ assert.equal(plays.length,2);assert.equal(leases.at(-1).leadVocal,0);
+ assert.equal(leases.at(-1).startTicks,13e7);
+ await t.ui.vocal(undefined);
+ assert.equal(plays.length,3);assert.equal(leases.at(-1).startTicks,16e7);
+ assert(!('leadVocal' in leases.at(-1)));
+ await t.ui.stop();
+});
+
+test('TV Sing requires explicit microphone consent and closes late streams after exit',async()=>{
+ const grant='f'.repeat(64),song={Id:'d'.repeat(32),Type:'Audio',Name:'Fixture song'};
+ let start,stops=0,closes=0,route,requests=0;
+ const capture=()=>{const track={stop(){stops++;},addEventListener(){}};
+  return {getTracks:()=>[track],getAudioTracks:()=>[track]};};
+ const t=await setup(url=>url.pathname.endsWith('/leases')?json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',
+  releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'test-session'}):null,{
+  apply:()=>({playback:{kind:'audio'}}),prepare:({context})=>{
+   context.isSecureContext=true;
+   context.navigator={mediaDevices:{getUserMedia:async()=>{requests++;return new Promise(resolve=>{start=resolve;});},
+    addEventListener(_name,fn){route=fn;},removeEventListener(){route=null;}}};
+   context.AudioContext=class {
+    async resume(){} async close(){closes++;}
+    createGain(){return {gain:{},connect(){},disconnect(){}};}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+   };
+   context.BluefinTVAccountMedia={create:()=>({active:()=>true,play:async()=>{},stop:async()=>{},position:()=>({position:2,paused:false})})};
+  }
+ });
+ await t.ui.resumeAccount();await t.ui.play(song);await t.ui.showSing();
+ assert.equal(requests,0);
+ const late=t.ui.voice();await t.ui.showSing();start(capture());await late;
+ assert.equal(stops,1);assert.equal(closes,1);
+ await t.ui.showSing();const on=t.ui.voice();start(capture());await on;
+ assert.match(t.nodes.get('tracklist').textContent,/Turn off microphone/);
+ route();assert.equal(stops,2);assert.equal(closes,2);
+ const resumed=t.ui.voice();start(capture());await resumed;
+ await t.ui.stop();assert.equal(stops,3);assert.equal(closes,3);
+});
+
+test('a second Stop during a Sing handoff retires the new lease without restarting playback',async()=>{
+ let finish,issued=0,plays=0,active=false;
+ const t=await setup((url,options)=>{
+  if(url.pathname==='/Bluefin/TV/v1/leases'){
+   const grant=String(++issued).repeat(64);
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'song'});
+  }
+  if(url.pathname.endsWith('/Lyrics'))return json({Lyrics:[]});
+ },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
+  context.BluefinTVAccountMedia={create:()=>({
+   play:async()=>{plays++;active=true;},active:()=>active,position:()=>({position:4,duration:100,paused:false}),
+   async stop(){if(active){active=false;await new Promise(resolve=>{finish=resolve;});}}
+  })};
+ }});
+ await t.ui.resumeAccount();
+ await t.ui.play({Id:'88888888888848888888888888888888',Type:'Audio',Name:'Song'},0);
+ await t.ui.showSing();
+ const change=t.ui.vocal(50);await until(()=>finish);
+ await t.ui.stop();finish();
+ await assert.rejects(change,/cancelled/);
+ assert.equal(plays,1);assert.equal(active,false);
+ const deletes=t.requests.filter(r=>r.options.method==='DELETE').map(r=>r.url.pathname);
+ for(const n of [1,2])assert.equal(deletes.filter(p=>p==='/Bluefin/TV/v1/leases/'+String(n).repeat(64)).length,1);
 });

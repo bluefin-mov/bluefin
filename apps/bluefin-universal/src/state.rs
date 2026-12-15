@@ -36,7 +36,7 @@ impl Section {
             Self::Music => "Music",
             Self::Search => "Search",
             Self::Collections => "Collections",
-            Self::Account => "Account",
+            Self::Account => "Settings",
             Self::Queue => "Music queue",
             Self::Discovery => "Discover",
         }

@@ -81,6 +81,19 @@ class SingTest {
         assertThrows(IllegalArgumentException::class.java) { SingWave(pcm(42).putInt(40, 400), .000125) }
     }
 
+    @Test fun duetPartsHighlightIndependentlyAndRespectOffset() {
+        val manifest = JSONObject("""{"timingKind":"word","durationSeconds":2,"timeline":{"offsetSeconds":0.1,
+            "lines":[{"id":"one","voice":"lead","tokens":[{"text":"Hi","start":0,"end":1}]},
+            {"id":"two","voice":"partner","tokens":[{"text":"Hello","start":0.5,"end":1.5}]}]}}""")
+        val lines = packageLines(manifest)!!
+        assertEquals(listOf(SingVoice.Lead, SingVoice.Partner), lines.map { it.voice })
+        assertTrue(lines[0].singing(700, false))
+        assertTrue(lines[1].singing(700, true))
+        assertFalse(lines[1].singing(599, false))
+        assertFalse(lines[0].singing(1100, false))
+        assertFalse(lines[1].singing(1600, true))
+    }
+
     @Test fun preparedTimingRespectsOffsetsAndRejectsOverlaps() {
         val manifest = JSONObject("""{"timingKind":"word","durationSeconds":2,"timeline":{"offsetSeconds":0.1,
             "lines":[{"id":"one","tokens":[{"text":"Hi ","start":0,"end":0.5},{"text":"🎵","start":0.5,"end":1}]}]}}""")

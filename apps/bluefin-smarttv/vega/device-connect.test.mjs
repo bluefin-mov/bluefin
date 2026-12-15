@@ -239,3 +239,14 @@ test('a malformed native mesh snapshot is rejected instead of becoming active UI
   assert.equal(links.snapshot().protocols.running, false);
   assert.match(links.snapshot().message, /mesh status is invalid/);
 });
+
+test('a short code is displayed with the current invitation only after validation', async () => {
+  for (const shortCode of ['ABCD-EFGH', 'ABCD-EFGU', 'invalid']) {
+    const {links} = fixture({open: () => ({...ready, issuer: true, invitation: {...invitation, shortCode}})});
+    await links.activate('dark');
+    if (shortCode === 'ABCD-EFGH') assert.equal(links.snapshot().invitation.shortCode, shortCode);
+    else assert.equal(links.snapshot().invitation, null);
+    await links.hide();
+    assert.equal(links.snapshot().invitation, null);
+  }
+});

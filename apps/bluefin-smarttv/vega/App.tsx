@@ -50,13 +50,14 @@ export function App({deviceId}: Props) {
   const [base,setBase] = useState(''), [username,setUsername] = useState(''), [password,setPassword] = useState('');
   const [signed,setSigned] = useState(false), [items,setItems] = useState<Item[]>([]), [term,setTerm] = useState('');
   const [status,setStatus] = useState(''), [playing,setPlaying] = useState(false);
-  const [song,setSong]=useState<{id:string;offset:number}|null>(null);
+  const [song,setSong]=useState<{id:string;item:Item;offset:number;leadVocal?:number}|null>(null);
   const [sing,setSing]=useState(false),[lyrics,setLyrics]=useState<any[]|null>(null);
   const [deviceConnect, setDeviceConnect] = useState(false);
   const peerOutput = useRef('');
   const peerInitialization = useRef<Promise<unknown> | undefined>(undefined);
   const peerRetirement = useRef<Promise<void> | undefined>(undefined);
   const deviceConnectOpen = useRef(false);
+  const pendingDeviceCode = useRef('');
   const connectAppearance = useRef(appearance); connectAppearance.current = appearance;
   const [connected,setConnected] = useState<any>(null);
   const [mode,setMode] = useState('');
@@ -199,7 +200,13 @@ export function App({deviceId}: Props) {
     const generation=accountLifecycle.current;
     publicClient.current.cancel();await stop();
     if(!active.current||generation!==accountLifecycle.current)return;
-    const client=accountClient(),code=base.trim();setBase('');
+    const code=base.trim();setBase('');
+    if(tvAccount.isDeviceCode(code)){
+      pendingDeviceCode.current=code;
+      showDeviceConnect();
+      return;
+    }
+    const client=accountClient();
     await applyAccount(await client.connect(code),client);
   }
   async function accountReady(client: Session) {
@@ -238,7 +245,7 @@ export function App({deviceId}: Props) {
     ++accountLifecycle.current;
     const client=accountClient();await client.discard();setRequest(null);setConnected(null);setMode('');setStatus('');
   }
-  async function play(item: Item, startTicks = 0, tracks: {audio?:number;subtitle?:number} = {}) {
+  async function play(item: Item, startTicks = 0, tracks: {audio?:number;subtitle?:number;leadVocal?:number} = {}) {
     await stop();
     if(retirementFailed.current)throw Error('The previous player could not finish stopping. Reopen Bluefin.');
     if (!active.current) return;
@@ -253,11 +260,27 @@ export function App({deviceId}: Props) {
       const url = await session.current!.acquire(item.Id.replace(/-/g,''),kind,startTicks,tracks);
       if (own !== epoch.current || !active.current) { await session.current!.stop(); return; }
       setPlaying(true);setPlayerExpanded(true); running.current = true;
-      if (kind === 'audio') { setSong({id:item.Id,offset:startTicks/1e7});p.src = url; await bounded(p.play()); }
+      if (kind === 'audio') { setSong({id:item.Id,item,offset:startTicks/1e7,leadVocal:tracks.leadVocal});p.src = url; await bounded(p.play()); }
       else { const a = hlsPlayer(p,() => {void stop();setStatus('HLS playback failed.');}); adaptive.current = a; await bounded(a.load(url)); await bounded(p.play()); }
       if (own !== epoch.current) return;
       setStatus(item.Name);
     } catch (e) { await stop(); throw e; }
+  }
+  async function changeVocal(level?:number) {
+    if(!song||!video.current||level===song.leadVocal)return;
+    const start=Math.round((song.offset+video.current.currentTime)*1e7);
+    const paused=video.current.paused,account=session.current,owner=epoch.current;
+    let unavailable=false;
+    try { await play(song.item,start,{leadVocal:level}); }
+    catch(error) {
+      if(level===undefined||!active.current||account!==session.current||owner+2!==epoch.current)throw error;
+      await play(song.item,start);
+      unavailable=true;
+    }
+    if(!active.current||account!==session.current||!video.current)return;
+    if(paused)video.current.pause();
+    setSing(true);
+    if(unavailable)setStatus('Separate vocals unavailable. Playing original audio.');
   }
   async function playPublic(id:string) {
     const channel=publicChannels.find(value=>value.id===id);
@@ -395,6 +418,7 @@ export function App({deviceId}: Props) {
   }
   function closeDeviceConnect() {
     deviceConnectOpen.current = false;
+    pendingDeviceCode.current = '';
     if (peerOutput.current) stopPeerAudio(peerOutput.current);
     setDeviceConnect(false);
   }
@@ -508,7 +532,7 @@ export function App({deviceId}: Props) {
       </Pressable>
     </View>}
     <Text accessibilityLiveRegion="polite" style={{color:palette.text,fontSize:22}}>{status}</Text>
-    {deviceConnect ? <DeviceConnectView palette={palette} appearance={appearance} connected={signed}
+    {deviceConnect ? <DeviceConnectView pendingCode={pendingDeviceCode} palette={palette} appearance={appearance} connected={signed}
       onPlayAudio={playPeerAudio} onStopAudio={stopPeerAudio} onPauseAudio={setPeerPaused}
       onBack={closeDeviceConnect} onAccount={() => {
         closeDeviceConnect();
@@ -517,9 +541,9 @@ export function App({deviceId}: Props) {
       }}/> : !signed&&!guestConnect ? publicView() : !signed ? <ScrollView>
       {control('Browse Bluefin',async()=>{setGuestConnect(false);setMode('');setPassword('');},false,true)}
       <Text style={{color:palette.text,fontSize:28}}>Connect your library</Text>
-      <Text style={{color:palette.muted,fontSize:20}}>Use a device connection code from a signed-in Bluefin app, or ask that app to approve this TV.</Text>
+      <Text style={{color:palette.muted,fontSize:20}}>Enter a one-use code from Bluefin Connect or ask another device to approve this TV.</Text>
       <TextInput accessibilityLabel="Bluefin library connection code" value={base} onChangeText={setBase} autoCapitalize="none" autoCorrect={false}
-        maxLength={3072} placeholder="MC1-…" selectionColor={palette.accent} placeholderTextColor={palette.muted}
+        maxLength={3072} placeholder="XXXX-XXXX" selectionColor={palette.accent} placeholderTextColor={palette.muted}
         style={{color:palette.text,backgroundColor:palette.panel,padding:16,borderWidth:1,borderColor:palette.line}}/>
       {control('Connect with code',connectServer,true)}
       {control('Ask another Bluefin app to approve',beginDevice)}
@@ -540,7 +564,7 @@ export function App({deviceId}: Props) {
       <View style={{flexDirection:'row',flexWrap:'wrap'}}>
         {control('Search',openSearch,false,true)}{control('Collections',openCollections,false,true)}
         {control('Free libraries & public Sports',async()=>{setPublicSection('Home');setUtility('public');},false,true)}
-        {control('Account',async()=>{browseController.current?.abort();++browseEpoch.current;setUtility('account');setSelected(null);setFilterPanel(null);},false,true)}
+        {control('Settings',async()=>{browseController.current?.abort();++browseEpoch.current;setUtility('account');setSelected(null);setFilterPanel(null);},false,true)}
       </View>
       {selected ? <View><Text style={{color:palette.text,fontSize:28}}>{selected.Name}</Text><Text style={{color:palette.text,fontSize:22}}>{selected.Overview}</Text>
         {['TvChannel','LiveTvChannel','Program','LiveTvProgram'].includes(selected.Type)?
@@ -555,7 +579,7 @@ export function App({deviceId}: Props) {
         {selected.Type==='Audio'&&control('Add to TV queue',async()=>{setQueue(previous=>previous.length<200?[...previous,selected]:previous);})}
         {control('Back',async()=>{setSelected(null);},false,true)}
       </View>:utility==='account'?<View>
-        <Text style={{color:palette.text,fontSize:28}}>Library account</Text>
+        <Text style={{color:palette.text,fontSize:28}}>Settings</Text>
         <Text style={{color:palette.muted}}>Signing out closes library access. Direct device links and their sharing permissions are managed separately in Connect.</Text>
         {control('Connected library device',async()=>setUtility('connectedDevice'))}
         {control('Load account queue',async()=>{const request=browseRequest(),result=await request.client.loadQueue();const songs:Item[]=[];
@@ -637,6 +661,9 @@ export function App({deviceId}: Props) {
       {publicKind.current!=='live'&&<Text accessibilityLabel="Playback elapsed time" style={{color:palette.muted,fontSize:20}}>{Math.floor(clock.position/60)}:{String(Math.floor(clock.position%60)).padStart(2,'0')} / {Math.floor(clock.duration/60)}:{String(Math.floor(clock.duration%60)).padStart(2,'0')}</Text>}
       <View style={{flexDirection:'row',flexWrap:'wrap'}}>
         {song&&control(sing?'Close Sing':'Sing',async()=>setSing(!sing))}
+        {song&&sing&&[undefined,0,25,50,75,100].map(level=>control(
+          (song.leadVocal===level?'✓ ':'')+(level===undefined?'Original':level===0?'Backing only':'Lead '+level+'%'),
+          ()=>changeVocal(level)))}
         {publicNow&&control('Previous chapter',()=>publicStep(-1))}
         {control('Play / pause',async()=>{const p=video.current;if(p){if(p.paused)await p.play();else p.pause();}})}
         {publicKind.current!=='live'&&<>{control('Back 10 seconds',()=>seek(-10))}{control('Forward 30 seconds',()=>seek(30))}</>}

@@ -7,7 +7,7 @@ import Combine
 #endif
 
 @MainActor final class OfflineLibraryTransportTests: XCTestCase {
-    func testMeshActivationReconnectsSameAccountWithoutChangingCacheIdentity() async {
+    func testMeshActivationReloadsRecordsWithoutTrustingTheHTTPSOrigin() async {
         let https = session()
         let mesh = session(mesh: true)
         let saved = record(state: "completed", bytes: 300)
@@ -22,12 +22,30 @@ import Combine
         library.disconnect() // Same-account activation clears the old observer.
         await library.connect(mesh, context: UUID())
 
-        XCTAssertEqual(OfflineLibrary.identity(https), OfflineLibrary.identity(mesh))
+        // A shared sign-in origin cannot identify which NAS owns an offline file.
+        XCTAssertNotEqual(OfflineLibrary.identity(https), OfflineLibrary.identity(mesh))
         XCTAssertEqual(routes, ["https", mesh.meshSessionId!])
         XCTAssertEqual(library.records.map(\.itemId), [saved.itemId])
         XCTAssertEqual(library.records.first?.localUrl, saved.localUrl)
         XCTAssertEqual(library.records.first?.state, "completed")
         XCTAssertNil(library.failure)
+    }
+
+    func testRenewedSessionKeepsOnlyTheSamePinnedLibraryAndUserCache() {
+        var first = session(mesh: true)
+        first.meshServerIdentity = String(repeating: "b", count: 64)
+        var renewed = first
+        renewed.meshSessionId = String(repeating: "c", count: 64)
+        XCTAssertEqual(OfflineLibrary.identity(first), OfflineLibrary.identity(renewed))
+        var other = renewed
+        other.meshServerIdentity = String(repeating: "d", count: 64)
+        XCTAssertNotEqual(OfflineLibrary.identity(first), OfflineLibrary.identity(other))
+        var otherUser = renewed
+        otherUser.userId = "other-user"
+        XCTAssertNotEqual(OfflineLibrary.identity(first), OfflineLibrary.identity(otherUser))
+        var unbound = renewed
+        unbound.meshServerIdentity = nil
+        XCTAssertNotEqual(OfflineLibrary.identity(first), OfflineLibrary.identity(unbound))
     }
 
     func testTransportChangeDiscardsLateHTTPSReadAndRejectsOldRefresh() async {

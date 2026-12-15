@@ -19,12 +19,33 @@ depends on the recording, the library and the playback device.
   or closing the player stops monitoring. You can sing without granting
   microphone access. Monitoring on Android and the web uses short, local
   audio buffers. Bluefin does not save or upload your voice.
-- In the native desktop player, follow timed lyrics, select a line to seek
-  or soften the center of a compatible stereo mix. This can affect instruments
-  as well as the lead vocal.
-- The smart TV web player, Vega and Roku can follow timed lyrics from a
-  connected library. They do not have the separate vocal or microphone
-  controls available on other devices.
+- On desktop, the smart TV web player, Vega and Roku, choose **Lead vocal**
+  for an eligible library song. On Roku this is beside **Sing** in Now Playing.
+  Choose **Backing only** or a level from 25% to 100%. **Original** restores
+  the original recording. These players also follow timed lyrics. On desktop
+  you can select a lyric to seek or reduce the center of a stereo mix,
+  which can affect instruments too.
+
+On Apple devices, Android and the web, a song with timed singing parts
+shows **Voice 1**, **Voice 2**, **Together** and **Backing** as assigned.
+Both singers' lines can light up at once. Ordinary lyrics without these
+assignments keep their original timing.
+
+Separate vocals require an authorized pair of stems for this recording.
+For single-stream players, the library needs a Bluefin version supporting
+vocal mixes and an FFmpeg encoder with libmp3lame. A change can take a few
+seconds. This mode supports up to 15 minutes of audio from the requested
+start. Smart TV web players that provide secure microphone and Web Audio
+access also offer **Hear my voice in headphones**. Disconnecting the input,
+pausing or leaving Sing ends monitoring.
+
+In the native Windows and Linux players, select headphones as the system
+output before choosing **Hear my voice in headphones**. Monitoring uses the
+default microphone and output. It stops on pause, loss of focus or leaving
+Sing. It requires the SDL2 audio runtime (on Windows, install the matching
+SDL2.dll beside Bluefin). The player does not detect a switch to speakers,
+so turn off monitoring before unplugging headphones. Roku and Vega do not
+yet have microphone monitoring.
 
 Bluefin does not invoke Apple Music Sing or extract audio from an external
 music service. An Apple Music subscription does not provide Bluefin with
@@ -45,6 +66,14 @@ are rejected. Every request reloads library visibility and current viewer policy
 through the existing auth/library services. A client-selected user or path never
 selects the source. Responses use Cache-Control: no-store. Missing/invalid imports
 return 404, changed revisions 409, policy failures 403, overload 503. Preparation is a separate, capability-gated operation.
+
+The existing TV playback lease accepts an optional integer `playback.leadVocal`
+from 0 to 100 for audio without track overrides. Omitting the field keeps
+the ordinary playback path. The library selects the media source, checks the
+current session and stem package, mixes matching PCM frames and encodes one
+128 kbps MP3 in memory. Playback uses the existing expiring media and release
+routes, with byte ranges and policy rechecks. Up to four mixes can be retained
+at once, each at most 16 MiB. The account and device lease limits still apply.
 
 The manifest contains itemId, revision, durationSeconds, processing=suppliedStems,
 accompaniment and leadVocal descriptors containing bytes/sha256, and the legacy required timeline. The optional `timingKind` marker supports explicit `none` with no timeline, or `word`/`syllable` with a validated timeline. Absent marker plus absent timeline remains invalid; see the [preparation contract](karaoke-preparation-contract.md#lyric-precision).

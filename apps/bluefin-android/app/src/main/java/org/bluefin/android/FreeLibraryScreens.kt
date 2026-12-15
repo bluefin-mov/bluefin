@@ -51,7 +51,7 @@ private fun openFreeLibraryLink(context: Context, url: String, failed: (String) 
     play: (FreeLibraryPlayback) -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(20.dp),
         contentPadding = PaddingValues(bottom = 24.dp)) {
-        if (title == "My library") item { Text(title, style = MaterialTheme.typography.headlineMedium) }
+        if (title == "Collections") item { Text(title, style = MaterialTheme.typography.headlineMedium) }
         item { FreeLibraryShelves(core, television, kinds, manage, play, spotlight = title == "Home") }
         item {
             BoxWithConstraints(Modifier.fillMaxWidth()) {

@@ -130,7 +130,9 @@ impl Session {
                     Some(seconds.into())
                 };
                 let lifetime_seconds = mesh_connect::connect_window_seconds(value.as_ref())
-                    .map_err(|_| "Choose a connection code duration between 30 seconds and 2 hours.")?;
+                    .map_err(
+                        |_| "Choose a connection code duration between 30 seconds and 2 hours.",
+                    )?;
                 Some(Command::Issue { lifetime_seconds })
             }
             "retire" if input.is_empty() => Some(Command::Retire),
@@ -413,7 +415,8 @@ fn peer_id(input: &str) -> Result<[u8; 32]> {
 fn public_view(state: &Snapshot, image: Option<&Image>, closing: bool) -> Value {
     let invitation = image.map(|image| {
         json!({
-            "code": image.code, "expires": image.expires, "png": image.png,
+            "code": image.code, "shortCode": state.short_code,
+            "expires": image.expires, "png": image.png,
             "appearance": if image.light { "light" } else { "dark" },
         })
     });
@@ -521,6 +524,25 @@ mod tests {
         ] {
             assert!(imported_wav(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn manual_code_is_visible_only_with_its_invitation() {
+        let state = Snapshot {
+            short_code: Some("ABCD-EFGH".into()),
+            ..Snapshot::default()
+        };
+        let image = Image {
+            code: "MC1-TEST".into(),
+            expires: 6000,
+            light: false,
+            png: String::new(),
+        };
+        assert_eq!(
+            public_view(&state, Some(&image), false)["invitation"]["shortCode"],
+            "ABCD-EFGH"
+        );
+        assert!(public_view(&state, None, false)["invitation"].is_null());
     }
 
     #[test]

@@ -1177,9 +1177,16 @@ test('the adaptive bar follows iOS landscape order and keeps More for portrait',
  const nav=findElement(t.root,e=>e.tagName==='NAV');
  assert.deepEqual(nav.children.filter(e=>e.tagName==='BUTTON').map(e=>e.textContent.trim()),
   ['Home','Sports','TV Shows','Movies','Live TV','Music','More']);
- assert.equal(findElement(nav,e=>e.id==='bluefin-navigation-library').textContent.trim(),'Library');
+ assert(!findElement(nav,e=>e.id==='bluefin-navigation-library'));
+ assert.equal(findElement(nav,e=>e.id==='bluefin-navigation-settings').textContent.trim(),'Settings');
  await findElement(nav,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='More').listeners.click();
  assert.equal(t.ui.state.sheet,'more');
+ const menu=findElement(t.root,e=>e.getAttribute('role')==='dialog');
+ assert.match(menu.textContent,/Collections/);
+ await findElement(menu,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='Settings').listeners.click();
+ const page=findElement(t.root,e=>e.getAttribute('role')==='dialog');
+ assert.equal(page.getAttribute('aria-label'),'Settings');
+ assert.match(page.textContent,/Watch together/);
  await findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='Done').listeners.click();
  await t.ui.navigate('Movies');
  assert(t.requests.some(r=>new URL(r.url).searchParams.get('IncludeItemTypes')==='Movie'));
@@ -2230,6 +2237,26 @@ test('rapid Sing seeks cannot restart an obsolete audio position after a delayed
  const old=t.ui.runSing(p,.2),latest=t.ui.runSing(p,.7);assert.equal(resumes.length,2);
  resumes[1]();await latest;resumes[0]();await old;
  assert.equal(context.sources.length,4);assert.equal(context.sources[2].started.position,.7);assert.equal(context.sources[3].started.position,.7);
+ await t.ui.signOut();
+});
+test('overlapping duet voices light separately on the same clock and clear after their last cue',async()=>{
+ const t=singFixture();
+ Object.assign(t.manifest,{timingKind:'word',timeline:{offsetSeconds:.05,lines:[
+  {id:'one',voice:'lead',tokens:[{text:'Hello',start:0,end:.8}]},
+  {id:'two',voice:'partner',tokens:[{text:'Hey',start:.2,end:.5}]}
+ ]}});
+ const p=await playSingFixture(t);
+ await t.ui.prepareSing(p);await t.ui.activateSing(p);
+ const ctx=t.contexts[0],at=seconds=>{ctx.currentTime=p.sing.startedAt+seconds;t.ui.render();};
+ at(.35);
+ const lead=lyricLine(t.root,0),partner=lyricLine(t.root,1);
+ assert.equal(lead.dataset.voice,'lead');assert.equal(partner.dataset.voice,'partner');
+ assert.match(partner.getAttribute('aria-label'),/Voice 2/);
+ for(const line of [lead,partner])assert.equal(line.getAttribute('data-singing'),'true');
+ assert.equal(cueWords(lead)[0].style.getPropertyValue('--word-progress'),'37.5%');
+ at(.65);assert.equal(lyricLine(t.root,0).getAttribute('aria-current'),'true');
+ assert.equal(lyricLine(t.root,1).getAttribute('data-singing'),null);
+ at(.9);assert.equal(lyricLine(t.root,0).getAttribute('data-singing'),null);
  await t.ui.signOut();
 });
 test('Sing PCM and real token timing reject incompatible data and preserve exact token text',()=>{
@@ -4242,7 +4269,7 @@ test('explicit library account controls restore their fin QR after a one-use acc
   assert.equal(t.ui.state.sheet,'devices');assert.equal(invitations.size,0);
   assert(findElement(t.root,e=>e.id==='bluefin-device-fin'));
   findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent==='Done').listeners.click();
-  await findElement(t.root,e=>e.tagName==='BUTTON'&&e.getAttribute('aria-label')==='Account and settings').listeners.click();
+  await findElement(t.root,e=>e.tagName==='BUTTON'&&e.getAttribute('aria-label')==='Settings').listeners.click();
   assert.equal(t.ui.state.sheet,'account');
   const connections=findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='Connections');
   assert(connections,'account settings exposes the separate library connections control');await connections.listeners.click();
