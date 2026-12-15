@@ -29,6 +29,13 @@ use serde::Deserialize;
 
 use crate::xbmc::xml_reader::XmlCursor;
 
+mod page_count;
+
+pub use page_count::{
+    DEFAULT_ARCHIVE_MAX_ENTRIES, NOMINAL_BOOK_RUN_TIME_TICKS, book_run_time_ticks,
+    has_countable_pages,
+};
+
 /// The comic-archive extensions Jellyfin recognizes
 /// (`ComicImageProvider._comicBookExtensions`).
 pub const COMIC_EXTENSIONS: [&str; 4] = ["cb7", "cbr", "cbt", "cbz"];
@@ -38,6 +45,11 @@ pub const COMIC_EXTENSIONS: [&str; 4] = ["cb7", "cbr", "cbt", "cbz"];
 /// A cover page or an OPF document is kilobytes; the cap is what stops a
 /// malicious `.cbz`/`.epub` from turning a scan into an OOM abort.
 const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
+/// How long one run of the archive tool that reads a RAR comic may take
+/// (`7z i`, listing the entries, or writing out the cover) before it is
+/// killed.
+const ARCHIVE_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// A tar block, the size of a tar header and of the head [`read_comic_cover`]
 /// sniffs the archive format from.
@@ -143,8 +155,17 @@ pub fn read_book_metadata_with_readers(path: &str, readers: &[&str]) -> Option<B
     readers.iter().find_map(|reader| match *reader {
         fetcher_names::COMIC => read_comic_metadata(path),
         fetcher_names::EPUB if extension_of(path) == "epub" => read_epub_metadata(path),
-        fetcher_names::OPF => read_sidecar(path, &["opf"], &["content.opf", "metadata.opf"])
-            .and_then(|xml| parse_opf(&xml)),
+        fetcher_names::OPF => read_sidecar(
+            path,
+            &["opf"],
+            &["content.opf", "metadata.opf"],
+            fetcher_names::OPF,
+            LineEnds::AsWritten,
+        )
+        .and_then(|(opf, cursor)| {
+            // The span gives `calibre_int`'s Debug line its file (see there).
+            tracing::debug_span!("opf", path = %opf.display()).in_scope(|| opf_metadata(cursor))
+        }),
         _ => None,
     })
 }
@@ -200,53 +221,256 @@ pub fn book_change_mtime(path: &str, readers: &[&str]) -> Option<std::time::Syst
 
 /// ComicProvider's internal readers have a fixed registration order. The
 /// external ComicInfo reader is applicable to any Book, including EPUB/PDF.
+///
+/// `ComicBookInfoProvider` and `InternalComicInfoProvider` both open a `.cbz`
+/// as a ZIP and log an Error when it does not open. It is opened once here,
+/// so a damaged one is one `warn!` (LOGGING.md: a per-file failure that the
+/// scan handles), not two errors.
 fn read_comic_metadata(path: &str) -> Option<BookMetadata> {
-    let zip_comic = extension_of(path) == "cbz";
-    if zip_comic
-        && let Some(comment) = read_archive_comment(path)
-        && let Some(book) = parse_comic_book_info(&comment)
-    {
-        return Some(book);
-    }
-    if let Some(xml) = read_sidecar(path, &["xml"], &["ComicInfo.xml"])
-        && let Some(book) = parse_comic_info(&xml)
-    {
-        return Some(book);
-    }
-    if zip_comic {
-        read_archive_entry_text(path, "comicinfo.xml").and_then(|xml| parse_comic_info(&xml))
+    use crate::library_options::fetcher_names::COMIC;
+    let mut archive = None;
+    if extension_of(path) == "cbz" {
+        match open_zip(path) {
+            Ok(zip) => archive = Some(zip),
+            // A 7z, RAR or tar named `.cbz` is a comic that works: the cover
+            // extractor opens it by its content. Only ZIP carries embedded
+            // metadata, so that is no failure.
+            Err(err) => match open_comic(path).map(|(_, format)| format) {
+                Some(format) if format != ArchiveFormat::Zip => tracing::debug!(
+                    provider = COMIC,
+                    path,
+                    ?format,
+                    "the comic archive is not a ZIP: no embedded metadata to read"
+                ),
+                _ => tracing::warn!(
+                    provider = COMIC,
+                    path,
+                    %err,
+                    "the comic archive could not be read; its embedded metadata is skipped"
+                ),
+            },
+        }
     } else {
-        None
+        tracing::debug!(
+            provider = COMIC,
+            path,
+            "not a .cbz: no archive comment or bundled ComicInfo.xml to read"
+        );
+    }
+    if let Some(zip) = &archive
+        && let Some(book) = read_comic_book_info(path, zip)
+    {
+        return Some(book);
+    }
+    // `ExternalComicInfoProvider` logs its Debug line for a sidecar that did
+    // not load too, after `read_sidecar`'s warning.
+    if let Some((_, cursor)) = read_sidecar(
+        path,
+        &["xml"],
+        &["ComicInfo.xml"],
+        COMIC,
+        LineEnds::Normalized,
+    ) {
+        if let Some(book) = comic_info_metadata(cursor) {
+            return Some(book);
+        }
+    } else {
+        tracing::debug!(provider = COMIC, path, "no external ComicInfo metadata");
+    }
+    read_internal_comic_info(path, archive.as_mut()?)
+}
+
+/// `ComicBookInfoProvider.ReadMetadata`: the archive comment as ComicBookInfo
+/// JSON. The comment is free text that any packer may fill, so a comment that
+/// holds no ComicBookInfo is logged at `debug!` only, as upstream does. A JSON
+/// `null` is one of those too: upstream logs it as an Error (its
+/// deserializer returns `null` instead of throwing), but nothing is broken,
+/// so it stays at `debug!` with the other non-ComicBookInfo comments.
+fn read_comic_book_info(path: &str, archive: &ZipBook) -> Option<BookMetadata> {
+    use crate::library_options::fetcher_names::COMIC;
+    let parsed = match std::str::from_utf8(archive.comment()).map(str::trim) {
+        Ok("") => {
+            tracing::debug!(
+                provider = COMIC,
+                path,
+                "no ComicBookInfo in the archive comment"
+            );
+            return None;
+        }
+        Ok(comment) => {
+            serde_json::from_str::<ComicBookInfoFormat>(comment).map_err(|e| e.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    };
+    match parsed {
+        Ok(format) => {
+            // Upstream returns no metadata here without a line; one Debug line
+            // tells this case from the ones above.
+            let book = comic_book_info_metadata(format);
+            if book.is_none() {
+                tracing::debug!(
+                    provider = COMIC,
+                    path,
+                    "the archive comment's ComicBookInfo holds no metadata"
+                );
+            }
+            book
+        }
+        Err(err) => {
+            tracing::debug!(
+                provider = COMIC,
+                path,
+                %err,
+                "the archive comment is not ComicBookInfo metadata"
+            );
+            None
+        }
+    }
+}
+
+/// `InternalComicInfoProvider.ReadMetadata`: the `ComicInfo.xml` bundled in
+/// the archive. Upstream's Error for one that does not load is a `warn!`
+/// here, for the reason [`read_comic_metadata`] gives.
+fn read_internal_comic_info(path: &str, archive: &mut ZipBook) -> Option<BookMetadata> {
+    use crate::library_options::fetcher_names::COMIC;
+    match zip_xml_entry(archive, "comicinfo.xml", LineEnds::Normalized) {
+        None => {
+            tracing::debug!(
+                provider = COMIC,
+                path,
+                "no ComicInfo.xml in the comic archive"
+            );
+            None
+        }
+        Some(Err(reason)) => {
+            tracing::warn!(
+                provider = COMIC,
+                path,
+                err = reason,
+                "the comic archive's ComicInfo.xml could not be loaded"
+            );
+            None
+        }
+        Some(Ok(cursor)) => comic_info_metadata(cursor),
     }
 }
 
 /// Reads the first sidecar that exists beside `path`: one named after the
 /// file's own stem with each of `stem_extensions`, then each of `fixed_names`
-/// in the file's directory.
-fn read_sidecar(path: &str, stem_extensions: &[&str], fixed_names: &[&str]) -> Option<String> {
+/// in the file's directory. Returns it with its path, as an XML document
+/// read with `line_ends`.
+///
+/// A candidate file that exists but cannot be read is skipped for the next one;
+/// a document that does not load ends the search. Both are logged as
+/// `warn!` under `provider`, as `ExternalComicInfoProvider` logs a Warning
+/// (and `MetadataService` an Error for `OpfProvider`'s). A fixed-name sidecar
+/// is shared by every book in its directory, so a broken one is one line per
+/// book that reads it (the `book` field tells them apart), as upstream logs
+/// it per item.
+fn read_sidecar(
+    path: &str,
+    stem_extensions: &[&str],
+    fixed_names: &[&str],
+    provider: &str,
+    line_ends: LineEnds,
+) -> Option<(std::path::PathBuf, XmlCursor)> {
     let file = Path::new(path);
     let dir = file.parent()?;
-    let bytes = stem_extensions
+    let (sidecar, bytes) = stem_extensions
         .iter()
         .map(|extension| file.with_extension(extension))
         .chain(fixed_names.iter().map(|name| dir.join(name)))
-        .find_map(|candidate| std::fs::read(candidate).ok())?;
-    decode_xml(&bytes)
+        .find_map(|candidate| match std::fs::read(&candidate) {
+            Ok(bytes) => Some((candidate, bytes)),
+            // `FileInfo.Exists` is false for a directory too.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+                ) =>
+            {
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    provider,
+                    path = %candidate.display(),
+                    book = path,
+                    %err,
+                    "the metadata file could not be read"
+                );
+                None
+            }
+        })?;
+    match xml_document(&bytes, line_ends) {
+        Ok(cursor) => Some((sidecar, cursor)),
+        Err(reason) => {
+            tracing::warn!(
+                provider,
+                path = %sidecar.display(),
+                book = path,
+                err = reason,
+                "the metadata file could not be loaded"
+            );
+            None
+        }
+    }
+}
+
+/// What the .NET reader that loads a book's XML document does with its line
+/// ends (measured on Jellyfin 12.4, gl-2029).
+#[derive(Clone, Copy)]
+enum LineEnds {
+    /// `XmlReader.Create`, which `XDocument.Load` reads through: CR LF and a
+    /// lone CR in the document are one line feed (XML 1.0, section 2.11). A
+    /// character reference (`&#13;`) is not a line end and stays.
+    Normalized,
+    /// `XmlDocument.Load`, whose `XmlTextReader` has `Normalization` off: the
+    /// text is as the document holds it, and so is an attribute value.
+    AsWritten,
+}
+
+/// An XML file's bytes as a document, decoded as [`decode_xml`] does and read
+/// with `line_ends`: the reason it does not load otherwise, as
+/// `XDocument.Load` would throw.
+///
+/// An empty or blank file (an interrupted write) fails as "Root element is
+/// missing" does. Beyond that, "does not load" is what the tokenizer refuses:
+/// it accepts a document that is not well-formed (an end tag with another
+/// name, a root never closed, a file cut off in its text), which
+/// `XDocument.Load` and `XmlDocument.Load` refuse, so such a file is read for
+/// what it holds. That is an open difference: owner decision pending, tracked
+/// in gl-2032.
+fn xml_document(bytes: &[u8], line_ends: LineEnds) -> Result<XmlCursor, &'static str> {
+    let xml = decode_xml(bytes).ok_or("the bytes do not decode in the document's encoding")?;
+    if xml.trim().is_empty() {
+        return Err("the document is empty");
+    }
+    match line_ends {
+        LineEnds::Normalized => XmlCursor::new(&xml),
+        LineEnds::AsWritten => XmlCursor::as_written(&xml),
+    }
+    .map_err(|_| "the document is not well-formed XML")
 }
 
 /// Decodes an XML document as `XmlReader`/`XmlDocument.Load` do
 /// (`XmlTextReaderImpl.DetectEncoding`): a UTF-32 or UTF-16 byte-order mark,
 /// or a leading `<` in one of those encodings, picks the encoding; then a
 /// UTF-8 BOM; otherwise the `<?xml … encoding="…"?>` declaration does, and
-/// without one it is UTF-8. Bytes invalid in that encoding, or an unknown
-/// declared encoding, fail the read as `XmlException` does.
+/// without one it is UTF-8. Bytes invalid in UTF-8, UTF-16 or UTF-32, or an
+/// unknown declared encoding, fail the read as `XmlException` does: for those
+/// `XmlReader` takes a decoder that throws (`UTF8BomThrowing`), or checks the
+/// characters itself. A declared legacy encoding never fails it: `XmlReader`
+/// takes `Encoding.GetEncoding`'s decoder, which replaces what it cannot
+/// decode, and so does [`ferrofin_util::code_page::Decoder`], with what the
+/// .NET code page of that name writes (gl-2011, measured on Jellyfin 12.4).
 ///
 /// `encoding_rs` follows WHATWG labels, so a declared `ISO-8859-1` decodes as
-/// windows-1252; the two differ only in 0x80–0x9F (C1 controls upstream,
-/// punctuation here). The unusual-octet UCS-4 orders (2143, 3412) are not
-/// recognised and read as UTF-8.
+/// windows-1252 (C1 controls upstream in 0x80–0x9F, punctuation here) and
+/// `us-ascii` too (`?` upstream for a high byte). The unusual-octet UCS-4
+/// orders (2143, 3412) are not recognised and read as UTF-8.
 fn decode_xml(bytes: &[u8]) -> Option<String> {
-    use encoding_rs::{UTF_8, UTF_16BE, UTF_16LE};
+    use encoding_rs::{REPLACEMENT, UTF_8, UTF_16BE, UTF_16LE};
     // UTF-32LE's BOM and leading `<` start like UTF-16LE's, so they come first.
     let (encoding, body) = match bytes {
         [0xFF, 0xFE, 0x00, 0x00, rest @ ..] => return decode_utf32(rest, u32::from_le_bytes),
@@ -263,9 +487,14 @@ fn decode_xml(bytes: &[u8]) -> Option<String> {
             None => (UTF_8, bytes),
         },
     };
-    encoding
-        .decode_without_bom_handling_and_without_replacement(body)
-        .map(std::borrow::Cow::into_owned)
+    if [UTF_8, UTF_16LE, UTF_16BE, REPLACEMENT].contains(&encoding) {
+        return encoding
+            .decode_without_bom_handling_and_without_replacement(body)
+            .map(std::borrow::Cow::into_owned);
+    }
+    let mut text = String::new();
+    ferrofin_util::code_page::Decoder::declared(encoding).decode(body, true, &mut text);
+    Some(text)
 }
 
 /// Strict UTF-32 in `unit`'s byte order (`encoding_rs` has none): an invalid
@@ -302,17 +531,63 @@ fn declared_xml_encoding(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// An EPUB's metadata: the OPF the container points at.
+///
+/// Upstream's `EpubProvider` lets a damaged archive, container or OPF throw,
+/// and `MetadataService` logs it as an Error; it is a `warn!` here, for the
+/// reason [`read_comic_metadata`] gives. A missing container or OPF entry is
+/// no failure upstream either.
 fn read_epub_metadata(path: &str) -> Option<BookMetadata> {
-    let opf_path = read_epub_content_path(path)?;
-    let xml = read_archive_entry_text(path, &opf_path.to_lowercase())?;
-    parse_opf(&xml)
+    use crate::library_options::fetcher_names::EPUB;
+    let mut archive = match open_zip(path) {
+        Ok(archive) => archive,
+        Err(err) => {
+            tracing::warn!(provider = EPUB, path, %err, "the EPUB's archive could not be loaded");
+            return None;
+        }
+    };
+    // `EpubUtils.ReadContentFilePath` loads the container with `XDocument.Load`,
+    // `EpubProvider` the OPF with `XmlDocument.Load`.
+    let container = match zip_xml_entry(&mut archive, EPUB_CONTAINER, LineEnds::Normalized)? {
+        Ok(container) => container,
+        Err(err) => {
+            tracing::warn!(
+                provider = EPUB,
+                path,
+                err,
+                "the EPUB's container could not be loaded"
+            );
+            return None;
+        }
+    };
+    let opf_path = rootfile_path(container)?;
+    let opf = match zip_xml_entry(&mut archive, &opf_path.to_lowercase(), LineEnds::AsWritten)? {
+        Ok(opf) => opf,
+        Err(err) => {
+            tracing::warn!(
+                provider = EPUB,
+                path,
+                err,
+                "the EPUB's OPF could not be loaded"
+            );
+            return None;
+        }
+    };
+    // The span gives `calibre_int`'s Debug line its file (see there).
+    tracing::debug_span!("opf", path).in_scope(|| opf_metadata(opf))
 }
+
+/// Where an EPUB keeps its container document, lowercase.
+const EPUB_CONTAINER: &str = "meta-inf/container.xml";
 
 /// The OPF path an EPUB's `META-INF/container.xml` declares — port of
 /// `EpubUtils.ReadContentFilePath`.
 fn read_epub_content_path(path: &str) -> Option<String> {
-    let container = read_archive_entry_text(path, "meta-inf/container.xml")?;
-    let mut cursor = XmlCursor::new(&container).ok()?;
+    let container = read_archive_entry_text(path, EPUB_CONTAINER)?;
+    rootfile_path(XmlCursor::new(&container).ok()?)
+}
+
+/// The first `<rootfile full-path>` of a loaded container document.
+fn rootfile_path(mut cursor: XmlCursor) -> Option<String> {
     while !cursor.eof() {
         if cursor.is_element()
             && cursor.name().eq_ignore_ascii_case("rootfile")
@@ -332,13 +607,15 @@ fn read_epub_content_path(path: &str) -> Option<String> {
 /// `ComicInfoReader.ReadComicBookMetadata` + `ReadPeopleMetadata`.
 #[must_use]
 pub fn parse_comic_info(xml: &str) -> Option<BookMetadata> {
+    comic_info_metadata(XmlCursor::new(xml).ok()?)
+}
+
+/// [`parse_comic_info`] over a document already loaded.
+fn comic_info_metadata(mut cursor: XmlCursor) -> Option<BookMetadata> {
     let mut book = BookMetadata::default();
     let mut is_manga = false;
     let mut alternate_series = None;
     let (mut year, mut month, mut day) = (None, None, None);
-    let Ok(mut cursor) = XmlCursor::new(xml) else {
-        return None;
-    };
     // Step into the root element, as the NFO parsers do: reading the root's own
     // content would swallow the whole document in one go.
     cursor.move_to_content();
@@ -391,7 +668,11 @@ pub fn parse_comic_info(xml: &str) -> Option<BookMetadata> {
 /// `ComicBookInfoProvider.ReadComicBookMetadata`.
 #[must_use]
 pub fn parse_comic_book_info(json: &str) -> Option<BookMetadata> {
-    let format: ComicBookInfoFormat = serde_json::from_str(json).ok()?;
+    comic_book_info_metadata(serde_json::from_str(json).ok()?)
+}
+
+/// [`parse_comic_book_info`] over a document already deserialized.
+fn comic_book_info_metadata(format: ComicBookInfoFormat) -> Option<BookMetadata> {
     let comic = format.metadata?;
     let mut book = BookMetadata {
         name: non_empty(comic.title),
@@ -435,6 +716,11 @@ pub fn parse_comic_book_info(json: &str) -> Option<BookMetadata> {
 /// Jellyfin looks for (`calibre:series`/`series_index`/`rating`).
 #[must_use]
 pub fn parse_opf(xml: &str) -> Option<BookMetadata> {
+    opf_metadata(XmlCursor::as_written(xml).ok()?)
+}
+
+/// [`parse_opf`] over a document already loaded.
+fn opf_metadata(mut cursor: XmlCursor) -> Option<BookMetadata> {
     let mut book = BookMetadata::default();
     // EPUB 3 refines the title through sibling `<meta property=…>` elements
     // that point back at a `<dc:title id=…>`. They can appear either side of
@@ -443,9 +729,6 @@ pub fn parse_opf(xml: &str) -> Option<BookMetadata> {
     let mut refinements: Vec<(String, String, String)> = Vec::new();
     let mut calibre_title_sort: Option<String> = None;
     let mut first_seen = HashSet::new();
-    let Ok(mut cursor) = XmlCursor::new(xml) else {
-        return None;
-    };
     cursor.move_to_content();
     cursor.read();
     while !cursor.eof() {
@@ -579,8 +862,10 @@ fn read_opf_meta(
     match meta_name.as_str() {
         _ if !first => {}
         "calibre:series" => book.series_name = non_empty(Some(content)),
-        "calibre:series_index" => book.index_number = calibre_int(&content),
-        "calibre:rating" => book.community_rating = calibre_int(&content).map(f64::from),
+        "calibre:series_index" => book.index_number = calibre_int(&meta_name, &content),
+        "calibre:rating" => {
+            book.community_rating = calibre_int(&meta_name, &content).map(f64::from);
+        }
         // OPF 2.0's sort title.
         "calibre:title_sort" => *calibre_title_sort = non_empty(Some(content)),
         _ => {}
@@ -619,8 +904,19 @@ fn title_with_id(titles: &[(Option<String>, String)], id: &str) -> Option<String
 /// `Convert.ToInt32(Convert.ToDouble(value))`, which rounds half to even
 /// (Calibre writes floats, `1.0`). `None` when it does not parse or does not
 /// fit, where C# throws and the field stays unset.
-fn calibre_int(content: &str) -> Option<i32> {
-    content
+///
+/// C# logs the throw as an Error. Here it is a `debug!`: unlike a file that
+/// does not load (a `warn!` in this module), the document read and the book
+/// keeps its other fields, and a malformed value inside a metadata document
+/// that loaded is logged at `debug!` elsewhere too (a malformed MusicBrainz id)
+/// or not at all (a ComicInfo `<Number>` that does not parse, upstream too).
+///
+/// The line names its file through the `opf` span its callers open around
+/// [`opf_metadata`], a deliberate exception to "no span on pure functions"
+/// (LOGGING.md, rule 3): the parser has no path to pass, and the span is at
+/// `debug` level, so it costs nothing at the default level.
+fn calibre_int(meta: &str, content: &str) -> Option<i32> {
+    let value = content
         .trim()
         .parse::<f64>()
         .ok()
@@ -630,7 +926,16 @@ fn calibre_int(content: &str) -> Option<i32> {
             #[allow(clippy::cast_possible_truncation)]
             let rounded = v as i32;
             rounded
-        })
+        });
+    // C# converts only a non-empty attribute (`IsNullOrEmpty`).
+    if value.is_none() && !content.is_empty() {
+        tracing::debug!(
+            meta,
+            content = ?content,
+            "the Calibre number does not convert to Int32; the field stays unset"
+        );
+    }
+    value
 }
 
 /// The `ProviderIds` key an OPF `opf:scheme` maps to, or `None` for a scheme
@@ -780,16 +1085,31 @@ pub fn read_book_cover(path: &str) -> Option<(String, Vec<u8>)> {
 }
 
 /// A comic archive's cover (`ComicImageProvider`): an entry named
-/// `cover.<ext>`, else its first page in key order ([`pick_cover`]). The
-/// archive is opened as what its content is — ZIP, 7z or tar — whatever its
-/// comic extension says. `None` for anything else, a RAR archive included,
-/// or an archive with no image.
+/// `cover.<ext>`, else its first page in key order (`pick_cover`). The
+/// archive is opened as what its content is — ZIP, 7z, tar or RAR — whatever
+/// its comic extension says; RAR through an external tool (`RarReader`).
+/// `None` for anything else, a RAR archive with no tool to read it, or an
+/// archive with no image.
 #[must_use]
 pub fn read_comic_cover(path: &str) -> Option<(String, Vec<u8>)> {
-    use std::io::{Read as _, Seek as _};
     if !COMIC_EXTENSIONS.contains(&extension_of(path).as_str()) {
         return None;
     }
+    let (file, format) = open_comic(path)?;
+    match format {
+        ArchiveFormat::Zip => zip_cover(file),
+        ArchiveFormat::SevenZip => seven_zip_cover(file),
+        ArchiveFormat::Tar => tar_cover(file),
+        ArchiveFormat::Rar => rar_cover(RarReader::get()?, path),
+    }
+}
+
+/// The archive at `path`, opened at its start, and the format its first bytes
+/// show (SharpCompress's `ArchiveFactory` reads the format from the content,
+/// whatever the extension says). `None` for a file that is no archive known
+/// here.
+fn open_comic(path: &str) -> Option<(std::fs::File, ArchiveFormat)> {
+    use std::io::{Read as _, Seek as _};
     let mut file = std::fs::File::open(path).ok()?;
     let mut head = Vec::with_capacity(TAR_BLOCK_BYTES);
     (&mut file)
@@ -797,23 +1117,7 @@ pub fn read_comic_cover(path: &str) -> Option<(String, Vec<u8>)> {
         .read_to_end(&mut head)
         .ok()?;
     file.rewind().ok()?;
-    match archive_format(&head)? {
-        ArchiveFormat::Zip => zip_cover(file),
-        ArchiveFormat::SevenZip => seven_zip_cover(file),
-        ArchiveFormat::Tar => tar_cover(file),
-        // TODO(parity, open work item — NOT an accepted divergence; gl-747):
-        // SharpCompress reads RAR4 and RAR5, and no pure-Rust reader does;
-        // which reader Ferrofin takes is the owner's decision. Un-defer path:
-        // the chosen reader lists the entries for `pick_cover` and reads the
-        // chosen one through `read_stream_capped`, with a RAR fixture test.
-        ArchiveFormat::Rar => {
-            tracing::debug!(
-                path,
-                "cover not read: RAR comic archives are not supported yet"
-            );
-            None
-        }
-    }
+    Some((file, archive_format(&head)?))
 }
 
 /// What a comic archive really is, read from its first bytes as
@@ -937,6 +1241,199 @@ fn tar_cover(mut file: std::fs::File) -> Option<(String, Vec<u8>)> {
     Some((cover, bytes))
 }
 
+/// The cover of a RAR comic ([`pick_cover`]): one run of the tool lists the
+/// entries, a second writes the chosen one to its stdout.
+fn rar_cover(reader: &RarReader, path: &str) -> Option<(String, Vec<u8>)> {
+    let program = reader.program();
+    let listing = run_archive_tool(program, &reader.list_args(path), path)?;
+    let cover = pick_cover(&reader.entries(&String::from_utf8_lossy(&listing)))?;
+    let bytes = run_archive_tool(program, &reader.extract_args(path, &cover), &cover)?;
+    // A name the tool did not match is written as nothing, and 7z exits 0.
+    Some((cover, bytes)).filter(|(_, bytes)| !bytes.is_empty())
+}
+
+/// The external program RAR comics are read with. `ComicImageProvider` reads
+/// RAR4 and RAR5 through SharpCompress; no pure-Rust reader does, and the
+/// `unrar` bindings' licence is not compatible with GPL-3.0-only, so Ferrofin
+/// runs a tool found on `$PATH`, as it finds ffmpeg, and links nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RarReader {
+    /// 7-Zip's `7z`.
+    SevenZip(std::path::PathBuf),
+    /// libarchive's `bsdtar`.
+    Bsdtar(std::path::PathBuf),
+}
+
+impl RarReader {
+    /// The tool on `$PATH`, looked for once, on the first RAR comic.
+    fn get() -> Option<&'static Self> {
+        static READER: std::sync::OnceLock<Option<RarReader>> = std::sync::OnceLock::new();
+        READER
+            .get_or_init(|| Self::find(std::env::var_os("PATH").as_deref()))
+            .as_ref()
+    }
+
+    /// `7z` when it decodes RAR, else `bsdtar`, else a `7z` that reads only
+    /// uncompressed entries. Logs once when no tool decodes RAR.
+    fn find(path_var: Option<&std::ffi::OsStr>) -> Option<Self> {
+        use ferrofin_util::program_path::which_in;
+        let seven_zip = which_in("7z", path_var);
+        if seven_zip.as_deref().is_some_and(seven_zip_decodes_rar) {
+            return seven_zip.map(Self::SevenZip);
+        }
+        if let Some(bsdtar) = which_in("bsdtar", path_var) {
+            return Some(Self::Bsdtar(bsdtar));
+        }
+        if seven_zip.is_some() {
+            tracing::warn!(
+                "7z lists no RAR decoder (Debian and Ubuntu ship it as 7zip-rar or p7zip-rar) \
+                 and bsdtar is not on PATH: compressed RAR comics get no cover"
+            );
+        } else {
+            tracing::warn!("neither 7z nor bsdtar is on PATH: RAR comics get no cover");
+        }
+        seven_zip.map(Self::SevenZip)
+    }
+
+    fn program(&self) -> &Path {
+        match self {
+            Self::SevenZip(program) | Self::Bsdtar(program) => program,
+        }
+    }
+
+    /// The arguments that list `archive`'s entries; 7z with wildcards off
+    /// (`-spd`), or `What?.cbr` would list its siblings too.
+    fn list_args(&self, archive: &str) -> Vec<String> {
+        let args: &[&str] = match self {
+            Self::SevenZip(_) => &["l", "-slt", "-spd", "--", archive],
+            Self::Bsdtar(_) => &["-t", "-f", archive],
+        };
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// The entry names in the tool's listing: `7z l -slt` gives a `Path = `
+    /// line per entry, after the archive's own block and a `----------` line;
+    /// bsdtar a name per line.
+    fn entries(&self, listing: &str) -> Vec<String> {
+        match self {
+            Self::SevenZip(_) => listing
+                .lines()
+                .skip_while(|line| *line != "----------")
+                .filter_map(|line| line.strip_prefix("Path = "))
+                .map(str::to_owned)
+                .collect(),
+            Self::Bsdtar(_) => listing.lines().map(str::to_owned).collect(),
+        }
+    }
+
+    /// The arguments that write the entry named exactly `entry` to stdout:
+    /// 7z with wildcards off (`-spd`), bsdtar (which matches shell patterns)
+    /// with the pattern characters escaped, stopping at the first match.
+    fn extract_args(&self, archive: &str, entry: &str) -> Vec<String> {
+        let mut pattern = String::with_capacity(entry.len());
+        for c in entry.chars() {
+            if matches!(c, '*' | '?' | '[' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        let args: &[&str] = match self {
+            Self::SevenZip(_) => &["x", "-so", "-spd", "-bd", "-y", "--", archive, entry],
+            Self::Bsdtar(_) => &["-x", "-q", "-O", "-f", archive, "--", &pattern],
+        };
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+}
+
+/// Whether `7z i` lists the RAR5 decoder. Debian and Ubuntu leave the RAR
+/// decoders out of their 7-Zip and ship them in a non-free plugin; without
+/// it 7z lists a RAR archive but extracts only its uncompressed entries.
+fn seven_zip_decodes_rar(program: &Path) -> bool {
+    run_archive_tool(program, &["i".to_owned()], "7z i")
+        .is_some_and(|info| lists_rar_decoder(&String::from_utf8_lossy(&info)))
+}
+
+/// Whether `7z i`'s output has the RAR5 codec line (` 1   D     40305 Rar5`),
+/// which ends in the codec's name; the RAR5 format's line ends in its
+/// signature bytes.
+fn lists_rar_decoder(info: &str) -> bool {
+    info.lines()
+        .any(|line| line.split_whitespace().last() == Some("Rar5"))
+}
+
+/// What an archive tool writes to stdout, when it exits successfully within
+/// [`ARCHIVE_TOOL_TIMEOUT`]: at most [`MAX_ARCHIVE_ENTRY_BYTES`]
+/// ([`read_stream_capped`]), past which, or past the timeout, the tool is
+/// killed. `what` names the output in log lines. The tool runs with no shell
+/// and a UTF-8 locale, so entry names are listed and matched as they are
+/// stored.
+fn run_archive_tool(program: &Path, args: &[String], what: &str) -> Option<Vec<u8>> {
+    run_archive_tool_within(
+        program,
+        args,
+        what,
+        ARCHIVE_TOOL_TIMEOUT,
+        MAX_ARCHIVE_ENTRY_BYTES,
+    )
+}
+
+/// [`run_archive_tool`] with an explicit timeout and cap, so both can be
+/// exercised without a minute's wait or 128 MiB of output.
+fn run_archive_tool_within(
+    program: &Path,
+    args: &[String],
+    what: &str,
+    timeout: std::time::Duration,
+    cap: u64,
+) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .inspect_err(|err| {
+            tracing::debug!(%err, program = %program.display(), "archive tool did not start");
+        })
+        .ok()?;
+    let stdout = child.stdout.take();
+    let name = what.to_owned();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // A thread that cannot start drops the sender, and the tool is killed below.
+    if let Err(err) = std::thread::Builder::new().spawn(move || {
+        let output = stdout.and_then(|stdout| read_stream_capped(&name, 0, stdout, cap));
+        // The receiver is gone after a timeout: there is no one left to tell.
+        let _ = sender.send(output);
+    }) {
+        tracing::debug!(%err, "archive tool output reader did not start");
+    }
+    let output = match receiver.recv_timeout(timeout) {
+        Ok(output) => output,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!(program = %program.display(), ?args, "archive tool timed out; killed");
+            None
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+    };
+    if output.is_none() {
+        // Ignored: a tool that has already exited cannot be killed, and is reaped below.
+        let _ = child.kill();
+    }
+    // With its stdout read to the end the tool is exiting; its status says
+    // whether what it wrote is whole.
+    let status = child
+        .wait()
+        .inspect_err(|err| tracing::debug!(%err, "archive tool could not be waited for"))
+        .ok()?;
+    if !status.success() {
+        tracing::debug!(program = %program.display(), ?args, %status, "archive tool failed");
+        return None;
+    }
+    output
+}
+
 /// `ComicImageProvider.FindCoverEntryInArchiveAsync`: the entry named exactly
 /// `cover.<ext>`, trying the cover extensions in their order; else the first
 /// image entry in the order LINQ's `OrderBy(x => x.Key)` gives
@@ -997,8 +1494,7 @@ pub fn read_epub_cover(path: &str) -> Option<(String, Vec<u8>)> {
     // Manifest hrefs are relative to the OPF's own directory.
     let root = Path::new(&opf_path)
         .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|p| p.to_string_lossy().into_owned());
     let entry = if root.is_empty() {
         href.clone()
     } else {
@@ -1010,7 +1506,7 @@ pub fn read_epub_cover(path: &str) -> Option<(String, Vec<u8>)> {
 
 /// The manifest id an EPUB's `<meta name="cover" content="…"/>` points at.
 fn epub_cover_id(opf: &str) -> Option<String> {
-    let Ok(mut cursor) = XmlCursor::new(opf) else {
+    let Ok(mut cursor) = XmlCursor::as_written(opf) else {
         return None;
     };
     while !cursor.eof() {
@@ -1034,7 +1530,7 @@ fn epub_cover_id(opf: &str) -> Option<String> {
 /// The `href` of the manifest item carrying `properties="…"` — the EPUB 3
 /// declaration, which most modern books use instead of the `<meta>` pointer.
 fn epub_manifest_href_by_property(opf: &str, property: &str) -> Option<String> {
-    let Ok(mut cursor) = XmlCursor::new(opf) else {
+    let Ok(mut cursor) = XmlCursor::as_written(opf) else {
         return None;
     };
     while !cursor.eof() {
@@ -1061,7 +1557,7 @@ fn epub_manifest_href_by_property(opf: &str, property: &str) -> Option<String> {
 /// `href` when a manifest image item has exactly that `href`
 /// (`//opf:item[@href='…']` with an image media type).
 fn epub_manifest_image_at(opf: &str, href: &str) -> Option<String> {
-    let Ok(mut cursor) = XmlCursor::new(opf) else {
+    let Ok(mut cursor) = XmlCursor::as_written(opf) else {
         return None;
     };
     while !cursor.eof() {
@@ -1086,7 +1582,7 @@ fn is_image_media_type(media_type: &str) -> bool {
 
 /// The `href` of the manifest item with `id`.
 fn epub_manifest_href(opf: &str, id: &str) -> Option<String> {
-    let Ok(mut cursor) = XmlCursor::new(opf) else {
+    let Ok(mut cursor) = XmlCursor::as_written(opf) else {
         return None;
     };
     while !cursor.eof() {
@@ -1109,6 +1605,26 @@ fn epub_manifest_href(opf: &str, id: &str) -> Option<String> {
     None
 }
 
+/// A ZIP-based book (`.cbz`, `.epub`), opened for reading.
+type ZipBook = zip::ZipArchive<std::io::BufReader<std::fs::File>>;
+
+/// Opens `path` as a ZIP archive.
+fn open_zip(path: &str) -> zip::result::ZipResult<ZipBook> {
+    let file = std::fs::File::open(path)?;
+    zip::ZipArchive::new(std::io::BufReader::new(file))
+}
+
+/// The index of the archive entry named `wanted_lower`, matched
+/// case-insensitively.
+fn zip_entry_index(archive: &mut ZipBook, wanted_lower: &str) -> Option<usize> {
+    (0..archive.len()).find(|i| {
+        archive.by_index(*i).is_ok_and(|e| {
+            e.name()
+                .is_ok_and(|name| name.to_lowercase() == wanted_lower)
+        })
+    })
+}
+
 /// One archive entry's bytes, matched case-insensitively by name.
 fn read_archive_entry_bytes(path: &str, wanted_lower: &str) -> Option<Vec<u8>> {
     // Embedded metadata is read from ZIP only, as upstream's
@@ -1117,16 +1633,32 @@ fn read_archive_entry_bytes(path: &str, wanted_lower: &str) -> Option<Vec<u8>> {
     if !matches!(extension_of(path).as_str(), "cbz" | "epub") {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
-    let index = (0..archive.len()).find(|i| {
-        archive.by_index(*i).is_ok_and(|e| {
-            e.name()
-                .is_ok_and(|name| name.to_lowercase() == wanted_lower)
-        })
-    })?;
+    let mut archive = open_zip(path).ok()?;
+    let index = zip_entry_index(&mut archive, wanted_lower)?;
     let mut entry = archive.by_index(index).ok()?;
     read_capped(&mut entry)
+}
+
+/// The archive entry named `wanted_lower` as an XML document read with
+/// `line_ends`: `None` when the archive has no such entry, else the document
+/// or the reason it does not load. An entry over the size cap also has
+/// [`read_stream_capped`]'s line, which names the entry but not the book; this
+/// one names the book.
+fn zip_xml_entry(
+    archive: &mut ZipBook,
+    wanted_lower: &str,
+    line_ends: LineEnds,
+) -> Option<Result<XmlCursor, &'static str>> {
+    let index = zip_entry_index(archive, wanted_lower)?;
+    let bytes = archive
+        .by_index(index)
+        .ok()
+        .and_then(|mut entry| read_capped(&mut entry));
+    Some(
+        bytes
+            .ok_or("the entry is over the size cap or does not decompress")
+            .and_then(|bytes| xml_document(&bytes, line_ends)),
+    )
 }
 
 /// Reads one archive entry, refusing anything that inflates past
@@ -1200,21 +1732,11 @@ fn read_archive_entry_text(path: &str, wanted_lower: &str) -> Option<String> {
     decode_xml(&bytes)
 }
 
-/// A zip archive's comment, where ComicBookInfo stores its JSON.
-fn read_archive_comment(path: &str) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
-    let comment = String::from_utf8(archive.comment().to_vec()).ok()?;
-    let comment = comment.trim();
-    (!comment.is_empty()).then(|| comment.to_owned())
-}
-
 /// The lowercase extension (no dot) of a path, or `""`.
 fn extension_of(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     name.rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default()
+        .map_or_default(|(_, ext)| ext.to_ascii_lowercase())
 }
 
 /// Splits an OPF `<dc:subject>` on the separators C# uses (`/`, `&`, `,`, `;`
@@ -2066,6 +2588,408 @@ mod tests {
         assert!(read_book_metadata(&path).is_none());
     }
 
+    /// What `read` logs at DEBUG and above, one line per event, as the text
+    /// sink writes it (`DEBUG ferrofin_providers::books: <message> <fields>`).
+    fn logs_of<T>(read: impl FnOnce() -> T) -> (T, String) {
+        use crate::log_capture::{LogBuffer, init_log_capture};
+        init_log_capture();
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, read);
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        (value, text)
+    }
+
+    /// The captured lines logged above DEBUG.
+    fn above_debug(logs: &str) -> Vec<&str> {
+        logs.lines()
+            .filter(|line| !line.trim_start().starts_with("DEBUG"))
+            .collect()
+    }
+
+    /// How many captured lines carry `message` at `level`.
+    fn count(logs: &str, level: &str, message: &str) -> usize {
+        logs.lines()
+            .filter(|line| line.trim_start().starts_with(level) && line.contains(message))
+            .count()
+    }
+
+    // Transliterated from Jellyfin v12.4 `ComicBookInfoProviderTests`, whose
+    // archive bundles an empty `<ComicInfo />` (no metadata either), so the
+    // result is the comment reader's alone, with its Debug line logged once
+    // and nothing above Debug (`VerifyLogged`, `VerifyNothingLoggedAbove`).
+    #[rstest::rstest]
+    // `ReadMetadata_EmptyArchiveComment_SkipsWithoutDeserializing`; the first
+    // is an archive written without ever touching its comment.
+    #[case::no_comment(None, "no ComicBookInfo in the archive comment")]
+    #[case::empty(Some(""), "no ComicBookInfo in the archive comment")]
+    #[case::whitespace(Some("   "), "no ComicBookInfo in the archive comment")]
+    // `ReadMetadata_ArchiveCommentIsNotComicBookInfo_SkipsWithoutError`.
+    #[case::not_comic_book_info(
+        Some("Created by some packer"),
+        "the archive comment is not ComicBookInfo metadata"
+    )]
+    // Upstream's Error branch (a JSON `null` deserializes to `null`): no
+    // failure either, so it stays at Debug with the other comments.
+    #[case::json_null(Some("null"), "the archive comment is not ComicBookInfo metadata")]
+    // Upstream says nothing for a JSON document without the block.
+    #[case::no_block(
+        Some(r#"{"appID":"x"}"#),
+        "the archive comment's ComicBookInfo holds no metadata"
+    )]
+    fn an_archive_comment_without_comic_book_info_has_no_metadata(
+        #[case] comment: Option<&str>,
+        #[case] logged: &str,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_archive(
+            &dir,
+            "comic.cbz",
+            &[("ComicInfo.xml", b"<ComicInfo />")],
+            comment,
+        );
+        let (book, logs) = logs_of(|| read_book_metadata(&path));
+        assert!(book.is_none());
+        assert_eq!(count(&logs, "DEBUG", logged), 1, "{logs}");
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+    }
+
+    // `ReadMetadata_ValidComicBookInfoComment_ReturnsMetadata`.
+    #[test]
+    fn a_valid_comic_book_info_comment_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_archive(
+            &dir,
+            "comic.cbz",
+            &[("ComicInfo.xml", b"<ComicInfo />")],
+            Some(
+                r#"{"appID":"test","ComicBookInfo/1.0":{"series":"Jungle Juice","title":"Episode 36","issue":175}}"#,
+            ),
+        );
+        let (book, logs) = logs_of(|| read_book_metadata(&path));
+        let book = book.expect("metadata");
+        assert_eq!(book.name.as_deref(), Some("Episode 36"));
+        assert_eq!(book.series_name.as_deref(), Some("Jungle Juice"));
+        assert_eq!(book.index_number, Some(175));
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+    }
+
+    /// A tar, 7z or RAR named `.cbz` is a working comic (its cover is read by
+    /// its content) with no embedded metadata: a Debug line, not a warning.
+    #[test]
+    fn a_cbz_that_holds_another_archive_format_is_a_debug_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pages: &[(&str, &[u8])] = &[("001.jpg", b"page")];
+        for path in [
+            write_tar(&dir, "t.cbz", pages),
+            write_7z(&dir, "s.cbz", pages),
+        ] {
+            let (book, logs) = logs_of(|| read_book_metadata(&path));
+            assert!(book.is_none());
+            let line = "the comic archive is not a ZIP";
+            assert_eq!(count(&logs, "DEBUG", line), 1, "{logs}");
+            assert!(above_debug(&logs).is_empty(), "{logs}");
+            assert!(read_book_cover(&path).is_some(), "{path}");
+        }
+        // A RAR is told by its signature alone (its cover needs a tool).
+        let rar = dir.path().join("r.cbz");
+        std::fs::write(&rar, b"Rar!\x1A\x07\x01\x00 not read").expect("write");
+        let (_, logs) = logs_of(|| read_book_metadata(&rar.to_string_lossy()));
+        assert_eq!(
+            count(&logs, "DEBUG", "the comic archive is not a ZIP"),
+            1,
+            "{logs}"
+        );
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+        // A ZIP signature that does not open is a damaged ZIP: a warning.
+        let truncated = dir.path().join("z.cbz");
+        std::fs::write(&truncated, b"PK\x03\x04 and nothing after").expect("write");
+        let (_, logs) = logs_of(|| read_book_metadata(&truncated.to_string_lossy()));
+        let damaged = "the comic archive could not be read";
+        assert_eq!(count(&logs, "WARN", damaged), 1, "{logs}");
+    }
+
+    /// A comment that is not UTF-8 is not ComicBookInfo: a Debug line too.
+    #[test]
+    fn a_comment_that_is_not_utf8_is_a_debug_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("latin1.cbz");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).expect("create"));
+        writer
+            .set_raw_comment(b"caf\xe9".to_vec().into_boxed_slice())
+            .expect("set comment");
+        writer.finish().expect("finish archive");
+        let (book, logs) = logs_of(|| read_book_metadata(&path.to_string_lossy()));
+        assert!(book.is_none());
+        let line = "the archive comment is not ComicBookInfo metadata";
+        assert_eq!(count(&logs, "DEBUG", line), 1, "{logs}");
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+    }
+
+    /// A `.cbz` that does not open as a ZIP is one warning naming the file
+    /// (upstream: an Error from each of the two archive readers), and the
+    /// external sidecar is still read.
+    #[test]
+    fn a_damaged_cbz_is_one_warning_and_its_sidecar_still_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("broken.cbz");
+        std::fs::write(&path, b"not a zip archive").expect("write");
+        let path = path.to_string_lossy().into_owned();
+        let (book, logs) = logs_of(|| read_book_metadata(&path));
+        assert!(book.is_none());
+        let warned = above_debug(&logs);
+        assert_eq!(warned.len(), 1, "{logs}");
+        assert!(
+            warned[0].contains("WARN")
+                && warned[0].contains("the comic archive could not be read")
+                && warned[0].contains(&path),
+            "{logs}"
+        );
+
+        std::fs::write(
+            dir.path().join("broken.xml"),
+            "<ComicInfo><Title>Beside it</Title></ComicInfo>",
+        )
+        .expect("write sidecar");
+        assert_eq!(
+            read_book_metadata(&path).and_then(|b| b.name).as_deref(),
+            Some("Beside it")
+        );
+    }
+
+    /// Each reader's "nothing here" is a Debug line, once per reader.
+    #[test]
+    fn each_book_reader_says_nothing_here_at_debug() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bare = write_archive(&dir, "bare.cbz", &[("001.jpg", b"page")], None);
+        let (_, logs) = logs_of(|| read_book_metadata(&bare));
+        let external = "no external ComicInfo metadata";
+        assert_eq!(count(&logs, "DEBUG", external), 1, "{logs}");
+        let internal = "no ComicInfo.xml in the comic archive";
+        assert_eq!(count(&logs, "DEBUG", internal), 1, "{logs}");
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+
+        let pdf = dir.path().join("novel.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7").expect("write");
+        let (_, logs) = logs_of(|| read_book_metadata(&pdf.to_string_lossy()));
+        assert_eq!(count(&logs, "DEBUG", "not a .cbz"), 1, "{logs}");
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+    }
+
+    /// Only a file that is there but does not load reaches WARN: the external
+    /// sidecar (`ExternalComicInfoProvider`'s Warning), the bundled
+    /// `ComicInfo.xml` (`InternalComicInfoProvider`'s Error), and an OPF
+    /// sidecar (`MetadataService`'s Error for `OpfProvider`).
+    #[test]
+    fn a_book_reader_warns_only_for_a_file_that_does_not_load() {
+        // An unknown entity fails the load, as `XDocument.Load` throws on it.
+        let malformed = "<ComicInfo><Title>&missing;</Title></ComicInfo>";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundled = write_archive(
+            &dir,
+            "bundled.cbz",
+            &[("ComicInfo.xml", malformed.as_bytes())],
+            None,
+        );
+        std::fs::write(dir.path().join("bundled.xml"), malformed).expect("write sidecar");
+        std::fs::write(
+            dir.path().join("bundled.opf"),
+            "<package>&missing;</package>",
+        )
+        .expect("write opf");
+        let (book, logs) = logs_of(|| read_book_metadata(&bundled));
+        assert!(book.is_none());
+        let sidecars = "the metadata file could not be loaded";
+        assert_eq!(
+            count(&logs, "WARN", sidecars),
+            2,
+            "ComicInfo and OPF: {logs}"
+        );
+        let inside = "the comic archive's ComicInfo.xml could not be loaded";
+        assert_eq!(count(&logs, "WARN", inside), 1, "{logs}");
+        assert_eq!(above_debug(&logs).len(), 3, "{logs}");
+
+        // An empty file is "Root element is missing" upstream.
+        let other = tempfile::tempdir().expect("tempdir");
+        let empty = write_archive(&other, "empty.cbz", &[("ComicInfo.xml", b"")], None);
+        std::fs::write(other.path().join("empty.xml"), "").expect("write sidecar");
+        let (_, logs) = logs_of(|| read_book_metadata(&empty));
+        assert_eq!(count(&logs, "WARN", "the document is empty"), 2, "{logs}");
+        assert_eq!(above_debug(&logs).len(), 2, "{logs}");
+    }
+
+    /// A bundled `ComicInfo.xml` whose bytes fail their checksum is one
+    /// warning naming the book, with the reason.
+    #[test]
+    fn a_bundled_comic_info_that_does_not_decompress_is_one_warning() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("crc.cbz");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).expect("create"));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer
+            .start_file("ComicInfo.xml", stored)
+            .expect("start entry");
+        writer
+            .write_all(b"<ComicInfo><Title>Original</Title></ComicInfo>")
+            .expect("write entry");
+        writer.finish().expect("finish archive");
+        let mut bytes = std::fs::read(&path).expect("read archive");
+        let at = bytes
+            .windows(8)
+            .position(|w| w == b"Original")
+            .expect("stored text");
+        bytes[at] = b'X';
+        std::fs::write(&path, bytes).expect("rewrite archive");
+        let path = path.to_string_lossy().into_owned();
+
+        let (book, logs) = logs_of(|| read_book_metadata(&path));
+        assert!(book.is_none());
+        let warned = above_debug(&logs);
+        assert_eq!(warned.len(), 1, "{logs}");
+        assert!(
+            warned[0].contains("the comic archive's ComicInfo.xml could not be loaded")
+                && warned[0].contains("over the size cap or does not decompress")
+                && warned[0].contains(&path),
+            "{logs}"
+        );
+    }
+
+    /// A sidecar file that exists but cannot be read is a warning, and the
+    /// next candidate is read; a directory with a sidecar's name is no
+    /// sidecar (`FileInfo.Exists` is false for it) and is passed over quietly.
+    #[test]
+    fn an_unreadable_sidecar_warns_and_the_next_one_is_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let book = dir.path().join("comic.pdf");
+        std::fs::write(&book, b"%PDF-1.7").expect("write");
+        let book = book.to_string_lossy().into_owned();
+        std::fs::write(
+            dir.path().join("ComicInfo.xml"),
+            "<ComicInfo><Title>Shared</Title></ComicInfo>",
+        )
+        .expect("write sidecar");
+        std::fs::create_dir(dir.path().join("comic.xml")).expect("mkdir");
+        let (read, logs) = logs_of(|| read_book_metadata(&book));
+        assert_eq!(read.and_then(|b| b.name).as_deref(), Some("Shared"));
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+
+        std::fs::remove_dir(dir.path().join("comic.xml")).expect("rmdir");
+        let locked = dir.path().join("comic.xml");
+        std::fs::write(&locked, "<ComicInfo><Title>Own</Title></ComicInfo>").expect("write");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read(&locked).is_ok() {
+            eprintln!("skipped the unreadable-sidecar half: this user reads a mode-000 file");
+            return;
+        }
+        let (read, logs) = logs_of(|| read_book_metadata(&book));
+        assert_eq!(read.and_then(|b| b.name).as_deref(), Some("Shared"));
+        let warned = above_debug(&logs);
+        assert_eq!(warned.len(), 1, "{logs}");
+        assert!(
+            warned[0].contains("the metadata file could not be read")
+                && warned[0].contains("comic.xml"),
+            "{logs}"
+        );
+    }
+
+    /// `EpubProvider` throws for a damaged archive or OPF and `MetadataService`
+    /// logs it; a missing container is no failure.
+    #[rstest::rstest]
+    #[case::damaged_archive(None, Some("the EPUB's archive could not be loaded"))]
+    #[case::no_container(Some(&[("mimetype", b"application/epub+zip" as &[u8])][..]), None)]
+    #[case::malformed_container(
+        Some(&[("META-INF/container.xml", b"<container>&missing;</container>" as &[u8])][..]),
+        Some("the EPUB's container could not be loaded")
+    )]
+    #[case::malformed_opf(
+        Some(&[
+            ("META-INF/container.xml", br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"# as &[u8]),
+            ("content.opf", b"<package>&missing;</package>" as &[u8]),
+        ][..]),
+        Some("the EPUB's OPF could not be loaded")
+    )]
+    fn an_epub_warns_only_when_it_does_not_load(
+        #[case] entries: Option<&[(&str, &[u8])]>,
+        #[case] warned: Option<&str>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = if let Some(entries) = entries {
+            write_archive(&dir, "book.epub", entries, None)
+        } else {
+            let path = dir.path().join("book.epub");
+            std::fs::write(&path, b"not a zip archive").expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        let (book, logs) = logs_of(|| read_book_metadata(&path));
+        assert!(book.is_none());
+        match warned {
+            Some(message) => {
+                assert_eq!(count(&logs, "WARN", message), 1, "{logs}");
+                assert_eq!(above_debug(&logs).len(), 1, "{logs}");
+            }
+            None => assert!(above_debug(&logs).is_empty(), "{logs}"),
+        }
+    }
+
+    /// `ReadInt32AttributeInto` logs a non-empty value it cannot convert; an
+    /// empty one is skipped without a line. The line is Debug here and says
+    /// which book's OPF it came from.
+    #[test]
+    fn an_unconvertible_calibre_number_is_a_debug_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let book = dir.path().join("novel.pdf");
+        std::fs::write(&book, b"%PDF-1.7").expect("write");
+        let opf = dir.path().join("novel.opf");
+        let package = r#"<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata>
+                 <dc:title>Novel</dc:title>
+                 <meta name="calibre:series_index" content="first"/>
+                 <meta name="calibre:rating" content=""/>
+               </metadata></package>"#;
+        std::fs::write(&opf, package).expect("write opf");
+        let (parsed, logs) = logs_of(|| read_book_metadata(&book.to_string_lossy()));
+        let parsed = parsed.expect("metadata");
+        assert_eq!(parsed.index_number, None);
+        let converted: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("does not convert to Int32"))
+            .collect();
+        assert_eq!(converted.len(), 1, "{logs}");
+        assert!(converted[0].trim_start().starts_with("DEBUG"), "{logs}");
+        assert!(converted[0].contains("calibre:series_index"), "{logs}");
+        assert!(converted[0].contains(&*opf.to_string_lossy()), "{logs}");
+        assert!(above_debug(&logs).is_empty(), "{logs}");
+
+        // Read from inside an EPUB, the line names the EPUB.
+        let other = tempfile::tempdir().expect("tempdir");
+        let epub = write_archive(
+            &other,
+            "novel.epub",
+            &[
+                (
+                    "META-INF/container.xml",
+                    br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"# as &[u8],
+                ),
+                ("content.opf", package.as_bytes()),
+            ],
+            None,
+        );
+        let (_, logs) = logs_of(|| read_book_metadata(&epub));
+        let converted: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("does not convert to Int32"))
+            .collect();
+        assert_eq!(converted.len(), 1, "{logs}");
+        assert!(converted[0].contains(&epub), "{logs}");
+    }
+
     #[test]
     fn an_epub_is_read_through_its_container_and_opf() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2240,6 +3164,221 @@ mod tests {
         assert!(read_comic_cover(&junk.to_string_lossy()).is_none());
     }
 
+    /// The 7z and bsdtar on `PATH` that can list the fixture (a 7z without
+    /// the RAR format cannot), so the tests that run the real tools skip the
+    /// ones that cannot read RAR.
+    fn rar_readers(fixture: &str) -> Vec<RarReader> {
+        use ferrofin_util::program_path::which_on_path;
+        let readers: Vec<RarReader> = [
+            which_on_path("7z").map(RarReader::SevenZip),
+            which_on_path("bsdtar").map(RarReader::Bsdtar),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|reader| {
+            run_archive_tool(reader.program(), &reader.list_args(fixture), fixture).is_some_and(
+                |listing| {
+                    !reader
+                        .entries(&String::from_utf8_lossy(&listing))
+                        .is_empty()
+                },
+            )
+        })
+        .collect();
+        if readers.is_empty() {
+            eprintln!("skipped: no 7z or bsdtar on PATH reads RAR");
+        }
+        readers
+    }
+
+    /// A RAR comic's cover is read through 7z, or bsdtar. The fixture is a RAR 4
+    /// archive written byte by byte from the format, with no rar tool: the
+    /// marker block, the main header, then per entry a file header (method
+    /// 0x30, stored; header CRC = the low 16 bits of the CRC-32 of the header
+    /// after its CRC field) followed by the entry's bytes, and the end block.
+    /// It holds two 1x1 PNGs, `page002.png` then `[Scans] 001.png`. The cover
+    /// is the second, the first in key order, whose name is no pattern to
+    /// match.
+    #[test]
+    fn a_rar_comic_cover_is_read_through_the_archive_tool() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/stored-pages.cbr");
+        let archive = std::fs::read(path).expect("read the fixture");
+        let readers = rar_readers(path);
+        for reader in &readers {
+            let (name, bytes) = rar_cover(reader, path).expect("the cover");
+            assert_eq!(name, "[Scans] 001.png", "{reader:?}");
+            let at = archive
+                .windows(bytes.len())
+                .position(|window| window == bytes)
+                .expect("the cover is stored as is");
+            assert!(bytes.starts_with(b"\x89PNG"), "{reader:?}");
+            assert!(archive[..at].ends_with(b"[Scans] 001.png"), "{reader:?}");
+        }
+        // And through the tool `read_comic_cover` finds, when it reads RAR.
+        if RarReader::get().is_some_and(|reader| readers.contains(reader)) {
+            assert_eq!(
+                read_comic_cover(path).map(|(name, _)| name).as_deref(),
+                Some("[Scans] 001.png")
+            );
+        }
+    }
+
+    /// Each tool writes out only the entry named exactly: a decoy that a
+    /// wildcard, an unanchored or a recursive match would also take comes
+    /// first in the archive. The tools read tar as well, which the test
+    /// writes; a non-ASCII name is read and matched as UTF-8.
+    #[test]
+    fn an_archive_tool_extracts_only_the_entry_named_exactly() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/stored-pages.cbr");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for reader in &rar_readers(fixture) {
+            for (decoy, cover) in [
+                ("abc.png", "a*.png"),
+                ("a.png", "?.png"),
+                ("sub/001.png", "001.png"),
+                ("notes.txt", "Café 表紙 001.png"),
+            ] {
+                let path = write_tar(&dir, "names.cbt", &[(decoy, b"decoy"), (cover, b"cover")]);
+                assert_eq!(
+                    rar_cover(reader, &path),
+                    Some((cover.to_owned(), b"cover".to_vec())),
+                    "{reader:?}"
+                );
+            }
+            // The archive's own name is no pattern either: a sibling it would
+            // match, whose page comes first, is not listed with it.
+            let sibling = write_tar(&dir, "What!.cbt", &[("page1.png", b"sibling")]);
+            let path = write_tar(&dir, "What?.cbt", &[("page2.png", b"mine")]);
+            assert_eq!(
+                rar_cover(reader, &path),
+                Some(("page2.png".to_owned(), b"mine".to_vec())),
+                "{reader:?} beside {sibling}"
+            );
+        }
+    }
+
+    /// A 7z whose `7z i` lists the RAR5 decoder is preferred to bsdtar.
+    #[cfg(unix)]
+    #[test]
+    fn a_7z_that_decodes_rar_is_preferred() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seven_zip = dir.path().join("7z");
+        std::fs::write(&seven_zip, "#!/bin/sh\necho ' 1   D     40305 Rar5'\n").expect("write");
+        std::fs::set_permissions(&seven_zip, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        std::fs::write(dir.path().join("bsdtar"), b"").expect("write");
+        // Another test thread that forks while the script is open for writing
+        // holds it open until its child execs, and running it fails meanwhile
+        // (ETXTBSY): run it once it runs.
+        while std::process::Command::new(&seven_zip)
+            .output()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::ExecutableFileBusy)
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            RarReader::find(Some(dir.path().as_os_str())),
+            Some(RarReader::SevenZip(seven_zip))
+        );
+    }
+
+    /// 7z is preferred when it decodes RAR, else bsdtar, else a 7z that reads
+    /// only uncompressed entries. The files here cannot run, so 7z never
+    /// shows a RAR decoder ([`a_7z_that_decodes_rar_is_preferred`] runs one).
+    #[test]
+    fn the_rar_reader_is_bsdtar_unless_7z_decodes_rar() {
+        let only = |names: &[&str]| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            for name in names {
+                std::fs::write(dir.path().join(name), b"").expect("write");
+            }
+            let found = RarReader::find(Some(dir.path().as_os_str()));
+            (found, dir)
+        };
+        let (found, dir) = only(&["7z", "bsdtar"]);
+        assert_eq!(found, Some(RarReader::Bsdtar(dir.path().join("bsdtar"))));
+        let (found, dir) = only(&["7z"]);
+        assert_eq!(found, Some(RarReader::SevenZip(dir.path().join("7z"))));
+        let (found, dir) = only(&["bsdtar"]);
+        assert_eq!(found, Some(RarReader::Bsdtar(dir.path().join("bsdtar"))));
+        assert_eq!(only(&[]).0, None);
+        assert_eq!(RarReader::find(None), None);
+    }
+
+    /// Debian's 7-Zip without its RAR plugin lists the RAR formats but no
+    /// RAR codecs (`7z i`, 7-Zip 25.01).
+    #[test]
+    fn a_7z_decodes_rar_only_with_the_rar5_codec() {
+        let formats = " 0  ...F..................  Rar      rar r00       R a r ! 1A 07 00\n \
+                       0  ...F..................  Rar5     rar r00       R a r ! 1A 07 01 00\n";
+        assert!(!lists_rar_decoder(formats));
+        assert!(lists_rar_decoder(&format!(
+            "{formats}\nCodecs:\n 1   D     40303 Rar3\n 1   D     40305 Rar5\n"
+        )));
+    }
+
+    #[test]
+    fn rar_listings_name_every_entry() {
+        let seven_zip = RarReader::SevenZip("7z".into());
+        let listing = "Listing archive: a.cbr\n\n--\nPath = a.cbr\nType = Rar\n\n----------\n\
+                       Path = page002.png\nFolder = -\nSize = 69\n\nPath = sub/[Scans] 001.png\n\
+                       Folder = -\n";
+        assert_eq!(
+            seven_zip.entries(listing),
+            ["page002.png", "sub/[Scans] 001.png"]
+        );
+        let bsdtar = RarReader::Bsdtar("bsdtar".into());
+        assert_eq!(
+            bsdtar.entries("page002.png\nsub/[Scans] 001.png\n"),
+            ["page002.png", "sub/[Scans] 001.png"]
+        );
+        assert_eq!(
+            bsdtar
+                .extract_args("a.cbr", r"a*?[\b.png")
+                .last()
+                .map(String::as_str),
+            Some(r"a\*\?\[\\b.png")
+        );
+        assert_eq!(
+            seven_zip
+                .extract_args("a.cbr", "a*.png")
+                .last()
+                .map(String::as_str),
+            Some("a*.png")
+        );
+    }
+
+    /// The archive tool's output is what it wrote, only when it exits
+    /// successfully, and only within the timeout: a tool that runs past it is
+    /// killed.
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_tool_is_bounded_and_must_succeed() {
+        let sh = ferrofin_util::program_path::which_on_path("sh").expect("sh on PATH");
+        let run = |script: &str, timeout| {
+            let args = ["-c".to_owned(), script.to_owned()];
+            run_archive_tool_within(&sh, &args, "x", timeout, 1024)
+        };
+        let long = std::time::Duration::from_secs(30);
+        assert_eq!(run("printf cover", long), Some(b"cover".to_vec()));
+        assert_eq!(run("printf partial; exit 2", long), None);
+        let started = std::time::Instant::now();
+        assert_eq!(run("sleep 30", std::time::Duration::from_millis(200)), None);
+        assert!(
+            started.elapsed() < long,
+            "the tool was killed at the timeout"
+        );
+        // Past the cap and still running: only the cap's kill stops it.
+        let started = std::time::Instant::now();
+        assert_eq!(run("head -c 4096 /dev/zero; exec sleep 30", long), None);
+        assert!(started.elapsed() < long, "the tool was killed at the cap");
+        assert!(
+            run_archive_tool(Path::new("/nonexistent/7z"), &[], "x").is_none(),
+            "a tool that cannot start"
+        );
+    }
+
     /// A damaged block after the cover's own does not cost the cover: nothing
     /// after it is decoded. sevenz-rust2 0.25 checks every block it decodes, so
     /// reading on would turn the damage into an error that discards the cover.
@@ -2390,6 +3529,10 @@ mod tests {
         b"<package xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><metadata><dc:title>Caf\xE9</dc:title></metadata></package>".to_vec(),
         None
     )]
+    #[case::declared_cp949_with_an_unassigned_pair(
+        b"<?xml version=\"1.0\" encoding=\"ks_c_5601-1987\"?><package xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><metadata><dc:title>\xc7\xd1\xa2\xe8\xc9\xa1</dc:title></metadata></package>".to_vec(),
+        Some("한?\u{E000}")
+    )]
     fn an_opf_sidecar_is_decoded_like_the_xml_reader(
         #[case] bytes: Vec<u8>,
         #[case] expected: Option<&str>,
@@ -2493,6 +3636,213 @@ mod tests {
         );
     }
 
+    /// The title of a comic whose `ComicInfo.xml` declares `label` and holds
+    /// `title` there, read from the archive.
+    fn comic_title_in(label: &str, title: &[u8]) -> Option<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let document = [
+            format!("<?xml version=\"1.0\" encoding=\"{label}\"?><ComicInfo><Title>").as_bytes(),
+            title,
+            b"</Title></ComicInfo>",
+        ]
+        .concat();
+        let path = write_archive(
+            &dir,
+            "comic.cbz",
+            &[("ComicInfo.xml", document.as_slice())],
+            None,
+        );
+        read_book_metadata(&path).and_then(|b| b.name)
+    }
+
+    /// What Jellyfin 12.4 reads from a `ComicInfo.xml` that declares a legacy
+    /// encoding (gl-2011): the text .NET's code page of that name gives, with
+    /// its replacement for a sequence it has no character for, never a failed
+    /// read. `gb2312` and `gbk` are code page 936 there, which takes a lead
+    /// byte and the byte after it where `gb18030` takes the lead byte alone.
+    #[rstest::rstest]
+    #[case::cp949_user_defined("ks_c_5601-1987", b"\xc7\xd1 \xc9\xa1", "한 \u{E000}")]
+    #[case::cp949_unassigned("ks_c_5601-1987", b"\xa2\xe8a", "?a")]
+    #[case::euc_kr_unassigned("euc-kr", b"\xa2\xe8a", "?a")]
+    #[case::gb18030_m_acute("gb18030", b"\x81\x35\xf4\x37", "\u{1E3F}")]
+    #[case::gb18030_four_bytes("gb18030", b"\x84\x31\xa5\x30a", "?a")]
+    #[case::gb18030_lead_byte("gb18030", b"\x81 a", "? a")]
+    #[case::cp936_lead_byte("gbk", b"\x81 a", "?a")]
+    #[case::cp936_other_name("gb2312", b"\x81\xffa\xff", "?a\u{F8F5}")]
+    #[case::big5_unassigned("big5", b"\xa4\xa4\xa3\xe2", "中?")]
+    #[case::shift_jis_unassigned("shift_jis", b"\x82\xa0\x81\xad", "あ\u{30FB}")]
+    #[case::euc_jp_unassigned("euc-jp", b"\xa4\xa2\xa3\xa1", "あ\u{30FB}")]
+    #[case::windows_1253_unassigned("windows-1253", b"\xe1\xaa", "α\u{F8F9}")]
+    #[case::iso_8859_3_unassigned("iso-8859-3", b"\xa5", "\u{F7F5}")]
+    #[case::iso_8859_8_i_unassigned("iso-8859-8-i", b"\xe0\xa1", "א\u{F79C}")]
+    fn a_declared_legacy_encoding_is_read_with_dotnets_replacement(
+        #[case] label: &str,
+        #[case] title: &[u8],
+        #[case] expected: &str,
+    ) {
+        assert_eq!(comic_title_in(label, title).as_deref(), Some(expected));
+    }
+
+    /// A double-byte code page takes the byte after a lead byte whatever it
+    /// is, the `<` of a closing tag too, where `gb18030` takes the lead byte
+    /// alone. Jellyfin 12.4 reads the `gb18030` document and none of the
+    /// others: its `XDocument.Load` refuses the element left open. The
+    /// tokenizer here does not check end tags, so the title is read with the
+    /// tag's remains (owner decision pending, tracked in gl-2032).
+    #[rstest::rstest]
+    #[case("gb18030", b"x\x81", "x?")]
+    #[case("ks_c_5601-1987", b"x\x81", "x?/Title>")]
+    #[case("gbk", b"x\x81", "x?/Title>")]
+    #[case("big5", b"x\x81", "x?/Title>")]
+    #[case("shift_jis", b"x\x81", "x\u{30FB}/Title>")]
+    #[case("euc-jp", b"x\xa1", "x\u{30FB}/Title>")]
+    fn a_lead_byte_before_markup_takes_it_where_dotnets_decoder_does(
+        #[case] label: &str,
+        #[case] title: &[u8],
+        #[case] expected: &str,
+    ) {
+        assert_eq!(comic_title_in(label, title).as_deref(), Some(expected));
+    }
+
+    /// UTF-8 and UTF-16 stay strict, as `XmlReader`'s throwing decoders are:
+    /// Jellyfin 12.4 reads none of these documents.
+    #[rstest::rstest]
+    #[case::declared("utf-8", b"Caf\xe9")]
+    #[case::upper_case("UTF-8", b"Caf\xe9")]
+    #[case::cut_off("utf-8", b"\xe4\xb8")]
+    fn a_declared_utf8_document_with_invalid_bytes_is_not_read(
+        #[case] label: &str,
+        #[case] title: &[u8],
+    ) {
+        assert_eq!(comic_title_in(label, title), None);
+    }
+
+    /// What stays as it was, each an open question of its own: sequences
+    /// `encoding_rs` decodes to a character where the .NET code page of the
+    /// declared name has a Private Use Area code point, `?` or another
+    /// character (gl-2008), and Big5's user-defined pairs (gl-2012).
+    #[rstest::rstest]
+    #[case::cp936_euro("gbk", b"\xa2\xe3", "\u{20AC}")]
+    #[case::cp936_four_bytes("gbk", b"\x81\x30\x81\x30a", "\u{80}a")]
+    #[case::cp51949_user_defined("euc-kr", b"\xc9\xa1a", "\u{E000}a")]
+    #[case::cp51949_b4d3("euc-kr", b"\xb4\xd3", "\u{B2D2}")]
+    #[case::euc_jp_jis_x_0212("euc-jp", b"\x8f\xb0\xa1", "\u{4E02}")]
+    #[case::big5_user_defined("big5", b"\x81\x40", "\u{FFFD}@")]
+    #[case::latin1_is_windows_1252("iso-8859-1", b"\x92", "\u{2019}")]
+    #[case::ascii_is_windows_1252("us-ascii", b"\xe9", "é")]
+    fn declared_encoding_differences_that_wait_for_a_decision_are_left_alone(
+        #[case] label: &str,
+        #[case] title: &[u8],
+        #[case] expected: &str,
+    ) {
+        assert_eq!(comic_title_in(label, title).as_deref(), Some(expected));
+    }
+
+    /// CR LF, a lone CR and an LF as a document holds them, then as character
+    /// references and in a CDATA section.
+    const MIXED_LINE_ENDS: &str = "one\r\ntwo\rthree\nfour [&#13;&#10;] [<![CDATA[x\ry\r\nz]]>]";
+
+    /// Jellyfin's `ComicInfo.xml` readers load through `XmlReader.Create`,
+    /// which reads CR LF and a lone CR in the document as one line feed, in a
+    /// CDATA section too; a character reference is no line end (gl-2029,
+    /// measured on Jellyfin 12.4 through all three files).
+    #[rstest::rstest]
+    #[case::beside_the_comic(Some("ComicInfo.xml"))]
+    #[case::named_after_the_comic(Some("comic.xml"))]
+    #[case::inside_the_archive(None)]
+    fn a_comic_infos_line_ends_are_read_as_line_feeds(#[case] sidecar: Option<&str>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let document = format!(
+            "<ComicInfo>\r\n<Title>T</Title>\r\n<Summary>{MIXED_LINE_ENDS}</Summary>\r\n</ComicInfo>\r\n"
+        );
+        let mut entries: Vec<(&str, &[u8])> = vec![("001.jpg", b"page")];
+        match sidecar {
+            Some(name) => std::fs::write(dir.path().join(name), &document).expect("write sidecar"),
+            None => entries.push(("ComicInfo.xml", document.as_bytes())),
+        }
+        let path = write_archive(&dir, "comic.cbz", &entries, None);
+        assert_eq!(
+            read_book_metadata(&path)
+                .and_then(|b| b.overview)
+                .as_deref(),
+            Some("one\ntwo\nthree\nfour [\r\n] [x\ny\nz]")
+        );
+    }
+
+    /// An OPF is loaded by `XmlDocument.Load`, whose reader does not normalise
+    /// line ends: Jellyfin 12.4 stores every carriage return of a sidecar's
+    /// and of an EPUB's description, and so does the reader here.
+    #[rstest::rstest]
+    #[case::sidecar(false)]
+    #[case::epub(true)]
+    fn an_opfs_line_ends_are_kept_as_written(#[case] epub: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opf = format!(
+            "<package xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\r\n<metadata>\r\n\
+             <dc:title>T</dc:title>\r\n<dc:description>{MIXED_LINE_ENDS}</dc:description>\r\n\
+             </metadata>\r\n</package>\r\n"
+        );
+        let path = if epub {
+            let container = br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#;
+            write_archive(
+                &dir,
+                "book.epub",
+                &[
+                    ("META-INF/container.xml", container),
+                    ("content.opf", opf.as_bytes()),
+                ],
+                None,
+            )
+        } else {
+            std::fs::write(dir.path().join("book.mobi"), b"book").expect("write book");
+            std::fs::write(dir.path().join("book.opf"), &opf).expect("write opf");
+            dir.path().join("book.mobi").to_string_lossy().into_owned()
+        };
+        assert_eq!(
+            read_book_metadata(&path)
+                .and_then(|b| b.overview)
+                .as_deref(),
+            Some("one\r\ntwo\rthree\nfour [\r\n] [x\ry\r\nz]")
+        );
+    }
+
+    /// `XmlDocument.Load`'s reader has `Normalization` off for an attribute
+    /// value too: Jellyfin 12.4 stores the line ends and the tab an OPF's
+    /// `calibre:series` attribute holds as the document has them, where
+    /// `XmlReader.Create` reads each as one space (an NFO's attribute).
+    #[rstest::rstest]
+    #[case::sidecar(false)]
+    #[case::epub(true)]
+    fn an_opfs_attribute_keeps_its_white_space_as_written(#[case] epub: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opf = "<package xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\r\n<metadata>\r\n\
+                   <dc:title>T</dc:title>\r\n<meta name=\"calibre:series\" \
+                   content=\"crlf[\r\n] cr[\r] lf[\n] tab[\t] ref[&#13;&#10;&#9;]\"/>\r\n\
+                   </metadata>\r\n</package>\r\n";
+        let path = if epub {
+            let container = br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#;
+            write_archive(
+                &dir,
+                "book.epub",
+                &[
+                    ("META-INF/container.xml", container),
+                    ("content.opf", opf.as_bytes()),
+                ],
+                None,
+            )
+        } else {
+            std::fs::write(dir.path().join("book.mobi"), b"book").expect("write book");
+            std::fs::write(dir.path().join("book.opf"), opf).expect("write opf");
+            dir.path().join("book.mobi").to_string_lossy().into_owned()
+        };
+        assert_eq!(
+            read_book_metadata(&path)
+                .and_then(|b| b.series_name)
+                .as_deref(),
+            Some("crlf[\r\n] cr[\r] lf[\n] tab[\t] ref[\r\n\t]")
+        );
+    }
+
     #[test]
     fn a_missing_file_is_never_an_error() {
         assert!(read_book_metadata("/nope/missing.cbz").is_none());
@@ -2504,5 +3854,148 @@ mod tests {
         assert_eq!(extension_of("/b/Book.EPUB"), "epub");
         assert_eq!(extension_of("/b/comic.cbz"), "cbz");
         assert_eq!(extension_of("/b/no-extension"), "");
+    }
+
+    /// `ProbeProvider.FetchAsync(Book)`: a comic's runtime is its
+    /// non-directory entries × 10000 whatever the archive format, read by its
+    /// content; an EPUB and the Kindle formats get one second; a RAR is not
+    /// counted yet (gl-747).
+    #[test]
+    fn a_comic_runtime_counts_its_non_directory_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files: &[(&str, &[u8])] = &[
+            ("pages/001.jpg", b"one"),
+            ("pages/002.jpg", b"two"),
+            ("ComicInfo.xml", b"<ComicInfo/>"),
+        ];
+        let cbz = {
+            let path = dir.path().join("a.cbz");
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).expect("create"));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.add_directory("pages/", options).expect("dir");
+            for (name, bytes) in files {
+                writer.start_file(*name, options).expect("start");
+                std::io::Write::write_all(&mut writer, bytes).expect("write");
+            }
+            writer.finish().expect("finish");
+            path.to_string_lossy().into_owned()
+        };
+        let cbt = {
+            let path = write_tar(&dir, "b.cbt", files);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            let mut bytes = std::fs::read(&path).expect("read tar");
+            // Rewrite with the directory first: `append_data` after `finish`
+            // would land behind the end-of-archive blocks.
+            let mut builder = tar::Builder::new(Vec::new());
+            builder
+                .append_data(&mut header, "pages/", std::io::empty())
+                .expect("dir");
+            let mut archive = tar::Archive::new(bytes.as_slice());
+            for entry in archive.entries().expect("entries") {
+                let mut entry = entry.expect("entry");
+                let mut header = entry.header().clone();
+                let name = entry.path().expect("path").into_owned();
+                builder
+                    .append_data(&mut header, name, &mut entry)
+                    .expect("copy");
+            }
+            bytes = builder.into_inner().expect("finish");
+            std::fs::write(&path, bytes).expect("write tar");
+            path
+        };
+        let cb7 = {
+            let path = dir.path().join("c.cb7");
+            let mut writer =
+                sevenz_rust2::ArchiveWriter::new(std::fs::File::create(&path).expect("create"))
+                    .expect("7z writer");
+            writer
+                .push_archive_entry::<&[u8]>(
+                    sevenz_rust2::ArchiveEntry::new_directory("pages"),
+                    None,
+                )
+                .expect("dir");
+            for (name, bytes) in files {
+                writer
+                    .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(name), Some(*bytes))
+                    .expect("push");
+            }
+            writer.finish().expect("finish");
+            path.to_string_lossy().into_owned()
+        };
+        // A ZIP named `.cbr` is read as the ZIP it is.
+        let zip_as_cbr = dir.path().join("d.cbr");
+        std::fs::copy(&cbz, &zip_as_cbr).expect("copy");
+        for path in [&cbz, &cbt, &cb7, &zip_as_cbr.to_string_lossy().into_owned()] {
+            assert_eq!(book_run_time_ticks(path, 100_000), Some(30_000), "{path}");
+        }
+        // The cap counts every entry, directories too: four fit in four.
+        assert_eq!(book_run_time_ticks(&cbz, 4), Some(30_000));
+        for path in [&cbz, &cbt, &cb7] {
+            assert_eq!(book_run_time_ticks(path, 3), None, "{path} is past the cap");
+        }
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        assert_eq!(
+            book_run_time_ticks(&write("f.cbz", b"not an archive"), 100_000),
+            None
+        );
+        for name in ["g.epub", "h.mobi", "i.azw", "j.AZW3"] {
+            assert_eq!(
+                book_run_time_ticks(&write(name, b"any"), 100_000),
+                Some(NOMINAL_BOOK_RUN_TIME_TICKS),
+                "{name}"
+            );
+        }
+        assert_eq!(book_run_time_ticks(&write("k.txt", b"any"), 100_000), None);
+        assert_eq!(
+            book_run_time_ticks(&write("l.pdf", b"%PDF-1.4 broken"), 100_000),
+            None
+        );
+    }
+
+    /// Archives at the edges: a real RAR is not counted until gl-747, so the
+    /// item keeps its runtime; an empty archive has no pages (upstream stores
+    /// 0 too); and a ZIP folder written with a backslash is a folder.
+    #[test]
+    fn edge_case_comic_archives_count_as_upstream_counts_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        assert_eq!(
+            book_run_time_ticks(&write("e.cbr", b"Rar!\x1A\x07\x01\x00rest"), 100_000),
+            None
+        );
+        // An empty archive has no pages (upstream stores 0 too), and a ZIP
+        // directory written with a backslash is a directory.
+        let empty = dir.path().join("m.cbz");
+        zip::ZipWriter::new(std::fs::File::create(&empty).expect("create"))
+            .finish()
+            .expect("finish");
+        assert_eq!(
+            book_run_time_ticks(&empty.to_string_lossy(), 100_000),
+            Some(0)
+        );
+        let backslash = dir.path().join("n.cbz");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&backslash).expect("create"));
+        for name in ["scans\\", "scans\\001.jpg"] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("entry");
+        }
+        writer.finish().expect("finish");
+        assert_eq!(
+            book_run_time_ticks(&backslash.to_string_lossy(), 100_000),
+            Some(10_000)
+        );
     }
 }

@@ -4,7 +4,7 @@
 //!
 //! An [`Extension`] is a repo-curated capability that **surfaces as a plugin** on
 //! the frozen `/Plugins` API (enable/disable toggle, config page) via the
-//! existing [`PluginManager`](ferrofin_traits::plugins::PluginManager), and can
+//! existing [`PluginManager`], and can
 //! contribute background [`ScheduledTask`]s. The set is static —
 //! [`builtin_extensions`] — but each is enable/disable-able at runtime; a task
 //! self-gates on its plugin's enabled flag, so toggling needs no restart.
@@ -17,14 +17,16 @@
 
 use std::sync::Arc;
 
-use ferrofin_core::{
-    FerrofinTaskManager, FerrofinUserManager, PluginConfigPage, RegisteredPlugin, ScheduledTask,
-};
 use ferrofin_traits::library::{LibraryManager, UserManager};
 use ferrofin_traits::media_segments::{MediaSegmentManager, MediaSegmentProvider};
 use ferrofin_traits::merge_versions::MergeVersionsManager;
-use ferrofin_traits::plugins::{PluginDescriptor, PluginManager};
-use ferrofin_traits::security::{AuthenticationManager, PasswordResetManager};
+use ferrofin_traits::plugins::{
+    PluginConfigPage, PluginDescriptor, PluginManager, RegisteredPlugin,
+};
+use ferrofin_traits::security::{
+    AuthProviderRegistry, AuthenticationManager, PasswordResetManager,
+};
+use ferrofin_traits::tasks::{ScheduledTask, TaskRegistry};
 use uuid::Uuid;
 
 use crate::fingerprint::Fingerprinter;
@@ -37,6 +39,8 @@ pub mod intro_skipper;
 pub mod ldap_auth;
 mod library_pages;
 pub mod merge_versions;
+mod profile_images;
+pub mod sso;
 
 /// The collaborators an extension's tasks are allowed to touch (trait objects
 /// only, so extensions stay decoupled from the concrete managers).
@@ -87,6 +91,10 @@ pub struct ExtensionContext {
     /// extension fetches a picture it was given as a URL, such as an LDAP
     /// user's.
     pub remote_images: Arc<dyn ferrofin_traits::remote_images::RemoteImageFetcher>,
+    /// The core "Media Segment Scan" task (`TaskExtractMediaSegments`), which
+    /// runs every registered segment provider. The Intro Skipper registers its
+    /// own scan in its place, which runs detection and then this one.
+    pub media_segment_scan: Arc<dyn ScheduledTask>,
 }
 
 /// A curated, compiled-in capability that surfaces as a Jellyfin plugin.
@@ -106,6 +114,12 @@ pub trait Extension: Send + Sync {
     /// Defaults to none.
     fn config_pages(&self) -> Vec<PluginConfigPage> {
         Vec::new()
+    }
+    /// Removes what the configuration must never hold from a document posted
+    /// to `POST /Plugins/{id}/Configuration`, before it is stored
+    /// ([`RegisteredPlugin::config_save`]). Defaults to none.
+    fn config_save(&self) -> Option<fn(&mut serde_json::Map<String, serde_json::Value>)> {
+        None
     }
     /// Providers backed by this actual loaded extension.
     fn media_segment_providers(
@@ -144,6 +158,7 @@ pub fn builtin_extensions() -> Vec<Arc<dyn Extension>> {
         Arc::new(merge_versions::MergeVersionsExtension),
         Arc::new(ferrofin_settings::FerrofinSettingsExtension),
         Arc::new(ldap_auth::LdapAuthExtension),
+        Arc::new(sso::SsoExtension),
     ]
 }
 
@@ -174,7 +189,10 @@ pub fn registered_plugins(extensions: &[Arc<dyn Extension>]) -> Vec<RegisteredPl
             for page in ext.config_pages() {
                 plugin = plugin.with_config_page(page);
             }
-            plugin
+            match ext.config_save() {
+                Some(save) => plugin.with_config_save(save),
+                None => plugin,
+            }
         })
         .collect()
 }
@@ -183,7 +201,7 @@ pub fn registered_plugins(extensions: &[Arc<dyn Extension>]) -> Vec<RegisteredPl
 pub fn register_tasks(
     extensions: &[Arc<dyn Extension>],
     cx: &ExtensionContext,
-    task_manager: &FerrofinTaskManager,
+    task_manager: &dyn TaskRegistry,
 ) {
     for ext in extensions {
         for task in ext.tasks(cx) {
@@ -195,12 +213,12 @@ pub fn register_tasks(
 /// Hands every extension's authentication and password-reset providers to the
 /// user manager, in extension order. The manager is built long before the
 /// extensions, so this fills its late slots
-/// ([`FerrofinUserManager::set_extension_providers`],
-/// [`FerrofinUserManager::set_extension_reset_providers`]); call it once.
+/// ([`AuthProviderRegistry::set_extension_providers`],
+/// [`AuthProviderRegistry::set_extension_reset_providers`]); call it once.
 pub fn register_auth_providers(
     extensions: &[Arc<dyn Extension>],
     cx: &ExtensionContext,
-    users: &FerrofinUserManager,
+    users: &dyn AuthProviderRegistry,
 ) {
     users.set_extension_providers(
         extensions
@@ -219,10 +237,11 @@ pub fn register_auth_providers(
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
+    use ferrofin_core::{FerrofinTaskManager, FerrofinUserManager};
     use ferrofin_traits::error::ServiceError;
     use ferrofin_traits::merge_versions::{MergeProgress, MergeVersionsManager};
     use ferrofin_traits::plugins::DisabledPluginManager;
-    use ferrofin_traits::tasks::TaskManager;
+    use ferrofin_traits::tasks::{TaskManager, TaskProgress};
 
     use super::*;
 
@@ -241,6 +260,93 @@ mod tests {
         }
         async fn split_episodes(&self, _p: Option<MergeProgress<'_>>) -> Result<(), ServiceError> {
             Ok(())
+        }
+    }
+
+    /// A "Media Segment Scan" that does nothing, for the extension contexts
+    /// these tests build without the core task.
+    pub(crate) struct NoScan;
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait]
+    impl ScheduledTask for NoScan {
+        fn key(&self) -> &str {
+            "TaskExtractMediaSegments"
+        }
+        fn name(&self) -> &str {
+            "Media Segment Scan"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn category(&self) -> &str {
+            "Library"
+        }
+        async fn execute(&self, _progress: &TaskProgress) -> Result<(), ServiceError> {
+            Ok(())
+        }
+    }
+
+    /// An in-memory log sink for a scoped `fmt` subscriber
+    /// (`tracing_subscriber::fmt().with_writer(logs.clone())`).
+    #[derive(Clone, Default)]
+    pub(crate) struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        /// Everything logged so far, as text.
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("logs")).into_owned()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("logs").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A [`ferrofin_traits::chapters::ChapterManager`] with no chapters, for
+    /// the extension contexts these tests build without the chapter store.
+    pub(crate) struct NoChapters;
+
+    #[async_trait]
+    impl ferrofin_traits::chapters::ChapterManager for NoChapters {
+        async fn supports(&self, _item_id: uuid::Uuid) -> Result<bool, ServiceError> {
+            Ok(false)
+        }
+        async fn save_chapters(
+            &self,
+            _item_id: uuid::Uuid,
+            _chapters: &[ferrofin_model::entities_media::ChapterInfo],
+        ) -> Result<(), ServiceError> {
+            Err(ServiceError::backend("no chapter store attached"))
+        }
+        async fn get_chapter(
+            &self,
+            _item_id: uuid::Uuid,
+            _index: i32,
+        ) -> Result<Option<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            Ok(None)
+        }
+        async fn get_chapters(
+            &self,
+            _item_id: uuid::Uuid,
+        ) -> Result<Vec<ferrofin_model::entities_media::ChapterInfo>, ServiceError> {
+            Ok(Vec::new())
+        }
+        async fn delete_chapter_data(&self, _item_id: uuid::Uuid) -> Result<(), ServiceError> {
+            Err(ServiceError::backend("no chapter store attached"))
         }
     }
 
@@ -290,7 +396,7 @@ mod tests {
             virtual_folders: Arc::new(
                 ferrofin_traits::stubs::virtual_folders::DisabledVirtualFolderManager,
             ),
-            chapters: Arc::new(ferrofin_traits::stubs::chapters::NoChapters),
+            chapters: Arc::new(NoChapters),
             users: Arc::clone(&users) as Arc<dyn UserManager>,
             external_identities: Arc::new(
                 ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(
@@ -300,6 +406,7 @@ mod tests {
             remote_images: Arc::new(
                 crate::ldap_auth::provider::profile_image::FakeImages::default(),
             ),
+            media_segment_scan: Arc::new(NoScan),
         };
         (cx, users)
     }
@@ -423,7 +530,7 @@ mod tests {
     async fn an_extensions_reset_provider_is_listed_and_answers_its_users() {
         let (cx, users) = context_with_users().await;
         let extensions: Vec<Arc<dyn Extension>> = vec![Arc::new(DirectoryExtension)];
-        register_auth_providers(&extensions, &cx, &users);
+        register_auth_providers(&extensions, &cx, users.as_ref());
 
         let ids: Vec<Option<String>> = cx
             .users
@@ -473,7 +580,7 @@ mod tests {
     async fn an_extensions_auth_provider_is_listed_and_signs_its_users_in() {
         let (cx, users) = context_with_users().await;
         let extensions: Vec<Arc<dyn Extension>> = vec![Arc::new(DirectoryExtension)];
-        register_auth_providers(&extensions, &cx, &users);
+        register_auth_providers(&extensions, &cx, users.as_ref());
 
         let pair = |name: &str, id: &str| ferrofin_model::dto::NameIdPair {
             name: Some(name.to_owned()),
@@ -522,7 +629,7 @@ mod tests {
     #[test]
     fn registered_plugins_carry_each_extensions_seed_config_and_pages() {
         let extensions = builtin_extensions();
-        assert_eq!(extensions.len(), 5);
+        assert_eq!(extensions.len(), 6);
         let plugins = registered_plugins(&extensions);
         assert_eq!(plugins.len(), extensions.len());
         for (plugin, ext) in plugins.iter().zip(&extensions) {
@@ -542,7 +649,7 @@ mod tests {
     fn extension_ids_are_unique() {
         let ids: std::collections::HashSet<Uuid> =
             builtin_extensions().iter().map(|e| e.id()).collect();
-        assert_eq!(ids.len(), 5, "plugin ids double as /Plugins keys");
+        assert_eq!(ids.len(), 6, "plugin ids double as /Plugins keys");
     }
 
     #[tokio::test]
@@ -569,7 +676,11 @@ mod tests {
             "Jellyfin.Plugin.LDAP_Auth.LdapAuthenticationProviderPlugin"
         );
         assert!(!providers[0].is_enabled().await.expect("enabled"));
-        register_auth_providers(std::slice::from_ref(&ldap), &cx, &users);
+        assert!(
+            providers[0].counts_failed_passwords(),
+            "a refused password counts toward lockout, as upstream's"
+        );
+        register_auth_providers(std::slice::from_ref(&ldap), &cx, users.as_ref());
         let listed: Vec<Option<String>> = cx
             .users
             .get_authentication_providers()
@@ -616,6 +727,28 @@ mod tests {
             ferrofin_model::tasks::TaskTriggerInfoType::IntervalTrigger
         );
         assert_eq!(triggers[0].interval_ticks, Some(24 * 3600 * 10_000_000));
+    }
+
+    #[test]
+    fn single_sign_on_is_listed_under_its_own_guid_off_by_default_with_a_page() {
+        let sso = builtin_extensions()
+            .into_iter()
+            .find(|e| e.descriptor().name == "Single Sign-On")
+            .expect("Single Sign-On is a built-in extension");
+        // D15: a Ferrofin identity, never the community SSO-Auth plugin's.
+        assert_eq!(
+            sso.id(),
+            Uuid::parse_str("67a29a1d-e02b-4aaa-bba0-4b2275e765d0").expect("guid")
+        );
+        assert_ne!(
+            sso.id(),
+            Uuid::parse_str("505ce9d1-d916-42fa-86ca-673ef241d7df").expect("guid")
+        );
+        assert!(
+            !sso.descriptor().enabled,
+            "D1: off until an admin enables it"
+        );
+        assert_eq!(sso.config_pages().len(), 1, "its settings page");
     }
 
     #[tokio::test]

@@ -11,10 +11,10 @@ workspace = true
 
 [dependencies]
 ferrofin-traits.workspace = true
-ferrofin-core = { workspace = true, default-features = true }
 ferrofin-db.workspace = true
 ferrofin-providers.workspace = true
 ferrofin-util.workspace = true
+ferrofin-health.workspace = true
 chrono.workspace = true
 ferrofin-model.workspace = true
 async-trait = { workspace = true, default-features = true }
@@ -31,6 +31,9 @@ wasmtime-wasi.workspace = true
 reqwest = { workspace = true, default-features = false, features = ["blocking", "json", "query", "rustls", "stream"] }
 
 [dev-dependencies]
+# The concrete managers the tests run the host against; the host itself sees
+# only `ferrofin-traits`.
+ferrofin-core.workspace = true
 wat.workspace = true
 tempfile = { workspace = true, default-features = true }
 tracing-subscriber.workspace = true

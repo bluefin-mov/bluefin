@@ -107,9 +107,6 @@ fn dto(item: &BaseItemEntity) -> BaseItemDto {
 }
 #[async_trait]
 impl DtoService for TestDto {
-    async fn get_primary_image_aspect_ratio(&self, _: Uuid) -> Result<Option<f64>, ServiceError> {
-        Ok(None)
-    }
     async fn get_base_item_dto(
         &self,
         item: &BaseItemEntity,
@@ -132,15 +129,6 @@ impl DtoService for TestDto {
             "Home DTOs must retain their authenticated owner"
         );
         Ok(items.iter().map(dto).collect())
-    }
-    async fn get_item_by_name_dto(
-        &self,
-        item: &BaseItemEntity,
-        _: &DtoOptions,
-        _: Option<&[Uuid]>,
-        _: Option<&UserEntity>,
-    ) -> Result<BaseItemDto, ServiceError> {
-        Ok(dto(item))
     }
 }
 async fn request(state: AppState, method: &str, path: &str, body: Value) -> (StatusCode, Value) {

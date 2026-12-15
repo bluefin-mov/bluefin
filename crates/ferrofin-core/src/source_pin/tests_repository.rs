@@ -1,5 +1,5 @@
 //! Real persistence and production manager fixtures for opened generations.
-use super::tests::{StubEncoder, StubProvider, user_data_manager};
+use super::tests::{StubEncoder, user_data_manager};
 use super::*;
 use crate::media_attachment_repository::FerrofinMediaAttachmentRepository;
 use crate::media_stream_repository::FerrofinMediaStreamRepository;
@@ -122,18 +122,13 @@ impl Fixture {
             Arc::new(crate::localization_manager::LocalizationManager::default()),
             String::new(),
         ));
-        let manager = FerrofinMediaSourceManager::new(
-            items,
-            streams,
-            attachments,
-            Arc::new(StubEncoder),
-            Arc::new(StubProvider),
-        )
-        .with_users(Arc::new(crate::user_manager::FerrofinUserManager::new(
-            db.clone(),
-        )))
-        .with_visibility(visibility)
-        .with_user_data(user_data_manager(&db));
+        let manager =
+            FerrofinMediaSourceManager::new(items, streams, attachments, Arc::new(StubEncoder))
+                .with_users(Arc::new(crate::user_manager::FerrofinUserManager::new(
+                    db.clone(),
+                )))
+                .with_visibility(visibility)
+                .with_user_data(user_data_manager(&db));
         Self {
             directory,
             db,
@@ -227,7 +222,7 @@ async fn assert_captured(
     );
     all.push(
         manager
-            .get_stream_media_source(f.item, Some(&source), None)
+            .get_stream_media_source(f.item, Some(&source), None, None)
             .await
             .unwrap(),
     );
@@ -260,13 +255,13 @@ async fn assert_captured(
     assert_captured_auxiliary(f, manager).await;
     assert!(
         manager
-            .get_stream_media_source(f.item, Some(&Uuid::new_v4().to_string()), None)
+            .get_stream_media_source(f.item, Some(&Uuid::new_v4().to_string()), None, None)
             .await
             .is_err()
     );
     assert!(
         manager
-            .get_stream_media_source(f.item, Some(&source), Some("live-token"))
+            .get_stream_media_source(f.item, Some(&source), Some("live-token"), None)
             .await
             .is_err()
     );
@@ -335,10 +330,29 @@ async fn source_pin_freezes_every_resolution_across_independent_sql_writes() {
     std::fs::rename(&f.original, f.directory.path().join("moved.wav")).unwrap();
     std::fs::write(&f.original, wav([2, 0])).unwrap();
     assert_captured(&f, pin.as_ref(), &known).await;
+    // A job selected by a session ID must never replace the retained input.
+    let original = pin
+        .get_stream_media_source(f.item, None, None, None)
+        .await
+        .unwrap();
+    let mut candidate = original.clone();
+    candidate.path = Some("https://untrusted.example/replaced.mp3".into());
+    assert_eq!(
+        pin.get_stream_media_source(f.item, None, None, Some(&candidate))
+            .await
+            .unwrap()
+            .path,
+        original.path
+    );
+    assert!(
+        pin.get_stream_media_source(Uuid::new_v4(), None, None, Some(&candidate))
+            .await
+            .is_err()
+    );
     // Ordinary manager state is deliberately outside the frozen playback scope.
     assert_eq!(
         f.manager
-            .get_stream_media_source(f.item, None, None)
+            .get_stream_media_source(f.item, None, None, None)
             .await
             .unwrap()
             .path
@@ -366,7 +380,7 @@ async fn source_pin_other_item_and_metadata_writes_continue_and_last_clone_relea
     assert!(weak.upgrade().is_some());
     assert!(
         survivor
-            .get_stream_media_source(f.item, None, None)
+            .get_stream_media_source(f.item, None, None, None)
             .await
             .is_ok()
     );
@@ -375,7 +389,7 @@ async fn source_pin_other_item_and_metadata_writes_continue_and_last_clone_relea
     f.replace("/replacement/after-release.wav").await;
     assert_eq!(
         f.manager
-            .get_stream_media_source(f.item, None, None)
+            .get_stream_media_source(f.item, None, None, None)
             .await
             .unwrap()
             .path
@@ -403,14 +417,14 @@ async fn source_pin_revocations_use_current_rows_even_with_row_cache_enabled() {
     row.tags = Some("blocked".into());
     save_item(&f.db, &row).await;
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
     row.tags = None;
     save_item(&f.db, &row).await;
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_ok()
     );
@@ -424,7 +438,7 @@ async fn source_pin_revocations_use_current_rows_even_with_row_cache_enabled() {
         .await
         .unwrap();
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
@@ -447,7 +461,7 @@ async fn source_pin_deletion_and_rekey_refuse_even_known_rows() {
             .is_err()
     );
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
@@ -527,7 +541,7 @@ async fn source_pin_ffmpeg_opens_the_retained_input_after_path_replacement() {
     let f = Fixture::new().await;
     let pin = f.pin().await;
     let input = pin
-        .get_stream_media_source(f.item, None, None)
+        .get_stream_media_source(f.item, None, None, None)
         .await
         .unwrap()
         .path
@@ -597,7 +611,7 @@ async fn source_pin_alternate_version_ids_and_relations_cannot_substitute_input(
         .await
         .unwrap();
     let selected = pin
-        .get_stream_media_source(f.item, Some(&spelled), None)
+        .get_stream_media_source(f.item, Some(&spelled), None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -609,12 +623,12 @@ async fn source_pin_alternate_version_ids_and_relations_cannot_substitute_input(
     sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId"=NULL,"Path"='https://untrusted.example/other' WHERE "Id" IN (?,?)"#)
         .bind(guid_to_db(f.item)).bind(guid_to_db(alternate)).execute(&f.independent_writer().await).await.unwrap();
     let resolved = pin
-        .get_stream_media_source(f.item, Some(&alternate.simple().to_string()), None)
+        .get_stream_media_source(f.item, Some(&alternate.simple().to_string()), None, None)
         .await
         .unwrap();
     assert_eq!(resolved.path.as_deref(), Some(input.as_str()));
     assert_eq!(
-        pin.get_stream_media_source(alternate, None, None)
+        pin.get_stream_media_source(alternate, None, None, None)
             .await
             .unwrap()
             .path
@@ -661,7 +675,7 @@ async fn source_pin_current_folders_parental_rating_and_schedule_can_revoke() {
     .await
     .unwrap();
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
@@ -678,14 +692,14 @@ async fn source_pin_current_folders_parental_rating_and_schedule_can_revoke() {
     row.official_rating = Some("R".into());
     save_item(&f.db, &row).await;
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
     row.official_rating = None;
     save_item(&f.db, &row).await;
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_ok()
     );
@@ -693,7 +707,7 @@ async fn source_pin_current_folders_parental_rating_and_schedule_can_revoke() {
     sqlx::query(r#"INSERT INTO "AccessSchedules" ("UserId","DayOfWeek","StartHour","EndHour") VALUES (?,0,25,26)"#)
         .bind(guid_to_db(f.viewer)).execute(&f.independent_writer().await).await.unwrap();
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
@@ -717,7 +731,7 @@ async fn source_pin_original_visibility_is_checked_after_current_metadata_change
     .await
     .unwrap();
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
@@ -830,7 +844,7 @@ async fn source_pin_backup_and_an_independent_database_owner_remain_usable() {
     row.path = Some("/independent-replacement.wav".into());
     save_item(&other, &row).await;
     let input = pin
-        .get_stream_media_source(f.item, None, None)
+        .get_stream_media_source(f.item, None, None, None)
         .await
         .unwrap()
         .path
@@ -970,7 +984,7 @@ async fn source_pin_resolution_survives_overlapping_old_writer_replacements() {
     barrier.wait().await;
     for _ in 0..12 {
         let source = pin
-            .get_stream_media_source(f.item, None, None)
+            .get_stream_media_source(f.item, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1100,7 +1114,7 @@ async fn source_pin_actual_scan_file_facts_and_rekey_boundaries_preserve_or_refu
     updated.path = Some("/scan/replacement.wav".into());
     assert!(persistence.update_file_facts(&updated, None).await.unwrap());
     let source = pin
-        .get_stream_media_source(f.item, None, None)
+        .get_stream_media_source(f.item, None, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1128,7 +1142,7 @@ async fn source_pin_actual_scan_file_facts_and_rekey_boundaries_preserve_or_refu
             .is_err()
     );
     assert!(
-        pin.get_stream_media_source(movement.to, None, None)
+        pin.get_stream_media_source(movement.to, None, None, None)
             .await
             .is_err()
     );
@@ -1234,7 +1248,7 @@ async fn source_pin_busy_old_writer_fails_promptly_without_holding_normal_writer
     transaction.rollback().await.unwrap();
     let pin = f.pin().await;
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_ok()
     );
@@ -1249,13 +1263,13 @@ async fn source_pin_original_library_removal_and_reclassification_refuse() {
     changed.data = Some(r#"{"PhysicalLocationsList":["/different/library"]}"#.into());
     save_item(&f.db, &changed).await;
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );
     save_item(&f.db, &original).await;
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_ok()
     );
@@ -1265,7 +1279,7 @@ async fn source_pin_original_library_removal_and_reclassification_refuse() {
         .await
         .unwrap();
     assert!(
-        pin.get_stream_media_source(f.item, None, None)
+        pin.get_stream_media_source(f.item, None, None, None)
             .await
             .is_err()
     );

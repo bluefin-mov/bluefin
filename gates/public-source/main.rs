@@ -30,6 +30,9 @@ fn portable_home(line: &str) -> bool {
                 .unwrap_or("");
             let user_api = prefix == "/users/"
                 && (["forgotpassword", "authenticatebyname"].contains(&name.as_str())
+                    || (name == "authenticatebyname."
+                        && text[..at].ends_with("url post ")
+                        && (tail.is_empty() || tail.starts_with("/n")))
                     || [
                         "items",
                         "views",
@@ -283,6 +286,8 @@ mod tests {
     fn media_api_routes_are_not_home_directories() {
         for route in [
             "/Users/AuthenticateByName",
+            "URL POST /Users/AuthenticateByName.",
+            r#"URL POST /Users/AuthenticateByName.\n""#,
             "/Users/fixture-viewer/Items",
             "/Users/fixture-viewer/PlayedItems/123",
             "/Users/Public",

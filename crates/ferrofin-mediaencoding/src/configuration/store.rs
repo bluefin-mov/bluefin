@@ -1,20 +1,11 @@
-//! Port of `EncodingConfigurationStore` + `EncodingConfigurationFactory`.
+//! Port of `EncodingConfigurationStore`. Upstream's `EncodingConfigurationFactory`
+//! only hands the store to reflection-based registration; the composition root
+//! registers it directly instead. The C# constructor's `Key`/`ConfigurationType`
+//! are the `"encoding"` key the composition root passes with this validator and
+//! the key matches in the configuration manager and `handlers/config.rs`.
 
-use ferrofin_common::configuration::{
-    ConfigurationFactory, ConfigurationStore, ConfigurationValidationError, ValidatingConfiguration,
-};
+use ferrofin_common::configuration::{ConfigurationValidationError, ValidatingConfiguration};
 use ferrofin_model::configuration::EncodingOptions;
-
-/// The configuration key under which encoding options are stored.
-///
-/// Port of the `Key = "encoding"` set in the C# constructor.
-pub const ENCODING_KEY: &str = "encoding";
-
-/// The `type_key` identifying the [`EncodingOptions`] body of this store.
-///
-/// Port of the C# `ConfigurationType = typeof(EncodingOptions)`; Rust carries no
-/// runtime `Type`, so the fully-qualified type name stands in.
-pub const ENCODING_TYPE_KEY: &str = "ferrofin_model::configuration::EncodingOptions";
 
 /// Checks whether a directory exists on disk.
 ///
@@ -39,9 +30,8 @@ impl DirChecker for RealDirChecker {
 
 /// The `"encoding"` configuration store.
 ///
-/// Port of `EncodingConfigurationStore`. Beyond describing the store (via
-/// [`store`](Self::store)) it validates a proposed [`EncodingOptions`] change
-/// before it is persisted.
+/// Port of `EncodingConfigurationStore`: it validates a proposed
+/// [`EncodingOptions`] change before it is persisted.
 pub struct EncodingConfigurationStore<D: DirChecker = RealDirChecker> {
     dir_checker: D,
 }
@@ -56,17 +46,6 @@ impl<D: DirChecker> EncodingConfigurationStore<D> {
     /// Creates a store validating directory existence via `dir_checker`.
     pub fn new(dir_checker: D) -> Self {
         Self { dir_checker }
-    }
-
-    /// Returns the [`ConfigurationStore`] descriptor for encoding options.
-    ///
-    /// Port of the C# constructor's `Key`/`ConfigurationType` assignment.
-    #[must_use]
-    pub fn store(&self) -> ConfigurationStore {
-        ConfigurationStore {
-            key: ENCODING_KEY.to_owned(),
-            type_key: ENCODING_TYPE_KEY.to_owned(),
-        }
     }
 }
 
@@ -111,30 +90,9 @@ impl<D: DirChecker> ValidatingConfiguration for EncodingConfigurationStore<D> {
     }
 }
 
-/// Provides the encoding configuration store to the host at startup.
-///
-/// Port of `EncodingConfigurationFactory`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EncodingConfigurationFactory;
-
-impl ConfigurationFactory for EncodingConfigurationFactory {
-    /// Returns the single encoding [`ConfigurationStore`].
-    ///
-    /// Port of `EncodingConfigurationFactory.GetConfigurations`.
-    fn configurations(&self) -> Vec<ConfigurationStore> {
-        vec![ConfigurationStore {
-            key: ENCODING_KEY.to_owned(),
-            type_key: ENCODING_TYPE_KEY.to_owned(),
-        }]
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        ConfigurationFactory, DirChecker, ENCODING_KEY, EncodingConfigurationFactory,
-        EncodingConfigurationStore, ValidatingConfiguration,
-    };
+    use super::{DirChecker, EncodingConfigurationStore, ValidatingConfiguration};
     use ferrofin_model::configuration::EncodingOptions;
 
     /// A fake [`DirChecker`] answering from a fixed allow-list.
@@ -152,13 +110,6 @@ mod tests {
 
     fn json(o: &EncodingOptions) -> String {
         serde_json::to_string(o).unwrap()
-    }
-
-    #[test]
-    fn factory_exposes_encoding_store() {
-        let stores = EncodingConfigurationFactory.configurations();
-        assert_eq!(stores.len(), 1);
-        assert_eq!(stores[0].key, ENCODING_KEY);
     }
 
     #[test]

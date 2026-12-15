@@ -15,7 +15,17 @@ use uuid::Uuid;
 use ferrofin_traits::error::ServiceError;
 
 use crate::db_error::db_err;
+use crate::translate_query::ALTERNATE_VERSION_HIDDEN;
 use crate::user_entity_ext::{cached_guid_preference, cached_permission};
+
+/// A score-pass row: the candidate and its weighted-overlap score.
+#[derive(sqlx::FromRow)]
+struct ScoredRow {
+    #[sqlx(flatten)]
+    item: BaseItemEntity,
+    #[sqlx(rename = "_Score")]
+    score: i64,
+}
 
 /// Raw-SQL data access for similar items and movie recommendations.
 #[derive(Clone)]
@@ -30,10 +40,10 @@ impl SimilarItemsRepository {
     }
 
     /// Weighted-overlap similar items to `seed_id`, restricted to the stored
-    /// `candidate_types` and excluding the seed + `exclude_ids`, ranked by score
-    /// (stable tiebreak). This is phase 1 of the local provider — the score
-    /// pass; the manager runs the per-kind access/played filter over the ids
-    /// it returns.
+    /// `candidate_types` and excluding the seed + `exclude_ids`, ranked by score,
+    /// ties by item `Id`, each with its score. This is phase 1 of the local
+    /// provider — the score pass; the manager runs the per-kind access/played
+    /// filter over the ids it returns, and phase 3 re-reads the scores.
     ///
     /// Ports `MovieSimilarItemsProvider`'s per-dimension weights: each shared
     /// genre +10, tag +5, studio +5 (`ItemValues` type 2/3/4); each shared
@@ -44,7 +54,9 @@ impl SimilarItemsRepository {
     /// one map row per credited role, so the seed's side is its distinct
     /// people (upstream's `HashSet` of `PeopleId` per item): an actor in two
     /// parts on the seed counts once. The candidate side keeps every row, as
-    /// upstream's candidate list does.
+    /// upstream's candidate list does. A version whose primary is in its own
+    /// library is never a candidate (upstream's `hiddenVersionIds`), so it
+    /// takes no place in the window.
     ///
     /// An empty `candidate_types` matches nothing (C# has no provider for the
     /// kind, so nothing is scored).
@@ -54,14 +66,14 @@ impl SimilarItemsRepository {
         candidate_types: &[&str],
         exclude_ids: &[Uuid],
         limit: i32,
-    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+    ) -> Result<Vec<(BaseItemEntity, i64)>, ServiceError> {
         if candidate_types.is_empty() {
             return Ok(Vec::new());
         }
         let seed = guid_to_db(seed_id);
         let exclude_ids = ferrofin_db::padded_in_list(exclude_ids);
         let sql = weighted_similar_sql(candidate_types.len(), exclude_ids.len());
-        let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql)).bind(&seed);
+        let mut query = sqlx::query_as::<_, ScoredRow>(sqlx::AssertSqlSafe(sql)).bind(&seed);
         for type_name in candidate_types {
             query = query.bind((*type_name).to_owned());
         }
@@ -69,7 +81,49 @@ impl SimilarItemsRepository {
             query = query.bind(guid_to_db(*id));
         }
         query = query.bind(i64::from(limit.max(0)));
-        query.fetch_all(self.db.pool()).await.map_err(db_err)
+        let rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
+        Ok(rows.into_iter().map(|row| (row.item, row.score)).collect())
+    }
+
+    /// Phase 1 of C# `GetBatchSimilarItemsAsync` (`ComputeBatchScoresAsync`):
+    /// every seed's weighted-overlap score of every candidate of the stored
+    /// `candidate_types` other than the seed itself, as
+    /// `(seed, candidate, score)`, in one statement for all `seed_ids`. The
+    /// weights, the seed-side person de-dup and the hidden versions are
+    /// [`Self::weighted_similar_items`]'s.
+    ///
+    /// Unranked and uncut: the manager takes each seed's top `limit * 3` and
+    /// their union itself, because a SQL window function cost more than the
+    /// per-seed statements this replaces. An empty `seed_ids` or
+    /// `candidate_types` matches nothing.
+    pub(crate) async fn weighted_scores(
+        &self,
+        seed_ids: &[Uuid],
+        candidate_types: &[&str],
+    ) -> Result<Vec<(Uuid, Uuid, i64)>, ServiceError> {
+        if seed_ids.is_empty() || candidate_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let seeds = ferrofin_db::padded_in_list(seed_ids);
+        let sql = weighted_scores_sql(seeds.len(), candidate_types.len());
+        let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+        for seed in seeds {
+            query = query.bind(guid_to_db(*seed));
+        }
+        for type_name in candidate_types {
+            query = query.bind((*type_name).to_owned());
+        }
+        let rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(seed, candidate, score)| {
+                Some((
+                    Uuid::parse_str(&seed).ok()?,
+                    Uuid::parse_str(&candidate).ok()?,
+                    score,
+                ))
+            })
+            .collect())
     }
 
     /// One item's provider ids, keyed by provider name.
@@ -229,12 +283,14 @@ impl SimilarItemsRepository {
         let mut rows = query.fetch_all(self.db.pool()).await.map_err(db_err)?;
 
         // `GetPeopleNamesByItems`: credits in billing (`ListOrder`) order,
-        // grouped per item in first-appearance order. Upstream leaves equal
-        // `ListOrder`s across items in whatever order the database returns;
-        // the caller's item order (most recently played first) breaks them
-        // here, so the answer is stable.
-        let rank = |item: &str| db_ids.iter().position(|id| id == item);
-        rows.sort_by_key(|(item, _, list_order)| (*list_order, rank(item)));
+        // grouped per item in first-appearance order. Equal `ListOrder`s across
+        // items come back as upstream's statement returns them: SQLite walks its
+        // `IN` list in sorted `ItemId` order and its sorter keeps that order for
+        // ties, so the lower item id comes first, whatever order the caller
+        // passed the items in (the plan is recorded on gl-1799).
+        rows.sort_by(|(a_item, _, a_order), (b_item, _, b_order)| {
+            a_order.cmp(b_order).then_with(|| a_item.cmp(b_item))
+        });
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
         for (item, name, _) in rows {
             let index = if let Some(index) = groups.iter().position(|(id, _)| *id == item) {
@@ -286,6 +342,15 @@ impl SimilarItemsRepository {
     }
 }
 
+/// `MovieSimilarItemsProvider`'s item-value weights over `ItemValues` row
+/// `iv0`: a shared genre 10, studio 5, tag 5 (`Type` 2, 3, 4).
+const ITEM_VALUE_WEIGHT: &str =
+    r#"CASE iv0."Type" WHEN 2 THEN 10 WHEN 3 THEN 5 WHEN 4 THEN 5 ELSE 0 END"#;
+
+/// Its people weights over `Peoples` row `p0`: a shared director 50, an actor
+/// or guest star 15.
+const PERSON_WEIGHT: &str = r#"CASE p0."PersonType" WHEN 'Director' THEN 50 ELSE 15 END"#;
+
 /// The weighted-overlap statement of [`SimilarItemsRepository::weighted_similar_items`]
 /// for `type_count` candidate types and `exclude_count` excluded ids. Binds:
 /// `?1` the seed, then the types, then the excludes, then the limit.
@@ -295,18 +360,16 @@ fn weighted_similar_sql(type_count: usize, exclude_count: usize) -> String {
     // with `Id`+`Type` any more) walks every row of the candidate types
     // and builds an automatic index over `s` — `detail:similar` went from
     // 4.9 ms to 7.8 ms p50 on the bench corpus before the pin.
-    let mut sql = String::from(
-        r#"SELECT bi.* FROM (
+    let mut sql = format!(
+        r#"SELECT bi.*, s.score AS "_Score" FROM (
                SELECT scored."cand" AS id, SUM(scored."w") AS score FROM (
-                   SELECT ivm2."ItemId" AS "cand",
-                          CASE iv0."Type" WHEN 2 THEN 10 WHEN 3 THEN 5 WHEN 4 THEN 5 ELSE 0 END AS "w"
+                   SELECT ivm2."ItemId" AS "cand", {ITEM_VALUE_WEIGHT} AS "w"
                    FROM "ItemValuesMap" ivm0
                    JOIN "ItemValues" iv0 ON iv0."ItemValueId" = ivm0."ItemValueId"
                    JOIN "ItemValuesMap" ivm2 ON ivm2."ItemValueId" = ivm0."ItemValueId"
                    WHERE ivm0."ItemId" = ?1 AND iv0."Type" IN (2, 3, 4)
                    UNION ALL
-                   SELECT pm2."ItemId" AS "cand",
-                          CASE p0."PersonType" WHEN 'Director' THEN 50 ELSE 15 END AS "w"
+                   SELECT pm2."ItemId" AS "cand", {PERSON_WEIGHT} AS "w"
                    FROM (SELECT DISTINCT "PeopleId" FROM "PeopleBaseItemMap"
                          WHERE "ItemId" = ?1) pm0
                    JOIN "Peoples" p0 ON p0."Id" = pm0."PeopleId"
@@ -330,6 +393,9 @@ fn weighted_similar_sql(type_count: usize, exclude_count: usize) -> String {
         sql.push_str(&(next + i).to_string());
     }
     sql.push(')');
+    // `hiddenVersionIds`: a version behind a primary in its own library
+    // scores nothing (`ComputeBatchScoresAsync`).
+    sql.push_str(ALTERNATE_VERSION_HIDDEN);
     next += type_count;
     if exclude_count > 0 {
         sql.push_str(r#" AND bi."Id" NOT IN ("#);
@@ -343,9 +409,84 @@ fn weighted_similar_sql(type_count: usize, exclude_count: usize) -> String {
         sql.push(')');
         next += exclude_count;
     }
-    sql.push_str(r#" ORDER BY s.score DESC, bi."SortName" ASC, bi."Id" ASC LIMIT ?"#);
+    // Ties by `Id`: Jellyfin's stable sort keeps its unordered candidate
+    // query's row order, in practice ascending id (owner decision 2026-10-24).
+    sql.push_str(r#" ORDER BY s.score DESC, bi."Id" ASC LIMIT ?"#);
     sql.push_str(&next.to_string());
     sql
+}
+
+/// The statement of [`SimilarItemsRepository::weighted_scores`] for
+/// `seed_count` seeds and `type_count` candidate types. Binds: the seeds
+/// (`?1`…, both arms read them), then the types.
+fn weighted_scores_sql(seed_count: usize, type_count: usize) -> String {
+    let seeds = ferrofin_db::numbered_placeholders(1..=seed_count);
+    let types = ferrofin_db::numbered_placeholders(seed_count + 1..=seed_count + type_count);
+    // `CROSS JOIN`: each seed's own values drive the genre arm. From 8
+    // (padded) seeds on, the planner otherwise starts from every genre, tag
+    // and studio row and probes the map for each seed. The type set filters
+    // the grouped pairs, outside `s`: written into the arms' `WHERE`, it
+    // became an `ItemId` seek per movie for every shared value, about 5x
+    // slower on 3,000 movies. The plan test catches both shapes. The hidden
+    // versions (`hiddenVersionIds`, a version behind a primary in its own
+    // library) are one set built off the partial `PrimaryVersionId` index,
+    // the versions alone; it must stay the rule `ALTERNATE_VERSION_HIDDEN`
+    // states, which `a_version_hidden_behind_its_primary_is_never_scored`
+    // checks on both passes.
+    format!(
+        r#"SELECT s."seed", s."cand", s."score" FROM (
+               SELECT scored."seed", scored."cand", SUM(scored."w") AS "score" FROM (
+                   SELECT ivm0."ItemId" AS "seed", ivm2."ItemId" AS "cand",
+                          {ITEM_VALUE_WEIGHT} AS "w"
+                   FROM "ItemValuesMap" ivm0
+                   CROSS JOIN "ItemValues" iv0 ON iv0."ItemValueId" = ivm0."ItemValueId"
+                   CROSS JOIN "ItemValuesMap" ivm2 ON ivm2."ItemValueId" = ivm0."ItemValueId"
+                   WHERE ivm0."ItemId" IN ({seeds}) AND iv0."Type" IN (2, 3, 4)
+                   UNION ALL
+                   SELECT pm0."ItemId", pm2."ItemId", {PERSON_WEIGHT}
+                   FROM (SELECT DISTINCT "ItemId", "PeopleId" FROM "PeopleBaseItemMap"
+                         WHERE "ItemId" IN ({seeds})) pm0
+                   JOIN "Peoples" p0 ON p0."Id" = pm0."PeopleId"
+                   JOIN "PeopleBaseItemMap" pm2 ON pm2."PeopleId" = pm0."PeopleId"
+                   WHERE p0."PersonType" IN ('Director', 'Actor', 'GuestStar')
+               ) scored
+               WHERE scored."cand" <> scored."seed"
+               GROUP BY scored."seed", scored."cand"
+           ) s
+           WHERE s."cand" IN (SELECT "Id" FROM "BaseItems" WHERE "Type" IN ({types}))
+             AND s."cand" NOT IN (SELECT v."Id" FROM "BaseItems" v
+                                  WHERE v."PrimaryVersionId" IS NOT NULL
+                                    AND EXISTS (SELECT 1 FROM "BaseItems" p
+                                                WHERE p."Id" = v."PrimaryVersionId"
+                                                  AND p."TopParentId" IS v."TopParentId"))"#
+    )
+}
+
+/// Test hooks for the manager's tests.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use ferrofin_db::Database;
+
+    /// Drops `PeopleBaseItemMap`, so the score pass fails while the item and
+    /// provider-id reads still work: a database error confined to the local
+    /// scorer.
+    pub(crate) async fn break_the_score_pass(db: &Database) {
+        sqlx::query(r#"DROP TABLE "PeopleBaseItemMap""#)
+            .execute(db.writer())
+            .await
+            .expect("drop PeopleBaseItemMap");
+    }
+
+    /// Clears `id`'s `PresentationUniqueKey`, the keyless shape v12.4 writes
+    /// for a guide programme and an adopted row can carry. The writer always
+    /// fills the key in, so a test needs the raw update.
+    pub(crate) async fn clear_presentation_key(db: &Database, id: uuid::Uuid) {
+        sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
+            .bind(ferrofin_db::store::guid_to_db(id))
+            .execute(db.writer())
+            .await
+            .expect("clear presentation key");
+    }
 }
 
 #[cfg(test)]
@@ -356,7 +497,8 @@ mod tests {
     /// `PeopleBaseItemMap` primary key (`ItemId`, `PeopleId`, `Role`), whose
     /// order already makes them distinct, so the `DISTINCT` adds no temp
     /// B-tree; the candidate side still seeks by `PeopleId`. The genre arm and
-    /// the `Id`-driven `BaseItems` join are unchanged.
+    /// the `Id`-driven `BaseItems` join are unchanged, and a version's primary
+    /// is one primary-key probe.
     #[tokio::test]
     async fn the_seed_people_are_read_distinct_off_the_map_key() {
         let db = Database::connect_in_memory().await.expect("db");
@@ -378,11 +520,62 @@ mod tests {
             "SEARCH pm2 USING COVERING INDEX IX_PeopleBaseItemMap_PeopleId_ItemId (PeopleId=?)",
             "SEARCH ivm0 USING INDEX IX_ItemValuesMap_ItemId (ItemId=?)",
             "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)",
+            // A version's primary, for the hidden-version rule.
+            "SEARCH p USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)",
         ] {
             assert!(plan.iter().any(|d| d == step), "{step} not in {plan:#?}");
         }
         assert!(
             !plan.iter().any(|d| d.contains("FOR DISTINCT")),
+            "{plan:#?}"
+        );
+    }
+
+    /// The batched score pass seeks each seed's values and people by
+    /// `ItemId`, fans out by value and person id alone, and reads the type
+    /// set off the covering `Type` index once: no `BaseItems` row per pair and
+    /// no `ItemId` seek per candidate. The hidden versions come off the
+    /// partial `PrimaryVersionId` index, never a scan of `BaseItems`.
+    #[tokio::test]
+    async fn the_batched_scores_start_from_each_seed_and_read_the_types_once() {
+        let db = Database::connect_in_memory().await.expect("db");
+        db.run_migrations().await.expect("migrations");
+        // Eight seeds: the padded list a default request (5 + 5 baselines)
+        // binds, and the size from which an unpinned join order flips.
+        let explain = format!("EXPLAIN QUERY PLAN {}", super::weighted_scores_sql(8, 3));
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain));
+        for seed in 0..8 {
+            query = query.bind(format!("seed-{seed}"));
+        }
+        for kind in ["Movie", "Trailer", "LiveTvProgram"] {
+            query = query.bind(kind);
+        }
+        let plan: Vec<String> = query
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect();
+        for step in [
+            "SEARCH ivm0 USING INDEX IX_ItemValuesMap_ItemId (ItemId=?)",
+            "SEARCH ivm2 USING COVERING INDEX sqlite_autoindex_ItemValuesMap_1 (ItemValueId=?)",
+            "SEARCH PeopleBaseItemMap USING COVERING INDEX sqlite_autoindex_PeopleBaseItemMap_1 (ItemId=?)",
+            "SEARCH pm2 USING COVERING INDEX IX_PeopleBaseItemMap_PeopleId_ItemId (PeopleId=?)",
+            "SEARCH BaseItems USING COVERING INDEX IX_BaseItems_Type_TopParentId_Id (Type=?)",
+            // The hidden versions: the versions alone, each primary by id.
+            "SEARCH v USING INDEX IX_BaseItems_PrimaryVersionId (PrimaryVersionId>?)",
+            "SEARCH p EXISTS USING COVERING INDEX IX_BaseItems_TopParentId_Id (TopParentId=? AND Id=?)",
+        ] {
+            assert!(plan.iter().any(|d| d == step), "{step} not in {plan:#?}");
+        }
+        assert!(
+            !plan.iter().any(|d| d.contains("FOR DISTINCT")
+                || d.contains("SCAN BaseItems")
+                // Not `SCAN pm0`, the seed's people off the map key.
+                || ["SCAN v", "SCAN p"]
+                    .iter()
+                    .any(|scan| d == scan || d.starts_with(&format!("{scan} ")))),
             "{plan:#?}"
         );
     }

@@ -24,7 +24,7 @@
 //! - the C# per-request `HttpContext.Items["AuthorizationInfo"]` cache is dropped
 //!   (the HTTP layer, Wave 7, may cache the resolved value itself);
 //! - token freshness bookkeeping is preserved: a device seen more than
-//!   [`DEVICE_ACTIVITY_REFRESH_MINUTES`] ago, or reporting a changed
+//!   `DEVICE_ACTIVITY_REFRESH_MINUTES` ago, or reporting a changed
 //!   device-name/app-version, has its row updated (skipping cast receivers,
 //!   matching upstream `allowTokenInfoUpdate`).
 
@@ -36,6 +36,7 @@ use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::security::{ApiKeyEntity, DeviceEntity};
 use ferrofin_db::store::datetime_to_db;
+use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use uuid::Uuid;
 
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -157,19 +158,25 @@ impl FerrofinAuthorizationContext {
         None
     }
 
-    /// Reads the (single) authorization header, honouring the legacy
-    /// `X-Emby-Authorization` header when legacy auth is enabled.
+    /// Reads the (single) authorization header C# `GetAuthorizationDictionary`
+    /// parses: `Authorization`, or `X-Emby-Authorization` when legacy auth is
+    /// enabled and `Authorization` is absent or empty.
     ///
     /// Takes the pre-resolved `legacy` flag for the same reason as
     /// [`Self::resolve_token`].
     fn authorization_header(request: &RequestContext, legacy: bool) -> Option<&str> {
-        if let Some(value) = request.header("Authorization") {
-            return Some(value);
-        }
-        if legacy {
+        // `string.IsNullOrEmpty(StringValues)` joins the nonempty values, so a
+        // repeated `Authorization` is empty only when every copy is.
+        if legacy
+            && request
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+                .all(|(_, value)| value.is_empty())
+        {
             return request.header("X-Emby-Authorization");
         }
-        None
+        request.header("Authorization")
     }
 
     /// Resolves a device token from the database into the auth info,
@@ -209,25 +216,41 @@ impl FerrofinAuthorizationContext {
             .to_ascii_lowercase()
             .contains("chromecast");
 
-        match info.device.as_deref().map(str::trim) {
-            None | Some("") => info.device = Some(device.device_name.clone()),
-            Some(name) if !name.eq_ignore_ascii_case(&device.device_name) && allow_update => {
+        // `string.IsNullOrWhiteSpace` picks the stored value; any other is
+        // compared and kept as sent, its spaces included.
+        match info
+            .device
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            None => info.device = Some(device.device_name.clone()),
+            Some(name)
+                if !equals_ordinal_ignore_case(name, &device.device_name) && allow_update =>
+            {
                 update = true;
                 device.device_name = name.to_owned();
             }
             _ => {}
         }
 
-        match info.version.as_deref().map(str::trim) {
-            None | Some("") => info.version = Some(device.app_version.clone()),
-            Some(version) if !version.eq_ignore_ascii_case(&device.app_version) && allow_update => {
+        match info
+            .version
+            .as_deref()
+            .filter(|version| !version.trim().is_empty())
+        {
+            None => info.version = Some(device.app_version.clone()),
+            Some(version)
+                if !equals_ordinal_ignore_case(version, &device.app_version) && allow_update =>
+            {
                 update = true;
                 device.app_version = version.to_owned();
             }
             _ => {}
         }
 
-        if (Utc::now() - device.date_last_activity).num_minutes() > DEVICE_ACTIVITY_REFRESH_MINUTES
+        // `TotalMinutes > 3` is fractional: `num_minutes` would truncate to 4.
+        if Utc::now() - device.date_last_activity
+            > chrono::TimeDelta::minutes(DEVICE_ACTIVITY_REFRESH_MINUTES)
         {
             device.date_last_activity = Utc::now();
             update = true;
@@ -248,8 +271,8 @@ impl FerrofinAuthorizationContext {
             ));
         }
 
+        // `UpdateDevice` leaves `DateModified` at the creation instant.
         if update {
-            device.date_modified = Utc::now();
             self.update_device(&device).await?;
         }
         // Cache the row exactly as it now exists (post-refresh), so a hit
@@ -328,15 +351,13 @@ impl FerrofinAuthorizationContext {
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
         sqlx::query(
             r#"UPDATE "Devices" SET
-                "DeviceName" = ?2, "AppVersion" = ?3,
-                "DateLastActivity" = ?4, "DateModified" = ?5
+                "DeviceName" = ?2, "AppVersion" = ?3, "DateLastActivity" = ?4
                WHERE "Id" = ?1"#,
         )
         .bind(device.id)
         .bind(&device.device_name)
         .bind(&device.app_version)
         .bind(datetime_to_db(device.date_last_activity))
-        .bind(datetime_to_db(device.date_modified))
         .execute(self.db.writer())
         .await
         .map_err(db_err)?;
@@ -832,20 +853,6 @@ mod tests {
         ) -> Result<String, ServiceError> {
             self.get_smart_api_url(&RequestContext::default()).await
         }
-        async fn get_local_api_url(
-            &self,
-            _hostname: &str,
-            _scheme: Option<&str>,
-            _port: Option<u16>,
-        ) -> Result<String, ServiceError> {
-            unreachable!()
-        }
-        fn expand_virtual_path(&self, path: &str) -> String {
-            path.to_owned()
-        }
-        fn reverse_virtual_path(&self, path: &str) -> String {
-            path.to_owned()
-        }
     }
 
     #[test]
@@ -1145,11 +1152,72 @@ mod tests {
                 header_request("X-Emby-Authorization", r#"MediaBrowser Token="dev-tok""#),
             ),
             (
+                "X-Emby-Authorization header beside an empty Authorization",
+                RequestContext {
+                    headers: vec![
+                        ("Authorization".to_owned(), String::new()),
+                        (
+                            "X-Emby-Authorization".to_owned(),
+                            r#"MediaBrowser Token="dev-tok""#.to_owned(),
+                        ),
+                    ],
+                    ..Default::default()
+                },
+            ),
+            (
                 "Emby authorization scheme",
                 header_request("Authorization", r#"Emby Token="dev-tok""#),
             ),
             ("api_key query parameter", query_request("api_key=dev-tok")),
         ]
+    }
+
+    /// Which header `GetAuthorizationDictionary` parses: `Authorization`
+    /// unless legacy authorization is on and `string.IsNullOrEmpty` holds for
+    /// it, which `StringValues` answers on its nonempty values joined.
+    #[test]
+    fn authorization_header_falls_back_only_when_every_authorization_is_empty() {
+        let request = |headers: &[(&str, &str)]| RequestContext {
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        let pick = FerrofinAuthorizationContext::authorization_header;
+        let emby = ("X-Emby-Authorization", "emby");
+
+        assert_eq!(
+            pick(&request(&[("Authorization", ""), emby]), true),
+            Some("emby")
+        );
+        assert_eq!(
+            pick(&request(&[("Authorization", ""), emby]), false),
+            Some("")
+        );
+        assert_eq!(pick(&request(&[emby]), true), Some("emby"));
+        assert_eq!(pick(&request(&[emby]), false), None);
+        assert_eq!(
+            pick(
+                &request(&[("Authorization", ""), ("Authorization", ""), emby]),
+                true
+            ),
+            Some("emby"),
+            "two empty values are empty"
+        );
+        // A nonempty second value makes the header present; C# then parses
+        // its first value, the empty one (Jellyfin 12.4 answers 401).
+        assert_eq!(
+            pick(
+                &request(&[("Authorization", ""), ("Authorization", "a"), emby]),
+                true
+            ),
+            Some("")
+        );
+        assert_eq!(
+            pick(&request(&[("Authorization", "a"), emby]), true),
+            Some("a")
+        );
     }
 
     /// The modern (non-legacy) credential forms, presenting the same token.
@@ -1440,23 +1508,114 @@ mod tests {
     /// Seeds the standard device row (`dev-tok` → user `uid`).
     async fn seed_device(db: &Database, uid: Uuid) {
         let now = Utc::now();
+        seed_device_dated(db, uid, now, now).await;
+    }
+
+    /// [`seed_device`] with the row last active at `last_activity` and
+    /// modified at `modified`.
+    async fn seed_device_dated(
+        db: &Database,
+        uid: Uuid,
+        last_activity: chrono::DateTime<Utc>,
+        modified: chrono::DateTime<Utc>,
+    ) {
         sqlx::query(
             r#"INSERT INTO "Devices"
                ("AccessToken", "AppName", "AppVersion", "DateCreated",
                 "DateLastActivity", "DateModified", "DeviceId", "DeviceName",
                 "IsActive", "UserId")
-               VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?5, ?6, 1, ?7)"#,
+               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, 1, ?8)"#,
         )
         .bind("dev-tok")
         .bind("Web")
         .bind("1.0")
-        .bind(datetime_to_db(now))
+        .bind(datetime_to_db(last_activity))
+        .bind(datetime_to_db(modified))
         .bind("dev-1")
         .bind("Firefox")
         .bind(ferrofin_db::store::guid_to_db(uid))
         .execute(db.writer())
         .await
         .expect("insert device");
+    }
+
+    /// The `dev-tok` row's `(DeviceName, AppVersion, DateLastActivity,
+    /// DateModified)`, the dates as stored text.
+    async fn stored_device(db: &Database) -> (String, String, String, String) {
+        use ferrofin_traits::devices::{DeviceManager as _, DeviceQuery};
+        let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone())
+            .get_devices(&DeviceQuery::default())
+            .await
+            .expect("devices");
+        let device = devices
+            .items
+            .into_iter()
+            .find(|d| d.access_token == "dev-tok")
+            .expect("device row");
+        (
+            device.device_name,
+            device.app_version,
+            datetime_to_db(device.date_last_activity),
+            datetime_to_db(device.date_modified),
+        )
+    }
+
+    /// `AuthorizationContext.cs` rewrites a reported device name and app
+    /// version through `UpdateDevice`, which leaves `DateModified` at the
+    /// creation instant the `Device` constructor gave it.
+    #[tokio::test]
+    async fn a_refresh_rewrites_name_and_version_but_not_date_modified() {
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0x31);
+        crate::test_support::seed_user(&db, uid).await;
+        let modified = Utc::now() - chrono::TimeDelta::days(1);
+        seed_device_dated(&db, uid, Utc::now(), modified).await;
+
+        let request = header_request(
+            "Authorization",
+            r#"MediaBrowser Token="dev-tok", Device="Den TV", Version="2.0""#,
+        );
+        let info = context(db.clone())
+            .get_authorization_info(&request)
+            .await
+            .expect("info");
+        assert!(info.is_authenticated);
+
+        let (name, version, _, stored_modified) = stored_device(&db).await;
+        assert_eq!((name.as_str(), version.as_str()), ("Den TV", "2.0"));
+        assert_eq!(stored_modified, datetime_to_db(modified));
+    }
+
+    /// `(DateTime.UtcNow - device.DateLastActivity).TotalMinutes > 3`: a
+    /// fractional comparison, so a row idle 3½ minutes is refreshed and one
+    /// idle just under 3 is not.
+    #[tokio::test]
+    async fn activity_is_refreshed_once_more_than_three_minutes_have_passed() {
+        for (idle, refreshed) in [
+            (chrono::TimeDelta::seconds(210), true),
+            (chrono::TimeDelta::seconds(170), false),
+        ] {
+            let db = crate::test_support::test_db().await;
+            let uid = Uuid::from_u128(0x32);
+            crate::test_support::seed_user(&db, uid).await;
+            let modified = Utc::now() - chrono::TimeDelta::days(1);
+            let last_activity = Utc::now() - idle;
+            seed_device_dated(&db, uid, last_activity, modified).await;
+
+            let info = context(db.clone())
+                .get_authorization_info(&token_request())
+                .await
+                .expect("info");
+            assert!(info.is_authenticated);
+
+            let (_, _, stored_activity, stored_modified) = stored_device(&db).await;
+            assert_eq!(
+                stored_activity != datetime_to_db(last_activity),
+                refreshed,
+                "idle {idle}"
+            );
+            assert_eq!(stored_modified, datetime_to_db(modified), "idle {idle}");
+        }
     }
 
     fn token_request() -> RequestContext {
@@ -1744,8 +1903,8 @@ mod tests {
         let fresh_request = header_request("Authorization", r#"MediaBrowser Token="fresh-tok""#);
         let info = ctx.get_authorization_info(&fresh_request).await.unwrap();
         assert!(!info.is_authenticated);
-        let mut fresh = devices
-            .get_device_by_access_token("dev-tok")
+        let mut fresh = ctx
+            .device_by_token("dev-tok")
             .await
             .expect("token lookup")
             .expect("seeded device");
@@ -1773,8 +1932,8 @@ mod tests {
         let ctx = context(db.clone()).with_auth_cache(Arc::clone(&cache));
         let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone())
             .with_auth_cache(Arc::clone(&cache));
-        let mut other = devices
-            .get_device_by_access_token("dev-tok")
+        let mut other = ctx
+            .device_by_token("dev-tok")
             .await
             .expect("token lookup")
             .expect("seeded device");
@@ -1793,8 +1952,8 @@ mod tests {
         }
         assert_eq!(cache.len(), 2);
 
-        let device = devices
-            .get_device_by_access_token("dev-tok")
+        let device = ctx
+            .device_by_token("dev-tok")
             .await
             .expect("token lookup")
             .expect("seeded device");
@@ -1834,8 +1993,8 @@ mod tests {
         let ctx = context(db.clone()).with_auth_cache(Arc::clone(&cache));
         let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone())
             .with_auth_cache(Arc::clone(&cache));
-        let device = devices
-            .get_device_by_access_token("dev-tok")
+        let device = ctx
+            .device_by_token("dev-tok")
             .await
             .expect("token lookup")
             .expect("seeded device");

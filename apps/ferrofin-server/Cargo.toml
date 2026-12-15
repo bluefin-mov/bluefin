@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+repository.workspace = true
 description = "Bluefin media server, a Rust fork of Ferrofin implementing the Jellyfin API"
 
 [lints]
@@ -24,7 +25,7 @@ bluefin-mesh-connect = { workspace = true, default-features = true, features = [
 bluefin-iroh-server = { workspace = true, default-features = true }
 bluefin-contract = { workspace = true, default-features = true }
 bluefin-discovery = { workspace = true, default-features = true }
-ferrofin-util.workspace = true
+ferrofin-util = { workspace = true, features = ["reqwest"] }
 # every impl crate — this is the composition root that assembles them
 ferrofin-api.workspace = true
 ferrofin-core = { workspace = true, default-features = true }
@@ -63,9 +64,13 @@ config.workspace = true
 toml_edit.workspace = true      # the settings page's save edits config.toml keeping its comments
 serde = { workspace = true, default-features = true, features = ["derive"] }
 serde_json = { workspace = true, default-features = true }  # best-effort system.json pre-read for log retention
+sha2 = { workspace = true, default-features = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
+# the daily log file's local date (log_yyyyMMdd.log); the live_tv_artwork and
+# item_visibility tests date their guide fixture with it too.
+chrono.workspace = true
 # OTLP trace export (off unless OTEL_EXPORTER_OTLP_ENDPOINT is set); see PLAN_TRACES.
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
@@ -74,18 +79,25 @@ tracing-opentelemetry.workspace = true
 
 [dev-dependencies]
 iroh = { workspace = true, default-features = false, features = ["tls-ring"] }
-sha2 = { workspace = true, default-features = true }
+# export_jellyfin: the backup archives the loss report counts.
+zip.workspace = true
 # state.rs storage test, planner.rs label test: the virtual-folder fake that counts full listings.
 ferrofin-api = { workspace = true, features = ["test-util"] }
-# live_tv_artwork, item_visibility: date the guide fixture, whose window follows the clock.
-chrono.workspace = true
+# sso_settings and sso_sign_in: the fake identity provider a saved provider's
+# discovery, and a sign-in, are tested against.
+ferrofin-extensions = { workspace = true, features = ["test-util"] }
 # manpage test: renders contrib/debian/ferrofin-server.1 from the clap `Cli`.
 clap_mangen.workspace = true
 tempfile = { workspace = true, default-features = true }
 # `[Theory]`/`[InlineData]` transliterations.
 rstest.workspace = true
 # restart integration test: drives the real `run()` over loopback HTTP.
-reqwest = { workspace = true, default-features = false, features = ["json", "query", "rustls", "stream"] }
+reqwest = { workspace = true, default-features = false, features = ["json", "query", "rustls", "stream", "gzip", "brotli", "deflate"] }
+# oidc_keycloak: the form it signs in with at Keycloak's login page.
+form_urlencoded.workspace = true
+# oidc_keycloak: the client secret as the token request's Basic credentials,
+# which the log must not hold either.
+base64.workspace = true
 # HTTPS tests: a self-signed certificate, written as the PKCS#12 Jellyfin reads.
 rcgen.workspace = true
 tokio = { workspace = true, default-features = true, features = ["full", "macros", "rt-multi-thread", "test-util"] }
@@ -114,6 +126,10 @@ image = { workspace = true, default-features = false, features = ["bmp", "gif", 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true
 
+# `bootstrap::disable_transparent_huge_pages`: the `prctl` opt-out.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 # ── Debian package (cargo-nfpm, also used by the release workflow) ──
 [package.metadata.nfpm]
 name = "ferrofin"
@@ -132,9 +148,9 @@ homepage = "https://github.com/glopyglerky/bluefin"
 description = """Jellyfin-compatible media server written in Rust
 Bluefin serves the Jellyfin HTTP API, so existing Jellyfin web, mobile and
 TV clients connect to it unchanged. It can adopt an existing Jellyfin
-database in place. Adoption is one-way: Ferrofin keeps a
-jellyfin.db.pre-ferrofin backup, then migrates the database, which may not
-open under Jellyfin again. This package installs the server, a systemd
+database in place, keeping a jellyfin.db.pre-ferrofin backup, and export
+a stopped data directory back to Jellyfin's docker image with
+ferrofin-server export-jellyfin. This package installs the server, a systemd
 unit, configuration and the service user; ffmpeg and the web client come
 from jellyfin-ffmpeg8 and jellyfin-web."""
 # The glibc floor is enforced: release.yml builds against GLIBC_FLOOR and fails
@@ -145,6 +161,8 @@ contents = [
     { src = "contrib/systemd/ferrofin.service", dst = "/lib/systemd/system/ferrofin.service", file_info = { mode = 420 } },
     { src = "contrib/debian/config.toml", dst = "/etc/ferrofin/config.toml", type = "config", file_info = { mode = 416 } },
     { src = "contrib/debian/copyright", dst = "/usr/share/doc/ferrofin/copyright", file_info = { mode = 420 } },
+    # Generated by scripts/third-party-notices.sh, which must run first; the copyright file points to it.
+    { src = "target/THIRD-PARTY-NOTICES.txt", dst = "/usr/share/doc/ferrofin/THIRD-PARTY-NOTICES.txt", file_info = { mode = 420 } },
     { src = "README.md", dst = "/usr/share/doc/ferrofin/README.md", file_info = { mode = 420 } },
     { src = "docs/INSTALL.md", dst = "/usr/share/doc/ferrofin/INSTALL.md", file_info = { mode = 420 } },
     { src = "docs/CONFIG.md", dst = "/usr/share/doc/ferrofin/CONFIG.md", file_info = { mode = 420 } },

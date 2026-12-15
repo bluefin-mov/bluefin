@@ -351,7 +351,7 @@ impl Fixture {
             .wired
             .state
             .media_sources
-            .get_stream_media_source(id, None, None)
+            .get_stream_media_source(id, None, None, None)
             .await
             .unwrap();
         self.wired
@@ -380,7 +380,7 @@ async fn normal_library_pin_and_registered_production_tv_route() {
         .wired
         .state
         .media_sources
-        .get_stream_media_source(item, None, None)
+        .get_stream_media_source(item, None, None, None)
         .await
         .unwrap();
     let pin = f
@@ -395,7 +395,11 @@ async fn normal_library_pin_and_registered_production_tv_route() {
         )
         .await
         .expect("normal PathInfos/physical ancestry must admit");
-    assert!(pin.get_stream_media_source(item, None, None).await.is_ok());
+    assert!(
+        pin.get_stream_media_source(item, None, None, None)
+            .await
+            .is_ok()
+    );
     let (status, info) = call(&f.app, "GET", "/Bluefin/TV/v1", &f.token, Value::Null).await;
     assert_eq!(
         status,
@@ -1307,7 +1311,7 @@ async fn scoped_subtitle_and_attachment_resolvers_cannot_reuse_replacement_cache
     let scoped = f.scoped(item).await;
     let captured = scoped
         .media_sources
-        .get_stream_media_source(id, None, None)
+        .get_stream_media_source(id, None, None, None)
         .await
         .unwrap();
     let attachment = captured
@@ -1331,14 +1335,20 @@ async fn scoped_subtitle_and_attachment_resolvers_cannot_reuse_replacement_cache
         .get_attachment(id, source_id, attachment.index)
         .await
         .unwrap();
-    assert_eq!(current.data, b"REPLACEMENT-INPUT");
+    let read = |mut file: ferrofin_traits::filesystem::OpenedFile| {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file.reader, &mut bytes).unwrap();
+        bytes
+    };
+    assert_eq!(read(current.file), b"REPLACEMENT-INPUT");
     let held = scoped
         .attachments
         .get_attachment(id, source_id, attachment.index)
         .await
         .unwrap();
     assert_eq!(
-        held.data, b"ORIGINAL-EMBEDDED",
+        read(held.file),
+        b"ORIGINAL-EMBEDDED",
         "must not reuse ordinary replacement attachment cache"
     );
     let text = scoped
@@ -1372,7 +1382,7 @@ async fn embedded_subtitle_extraction_failure_uses_real_filter_without_logging_i
     let scoped = f.scoped(&item).await;
     let source = scoped
         .media_sources
-        .get_stream_media_source(uuid::Uuid::parse_str(&item).unwrap(), None, None)
+        .get_stream_media_source(uuid::Uuid::parse_str(&item).unwrap(), None, None, None)
         .await
         .unwrap();
     let subtitle = source
@@ -2023,7 +2033,7 @@ async fn actual_child_panic_and_failed_start_retain_input_until_reaped() {
         let scoped = f.scoped(&f.item).await;
         let source = scoped
             .media_sources
-            .get_stream_media_source(uuid::Uuid::parse_str(&f.item).unwrap(), None, None)
+            .get_stream_media_source(uuid::Uuid::parse_str(&f.item).unwrap(), None, None, None)
             .await
             .unwrap();
         let owner = std::sync::Arc::downgrade(&scoped.media_sources);

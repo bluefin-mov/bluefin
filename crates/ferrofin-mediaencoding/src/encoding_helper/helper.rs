@@ -5,15 +5,12 @@
 //! bitrate/quality/thread params, and the `CanStreamCopy{Video,Audio}`
 //! direct-play-vs-transcode decision.
 //!
-//! **Not yet ported here:** the hardware-acceleration matrix
-//! (nvenc/qsv/vaapi/videotoolbox/rkmpp/amf), tonemapping/HDR filters, and
-//! hardware scale/filter chains — the work items of
-//! the hardware-transcoding roadmap, whose foundation (the probed environment and
-//! the version gates) already lives in [`hw`](super::hw). Where a software-path
-//! branch would consult one of those hardware helpers (e.g. the DOVI
-//! dynamic-metadata-removal check in `CanStreamCopyVideo`, which that plan's
-//! phase 8 completes), this port takes the conservative branch and documents
-//! the omission inline.
+//! It also holds the hardware encoders' bitrate and encoder-parameter arms.
+//! The rest of the hardware-acceleration half (device setup, decoder and
+//! encoder selection, the NVENC, QSV and VAAPI filter chains, and tonemapping)
+//! lives in [`hw`](super::hw). `CanStreamCopyVideo`'s check that ffmpeg can strip a
+//! copy's dynamic HDR metadata asks this helper's `EncoderCapabilities` (see
+//! `can_stream_copy_video`).
 //!
 //! There is **no parity oracle in this test project** — the upstream
 //! `EncodingHelper` xUnit tests live in the out-of-scope `Jellyfin.Controller`
@@ -29,10 +26,13 @@ use ferrofin_model::dlna::SubtitleDeliveryMethod;
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{EncoderPreset, MediaStreamType, VideoType};
 use ferrofin_model::entities_media::MediaStream;
+use ferrofin_model::media_info::MediaProtocol;
 use ferrofin_model::session::TranscodeReasons;
 use ferrofin_traits::media_encoding::TranscodingJobType;
+use ferrofin_util::invariant_float;
 
 use crate::encoder::FfmpegVersion;
+use crate::encoder::media_encoder::InputAnalysis;
 
 use super::bitstream;
 use super::transcode_state::{BaseEncodingJobOptions, EncoderCapabilities, EncodingJobInfo};
@@ -47,6 +47,69 @@ use super::transcode_state::{BaseEncodingJobOptions, EncoderCapabilities, Encodi
 /// against the same pattern before it reaches an ffmpeg command line.
 pub(crate) fn is_valid_container(value: &str) -> bool {
     ferrofin_model::media_info::is_valid_stream_identifier(value)
+}
+
+/// The containers [`input_format`] forces no format for: upstream's "need to
+/// find out the ffmpeg names" list, `m4v` (reported failures), `strm` and
+/// `iso` (no ffmpeg format).
+const NO_INPUT_FORMAT: [&str; 16] = [
+    "m2ts", "wmv", "mts", "vob", "mpg", "mpeg", "rec", "dvr-ms", "ogm", "divx", "tp", "rmvb",
+    "rtp", "m4v", "strm", "iso",
+];
+
+/// The ffmpeg input format (`-f`) to force for an item's container, or `None`
+/// to let ffmpeg probe it.
+///
+/// Port of `EncodingHelper.GetInputFormat`: `None` for an empty container or
+/// one failing the validation pattern; `mkv` renamed `matroska` wherever it
+/// appears (`mkv,webm` is `matroska,webm`); `ts` is `mpegts`; `None` for
+/// [`NO_INPUT_FORMAT`]; any other container unchanged, since ffmpeg finds a
+/// demuxer by its whole comma-separated name too (`mov,mp4,m4a,3gp,3g2,mj2`).
+#[must_use]
+pub fn input_format(container: &str) -> Option<String> {
+    if container.is_empty() || !is_valid_container(container) {
+        return None;
+    }
+    let container =
+        ferrofin_util::string_extensions::replace_ignore_ascii_case(container, "mkv", "matroska");
+    if container.eq_ignore_ascii_case("ts") {
+        return Some("mpegts".to_owned());
+    }
+    (!NO_INPUT_FORMAT
+        .iter()
+        .any(|skipped| container.eq_ignore_ascii_case(skipped)))
+    .then_some(container)
+}
+
+/// Whether an HLS `segmentContainer` asks for fMP4 segments: `mp4` in any
+/// case, surrounding whitespace ignored. Every site that turns the container
+/// into a segment file extension, an `-hls_segment_type` or an fMP4 decision
+/// reads this one rule, so the segments ffmpeg is told to write are the ones
+/// the playlist, the stream manager and the transcode manager look for.
+#[must_use]
+pub fn is_mp4_segment_container(segment_container: &str) -> bool {
+    segment_container.trim().eq_ignore_ascii_case("mp4")
+}
+
+/// The extension of the HLS segment files for `segment_container`: `.mp4`
+/// for fMP4 ([`is_mp4_segment_container`]), else `.ts`.
+///
+/// ACCEPTED DIVERGENCE, deliberately: upstream's `GetSegmentFileExtension`
+/// (`EncodingHelper.cs:1625`) is `"." + segmentContainer`, the client's raw
+/// string. ffmpeg only ever writes mpegts or fMP4 segments
+/// (`DynamicHlsController` maps any other container to mpegts), so echoing
+/// `segmentContainer=TS` or an unknown container would have the segment routes
+/// look for `out0.TS` while ffmpeg wrote `out0.ts`: a permanent miss on a
+/// case-sensitive filesystem, which a client sees as a dead transcode. The
+/// playlist's segment URIs keep upstream's echo; the routes ignore that
+/// extension.
+#[must_use]
+pub fn segment_file_extension(segment_container: &str) -> &'static str {
+    if is_mp4_segment_container(segment_container) {
+        ".mp4"
+    } else {
+        ".ts"
+    }
 }
 
 /// Infers an audio codec from the actual URL suffix.
@@ -279,12 +342,19 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     /// Port of `GetVideoBitrateParam`: the `libx264`/`libx265` (`-maxrate`/
     /// `-bufsize`) and `libsvtav1` (`-b:v`/`-bufsize`) arms, plus the generic
     /// fallback every encoder with no arm of its own takes — NVENC among them —
-    /// and the QSV arm. `-mbbrc` is not here: v12.2 moved it into
-    /// `GetEncoderParam`. The VAAPI rate-control shapes
-    /// are not ported yet; AMF and VideoToolbox are out of scope. Returns empty
-    /// when no output bitrate is set.
+    /// and the QSV and VAAPI arms. `-mbbrc` is not here: v12.2 moved it into
+    /// `GetEncoderParam`. AMF and VideoToolbox are not supported. The VAAPI
+    /// arm reads the driver from `capabilities`, which must be the planner's
+    /// per-job probe (see [`Self::video_quality_param_with`]): this helper's
+    /// own capabilities never carry the driver, so they always read as VBR.
+    /// Returns empty when no output bitrate is set.
     #[must_use]
-    pub fn video_bitrate_param(&self, state: &EncodingJobInfo, video_codec: &str) -> String {
+    pub fn video_bitrate_param(
+        &self,
+        capabilities: &C,
+        state: &EncodingJobInfo,
+        video_codec: &str,
+    ) -> String {
         let Some(mut bitrate) = state.output_video_bitrate else {
             return String::new();
         };
@@ -315,7 +385,7 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
                 .is_some_and(|c| c.eq_ignore_ascii_case("h264"))
                 && state
                     .requested_level("h264")
-                    .and_then(|l| l.parse::<f64>().ok())
+                    .and_then(|l| invariant_float::parse::<f64>(&l))
                     .is_some_and(|l| l < 51.0)
             {
                 1
@@ -335,6 +405,18 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
             );
         }
 
+        if eq_any(video_codec, &["h264_vaapi", "hevc_vaapi", "av1_vaapi"]) {
+            // VBR in the i965 driver may result in pixelated output.
+            let rc_mode = if capabilities.is_vaapi_device_intel_i965() {
+                "CBR"
+            } else {
+                "VBR"
+            };
+            return format!(
+                " -rc_mode {rc_mode} -b:v {bitrate} -maxrate {bitrate} -bufsize {bufsize}"
+            );
+        }
+
         // The generic fallback every encoder with no arm of its own takes —
         // NVENC among them, which is why it lands here rather than in a vendor
         // branch. Unlike the libx264 shape this sets `-b:v` as well, so the
@@ -346,7 +428,7 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     ///
     /// Port of `GetVideoBitrateParamValue`: caps a requested bitrate to the
     /// source bitrate unless upscaling, applies the codec-efficiency scale
-    /// factor, and clamps to [`MAX_SANE_BITRATE`].
+    /// factor, and clamps to `MAX_SANE_BITRATE`.
     #[must_use]
     pub fn video_bitrate_param_value(
         &self,
@@ -476,7 +558,9 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     /// [`Self::video_quality_param`] against `capabilities` instead of the
     /// ones this helper was built with.
     ///
-    /// `GetEncoderParam`'s VAAPI arm keys on `IsVaapiDeviceInteliHD`, and the
+    /// `GetEncoderParam`'s VAAPI arm keys on `IsVaapiDeviceInteliHD`,
+    /// `GetVideoBitrateParam`'s on `IsVaapiDeviceInteli965`, and
+    /// `GetVideoQualityParam`'s VAAPI level on either, and the
     /// driver behind the configured render node is only known once the
     /// planner has probed it for the job. The boot capabilities never carry
     /// it, so the planner passes its per-job probe here.
@@ -500,7 +584,7 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
             is_libx265,
             capabilities.is_vaapi_device_intel_ihd(),
         ));
-        param.push_str(&self.video_bitrate_param(state, video_encoder));
+        param.push_str(&self.video_bitrate_param(capabilities, state, video_encoder));
 
         if let Some(framerate) = self.framerate_param(state) {
             let _ = write!(param, " -r {framerate}");
@@ -527,6 +611,7 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
             video_encoder,
             &target_video_codec,
             encoding_options,
+            capabilities.is_vaapi_device_intel_ihd() || capabilities.is_vaapi_device_intel_i965(),
         ));
 
         // Jellyfin's rate-control and film-grain settings for software AV1,
@@ -579,6 +664,10 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
     /// to a client that did not list `DOVI` needs its RPU stripped (see
     /// `range_type_copy_ok`).
     #[must_use]
+    #[allow(
+        clippy::needless_bool,
+        reason = "the last of a chain of `return false` guards ported from CanStreamCopyVideo; folding only that one into the return hides the chain"
+    )]
     pub fn can_stream_copy_video(
         &self,
         state: &EncodingJobInfo,
@@ -680,7 +769,7 @@ impl<C: EncoderCapabilities> EncodingHelper<C> {
 
         if let Some(request_level) = state
             .requested_level(codec)
-            .and_then(|l| l.parse::<f64>().ok())
+            .and_then(|l| invariant_float::parse::<f64>(&l))
             && video_stream.level.is_some_and(|l| l > request_level)
         {
             return false;
@@ -903,26 +992,31 @@ fn eq_any(encoder: &str, names: &[&str]) -> bool {
     names.iter().any(|n| encoder.eq_ignore_ascii_case(n))
 }
 
-/// The `-level` and codec-specific option strings for the software path. Port of
+/// The `-level` and codec-specific option strings for every encoder. Port of
 /// the level + `-x264opts`/`-x265-params` tail of `GetVideoQualityParam`; split
 /// out so `video_quality_param` stays within a readable length.
+///
+/// `vaapi_intel` is `IsVaapiDeviceInteliHD || IsVaapiDeviceInteli965`, which
+/// gates the VAAPI encoders' level.
 fn codec_specific_quality_args(
     state: &EncodingJobInfo,
     video_encoder: &str,
     target_video_codec: &str,
     encoding_options: &EncodingOptions,
+    vaapi_intel: bool,
 ) -> String {
     let mut param = String::new();
 
     if let Some(level) =
         normalize_transcoding_level(state, state.requested_level(target_video_codec).as_deref())
     {
-        if video_encoder.eq_ignore_ascii_case("libsvtav1") {
-            // libsvtav1 does NOT take the AV1 level number as written: the
-            // spec's `major.minor` is packed two-bits-minor, so level 16 must
-            // be spelled `60`, and a raw `-level 16` aborts the encode with
-            // "Invalid or undefined level specified". Port of the shared
-            // `av1_qsv`/`libsvtav1` remap in `GetVideoQualityParam`.
+        if eq_any(video_encoder, &["av1_qsv", "libsvtav1"]) {
+            // libsvtav1 and av1_qsv do NOT take the AV1 level number as
+            // written: the spec's `major.minor` is packed two-bits-minor, so
+            // level 16 must be spelled `60`, and a raw `-level 16` aborts a
+            // libsvtav1 encode with "Invalid or undefined level specified".
+            // Port of the shared `av1_qsv`/`libsvtav1` remap in
+            // `GetVideoQualityParam`.
             // A zero fraction is still an integer to `NumberStyles.Any`
             // ("5.0" is 5); a real fraction fails the int parse in both, and
             // then neither side emits a level. Done on the string so no float
@@ -942,17 +1036,35 @@ fn codec_specific_quality_args(
                 let level = x.wrapping_mul(10).wrapping_add(y);
                 let _ = write!(param, " -level {level}");
             }
+        } else if video_encoder.eq_ignore_ascii_case("hevc_qsv") {
+            // hevc_qsv takes the MFX level, HEVC's `general_level_idc` divided
+            // by 3: the clamped 150 is `-level 50`. A raw 150 or 120 fails the
+            // encoder at open with "some encoding parameters are not supported
+            // by the QSV runtime" (exit 218). Port of upstream's `hevc_qsv use
+            // -level 51 instead of -level 153`, which divides the double with
+            // no rounding or range check. For every value an HEVC level can
+            // be, `{}` prints what .NET's `double.ToString()` does (150 / 3 is
+            // "50"); .NET switches to `E` notation only below 1e-5.
+            if let Some(hevc_level) = invariant_float::parse::<f64>(&level) {
+                let _ = write!(param, " -level {}", hevc_level / 3.0);
+            }
         } else if is_nvenc_encoder(video_encoder) {
             // NVENC gets NO level. It cannot adjust one, so an unreachable
             // level is a hard failure rather than a clamp: real ffmpeg answers
             // `-c:v h264_nvenc -level 30` on 1080p with "InitializeEncoder
             // failed: invalid param (8): Invalid Level." Upstream's arm here is
             // deliberately empty for the same reason.
+        } else if eq_any(video_encoder, &["h264_vaapi", "hevc_vaapi", "av1_vaapi"]) {
+            // Upstream: "level option may cause corrupted frames on AMD VAAPI",
+            // so only the Intel drivers get one.
+            if vaapi_intel {
+                let _ = write!(param, " -level {level}");
+            }
         } else if !video_encoder.eq_ignore_ascii_case("libx265") {
-            // libx264 (and any other software encoder reaching here) accepts
-            // the level as written. libx265 takes its level through
-            // `-x265-params` only. The remaining per-vendor hardware remaps are
-            // the work items of the hardware-transcoding roadmap phases 4-7.
+            // libx264, h264_qsv and any other encoder reaching here accept the
+            // level as written. libx265 takes its level through `-x265-params`
+            // only. Upstream's AMF and RKMPP arms are not ported: those
+            // encoders are out of scope (CLAUDE.md) and fall back to software.
             let _ = write!(param, " -level {level}");
         }
     }
@@ -1127,7 +1239,10 @@ fn preset_name(preset: EncoderPreset) -> std::borrow::Cow<'static, str> {
 /// requested level through the same clamp before formatting the `CODECS` entry.
 #[must_use]
 pub fn normalize_transcoding_level(state: &EncodingJobInfo, level: Option<&str>) -> Option<String> {
-    let request_level = level?.parse::<f64>().ok()?;
+    // `double.TryParse(level, CultureInfo.InvariantCulture, …)` takes trailing
+    // NULs, which .NET's argv then cuts off; a NUL in an argument fails the spawn.
+    let level = level.map(|l| l.trim_end_matches('\0'));
+    let request_level = invariant_float::parse::<f64>(level?)?;
     let codec = state.actual_output_video_codec().unwrap_or_default();
 
     if codec.eq_ignore_ascii_case("av1") {
@@ -1180,7 +1295,7 @@ pub fn normalize_subtitle_embed(
 /// `GetProgressiveVideoFullCommandLine` appends it after the audio arguments.
 ///
 /// The stream routes reject a `subtitleCodec` outside the container pattern
-/// before a job exists (`validate_stream_request`, upstream's
+/// before a job exists (`stream_pattern_failures` in the API crate, upstream's
 /// `[RegularExpression(ContainerValidationRegexStr)]`). Because the value is
 /// written into the command line, a name outside that pattern is also treated
 /// as no name here, so a caller that skipped the route check cannot add
@@ -1406,27 +1521,16 @@ pub fn burns_graphical_subtitle(state: &EncodingJobInfo) -> bool {
 
 /// The software HDR→SDR tonemap filter chain, ending in 8-bit `yuv420p`.
 ///
-/// The vanilla-ffmpeg (zimg) equivalent of the software half of upstream
-/// `GetHwTonemapParam`/`tonemapx`: linearize at 100-nit nominal peak, convert
-/// to BT.709 primaries, tone-map with the Hable operator (no desaturation, the
-/// upstream default look), then re-encode transfer/matrix/range for SDR and
-/// hand the encoder 8-bit 4:2:0. Requires an ffmpeg built with `--enable-libzimg`
-/// (every mainstream distro/jellyfin build).
+/// A Ferrofin addition with no upstream counterpart: the transcode planner puts
+/// it in `tonemapx`'s place on an ffmpeg without that filter (a vanilla build),
+/// where upstream's `GetSwVidFilterChain` does not tonemap at all. It
+/// linearizes at 100-nit nominal peak, converts to BT.709 primaries, tone-maps
+/// with the Hable operator (no desaturation), then re-encodes
+/// transfer/matrix/range for SDR and hands the encoder 8-bit 4:2:0. Requires an
+/// ffmpeg built with `--enable-libzimg` (every mainstream distro build).
 pub const SOFTWARE_TONEMAP_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32le,\
                                            zscale=p=bt709,tonemap=tonemap=hable:desat=0,\
                                            zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
-
-/// The `tonemapx` software HDR→SDR tonemap filter (jellyfin-ffmpeg only).
-///
-/// Port of the software-tonemap branch of upstream
-/// `GetVideoProcessingFilterParam` with the default `EncodingOptions`
-/// (algorithm `bt2390`, desat `0`, peak `100`, param unset, range `auto`):
-/// one SIMD pass straight to 8-bit `yuv420p`. Several times faster than the
-/// [`SOFTWARE_TONEMAP_FILTER`] zscale chain on a 4K HDR encode — it is what
-/// puts Jellyfin ahead on time-to-first-segment — but the filter only exists
-/// in jellyfin-ffmpeg builds, so callers must gate on the probed filter list.
-pub const SOFTWARE_TONEMAPX_FILTER: &str =
-    "tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p";
 
 /// The frame-rate handling option for an ffmpeg run, `-fps_mode` or `-vsync`.
 ///
@@ -1573,28 +1677,13 @@ pub fn hls_video_key_frame_arguments(
     args
 }
 
-/// The `setparams` filter tagging input frames with their HDR colour metadata,
-/// emitted ahead of a `tonemapx` so untagged streams still tonemap correctly.
-///
-/// Port of `GetInputHdrParam`: an HLG source (`arib-std-b67` transfer) keeps
-/// its transfer, everything else is tagged HDR10 (`smpte2084`).
-#[must_use]
-pub fn input_hdr_setparams(color_transfer: Option<&str>) -> &'static str {
-    if color_transfer.is_some_and(|t| t.eq_ignore_ascii_case("arib-std-b67")) {
-        // HLG
-        "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
-    } else {
-        // HDR10
-        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
-    }
-}
-
 /// Whether a re-encoded video stream needs the HDR→SDR tonemap chain.
 ///
 /// True when the source stream carries an HDR transfer (HDR10/HLG/Dolby
 /// Vision, via [`MediaStream::video_range`]) — the software encode targets are
-/// SDR (`libx264`), so an untonemapped encode renders washed out. Callers only
-/// consult this on the re-encode path (a stream copy passes HDR through).
+/// SDR (`libx264`), so an untonemapped encode renders washed out. The planner
+/// reads it to choose [`SOFTWARE_TONEMAP_FILTER`] on an ffmpeg without
+/// `tonemapx`, on the re-encode path only (a stream copy passes HDR through).
 #[must_use]
 pub fn requires_software_tonemap(video_stream: Option<&MediaStream>) -> bool {
     video_stream.is_some_and(|s| s.video_range() == ferrofin_model::data::VideoRange::Hdr)
@@ -1679,85 +1768,6 @@ pub fn audio_filter_param(
     Some(filters.join(","))
 }
 
-/// Whether a re-encoded video stream needs an explicit 8-bit down-convert.
-///
-/// `libx264` fed 10-bit input silently produces High10-profile H.264, which
-/// browser MSE pipelines refuse to decode; SDR 10-bit sources (and any source
-/// whose bit depth is above 8) must be forced to `yuv420p`. HDR sources are
-/// excluded — the tonemap chain already ends in `yuv420p`.
-#[must_use]
-pub fn requires_8bit_downconvert(video_stream: Option<&MediaStream>) -> bool {
-    !requires_software_tonemap(video_stream)
-        && video_stream.is_some_and(|s| s.bit_depth.is_some_and(|d| d > 8))
-}
-
-/// Computes the even-dimension output size for a bounded downscale.
-///
-/// Port of the known-dimensions branch of `GetSizeParam`: when the source
-/// dimensions are known and exceed a `max_width`/`max_height` bound, scale
-/// both down by the same ratio (aspect preserved) and round to even (encoder
-/// requirement). Returns `None` when no scaling is needed or the source
-/// dimensions are unknown.
-#[must_use]
-pub fn output_size(
-    video_stream: Option<&MediaStream>,
-    max_width: Option<i32>,
-    max_height: Option<i32>,
-) -> Option<(i32, i32)> {
-    let stream = video_stream?;
-    let (w, h) = match (stream.width, stream.height) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
-        _ => return None,
-    };
-    let mut ratio = 1.0f64;
-    if let Some(mw) = max_width.filter(|&mw| mw > 0 && mw < w) {
-        ratio = ratio.min(f64::from(mw) / f64::from(w));
-    }
-    if let Some(mh) = max_height.filter(|&mh| mh > 0 && mh < h) {
-        ratio = ratio.min(f64::from(mh) / f64::from(h));
-    }
-    if ratio >= 1.0 {
-        return None;
-    }
-    // Round to even, minimum 2 (encoders reject odd/zero dimensions).
-    #[allow(clippy::cast_possible_truncation)]
-    let even = |v: f64| -> i32 { (((v / 2.0).round() as i32) * 2).max(2) };
-    Some((even(f64::from(w) * ratio), even(f64::from(h) * ratio)))
-}
-
-/// Builds the `scale=` filter for a bounded downscale, if one is needed.
-///
-/// Known source dimensions produce a concrete `scale=W:H`; unknown dimensions
-/// with a cap fall back to the upstream expression forms (`GetSizeParam`) so
-/// ffmpeg bounds at decode time. `None` when no cap applies.
-#[must_use]
-pub fn scale_filter(
-    video_stream: Option<&MediaStream>,
-    max_width: Option<i32>,
-    max_height: Option<i32>,
-) -> Option<String> {
-    if let Some((w, h)) = output_size(video_stream, max_width, max_height) {
-        return Some(format!("scale={w}:{h}"));
-    }
-    // Source dimensions known and within bounds → no filter.
-    if video_stream
-        .is_some_and(|s| matches!((s.width, s.height), (Some(w), Some(h)) if w > 0 && h > 0))
-    {
-        return None;
-    }
-    // Unknown dimensions: bound with the upstream expression forms. `\,` keeps
-    // the commas inside the function arguments from splitting the filter graph.
-    let even = |v: i32| (v / 2) * 2;
-    match (max_width.filter(|&v| v > 0), max_height.filter(|&v| v > 0)) {
-        (Some(mw), Some(mh)) => Some(format!(
-            "scale=trunc(min(max(iw\\,ih*a)\\,{mw})/2)*2:trunc(min(max(iw/a\\,ih)\\,{mh})/2)*2"
-        )),
-        (Some(mw), None) => Some(format!("scale={}:trunc(ow/a/2)*2", even(mw))),
-        (None, Some(mh)) => Some(format!("scale=trunc(oh*a/2)*2:{}", even(mh))),
-        (None, None) => None,
-    }
-}
-
 /// Whether an external subtitle must be muxed as a second FFmpeg input. Port of
 /// `NeedsExternalSubtitleMuxing`: an embedded external track, or a burned-in
 /// graphical one (a burned-in text file is read by the `subtitles` filter).
@@ -1783,10 +1793,11 @@ const MIN_FFMPEG_INPUT_SYNC: FfmpegVersion = FfmpegVersion::new(5, 1);
 /// `fast_seek` is the media file's own `-ss` value, if it seeks: the inputs
 /// are seeked alike, so the tracks stay in step with the video, except the
 /// bitmap sidecars the divergences below read from their start. A subtitle
-/// input reads with the media file's `-analyzeduration` and `-probesize`, and
-/// a burned-in graphical one with its canvas size. A VobSub `.sub` is read
-/// through its `.idx` when one lies beside it, since the `.idx` names the
-/// `.sub` and carries the palette and timing.
+/// input reads with the media file's `-analyzeduration` and `-probesize`
+/// (`input_analysis`: the configured `FFmpeg:analyzeduration` and
+/// `FFmpeg:probesize`), and a burned-in graphical one with its canvas size. A
+/// VobSub `.sub` is read through its `.idx` when one lies beside it, since the
+/// `.idx` names the `.sub` and carries the palette and timing.
 ///
 /// Divergence: each external input is also synced to the media file's clock
 /// (`-isync 0`, from ffmpeg 5.1, `ffmpeg_version`). Without `-copyts` ffmpeg
@@ -1822,7 +1833,8 @@ const MIN_FFMPEG_INPUT_SYNC: FfmpegVersion = FfmpegVersion::new(5, 1);
 ///
 /// Third divergence (gl-929): an ffmpeg older than 5.1 has no `-isync`, and
 /// one whose version cannot be read counts as the oldest supported, as for
-/// every version gate (static and git builds print `ffmpeg version N-…`).
+/// every version gate (a git build's `ffmpeg version N-…` is read from its
+/// libraries instead).
 /// Upstream's unsynced form, which Ferrofin kept there until then, moved a
 /// bitmap sidecar earlier by its first cue's time and seeked it that much too
 /// far: embedded, its cues came 3.5 s early; burned into a segment seeked to
@@ -1857,11 +1869,18 @@ const MIN_FFMPEG_INPUT_SYNC: FfmpegVersion = FfmpegVersion::new(5, 1);
 /// server cut to the start instead
 /// ([`EncodingJobInfo::trimmed_subtitle_path`]), neither seeked nor synced,
 /// since its cues already start at the start.
+///
+/// Fifth divergence (gl-1722): a sidecar whose path is a URL (`://`) is read
+/// from the URL, the way upstream's `GetExternalSubtitleInputArgument` and the
+/// media file's input write it. Upstream's muxing writes `-i file:"<path>"`
+/// whatever the path, so ffmpeg looks for a local file named after the URL
+/// and the stream fails: a Jellyfin bug, deliberately not ported.
 #[must_use]
 pub fn external_stream_input_arguments(
     state: &EncodingJobInfo,
     fast_seek: Option<&str>,
     ffmpeg_version: Option<FfmpegVersion>,
+    input_analysis: &InputAnalysis,
 ) -> Vec<String> {
     let mut args = Vec::new();
     let can_sync = ffmpeg_version.is_some_and(|version| version >= MIN_FFMPEG_INPUT_SYNC);
@@ -1900,15 +1919,7 @@ pub fn external_stream_input_arguments(
                 path = idx.to_string_lossy().into_owned();
             }
         }
-        args.extend([
-            "-analyzeduration".to_owned(),
-            crate::encoder::media_encoder::analyze_duration_value(
-                state.media_source.analyze_duration_ms,
-                crate::encoder::media_encoder::DEFAULT_ANALYZE_DURATION,
-            ),
-            "-probesize".to_owned(),
-            crate::encoder::media_encoder::DEFAULT_PROBE_SIZE.to_owned(),
-        ]);
+        args.extend(input_analysis.input_args(state.media_source.analyze_duration_ms));
         let bitmap = !sub.is_text_subtitle_stream();
         let burned_in = should_encode_subtitle(state) && bitmap;
         // A bitmap sidecar is read from its start, embedded or burned in, on
@@ -1933,7 +1944,11 @@ pub fn external_stream_input_arguments(
         } else if trimmed.is_none() {
             sync(&mut args);
         }
-        args.extend(["-i".to_owned(), format!("file:{path}")]);
+        // Written as the media file's input is: a URL bare, a file `file:`.
+        let input = crate::encoder::get_input_argument("file", &path, MediaProtocol::File);
+        args.push("-i".to_owned());
+        // `quote` always balances; the fallback is one token, which cannot add an option.
+        args.extend(crate::encoder::split_args(&input).unwrap_or_else(|_| vec![input]));
     }
     if let Some(audio) = state
         .audio_stream
@@ -2064,7 +2079,7 @@ fn range_type_copy_ok<C: EncoderCapabilities>(
         return false;
     }
 
-    if has(&video_range_type_name(range)) {
+    if has(&range.json_name()) {
         return true;
     }
 
@@ -2097,12 +2112,6 @@ fn range_type_copy_ok<C: EncoderCapabilities>(
             bitstream::HdrMetadataRemoval::RemoveDovi,
             Some(video_stream),
         ) && bitstream::video_bit_stream_filters_apply(state))
-}
-
-/// The PascalCase wire name of a video range type. Port of
-/// `VideoRangeType.ToString()`.
-fn video_range_type_name(range_type: VideoRangeType) -> String {
-    range_type.json_name().into_owned()
 }
 
 /// The codec/parameter incompatibilities that prevent an audio copy. Port of
@@ -2243,6 +2252,12 @@ mod tests {
         EncodingHelper::with_processor_count(FakeCapabilities { available }, 8)
     }
 
+    /// `video_bitrate_param` against capabilities that probed no VAAPI driver.
+    fn bitrate_param(state: &EncodingJobInfo, video_codec: &str) -> String {
+        let helper = helper(vec![]);
+        helper.video_bitrate_param(helper.capabilities(), state, video_codec)
+    }
+
     fn video_stream(codec: &str, index: i32) -> MediaStream {
         MediaStream {
             codec: Some(codec.to_owned()),
@@ -2285,7 +2300,6 @@ mod tests {
             output_audio_bitrate: None,
             output_audio_channels: None,
             output_container: None,
-            output_video_sync: None,
             output_file_path: "/tmp/out.mp4".to_owned(),
             input_container: None,
             is_input_video: true,
@@ -2565,7 +2579,7 @@ mod tests {
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_bitrate = Some(3_000_000);
         assert_eq!(
-            helper(vec![]).video_bitrate_param(&state, "libx264"),
+            bitrate_param(&state, "libx264"),
             " -maxrate 3000000 -bufsize 6000000"
         );
     }
@@ -2575,7 +2589,7 @@ mod tests {
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_bitrate = Some(2_000_000);
         assert_eq!(
-            helper(vec![]).video_bitrate_param(&state, "libsvtav1"),
+            bitrate_param(&state, "libsvtav1"),
             " -b:v 2000000 -bufsize 4000000"
         );
     }
@@ -2583,7 +2597,12 @@ mod tests {
     #[test]
     fn video_bitrate_param_none_is_empty() {
         let state = job(&[video_stream("h264", 0)]);
-        assert_eq!(helper(vec![]).video_bitrate_param(&state, "libx264"), "");
+        assert_eq!(bitrate_param(&state, "libx264"), "");
+        assert_eq!(
+            bitrate_param(&state, "h264_vaapi"),
+            "",
+            "no -rc_mode either"
+        );
     }
 
     // ----- video_bitrate_param_value / scale_bitrate -------------------------
@@ -2772,9 +2791,38 @@ mod tests {
         state.output_video_bitrate = Some(3_000_000);
         state.base_request.level = level.map(str::to_owned);
         assert_eq!(
-            helper(vec![]).video_bitrate_param(&state, encoder),
+            bitrate_param(&state, encoder),
             expected,
             "{encoder}/{codec}/{level:?}"
+        );
+    }
+
+    /// v12.4 `GetVideoBitrateParam`'s VAAPI arm: VBR, except CBR on the Intel
+    /// i965 driver ("VBR in i965 driver may result in pixelated output"). An
+    /// AMD device, an iHD one and an unprobed one all take VBR.
+    #[rstest]
+    #[case::ihd("h264_vaapi", (false, true, false), "VBR")]
+    #[case::ihd_hevc("hevc_vaapi", (false, true, false), "VBR")]
+    #[case::ihd_av1("av1_vaapi", (false, true, false), "VBR")]
+    #[case::amd("hevc_vaapi", (true, false, false), "VBR")]
+    #[case::unprobed("h264_vaapi", (false, false, false), "VBR")]
+    #[case::i965("h264_vaapi", (false, false, true), "CBR")]
+    #[case::i965_hevc("hevc_vaapi", (false, false, true), "CBR")]
+    #[case::i965_av1("av1_vaapi", (false, false, true), "CBR")]
+    fn video_bitrate_param_vaapi_sets_the_rate_control_mode(
+        #[case] encoder: &str,
+        #[case] (amd, intel_ihd, intel_i965): (bool, bool, bool),
+        #[case] rc_mode: &str,
+    ) {
+        let caps = crate::encoding_helper::hw::FfmpegCapabilities::builder()
+            .vaapi_driver(amd, intel_ihd, intel_i965)
+            .build();
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_bitrate = Some(3_000_000);
+        assert_eq!(
+            EncodingHelper::with_processor_count(caps.clone(), 8)
+                .video_bitrate_param(&caps, &state, encoder),
+            format!(" -rc_mode {rc_mode} -b:v 3000000 -maxrate 3000000 -bufsize 6000000"),
         );
     }
 
@@ -2788,26 +2836,14 @@ mod tests {
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_codec = Some("h264".to_owned());
         state.output_video_bitrate = Some(500_000);
-        assert!(
-            helper(vec![])
-                .video_bitrate_param(&state, "h264_qsv")
-                .contains(" -b:v 500000"),
-        );
+        assert!(bitrate_param(&state, "h264_qsv").contains(" -b:v 500000"));
 
         // Below 1000 bps it does fire...
         state.output_video_bitrate = Some(800);
-        assert!(
-            helper(vec![])
-                .video_bitrate_param(&state, "h264_qsv")
-                .contains(" -b:v 1000"),
-        );
+        assert!(bitrate_param(&state, "h264_qsv").contains(" -b:v 1000"));
         // ...and only for h264_qsv.
         state.output_video_codec = Some("hevc".to_owned());
-        assert!(
-            helper(vec![])
-                .video_bitrate_param(&state, "hevc_qsv")
-                .contains(" -b:v 800"),
-        );
+        assert!(bitrate_param(&state, "hevc_qsv").contains(" -b:v 800"));
     }
 
     /// A helper over the real capability probe, reporting `version` (`None`:
@@ -3040,12 +3076,12 @@ mod tests {
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_bitrate = Some(3_000_000);
         assert_eq!(
-            helper(vec![]).video_bitrate_param(&state, "h264_nvenc"),
+            bitrate_param(&state, "h264_nvenc"),
             " -b:v 3000000 -maxrate 3000000 -bufsize 6000000"
         );
         // ...where libx264 only caps.
         assert_eq!(
-            helper(vec![]).video_bitrate_param(&state, "libx264"),
+            bitrate_param(&state, "libx264"),
             " -maxrate 3000000 -bufsize 6000000"
         );
     }
@@ -3070,6 +3106,37 @@ mod tests {
         let param =
             helper(vec![]).video_quality_param(&state, "libx264", &opts, EncoderPreset::veryfast);
         assert!(param.contains(" -level 41"), "{param}");
+    }
+
+    /// v12.4 `GetVideoQualityParam`: the VAAPI encoders get a level only on
+    /// the Intel iHD or i965 driver ("level option may cause corrupted frames
+    /// on AMD VAAPI").
+    #[rstest]
+    #[case::intel_ihd(false, true, false, Some("41"))]
+    #[case::intel_i965(false, false, true, Some("41"))]
+    #[case::amd(true, false, false, None)]
+    #[case::unprobed(false, false, false, None)]
+    fn video_quality_param_gives_vaapi_a_level_on_intel_only(
+        #[case] amd: bool,
+        #[case] intel_ihd: bool,
+        #[case] intel_i965: bool,
+        #[case] expected: Option<&str>,
+        #[values("h264_vaapi", "hevc_vaapi", "av1_vaapi")] encoder: &str,
+    ) {
+        let caps = crate::encoding_helper::hw::FfmpegCapabilities::builder()
+            .vaapi_driver(amd, intel_ihd, intel_i965)
+            .build();
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("h264".to_owned());
+        state.base_request.level = Some("41".to_owned());
+        let opts = default_encoding_options(0);
+        let param = EncodingHelper::with_processor_count(caps, 8).video_quality_param(
+            &state,
+            encoder,
+            &opts,
+            EncoderPreset::veryfast,
+        );
+        assert_eq!(level_arg(&param), expected, "{encoder}: {param}");
     }
 
     #[rstest]
@@ -3142,27 +3209,68 @@ mod tests {
     // Note the cap runs BEFORE the remap: `normalize_transcoding_level` clamps
     // AV1 to 15, so 53 is the highest level this path can ever emit and
     // upstream's illustrative "level 16 -> 60" is unreachable through it.
-    #[case("15", " -level 53")]
-    #[case("16", " -level 53")]
-    #[case("99", " -level 53")]
-    #[case("12", " -level 50")]
-    #[case("9", " -level 41")]
-    #[case("0", " -level 20")]
+    #[case("15", "53")]
+    #[case("16", "53")]
+    #[case("99", "53")]
+    #[case("12", "50")]
+    #[case("9", "41")]
+    #[case("0", "20")]
     // `NumberStyles.Any` accepts a zero fraction, so "5.0" IS the integer 5 and
     // remaps like one. Rust's plain `parse::<i32>` would have rejected it and
     // silently emitted no level at all.
-    #[case("5.0", " -level 31")]
-    fn video_quality_param_remaps_the_av1_level_for_libsvtav1(
+    #[case("5.0", "31")]
+    // Upstream's arm is shared: `av1_qsv` takes the same packed level.
+    fn video_quality_param_remaps_the_av1_level_for_libsvtav1_and_av1_qsv(
         #[case] requested: &str,
         #[case] expected: &str,
+        #[values("libsvtav1", "av1_qsv")] encoder: &str,
     ) {
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_codec = Some("av1".to_owned());
         state.base_request.level = Some(requested.to_owned());
         let opts = default_encoding_options(0);
         let param =
-            helper(vec![]).video_quality_param(&state, "libsvtav1", &opts, EncoderPreset::veryfast);
-        assert!(param.contains(expected), "{param}");
+            helper(vec![]).video_quality_param(&state, encoder, &opts, EncoderPreset::veryfast);
+        assert_eq!(level_arg(&param), Some(expected), "{encoder}: {param}");
+    }
+
+    #[rstest]
+    // Jellyfin's `GetVideoQualityParam` divides the (already clamped) HEVC
+    // level by 3 for hevc_qsv, which takes the MFX level: `general_level_idc`
+    // 150 is MFX 50. Emitting 150 (or 120) fails the encoder at open on an
+    // Intel iGPU with "some encoding parameters are not supported by the QSV
+    // runtime" (exit 218), reported against ffmpeg 8.1.3-Jellyfin on iHD.
+    #[case("30", "10")]
+    #[case("63", "21")]
+    #[case("93", "31")]
+    #[case("120", "40")]
+    #[case("123", "41")]
+    #[case("150", "50")]
+    #[case("153", "50")]
+    // Upstream divides the double with no rounding and no range check, so a
+    // value that is not an HEVC level reaches ffmpeg as the bare quotient.
+    #[case("51", "17")]
+    #[case("100", "33.333333333333336")]
+    fn video_quality_param_remaps_the_hevc_level_for_hevc_qsv(
+        #[case] requested: &str,
+        #[case] expected: &str,
+    ) {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("hevc".to_owned());
+        state.base_request.level = Some(requested.to_owned());
+        let opts = default_encoding_options(0);
+        let param =
+            helper(vec![]).video_quality_param(&state, "hevc_qsv", &opts, EncoderPreset::veryfast);
+        assert_eq!(level_arg(&param), Some(expected), "{param}");
+    }
+
+    /// The value of `param`'s `-level`, asserting there is at most one: an
+    /// encoder's own arm must not also fall through to the generic one.
+    fn level_arg(param: &str) -> Option<&str> {
+        let mut parts = param.split(" -level ");
+        let value = parts.nth(1).and_then(|rest| rest.split_whitespace().next());
+        assert!(parts.next().is_none(), "more than one -level: {param}");
+        value
     }
 
     #[test]
@@ -3179,10 +3287,25 @@ mod tests {
         assert!(!param.contains(" -level "), "{param}");
     }
 
+    /// `NormalizeTranscodingLevel` reads the requested level with
+    /// `double.TryParse(…, CultureInfo.InvariantCulture, …)`: Rust's `inf` is
+    /// no level there (null, so no `-level`), where it was clamped to 15.
+    #[test]
+    fn video_quality_param_omits_a_level_double_parse_refuses() {
+        let mut state = job(&[video_stream("h264", 0)]);
+        state.output_video_codec = Some("av1".to_owned());
+        state.base_request.level = Some("inf".to_owned());
+        let opts = default_encoding_options(0);
+        let param =
+            helper(vec![]).video_quality_param(&state, "libsvtav1", &opts, EncoderPreset::veryfast);
+        assert!(!param.contains(" -level "), "{param}");
+    }
+
     #[test]
     fn video_quality_param_passes_the_level_through_for_libx264() {
-        // Only AV1 is remapped; H.264's level is already the number ffmpeg
-        // wants, and libx265 takes its level through `-x265-params` instead.
+        // libx264 takes H.264's level as written (only the AV1 encoders and
+        // hevc_qsv remap theirs); libx265 takes its level through
+        // `-x265-params` instead.
         let mut state = job(&[video_stream("h264", 0)]);
         state.output_video_codec = Some("h264".to_owned());
         state.base_request.level = Some("41".to_owned());
@@ -3190,6 +3313,14 @@ mod tests {
         let param =
             helper(vec![]).video_quality_param(&state, "libx264", &opts, EncoderPreset::veryfast);
         assert!(param.contains(" -level 41"), "{param}");
+        // `double.TryParse` reads `41\0` as 41; the NUL never reaches ffmpeg.
+        state.base_request.level = Some("41\0".to_owned());
+        let param =
+            helper(vec![]).video_quality_param(&state, "libx264", &opts, EncoderPreset::veryfast);
+        assert!(
+            param.contains(" -level 41") && !param.contains('\0'),
+            "{param:?}"
+        );
 
         let mut state = job(&[video_stream("hevc", 0)]);
         state.output_video_codec = Some("hevc".to_owned());
@@ -3633,78 +3764,21 @@ mod tests {
         }
     }
 
-    // -- downscale / tonemap helpers ----------------------------------------
+    // -- the software tonemap predicate -------------------------------------
 
     #[test]
-    fn output_size_bounds_and_preserves_aspect() {
-        let mut stream = video_stream("hevc", 0);
-        stream.width = Some(3840);
-        stream.height = Some(2160);
-        assert_eq!(
-            super::output_size(Some(&stream), Some(1920), Some(1080)),
-            Some((1920, 1080))
-        );
-        // Width-only cap scales height along.
-        assert_eq!(
-            super::output_size(Some(&stream), Some(1280), None),
-            Some((1280, 720))
-        );
-        // Within bounds / no caps / unknown dims → no scaling.
-        assert_eq!(super::output_size(Some(&stream), Some(4096), None), None);
-        assert_eq!(super::output_size(Some(&stream), None, None), None);
-        assert_eq!(
-            super::output_size(Some(&video_stream("hevc", 0)), Some(1920), None),
-            None
-        );
-        // Odd results round to even.
-        let mut odd = video_stream("hevc", 0);
-        odd.width = Some(1998);
-        odd.height = Some(1080);
-        let (w, h) = super::output_size(Some(&odd), Some(1000), None).unwrap();
-        assert_eq!((w % 2, h % 2), (0, 0));
-    }
-
-    #[test]
-    fn scale_filter_concrete_and_expression_forms() {
-        let mut stream = video_stream("hevc", 0);
-        stream.width = Some(3840);
-        stream.height = Some(2160);
-        assert_eq!(
-            super::scale_filter(Some(&stream), Some(1920), Some(1080)).as_deref(),
-            Some("scale=1920:1080")
-        );
-        // Known in-bounds dimensions → no filter.
-        assert_eq!(super::scale_filter(Some(&stream), Some(7680), None), None);
-        // Unknown dimensions fall back to the bounded expression forms.
-        let unknown = video_stream("hevc", 0);
-        let expr = super::scale_filter(Some(&unknown), Some(1920), Some(1080)).unwrap();
-        assert!(expr.contains("min(max(iw\\,ih*a)\\,1920)"), "{expr}");
-        assert_eq!(
-            super::scale_filter(Some(&unknown), Some(1921), None).as_deref(),
-            Some("scale=1920:trunc(ow/a/2)*2")
-        );
-        assert_eq!(super::scale_filter(Some(&unknown), None, None), None);
-    }
-
-    #[test]
-    fn tonemap_and_downconvert_predicates() {
-        // HDR10 (smpte2084) → tonemap, not the bare 8-bit down-convert.
+    fn software_tonemap_predicate() {
+        // HDR10 (smpte2084) → tonemap; SDR of any depth, or no stream → not.
         let mut hdr = video_stream("hevc", 0);
         hdr.bit_depth = Some(10);
         hdr.color_transfer = Some("smpte2084".to_owned());
         assert!(super::requires_software_tonemap(Some(&hdr)));
-        assert!(!super::requires_8bit_downconvert(Some(&hdr)));
-        // 10-bit SDR → down-convert only.
         let mut sdr10 = video_stream("hevc", 0);
         sdr10.bit_depth = Some(10);
         assert!(!super::requires_software_tonemap(Some(&sdr10)));
-        assert!(super::requires_8bit_downconvert(Some(&sdr10)));
-        // 8-bit SDR → neither. No stream → neither.
         let sdr8 = video_stream("h264", 0);
         assert!(!super::requires_software_tonemap(Some(&sdr8)));
-        assert!(!super::requires_8bit_downconvert(Some(&sdr8)));
         assert!(!super::requires_software_tonemap(None));
-        assert!(!super::requires_8bit_downconvert(None));
     }
 
     #[test]
@@ -3785,20 +3859,13 @@ mod tests {
     }
 
     #[test]
-    fn input_hdr_setparams_keys_on_transfer() {
-        // HLG keeps its transfer; HDR10/unknown tag smpte2084 (GetInputHdrParam).
-        assert!(super::input_hdr_setparams(Some("arib-std-b67")).contains("arib-std-b67"));
-        assert!(super::input_hdr_setparams(Some("smpte2084")).contains("smpte2084"));
-        assert!(super::input_hdr_setparams(None).contains("smpte2084"));
-    }
-    #[test]
     fn the_frame_sync_option_follows_the_ffmpeg_version() {
         // `-vsync` was deprecated in 5.1 in favour of a word-valued option.
         let v = |maj, min| Some(crate::encoder::FfmpegVersion::new(maj, min));
         assert_eq!(video_sync_option("0", v(7, 0)), " -fps_mode passthrough");
         assert_eq!(video_sync_option("0", v(5, 1)), " -fps_mode passthrough");
         assert_eq!(video_sync_option("0", v(5, 0)), " -vsync 0");
-        // Unprobed: the option every supported build still understands.
+        // Unprobed counts as the oldest, as upstream's null version does.
         assert_eq!(video_sync_option("0", None), " -vsync 0");
         // The rest of the table.
         assert_eq!(video_sync_option("-1", v(7, 0)), " -fps_mode auto");
@@ -3810,6 +3877,45 @@ mod tests {
         assert_eq!(video_sync_option("", v(7, 0)), "");
         // Below the gate the number is passed through unexamined.
         assert_eq!(video_sync_option("9", v(4, 4)), " -vsync 9");
+    }
+
+    /// `GetInputFormat`, case by case: the probe's normalised containers
+    /// (`mkv`, `mkv,webm`, `ts`, `mpeg`, mp4's full ffmpeg name) among them.
+    #[rstest]
+    #[case::empty("", None)]
+    #[case::fails_validation("mkv webm", None)]
+    #[case::too_long(&"a".repeat(41), None)]
+    #[case::mkv("mkv", Some("matroska"))]
+    #[case::mkv_any_case("MKV", Some("matroska"))]
+    #[case::mkv_in_a_list("mkv,webm", Some("matroska,webm"))]
+    #[case::ts("ts", Some("mpegts"))]
+    #[case::ts_any_case("TS", Some("mpegts"))]
+    #[case::m2ts("m2ts", None)]
+    #[case::wmv("wmv", None)]
+    #[case::mts("mts", None)]
+    #[case::vob("vob", None)]
+    #[case::mpg("mpg", None)]
+    #[case::mpeg("mpeg", None)]
+    #[case::mpeg_any_case("MPEG", None)]
+    #[case::rec("rec", None)]
+    #[case::dvr_ms("dvr-ms", None)]
+    #[case::ogm("ogm", None)]
+    #[case::divx("divx", None)]
+    #[case::tp("tp", None)]
+    #[case::rmvb("rmvb", None)]
+    #[case::rtp("rtp", None)]
+    #[case::m4v("m4v", None)]
+    #[case::strm("strm", None)]
+    #[case::iso("iso", None)]
+    #[case::passed_through("avi", Some("avi"))]
+    #[case::passed_through_unchanged("AVI", Some("AVI"))]
+    #[case::mpegts_itself("mpegts", Some("mpegts"))]
+    #[case::mp4_family("mov,mp4,m4a,3gp,3g2,mj2", Some("mov,mp4,m4a,3gp,3g2,mj2"))]
+    fn the_input_format_follows_get_input_format(
+        #[case] container: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(input_format(container).as_deref(), expected);
     }
 
     const FORCED_3S: &str = " -force_key_frames:0 expr:gte(t,n_forced*3)";
@@ -3993,6 +4099,23 @@ mod tests {
     #[case("", "aac")]
     fn infer_audio_codec_maps_containers(#[case] container: &str, #[case] expected: &str) {
         assert_eq!(infer_audio_codec(container), expected);
+    }
+
+    #[rstest]
+    #[case("mp4", ".mp4")]
+    #[case("MP4", ".mp4")]
+    #[case(" mp4 ", ".mp4")]
+    #[case("ts", ".ts")]
+    #[case("TS", ".ts")]
+    #[case("webm", ".ts")]
+    #[case("", ".ts")]
+    #[case("   ", ".ts")]
+    fn segment_containers_map_to_the_files_ffmpeg_writes(
+        #[case] container: &str,
+        #[case] extension: &str,
+    ) {
+        assert_eq!(segment_file_extension(container), extension);
+        assert_eq!(is_mp4_segment_container(container), extension == ".mp4");
     }
 
     fn subtitle(codec: Option<&str>) -> MediaStream {

@@ -18,10 +18,12 @@
 //! (`AudioLanguages` / `SubtitleLanguages`), `HasSubtitles`, the four
 //! `HasNo*TrackWithLanguage` filters and `HasChapterImages` with v12's
 //! alternate-version and folder roll-up
-//! (`push_item_version_or_folder_matching`), `HasOfficialRating` and
-//! `IsPlaceHolder` with v12's item-or-descendant roll-up
-//! (`push_item_or_descendant_matching`), the provider-id maps
-//! (`WhereProviderMatch`), `TrailerTypes`, `HasDeadParentId`,
+//! (`push_item_version_or_folder_matching`), `OfficialRatings`,
+//! `HasOfficialRating`, `VideoTypes`, `Is3D`, `IsPlaceHolder` and the four
+//! extras filters (`HasTrailer`, `HasThemeSong`, `HasThemeVideo`,
+//! `HasSpecialFeature`, with `WithPrimaryVersions`) with v12's
+//! item-or-descendant roll-up (`push_item_or_descendant_matching`), the
+//! provider-id maps (`WhereProviderMatch`), `TrailerTypes`, `HasDeadParentId`,
 //! `SeriesStatuses`, the parental-rating chain, and the resolution filters
 //! (`IsHD` / `Is4K`, `Min`/`Max` `Width`/`Height`) with v12's
 //! `VersionsMatchingDimension` and, for `IsHD` / `Is4K`, the folder
@@ -29,11 +31,12 @@
 //! `BuildIsPlayedFilter` folder roll-up (`push_is_played`).
 //!
 //! `Guid` columns are stored as UPPERCASE hyphenated `TEXT` and datetimes as
-//! `YYYY-MM-DD HH:MM:SS.fffffff` (Jellyfin's canonical storage formats), so
+//! `yyyy-MM-dd HH:mm:ss.FFFFFFF` (Jellyfin's canonical storage formats), so
 //! identity binds use [`guid_to_db`] and datetime binds use [`datetime_to_db`]
 //! — byte-identical to Jellyfin-written rows under SQLite `BINARY` collation.
 
-use ferrofin_util::string_extensions::lower_invariant;
+use ferrofin_util::sort_name::create_sort_name;
+use ferrofin_util::string_extensions::{lower_invariant, remove_diacritics};
 
 use ferrofin_db::enums::{ItemValueType, LinkedChildType, MediaStreamTypeEntity};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
@@ -45,15 +48,24 @@ use uuid::Uuid;
 
 use crate::item_type_lookup::stored_type_name;
 use crate::text_util::get_clean_value;
-use ferrofin_traits::options::InternalItemsQuery;
+use ferrofin_traits::options::{DescendantQueryRoots, InternalItemsQuery};
 
 /// The placeholder item id seeded by the initial migration; every real query
 /// excludes it (C# `PlaceholderId`).
 pub(crate) const PLACEHOLDER_ID: &str = "00000000-0000-0000-0000-000000000001";
 
+/// The literal of [`ALTERNATE_VERSION_HIDDEN`], for statements built with
+/// `concat!`.
+macro_rules! alternate_version_hidden {
+    () => {
+        r#" AND (bi."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM "BaseItems" p WHERE p."Id" = bi."PrimaryVersionId" AND p."TopParentId" IS bi."TopParentId"))"#
+    };
+}
+pub(crate) use alternate_version_hidden;
+
 /// 12.1 `ApplyAlternateVersionFiltering`: keep a row unless it is a version
 /// of a primary that still exists in the same library.
-pub(crate) const ALTERNATE_VERSION_HIDDEN: &str = r#" AND (bi."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM "BaseItems" p WHERE p."Id" = bi."PrimaryVersionId" AND p."TopParentId" IS bi."TopParentId"))"#;
+pub(crate) const ALTERNATE_VERSION_HIDDEN: &str = alternate_version_hidden!();
 
 /// The "unowned" predicate. C# treats `OwnerId = Guid.Empty` as "no owner": a
 /// real Jellyfin database stores the ZERO GUID on virtually every row
@@ -139,7 +151,7 @@ pub enum QueryShape {
     /// Select `bi."Type", COUNT(*)` grouped by type — the per-type counts in one
     /// query, without materializing every matching row. No `ORDER BY` / paging.
     TypeCounts,
-    /// Select the columns of [`EPISODE_ORDER_SELECT`]: the rows and order of
+    /// Select the columns of `EPISODE_ORDER_SELECT`: the rows and order of
     /// [`QueryShape::FullRows`], with only the columns a season's episode
     /// filter and the aired-order sort read.
     EpisodeOrder,
@@ -341,11 +353,9 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
 /// over the rows `filter` matches: `SELECT COUNT(*), <played count>` in one
 /// statement over the row set of [`QueryShape::Count`] (ungrouped, no order),
 /// each row's played state tested beside it as upstream's
-/// `Select(IsPlayedBy(userId))` and `Count(isPlayed => isPlayed)` test it.
-/// The played test is [`push_leaf_is_played_per_row`], the leaf rule of the
-/// `IsPlayed` filter (`BuildLeafIsPlayedFilter`) rather than `IsPlayedBy`, as
-/// the per-item count has always read it. With no user on `filter`, nothing is
-/// played.
+/// `Select(IsPlayedBy(userId))` and `Count(isPlayed => isPlayed)` test it
+/// ([`push_is_played_by`], the rule of the batch counts too). With no user on
+/// `filter`, nothing is played.
 ///
 /// For the per-item folder counts, whose `filter` holds countable leaves
 /// (`IsFolder = false`) below one anchored `DescendantOfId` closure: the test
@@ -362,7 +372,7 @@ pub(crate) fn build_leaf_played_and_total_query(
     match filter.user_id() {
         Some(user_id) => {
             qb.push("COUNT(CASE WHEN ");
-            push_leaf_is_played_per_row(&mut qb, "bi", &guid_to_db(user_id));
+            push_is_played_by(&mut qb, r#"bi."Id""#, &guid_to_db(user_id));
             qb.push(" THEN 1 END)");
         }
         None => {
@@ -372,6 +382,41 @@ pub(crate) fn build_leaf_played_and_total_query(
     qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
         .push_bind(PLACEHOLDER_ID);
     append_predicates(&mut qb, filter);
+    qb
+}
+
+/// v12.4 `GetIsPlayed` (`BaseItemRepository.Querying.cs:586-600`), the query
+/// behind `Folder.IsPlayed`: whether every item it ranges over passes
+/// `BuildLeafIsPlayedFilter` for the user (`.All`, so an empty set is played).
+/// With `descendants`, `parent`'s [`resolve_descendant_query`] filter, those
+/// are the non-folder, non-virtual items of `GetAllDescendantIds`: the
+/// `AncestorIds` closure and the `LinkedChildren`, transitively. Without, they
+/// are `parent`'s direct children (`ParentId`), folders and virtual items
+/// included. Nothing is access-filtered, as upstream. One folder's anchored
+/// set, so the leaf test is the per-row form.
+///
+/// `+`: a plan pin on both flags. Unpinned, the planner reads every leaf of
+/// the server through `IX_BaseItems_IsFolder_TopParentId_…` and tests each
+/// against the descendant list, instead of seeking the list's rows by `Id`
+/// (`is_played_query_seeks_the_folders_rows`).
+///
+/// [`resolve_descendant_query`]: crate::item_repository::resolve_descendant_query
+#[must_use]
+pub(crate) fn build_is_played_query(
+    parent: Uuid,
+    descendants: Option<&InternalItemsQuery>,
+    user_id: &str,
+) -> QueryBuilder<Sqlite> {
+    let mut qb = QueryBuilder::new(r#"SELECT NOT EXISTS (SELECT 1 FROM "BaseItems" bi WHERE "#);
+    if let Some(filter) = descendants {
+        qb.push(r#"+bi."IsFolder" = 0 AND +bi."IsVirtualItem" = 0"#);
+        append_linked_descendant_predicate(&mut qb, filter, parent);
+    } else {
+        qb.push(r#"bi."ParentId" = "#).push_bind(guid_to_db(parent));
+    }
+    qb.push(" AND NOT ");
+    push_leaf_is_played_per_row(&mut qb, "bi", user_id);
+    qb.push(")");
     qb
 }
 
@@ -896,13 +941,7 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
-        let like = format!("%{}%", get_clean_value(term).trim_matches('%'));
-        let orig_like = format!("%{}%", lower_invariant(term));
-        qb.push(r#" AND (bi."CleanName" LIKE "#)
-            .push_bind(like)
-            .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-            .push_bind(orig_like)
-            .push("))");
+        push_search_term(qb, term, filter.provider_search);
     }
 
     if let Some(is_folder) = filter.is_folder {
@@ -1107,9 +1146,16 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
             ));
         });
     }
+    // `OfficialRatings` takes the same roll-up (`TranslateQuery.cs:684-688`).
     if !filter.official_ratings.is_empty() {
         qb.push(" AND ");
-        push_in_list(qb, r#"bi."OfficialRating""#, &filter.official_ratings);
+        push_item_or_descendant_matching(qb, &|qb, alias| {
+            push_in_list(
+                qb,
+                &format!(r#"{alias}."OfficialRating""#),
+                &filter.official_ratings,
+            );
+        });
     }
 
     // `e.TrailerTypes!.Any(w => trailerTypes.Contains(w.Id))`
@@ -1278,6 +1324,39 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Internal
     }
 }
 
+/// `DescendantQueryHelper`'s descendant set as a sub-select of ids, split at
+/// its three binds: the closure roots' JSON id array, the link roots' JSON id
+/// array, then the parent itself, which the set leaves out. The ids under the
+/// closure roots (two `AncestorIds` levels) and the link roots' linked
+/// children. The browse ([`append_linked_descendant_predicate`]) and the Next
+/// Up keys statement (`next_up_service::next_up_series_keys_sql`) share it.
+pub(crate) const LINKED_DESCENDANT_IDS: [&str; 3] = [
+    r#"WITH
+        closure_roots("Id") AS (SELECT value FROM json_each("#,
+    r#")), link_roots("Id") AS (SELECT value FROM json_each("#,
+    r#")), closure_direct("Id") AS (
+            SELECT a."ItemId" FROM "AncestorIds" a
+            JOIN closure_roots root ON root."Id" = a."ParentItemId"
+        ), all_descendants("Id") AS (
+            SELECT "Id" FROM closure_direct
+            UNION
+            SELECT a."ItemId" FROM "AncestorIds" a
+            JOIN closure_direct d ON d."Id" = a."ParentItemId"
+            UNION
+            SELECT link."ChildId" FROM "LinkedChildren" link
+            JOIN link_roots root ON root."Id" = link."ParentId"
+        ) SELECT "Id" FROM all_descendants WHERE "Id" <> "#,
+];
+
+/// The binds of [`LINKED_DESCENDANT_IDS`], in order.
+pub(crate) fn linked_descendant_binds(roots: &DescendantQueryRoots) -> [String; 3] {
+    [
+        serde_json::json!(to_guid_strings(&roots.closure_roots)).to_string(),
+        serde_json::json!(to_guid_strings(&roots.link_roots)).to_string(),
+        guid_to_db(roots.parent_id),
+    ]
+}
+
 /// Composes the resolved closure and linked membership with every outer filter.
 /// The repository loads only root folders; leaf IDs stay in this sub-select,
 /// and the same resolved query supplies count, sort and page statements.
@@ -1296,29 +1375,14 @@ fn append_linked_descendant_predicate(
         qb.push(" AND 0 = 1");
         return;
     };
-    qb.push(
-        r#" AND bi."Id" IN (WITH
-        closure_roots("Id") AS (SELECT value FROM json_each("#,
-    )
-    .push_bind(serde_json::json!(to_guid_strings(&roots.closure_roots)).to_string())
-    .push(r#")), link_roots("Id") AS (SELECT value FROM json_each("#)
-    .push_bind(serde_json::json!(to_guid_strings(&roots.link_roots)).to_string())
-    .push(
-        r#")), closure_direct("Id") AS (
-            SELECT a."ItemId" FROM "AncestorIds" a
-            JOIN closure_roots root ON root."Id" = a."ParentItemId"
-        ), all_descendants("Id") AS (
-            SELECT "Id" FROM closure_direct
-            UNION
-            SELECT a."ItemId" FROM "AncestorIds" a
-            JOIN closure_direct d ON d."Id" = a."ParentItemId"
-            UNION
-            SELECT link."ChildId" FROM "LinkedChildren" link
-            JOIN link_roots root ON root."Id" = link."ParentId"
-        ) SELECT "Id" FROM all_descendants WHERE "Id" <> "#,
-    )
-    .push_bind(guid_to_db(parent))
-    .push(")");
+    qb.push(r#" AND bi."Id" IN ("#);
+    for (sql, bind) in LINKED_DESCENDANT_IDS
+        .iter()
+        .zip(linked_descendant_binds(roots))
+    {
+        qb.push(*sql).push_bind(bind);
+    }
+    qb.push(")");
 }
 
 /// Pushes v12 `VersionsMatchingDimension` (`TranslateQuery.cs:73-79`): the
@@ -1505,15 +1569,21 @@ fn append_resolution_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
 
 /// Appends `IncludeItemTypes` / `ExcludeItemTypes` as `Type` in/not-in lists.
 ///
-/// With an `Ids` list in the query the `Type` column is written `+bi."Type"`
-/// so no `Type`-led index can serve it: 12.0 dropped
+/// With an `Ids` list or a person filter in the query the `Type` column is
+/// written `+bi."Type"` so no `Type`-led index can serve it: 12.0 dropped
 /// `IX_BaseItems_Id_Type_IsFolder_IsVirtualItem`, and without it a single
 /// `Type` equality ties with the `Id` primary key in the planner's costing and
 /// wins — a scan of every row of that type (3,001 movies on the bench corpus)
 /// instead of a handful of key lookups. The `Ids` list is always the selective
-/// side, so the pin loses nothing.
+/// side, so the pin loses nothing. A person's credits
+/// ([`append_people_predicates`]) are the same kind of list: unpinned, one
+/// type in one library walks a `Type`-led index for the order it gives for
+/// free (`…_PresentationUniqueKey` for the grouping, `…_SortName` for a
+/// `SortName` page) and tests every row against the list.
 fn append_type_filters(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
-    let column = if filter.item_ids.is_empty() {
+    let credits_listed =
+        non_blank(filter.person.as_ref()).is_some() || !filter.person_ids.is_empty();
+    let column = if filter.item_ids.is_empty() && !credits_listed {
         r#"bi."Type""#
     } else {
         r#"+bi."Type""#
@@ -1639,13 +1709,8 @@ fn append_name_predicates(
     _exclude_tags: &[String],
 ) {
     if let Some(name) = non_blank(filter.name.as_ref()) {
-        if filter.use_raw_name == Some(true) {
-            qb.push(r#" AND ferrofin_lower_invariant(bi."Name") = "#)
-                .push_bind(lower_invariant(name));
-        } else {
-            qb.push(r#" AND bi."CleanName" = "#)
-                .push_bind(get_clean_value(name));
-        }
+        qb.push(r#" AND bi."CleanName" = "#)
+            .push_bind(get_clean_value(name));
     }
 
     // Batch form of the exact-name match: `CleanName IN (…)`. Used to resolve a
@@ -1673,6 +1738,52 @@ fn append_name_predicates(
     if filter.collapse_box_set_items != Some(true) {
         append_name_ranges(qb, filter);
     }
+}
+
+/// v12.4 `TranslateQuery`'s `SearchTerm` predicate, which a browse
+/// ([`append_predicates`]) and a by-name list's outer query
+/// (`item_repository::append_by_name_filters`, `GetItemValues`) both run
+/// (gl-957): `CleanName` contains the cleaned term, or `OriginalTitle` is
+/// `LIKE '%term%'`.
+///
+/// Upstream's wildcard branch is unreachable: it tests the cleaned term for a
+/// `SearchWildcardTerms` character (`% _ [ ] ^`), and `GetCleanValue` turns
+/// every one of them into a space. So the cleaned term holds no `LIKE`
+/// wildcard, and its `LIKE` is the literal contains upstream's `Contains` is
+/// (both sides lower-cased). The `OriginalTitle` side lower-cases both sides
+/// (Unicode), where upstream's SQLite `LIKE` folds ASCII case only; that
+/// difference is kept and recorded in the divergence lists.
+///
+/// With `provider_search` ([`InternalItemsQuery::provider_search`]: `GET
+/// /Items` and `GET /Search/Hints`) it is v12.4 `SqlSearchProvider.SearchAsync`'s
+/// predicate instead: the term is trimmed, and `SortName` also matches the
+/// term put through `GetSortName(term, true, config)`, when that is not blank.
+/// `SortName` drops `-` and `'`, so "spiderman" finds "Spider-Man". Upstream
+/// matches `OriginalTitle` with the term stripped of its diacritics; here the
+/// term with them matches too, so "élodie" finds an `OriginalTitle` "Élodie" as
+/// well as "Elodie" (a recorded divergence).
+pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provider_search: bool) {
+    let raw = if provider_search { term.trim() } else { term };
+    let original = lower_invariant(raw);
+    qb.push(r#" AND (bi."CleanName" LIKE "#)
+        .push_bind(format!("%{}%", get_clean_value(term)))
+        .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
+        .push_bind(format!("%{original}%"))
+        .push(")");
+    if provider_search {
+        let stripped = remove_diacritics(raw);
+        let stripped_lower = lower_invariant(&stripped);
+        if stripped_lower != original {
+            qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
+                .push_bind(format!("%{stripped_lower}%"));
+        }
+        let shape = create_sort_name(&stripped);
+        if !shape.trim().is_empty() {
+            qb.push(r#" OR bi."SortName" LIKE "#)
+                .push_bind(format!("%{shape}%"));
+        }
+    }
+    qb.push(")");
 }
 
 /// The three letter-range filters run on the substituted BoxSet row in a
@@ -1795,7 +1906,7 @@ fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryB
 /// feature), then the `Data`-blob matches ([`append_data_blob_predicates`]).
 ///
 /// Ports of C# `TranslateQuery`'s `HasSubtitles`, `HasChapterImages`,
-/// `ImageTypes` and the `ExtraIds`-backed extra filters; the anti-join
+/// `ImageTypes` and the owned-extra filters; the anti-join
 /// (`not_offered_to_plugin`) is Ferrofin's own.
 fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     // Subtitle presence (v12 `TranslateQuery.cs:897-918`, criteria
@@ -1853,66 +1964,59 @@ fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
         qb.push(")");
     }
 
-    // Owned extras: `ExtraType` discriminants match `extra_type_from_disc`
-    // (2 = Trailer, 8 = ThemeSong, 9 = ThemeVideo).
-    let mut extra_exists = |want: bool, cond: &str| {
-        qb.push(if want {
-            " AND EXISTS "
-        } else {
-            " AND NOT EXISTS "
-        })
-        .push(format!(
-            r#"(SELECT 1 FROM "BaseItems" x
-                WHERE x."OwnerId" = bi."Id" AND {cond})"#
-        ));
-    };
-    if let Some(want) = filter.has_trailer {
-        extra_exists(want, r#"x."ExtraType" = 2"#);
-    }
-    if let Some(want) = filter.has_theme_song {
-        extra_exists(want, r#"x."ExtraType" = 8"#);
-    }
-    if let Some(want) = filter.has_theme_video {
-        extra_exists(want, r#"x."ExtraType" = 9"#);
-    }
-    // A "special feature" is any owned extra that is not unknown/trailer/theme
-    // (C# `BaseItem.DisplayExtraTypes` complement used by `HasSpecialFeature`).
-    if let Some(want) = filter.has_special_feature {
-        extra_exists(
-            want,
-            r#"x."ExtraType" IS NOT NULL AND x."ExtraType" NOT IN (0, 2, 8, 9)"#,
-        );
+    // Owned extras (`TranslateQuery.cs:1210-1274`): `ExtraType` discriminants
+    // match `extra_type_from_disc` (2 = Trailer, 8 = ThemeSong, 9 = ThemeVideo);
+    // a special feature is any other extra but `Unknown` (0).
+    for (want, extra_type) in [
+        (
+            filter.has_special_feature,
+            r#"x."ExtraType" NOT IN (0, 2, 8, 9)"#,
+        ),
+        (filter.has_trailer, r#"x."ExtraType" = 2"#),
+        (filter.has_theme_song, r#"x."ExtraType" = 8"#),
+        (filter.has_theme_video, r#"x."ExtraType" = 9"#),
+    ] {
+        if let Some(want) = want {
+            qb.push(if want { " AND " } else { " AND NOT " });
+            push_item_or_descendant_matching(qb, &|qb, alias| {
+                push_extra_owner(qb, alias, extra_type);
+            });
+        }
     }
 
     append_data_blob_predicates(qb, filter);
 }
 
-/// The filters matched inside the serialized `Data` blob, by substring as C#
-/// does: video types and 3D, placeholders (rolled up), series statuses and
-/// box-set library folders.
+/// The filters matched inside the serialized `Data` blob, by ordinal
+/// substring as C# does: video types, 3D and placeholders (rolled up), series
+/// statuses and box-set library folders.
 fn append_data_blob_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
-    // Video types / 3D live inside the serialized `Data` blob, matched by
-    // substring exactly as C# does (`"VideoType":"BluRay"` / `Video3DFormat`).
+    // `"VideoType":"<t>"` or `"IsoType":"<t>"` in `Data` (a disc is a folder
+    // rip or an image), and `Video3DFormat`, rolled up like `HasOfficialRating`
+    // (`TranslateQuery.cs:1181-1199`).
     if !filter.video_types.is_empty() {
-        qb.push(" AND (");
-        for (i, vt) in filter.video_types.iter().enumerate() {
-            if i > 0 {
-                qb.push(" OR ");
+        qb.push(" AND ");
+        push_item_or_descendant_matching(qb, &|qb, alias| {
+            qb.push("(");
+            for (i, vt) in filter.video_types.iter().enumerate() {
+                if i > 0 {
+                    qb.push(" OR ");
+                }
+                let name = vt.json_name();
+                qb.push(format!(r#"instr({alias}."Data", "#))
+                    .push_bind(format!("\"VideoType\":\"{name}\""))
+                    .push(format!(r#") > 0 OR instr({alias}."Data", "#))
+                    .push_bind(format!("\"IsoType\":\"{name}\""))
+                    .push(") > 0");
             }
-            let name = vt.json_name();
-            qb.push(r#"bi."Data" LIKE "#)
-                .push_bind(format!("%\"VideoType\":\"{name}\"%"))
-                .push(r#" OR bi."Data" LIKE "#)
-                .push_bind(format!("%\"IsoType\":\"{name}\"%"));
-        }
-        qb.push(")");
+            qb.push(")");
+        });
     }
     if let Some(want) = filter.is_3d {
-        if want {
-            qb.push(r#" AND bi."Data" LIKE '%Video3DFormat%'"#);
-        } else {
-            qb.push(r#" AND (bi."Data" IS NULL OR bi."Data" NOT LIKE '%Video3DFormat%')"#);
-        }
+        qb.push(if want { " AND " } else { " AND NOT " });
+        push_item_or_descendant_matching(qb, &|qb, alias| {
+            qb.push(format!(r#"instr({alias}."Data", 'Video3DFormat') > 0"#));
+        });
     }
     // `e.Data!.Contains("IsPlaceHolder\":true")`, rolled up like
     // `HasOfficialRating` (`TranslateQuery.cs:1201-1208`).
@@ -1955,7 +2059,7 @@ fn append_data_blob_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
     }
 }
 
-/// v12.2 `FolderAwareFilterExtensions.WhereItemOrDescendantMatches`: the row
+/// v12.4 `FolderAwareFilterExtensions.WhereItemOrDescendantMatches`: the row
 /// matches when it satisfies `condition`, or an item below it (`AncestorIds`)
 /// or linked to it (`LinkedChildren`, any link type) does. `condition` pushes
 /// the predicate over a `BaseItems` alias.
@@ -1978,6 +2082,20 @@ fn push_item_or_descendant_matching(
         UNION SELECT a."ParentItemId" FROM "AncestorIds" a WHERE a."ItemId" IN (SELECT "Id" FROM direct)
         UNION SELECT lc."ParentId" FROM "LinkedChildren" lc WHERE lc."ChildId" IN (SELECT "Id" FROM direct)))"#,
     );
+}
+
+/// The `condition` v12.4 hands the item-or-descendant roll-up for an extras
+/// filter (`TranslateQuery.cs:1210-1274`): `{alias}` owns an extra matching
+/// `extra_type` (over alias `x`), or is the primary of a version that does
+/// (`WithPrimaryVersions`: an extra named after a version belongs to that
+/// version). The owners are read once into `o`, and each owner's row is
+/// sought by id for its `PrimaryVersionId`.
+fn push_extra_owner(qb: &mut QueryBuilder<Sqlite>, alias: &str, extra_type: &str) {
+    qb.push(format!(
+        r#"{alias}."Id" IN (WITH o("Id") AS MATERIALIZED (SELECT x."OwnerId" FROM "BaseItems" x WHERE x."OwnerId" IS NOT NULL AND {extra_type})
+        SELECT "Id" FROM o
+        UNION ALL SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND v."Id" IN (SELECT "Id" FROM o))"#
+    ));
 }
 
 /// The language code standing for "undetermined": a list carrying it also
@@ -2336,16 +2454,12 @@ fn push_version_group_played(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 /// watch history.
 ///
 /// Only for small anchored row sets, where the lists cost more to build than
-/// the rows cost to test: one folder's closure
-/// ([`build_leaf_played_and_total_query`]) and the newest series' recent
-/// episodes ([`build_latest_tv_episodes_query`]). Each statement run alone,
-/// outside the server, on a copy of the bench corpus database (a 4,031-row
-/// history): for a 39-leaf series the list-form played count took 0.33 ms,
-/// and one statement counting both this way 0.06 ms. On folders of 3,001 and
-/// 7,490 leaves the one statement measured within 5 % in either form, since
-/// reading the closure is most of its cost; what those folders gain is
-/// reading it once, not twice. The `IsPlayed` filter and sort keys elsewhere
-/// keep the list form, which suits the large result sets they range over.
+/// the rows cost to test: one folder's descendants or children
+/// ([`build_is_played_query`]) and the newest series' recent episodes
+/// ([`build_latest_tv_episodes_query`]); the counts' per-row test,
+/// [`push_is_played_by`], is per row for the same reason. The `IsPlayed`
+/// filter and sort keys elsewhere keep the list form, which suits the large
+/// result sets they range over.
 fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str) {
     qb.push(format!(
         r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {alias}."Id" AND ud."UserId" = "#
@@ -2360,6 +2474,39 @@ fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_
     ));
     push_version_group_played(qb, user_id);
     qb.push(")))");
+}
+
+/// v12.4 `DescendantQueryHelper.IsPlayedBy` on the row whose id is `id`, the
+/// played test of every played/total count (`ItemCountService.cs:417, :620,
+/// :738`): a played row of its own, or of a version linked under it
+/// (`LinkedChildren` types 2 and 3). A version listed on its own (its primary
+/// in another library, or gone) is played by its own rows alone, as it
+/// renders (`GetResumeUserDataBatch` leaves a queried version its own data);
+/// the `IsPlayed` filter's [`push_leaf_is_played`] also credits it its
+/// group's plays, as upstream's `BuildLeafIsPlayedFilter` does.
+///
+/// Correlated seeks per row, so the counted rows drive: the leaf's own
+/// `(UserId, Played, ItemId)` rows, then its version links by `ParentId`.
+/// Why per row: with the version-group rule this replaced, measured alone on
+/// a copy of the bench corpus database (a 4,031-row history), a 39-leaf
+/// series' played count alone took 0.33 ms in the list form, against 0.06 ms
+/// for one statement counting both per row.
+/// This rule's own cost on that corpus is unmeasured; the release
+/// measurement reads it.
+pub(crate) fn push_is_played_by(qb: &mut QueryBuilder<Sqlite>, id: &str, user_id: &str) {
+    qb.push(format!(
+        r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {id} AND ud."UserId" = "#
+    ))
+    .push_bind(user_id.to_owned())
+    // `CROSS JOIN`: the item's few links stay the outer loop, never the
+    // user's played rows.
+    .push(format!(
+        r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "LinkedChildren" vl CROSS JOIN "UserData" vu ON vu."ItemId" = vl."ChildId" WHERE vl."ParentId" = {id} AND vl."ChildType" IN ({}, {}) AND vu."UserId" = "#,
+        i32::from(LinkedChildType::LocalAlternateVersion),
+        i32::from(LinkedChildType::LinkedAlternateVersion)
+    ))
+    .push_bind(user_id.to_owned())
+    .push(r#" AND vu."Played" = 1))"#);
 }
 
 /// The ids [`push_leaf_is_played`] holds for, as one uncorrelated list: the
@@ -2670,11 +2817,20 @@ pub(crate) fn push_user_data_exists(
 }
 
 /// Appends the credited-person predicates: `person` (by name) and `person_ids`
-/// (a person's filmography). Each is an `EXISTS` over the `PeopleBaseItemMap`
-/// join, so `/Items?PersonIds=<id>` returns everything that person is credited
-/// on (port of C# `WhereContainsPerson` / the `people` sub-query). A non-empty
-/// `person_types` restricts the matching credit to those types in both arms
+/// (a person's filmography), so `/Items?PersonIds=<id>` returns everything
+/// that person is credited on (port of C# `WhereContainsPerson` / the `people`
+/// sub-query). A non-empty `person_types` restricts the matching credit to
+/// those types in both arms
 /// (`personTypes.Length == 0 || personTypes.Contains(…PersonType)`).
+///
+/// Each arm is a semi-join, as upstream's `Any` is, written uncorrelated:
+/// `bi."Id" IN (<the person's credited items>)`. SQLite builds the list once
+/// from `IX_Peoples_Name` and the map's `PeopleId` index, then seeks the items
+/// by id ([`append_type_filters`] pins `Type` off its indexes for it). As a
+/// correlated `EXISTS` the plan walked every item in scope and probed its
+/// credits row by row; a movie recommendation's "directed by" statement on a
+/// 3,000-movie library, measured alone, took about 9 ms against 0.6 ms
+/// (gl-1945).
 fn append_people_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     let push_person_types = |qb: &mut QueryBuilder<Sqlite>| {
         if !filter.person_types.is_empty() {
@@ -2684,9 +2840,9 @@ fn append_people_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItem
     };
     if let Some(name) = non_blank(filter.person.as_ref()) {
         qb.push(
-            r#" AND EXISTS (SELECT 1 FROM "PeopleBaseItemMap" pm
-                JOIN "Peoples" pp ON pp."Id" = pm."PeopleId"
-                WHERE pm."ItemId" = bi."Id" AND pp."Name" = "#,
+            r#" AND bi."Id" IN (SELECT pm."ItemId" FROM "Peoples" pp
+                JOIN "PeopleBaseItemMap" pm ON pm."PeopleId" = pp."Id"
+                WHERE pp."Name" = "#,
         );
         qb.push_bind(name.to_owned());
         push_person_types(qb);
@@ -2699,13 +2855,16 @@ fn append_people_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItem
         // *is* a `PeopleId`, e.g. grains that coincide) OR by bridging the
         // requested item id → its `Person` name → the credited `Peoples.Name`.
         // Without the name bridge a person's filmography comes back empty.
+        // `pp."Id"`, the same value as `pm."PeopleId"` through the join, keeps
+        // both disjuncts on `Peoples` (a `MULTI-INDEX OR` over its id and name
+        // indexes); split across the two tables, the `OR` scanned the map.
         let ids = to_guid_strings(&filter.person_ids);
         qb.push(
-            r#" AND EXISTS (SELECT 1 FROM "PeopleBaseItemMap" pm
-                JOIN "Peoples" pp ON pp."Id" = pm."PeopleId"
-                WHERE pm."ItemId" = bi."Id" AND ("#,
+            r#" AND bi."Id" IN (SELECT pm."ItemId" FROM "Peoples" pp
+                JOIN "PeopleBaseItemMap" pm ON pm."PeopleId" = pp."Id"
+                WHERE ("#,
         );
-        push_in_list(qb, r#"pm."PeopleId""#, &ids);
+        push_in_list(qb, r#"pp."Id""#, &ids);
         qb.push(r#" OR pp."Name" IN (SELECT "Name" FROM "BaseItems" WHERE "#);
         push_in_list(qb, r#""Id""#, &ids);
         qb.push("))");
@@ -3194,23 +3353,23 @@ fn pins_sort_plan(by: ItemSortBy, order: SortOrder, filter: &InternalItemsQuery)
 /// column).
 fn orders_by_sort_name_column(by: ItemSortBy, filter: &InternalItemsQuery) -> bool {
     // The `ItemValues`-correlated keys are sub-selects of their own, and so
-    // is `SeriesDatePlayed`, with or without a user.
+    // are `SeriesDatePlayed` and `DatePlayed`, with or without a user.
     if matches!(
         by,
         ItemSortBy::Artist
             | ItemSortBy::AlbumArtist
             | ItemSortBy::Studio
             | ItemSortBy::SeriesDatePlayed
+            | ItemSortBy::DatePlayed
     ) {
         return false;
     }
-    // The user-data keys become correlated sub-selects when a user is present;
-    // without one they fall through to the column like everything else.
+    // The other user-data keys become correlated sub-selects when a user is
+    // present; without one they fall through to the column like everything else.
     if filter.user_id().is_some()
         && matches!(
             by,
-            ItemSortBy::DatePlayed
-                | ItemSortBy::PlayCount
+            ItemSortBy::PlayCount
                 | ItemSortBy::IsPlayed
                 | ItemSortBy::IsUnplayed
                 | ItemSortBy::IsFavoriteOrLiked
@@ -3425,8 +3584,9 @@ fn push_series_date_played(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItems
 /// Pushes the ORDER BY expression for one [`ItemSortBy`] key. The user-data
 /// keys (`DatePlayed`, `PlayCount`, favorite state) are correlated
 /// sub-selects scoped to the query's user (upstream `OrderMapper`'s
-/// `UserData`-backed cases), and the played keys are [`push_is_played`];
-/// everything else is a plain column.
+/// `UserData`-backed cases; `DatePlayed` reads every user's rows when there is
+/// none), and the played keys are [`push_is_played`]; everything else is a
+/// plain column.
 fn push_order_expression(
     qb: &mut QueryBuilder<Sqlite>,
     by: ItemSortBy,
@@ -3438,43 +3598,54 @@ fn push_order_expression(
         push_series_date_played(qb, filter);
         return;
     }
-    // The user-data-correlated keys need the requesting user; without one they
-    // fall through to SortName (matching the C# `(key, null)` arms).
+    // v12 `OrderMapper.cs:32-48`: "An item's played date is the newest of its
+    // own progress and that of its alternate versions, which track progress
+    // under their own ids. Matching both in one predicate ORs them together,
+    // which no index can serve: the user's whole UserData table gets scanned
+    // per sorted row. Two indexed lookups combined by MAX cost a seek each
+    // instead." With no user it reads every user's rows
+    // (`query.User is null ? UserData : …`).
+    //
+    // The OR form measured 107 ms of a 109 ms Resume request here (60
+    // candidate rows × the user's ~5.4k rows). Two arms: the item's own rows,
+    // and its alternates' rows — `alt` first, on the partial
+    // `IX_BaseItems_PrimaryVersionId`, then theirs by the alternate's id. Each
+    // `UserData` seek takes the user and the item
+    // (`IX_UserData_UserId_ItemId_LastPlayedDate`), or the item alone
+    // (`IX_UserData_ItemId_UserId_LastPlayedDate`) with no user; the test
+    // `date_played_seeks_each_arm_by_item` pins both. `CROSS JOIN` pins the
+    // arm's order: left to itself the planner re-drives the arm from
+    // `IX_UserData_UserId` and walks the user's rows per candidate again
+    // (300 ms).
+    if by == ItemSortBy::DatePlayed {
+        let push_user = |qb: &mut QueryBuilder<Sqlite>| {
+            if let Some(user_id) = filter.user_id() {
+                qb.push(r#" AND oud."UserId" = "#)
+                    .push_bind(guid_to_db(user_id));
+            }
+        };
+        qb.push(
+            r#"(SELECT MAX(d."LastPlayedDate") FROM (
+                        SELECT oud."LastPlayedDate" FROM "UserData" oud
+                            WHERE oud."ItemId" = bi."Id""#,
+        );
+        push_user(qb);
+        qb.push(
+            r#" UNION ALL
+                        SELECT oud."LastPlayedDate" FROM "BaseItems" alt
+                            CROSS JOIN "UserData" oud
+                                ON oud."ItemId" = alt."Id""#,
+        );
+        push_user(qb);
+        qb.push(r#" WHERE alt."PrimaryVersionId" = bi."Id") AS d)"#);
+        return;
+    }
+    // The other user-data keys need the requesting user: upstream reads
+    // `query.User!.Id` for them and throws without one (a Jellyfin bug not
+    // ported), so here they fall through to SortName.
     if let Some(user_id) = filter.user_id() {
         let uid = guid_to_db(user_id);
         match by {
-            // v12 `OrderMapper.cs:32-48`: "An item's played date is the newest
-            // of its own progress and that of its alternate versions, which
-            // track progress under their own ids. Matching both in one
-            // predicate ORs them together, which no index can serve: the
-            // user's whole UserData table gets scanned per sorted row. Two
-            // indexed lookups combined by MAX cost a seek each instead."
-            //
-            // The OR form measured 107 ms of a 109 ms Resume request here (60
-            // candidate rows × the user's ~5.4k rows). Two arms: the item's
-            // own row on `IX_UserData_ItemId_UserId_LastPlayedDate`, and its
-            // alternates' rows — `alt` first, on the partial
-            // `IX_BaseItems_PrimaryVersionId`, then the same index
-            // by the alternate's id. `CROSS JOIN` pins that order: left to
-            // itself the planner re-drives the arm from `IX_UserData_UserId`
-            // and walks the user's rows per candidate again (300 ms).
-            ItemSortBy::DatePlayed => {
-                qb.push(
-                    r#"(SELECT MAX(d."LastPlayedDate") FROM (
-                        SELECT oud."LastPlayedDate" FROM "UserData" oud
-                            WHERE oud."ItemId" = bi."Id" AND oud."UserId" = "#,
-                )
-                .push_bind(uid.clone())
-                .push(
-                    r#" UNION ALL
-                        SELECT oud."LastPlayedDate" FROM "BaseItems" alt
-                            CROSS JOIN "UserData" oud
-                                ON oud."ItemId" = alt."Id" AND oud."UserId" = "#,
-                )
-                .push_bind(uid)
-                .push(r#" WHERE alt."PrimaryVersionId" = bi."Id") AS d)"#);
-                return;
-            }
             // "Folders carry no played flag of their own, so these two keys go
             // through the same predicate the isPlayed filter uses rather than
             // through the stored-column lookup in OrderMapper"
@@ -3563,7 +3734,7 @@ fn order_column(by: ItemSortBy, _has_user: bool) -> &'static str {
         ItemSortBy::PremiereDate => {
             r#"COALESCE(bi."PremiereDate",
                 CASE WHEN bi."ProductionYear" IS NOT NULL
-                     THEN printf('%04d-01-01 00:00:00.0000000', bi."ProductionYear") END)"#
+                     THEN printf('%04d-01-01 00:00:00', bi."ProductionYear") END)"#
         }
         ItemSortBy::StartDate => r#"bi."StartDate""#,
         ItemSortBy::Album => r#"bi."Album""#,
@@ -3786,13 +3957,20 @@ mod tests {
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through
     /// `IX_BaseItems_Type_TopParentId_StartDate`, as before `IsMissing` became an
     /// `IsVirtualItem` filter: on the `TopParentId`-led `IsVirtualItem` index the benchmark's
-    /// search page took 12 ms against 8 (gl-976).
+    /// search page took 12 ms against 8 (gl-976). jellyfin-web's search is `GET /Items`, so
+    /// it runs with `provider_search` and its `SortName` arm (gl-2065); the plan holds both ways.
+    #[rstest::rstest]
+    #[case::translate_query(false)]
+    #[case::search_provider(true)]
     #[tokio::test]
-    async fn a_search_probes_type_and_library_not_the_virtual_item_index() {
+    async fn a_search_probes_type_and_library_not_the_virtual_item_index(
+        #[case] provider_search: bool,
+    ) {
         use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let filter = InternalItemsQuery {
             search_term: Some("crimson".to_owned()),
+            provider_search,
             is_missing: Some(false),
             recursive: true,
             include_item_types: vec![
@@ -3840,6 +4018,33 @@ mod tests {
         );
     }
 
+    /// v12.4 `SqlSearchProvider` adds its `SortName` arm only when the term's sort
+    /// shape is not blank (`IsNullOrWhiteSpace(sortNameShape)`); `TranslateQuery`'s
+    /// predicate never has one (gl-2065).
+    #[rstest::rstest]
+    #[case::provider("spiderman", true, true)]
+    #[case::translate_query("spiderman", false, false)]
+    #[case::blank_shape("-", true, false)]
+    #[case::blank_shape_after_trim(" ' ", true, false)]
+    fn the_sort_name_arm_is_the_search_providers_alone(
+        #[case] term: &str,
+        #[case] provider_search: bool,
+        #[case] arm: bool,
+    ) {
+        let filter = InternalItemsQuery {
+            search_term: Some(term.to_owned()),
+            provider_search,
+            ..InternalItemsQuery::default()
+        };
+        let sql = super::build_query(&filter, super::QueryShape::FullRows).into_sql();
+        assert_eq!(
+            sql.as_str().contains(r#"bi."SortName" LIKE"#),
+            arm,
+            "{}",
+            sql.as_str()
+        );
+    }
+
     /// The `ItemValues` sort keys (`OrderMapper`'s `Artist`, `AlbumArtist`,
     /// `Studio`) read each row's own values: the map by the row's item, then
     /// each value by its id. Left to choose, SQLite drove the per-row
@@ -3880,6 +4085,80 @@ mod tests {
         assert!(ivm < iv, "the map drives: {plan:#?}");
         assert!(plan[ivm].ends_with("(ItemId=?)"), "{plan:#?}");
         assert!(plan[iv].ends_with("(ItemValueId=?)"), "{plan:#?}");
+    }
+
+    /// `DatePlayed`'s two arms seek by item: the row's own `UserData`, and its
+    /// alternates on `IX_BaseItems_PrimaryVersionId` before their rows. With a
+    /// user both `UserData` seeks take the user and the item (today
+    /// `IX_UserData_UserId_ItemId_LastPlayedDate`); with none (every user's
+    /// rows, `OrderMapper.cs:32-48`) the item alone
+    /// (`IX_UserData_ItemId_UserId_LastPlayedDate`), never a scan of
+    /// `UserData`. Either way the key is a sub-select, so it takes no
+    /// `SortName` pin.
+    #[rstest::rstest]
+    #[case::with_a_user(true)]
+    #[case::without_a_user(false)]
+    #[tokio::test]
+    async fn date_played_seeks_each_arm_by_item(#[case] with_user: bool) {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let user = if with_user {
+            let id = uuid::Uuid::from_u128(0x5521);
+            let user = crate::test_support::seed_user_with_defaults(&db, id).await;
+            Some(std::sync::Arc::new(user))
+        } else {
+            None
+        };
+        let filter = InternalItemsQuery {
+            user,
+            order_by: vec![(ItemSortBy::DatePlayed, SortOrder::Descending)],
+            limit: Some(20),
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = build_query(&filter, QueryShape::FullRows);
+        let mut query = builder.build();
+        let args = query.take_arguments().expect("arguments").expect("binds");
+        let text = query.sql().as_str().to_owned();
+        assert!(text.contains(" ORDER BY (SELECT MAX("), "{text}");
+        let sql = format!("EXPLAIN QUERY PLAN {text}");
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        // With a user either `(UserId, ItemId)`/`(ItemId, UserId)` covering
+        // index serves the two-column seek; they tie without `sqlite_stat1`.
+        let (index, key) = if with_user {
+            (
+                "SEARCH oud USING COVERING INDEX IX_UserData_",
+                "(UserId=? AND ItemId=?)",
+            )
+        } else {
+            (
+                "SEARCH oud USING COVERING INDEX IX_UserData_ItemId_UserId_LastPlayedDate ",
+                "(ItemId=?)",
+            )
+        };
+        let seeks: Vec<usize> = plan
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.starts_with(index) && d.ends_with(key))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(seeks.len(), 2, "{plan:#?}");
+        let alt = plan
+            .iter()
+            .position(|d| d.starts_with("SEARCH alt USING INDEX IX_BaseItems_PrimaryVersionId"))
+            .unwrap_or_else(|| panic!("no alternate seek: {plan:#?}"));
+        assert!(alt < seeks[1], "the alternates drive: {plan:#?}");
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.starts_with("SCAN oud") || d.starts_with("SCAN alt")),
+            "{plan:#?}"
+        );
     }
 
     /// The candidate read behind the Playlists/Collections views
@@ -4542,6 +4821,16 @@ mod tests {
         assert_eq!(
             order_by(&sorted_by(&[(ItemSortBy::AirTime, SortOrder::Ascending)])),
             r#"ORDER BY +bi."SortName" ASC, bi."SortName" ASC"#
+        );
+        // A user-data key other than `DatePlayed`, with no user, is pinned
+        // too: upstream reads the missing user's id and throws (a Jellyfin bug
+        // not ported).
+        assert_eq!(
+            order_by(&sorted_by(&[(
+                ItemSortBy::PlayCount,
+                SortOrder::Descending
+            )])),
+            r#"ORDER BY +bi."SortName" DESC, bi."SortName" ASC"#
         );
         // `AiredEpisodeOrder` is one of those keys: `OrderMapper` has no arm
         // for it, so the query sorts by SortName (the comparer is only for

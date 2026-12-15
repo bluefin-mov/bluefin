@@ -15,14 +15,14 @@ use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{
     FakeAppHost, FakeCollections, FakeConfig, FakeDto, FakeLyrics, FakeMediaSegments,
     FakeMediaSources, FakeMusic, FakePlaylists, FakeQuickConnect, FakeSearch, FakeSessions,
-    FakeSimilarItems, FakeSubtitles, FakeSystem, FakeUserData, FakeUserViews, minimal_base_item,
+    FakeSimilarItems, FakeSubtitles, FakeSystem, FakeUserData, FakeUserViews, FixedAuth,
+    fake_user_entity, minimal_base_item,
 };
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
-use ferrofin_traits::net::{AuthService, AuthorizationContext, RequestContext};
 use ferrofin_traits::options::{
     AuthorizationInfo, DeleteOptions, InternalItemsQuery, InternalPeopleQuery,
 };
@@ -39,73 +39,19 @@ const ITEM_ID: Uuid = Uuid::from_u128(0x00B1_0001);
 /// A minimal authenticated user for the stubs.
 fn user() -> UserEntity {
     UserEntity {
-        id: USER_ID.to_string(),
-        audio_language_preference: None,
-        authentication_provider_id: String::new(),
-        cast_receiver_id: None,
-        display_collections_view: false,
-        display_missing_episodes: false,
-        enable_auto_login: false,
-        enable_local_password: false,
-        enable_next_episode_auto_play: false,
-        enable_user_preference_access: false,
-        hide_played_in_latest: false,
-        internal_id: 0,
-        invalid_login_attempt_count: 0,
-        last_activity_date: None,
-        last_login_date: None,
-        login_attempts_before_lockout: None,
-        max_active_sessions: 0,
-        max_parental_rating_score: None,
-        max_parental_rating_sub_score: None,
-        must_update_password: false,
         password: Some("hashed".to_owned()),
-        password_reset_provider_id: String::new(),
-        play_default_audio_track: false,
-        remember_audio_selections: false,
-        remember_subtitle_selections: false,
-        remote_client_bitrate_limit: None,
-        row_version: 0,
-        subtitle_language_preference: None,
-        subtitle_mode: 0,
-        sync_play_access: 0,
-        username: "bob".to_owned(),
-        normalized_username: "BOB".to_owned(),
+        ..fake_user_entity(USER_ID, "bob")
     }
 }
 
-/// An [`AuthService`]/[`AuthorizationContext`] that authenticates as [`USER_ID`].
-struct OkAuth;
-
-#[async_trait]
-impl AuthService for OkAuth {
-    async fn authenticate(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(AuthorizationInfo {
-            token: Some("tok".into()),
-            is_api_key: false,
-            user: Some(Arc::new(user())),
-            is_authenticated: true,
-            ..Default::default()
-        })
-    }
-}
-
-#[async_trait]
-impl AuthorizationContext for OkAuth {
-    async fn get_authorization_info(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(AuthorizationInfo {
-            token: Some("tok".into()),
-            user: Some(Arc::new(user())),
-            is_authenticated: true,
-            ..Default::default()
-        })
-    }
+/// An `AuthService`/`AuthorizationContext` that authenticates as [`USER_ID`].
+fn ok_auth() -> FixedAuth {
+    FixedAuth(AuthorizationInfo {
+        token: Some("tok".into()),
+        user: Some(Arc::new(user())),
+        is_authenticated: true,
+        ..Default::default()
+    })
 }
 
 /// A [`LibraryManager`] resolving [`ITEM_ID`] to an item and everything else to
@@ -156,13 +102,6 @@ impl LibraryManager for OneItemLibrary {
         _query: &InternalItemsQuery,
         _collection_type: ferrofin_model::data::CollectionType,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        unimplemented!("unused")
-    }
-    async fn create_items(
-        &self,
-        _items: &[BaseItemEntity],
-        _parent_id: Option<Uuid>,
-    ) -> Result<(), ServiceError> {
         unimplemented!("unused")
     }
     async fn update_items(
@@ -347,8 +286,8 @@ fn state(
         Arc::new(FakeSimilarItems),
         Arc::new(FakeSearch),
         Arc::new(FakeDto),
-        Arc::new(OkAuth),
-        Arc::new(OkAuth),
+        Arc::new(ok_auth()),
+        Arc::new(ok_auth()),
         Arc::new(FakeQuickConnect),
         Arc::new(FakePlaylists),
         Arc::new(FakeCollections),
@@ -430,6 +369,18 @@ async fn trickplay_playlist_ok_and_not_found() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("#EXTM3U"));
+    // `{width}` binds as the query binder does: `0x140` is 320 (gl-1664).
+    let hex = create_router(app.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/Videos/{ITEM_ID}/Trickplay/0x140/tiles.m3u8"))
+                .header("X-Emby-Token", "tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hex.status(), StatusCode::OK);
 
     let (missing, _) = call(
         app,
@@ -472,6 +423,16 @@ async fn trickplay_tile_serves_file_then_404() {
     )
     .await;
     assert_eq!(ok, StatusCode::OK);
+    // `{width}` and `{index}` bind as the query binder does: the hex forms of
+    // 320 and 0 are the same tile (gl-1664).
+    let (hex, body) = call(
+        app.clone(),
+        "GET",
+        &format!("/Videos/{ITEM_ID}/Trickplay/0x140/0x0.jpg"),
+    )
+    .await;
+    assert_eq!(hex, StatusCode::OK);
+    assert!(body.starts_with(&[0xff, 0xd8]));
     // A non-numeric index is a client error, not a crash or a 404.
     let (bad, _) = call(
         app,
@@ -509,9 +470,7 @@ async fn trickplay_tile_serves_file_then_404() {
 async fn trickplay_tile_has_no_range_support() {
     let mut path = std::env::temp_dir();
     path.push(format!("ferrofin-tile-{}.jpg", Uuid::new_v4()));
-    let tile: Vec<u8> = (0..512u16)
-        .map(|b| u8::try_from(b % 251).unwrap())
-        .collect();
+    let tile: Vec<u8> = Vec::from_fn(512, |b| u8::try_from(b % 251).unwrap());
     std::fs::write(&path, &tile).expect("write tile");
 
     let app = state(

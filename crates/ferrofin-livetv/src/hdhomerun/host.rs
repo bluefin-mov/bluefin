@@ -85,6 +85,8 @@ pub struct HdHomerunHost {
     /// (HdHomerunHost.cs:42). A `std::sync::Mutex` because the guard never
     /// crosses an `.await`, matching upstream's `lock (_modelCache)`.
     model_cache: Mutex<HashMap<String, DiscoverResponse>>,
+    #[cfg(test)]
+    discovery_target: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for HdHomerunHost {
@@ -196,6 +198,8 @@ impl HdHomerunHost {
         Self {
             fetcher,
             model_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            discovery_target: None,
         }
     }
 
@@ -467,14 +471,14 @@ impl HdHomerunHost {
         socket
             .set_broadcast(true)
             .map_err(|e| LiveTvError::io("enable broadcast on the discovery socket", e))?;
+        let target = SocketAddr::from((
+            Ipv4Addr::BROADCAST,
+            crate::hdhomerun::manager::HD_HOMERUN_PORT,
+        ));
+        #[cfg(test)]
+        let target = self.discovery_target.unwrap_or(target);
         socket
-            .send_to(
-                &DISCOVERY_DATAGRAM,
-                SocketAddr::from((
-                    Ipv4Addr::BROADCAST,
-                    crate::hdhomerun::manager::HD_HOMERUN_PORT,
-                )),
-            )
+            .send_to(&DISCOVERY_DATAGRAM, target)
             .await
             .map_err(|e| LiveTvError::io("send the hdhomerun discovery datagram", e))?;
 
@@ -550,10 +554,9 @@ impl TunerHost for HdHomerunHost {
                 TunerChannel {
                     external_id: format!("{HDHR_CHANNEL_ID_PREFIX}{guide_number}"),
                     // `ChannelInfo.TunerChannelId` is left unset by this host,
-                    // so `ListingsManager`'s match falls through to `Number` —
-                    // which is the guide number. That is the key Ferrofin
-                    // stores, so the same EPG entry is found.
-                    guide_key: guide_number.clone(),
+                    // so `ListingsManager`'s match goes from `Id` to `Number`
+                    // (the guide number) with no by-id lookup in between.
+                    guide_key: String::new(),
                     name: c.guide_name.unwrap_or_default(),
                     number: Some(guide_number),
                     image_url: None,
@@ -1088,15 +1091,18 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_finds_nothing_when_no_device_answers() {
-        // An empty list is the honest answer on a network with no HDHomeRun on
-        // it, and it must come back within the budget rather than hanging. A
-        // sandbox that refuses the broadcast is an Err, which the manager logs
-        // and turns into the same empty list — either way, never an invented
-        // device.
-        let host = host_with("HDHR3-US");
+        // Exercise the no-reply path even on a LAN with a real tuner.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("silent tuner");
+        let mut host = host_with("HDHR3-US");
+        host.discovery_target = Some(silent.local_addr().expect("address"));
         let started = std::time::Instant::now();
-        let found = host.discover_devices(150).await;
+        let found = host.discover_devices(150).await.expect("discovery");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert!(found.map_or(true, |d| d.is_empty()));
+        assert!(found.is_empty());
+        let mut packet = [0_u8; 64];
+        let (count, _) = silent.try_recv_from(&mut packet).expect("discovery packet");
+        assert_eq!(&packet[..count], &super::DISCOVERY_DATAGRAM);
     }
 }

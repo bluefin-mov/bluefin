@@ -18,11 +18,13 @@
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::Database;
+use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::UserDataEntity;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
+use ferrofin_traits::collections::PlaylistManager;
 use ferrofin_traits::error::ServiceError;
-use ferrofin_util::string_extensions::upper_invariant;
+use ferrofin_util::string_extensions::ordinal_ignore_case_key;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -39,14 +41,15 @@ use crate::item_data::{
     LINKED_ALTERNATE_VERSION, LOCAL_ALTERNATE_VERSION, import_membership, item_by_path, parse_data,
     read_linked_children, resolve_linked_child,
 };
+use crate::item_data_cleanup::ItemDataCleanup;
 use crate::item_folders::{MovedFolders, move_item_folders};
 use crate::item_persistence_service::{
     FerrofinItemPersistenceService, REPAIR_PARTITION, RekeyKind, alternate_version_child_type,
     detach_user_data, move_user_data, rekey_rows, rekey_rows_at, user_weights,
 };
 use crate::item_type_lookup::{
-    IdDerivation, derive_item_id_with, kind_from_type_name, legacy_virtual_season_id,
-    stored_type_name, virtual_season_id,
+    ByNameIdentity, IdDerivation, derive_item_id_with, kind_from_type_name,
+    legacy_virtual_season_id, stored_type_name, virtual_season_id,
 };
 use crate::library_scan::{SeasonNames, rekey_source};
 use crate::virtual_paths::VirtualPathExpander;
@@ -56,7 +59,9 @@ use ferrofin_traits::persistence::ItemPersistenceService;
 /// owners at, and `CleanupOrphanedExtras` then deletes the owned rows of.
 const PLACEHOLDER_ID: &str = "00000000-0000-0000-0000-000000000001";
 
-/// Runs every repair in this module, in upstream's order.
+/// Runs every repair in this module, in upstream's order. The rows they
+/// delete are noted for [`cleanup_deleted_item_data`], which the composition
+/// root runs once the server's directories are known.
 ///
 /// # Errors
 /// Returns [`ServiceError`] if a repair's queries fail.
@@ -109,6 +114,10 @@ pub async fn run_all(db: &Database, paths: &VirtualPathExpander) -> Result<(), S
     if people > 0 {
         tracing::info!(items = people, "merged case-only duplicate people");
     }
+    // Upstream's 20260729, after the duplicate-path fold and the 20260508
+    // merges, on the boot that imported a 10.11 database; before the state's
+    // `save_playlist_xml_once` rewrites a `playlist.xml` from the database.
+    restore_playlist_children_once(db, paths).await?.log();
     // After the merges, which fold rows of one item under several keys (as
     // upstream's 20260508 merges run before its 20260912 harmonize); it logs
     // its own summary, which needs the group count too.
@@ -180,14 +189,17 @@ pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError>
 
 /// Whether `key` still has to run.
 async fn once(db: &Database, key: &str) -> Result<bool, ServiceError> {
-    if db.meta_get(key).await?.is_some() {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(db.meta_get(key).await?.is_none())
 }
 
 async fn done(db: &Database, key: &str) -> Result<(), ServiceError> {
     Ok(db.meta_set(key, "1").await?)
+}
+
+/// Whether the one-shot repair under `key` is marked done. Once it has run,
+/// one that stopped short (it warned, and the next boot runs it again) is not.
+async fn finished(db: &Database, key: &str) -> Result<bool, ServiceError> {
+    Ok(!once(db, key).await?)
 }
 
 /// A row [`import_membership_once`] reads: `Id`, `Type`, `Path`, `IsFolder`, `Data`.
@@ -202,9 +214,11 @@ type ImportRow = (String, String, Option<String>, bool, Option<String>);
 /// 10.11.11). A 12.0 adoption, a Ferrofin-native database and an install
 /// adopted before the record existed have no such record and are skipped.
 /// `paths` expands a container's stored `%AppDataPath%` path, which entries
-/// relative to the container resolve against.
+/// relative to the container resolve against. Its commit also leaves
+/// [`restore_playlist_children_once`] owed, which fills a playlist left with no
+/// rows from its `playlist.xml`.
 ///
-/// Returns the number of rows written.
+/// Returns the number of rows written from `Data`.
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
@@ -240,7 +254,12 @@ pub async fn import_membership_once(
     .await
     .map_err(db_err)?;
 
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     let mut written = 0usize;
     let mut dropped = 0usize;
     for (id, type_, path, is_folder, data) in rows {
@@ -259,16 +278,30 @@ pub async fn import_membership_once(
                             .map(|d| d.to_string_lossy().into_owned())
                     })
                 };
-                let done =
-                    import_membership(&mut tx, &id, folder.as_deref(), type_ == playlist, &map)
-                        .await?;
+                let done = import_membership(
+                    &mut tx,
+                    &id,
+                    folder.as_deref(),
+                    type_ == playlist,
+                    &map,
+                    paths,
+                )
+                .await?;
                 written += done.written;
                 dropped += done.dropped;
             }
         } else {
-            written += import_video_alternate_versions(&mut tx, &id, &map).await?;
+            written += import_video_alternate_versions(&mut tx, &id, &map, paths).await?;
         }
     }
+    // Upstream's `RestorePlaylistChildrenFromMetadata` runs later in the same
+    // migration pass: [`run_all`] runs it at that point on this boot, keyed by
+    // this marker, which commits with the flag.
+    sqlx::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
+        .bind(RESTORE_PLAYLISTS_KEY)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
     sqlx::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
         .execute(&mut *tx)
         .await
@@ -278,6 +311,263 @@ pub async fn import_membership_once(
         tracing::warn!(dropped, "dropped unresolvable LinkedChildren entries");
     }
     Ok(written)
+}
+
+/// The `FerrofinMeta` key [`import_membership_once`] sets for
+/// [`restore_playlist_children_once`], which clears it.
+const RESTORE_PLAYLISTS_KEY: &str = "restore_playlist_children_pending_v1";
+
+/// What [`restore_playlist_children_once`] did, for its two log lines.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RestoredPlaylists {
+    /// Playlists given entries, and the entries written.
+    playlists: usize,
+    entries: usize,
+    /// `playlist.xml` paths no item has.
+    unresolved: usize,
+    /// Playlists left as they are with fewer entries than their file lists.
+    short: usize,
+    /// Files that could not be read or do not parse.
+    unreadable: usize,
+}
+
+impl RestoredPlaylists {
+    fn log(&self) {
+        if self.entries > 0 {
+            tracing::info!(
+                entries = self.entries,
+                playlists = self.playlists,
+                "restored the entries of empty playlists from their playlist.xml"
+            );
+        }
+        if self.unresolved + self.short + self.unreadable > 0 {
+            tracing::warn!(
+                unresolved = self.unresolved,
+                short = self.short,
+                unreadable = self.unreadable,
+                "playlist.xml entries not restored: paths no item has, playlists that still hold \
+                 fewer entries than their file lists (check them by hand), files that do not \
+                 read (each one is logged at debug)"
+            );
+        }
+    }
+}
+
+/// `RestorePlaylistChildrenFromMetadata.ReadEntryPaths`: the `<Path>` that
+/// first follows each `<PlaylistItem>` element anywhere in the document,
+/// trimmed, blank ones left out, read as a stream up to the first malformed
+/// spot (a truncated file keeps the entries before it); and whether the whole
+/// document read.
+fn playlist_entry_paths(xml: &str) -> (Vec<String>, bool) {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let (mut paths, mut in_entry, mut open, mut root) = (Vec::new(), false, 0_usize, false);
+    loop {
+        let (element, empty) = match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                open += 1;
+                root = true;
+                (e, false)
+            }
+            Ok(Event::Empty(e)) => {
+                root = true;
+                (e, true)
+            }
+            Ok(Event::End(_)) => {
+                open = open.saturating_sub(1);
+                continue;
+            }
+            // No root, or an element left open: `XmlReader`'s unexpected end
+            // of file.
+            Ok(Event::Eof) => return (paths, root && open == 0),
+            // An entity XML does not define.
+            Ok(Event::GeneralRef(e))
+                if quick_xml::escape::unescape(&format!("&{};", e.as_ref())).is_err() =>
+            {
+                return (paths, false);
+            }
+            // `DtdProcessing.Prohibit`.
+            Ok(Event::DocType(_)) | Err(_) => return (paths, false),
+            Ok(_) => continue,
+        };
+        // `XmlReader` checks an element's attributes as it reads it.
+        if element.attributes().any(|attribute| attribute.is_err()) {
+            return (paths, false);
+        }
+        match element.name().as_ref() {
+            "PlaylistItem" => in_entry = true,
+            "Path" if in_entry => {
+                in_entry = false;
+                // shortcut: the text is read raw, so a CDATA section, a
+                // comment or a child element in `<Path>` is kept as markup
+                // where `XmlReader` would read or refuse it; Jellyfin's
+                // `XmlWriter` writes only escaped text, so upgrade only if a
+                // writer ever does.
+                let value = if empty {
+                    String::new()
+                } else {
+                    // Through its end tag.
+                    open -= 1;
+                    let Ok(raw) = reader.read_text(element.name()) else {
+                        return (paths, false);
+                    };
+                    let Ok(text) = quick_xml::escape::unescape(&raw) else {
+                        return (paths, false);
+                    };
+                    text.into_owned()
+                };
+                if !value.trim().is_empty() {
+                    paths.push(value.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The playlists [`restore_playlist_children_once`] may fill: each one's id,
+/// `playlist.xml` and the paths it lists, read before the write. A file that
+/// does not read, or not whole, counts in `done`.
+async fn listed_playlist_entries(
+    db: &Database,
+    paths: &VirtualPathExpander,
+    done: &mut RestoredPlaylists,
+) -> Result<Vec<(String, PathBuf, Vec<String>)>, ServiceError> {
+    let playlists: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL
+           ORDER BY rowid"#,
+    )
+    .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)?;
+    let mut listed = Vec::new();
+    for (id, path) in playlists {
+        let folder = paths.expand(&path);
+        let file = ferrofin_providers::playlist_xml_path(&folder, false);
+        if !Path::new(&folder).is_dir() || !file.is_file() {
+            continue;
+        }
+        let item_id = id.to_ascii_lowercase();
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::debug!(%err, %item_id, path = %file.display(), "could not read playlist.xml");
+                done.unreadable += 1;
+                continue;
+            }
+        };
+        // Upstream keeps the entries read before a malformed spot.
+        let (entries, clean) = playlist_entry_paths(&ferrofin_providers::decode_playlist(&bytes));
+        if !clean {
+            tracing::debug!(%item_id, path = %file.display(), "playlist.xml does not read whole");
+            done.unreadable += 1;
+        }
+        if !entries.is_empty() {
+            listed.push((id, file, entries));
+        }
+    }
+    Ok(listed)
+}
+
+/// 12.0's `RestorePlaylistChildrenFromMetadata`
+/// (`20260729120000_RestorePlaylistChildrenFromMetadata.cs`), once, on the
+/// boot whose [`import_membership_once`] imported a 10.11 database, at
+/// upstream's point in [`run_all`] (after the duplicate-path fold and the
+/// merges, before `save_playlist_xml_once` rewrites a file from the database):
+/// a playlist whose folder holds a `playlist.xml` and which has no
+/// `LinkedChildren` row gets a `Manual` row per `<PlaylistItem><Path>` that is
+/// exactly an item's `Path`, in file order from 0. A playlist that still has
+/// rows is left alone (merging could bring back what a user removed), and so
+/// is a playlist file (`.m3u`), which the scan reads. The files are read
+/// before the write; the rows and the marker's removal commit together.
+///
+/// Upstream's `MigrateLinkedChildren` also removes the 10.11 items whose files
+/// are gone before this runs; here that sweep (`sweep_missing_items`) runs
+/// later in the boot, so an entry naming such an item is restored and then
+/// deleted with it, leaving a gap in `SortOrder` where upstream counts the
+/// entry as unresolved.
+async fn restore_playlist_children_once(
+    db: &Database,
+    paths: &VirtualPathExpander,
+) -> Result<RestoredPlaylists, ServiceError> {
+    let mut done = RestoredPlaylists::default();
+    if db.meta_get(RESTORE_PLAYLISTS_KEY).await?.is_none() {
+        return Ok(done);
+    }
+    let listed = listed_playlist_entries(db, paths, &mut done).await?;
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
+    for (id, file, entries) in listed {
+        // `None`: the other version deleted the playlist since it was read.
+        let children: Option<i64> = sqlx::query_scalar(
+            r#"SELECT (SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = p."Id")
+               FROM "BaseItems" p WHERE p."Id" = ?1"#,
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(children) = children else {
+            continue;
+        };
+        if children > 0 {
+            if entries.len() > usize::try_from(children).unwrap_or(usize::MAX) {
+                tracing::debug!(
+                    item_id = %id.to_ascii_lowercase(),
+                    children,
+                    listed = entries.len(),
+                    path = %file.display(),
+                    "a playlist holds fewer entries than its playlist.xml lists; not restored"
+                );
+                done.short += 1;
+            }
+            continue;
+        }
+        let mut order = 0_i64;
+        for entry in &entries {
+            // Upstream's map takes the first row of each `Path`, as stored.
+            let child: Option<String> = sqlx::query_scalar(
+                r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY rowid LIMIT 1"#,
+            )
+            .bind(entry)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let Some(child) = child else {
+                tracing::debug!(item_id = %id.to_ascii_lowercase(), path = %entry, "no item has this playlist.xml path");
+                done.unresolved += 1;
+                continue;
+            };
+            sqlx::query(
+                r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
+                   VALUES (?1, ?2, ?3, ?4)"#,
+            )
+            .bind(&id)
+            .bind(order)
+            .bind(child)
+            .bind(i32::from(ferrofin_db::enums::LinkedChildType::Manual))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            order += 1;
+        }
+        if order > 0 {
+            tracing::debug!(item_id = %id.to_ascii_lowercase(), entries = order, "restored a playlist's entries");
+            done.playlists += 1;
+            done.entries += usize::try_from(order).unwrap_or_default();
+        }
+    }
+    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+        .bind(RESTORE_PLAYLISTS_KEY)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(done)
 }
 
 /// `MigrateLinkedChildren.ProcessVideoAlternateVersions`: `LocalAlternateVersions`
@@ -290,6 +580,7 @@ async fn import_video_alternate_versions(
     tx: &mut sqlx::SqliteConnection,
     parent_db: &str,
     map: &Map<String, Value>,
+    virtual_paths: &VirtualPathExpander,
 ) -> Result<usize, ServiceError> {
     let mut candidates: Vec<(String, i64)> = Vec::new();
     if let Some(paths) = map.get("LocalAlternateVersions").and_then(Value::as_array) {
@@ -297,7 +588,7 @@ async fn import_video_alternate_versions(
             if path.is_empty() {
                 continue;
             }
-            if let Some(child) = item_by_path(tx, path).await? {
+            if let Some(child) = item_by_path(tx, path, virtual_paths).await? {
                 candidates.push((child, LOCAL_ALTERNATE_VERSION));
             } else {
                 tracing::warn!(
@@ -313,7 +604,7 @@ async fn import_video_alternate_versions(
         linked_map.insert("LinkedChildren".to_owned(), v.clone());
     }
     for child in read_linked_children(&linked_map) {
-        if let Some(child_db) = resolve_linked_child(tx, &child, None).await? {
+        if let Some(child_db) = resolve_linked_child(tx, &child, None, virtual_paths).await? {
             candidates.push((child_db, LINKED_ALTERNATE_VERSION));
         } else {
             tracing::warn!(
@@ -378,6 +669,8 @@ async fn append_link(
 /// `CleanupOrphanedExtras`: delete every item whose `OwnerId` is the
 /// placeholder — where 0032 (`AddForeignKeyToOwnerId`) re-pointed owners that
 /// no longer exist. Links are cleared first; the rows' children cascade.
+/// The deleted rows' folders go later in the boot
+/// ([`cleanup_deleted_item_data`]).
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
@@ -396,9 +689,18 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
         .iter()
         .map(|id| Uuid::parse_str(id).map_err(|e| ServiceError::Backend(e.to_string())))
         .collect::<Result<Vec<_>, _>>()?;
-    FerrofinItemPersistenceService::new(db.clone())
-        .delete_items(&parsed)
-        .await?;
+    let persistence = FerrofinItemPersistenceService::new(db.clone());
+    // Every row the delete takes (descendants and owned extras too) is noted
+    // before it goes, for [`cleanup_deleted_item_data`].
+    let closure = persistence.deletion_closure(&parsed).await?;
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
+    note_deleted_rows(&mut tx, closure.into_iter().map(DeletedRow::from).collect()).await?;
+    tx.commit().await.map_err(db_err)?;
+    persistence.delete_items(&parsed).await?;
     done(db, KEY).await?;
     Ok(ids.len())
 }
@@ -414,18 +716,26 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
 /// extra's directory, literally and ignoring case (`StartsWith(dir,
 /// OrdinalIgnoreCase)`), else loses its owner; one with no path is left alone.
 /// Step 4: every version link's child gets `PrimaryVersionId = ParentId`.
+/// The rows step 1 deletes lose their folders later in the boot
+/// ([`cleanup_deleted_item_data`]), all but the trickplay folder beside the
+/// media, which is the keeper's.
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceError> {
-    const KEY: &str = "owner_id_relationships_v12";
+    const KEY: &str = ferrofin_db::repair_markers::OWNER_ID_RELATIONSHIPS;
     if !once(db, KEY).await? {
         return Ok(0);
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
     let movie = stored_type_name(BaseItemKind::Movie).unwrap_or_default();
     let folder = stored_type_name(BaseItemKind::Folder).unwrap_or_default();
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     let deleted = dedupe_paths(&mut tx, folder).await?;
     // Step 2: videos/movies (not extras) owned by a video/movie or by nothing
     // — except the owner's own local versions and stacked parts (its
@@ -503,9 +813,8 @@ async fn reattach_orphaned_extras(
     .map_err(db_err)?;
     // The new owner is the lowest-Id video or movie whose path starts with the
     // extra's directory, literally and ignoring case: upstream loads the
-    // candidates once and matches `StartsWith(dir, OrdinalIgnoreCase)`, whose
-    // case folding is the simple invariant uppercase mapping. Paths are
-    // compared uppercased.
+    // candidates once and matches `StartsWith(dir, OrdinalIgnoreCase)`. Paths
+    // are compared folded by `ordinal_ignore_case_key`.
     if orphans.is_empty() {
         return Ok(0);
     }
@@ -519,7 +828,7 @@ async fn reattach_orphaned_extras(
     .await
     .map_err(db_err)?
     .into_iter()
-    .map(|(id, path)| (id, upper_invariant(&path)))
+    .map(|(id, path)| (id, ordinal_ignore_case_key(&path)))
     .collect();
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut reassigned = 0usize;
@@ -537,7 +846,7 @@ async fn reattach_orphaned_extras(
                 parents
                     .entry(dir)
                     .or_insert_with_key(|dir| {
-                        let prefix = upper_invariant(dir);
+                        let prefix = ordinal_ignore_case_key(dir);
                         candidates
                             .iter()
                             .find(|(_, path)| path.starts_with(&prefix))
@@ -575,6 +884,7 @@ async fn dedupe_paths(
     .await
     .map_err(db_err)?;
     let mut deleted = 0usize;
+    let mut gone: Vec<DeletedRow> = Vec::new();
     let mut by_path: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for (path, id, type_, _) in dups {
         match by_path.last_mut() {
@@ -608,35 +918,43 @@ async fn dedupe_paths(
         // Highest flags win; equal flags → lowest index (newest DateCreated).
         ranked.sort_by(|a, b| (b.0, b.1, b.2, a.3).cmp(&(a.0, a.1, a.2, b.3)));
         for (_, _, _, _, id) in ranked.iter().skip(1) {
-            fold_into(tx, id, &ranked[0].4).await?;
+            gone.extend(fold_into(tx, id, &ranked[0].4).await?);
             deleted += 1;
         }
     }
+    note_deleted_rows(tx, gone).await?;
     Ok(deleted)
 }
 
 /// Deletes the row `id` in favour of `keeper`, the way upstream's step 1
 /// drops a duplicate: its user data moves to `keeper`, its descendants'
 /// user data is detached, its version links go and the extras it owns are
-/// left unowned.
+/// left unowned. Returns the rows deleted (`id` and its descendants), for
+/// the caller to note ([`note_deleted_rows`]).
 async fn fold_into(
     tx: &mut sqlx::SqliteConnection,
     id: &str,
     keeper: &str,
-) -> Result<(), ServiceError> {
+) -> Result<Vec<DeletedRow>, ServiceError> {
     move_user_data(tx, id, keeper).await?;
     // ParentId cascades may reach children even though the repair keeps
     // owned extras by clearing OwnerId below.
-    let descendants: Vec<String> = sqlx::query_scalar(
-        r#"WITH RECURSIVE gone("Id") AS (
+    let gone: Vec<DeletedRow> =
+        sqlx::query_as::<_, (String, Option<String>, bool, Option<String>)>(
+            r#"WITH RECURSIVE gone("Id") AS (
             SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1
             UNION SELECT b."Id" FROM "BaseItems" b JOIN gone g ON b."ParentId" = g."Id"
-        ) SELECT "Id" FROM gone"#,
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+        ) SELECT b."Id", b."Path", b."IsFolder", b."Data"
+          FROM gone JOIN "BaseItems" b ON b."Id" = gone."Id""#,
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|(id, path, is_folder, data)| DeletedRow::new(id, path, is_folder, data))
+        .collect();
+    let descendants: Vec<String> = gone.iter().map(|row| row.id.clone()).collect();
     detach_user_data(tx, &descendants).await?;
 
     sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 OR "ChildId" = ?1"#)
@@ -654,7 +972,191 @@ async fn fold_into(
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+    Ok(gone)
+}
+
+/// The `FerrofinMeta` key listing the rows [`run_all`]'s repairs deleted
+/// whose metadata folders and extracted data are still on disk, as a JSON
+/// list of [`DeletedRow`]s. The repairs run before the server's directories
+/// are loaded, so [`cleanup_deleted_item_data`] removes the folders later in
+/// the boot. A row is noted before its delete commits, so a boot that stops
+/// in between leaves the work to the next one.
+const DELETED_ROWS_KEY: &str = "repair_deleted_rows_v1";
+
+/// A row a repair deleted, as much of it as finding its folders takes: its
+/// id and where its media is. Upstream rebuilds each orphaned extra from its
+/// `Id`, `Path` and `Type` for the same purpose (`CleanupOrphanedExtras`).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DeletedRow {
+    id: String,
+    path: Option<String>,
+    is_folder: bool,
+    /// A disc rip's `Data`, which puts its trickplay folder inside its
+    /// folder ([`crate::video_versions::containing_folder_path_at`]); `None`
+    /// for any other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+}
+
+impl DeletedRow {
+    fn new(id: String, path: Option<String>, is_folder: bool, data: Option<String>) -> Self {
+        Self {
+            id,
+            path,
+            is_folder,
+            data: data.filter(|data| crate::item_data::is_disc_folder(Some(data))),
+        }
+    }
+}
+
+impl From<BaseItemEntity> for DeletedRow {
+    fn from(row: BaseItemEntity) -> Self {
+        Self::new(row.id, row.path, row.is_folder, row.data)
+    }
+}
+
+/// Adds `rows` to [`DELETED_ROWS_KEY`] on `conn`, inside the caller's
+/// transaction.
+async fn note_deleted_rows(
+    conn: &mut sqlx::SqliteConnection,
+    rows: Vec<DeletedRow>,
+) -> Result<(), ServiceError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let noted: Option<String> =
+        sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+            .bind(DELETED_ROWS_KEY)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    // An unreadable note never fails the boot: its rows' folders stay.
+    let mut all = noted.map_or_else(Vec::new, |noted| {
+        parse_deleted_rows(&noted).unwrap_or_else(|err| {
+            tracing::warn!(%err, "discarding an unreadable note of rows the repairs deleted");
+            Vec::new()
+        })
+    });
+    all.extend(rows);
+    let value = serde_json::to_string(&all).map_err(|e| ServiceError::Backend(e.to_string()))?;
+    sqlx::query(
+        r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
+           ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value""#,
+    )
+    .bind(DELETED_ROWS_KEY)
+    .bind(value)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
     Ok(())
+}
+
+/// [`DELETED_ROWS_KEY`]'s value, parsed.
+fn parse_deleted_rows(value: &str) -> Result<Vec<DeletedRow>, ServiceError> {
+    serde_json::from_str(value)
+        .map_err(|err| ServiceError::Backend(format!("FerrofinMeta {DELETED_ROWS_KEY}: {err}")))
+}
+
+/// Removes what the rows [`run_all`]'s repairs deleted left on disk, as
+/// upstream's `LibraryManager.DeleteItemsUnsafeFast` (`LibraryManager.cs:
+/// 361-419`) does for the items `CleanupOrphanedExtras` and
+/// `FixIncorrectOwnerIdRelationships` delete: each noted row's metadata
+/// folders and extracted data ([`ItemDataCleanup`]), then the note
+/// (`repair_deleted_rows_v1` in `FerrofinMeta`). Upstream removes them before the rows; here the
+/// rows go first, because the repairs run before the configured directories
+/// and the extracted-data manager exist. Every row a delete took is
+/// cleaned, its descendants included, where upstream cleans the items it
+/// was given only, as the scan's removals do here.
+///
+/// A row whose id is stored again (the previous version saved it during a
+/// rolling update) keeps its folders. The trickplay folder beside a row's
+/// media stays while a stored row has the same path: a path duplicate's
+/// keeper is at that path and the tiles are its own, where upstream's
+/// delete takes them. The row's other folders are keyed by its id and go.
+///
+/// Returns how many rows' folders were removed.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the note or the stored rows cannot be read,
+/// or the note cannot be cleared; it stays then, and the next boot tries
+/// again.
+pub async fn cleanup_deleted_item_data(
+    db: &Database,
+    cleanup: &ItemDataCleanup,
+) -> Result<usize, ServiceError> {
+    let Some(value) = db.meta_get(DELETED_ROWS_KEY).await? else {
+        return Ok(0);
+    };
+    let noted = parse_deleted_rows(&value)?;
+    let json = |values: Vec<&str>| {
+        serde_json::to_string(&values).map_err(|e| ServiceError::Backend(e.to_string()))
+    };
+    let stored: HashSet<String> = sqlx::query_scalar(
+        r#"SELECT "Id" FROM "BaseItems" WHERE "Id" IN (SELECT "value" FROM json_each(?1))"#,
+    )
+    .bind(json(noted.iter().map(|row| row.id.as_str()).collect())?)
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)?
+    .into_iter()
+    .collect();
+    let in_use: HashSet<String> = sqlx::query_scalar(
+        r#"SELECT DISTINCT "Path" FROM "BaseItems"
+           WHERE "Path" IN (SELECT "value" FROM json_each(?1))"#,
+    )
+    .bind(json(
+        noted.iter().filter_map(|row| row.path.as_deref()).collect(),
+    )?)
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)?
+    .into_iter()
+    .collect();
+    let mut seen = HashSet::new();
+    let rows: Vec<BaseItemEntity> = noted
+        .into_iter()
+        .filter(|row| !stored.contains(&row.id) && seen.insert(row.id.clone()))
+        .map(|row| BaseItemEntity {
+            id: row.id,
+            path: row.path,
+            is_folder: row.is_folder,
+            data: row.data,
+            ..BaseItemEntity::default()
+        })
+        .collect();
+    let refs: Vec<&BaseItemEntity> = rows.iter().collect();
+    cleanup
+        .delete_item_data(&refs, &|row: &BaseItemEntity| {
+            row.path.as_ref().is_some_and(|path| in_use.contains(path))
+        })
+        .await;
+    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+        .bind(DELETED_ROWS_KEY)
+        .execute(db.writer())
+        .await
+        .map_err(db_err)?;
+    Ok(rows.len())
+}
+
+/// [`cleanup_deleted_item_data`] and its log line, for the composition root.
+/// A failure is a warning and never stops the boot: the folders stay, and
+/// the next boot tries again. Returns whether it succeeded.
+pub async fn run_cleanup_deleted_item_data(db: &Database, cleanup: &ItemDataCleanup) -> bool {
+    let result = cleanup_deleted_item_data(db, cleanup).await;
+    match &result {
+        Ok(0) => {}
+        Ok(items) => tracing::info!(
+            items,
+            "removed the metadata folders and extracted data of items the adoption repairs deleted"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not remove the folders of items the adoption repairs deleted; \
+             the next boot tries again"
+        ),
+    }
+    result.is_ok()
 }
 
 /// Reunites the local alternate versions a Ferrofin v1.0.0 scan split off
@@ -666,7 +1168,7 @@ async fn fold_into(
 /// [`fix_owner_id_relationships`] keeps whichever row is newer and step 2
 /// detaches the survivor, so the version vanishes from its movie until the
 /// next scan rebuilds it. Instead the standalone row is kept, the `Video`
-/// row folds into it ([`fold_into`]: both rows' user data survive) and the
+/// row folds into it (`fold_into`: both rows' user data survive) and the
 /// primary lists the path again, which is the group
 /// [`rehome_local_versions`] then completes at boot (owner, pointer, link)
 /// and the shape a 12.x scan ends at (`LibraryManager.ResolveAlternateVersion`,
@@ -680,7 +1182,12 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
         return Ok(0);
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     // (stale video, standalone row, primary, path, primary's path, primary's Data)
     let splits: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
         r#"SELECT v."Id", m."Id", p."Id", v."Path", p."Path", p."Data"
@@ -703,6 +1210,7 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
     .await
     .map_err(db_err)?;
     let mut folded: BTreeSet<String> = BTreeSet::new();
+    let mut gone: Vec<DeletedRow> = Vec::new();
     let mut lists: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
     for (stale, standalone, primary, path, primary_path, data) in splits {
         // Two rows of the primary's type at one path: the first (by id) is
@@ -710,7 +1218,7 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
         if !same_folder(&primary_path, &path) || !folded.insert(stale.clone()) {
             continue;
         }
-        fold_into(&mut tx, &stale, &standalone).await?;
+        gone.extend(fold_into(&mut tx, &stale, &standalone).await?);
         lists
             .entry(primary)
             .or_insert_with(|| (data, Vec::new()))
@@ -745,6 +1253,7 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
             .await
             .map_err(db_err)?;
     }
+    note_deleted_rows(&mut tx, gone).await?;
     tx.commit().await.map_err(db_err)?;
     done(db, KEY).await?;
     Ok(folded.len())
@@ -754,7 +1263,7 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
 /// versions from `LinkedChildren`. Write the missing rows for every existing
 /// group: local (2) for a version owned by its primary (how upstream's
 /// scanner stores one), linked (3) — a merge, wherever the files are —
-/// otherwise ([`alternate_version_child_type`]). Rows already present (an
+/// otherwise (`alternate_version_child_type`). Rows already present (an
 /// adopted 12.0 database) are left alone.
 ///
 /// # Errors
@@ -776,7 +1285,12 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
     .fetch_all(db.pool())
     .await
     .map_err(db_err)?;
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     let mut written = 0usize;
     for (child, primary) in &pairs {
         let (Ok(child_id), Ok(primary_id)) = (Uuid::parse_str(child), Uuid::parse_str(primary))
@@ -848,7 +1362,12 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
         .collect();
     item_ids.sort_unstable();
     item_ids.dedup();
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     let (mut repaired, mut promoted) = (0usize, 0usize);
     for id in item_ids {
         let Some((primary_version_id, key, owner_id)) =
@@ -1115,7 +1634,9 @@ struct GroupRow {
 /// the rows — their user data and streams, and their images and provider
 /// ids through the move (a local version then takes its primary's, below) —
 /// and gives them the shape the scan would store, so an adopted database's
-/// first scan writes nothing for them (owner decision D9c):
+/// first scan moves nothing for them (owner decision D9c);
+/// [`rederive_adopted_versions`] then hands its local versions back to that
+/// scan to probe and name as the rows upstream's scan creates:
 ///
 /// - a local version — a row at a path in a movie's, music video's,
 ///   video's or episode's `LocalAlternateVersions`, or a `ChildType` 2 link's child, in
@@ -1123,12 +1644,13 @@ struct GroupRow {
 ///   type derives for its path (the scan's re-key, with what is keyed by its
 ///   id and its folders; a 10.11 `Video` keeps its refresh stamp, and its
 ///   provider ids until its primary's copy replaces them — it is the same
-///   title, [`RekeyKind::Represented`]); then
+///   title, `RekeyKind::Represented`); then
 ///   it takes the primary as `OwnerId` and `PrimaryVersionId`, the
 ///   primary's `PresentationUniqueKey` (its N-format id), `ParentId`,
 ///   `TopParentId`, `IsInMixedFolder` and ancestors, and is linked under it
-///   as a local version (`ChildType` 2). Its name stands: the scan never
-///   renames an owned version (`library_scan::renamed_extra`).
+///   as a local version (`ChildType` 2). Its name stands here: the scan
+///   gives it the resolver's once [`rederive_adopted_versions`] handed it
+///   back (`library_scan::renamed_extra`).
 ///
 ///   Upstream's scan then finds the primary's version links short of its
 ///   `LocalAlternateVersions` — the deleted row took its link along — and
@@ -1145,14 +1667,14 @@ struct GroupRow {
 ///   that stops before it, is made by the next boot.
 /// - a stacked part — a row at a path in a video's `AdditionalParts` — of
 ///   another type moves to its `Video` id as the scan's re-key does
-///   ([`RekeyKind::Changed`]); then it takes the video as `OwnerId`, and the
+///   (`RekeyKind::Changed`); then it takes the video as `OwnerId`, and the
 ///   video's `ParentId`, `TopParentId` and ancestors — and its
 ///   `IsInMixedFolder` when 10.11 stored it without a parent or it was just
 ///   moved (what upstream's re-created part starts with; a 12.x part keeps
 ///   the flag it was created with, `Video.cs:690`).
 ///
 /// A row already stored at the new id is folded by the scan's rule
-/// ([`rekey_source`]). Before it changes anything on a file-backed
+/// (`rekey_source`). Before it changes anything on a file-backed
 /// database, the file is copied once to `<db>.pre-rehome` (as a
 /// table-rebuilding migration snapshots it). A batch of moves that fails is
 /// undone with its folders, its rows left for the scan, and the repair is
@@ -1163,19 +1685,21 @@ struct GroupRow {
 /// 12.x shape are left alone. Runs once per database (`FerrofinMeta`),
 /// after [`run_all`] — it needs the item-id derivation and the folder roots
 /// the composition root resolves (`art_root` is the item art root,
-/// `{metadata}/library`), and the persistence service the server saves
-/// items through (`persistence`, with its localization attached).
+/// `{metadata}/library`; `virtual_paths`' `reverse` gives the form a path
+/// under it is saved in), and the persistence service the server saves items
+/// through (`persistence`, with its localization attached).
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn rehome_local_versions(
     db: &Database,
     derivation: &IdDerivation,
+    virtual_paths: &VirtualPathExpander,
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
     persistence: &dyn ItemPersistenceService,
 ) -> Result<RehomedVersions, ServiceError> {
-    const KEY: &str = "rehome_local_versions_v12";
+    const KEY: &str = ferrofin_db::repair_markers::REHOME_LOCAL_VERSIONS;
     if !once(db, KEY).await? {
         return Ok(RehomedVersions::default());
     }
@@ -1206,6 +1730,7 @@ pub async fn rehome_local_versions(
         );
     }
     let folders = FolderRoots {
+        virtual_paths,
         art_root,
         path_manager,
     };
@@ -1320,25 +1845,121 @@ fn uuid_of(id: &str) -> Result<Uuid, ServiceError> {
     Uuid::parse_str(id).map_err(|err| ServiceError::Backend(err.to_string()))
 }
 
-/// [`rehome_local_versions`] and its log line, for the composition root.
+/// Hands every local alternate version of a database adopted from Jellyfin
+/// 10.11 back to the scan, to be derived afresh with its id, user data and
+/// links kept (owner decision on gl-1599). Jellyfin 12.x deletes a 10.11
+/// local version stored as a `Video` (`MigrateLinkedChildren.
+/// CleanupWrongTypeAlternateVersions`) and its scan creates it again
+/// (`LibraryManager.ResolveAlternateVersion`, `Video.RefreshMetadataForVersions`,
+/// `Video.cs:578-627`): the resolver names it, and its first refresh probes
+/// the file, so its `TotalBitrate` and streams are its own where 10.11 had
+/// stored the primary's bitrate and its own probe's zeros.
+/// [`rehome_local_versions`] keeps the row instead (D9c), so this clears its
+/// refresh stamp: the next scan refreshes it as that new row, probe and
+/// remote providers included, and gives it the resolver's name in place of
+/// the file name 10.11 gave it, unless the item or its name is locked or the
+/// name was edited (`library_scan::adopted_version_name`).
+///
+/// Upstream re-creates only the versions whose type is not their primary's
+/// (`ChildType != ParentType`), and 10.11 stored every local version as a
+/// `Video` (`GetLocalAlternateVersionIds`, 10.11.8 `Video.cs:367-370`): so
+/// the versions handed back are those linked as a local one (`ChildType` 2)
+/// under a primary that is not a `Video`. A home video's versions keep their
+/// row as upstream keeps it. The ones a scan created since the adoption are
+/// handed back too, and so is a version 10.11 already stored with its
+/// primary's type (the Merge Versions plugin links movies of other folders
+/// as local versions): one more probe and first refresh each, the price of
+/// re-deriving a database an earlier Ferrofin adopted and repaired, whose
+/// versions all have their primary's type by now.
+/// It runs once per database adopted from 10.11 ([`adopted_from_10_11`]),
+/// after [`rehome_local_versions`] has completed (until then its versions
+/// are not all linked yet); the stamp a scan of the version beside this one
+/// in a rolling update writes after it stands. Returns the number of
+/// versions handed back.
 ///
 /// # Errors
-/// Returns [`ServiceError`] if the repair's queries fail.
+/// Returns [`ServiceError`] if a query fails; the repair is not marked done
+/// then, and the next boot runs it again.
+pub async fn rederive_adopted_versions(db: &Database) -> Result<u64, ServiceError> {
+    const KEY: &str = ferrofin_db::repair_markers::REDERIVE_ADOPTED_VERSIONS;
+    const REHOME_KEY: &str = ferrofin_db::repair_markers::REHOME_LOCAL_VERSIONS;
+    if once(db, REHOME_KEY).await? || !once(db, KEY).await? || !adopted_from_10_11(db).await? {
+        return Ok(0);
+    }
+    let handed_back = sqlx::query(
+        r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL
+           WHERE "DateLastRefreshed" IS NOT NULL
+             AND "Id" IN (SELECT link."ChildId" FROM "LinkedChildren" AS link
+                          JOIN "BaseItems" AS primary_item ON primary_item."Id" = link."ParentId"
+                          WHERE link."ChildType" = ?1 AND primary_item."Type" IS NOT ?2)"#,
+    )
+    .bind(LOCAL_ALTERNATE_VERSION)
+    .bind(stored_type_name(BaseItemKind::Video))
+    .execute(db.writer())
+    .await
+    .map_err(db_err)?
+    .rows_affected();
+    done(db, KEY).await?;
+    Ok(handed_back)
+}
+
+/// Whether the database was adopted from Jellyfin 10.11, so Jellyfin 12.0's
+/// `MigrateLinkedChildren` (whose `CleanupWrongTypeAlternateVersions` has the
+/// versions re-created) never ran on it: its adoption record names a 10.11
+/// release, or, adopted by a Ferrofin before 1.2 that wrote no record, its
+/// Jellyfin history, which adoption leaves untouched, lacks the routine. A
+/// Ferrofin-native database has neither.
+async fn adopted_from_10_11(db: &Database) -> Result<bool, ServiceError> {
+    if let Some(adoption) = db.adoption_state().await? {
+        return Ok(adoption.generation.starts_with("10.11."));
+    }
+    let jellyfin: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory'",
+    )
+    .fetch_optional(db.pool())
+    .await
+    .map_err(db_err)?;
+    Ok(jellyfin.is_some()
+        && !db
+            .jellyfin_migration_applied("20260113120000_MigrateLinkedChildren")
+            .await?)
+}
+
+/// [`rehome_local_versions`], then [`rederive_adopted_versions`], and their
+/// log lines, for the composition root.
+///
+/// # Errors
+/// Returns [`ServiceError`] if a repair's queries fail.
 pub async fn run_rehome_local_versions(
     db: &Database,
     derivation: &IdDerivation,
+    virtual_paths: &VirtualPathExpander,
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
     persistence: &dyn ItemPersistenceService,
 ) -> Result<(), ServiceError> {
-    let rehomed =
-        rehome_local_versions(db, derivation, art_root, path_manager, persistence).await?;
+    let rehomed = rehome_local_versions(
+        db,
+        derivation,
+        virtual_paths,
+        art_root,
+        path_manager,
+        persistence,
+    )
+    .await?;
     if rehomed != RehomedVersions::default() {
         tracing::info!(
             rekeyed = rehomed.rekeyed,
             versions = rehomed.versions,
             parts = rehomed.parts,
             "gave local alternate versions and stacked parts their owner's shape"
+        );
+    }
+    let handed_back = rederive_adopted_versions(db).await?;
+    if handed_back > 0 {
+        tracing::info!(
+            items = handed_back,
+            "repaired adopted local alternate versions: the next scan probes and names them afresh"
         );
     }
     Ok(())
@@ -1354,11 +1975,11 @@ const SEASON_SNAPSHOT_EXTENSION: &str = "db.pre-season-ids";
 /// series, number and name ([`virtual_season_id`],
 /// `SeriesMetadataService.CreateSeasonAsync`, `SeriesMetadataService.cs:
 /// 449-453`), which the scan now plans for it. The scan's re-key moves it
-/// ([`rekey_rows`]): its user data, images, provider ids and locked fields,
+/// (`rekey_rows`): its user data, images, provider ids and locked fields,
 /// its episodes' `ParentId` and `SeasonId`, the ancestors naming it and the
 /// Intro Skipper's season state follow, and so do its folders named after
-/// the id ([`move_item_folders`]). Only its id changes, not what it is
-/// ([`RekeyKind::Represented`]: its refresh stamp stays).
+/// the id (`move_item_folders`). Only its id changes, not what it is
+/// (`RekeyKind::Represented`: its refresh stamp stays).
 ///
 /// A season stored under any other id — Jellyfin's own, whatever name it
 /// was created with — is left alone, as is one whose new id is already
@@ -1371,10 +1992,11 @@ const SEASON_SNAPSHOT_EXTENSION: &str = "db.pre-season-ids";
 pub async fn rekey_virtual_seasons(
     db: &Database,
     derivation: &IdDerivation,
+    virtual_paths: &VirtualPathExpander,
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
-    const KEY: &str = "virtual_season_ids_v12";
+    const KEY: &str = VIRTUAL_SEASON_IDS_KEY;
     if !once(db, KEY).await? {
         return Ok(0);
     }
@@ -1426,7 +2048,8 @@ pub async fn rekey_virtual_seasons(
     for (from, to) in targets {
         // A season with no folder has no media path (its trickplay folder,
         // which one never has, is the internal one).
-        let (folders, dirs) = move_item_folders(art_root, path_manager, (from, to), "", false);
+        let (folders, dirs) =
+            move_item_folders(virtual_paths, art_root, path_manager, (from, to), "", false);
         renamed.push((to, folders));
         moves.push(ItemRekey {
             from,
@@ -1461,24 +2084,31 @@ pub async fn rekey_virtual_seasons(
     Ok(made.len())
 }
 
+/// The `FerrofinMeta` key of [`rekey_virtual_seasons`].
+const VIRTUAL_SEASON_IDS_KEY: &str = "virtual_season_ids_v12";
+
 /// [`rekey_virtual_seasons`] and its log line, for the composition root.
+/// Returns whether it finished: `false` when it stopped short (it warned),
+/// and the next boot runs it again.
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the repair's queries fail.
 pub async fn run_rekey_virtual_seasons(
     db: &Database,
     derivation: &IdDerivation,
+    virtual_paths: &VirtualPathExpander,
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
-) -> Result<(), ServiceError> {
-    let moved = rekey_virtual_seasons(db, derivation, art_root, path_manager).await?;
+) -> Result<bool, ServiceError> {
+    let moved =
+        rekey_virtual_seasons(db, derivation, virtual_paths, art_root, path_manager).await?;
     if moved > 0 {
         tracing::info!(
             items = moved,
             "re-keyed seasons with no folder to their series, number and name"
         );
     }
-    Ok(())
+    finished(db, VIRTUAL_SEASON_IDS_KEY).await
 }
 
 /// The extension of the database snapshot [`rekey_pathless_playlists`]
@@ -1488,12 +2118,14 @@ const PLAYLIST_SNAPSHOT_EXTENSION: &str = "db.pre-playlist-folders";
 /// Gives each playlist an older Ferrofin created with no folder the one
 /// `PlaylistManager.CreatePlaylist` makes in `playlists`, and moves it to
 /// the id `Folder.AddChild` derives from that path
-/// ([`crate::collection_manager::new_playlist_folder_and_id`], gl-597).
+/// (`crate::collection_manager::new_playlist_folder_and_id`, gl-597).
 ///
 /// Jellyfin's rescan resolves every folder in the playlists folder to that
 /// id and deletes a playlist row it finds no folder for
 /// (`Folder.ValidateChildrenInternal`), so the path and the new id are
-/// written together, in the move's own savepoint ([`rekey_rows_at`]). The
+/// written together, in the move's own savepoint (`rekey_rows_at`). The path
+/// is stored as a create stores it, through `virtual_paths`
+/// (`%AppDataPath%/playlists/<name>`, `ReverseVirtualPath`). The
 /// entries, owner and shares, user data and images move with it. An upload
 /// an older Ferrofin stored in the playlist's metadata folder stays there:
 /// nothing tells it from a generated image.
@@ -1508,10 +2140,11 @@ pub async fn rekey_pathless_playlists(
     db: &Database,
     derivation: &IdDerivation,
     playlists: &str,
+    virtual_paths: &VirtualPathExpander,
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
-    const KEY: &str = "playlist_folders_v1";
+    const KEY: &str = PLAYLIST_FOLDERS_KEY;
     if !once(db, KEY).await? {
         return Ok(0);
     }
@@ -1563,7 +2196,8 @@ pub async fn rekey_pathless_playlists(
                 continue;
             }
         };
-        let (folders, dirs) = move_item_folders(art_root, path_manager, (from, to), "", false);
+        let (folders, dirs) =
+            move_item_folders(virtual_paths, art_root, path_manager, (from, to), "", false);
         renamed.push((to, folders, path.clone()));
         moves.push(ItemRekey {
             from,
@@ -1573,7 +2207,8 @@ pub async fn rekey_pathless_playlists(
             merged: Vec::new(),
             extra: false,
         });
-        paths.push(path);
+        // Stored as `CreatePlaylist`'s save stores it: `%AppDataPath%/playlists/<name>`.
+        paths.push(virtual_paths.reverse(&path));
     }
     let made: BTreeSet<Uuid> = match rekey_rows_at(db, &moves, &paths, RekeyKind::Represented).await
     {
@@ -1603,7 +2238,12 @@ pub async fn rekey_pathless_playlists(
     Ok(made.len())
 }
 
+/// The `FerrofinMeta` key of [`rekey_pathless_playlists`].
+const PLAYLIST_FOLDERS_KEY: &str = "playlist_folders_v1";
+
 /// [`rekey_pathless_playlists`] and its log line, for the composition root.
+/// Returns whether it finished: `false` when it stopped short (it warned),
+/// and the next boot runs it again.
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the repair's queries fail.
@@ -1611,17 +2251,513 @@ pub async fn run_rekey_pathless_playlists(
     db: &Database,
     derivation: &IdDerivation,
     playlists: &str,
+    virtual_paths: &VirtualPathExpander,
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
-) -> Result<(), ServiceError> {
-    let moved = rekey_pathless_playlists(db, derivation, playlists, art_root, path_manager).await?;
+) -> Result<bool, ServiceError> {
+    let moved = rekey_pathless_playlists(
+        db,
+        derivation,
+        playlists,
+        virtual_paths,
+        art_root,
+        path_manager,
+    )
+    .await?;
     if moved > 0 {
         tracing::info!(
             items = moved,
             "gave playlists with no folder their folders and the ids Jellyfin keys them by"
         );
     }
-    Ok(())
+    finished(db, PLAYLIST_FOLDERS_KEY).await
+}
+
+/// Moves per transaction in [`rekey_by_name_rows`], keeping each write short.
+const BY_NAME_MOVES_PER_TRANSACTION: usize = 128;
+
+/// The moves [`rekey_by_name_rows`] makes: `(from, to, stored type name)`
+/// for each row provably Ferrofin's whose derived id is free.
+async fn plan_by_name_moves(
+    db: &Database,
+    identity: &ByNameIdentity,
+) -> Result<Vec<(Uuid, Uuid, &'static str)>, ServiceError> {
+    let mut planned: Vec<(Uuid, Uuid, &'static str)> = Vec::new();
+    let mut kept = 0_usize;
+    for (kind, value_type) in [
+        (BaseItemKind::Genre, Some(2)),
+        (BaseItemKind::Studio, Some(3)),
+        (BaseItemKind::MusicGenre, None),
+    ] {
+        let Some(type_name) = stored_type_name(kind) else {
+            continue;
+        };
+        // A genre or studio is Ferrofin's when its id is its value's
+        // `ItemValueId`; a music genre has no value row of its own.
+        let rows: Vec<(String, Option<String>, bool)> = match value_type {
+            Some(value_type) => sqlx::query_as(
+                r#"SELECT b."Id", b."Name",
+                          EXISTS (SELECT 1 FROM "ItemValues" v
+                                  WHERE v."ItemValueId" = b."Id" AND v."Type" = ?2)
+                   FROM "BaseItems" b WHERE b."Type" = ?1 ORDER BY b.rowid"#,
+            )
+            .bind(type_name)
+            .bind(value_type),
+            None => sqlx::query_as(
+                r#"SELECT "Id", "Name", 0 FROM "BaseItems" WHERE "Type" = ?1 ORDER BY rowid"#,
+            )
+            .bind(type_name),
+        }
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)?;
+        let stored: HashSet<Uuid> = rows
+            .iter()
+            .filter_map(|(id, ..)| Uuid::parse_str(id).ok())
+            .collect();
+        let mut targets = HashSet::new();
+        for (id, name, is_value_id) in &rows {
+            let (Ok(from), Some(name)) = (Uuid::parse_str(id), name.as_deref()) else {
+                continue;
+            };
+            // A music genre is Ferrofin's when its id derives from the bare
+            // name, untrimmed (`music_genre_row`) or trimmed
+            // (`ensure_by_name_item`).
+            let ferrofin_wrote_it = *is_value_id
+                || (value_type.is_none()
+                    && [name, name.trim()].iter().any(|n| {
+                        crate::item_type_lookup::derive_item_id(BaseItemKind::MusicGenre, n)
+                            == Some(from)
+                    }));
+            let Some(to) = identity
+                .id(kind, name)
+                .filter(|to| ferrofin_wrote_it && *to != from)
+            else {
+                continue;
+            };
+            if stored.contains(&to) || !targets.insert(to) {
+                tracing::debug!(
+                    item_id = %from,
+                    to = %to,
+                    "a by-name row's derived id is taken; it keeps its id"
+                );
+                kept += 1;
+                continue;
+            }
+            planned.push((from, to, type_name));
+        }
+    }
+    if kept > 0 {
+        tracing::info!(
+            kept,
+            "genre, music genre or studio rows keep their old ids: another row holds their \
+             derived ids"
+        );
+    }
+    Ok(planned)
+}
+
+/// Moves the by-name `Genre`, `MusicGenre` and `Studio` rows an earlier
+/// Ferrofin wrote under its own ids to the ids Jellyfin derives from their
+/// metadata paths (gl-1597, [`ByNameIdentity`]), with their user data, images,
+/// provider ids and id-named folders, as a scan's rekey moves an item
+/// (`rekey_rows`, `RekeyKind::Represented`: the kind, refresh stamp and
+/// provider ids stay).
+///
+/// Only rows provably Ferrofin's move: a genre or studio whose id is its
+/// `ItemValues` row's, and a music genre whose id derives from the bare name
+/// (`derive_item_id`). A row under any other id, Jellyfin's on an adopted
+/// database among them, stays as it is, and so does a locked row whose value
+/// row was pruned and made again under a new id. So does a row whose derived
+/// id another row already holds, or that a second row also derives: nothing is
+/// folded or deleted.
+///
+/// It runs on every boot, not once: the previous version, beside this one in
+/// a rolling update, keeps writing rows under the old ids, and the next boot
+/// moves them. A database with none to move costs one read per kind. A move
+/// that fails is undone, its folders with it.
+///
+/// No snapshot is taken: the moves delete and fold nothing, every reference
+/// moves inside the move's transaction under the deferred foreign-key check,
+/// and almost every database that ever scanned a genre has rows to move, so
+/// a kept copy would cost a full database's disk on nearly every install. The
+/// old id stays recoverable: a genre's or studio's is its `ItemValueId`, a
+/// music genre's derives from its name.
+///
+/// ACCEPTED DIVERGENCE (owner decision 2026-11-24, gl-1928): by-name
+/// `MusicArtist` rows are left out on purpose. A by-name artist row stored
+/// before gl-1624 gave new ones Jellyfin's id keeps the id of its `ItemValues`
+/// row where Jellyfin 12.4 would derive one from the name.
+/// `LibraryManager.CreateItemByName<MusicArtist>` returns an artist with a
+/// matching name before it derives an id, so a database returned to Jellyfin
+/// keeps the row, and a move would break saved artist links.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the planning read fails, or a batch's
+/// transaction cannot be opened or committed: the repair stops there, the
+/// batches made before stay, and the next boot does the rest.
+pub async fn rekey_by_name_rows(
+    db: &Database,
+    identity: &ByNameIdentity,
+    virtual_paths: &VirtualPathExpander,
+    art_root: Option<&Path>,
+    path_manager: Option<&dyn PathManager>,
+) -> Result<usize, ServiceError> {
+    let planned = plan_by_name_moves(db, identity).await?;
+    if planned.is_empty() {
+        return Ok(0);
+    }
+    let mut made = 0;
+    for chunk in planned.chunks(BY_NAME_MOVES_PER_TRANSACTION) {
+        let (mut moves, mut renamed) = (Vec::new(), Vec::new());
+        for &(from, to, type_name) in chunk {
+            let (folders, dirs) =
+                move_item_folders(virtual_paths, art_root, path_manager, (from, to), "", false);
+            renamed.push((to, folders));
+            moves.push(ItemRekey {
+                from,
+                to,
+                type_name: type_name.to_owned(),
+                dirs,
+                merged: Vec::new(),
+                extra: false,
+            });
+        }
+        let done: BTreeSet<Uuid> = match rekey_rows(db, &moves, RekeyKind::Represented).await {
+            Ok(done) => done.iter().map(|m| m.to).collect(),
+            // The transaction could not be opened or committed (a move that
+            // fails alone is undone inside it): the lock or the database is
+            // the problem, and the next batch would wait as long again. Stop
+            // here; the batches already made stay, the next boot does the rest.
+            Err(err) => {
+                for (_, folders) in renamed {
+                    folders.undo();
+                }
+                return Err(err);
+            }
+        };
+        for (to, folders) in renamed {
+            if done.contains(&to) {
+                folders.commit();
+            } else {
+                folders.undo();
+            }
+        }
+        made += done.len();
+    }
+    Ok(made)
+}
+
+/// [`rekey_by_name_rows`] and its log line, for the composition root: a
+/// failure is logged and the next boot retries, never stopping this one.
+/// Returns whether it succeeded (or had nothing to do).
+pub async fn run_rekey_by_name_rows(
+    db: &Database,
+    identity: Option<&ByNameIdentity>,
+    virtual_paths: &VirtualPathExpander,
+    art_root: Option<&Path>,
+    path_manager: Option<&dyn PathManager>,
+) -> bool {
+    let Some(identity) = identity else {
+        return true;
+    };
+    let result = rekey_by_name_rows(db, identity, virtual_paths, art_root, path_manager).await;
+    match &result {
+        Ok(0) => {}
+        Ok(moved) => tracing::info!(
+            moved,
+            "moved genre, music genre and studio rows to the ids Jellyfin derives"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not move genre, music genre and studio rows to their ids; the next boot retries"
+        ),
+    }
+    result.is_ok()
+}
+
+/// The extension of the database snapshot [`expand_saved_playlist_containers`]
+/// takes (`ferrofin.db.pre-playlist-containers`).
+const PLAYLIST_CONTAINERS_SNAPSHOT_EXTENSION: &str = "db.pre-playlist-containers";
+
+/// What [`expand_saved_playlist_containers`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpandedPlaylists {
+    /// Playlists whose container entries were replaced by their contents.
+    pub expanded: usize,
+    /// Playlists given a media type.
+    pub stamped: usize,
+    /// Playlists left for the next boot: one failed, one has no folder yet,
+    /// or the previous version changed its entries while they were read.
+    pub pending: usize,
+}
+
+/// Ferrofin before 1.4.0 stored a container a playlist create or add named
+/// (an album, artist, genre, season, series, box set or folder) as one entry,
+/// and gave a new playlist no media type (gl-6). Jellyfin's
+/// `AddToPlaylistInternal` stores the container's tracks or episodes
+/// (`Playlist.GetPlaylistItems`) and `CreatePlaylist` always stores a media
+/// type, so a client queueing such a playlist got an album as one track, and
+/// a `MediaTypes` filter dropped the playlist. This brings each playlist to
+/// what a create or add stores today (the playlist manager's
+/// `saved_container_plan`): each container entry
+/// replaced in place by its contents as the playlist's owner sees them, and
+/// the media type the entries give.
+///
+/// Only a playlist a create made is changed, one in the playlists folder: a
+/// playlist the scan found in a library takes its entries and media type
+/// from its file or folder. A playlist with no folder yet waits for
+/// [`rekey_pathless_playlists`], which runs first, to give it one. Entry ids
+/// (the items' ids) and the positions after an expanded entry change, so the
+/// file is snapshotted first. Runs once; a playlist that failed, or that the
+/// previous version changed while it was read, keeps its entries, and the
+/// repair runs again on the next boot.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the playlists cannot be listed, the snapshot
+/// cannot be written (nothing is changed then) or the marker write fails.
+pub async fn expand_saved_playlist_containers(
+    db: &Database,
+    playlists: &crate::FerrofinPlaylistManager,
+) -> Result<ExpandedPlaylists, ServiceError> {
+    const KEY: &str = "playlist_containers_expanded_v1";
+    let mut result = ExpandedPlaylists::default();
+    if !once(db, KEY).await? {
+        return Ok(result);
+    }
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        r#"SELECT p."Id", p."Path", fp."OwnerUserId" FROM "BaseItems" p
+           LEFT JOIN "FerrofinPlaylists" fp ON fp."PlaylistId" = p."Id"
+           WHERE p."Type" = ?1 ORDER BY p.rowid"#,
+    )
+    .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)?;
+    let mut plans = Vec::new();
+    for (id, path, owner) in rows {
+        let Ok(id) = Uuid::parse_str(&id) else {
+            continue;
+        };
+        let Some(path) = path.filter(|path| !path.is_empty()) else {
+            result.pending += 1;
+            continue;
+        };
+        if !playlists.in_playlists_folder(&path) {
+            continue;
+        }
+        let owner = owner
+            .as_deref()
+            .and_then(|owner| Uuid::parse_str(owner).ok())
+            .unwrap_or_else(Uuid::nil);
+        match playlists.saved_container_plan(id, owner).await {
+            Ok(Some(plan)) => plans.push(plan),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    item_id = %id,
+                    "could not read a playlist an older Ferrofin saved; \
+                     the repair runs again on the next boot"
+                );
+                result.pending += 1;
+            }
+        }
+    }
+    if !plans.is_empty()
+        && let Some(backup) = db
+            .snapshot_once(PLAYLIST_CONTAINERS_SNAPSHOT_EXTENSION)
+            .await?
+    {
+        tracing::info!(
+            backup = %backup.display(),
+            "database snapshot taken before expanding playlist container entries"
+        );
+    }
+    for plan in &plans {
+        match playlists.apply_saved_container_plan(plan).await {
+            Ok(true) => {
+                result.expanded += usize::from(plan.expands());
+                result.stamped += usize::from(plan.stamps());
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    item_id = %plan.playlist(),
+                    "a playlist changed while its container entries were read; \
+                     the repair runs again on the next boot"
+                );
+                result.pending += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    item_id = %plan.playlist(),
+                    "could not expand a playlist's container entries; \
+                     the repair runs again on the next boot"
+                );
+                result.pending += 1;
+            }
+        }
+    }
+    if result.pending == 0 {
+        done(db, KEY).await?;
+    }
+    Ok(result)
+}
+
+/// [`expand_saved_playlist_containers`] and its log line, for the
+/// composition root. A failure is logged, not returned: the repair is not
+/// needed to serve, and it runs again on the next boot. Returns whether it
+/// succeeded with no playlist left for the next boot.
+pub async fn run_expand_saved_playlist_containers(
+    db: &Database,
+    playlists: &crate::FerrofinPlaylistManager,
+) -> bool {
+    let result = expand_saved_playlist_containers(db, playlists).await;
+    match &result {
+        Ok(ExpandedPlaylists {
+            expanded: 0,
+            stamped: 0,
+            pending: 0,
+        }) => {}
+        Ok(did) => tracing::info!(
+            expanded = did.expanded,
+            stamped = did.stamped,
+            pending = did.pending,
+            "brought playlists an older Ferrofin saved to what a create or add stores: \
+             container entries expanded, media types stamped"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not expand the container entries of playlists an older Ferrofin saved; \
+             the repair runs again on the next boot"
+        ),
+    }
+    result.is_ok_and(|did| did.pending == 0)
+}
+
+/// What [`save_playlist_xml_once`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedPlaylistXml {
+    /// Files written.
+    pub written: usize,
+    /// Playlists whose file could not be written; the repair runs again on
+    /// the next boot.
+    pub pending: usize,
+    /// The first of those failures, for the one warning.
+    pub first_error: Option<String>,
+}
+
+/// Writes the `playlist.xml` of every playlist in the playlists folder once,
+/// from what the database holds (gl-341). No earlier Ferrofin wrote the file:
+/// a playlist Jellyfin made keeps the file Jellyfin last wrote, whatever was
+/// changed here since, and a refresh now reads that file (a full refresh
+/// merges its shares into the stored ones), so a share removed, or a name or
+/// lock changed, since adoption would come back from it. A playlist the saver
+/// does not write (a server-wide disable list) is left alone. When a file
+/// cannot be written, the repair runs again on the next boot, and then writes
+/// every playlist's file again.
+///
+/// During a rolling update the previous version keeps serving after this
+/// ran: a change it makes to a playlist is not in that playlist's file until
+/// the playlist is next changed here, and until then a full refresh of it can
+/// take a share the previous version removed back from the file.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the playlists cannot be listed or the marker
+/// write fails.
+pub async fn save_playlist_xml_once(
+    db: &Database,
+    playlists: &crate::FerrofinPlaylistManager,
+    saver: &ferrofin_providers::container_xml::ContainerXmlSaver,
+    persistence: &dyn ItemPersistenceService,
+) -> Result<SavedPlaylistXml, ServiceError> {
+    const KEY: &str = "playlist_xml_saved_v1";
+    let mut result = SavedPlaylistXml::default();
+    if !once(db, KEY).await? {
+        return Ok(result);
+    }
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as(r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY rowid"#)
+            .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)?;
+    for (id, path) in rows {
+        let (Ok(id), Some(path)) = (Uuid::parse_str(&id), path) else {
+            continue;
+        };
+        if !playlists.in_playlists_folder(&path) {
+            continue;
+        }
+        // `MetadataEdit`, as a playlist manager change saves it; the stamp
+        // after the write keeps the file from reading as changed.
+        let outcome = match saver
+            .save(id, ferrofin_traits::providers::ItemUpdateType::MetadataEdit)
+            .await
+        {
+            Ok(true) => persistence.touch_item_updated(id).await.map(|_| true),
+            other => other,
+        };
+        match outcome {
+            Ok(true) => result.written += 1,
+            Ok(false) => {}
+            // One line per playlist would scale with the library: the count
+            // is the caller's warning.
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    item_id = %id,
+                    path = %path,
+                    "could not save a playlist's playlist.xml"
+                );
+                result.pending += 1;
+                result
+                    .first_error
+                    .get_or_insert_with(|| format!("{path}: {err}"));
+            }
+        }
+    }
+    if result.pending == 0 {
+        done(db, KEY).await?;
+    }
+    Ok(result)
+}
+
+/// [`save_playlist_xml_once`] and its log line, for the composition root. A
+/// failure is logged, not returned: the repair is not needed to serve, and it
+/// runs again on the next boot. Returns whether it succeeded with no
+/// playlist left for the next boot.
+pub async fn run_save_playlist_xml_once(
+    db: &Database,
+    playlists: &crate::FerrofinPlaylistManager,
+    saver: &ferrofin_providers::container_xml::ContainerXmlSaver,
+    persistence: &dyn ItemPersistenceService,
+) -> bool {
+    let result = save_playlist_xml_once(db, playlists, saver, persistence).await;
+    match &result {
+        Ok(SavedPlaylistXml {
+            written: 0,
+            pending: 0,
+            ..
+        }) => {}
+        Ok(did) if did.pending > 0 => tracing::warn!(
+            written = did.written,
+            pending = did.pending,
+            first_error = did.first_error.as_deref().unwrap_or_default(),
+            "could not save the playlist.xml of some playlists in the playlists folder \
+             (each one's reason is logged at debug); the repair runs again on the next boot"
+        ),
+        Ok(did) => tracing::info!(
+            written = did.written,
+            "wrote the playlist.xml of the playlists in the playlists folder from the database"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not write the playlists' playlist.xml; the repair runs again on the next boot"
+        ),
+    }
+    result.is_ok_and(|did| did.pending == 0)
 }
 
 /// The extension of the database snapshot
@@ -1649,7 +2785,7 @@ pub struct MergedCollectionsLibrary {
 /// Upstream's library is a real one (`AddVirtualFolder` in
 /// `CollectionManager.EnsureLibraryFolder`), and a box set's parent is the
 /// plain `Folder` for that directory, a child of the aggregate root
-/// ([`crate::collections_library`]). A database whose row is the old one has
+/// (`crate::collections_library`). A database whose row is the old one has
 /// no such library, or, where an older build ran on a database adopted from
 /// Jellyfin, has both, with the box sets split between them. Either way this
 /// leaves one library: the one that lists the directory if there is one (under
@@ -1667,7 +2803,7 @@ pub struct MergedCollectionsLibrary {
 ///    brings this repair back, so a stop here is finished by the next boot,
 ///    where a row gone first would leave users naming an id nothing retries.
 /// 4. In one transaction, what hangs off the old row moves and the row goes
-///    ([`merge_into_location`](crate::library_structure_repository::merge_into_location)).
+///    (`merge_into_location`).
 ///
 /// # Errors
 /// Returns [`ServiceError`] if a step fails. The old row stays, and with it every
@@ -1730,16 +2866,17 @@ pub async fn merge_legacy_collections_library(
 /// [`merge_legacy_collections_library`] and its log line, for the composition
 /// root. A failure is a warning and never stops the boot: the old row keeps
 /// working, as it did before this version, and the next boot tries again.
+/// Returns whether it succeeded.
 pub async fn run_merge_legacy_collections_library(
     db: &Database,
     virtual_folders: &crate::FerrofinVirtualFolderManager,
     derivation: &IdDerivation,
     directories: (&str, &str),
     paths: &VirtualPathExpander,
-) {
-    match merge_legacy_collections_library(db, virtual_folders, derivation, directories, paths)
-        .await
-    {
+) -> bool {
+    let result =
+        merge_legacy_collections_library(db, virtual_folders, derivation, directories, paths).await;
+    match &result {
         Ok(None) => {}
         Ok(Some(merged)) => tracing::info!(
             count = merged.moved,
@@ -1754,6 +2891,222 @@ pub async fn run_merge_legacy_collections_library(
              and the next boot tries again"
         ),
     }
+    result.is_ok()
+}
+
+/// The `FerrofinMeta` key of [`rekey_pathless_box_sets`].
+const BOX_SET_FOLDERS_KEY: &str = "box_set_folders_v1";
+
+/// The extension of the database snapshot [`rekey_pathless_box_sets`]
+/// takes (`jellyfin.db.pre-box-set-folders`).
+const BOX_SET_SNAPSHOT_EXTENSION: &str = "db.pre-box-set-folders";
+
+/// Gives each box set an older Ferrofin (before 1.4.0) created with no folder
+/// the one `CollectionManager.CreateCollectionAsync` makes,
+/// `<collections>/<name> [boxset]`, and moves it to the id `Folder.AddChild`
+/// derives from that path (`crate::collection_manager::new_box_set_folder_and_id`,
+/// gl-738), as [`rekey_pathless_playlists`] does for playlists.
+///
+/// `<collections>` is where a new box set goes: the Collections library's
+/// folder (`CollectionsLibrary::find`, `FindFolders`), else
+/// `{data}/collections`. The path is stored as a create stores it
+/// (`%AppDataPath%/collections/…`, `ReverseVirtualPath`), together with the
+/// new id in the move's own savepoint (`rekey_rows_at`). Its members, the
+/// playlists holding it, users' favourites and played state, and its images
+/// move with it; a client holding the old id has to look it up again. Its
+/// metadata folder is renamed to the new id, and the artwork an older
+/// Ferrofin saved there stays in it, not beside the box set. One never
+/// refreshed gets a refresh stamp without being refreshed, so the next scan
+/// keeps its name.
+///
+/// Box sets are taken in the order they were stored, one move each, so of two
+/// with one name the older gets the plain folder. A box set with a path is
+/// never touched. Runs once; a move that fails is undone and the repair runs
+/// again on the next boot.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the underlying queries fail.
+pub async fn rekey_pathless_box_sets(
+    db: &Database,
+    derivation: &IdDerivation,
+    (data_path, root_folder_path): (&str, &str),
+    virtual_paths: &VirtualPathExpander,
+    art_root: Option<&Path>,
+    path_manager: Option<&dyn PathManager>,
+) -> Result<usize, ServiceError> {
+    const KEY: &str = BOX_SET_FOLDERS_KEY;
+    if !once(db, KEY).await? {
+        return Ok(0);
+    }
+    let box_set_type = stored_type_name(BaseItemKind::BoxSet).unwrap_or_default();
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        r#"SELECT "Id", "Name" FROM "BaseItems"
+           WHERE "Type" = ?1 AND ("Path" IS NULL OR "Path" = '')
+           ORDER BY rowid"#,
+    )
+    .bind(box_set_type)
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)?;
+    if rows.is_empty() {
+        done(db, KEY).await?;
+        return Ok(0);
+    }
+    if let Some(backup) = db.snapshot_once(BOX_SET_SNAPSHOT_EXTENSION).await? {
+        tracing::info!(
+            backup = %backup.display(),
+            "database snapshot taken before giving box sets their folders"
+        );
+    }
+    let collections = crate::collections_library::CollectionsLibrary::new(
+        db.clone(),
+        derivation.clone(),
+        data_path,
+        root_folder_path,
+        virtual_paths.clone(),
+    )
+    .find()
+    .await?
+    .map_or_else(|| format!("{data_path}/collections"), |folder| folder.path);
+    let (mut moved, mut failed, mut first_error) = (0_usize, 0_usize, None);
+    for (id, name) in rows {
+        let Ok(from) = Uuid::parse_str(&id) else {
+            continue;
+        };
+        // One move at a time: the next name's id is free only once the row
+        // before it stands at its own.
+        let item = (from, name.as_deref().unwrap_or_default());
+        let folders = (art_root, path_manager);
+        match give_box_set_its_folder(db, derivation, &collections, virtual_paths, folders, item)
+            .await
+        {
+            Ok(()) => moved += 1,
+            Err(err) => {
+                tracing::debug!(%err, item_id = %from, "could not give a box set its folder");
+                failed += 1;
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    match first_error {
+        None => done(db, KEY).await?,
+        Some(err) => tracing::warn!(
+            %err,
+            failed,
+            "could not give some box sets their folders; they keep their ids, \
+             and the repair runs again on the next boot"
+        ),
+    }
+    Ok(moved)
+}
+
+/// One [`rekey_pathless_box_sets`] move: box set `from`, named `name`, gets
+/// its folder in `collections` and the id that folder derives, or, when the
+/// move fails, keeps its id, its folders, and no new folder (only the refresh
+/// stamp stays, which only an explicit refresh of that box set reads).
+///
+/// # Errors
+/// The [`ServiceError`] that kept the folder from being made or the row from
+/// being moved.
+async fn give_box_set_its_folder(
+    db: &Database,
+    derivation: &IdDerivation,
+    collections: &str,
+    virtual_paths: &VirtualPathExpander,
+    (art_root, path_manager): (Option<&Path>, Option<&dyn PathManager>),
+    (from, name): (Uuid, &str),
+) -> Result<(), ServiceError> {
+    // An older Ferrofin's create queued no refresh, and the scan refreshes a
+    // box set only once it has a folder: its first refresh would be the
+    // scan's, in `Default` mode, which takes the provider's name over the
+    // user's (`MetadataService` `shouldReplace`). Upstream's create with
+    // members refreshes it at once in `FullRefresh`, which keeps the name.
+    // TODO(gl-1717, open work item): queue that create-time refresh; the
+    // stamp only keeps the scan's first refresh from renaming it.
+    sqlx::query(
+        r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?2
+           WHERE "Id" = ?1 AND "DateLastRefreshed" IS NULL"#,
+    )
+    .bind(guid_to_db(from))
+    .bind(ferrofin_db::store::datetime_to_db(chrono::Utc::now()))
+    .execute(db.writer())
+    .await
+    .map_err(db_err)?;
+    let (path, to) =
+        crate::collection_manager::new_box_set_folder_and_id(db, derivation, collections, name)
+            .await?;
+    let (folders, dirs) =
+        move_item_folders(virtual_paths, art_root, path_manager, (from, to), "", false);
+    let rekey = ItemRekey {
+        from,
+        to,
+        type_name: stored_type_name(BaseItemKind::BoxSet)
+            .unwrap_or_default()
+            .to_owned(),
+        dirs,
+        merged: Vec::new(),
+        extra: false,
+    };
+    let stored = virtual_paths.reverse(&path);
+    let moved = rekey_rows_at(db, &[rekey], &[stored], RekeyKind::Represented).await;
+    if matches!(&moved, Ok(done) if !done.is_empty()) {
+        folders.commit();
+        return Ok(());
+    }
+    folders.undo();
+    // A row stored at the id meanwhile (the previous version's create of the
+    // same name) owns the folder; when that cannot be read, it is kept.
+    let owned = match crate::item_persistence_service::row_exists(db, to).await {
+        Ok(owned) => owned,
+        Err(err) => {
+            tracing::debug!(%err, item_id = %to, "could not look for a row at a box set's new id");
+            true
+        }
+    };
+    if !owned && let Err(err) = tokio::fs::remove_dir(&path).await {
+        tracing::debug!(%err, path = %path, "could not remove an unused box set folder");
+    }
+    moved?;
+    Err(ServiceError::backend(format!(
+        "box set {from} was not moved to {to}"
+    )))
+}
+
+/// [`rekey_pathless_box_sets`] and its log line, for the composition root. A
+/// failure is a warning and never stops the boot: the box sets keep their ids
+/// and work as before, and the next boot tries again. Returns whether it
+/// finished: `false` after a failure it warned about, here or for some box
+/// sets.
+pub async fn run_rekey_pathless_box_sets(
+    db: &Database,
+    derivation: &IdDerivation,
+    directories: (&str, &str),
+    virtual_paths: &VirtualPathExpander,
+    art_root: Option<&Path>,
+    path_manager: Option<&dyn PathManager>,
+) -> bool {
+    let result = rekey_pathless_box_sets(
+        db,
+        derivation,
+        directories,
+        virtual_paths,
+        art_root,
+        path_manager,
+    )
+    .await;
+    match &result {
+        Ok(0) => {}
+        Ok(moved) => tracing::info!(
+            items = moved,
+            "gave box sets with no folder their folders and the ids Jellyfin keys them by"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not give box sets their folders; they keep their ids, \
+             and the next boot tries again"
+        ),
+    }
+    result.is_ok() && matches!(finished(db, BOX_SET_FOLDERS_KEY).await, Ok(true))
 }
 
 /// The extension of the database snapshot [`sweep_missing_items`] takes
@@ -1830,7 +3183,7 @@ pub async fn sweep_missing_items(
     internal_metadata: &str,
     user_views: &str,
 ) -> Result<SweptItems, ServiceError> {
-    const KEY: &str = "missing_item_sweeps_v12";
+    const KEY: &str = ferrofin_db::repair_markers::MISSING_ITEM_SWEEPS;
     let Some(adoption) = db.adoption_state().await? else {
         return Ok(SweptItems::default());
     };
@@ -1886,6 +3239,146 @@ pub async fn run_sweep_missing_items(
     Ok(())
 }
 
+/// The `FerrofinMeta` key of [`remove_orphaned_playlists`].
+const ORPHANED_PLAYLIST_OWNERS_KEY: &str = "orphaned_playlist_owners_v1";
+
+/// The extension of the database snapshot [`remove_orphaned_playlists`]
+/// takes (`jellyfin.db.pre-orphaned-playlists`).
+const ORPHANED_PLAYLISTS_SNAPSHOT_EXTENSION: &str = "db.pre-orphaned-playlists";
+
+/// Disposes of the playlists whose owner has no `Users` row as if that
+/// owner's deletion had just run (owner decision on gl-577): `remove_playlists`
+/// for each such owner, which hands a playlist shared with users who exist
+/// to the first of them with edit rights, else the first of them, and
+/// deletes any other unless it is open access.
+///
+/// Before the fix for gl-131, deleting a user left their playlists to a
+/// deleted owner; a hand-over that fails after the user row is gone still
+/// can. Upstream has no repair: its deletion makes one only when it hands a
+/// playlist to the share of a user already gone, so adopted databases can
+/// hold a few too. Unowned
+/// playlists (no owner, or the empty GUID: made with an API key or resolved
+/// from files) are left alone. Ids are compared parsed, so an owner stored
+/// in another spelling of a user's id is not taken for a missing one.
+///
+/// Runs once. Before the first change the database file is copied once to
+/// `<db>.pre-orphaned-playlists`, as before a table-rebuilding migration;
+/// the private playlists it deletes come back only from that copy. When an
+/// owner's playlists cannot all be disposed of, the repair is not marked
+/// done and the next boot finds what is left.
+///
+/// Returns how many missing owners' playlists were disposed of.
+///
+/// # Errors
+/// Returns [`ServiceError`] if a query, the snapshot or the marker write
+/// fails.
+pub async fn remove_orphaned_playlists(
+    db: &Database,
+    playlists: &dyn PlaylistManager,
+) -> Result<usize, ServiceError> {
+    const KEY: &str = ORPHANED_PLAYLIST_OWNERS_KEY;
+    if !once(db, KEY).await? {
+        return Ok(0);
+    }
+    // Owners before users: a user the previous version adds meanwhile is
+    // read with the users, so their new playlist never looks orphaned.
+    let owners: BTreeSet<Uuid> = sqlx::query_scalar::<_, String>(
+        r#"SELECT DISTINCT p."OwnerUserId" FROM "FerrofinPlaylists" p
+           JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId"
+           WHERE p."OwnerUserId" IS NOT NULL"#,
+    )
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)?
+    .iter()
+    .filter_map(|id| Uuid::parse_str(id).ok())
+    .filter(|owner| !owner.is_nil())
+    .collect();
+    if owners.is_empty() {
+        done(db, KEY).await?;
+        return Ok(0);
+    }
+    let users: HashSet<Uuid> = sqlx::query_scalar::<_, String>(r#"SELECT "Id" FROM "Users""#)
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)?
+        .iter()
+        .filter_map(|id| Uuid::parse_str(id).ok())
+        .collect();
+    if users.is_empty() {
+        // Every owner would look missing: never delete on that.
+        tracing::warn!(
+            "playlists have owners but no user could be read; \
+             the playlists of missing owners are left until the next boot"
+        );
+        return Ok(0);
+    }
+    let owners: Vec<Uuid> = owners
+        .into_iter()
+        .filter(|owner| !users.contains(owner))
+        .collect();
+    if owners.is_empty() {
+        done(db, KEY).await?;
+        return Ok(0);
+    }
+    if let Some(backup) = db
+        .snapshot_once(ORPHANED_PLAYLISTS_SNAPSHOT_EXTENSION)
+        .await?
+    {
+        tracing::info!(
+            backup = %backup.display(),
+            "database snapshot taken before disposing of playlists whose owner no longer exists"
+        );
+    }
+    let mut disposed = 0;
+    for &owner in &owners {
+        match playlists.remove_playlists(owner).await {
+            Ok(()) => {
+                tracing::debug!(
+                    user_id = %owner,
+                    "disposed of the playlists of a user who no longer exists"
+                );
+                disposed += 1;
+            }
+            Err(err) => tracing::warn!(
+                %err,
+                user_id = %owner,
+                "could not hand over or delete every playlist of a user who no longer \
+                 exists; the next boot tries again"
+            ),
+        }
+    }
+    if disposed == owners.len() {
+        done(db, KEY).await?;
+    }
+    Ok(disposed)
+}
+
+/// [`remove_orphaned_playlists`] and its log line, for the composition root.
+/// A failure is a warning and never stops the boot: the playlists stay as
+/// they were, and the next boot tries again. Returns whether it finished:
+/// `false` after a failure it warned about, here or when no user could be
+/// read.
+pub async fn run_remove_orphaned_playlists(db: &Database, playlists: &dyn PlaylistManager) -> bool {
+    let result = remove_orphaned_playlists(db, playlists).await;
+    match &result {
+        Ok(0) => {}
+        Ok(users) => tracing::info!(
+            users,
+            "disposed of the playlists of users who no longer exist"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not dispose of the playlists of users who no longer exist; \
+             the next boot tries again"
+        ),
+    }
+    result.is_ok() && matches!(finished(db, ORPHANED_PLAYLIST_OWNERS_KEY).await, Ok(true))
+}
+
+#[cfg(test)]
+mod orphaned_playlists_tests;
+
 /// The folders Jellyfin 12.0's `CleanupOrphanedExternalData`
 /// (`Jellyfin.Server/Migrations/Routines/20260525010000_CleanupOrphanedExternalData.cs`)
 /// sweeps, as this server resolves them.
@@ -1934,8 +3427,9 @@ const ORPHAN_SWEEP_PROGRESS_STEP: usize = 500;
 /// `{id}` folder — under the metadata root only its `chapters` folder —
 /// whose id no `BaseItems` row has. Nothing else is touched: a folder whose
 /// name is not two characters at the first level, or not an id at the
-/// second, stays, and so do Ferrofin's `{metadata}/library/{GUID}` art
-/// folders and every trickplay folder saved beside the media.
+/// second, stays, and so does the art in an `{id}` folder, as do the
+/// `{metadata}/library/{GUID}` art folders earlier builds wrote and every
+/// trickplay folder saved beside the media.
 ///
 /// Runs once on every database, Ferrofin's own and adopted ones alike:
 /// every Ferrofin before this one left these folders behind when a library
@@ -1984,14 +3478,15 @@ pub async fn cleanup_orphaned_external_data(
 }
 
 /// [`cleanup_orphaned_external_data`] and its summary line, for the
-/// composition root.
+/// composition root. Returns whether it finished: `false` when a folder could
+/// not be read (it warned), and the next start sweeps again.
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the sweep fails.
 pub async fn run_cleanup_orphaned_external_data(
     db: &Database,
     roots: &ExtractedDataRoots,
-) -> Result<(), ServiceError> {
+) -> Result<bool, ServiceError> {
     let removed = cleanup_orphaned_external_data(db, roots).await?;
     if removed > 0 {
         tracing::info!(
@@ -1999,7 +3494,7 @@ pub async fn run_cleanup_orphaned_external_data(
             "removed extracted data of items that no longer exist"
         );
     }
-    Ok(())
+    finished(db, ORPHANED_EXTERNAL_DATA_KEY).await
 }
 
 /// Every stored item's id (`context.BaseItems.Select(b => b.Id)`).
@@ -2316,7 +3811,7 @@ async fn stale_file_items(
         .iter()
         .flat_map(|folder| folder.locations.iter().cloned())
         .collect();
-    let internal_metadata = upper_invariant(internal_metadata);
+    let internal_metadata = ordinal_ignore_case_key(internal_metadata);
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
         stale_among(
@@ -2340,9 +3835,9 @@ fn lists_an_entry<T>(mut entries: impl Iterator<Item = std::io::Result<T>>) -> b
 }
 
 /// [`stale_file_items`]' decision over `rows` (id, stored path, which
-/// `paths` expands): the library `locations`, the upper-cased internal
-/// metadata directory, and the items under a library whose definition is
-/// gone.
+/// `paths` expands): the library `locations`, the internal metadata directory
+/// folded by `ordinal_ignore_case_key`, and the items under a library whose
+/// definition is gone.
 fn stale_among(
     rows: &[(Uuid, String)],
     paths: &VirtualPathExpander,
@@ -2353,13 +3848,13 @@ fn stale_among(
     let (mut accessible, mut inaccessible) = (Vec::new(), Vec::new());
     for location in locations {
         if std::fs::read_dir(location).is_ok_and(lists_an_entry) {
-            accessible.push(upper_invariant(location));
+            accessible.push(ordinal_ignore_case_key(location));
         } else {
             tracing::warn!(
                 path = %location,
                 "library location is inaccessible or empty; skipping file existence checks for items under it"
             );
-            inaccessible.push(upper_invariant(location));
+            inaccessible.push(ordinal_ignore_case_key(location));
         }
     }
     let can_remove_unrooted = inaccessible.is_empty() && !accessible.is_empty();
@@ -2380,7 +3875,7 @@ fn stale_among(
         let item = *item;
         let path = paths.expand_cow(stored);
         let path = path.as_ref();
-        let folded = upper_invariant(path);
+        let folded = ordinal_ignore_case_key(path);
         if folded.starts_with(internal_metadata) {
             continue;
         }
@@ -2447,7 +3942,7 @@ async fn items_in_missing_libraries(
     let live: BTreeSet<String> = folders
         .iter()
         .filter_map(|folder| folder.name.as_deref())
-        .map(|name| upper_invariant(&Path::new(user_views).join(name).to_string_lossy()))
+        .map(|name| ordinal_ignore_case_key(&Path::new(user_views).join(name).to_string_lossy()))
         .collect();
     let libraries: Vec<(String, String)> = sqlx::query_as(
         r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL"#,
@@ -2462,7 +3957,7 @@ async fn items_in_missing_libraries(
     .map_err(db_err)?;
     let missing: Vec<String> = libraries
         .into_iter()
-        .filter(|(_, path)| !live.contains(&upper_invariant(&paths.expand(path))))
+        .filter(|(_, path)| !live.contains(&ordinal_ignore_case_key(&paths.expand(path))))
         .map(|(id, _)| id)
         .collect();
     if missing.is_empty() {
@@ -2526,8 +4021,10 @@ async fn delete_swept(
     Ok(deleted)
 }
 
-/// Where a re-keyed row's id-named folders live.
+/// Where a re-keyed row's id-named folders live, and the expander (`reverse`)
+/// that gives the form a path under them is saved in.
 struct FolderRoots<'a> {
+    virtual_paths: &'a VirtualPathExpander,
     art_root: Option<&'a Path>,
     path_manager: Option<&'a dyn PathManager>,
 }
@@ -2593,7 +4090,7 @@ fn data_paths(row: &GroupRow, key: &str) -> Vec<String> {
     parse_data(row.data.as_deref())
         .get(key)
         .and_then(Value::as_array)
-        .map(|paths| {
+        .map_or_default(|paths| {
             paths
                 .iter()
                 .filter_map(Value::as_str)
@@ -2601,7 +4098,6 @@ fn data_paths(row: &GroupRow, key: &str) -> Vec<String> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The stored rows standing for the file at `path` beside `owner`: the
@@ -2867,6 +4363,7 @@ async fn rekey_to_owner_kind(
             Vec::new()
         } else {
             let (renamed, dirs) = move_item_folders(
+                folders.virtual_paths,
                 folders.art_root,
                 folders.path_manager,
                 (source, *to),
@@ -2990,7 +4487,12 @@ async fn place_owned(
     mut copies: Option<&mut BTreeSet<Uuid>>,
 ) -> Result<usize, ServiceError> {
     let versions = copies.is_some();
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     let mut changed = 0usize;
     let mut owed = false;
     for pair in pairs {
@@ -3218,7 +4720,12 @@ async fn merge_case_duplicates(
             .or_default()
             .push((id, created));
     }
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     let mut deleted = 0usize;
     for members in groups.into_values().filter(|g| g.len() > 1) {
         let mut candidates = Vec::with_capacity(members.len());
@@ -3389,12 +4896,13 @@ const HARMONIZE_SNAPSHOT_EXTENSION: &str = "db.pre-harmonize";
 ///
 /// Upstream compares the dates as `DateTime`s; here they are text, written
 /// two ways for one instant: EF trims trailing fraction zeros
-/// (`2026-05-14 17:35:09.533`, `2023-08-14 00:00:00`), Ferrofin's
-/// `datetime_to_db` always writes seven digits (`… 09.5330000`). So each
-/// date is padded to the seven-digit form first — exact to the tick (100 ns),
-/// which `julianday` (milliseconds) is not, and ordered like the instant.
-/// A database Ferrofin has run on holds both forms, and a group that only
-/// differs in that way is no conflict.
+/// (`2026-05-14 17:35:09.533`, `2023-08-14 00:00:00`), and Ferrofin's
+/// `datetime_to_db` wrote seven digits (`… 09.5330000`) until 0050 moved
+/// it, and its rows, to EF's form; a previous version still writes them
+/// during a rolling update. So each date is padded to the seven-digit form
+/// first — exact to the tick (100 ns), which `julianday` (milliseconds) is
+/// not, and ordered like the instant. A group that only differs in that way
+/// is no conflict.
 const CONFLICTING_GROUPS: &str = r#"SELECT "ItemId", "UserId" FROM "UserData"
    WHERE "ItemId" <> ?1
      AND ("ItemId" > ?2 OR ("ItemId" = ?2 AND "UserId" > ?3))
@@ -3436,7 +4944,7 @@ const CONFLICTING_GROUPS: &str = r#"SELECT "ItemId", "UserId" FROM "UserData"
 /// With no conflict it only marks itself done. Otherwise a file-backed
 /// database is first copied once to `<db>.pre-harmonize` (owner decision D5;
 /// upstream backs up before the routine unconditionally). The groups are then
-/// harmonized in keyset order, [`REPAIR_PARTITION`] groups per write
+/// harmonized in keyset order, `REPAIR_PARTITION` groups per write
 /// transaction (upstream: 500 per `SaveChanges`). The `FerrofinMeta` key is
 /// set only after the last partition, so a boot that dies mid-way finishes on
 /// the next one; the groups already harmonized no longer conflict and drop
@@ -3447,7 +4955,7 @@ const CONFLICTING_GROUPS: &str = r#"SELECT "ItemId", "UserId" FROM "UserData"
 /// into agreement, as upstream's `SaveUserData` does
 /// (`FerrofinUserDataManager::mutate_row`). The scanner's and the runtime's
 /// folds (`rekey_items`, `merge_one`), and the boot repair that folds after
-/// [`run_all`] (`run_rehome_local_versions`, through [`rekey_rows`]; the other
+/// [`run_all`] (`run_rehome_local_versions`, through `rekey_rows`; the other
 /// re-keying repairs only move items, which leaves their rows as they were),
 /// resolve history per key and then bring each user's rows of the kept item
 /// into agreement with the row its DTO reads (`agree_user_data`). That
@@ -3530,7 +5038,12 @@ async fn harmonize_groups(
     db: &Database,
     groups: &[(String, String)],
 ) -> Result<usize, ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    // Reads before it writes: lock first (see `Database::writer`).
+    let mut tx = db
+        .writer()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
     let mut updated = 0u64;
     for (item, user) in groups {
         let rows: Vec<UserDataEntity> =
@@ -3598,6 +5111,145 @@ mod tests {
         seed_folder_item, seed_item, seed_named_item, seed_provider_id, seed_user, seed_user_data,
         test_db,
     };
+
+    /// No data or metadata directory: the re-key repairs' stored forms are the resolved ones.
+    static NO_PATHS: std::sync::LazyLock<VirtualPathExpander> =
+        std::sync::LazyLock::new(VirtualPathExpander::identity);
+
+    /// The id of the row of `type_suffix` named `name`.
+    async fn row_id(db: &Database, type_suffix: &str, name: &str) -> Option<String> {
+        sqlx::query_scalar(
+            r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.' || ?1 AND "Name" = ?2"#,
+        )
+        .bind(type_suffix)
+        .bind(name)
+        .fetch_optional(db.pool())
+        .await
+        .expect("row")
+    }
+
+    /// gl-1597: the genre, music genre and studio rows an earlier Ferrofin
+    /// wrote under its own ids move to the ids Jellyfin derives, a user's
+    /// favourite and the generated art folder with them. A row that already
+    /// carries another id (Jellyfin's, on an adopted database) stays, and a
+    /// second boot moves nothing.
+    #[tokio::test]
+    async fn by_name_rows_move_to_the_ids_jellyfin_derives() {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
+        let db = test_db().await;
+        let art = tempfile::tempdir().expect("art root");
+        let (movie, song, user) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        crate::test_support::seed_item(&db, movie, BaseItemKind::Movie).await;
+        crate::test_support::seed_item(&db, song, BaseItemKind::Audio).await;
+        crate::test_support::seed_user(&db, user).await;
+        // As an earlier version wrote them: no identity wired.
+        let old = crate::item_persistence_service::FerrofinItemPersistenceService::new(db.clone());
+        old.save_item_values(
+            movie,
+            &[(2, "Adventure".to_owned()), (3, "Pixar".to_owned())],
+        )
+        .await
+        .expect("movie values");
+        old.save_item_values(song, &[(2, "Ambient".to_owned())])
+            .await
+            .expect("song values");
+        let old_genre = row_id(&db, "Genre", "Adventure").await.expect("old genre");
+        sqlx::query(
+            r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","Played",
+                                       "PlayCount","PlaybackPositionTicks")
+               VALUES (?1, ?2, lower(?1), 1, 0, 0, 0)"#,
+        )
+        .bind(&old_genre)
+        .bind(guid_to_db(user))
+        .execute(db.writer())
+        .await
+        .expect("favourite");
+        let old_art = crate::dynamic_images::own_art_dir(
+            art.path(),
+            Uuid::parse_str(&old_genre).expect("guid"),
+        );
+        std::fs::create_dir_all(&old_art).expect("art dir");
+        std::fs::write(old_art.join("primary.jpg"), b"collage").expect("collage");
+        // An adopted Jellyfin row: neither its value id nor a name-derived one.
+        let adopted = Uuid::from_u128(0x0AD0_97ED);
+        crate::test_support::seed_named_item(&db, adopted, BaseItemKind::Genre, "Drama").await;
+
+        let identity = crate::test_support::by_name_identity();
+        let moved = rekey_by_name_rows(&db, &identity, &NO_PATHS, Some(art.path()), None)
+            .await
+            .expect("repair");
+        assert_eq!(moved, 3);
+        let derived = |kind, name| identity.id(kind, name).map(guid_to_db);
+        let genre = derived(BaseItemKind::Genre, "Adventure").expect("derived");
+        assert_eq!(
+            row_id(&db, "Genre", "Adventure").await.as_deref(),
+            Some(genre.as_str())
+        );
+        assert_eq!(
+            row_id(&db, "Studio", "Pixar").await,
+            derived(BaseItemKind::Studio, "Pixar")
+        );
+        assert_eq!(
+            row_id(&db, "MusicGenre", "Ambient").await,
+            derived(BaseItemKind::MusicGenre, "Ambient")
+        );
+        assert_eq!(
+            row_id(&db, "Genre", "Drama").await,
+            Some(guid_to_db(adopted)),
+            "an adopted row keeps Jellyfin's id"
+        );
+        let favourite: Option<bool> = sqlx::query_scalar(
+            r#"SELECT "IsFavorite" FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#,
+        )
+        .bind(&genre)
+        .bind(guid_to_db(user))
+        .fetch_optional(db.pool())
+        .await
+        .expect("favourite");
+        assert_eq!(favourite, Some(true), "the favourite moved with the genre");
+        let new_art =
+            crate::dynamic_images::own_art_dir(art.path(), Uuid::parse_str(&genre).expect("guid"));
+        assert!(
+            new_art.join("primary.jpg").is_file(),
+            "the art folder moved"
+        );
+        assert!(!old_art.exists());
+        assert_eq!(
+            rekey_by_name_rows(&db, &identity, &NO_PATHS, Some(art.path()), None)
+                .await
+                .expect("again"),
+            0
+        );
+    }
+
+    /// gl-1597: a Ferrofin row whose derived id another row already holds
+    /// keeps its id; nothing is folded or deleted.
+    #[tokio::test]
+    async fn a_by_name_row_whose_derived_id_is_taken_stays() {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
+        let db = test_db().await;
+        let movie = Uuid::new_v4();
+        crate::test_support::seed_item(&db, movie, BaseItemKind::Movie).await;
+        let old = crate::item_persistence_service::FerrofinItemPersistenceService::new(db.clone());
+        old.save_item_values(movie, &[(2, "Adventure".to_owned())])
+            .await
+            .expect("values");
+        let identity = crate::test_support::by_name_identity();
+        let taken = identity
+            .id(BaseItemKind::Genre, "Adventure")
+            .expect("derived");
+        // Another genre, under another name, already at that id.
+        crate::test_support::seed_named_item(&db, taken, BaseItemKind::Genre, "Other").await;
+        let before = row_id(&db, "Genre", "Adventure").await;
+        assert_eq!(
+            rekey_by_name_rows(&db, &identity, &NO_PATHS, None, None)
+                .await
+                .expect("repair"),
+            0
+        );
+        assert_eq!(row_id(&db, "Genre", "Adventure").await, before);
+        assert_eq!(row_id(&db, "Genre", "Other").await, Some(guid_to_db(taken)));
+    }
 
     #[tokio::test]
     async fn child_parent_names_are_synced_once() {
@@ -3790,6 +5442,304 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
+    /// A playlist folder's `playlist.xml` as 10.11 writes it, listing `paths`.
+    fn write_playlist_xml(folder: &Path, paths: &[&str]) {
+        let items = paths
+            .iter()
+            .map(|p| format!("    <PlaylistItem>\n      <Path>{p}</Path>\n    </PlaylistItem>\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        std::fs::create_dir_all(folder).expect("folder");
+        std::fs::write(
+            folder.join("playlist.xml"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\n<Item>\n  \
+                 <LocalTitle>Mix</LocalTitle>\n  <PlaylistItems>\n{items}  </PlaylistItems>\n  \
+                 <PlaylistMediaType>Video</PlaylistMediaType>\n</Item>\n"
+            ),
+        )
+        .expect("playlist.xml");
+    }
+
+    /// A 10.11 playlist at `%AppDataPath%/playlists/<name>` whose `Data`
+    /// lists `children` (`None`: no `LinkedChildren` key).
+    async fn seed_10_11_playlist(db: &Database, name: &str, children: Option<&[Uuid]>) -> Uuid {
+        let id = Uuid::new_v4();
+        seed_folder_item(db, id, BaseItemKind::Playlist, name, None).await;
+        set_path(db, id, &format!("%AppDataPath%/playlists/{name}")).await;
+        let entries: Vec<String> = children
+            .unwrap_or_default()
+            .iter()
+            .map(|c| format!(r#"{{"Type":"Manual","ItemId":"{}"}}"#, c.simple()))
+            .collect();
+        let data = match children {
+            Some(_) => format!(r#"{{"LinkedChildren":[{}]}}"#, entries.join(",")),
+            None => "{}".to_owned(),
+        };
+        set_data(db, id, &data).await;
+        id
+    }
+
+    /// gl-1648, 12.0's `RestorePlaylistChildrenFromMetadata`: on the boot that
+    /// imports a 10.11 database's membership, a playlist left with no rows
+    /// (its `Data` empty, unresolvable or keyless) takes a `Manual` row per
+    /// `playlist.xml` path that is exactly an item's, in file order (a repeat
+    /// kept, an unknown path skipped; a malformed file gives the entries
+    /// before its error). A playlist that still has rows, has no file, lists
+    /// nothing or is a playlist file keeps what it has; and it runs once.
+    #[tokio::test]
+    async fn an_empty_10_11_playlist_is_restored_from_its_playlist_xml() {
+        let db = test_db().await;
+        db.record_adoption("10.11.8").await.expect("record");
+        let root = tempfile::tempdir().expect("program data");
+        let lists = root.path().join("data/playlists");
+        let paths = VirtualPathExpander::from_paths(std::sync::Arc::new(
+            crate::FerrofinServerApplicationPaths::new(
+                root.path(),
+                "/pd/log",
+                "/pd/c",
+                "/pd/k",
+                "/pd/w",
+            ),
+        ));
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for (id, path) in [(a, "/m/a.mkv"), (b, "/m/b.mkv"), (c, "/m/c.mkv")] {
+            seed_item(&db, id, BaseItemKind::Movie).await;
+            set_path(&db, id, path).await;
+        }
+        // Its one `Data` entry names an item that is gone: the import drops it.
+        let emptied = seed_10_11_playlist(&db, "Emptied", Some(&[Uuid::new_v4()])).await;
+        write_playlist_xml(
+            &lists.join("Emptied"),
+            &["/m/a.mkv", "/m/gone.mkv", " /m/b.mkv ", "/m/a.mkv"],
+        );
+        // No `LinkedChildren` key at all: no rows either.
+        let keyless = seed_10_11_playlist(&db, "Keyless", None).await;
+        write_playlist_xml(&lists.join("Keyless"), &["/m/c.mkv"]);
+        // Rows from `Data`: neither restored nor, listing no more, counted.
+        let short = seed_10_11_playlist(&db, "Short", Some(&[c])).await;
+        write_playlist_xml(&lists.join("Short"), &["/m/c.mkv", "/m/a.mkv"]);
+        let even = seed_10_11_playlist(&db, "Even", Some(&[b])).await;
+        write_playlist_xml(&lists.join("Even"), &["/m/c.mkv"]);
+        let no_file = seed_10_11_playlist(&db, "No File", Some(&[])).await;
+        std::fs::create_dir_all(lists.join("No File")).expect("folder");
+        let blank = seed_10_11_playlist(&db, "Blank", Some(&[])).await;
+        write_playlist_xml(&lists.join("Blank"), &["  "]);
+        // Malformed after its first entry: that entry is restored.
+        let broken = seed_10_11_playlist(&db, "Broken", Some(&[])).await;
+        std::fs::create_dir_all(lists.join("Broken")).expect("folder");
+        std::fs::write(
+            lists.join("Broken/playlist.xml"),
+            "<Item><PlaylistItems><PlaylistItem><Path>/m/c.mkv</Path></PlaylistItem>\
+             <PlaylistItem a=></PlaylistItem></PlaylistItems></Item>",
+        )
+        .expect("xml");
+        // A playlist file: the scan's.
+        let m3u = seed_10_11_playlist(&db, "Road.m3u", Some(&[])).await;
+        std::fs::write(lists.join("Road.m3u"), "/m/a.mkv\n").expect("m3u");
+
+        import_membership_once(&db, &paths).await.expect("import");
+        assert_eq!(
+            restore_playlist_children_once(&db, &paths)
+                .await
+                .expect("restore"),
+            RestoredPlaylists {
+                playlists: 3,
+                entries: 5,
+                unresolved: 1,
+                short: 1,
+                unreadable: 1,
+            }
+        );
+
+        let g = guid_to_db;
+        assert_eq!(
+            links(&db)
+                .await
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [
+                (g(emptied), g(a), 0, 0),
+                (g(emptied), g(b), 0, 1),
+                (g(emptied), g(a), 0, 2),
+                (g(keyless), g(c), 0, 0),
+                (g(short), g(c), 0, 0),
+                (g(even), g(b), 0, 0),
+                (g(broken), g(c), 0, 0),
+            ]
+            .into_iter()
+            .collect()
+        );
+        // Once: emptied again, it stays empty.
+        sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+            .bind(g(keyless))
+            .execute(db.writer())
+            .await
+            .expect("emptied");
+        assert_eq!(
+            restore_playlist_children_once(&db, &paths)
+                .await
+                .expect("again"),
+            RestoredPlaylists::default()
+        );
+        for untouched in [no_file, blank, m3u] {
+            assert!(
+                links(&db).await.iter().all(|l| l.0 != g(untouched)),
+                "{untouched}"
+            );
+        }
+    }
+
+    /// `ReadEntryPaths`: the first `<Path>` after each `<PlaylistItem>`,
+    /// wherever it sits, trimmed, blanks left out.
+    #[rstest::rstest]
+    #[case::one_path_per_entry(
+        "<Item><PlaylistItems><PlaylistItem><Path> /a </Path><Path>/b</Path></PlaylistItem>\
+         <PlaylistItem><ItemId>x</ItemId></PlaylistItem></PlaylistItems></Item>",
+        &["/a"],
+        true
+    )]
+    #[case::outside_playlist_items(
+        "<Item><Path>/x</Path><PlaylistItem><Path>/a</Path></PlaylistItem></Item>",
+        &["/a"],
+        true
+    )]
+    #[case::blank_skipped(
+        "<Item><PlaylistItem><Path>  </Path></PlaylistItem><PlaylistItem><Path/></PlaylistItem>\
+         <PlaylistItem><Path>/b</Path></PlaylistItem></Item>",
+        &["/b"],
+        true
+    )]
+    #[case::entities_unescaped(
+        "<Item><PlaylistItem><Path>/m/Tom &amp; Jerry.mkv</Path></PlaylistItem></Item>",
+        &["/m/Tom & Jerry.mkv"],
+        true
+    )]
+    #[case::up_to_a_bad_attribute(
+        "<Item><PlaylistItems><PlaylistItem><Path>/a</Path></PlaylistItem><PlaylistItem x=>\
+         </PlaylistItem></PlaylistItems></Item>",
+        &["/a"],
+        false
+    )]
+    #[case::truncated_in_a_tag(
+        "<Item><PlaylistItems><PlaylistItem><Path>/a</Path></PlaylistItem><PlaylistItem><Pa",
+        &["/a"],
+        false
+    )]
+    #[case::doctype_prohibited(
+        "<!DOCTYPE Item><Item><PlaylistItem><Path>/a</Path></PlaylistItem></Item>",
+        &[],
+        false
+    )]
+    #[case::undefined_entity(
+        "<Item><PlaylistItem><Path>/a</Path></PlaylistItem><Title>&nbsp;</Title>\
+         <PlaylistItem><Path>/b</Path></PlaylistItem></Item>",
+        &["/a"],
+        false
+    )]
+    #[case::no_root("", &[], false)]
+    #[case::truncated_after_a_tag("<Item><PlaylistItem><Path>/a</Path></PlaylistItem>", &["/a"], false)]
+    fn playlist_xml_entries_read_like_upstream(
+        #[case] xml: &str,
+        #[case] expected: &[&str],
+        #[case] clean: bool,
+    ) {
+        assert_eq!(
+            playlist_entry_paths(xml),
+            (expected.iter().map(|p| (*p).to_owned()).collect(), clean)
+        );
+    }
+
+    /// Upstream runs the routine once, in the pass that imports a 10.11
+    /// database. A 12.x adoption ran it in Jellyfin, a database adopted from
+    /// 10.11 by an earlier Ferrofin has been edited here since (its
+    /// `playlist.xml` is the stale one Jellyfin left), and a Ferrofin
+    /// database never had `Data` membership to lose: none is restored.
+    #[rstest::rstest]
+    #[case::not_adopted(None, false)]
+    #[case::adopted_from_12(Some("12.0.0"), false)]
+    #[case::imported_by_an_earlier_boot(Some("10.11.8"), true)]
+    #[tokio::test]
+    async fn no_playlist_is_restored_outside_a_new_10_11_import(
+        #[case] generation: Option<&str>,
+        #[case] imported: bool,
+    ) {
+        let db = test_db().await;
+        if let Some(generation) = generation {
+            db.record_adoption(generation).await.expect("record");
+        }
+        if imported {
+            sqlx::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
+                .execute(db.writer())
+                .await
+                .expect("imported");
+        }
+        let root = tempfile::tempdir().expect("program data");
+        let paths = VirtualPathExpander::from_paths(std::sync::Arc::new(
+            crate::FerrofinServerApplicationPaths::new(
+                root.path(),
+                "/pd/log",
+                "/pd/c",
+                "/pd/k",
+                "/pd/w",
+            ),
+        ));
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        set_path(&db, item, "/m/a.mkv").await;
+        seed_10_11_playlist(&db, "Emptied", Some(&[])).await;
+        write_playlist_xml(&root.path().join("data/playlists/Emptied"), &["/m/a.mkv"]);
+
+        run_all(&db, &paths).await.expect("repairs");
+
+        let found = links(&db).await;
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// Upstream restores after `FixIncorrectOwnerIdRelationships` folds the
+    /// items sharing a path, so an entry whose path two rows held lands on the
+    /// keeper (the newest), not on the first row, which the fold deletes with
+    /// its playlist entries.
+    #[tokio::test]
+    async fn a_restored_entry_lands_on_the_row_the_duplicate_path_fold_keeps() {
+        let db = test_db().await;
+        db.record_adoption("10.11.8").await.expect("record");
+        let root = tempfile::tempdir().expect("program data");
+        let paths = VirtualPathExpander::from_paths(std::sync::Arc::new(
+            crate::FerrofinServerApplicationPaths::new(
+                root.path(),
+                "/pd/log",
+                "/pd/c",
+                "/pd/k",
+                "/pd/w",
+            ),
+        ));
+        let (older, newer) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, created) in [
+            (older, "2025-01-01 00:00:00"),
+            (newer, "2026-01-01 00:00:00"),
+        ] {
+            seed_item(&db, id, BaseItemKind::Movie).await;
+            set_path(&db, id, "/m/dup.mkv").await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?2 WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .bind(created)
+                .execute(db.writer())
+                .await
+                .expect("created");
+        }
+        let playlist = seed_10_11_playlist(&db, "Dup", Some(&[])).await;
+        write_playlist_xml(&root.path().join("data/playlists/Dup"), &["/m/dup.mkv"]);
+
+        run_all(&db, &paths).await.expect("repairs");
+
+        assert!(!exists(&db, older).await, "the fold keeps the newest row");
+        assert_eq!(
+            links(&db).await,
+            [(guid_to_db(playlist), guid_to_db(newer), 0, 0)]
+        );
+    }
+
     /// `MigrateLinkedChildren.ResolveChildId`: a cached `ItemId` counts only
     /// while its row exists, then the exact path, a path relative to the
     /// container's expanded folder, and `LibraryItemId`. An entry that
@@ -3845,6 +5795,37 @@ mod tests {
                 .expect("state")
                 .expect("record")
                 .membership_import_done
+        );
+    }
+
+    /// gl-1581: Jellyfin stores a child under its data directory (a
+    /// recording) as `%AppDataPath%/…`, and `FindByPath` reverses the entry's
+    /// resolved path before the comparison, so the entry resolves.
+    #[tokio::test]
+    async fn a_10_11_linked_child_stored_tokenised_resolves_by_its_resolved_path() {
+        let db = test_db().await;
+        db.record_adoption("10.11.8").await.expect("record");
+        let (boxset, recording) = (Uuid::new_v4(), Uuid::new_v4());
+        seed_folder_item(&db, boxset, BaseItemKind::BoxSet, "Set", None).await;
+        seed_item(&db, recording, BaseItemKind::Movie).await;
+        set_path(&db, recording, "%AppDataPath%/livetv/recordings/R/R.ts").await;
+        set_data(
+            &db,
+            boxset,
+            r#"{"LinkedChildren":[{"Type":"Manual","Path":"/pd/data/livetv/recordings/R/R.ts"}]}"#,
+        )
+        .await;
+        let paths = VirtualPathExpander::from_paths(std::sync::Arc::new(
+            crate::FerrofinServerApplicationPaths::new("/pd", "/pd/log", "/pd/c", "/pd/k", "/pd/w"),
+        ));
+
+        assert_eq!(
+            import_membership_once(&db, &paths).await.expect("import"),
+            1
+        );
+        assert_eq!(
+            links(&db).await,
+            vec![(guid_to_db(boxset), guid_to_db(recording), 0, 0)]
         );
     }
 
@@ -4098,6 +6079,119 @@ mod tests {
         [adopted, part, older]
     }
 
+    async fn refreshed(db: &Database, id: Uuid) -> Option<String> {
+        shape(db, id).await.and_then(|shape| shape.7)
+    }
+
+    /// [`rederive_adopted_versions`] hands the local versions of a database
+    /// adopted from 10.11 back to the scan, once its [`rehome_local_versions`]
+    /// completed: their refresh stamps go, and only theirs (the primary keeps
+    /// its own, and so does a home video's version, which 10.11 stored with
+    /// its primary's type and upstream keeps). A 12.x or Ferrofin-native
+    /// database is left as it is, and a second run, even after a scan stamped
+    /// the version again, changes nothing.
+    #[rstest::rstest]
+    #[case::from_10_11_8(Some("10.11.8"), None, 1)]
+    #[case::from_10_11_11(Some("10.11.11"), None, 1)]
+    #[case::from_12_2(Some("12.2.0"), None, 0)]
+    #[case::native(None, None, 0)]
+    #[case::from_10_11_before_the_record(None, Some(false), 1)]
+    #[case::from_12_before_the_record(None, Some(true), 0)]
+    #[tokio::test]
+    async fn adopted_10_11_versions_are_handed_back_to_the_scan_once(
+        #[case] generation: Option<&str>,
+        #[case] history_migrated_linked_children: Option<bool>,
+        #[case] handed_back: u64,
+    ) {
+        const STAMP: &str = "2026-09-03 08:00:00.0000000";
+        let db = test_db().await;
+        if let Some(generation) = generation {
+            db.record_adoption(generation).await.unwrap();
+        }
+        // A Ferrofin before 1.2 wrote no adoption record; Jellyfin's own
+        // history, which adoption leaves untouched, tells the release.
+        if let Some(migrated) = history_migrated_linked_children {
+            sqlx::query(
+                r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT, "ProductVersion" TEXT)"#,
+            )
+            .execute(db.writer())
+            .await
+            .unwrap();
+            let id = if migrated {
+                "20260113120000_MigrateLinkedChildren"
+            } else {
+                "20250714044826_ResetJournalMode"
+            };
+            sqlx::query(r#"INSERT INTO "__EFMigrationsHistory" VALUES (?1, '9.0.0')"#)
+                .bind(id)
+                .execute(db.writer())
+                .await
+                .unwrap();
+        }
+        let g = seed_group(&db).await;
+        seed_10_11_rows(&db, &g).await;
+        set_columns(
+            &db,
+            g.primary,
+            r#""DateLastRefreshed" = ?2"#,
+            &[Some(STAMP.to_owned())],
+        )
+        .await;
+        assert_eq!(
+            rederive_adopted_versions(&db).await.unwrap(),
+            0,
+            "nothing is handed back before the rehome has completed"
+        );
+        rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
+            .await
+            .unwrap();
+        let alternate = derive_item_id_with(&DERIVATION, BaseItemKind::Movie, ALTERNATE).unwrap();
+        let adopted_stamp = refreshed(&db, alternate).await;
+        assert!(adopted_stamp.is_some());
+        let home_version = Uuid::from_u128(0x1002);
+        seed_item(&db, home_version, BaseItemKind::Video).await;
+        set_columns(
+            &db,
+            home_version,
+            r#""OwnerId" = ?2, "PrimaryVersionId" = ?2, "DateLastRefreshed" = ?3"#,
+            &[Some(guid_to_db(g.stack)), Some(STAMP.to_owned())],
+        )
+        .await;
+        link(&db, g.stack, home_version, LOCAL_ALTERNATE_VERSION, 0).await;
+        // A version merged by hand is its own title, not a local version.
+        let merged = Uuid::from_u128(0x1003);
+        seed_item(&db, merged, BaseItemKind::Movie).await;
+        set_columns(
+            &db,
+            merged,
+            r#""PrimaryVersionId" = ?2, "DateLastRefreshed" = ?3"#,
+            &[Some(guid_to_db(g.primary)), Some(STAMP.to_owned())],
+        )
+        .await;
+        link(&db, g.primary, merged, LINKED_ALTERNATE_VERSION, 1).await;
+
+        assert_eq!(rederive_adopted_versions(&db).await.unwrap(), handed_back);
+        assert_eq!(refreshed(&db, home_version).await.as_deref(), Some(STAMP));
+        assert_eq!(refreshed(&db, merged).await.as_deref(), Some(STAMP));
+        let expected = if handed_back > 0 {
+            None
+        } else {
+            adopted_stamp.clone()
+        };
+        assert_eq!(refreshed(&db, alternate).await, expected);
+        assert_eq!(refreshed(&db, g.primary).await.as_deref(), Some(STAMP));
+
+        set_columns(
+            &db,
+            alternate,
+            r#""DateLastRefreshed" = ?2"#,
+            &[Some(STAMP.to_owned())],
+        )
+        .await;
+        assert_eq!(rederive_adopted_versions(&db).await.unwrap(), 0);
+        assert_eq!(refreshed(&db, alternate).await.as_deref(), Some(STAMP));
+    }
+
     /// A 10.11 `Data` carries both path lists on every video, almost always
     /// empty: only the videos whose list holds an entry are read, so the
     /// boot repair does not hold every video's `Data` to find its few
@@ -4154,7 +6248,7 @@ mod tests {
         let db = test_db().await;
         let g = seed_group(&db).await;
         let [adopted, part, older] = seed_10_11_rows(&db, &g).await;
-        let rehomed = rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        let rehomed = rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
         assert_eq!(
@@ -4233,7 +6327,7 @@ mod tests {
         }
 
         assert_eq!(
-            rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+            rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
                 .await
                 .unwrap(),
             RehomedVersions::default()
@@ -4243,7 +6337,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+            rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
                 .await
                 .unwrap(),
             RehomedVersions::default(),
@@ -4322,11 +6416,16 @@ mod tests {
         .await;
         seed_provider_id(&db, g.primary, "Tmdb", "990000005").await;
         let store = store(&db);
-        store.set_localization(std::sync::Arc::new(
-            crate::localization_manager::LocalizationManager::new("US"),
+        store.set_rating_scorer(std::sync::Arc::new(
+            crate::item_visibility::ItemVisibility::new(
+                db.clone(),
+                crate::test_support::item_repository_over(db.clone()),
+                std::sync::Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+                "/server/data".to_owned(),
+            ),
         ));
 
-        let rehomed = rehome_local_versions(&db, &DERIVATION, None, None, &store)
+        let rehomed = rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store)
             .await
             .unwrap();
 
@@ -4371,7 +6470,7 @@ mod tests {
             link(&db, g.primary, alternate, LOCAL_ALTERNATE_VERSION, 0).await;
         }
 
-        let rehomed = rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        let rehomed = rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
 
@@ -4459,12 +6558,6 @@ mod tests {
         async fn set_ancestors(&self, _: Uuid, _: &[Uuid]) -> Result<(), ServiceError> {
             unused()
         }
-        async fn save_images(
-            &self,
-            _: &ferrofin_db::entities::base_items::BaseItemEntity,
-        ) -> Result<(), ServiceError> {
-            unused()
-        }
         async fn reattach_user_data(
             &self,
             _: &ferrofin_db::entities::base_items::BaseItemEntity,
@@ -4491,7 +6584,7 @@ mod tests {
         let alternate = derive_item_id_with(&DERIVATION, BaseItemKind::Movie, ALTERNATE).unwrap();
 
         assert!(
-            rehome_local_versions(&db, &DERIVATION, None, None, &FailingCopy)
+            rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &FailingCopy)
                 .await
                 .is_err()
         );
@@ -4507,7 +6600,7 @@ mod tests {
                 .is_none()
         );
 
-        rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
         assert_eq!(copied(&db, alternate).await.0.as_deref(), Some("PG-13"));
@@ -4532,7 +6625,7 @@ mod tests {
         link(&db, g.primary, alternate, LOCAL_ALTERNATE_VERSION, 0).await;
         db.meta_set(COPY_KEY, &g.primary.to_string()).await.unwrap();
 
-        let rehomed = rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        let rehomed = rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
 
@@ -4598,7 +6691,7 @@ mod tests {
         )
         .await;
 
-        let rehomed = rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        let rehomed = rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
 
@@ -4704,9 +6797,10 @@ mod tests {
         }
         fail_moves(&db).await;
 
-        let rehomed = rehome_local_versions(&db, &DERIVATION, Some(&art), None, &store(&db))
-            .await
-            .unwrap();
+        let rehomed =
+            rehome_local_versions(&db, &DERIVATION, &NO_PATHS, Some(&art), None, &store(&db))
+                .await
+                .unwrap();
         assert_eq!(rehomed.rekeyed, 0);
         assert!(exists(&db, adopted).await && exists(&db, target).await);
         assert!(art_folder(&art, adopted).join("poster.jpg").is_file());
@@ -4722,9 +6816,10 @@ mod tests {
             .execute(db.writer())
             .await
             .unwrap();
-        let rehomed = rehome_local_versions(&db, &DERIVATION, Some(&art), None, &store(&db))
-            .await
-            .unwrap();
+        let rehomed =
+            rehome_local_versions(&db, &DERIVATION, &NO_PATHS, Some(&art), None, &store(&db))
+                .await
+                .unwrap();
         // The version and the older scan's `Movie` part.
         assert_eq!((rehomed.rekeyed, rehomed.versions), (2, 1));
         assert!(!exists(&db, adopted).await);
@@ -4763,7 +6858,7 @@ mod tests {
         seed_user(&db, user).await;
         seed_user_data(&db, user, target, true, None).await;
 
-        let rehomed = rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        let rehomed = rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
         assert_eq!((rehomed.rekeyed, rehomed.versions), (1, 1));
@@ -4837,7 +6932,7 @@ mod tests {
         .await;
         link(&db, primary, as_movie, LINKED_ALTERNATE_VERSION, 0).await;
 
-        let rehomed = rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        let rehomed = rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
         assert_eq!(
@@ -4881,7 +6976,7 @@ mod tests {
             }
         };
         let quiet = open("quiet.db").await;
-        rehome_local_versions(&quiet, &DERIVATION, None, None, &store(&quiet))
+        rehome_local_versions(&quiet, &DERIVATION, &NO_PATHS, None, None, &store(&quiet))
             .await
             .unwrap();
         assert!(!tmp.path().join("quiet.db.pre-rehome").exists());
@@ -4889,7 +6984,7 @@ mod tests {
         let db = open("jellyfin.db").await;
         let g = seed_group(&db).await;
         seed_10_11_rows(&db, &g).await;
-        rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+        rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
             .await
             .unwrap();
         assert!(tmp.path().join("jellyfin.db.pre-rehome").is_file());
@@ -4948,7 +7043,7 @@ mod tests {
         );
 
         assert_eq!(
-            rehome_local_versions(&db, &DERIVATION, None, None, &store(&db))
+            rehome_local_versions(&db, &DERIVATION, &NO_PATHS, None, None, &store(&db))
                 .await
                 .unwrap(),
             RehomedVersions::default()
@@ -5262,6 +7357,269 @@ mod tests {
         assert_eq!(kept, 2, "history survives for the extra and its descendant");
     }
 
+    /// Records each `DeleteExternalItemFiles` call's id, media path and
+    /// containing folder.
+    #[derive(Default)]
+    struct RecordingExternalData {
+        calls: std::sync::Mutex<Vec<(Uuid, String, String)>>,
+    }
+
+    impl RecordingExternalData {
+        /// The calls so far, sorted by id.
+        fn sorted(&self) -> Vec<(Uuid, String, String)> {
+            let mut calls = self.calls.lock().expect("lock").clone();
+            calls.sort();
+            calls
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ferrofin_traits::system::ExternalDataManager for RecordingExternalData {
+        async fn delete_external_item_data(
+            &self,
+            _item_id: Uuid,
+            _media: ferrofin_traits::system::MediaLocation<'_>,
+        ) -> Result<(), ServiceError> {
+            unimplemented!("a delete only removes the files")
+        }
+
+        async fn delete_external_item_files(
+            &self,
+            item_id: Uuid,
+            media: ferrofin_traits::system::MediaLocation<'_>,
+        ) -> Result<(), ServiceError> {
+            self.calls.lock().expect("lock").push((
+                item_id,
+                media.path.to_owned(),
+                media.containing_folder.to_owned(),
+            ));
+            Ok(())
+        }
+    }
+
+    /// A cleanup over the test directories under `root`, recording its
+    /// extracted-data deletes.
+    fn recording_cleanup(root: &Path) -> (ItemDataCleanup, std::sync::Arc<RecordingExternalData>) {
+        let cleanup = ItemDataCleanup::new(crate::app_paths::test_paths(root));
+        let external = std::sync::Arc::new(RecordingExternalData::default());
+        cleanup.set_external_data(external.clone());
+        (cleanup, external)
+    }
+
+    /// `id`'s own art folder (`{metadata}/library/{xx}/{idN}`) under `root`'s
+    /// test directories, written with a file.
+    fn planted_art_folder(root: &Path, id: Uuid) -> PathBuf {
+        let art = root.join("program/metadata/library");
+        let folder = crate::item_folders::item_art_folders(&art, id)[0].clone();
+        std::fs::create_dir_all(&folder).expect("art folder");
+        std::fs::write(folder.join("poster.jpg"), b"x").expect("poster");
+        folder
+    }
+
+    async fn set_parent(db: &Database, id: Uuid, parent: Uuid) {
+        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .bind(guid_to_db(parent))
+            .execute(db.writer())
+            .await
+            .expect("parent");
+    }
+
+    async fn own_by_placeholder(db: &Database, id: Uuid) {
+        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .bind(PLACEHOLDER_ID)
+            .execute(db.writer())
+            .await
+            .expect("own");
+    }
+
+    /// The rows the boot repairs delete (gl-420) lose their metadata folders
+    /// and extracted data later in the boot, as upstream's
+    /// `DeleteItemsUnsafeFast` removes them with the rows; the trickplay
+    /// folder beside a path duplicate's media is the keeper's and stays.
+    #[tokio::test]
+    async fn deleted_rows_lose_their_folders_and_the_keepers_trickplay_beside_the_media_stays() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let db = test_db().await;
+        let [extra, live, keeper, dup] = [(); 4].map(|()| Uuid::new_v4());
+        // A child of each, which the delete takes with it (the keeper's stays).
+        let [extra_child, keeper_child, dup_child] = [(); 3].map(|()| Uuid::new_v4());
+        seed_item(&db, extra, BaseItemKind::Trailer).await;
+        for id in [live, keeper, dup] {
+            seed_item(&db, id, BaseItemKind::Movie).await;
+        }
+        for (child, parent) in [
+            (extra_child, extra),
+            (keeper_child, keeper),
+            (dup_child, dup),
+        ] {
+            seed_item(&db, child, BaseItemKind::Video).await;
+            set_parent(&db, child, parent).await;
+        }
+        // An extra whose owner 0032 re-pointed at the placeholder.
+        set_path(&db, extra, "/m/film/trailer.mkv").await;
+        own_by_placeholder(&db, extra).await;
+        set_path(&db, live, "/m/film/film.mkv").await;
+        // Two rows at one path, both with a child: the newer is the keeper.
+        for (id, created) in [
+            (keeper, "2026-02-01 00:00:00"),
+            (dup, "2026-01-01 00:00:00"),
+        ] {
+            set_path(&db, id, "/m/dup/dup.mkv").await;
+            sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?2 WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .bind(created)
+                .execute(db.writer())
+                .await
+                .expect("created");
+        }
+        let all = [
+            extra,
+            extra_child,
+            live,
+            keeper,
+            keeper_child,
+            dup,
+            dup_child,
+        ];
+        let folders: Vec<PathBuf> = all
+            .into_iter()
+            .map(|id| planted_art_folder(tmp.path(), id))
+            .collect();
+
+        assert_eq!(cleanup_orphaned_extras(&db).await.expect("extras"), 1);
+        assert!(fix_owner_id_relationships(&db).await.expect("owners") >= 1);
+        assert!(
+            folders.iter().all(|f| f.exists()),
+            "nothing goes before the boot cleans up"
+        );
+
+        let (cleanup, external) = recording_cleanup(tmp.path());
+        assert_eq!(
+            cleanup_deleted_item_data(&db, &cleanup)
+                .await
+                .expect("cleanup"),
+            4
+        );
+        let present: Vec<bool> = folders.iter().map(|f| f.exists()).collect();
+        assert_eq!(
+            present,
+            [false, false, true, true, true, false, false],
+            "{all:?}"
+        );
+        let mut expected = vec![
+            // The extra's own trickplay folder beside its media goes.
+            (
+                extra,
+                "/m/film/trailer.mkv".to_owned(),
+                "/m/film".to_owned(),
+            ),
+            (extra_child, String::new(), String::new()),
+            // The duplicate's is the keeper's: only its id-keyed data goes.
+            (dup, String::new(), String::new()),
+            (dup_child, String::new(), String::new()),
+        ];
+        expected.sort();
+        assert_eq!(external.sorted(), expected);
+        assert_eq!(
+            cleanup_deleted_item_data(&db, &cleanup)
+                .await
+                .expect("again"),
+            0,
+            "the note is cleared"
+        );
+    }
+
+    /// The stale `Video` row [`reunite_split_versions`] folds into its
+    /// standalone twin loses its own folders; the twin, at the same path,
+    /// keeps its own and the trickplay folder beside the media.
+    #[tokio::test]
+    async fn a_reunited_versions_stale_row_loses_its_folders() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let db = test_db().await;
+        let [primary, stale, twin] = [(); 3].map(|()| Uuid::new_v4());
+        seed_item(&db, primary, BaseItemKind::Movie).await;
+        seed_item(&db, stale, BaseItemKind::Video).await;
+        seed_item(&db, twin, BaseItemKind::Movie).await;
+        set_path(&db, primary, "/m/arc/Arc - 2160p.mkv").await;
+        for id in [stale, twin] {
+            set_path(&db, id, "/m/arc/Arc - 480p.mkv").await;
+        }
+        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(stale))
+            .bind(guid_to_db(primary))
+            .execute(db.writer())
+            .await
+            .expect("own");
+        let (stale_art, twin_art) = (
+            planted_art_folder(tmp.path(), stale),
+            planted_art_folder(tmp.path(), twin),
+        );
+        assert_eq!(reunite_split_versions(&db).await.expect("reunite"), 1);
+
+        let (cleanup, external) = recording_cleanup(tmp.path());
+        assert_eq!(
+            cleanup_deleted_item_data(&db, &cleanup)
+                .await
+                .expect("cleanup"),
+            1
+        );
+        assert!(!stale_art.exists() && twin_art.exists());
+        assert_eq!(external.sorted(), [(stale, String::new(), String::new())]);
+    }
+
+    /// A disc rip's trickplay folder is inside its own folder, so the noted
+    /// row keeps the `Data` that says it is one; and a note that cannot be
+    /// read is replaced, not a failed boot.
+    #[tokio::test]
+    async fn a_noted_disc_rip_is_cleaned_inside_its_folder_and_a_bad_note_is_replaced() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let db = test_db().await;
+        db.meta_set(DELETED_ROWS_KEY, "not json")
+            .await
+            .expect("bad note");
+        let extra = Uuid::new_v4();
+        seed_item(&db, extra, BaseItemKind::Trailer).await;
+        set_path(&db, extra, "/m/film/Making.Of").await;
+        set_data(&db, extra, r#"{"VideoType":"Dvd"}"#).await;
+        own_by_placeholder(&db, extra).await;
+        assert_eq!(cleanup_orphaned_extras(&db).await.expect("extras"), 1);
+
+        let (cleanup, external) = recording_cleanup(tmp.path());
+        assert_eq!(
+            cleanup_deleted_item_data(&db, &cleanup)
+                .await
+                .expect("cleanup"),
+            1
+        );
+        let rip = "/m/film/Making.Of".to_owned();
+        assert_eq!(external.sorted(), [(extra, rip.clone(), rip)]);
+    }
+
+    #[tokio::test]
+    async fn a_noted_row_stored_again_keeps_its_folders() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let db = test_db().await;
+        let extra = Uuid::new_v4();
+        seed_item(&db, extra, BaseItemKind::Trailer).await;
+        own_by_placeholder(&db, extra).await;
+        let folder = planted_art_folder(tmp.path(), extra);
+        assert_eq!(cleanup_orphaned_extras(&db).await.expect("extras"), 1);
+        // The previous version, still running, saves the item again.
+        seed_item(&db, extra, BaseItemKind::Trailer).await;
+
+        let (cleanup, external) = recording_cleanup(tmp.path());
+        assert_eq!(
+            cleanup_deleted_item_data(&db, &cleanup)
+                .await
+                .expect("cleanup"),
+            0
+        );
+        assert!(folder.exists());
+        assert!(external.calls.lock().expect("lock").is_empty());
+    }
+
     #[tokio::test]
     async fn owner_id_relationships_are_repaired_like_upstream() {
         let db = test_db().await;
@@ -5358,28 +7716,34 @@ mod tests {
         let underscored_later = Uuid::from_u128(u128::MAX - 1);
         let underscored = Uuid::from_u128(u128::MAX - 10);
         let accented = Uuid::from_u128(u128::MAX - 2);
+        let long_s = Uuid::from_u128(u128::MAX - 3);
         for (id, path) in [
             (decoy, "/m/AxB/film.mkv"),
             (underscored_later, "/m/A_B/film 2160p.mkv"),
             (underscored, "/m/A_B/film.mkv"),
             (accented, "/m/ÉTÉ/film.mkv"),
+            (long_s, "/m/ſtar/film.mkv"),
         ] {
             seed_item(&db, id, BaseItemKind::Movie).await;
             set_path(&db, id, path).await;
         }
-        let (in_underscored, also_in_underscored, in_accented, no_directory, no_path) = (
+        let (in_underscored, also_in_underscored, in_accented, in_star, no_directory, no_path) = (
+            Uuid::new_v4(),
             Uuid::new_v4(),
             Uuid::new_v4(),
             Uuid::new_v4(),
             Uuid::new_v4(),
             Uuid::new_v4(),
         );
+        let in_long_s = Uuid::new_v4();
         let gone = Uuid::new_v4();
         seed_item(&db, gone, BaseItemKind::Movie).await;
         for (id, path) in [
             (in_underscored, "/m/A_B/trailer.mkv"),
             (also_in_underscored, "/m/A_B/teaser.mkv"),
             (in_accented, "/m/été/trailer.mkv"),
+            (in_star, "/m/star/trailer.mkv"),
+            (in_long_s, "/m/ſtar/trailer.mkv"),
             (no_directory, "trailer.mkv"),
             (no_path, ""),
         ] {
@@ -5418,6 +7782,9 @@ mod tests {
             Some(guid_to_db(underscored))
         );
         assert_eq!(owner_of(&db, in_accented).await, Some(guid_to_db(accented)));
+        // `OrdinalIgnoreCase` keeps the long s: `/m/ſtar` is not `/m/star`.
+        assert_eq!(owner_of(&db, in_star).await, None);
+        assert_eq!(owner_of(&db, in_long_s).await, Some(guid_to_db(long_s)));
         assert_eq!(owner_of(&db, no_directory).await, None);
         // `string.IsNullOrEmpty(extra.Path)`: skipped, its owner untouched.
         assert_eq!(owner_of(&db, no_path).await, Some(guid_to_db(gone)));
@@ -5972,7 +8339,7 @@ mod tests {
     }
 
     /// One instant written two ways — EF trims fraction zeros, Ferrofin
-    /// writes seven digits — is no conflict: nothing is written (not even
+    /// wrote seven digits before 0050 — is no conflict: nothing is written (not even
     /// the other columns, which differ) and no snapshot is taken. Exact to
     /// the tick: dates one tick apart do conflict.
     #[rstest::rstest]
@@ -6173,7 +8540,16 @@ mod tests {
         .await
         .expect("entry");
 
-        let moved = rekey_pathless_playlists(&db, &mode, &playlists, None, None)
+        let paths = VirtualPathExpander::from_paths(std::sync::Arc::new(
+            crate::FerrofinServerApplicationPaths::new(
+                &root,
+                format!("{root}/log"),
+                format!("{root}/config"),
+                format!("{root}/cache"),
+                format!("{root}/web"),
+            ),
+        ));
+        let moved = rekey_pathless_playlists(&db, &mode, &playlists, &paths, None, None)
             .await
             .expect("repair");
         assert_eq!(moved, 2);
@@ -6194,7 +8570,11 @@ mod tests {
             let path = format!("{playlists}/{folder}");
             assert!(Path::new(&path).is_dir(), "{path} is made");
             let new = derive_item_id_with(&mode, BaseItemKind::Playlist, &path).expect("id");
-            assert_eq!(at(new).await, Some(Some(path)), "{folder} is at its path");
+            assert_eq!(
+                at(new).await,
+                Some(Some(format!("%AppDataPath%/playlists/{folder}"))),
+                "{folder} is at its path, stored as `CreatePlaylist`'s save stores it"
+            );
             assert_eq!(at(old).await, None, "and no longer at its old id");
         }
         let new = derive_item_id_with(&mode, BaseItemKind::Playlist, &format!("{playlists}/Mix"))
@@ -6219,7 +8599,7 @@ mod tests {
         );
 
         assert_eq!(
-            rekey_pathless_playlists(&db, &mode, &playlists, None, None)
+            rekey_pathless_playlists(&db, &mode, &playlists, &paths, None, None)
                 .await
                 .expect("second boot"),
             0
@@ -6256,9 +8636,16 @@ mod tests {
         let pathless = Uuid::new_v4();
         seed_named_item(&db, pathless, BaseItemKind::Playlist, "Mix").await;
 
-        let moved = rekey_pathless_playlists(&db, &mode, &playlists, None, None)
-            .await
-            .expect("repair");
+        let moved = rekey_pathless_playlists(
+            &db,
+            &mode,
+            &playlists,
+            &VirtualPathExpander::identity(),
+            None,
+            None,
+        )
+        .await
+        .expect("repair");
         assert_eq!(moved, 1);
         assert_eq!(
             stored_path(&db, taken).await,
@@ -6288,9 +8675,16 @@ mod tests {
         .await
         .expect("trigger");
 
-        let moved = rekey_pathless_playlists(&db, &mode, &playlists, None, None)
-            .await
-            .expect("repair");
+        let moved = rekey_pathless_playlists(
+            &db,
+            &mode,
+            &playlists,
+            &VirtualPathExpander::identity(),
+            None,
+            None,
+        )
+        .await
+        .expect("repair");
         assert_eq!(moved, 0);
         assert_eq!(stored_path(&db, pathless).await, Some(None));
         let folder = format!("{playlists}/Mix");
@@ -6300,9 +8694,16 @@ mod tests {
             .execute(db.writer())
             .await
             .expect("drop trigger");
-        let moved = rekey_pathless_playlists(&db, &mode, &playlists, None, None)
-            .await
-            .expect("next boot");
+        let moved = rekey_pathless_playlists(
+            &db,
+            &mode,
+            &playlists,
+            &VirtualPathExpander::identity(),
+            None,
+            None,
+        )
+        .await
+        .expect("next boot");
         assert_eq!(moved, 1, "the next boot runs it again");
         let to = derive_item_id_with(&mode, BaseItemKind::Playlist, &folder).expect("id");
         assert_eq!(stored_path(&db, to).await, Some(Some(folder)));
@@ -6820,7 +9221,7 @@ mod tests {
         std::fs::create_dir_all(orphan_meta.join("chapters")).expect("chapters");
         let live_meta = id_folder(&metadata, &live.simple().to_string());
         std::fs::create_dir_all(live_meta.join("chapters")).expect("chapters");
-        // Ferrofin's own art folder is no `{xx}/{id}` folder.
+        // The `{ID}` art folder earlier builds wrote is no `{xx}/{id}` folder.
         let art = metadata.join(orphan.hyphenated().to_string().to_uppercase());
         std::fs::create_dir_all(&art).expect("art");
 
@@ -6968,15 +9369,15 @@ mod tests {
     }
 }
 
-// Rebases the absolute paths a database stores under a previous program-data
-// directory onto this server's directories (gl-1165).
+// Rebases the paths a database stores under a previous program-data directory
+// onto this server's directories (gl-1165), relative ones included (gl-1668).
 //
 // Jellyfin stores `{program data}/root`, its library folders and every image
 // path absolute: `ReverseVirtualPath` tokenises only `{program data}/data` and
 // the metadata directory, and `BaseItemMapper.MapImageToEntity` saves image
-// paths raw. Ferrofin writes every path resolved, except the Collections
-// library's folder and the box sets and playlists created through the API
-// (gl-941), which it tokenises as upstream does and so never rewrites. The ids of items under
+// paths raw. Ferrofin tokenises the same two directories on every save
+// (gl-1581), and never rewrites those rows; only a row an earlier build stored
+// resolved is rebased here. The ids of items under
 // program data are derived from the path relative to it (`GetNewItemId`), so
 // after the directory moves (a Debian `/var/lib/jellyfin` adopted into
 // `/var/lib/ferrofin`, or Ferrofin's own data directory relocated) every id
@@ -6989,7 +9390,7 @@ mod tests {
 // written under the new directories, and writes nothing on a server that did
 // not move.
 
-/// The columns that can hold an absolute program-data path.
+/// The columns that can hold a program-data path.
 const PATH_COLUMNS: [(&str, &str); 7] = [
     ("BaseItems", "Path"),
     ("BaseItemImageInfos", "Path"),
@@ -7048,7 +9449,7 @@ pub struct Rebased {
 ///
 /// The previous directories come from rows whose ids survive a move and whose
 /// paths have a fixed place under program data
-/// ([`previous_program_data_dirs`]). Each path in [`PATH_COLUMNS`] under one of
+/// (`previous_program_data_dirs`). Each path in `PATH_COLUMNS` under one of
 /// them is rewritten once, from its stored value, to the same place under the
 /// matching directory of `dirs` (`{old}/root`, `{old}/metadata`, `{old}/data`,
 /// `{old}/config`), and a profile image `…/users/<name>/<file>` to
@@ -7059,9 +9460,10 @@ pub struct Rebased {
 /// whole.
 ///
 /// Returns `None` when nothing was rewritten. A server that did not move only
-/// reads its root and library rows. A root or library row whose own folder was
-/// not copied keeps naming the old directory, so each start checks again until
-/// it is.
+/// reads its root and library rows. A library row whose own folder was not
+/// copied keeps naming the old directory, so each start checks again until it
+/// is; the two root rows are re-pathed after this pass on the start that finds
+/// them moved (`AggregateFolderStore::ensure`, `UserRootFolderStore::ensure`).
 ///
 /// # Errors
 /// Returns [`ServiceError`] if a query or the snapshot fails; no row is
@@ -7144,6 +9546,21 @@ async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased
             "database snapshot taken before rewriting paths under a previous program-data directory"
         );
     }
+    let rows = rewrite_paths(db, &PATH_COLUMNS, &plan.rewrites).await?;
+    Ok((rows > 0).then(|| Rebased {
+        from: plan.from.clone(),
+        rows,
+    }))
+}
+
+/// Writes `rewrites`, `(index into columns, rowid, stored path, new path)`,
+/// in one transaction, each only where its row still holds the stored path:
+/// a row saved since it was read keeps its value. Returns the rows written.
+async fn rewrite_paths(
+    db: &Database,
+    columns: &[(&str, &str)],
+    rewrites: &[(usize, i64, String, String)],
+) -> Result<u64, ServiceError> {
     // One statement per column, not per row, keeps the write lock short (the
     // other version waits 30 s for it): each column's rewrites go into a
     // temporary table keyed by rowid, and the column is updated from it.
@@ -7160,9 +9577,8 @@ async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased
     .await
     .map_err(db_err)?;
     let mut rows = 0;
-    for (column, (table, name)) in PATH_COLUMNS.into_iter().enumerate() {
-        let moves: Vec<(i64, &str, &str)> = plan
-            .rewrites
+    for (column, &(table, name)) in columns.iter().enumerate() {
+        let moves: Vec<(i64, &str, &str)> = rewrites
             .iter()
             .filter(|(of, ..)| *of == column)
             .map(|(_, rowid, from, to)| (*rowid, from.as_str(), to.as_str()))
@@ -7186,8 +9602,8 @@ async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        // Table and column names come from `PATH_COLUMNS`. Compare-and-set: a
-        // row saved since it was read keeps its value.
+        // Table and column names come from the callers' constants.
+        // Compare-and-set: a row saved since it was read keeps its value.
         rows += sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"UPDATE "{table}" SET "{name}" = r."New" FROM temp."FerrofinPathRebase" r
                WHERE r."Row" = "{table}".rowid AND r."Old" = "{table}"."{name}""#
@@ -7202,10 +9618,7 @@ async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased
         .await
         .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
-    Ok((rows > 0).then(|| Rebased {
-        from: plan.from.clone(),
-        rows,
-    }))
+    Ok(rows)
 }
 
 /// The previous program-data directories the database's rows still name.
@@ -7213,13 +9626,17 @@ async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased
 /// Each is read from a row whose id survives a move, by the place that row's
 /// path has under program data: the aggregate root (`root`), the user root
 /// (`root/default`) and each library folder whose id is the one its name
-/// derives under this server's root (`root/default/<name>`). `ensure()`
-/// re-paths the aggregate root on the first start after a move (since v1.4.0),
-/// so on a database started since, the user root and the libraries are what
-/// still name the old directory. Empty when no row names a directory other
-/// than this server's program data, and for a database with
-/// [`IdDerivation::LegacyLowercase`] ids: they embed the absolute path, so
-/// after a move none is the id derived here.
+/// derives under this server's root (`root/default/<name>`). The aggregate
+/// root's `ensure()` re-paths it on the first start after a move (since
+/// v1.4.0), and the user root's `ensure()` re-paths that one, so on a database
+/// started since, the libraries are what still name the old directory. Both
+/// run after this pass, which reads them first. A relative directory counts:
+/// a server started with a relative data directory before every directory was
+/// made absolute (gl-1151) stored its paths relative, and they move like any
+/// others: onto this server's directories, where the file exists. Empty when
+/// no row names a directory other than this server's program data, and for a
+/// database with [`IdDerivation::LegacyLowercase`] ids: they embed the path as
+/// it was stored, so after a move none is the id derived here.
 async fn previous_program_data_dirs(
     db: &Database,
     derivation: &IdDerivation,
@@ -7267,11 +9684,13 @@ async fn previous_program_data_dirs(
             }
             Path::new("root/default").join(name)
         };
+        // A relative directory is one a server started with a relative data
+        // directory stored (gl-1668); an empty one would name every path.
         if let Some(old) = path
             .ends_with(&place)
             .then(|| path.ancestors().nth(place.components().count()))
             .flatten()
-            .filter(|old| old.is_absolute() && *old != program_data)
+            .filter(|old| !old.as_os_str().is_empty() && *old != program_data)
         {
             previous.insert(old.to_string_lossy().into_owned());
         }
@@ -7378,6 +9797,775 @@ fn profile_image_target(stored: &str, config: &str) -> Option<String> {
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+// Stores the paths an earlier Ferrofin wrote resolved under this server's own
+// data and metadata directories the way every save does since gl-1581
+// (gl-1616).
+//
+// A save stores `BaseItems.Path` and `MediaStreamInfos.Path` through
+// `VirtualPathExpander::reverse`, but the scan writes a row only when it
+// changed, comparing it expanded, so a row an earlier build stored resolved
+// keeps that form until something else about it changes, and a by-name item,
+// a user view, the playlists folder or an external stream rarely does. Those
+// rows name this server's directories, which an export into another layout or
+// a move of the metadata directory leaves behind.
+
+/// The columns upstream stores through `ReverseVirtualPath`: `BaseItems.Path`
+/// (`BaseItemMapper.Map` → `GetPathToSave`, `BaseItemMapper.cs:272,531-538`)
+/// and `MediaStreamInfos.Path` (`MediaStreamRepository.cs:69-87,209`). Image
+/// and chapter paths are stored raw upstream (`MapImageToEntity`), and so are
+/// they here.
+const VIRTUAL_PATH_COLUMNS: [(&str, &str); 2] =
+    [("BaseItems", "Path"), ("MediaStreamInfos", "Path")];
+
+/// Rewrites each path in `BaseItems.Path` and `MediaStreamInfos.Path` stored
+/// at or under this server's data or internal metadata directory into the
+/// form a save stores ([`VirtualPathExpander::reverse`]: `%AppDataPath%/…`,
+/// `%MetadataPath%/…`): by-name items, user views, the playlists folder and
+/// playlists, items under the data directory (recordings in the default
+/// `livetv/recordings`), and external stream files there. Library folders
+/// (under `{program data}/root`), media outside the two directories and
+/// paths already tokenised are not touched.
+///
+/// A path is rewritten only when expanding its new form gives back the
+/// stored text exactly, so no row changes what it names and every read
+/// returns what it returned before; that is also why no snapshot is taken,
+/// which would cost a full database's disk on nearly every install. A path
+/// that names a directory in another spelling (case) is left as it is. The
+/// rows are read per directory in partitions (`virtual_path_candidates_sql`),
+/// each written in its own short transaction, compare-and-set: a row the
+/// previous version saves meanwhile keeps its value, and one it saves after
+/// this ran stays resolved, which every reader expands alike. Runs once per
+/// database (`FerrofinMeta`); an interrupted pass runs again from the start
+/// on the next boot.
+///
+/// Returns the rows rewritten.
+///
+/// # Errors
+/// Returns [`ServiceError`] if a read or a partition's write fails; the
+/// partitions written before stay, and the next boot runs it again.
+pub async fn reverse_stored_virtual_paths(
+    db: &Database,
+    paths: &VirtualPathExpander,
+) -> Result<u64, ServiceError> {
+    reverse_virtual_paths_in_partitions(db, paths, REPAIR_PARTITION).await
+}
+
+/// The next partition of `table`'s `(rowid, column)` rows whose path lies in
+/// `[?1, ?3)` after the `(path, rowid)` cursor `(?1, ?2)`, at most `?4`, in
+/// `(path, rowid)` order. For `BaseItems` that is a range seek on
+/// `IX_BaseItems_Path` in index order (`EXPLAIN QUERY PLAN` pinned by
+/// `the_base_items_read_seeks_the_path_index`); `MediaStreamInfos` has no
+/// path index, so each of its partitions is a scan, and the external stream
+/// files under these directories are few.
+fn virtual_path_candidates_sql(table: &str, column: &str) -> String {
+    // Table and column names come from `VIRTUAL_PATH_COLUMNS`.
+    format!(
+        r#"SELECT rowid, "{column}" FROM "{table}"
+           WHERE "{column}" >= ?1 AND ("{column}", rowid) > (?1, ?2) AND "{column}" < ?3
+           ORDER BY "{column}", rowid LIMIT ?4"#
+    )
+}
+
+/// [`reverse_stored_virtual_paths`], reading `partition` rows at a time.
+async fn reverse_virtual_paths_in_partitions(
+    db: &Database,
+    paths: &VirtualPathExpander,
+    partition: i64,
+) -> Result<u64, ServiceError> {
+    const KEY: &str = "virtual_paths_reversed_v160";
+    let (Some(data), Some(metadata)) = (paths.data_path(), paths.internal_metadata_path()) else {
+        return Ok(0);
+    };
+    if !once(db, KEY).await? {
+        return Ok(0);
+    }
+    tracing::info!(
+        "storing the item and stream paths under the data and metadata directories \
+         as %AppDataPath% and %MetadataPath%"
+    );
+    let mut rewritten = 0;
+    for (column, (table, name)) in VIRTUAL_PATH_COLUMNS.into_iter().enumerate() {
+        let sql = virtual_path_candidates_sql(table, name);
+        for dir in [&data, &metadata] {
+            // Every path that starts with the directory, as stored, byte for
+            // byte: `]` sorts after both `/` and `\`, so a Windows directory's
+            // rows are in range too (`path_prefix_range` covers `/` only), and
+            // `reverse` turns down a look-alike sibling (`data-old`).
+            let dir = dir.trim_end_matches(['/', '\\']);
+            let end = format!("{dir}]");
+            let mut cursor = (dir.to_owned(), i64::MIN);
+            loop {
+                let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(&cursor.0)
+                    .bind(cursor.1)
+                    .bind(&end)
+                    .bind(partition)
+                    .fetch_all(db.pool())
+                    .await
+                    .map_err(db_err)?;
+                let more = i64::try_from(rows.len()).is_ok_and(|read| read >= partition);
+                let Some((last, last_path)) = rows.last() else {
+                    break;
+                };
+                cursor = (last_path.clone(), *last);
+                let rewrites: Vec<(usize, i64, String, String)> = rows
+                    .into_iter()
+                    .filter_map(|(rowid, stored)| {
+                        let reversed = paths.reverse(&stored);
+                        (reversed != stored && paths.expand(&reversed) == stored)
+                            .then_some((column, rowid, stored, reversed))
+                    })
+                    .collect();
+                if !rewrites.is_empty() {
+                    rewritten += rewrite_paths(db, &VIRTUAL_PATH_COLUMNS, &rewrites).await?;
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+    done(db, KEY).await?;
+    Ok(rewritten)
+}
+
+/// [`reverse_stored_virtual_paths`] and its log line, for the composition
+/// root. A failure is a warning and never stops the boot: every reader
+/// expands both forms, and the next boot runs it again. Returns whether it
+/// succeeded.
+pub async fn run_reverse_stored_virtual_paths(db: &Database, paths: &VirtualPathExpander) -> bool {
+    let result = reverse_stored_virtual_paths(db, paths).await;
+    match &result {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(
+            rows,
+            "stored the item and stream paths under the data and metadata directories \
+             as %AppDataPath% and %MetadataPath%"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not store the item and stream paths under the data and metadata \
+             directories as %AppDataPath% and %MetadataPath%; the next boot runs it again"
+        ),
+    }
+    result.is_ok()
+}
+
+// Stores `HasSubtitles` in the `Data` of the videos an earlier Ferrofin probed
+// (gl-1911). Since gl-1632 a probe stores it there, as `FFProbeVideoInfo`
+// does (`video.HasSubtitles = mediaStreams.Any(subtitle)`, the only place
+// Jellyfin keeps it), but a video is probed again only when its file changes,
+// and Jellyfin 12.4 does not re-probe an unchanged file either, so a database
+// returned to Jellyfin read every such video as having none.
+
+/// The `FerrofinMeta` key of [`store_has_subtitles`].
+const HAS_SUBTITLES_STORED: &str = "has_subtitles_stored_v160";
+
+/// Sets `HasSubtitles` in the `Data` of every video row (`Video` and its
+/// subclasses) that has no such key: `true` when the row has a stored
+/// subtitle stream, else `false`, which is what Jellyfin's save writes for a
+/// video it probed with none (`JsonDefaults` skips nulls only). The stream
+/// rows are the ones the probe saved, after the library's embedded-subtitle
+/// filter, and the external subtitle files, so the value is the one the probe
+/// would have stored. A row that holds the key (an adopted Jellyfin row, or
+/// one a probe wrote since gl-1632) is left alone, and so is a `Data` that is
+/// not a JSON object; a row with no (or an empty) `Data` gets one holding just
+/// the key, and a key holding `null` is set, as
+/// `MediaStreamRepository::sync_has_subtitles` treats them.
+///
+/// Ferrofin's DTOs and its `HasSubtitles` filter take subtitle presence from
+/// the stream rows, so nothing Ferrofin serves changes and no snapshot is
+/// taken. Each partition
+/// of `REPAIR_PARTITION` rowids is one `UPDATE`, which takes the write lock
+/// before it reads and re-checks each row, so a row the previous version saves
+/// meanwhile is never overwritten; one it saves without the key after this
+/// ran waits for its next probe. Runs once per database (`FerrofinMeta`); an
+/// interrupted pass runs again from the start on the next boot.
+///
+/// Returns the rows written.
+///
+/// # Errors
+/// Returns [`ServiceError`] if a read or a partition's write fails; the
+/// partitions written before stay, and the next boot runs it again.
+pub async fn store_has_subtitles(db: &Database) -> Result<u64, ServiceError> {
+    store_has_subtitles_in_partitions(db, REPAIR_PARTITION).await
+}
+
+/// One partition of [`store_has_subtitles`]: the video rows with a rowid in
+/// `[?1, ?2]` whose `Data` has no `HasSubtitles` value, `?3` being the
+/// subtitle `StreamType`. `+"Type"` keeps it on a rowid range seek, never a
+/// scan of the `Type` indexes (`EXPLAIN QUERY PLAN` pinned by
+/// `the_partition_update_seeks_the_rowid_range`). The `CASE` reads the key
+/// only from a `Data` that parses as an object: the JSON functions raise on
+/// malformed input, which would fail the statement.
+fn has_subtitles_update_sql() -> String {
+    let videos = crate::extra_owners_repository::VIDEO_TYPES;
+    format!(
+        r#"UPDATE "BaseItems"
+           SET "Data" = json_set(coalesce(nullif("Data", ''), '{{}}'), '$.HasSubtitles',
+                 json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" s
+                                        WHERE s."ItemId" = "BaseItems"."Id"
+                                          AND s."StreamType" = ?3)
+                           THEN 'true' ELSE 'false' END))
+           WHERE rowid BETWEEN ?1 AND ?2 AND +"Type" IN ({videos})
+             AND CASE WHEN json_valid(coalesce(nullif("Data", ''), '{{}}'))
+                 THEN json_type(coalesce(nullif("Data", ''), '{{}}')) = 'object'
+                      AND coalesce(json_type(coalesce(nullif("Data", ''), '{{}}'),
+                                             '$.HasSubtitles'), 'null') = 'null'
+                 ELSE 0 END"#
+    )
+}
+
+/// [`store_has_subtitles`], `partition` rowids per write.
+async fn store_has_subtitles_in_partitions(
+    db: &Database,
+    partition: i64,
+) -> Result<u64, ServiceError> {
+    if !once(db, HAS_SUBTITLES_STORED).await? {
+        return Ok(0);
+    }
+    let (first, last): (Option<i64>, Option<i64>) = sqlx::query_as(
+        r#"SELECT (SELECT min(rowid) FROM "BaseItems"), (SELECT max(rowid) FROM "BaseItems")"#,
+    )
+    .fetch_one(db.pool())
+    .await
+    .map_err(db_err)?;
+    let sql = has_subtitles_update_sql();
+    let mut stored = 0;
+    if let (Some(mut from), Some(last)) = (first, last) {
+        loop {
+            let to = from.saturating_add(partition - 1).min(last);
+            stored += sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(from)
+                .bind(to)
+                .bind(i32::from(
+                    ferrofin_db::enums::MediaStreamTypeEntity::Subtitle,
+                ))
+                .execute(db.writer())
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+            if to >= last {
+                break;
+            }
+            from = to + 1;
+        }
+    }
+    done(db, HAS_SUBTITLES_STORED).await?;
+    Ok(stored)
+}
+
+/// [`store_has_subtitles`] and its log line, for the composition root. A
+/// failure is a warning and never stops the boot: Ferrofin reads subtitle
+/// presence from the stream rows, and the next boot runs it again. Returns
+/// whether it succeeded.
+pub async fn run_store_has_subtitles(db: &Database) -> bool {
+    let result = store_has_subtitles(db).await;
+    match &result {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(
+            rows,
+            "backfilled HasSubtitles on videos an earlier version probed, from their stored \
+             subtitle streams"
+        ),
+        Err(err) => tracing::warn!(
+            %err,
+            "could not store HasSubtitles on videos an earlier version probed; the next boot \
+             runs it again"
+        ),
+    }
+    result.is_ok()
+}
+
+#[cfg(test)]
+mod has_subtitles_tests {
+    use ferrofin_db::enums::MediaStreamTypeEntity;
+    use ferrofin_model::data::BaseItemKind;
+
+    use super::*;
+    use crate::test_support::{seed_item, test_db};
+
+    async fn seed(db: &Database, kind: BaseItemKind, data: Option<&str>) -> Uuid {
+        let id = Uuid::new_v4();
+        seed_item(db, id, kind).await;
+        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .bind(data)
+            .execute(db.writer())
+            .await
+            .unwrap();
+        id
+    }
+
+    /// A stream row of `stream_type` (`MediaStreamTypeEntity`'s value).
+    async fn seed_stream(db: &Database, item: Uuid, index: i64, stream_type: i32, external: bool) {
+        sqlx::query(
+            r#"INSERT INTO "MediaStreamInfos"
+               ("ItemId", "StreamIndex", "StreamType", "IsDefault", "IsExternal", "IsForced")
+               VALUES (?1, ?2, ?3, 0, ?4, 0)"#,
+        )
+        .bind(guid_to_db(item))
+        .bind(index)
+        .bind(stream_type)
+        .bind(external)
+        .execute(db.writer())
+        .await
+        .unwrap();
+    }
+
+    async fn data(db: &Database, id: Uuid) -> Option<String> {
+        sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    }
+
+    const SUBTITLE: i32 = 2;
+    const AUDIO: i32 = 0;
+
+    /// Every video kind without the key (or with it `null`, or with an empty
+    /// `Data`) gets it from its stream rows (an embedded or an external
+    /// subtitle, or none), keeping every other key and value of its `Data`;
+    /// rows that hold the key, other kinds, and a `Data` that is not a JSON
+    /// object are left as they are. Partitions of two rowids cover rows spread
+    /// over several of them.
+    #[tokio::test]
+    async fn videos_without_the_key_get_it_from_their_subtitle_rows() {
+        assert_eq!(i32::from(MediaStreamTypeEntity::Subtitle), SUBTITLE);
+        assert_eq!(i32::from(MediaStreamTypeEntity::Audio), AUDIO);
+        let db = test_db().await;
+        let movie = seed(
+            &db,
+            BaseItemKind::Movie,
+            Some(r#"{"VideoType":"VideoFile","IsHD":true}"#),
+        )
+        .await;
+        seed_stream(&db, movie, 0, AUDIO, false).await;
+        seed_stream(&db, movie, 1, SUBTITLE, false).await;
+        let episode = seed(&db, BaseItemKind::Episode, Some("{}")).await;
+        seed_stream(&db, episode, 3, SUBTITLE, true).await;
+        let video = seed(
+            &db,
+            BaseItemKind::Video,
+            Some(r#"{"VideoType":"VideoFile"}"#),
+        )
+        .await;
+        seed_stream(&db, video, 0, AUDIO, false).await;
+        let music_video = seed(&db, BaseItemKind::MusicVideo, None).await;
+        seed_stream(&db, music_video, 2, SUBTITLE, false).await;
+        let trailer = seed(&db, BaseItemKind::Trailer, None).await;
+        let empty = seed(&db, BaseItemKind::Episode, Some("")).await;
+        seed_stream(&db, empty, 0, SUBTITLE, true).await;
+        let null = seed(&db, BaseItemKind::Movie, Some(r#"{"HasSubtitles":null}"#)).await;
+        // Jellyfin's own value, even where the stream rows say otherwise.
+        let adopted = seed(&db, BaseItemKind::Movie, Some(r#"{"HasSubtitles":false}"#)).await;
+        seed_stream(&db, adopted, 0, SUBTITLE, false).await;
+        let audio = seed(&db, BaseItemKind::Audio, Some("{}")).await;
+        seed_stream(&db, audio, 0, SUBTITLE, false).await;
+        let broken = seed(&db, BaseItemKind::Movie, Some("{not json")).await;
+        let array = seed(&db, BaseItemKind::Movie, Some("[]")).await;
+
+        let stored = store_has_subtitles_in_partitions(&db, 2).await.unwrap();
+
+        assert_eq!(stored, 7);
+        let expected = [
+            (
+                movie,
+                Some(r#"{"VideoType":"VideoFile","IsHD":true,"HasSubtitles":true}"#),
+            ),
+            (episode, Some(r#"{"HasSubtitles":true}"#)),
+            (
+                video,
+                Some(r#"{"VideoType":"VideoFile","HasSubtitles":false}"#),
+            ),
+            (music_video, Some(r#"{"HasSubtitles":true}"#)),
+            (trailer, Some(r#"{"HasSubtitles":false}"#)),
+            (empty, Some(r#"{"HasSubtitles":true}"#)),
+            (null, Some(r#"{"HasSubtitles":false}"#)),
+            (adopted, Some(r#"{"HasSubtitles":false}"#)),
+            (audio, Some("{}")),
+            (broken, Some("{not json")),
+            (array, Some("[]")),
+        ];
+        for (id, want) in expected {
+            assert_eq!(data(&db, id).await.as_deref(), want, "{id}");
+        }
+    }
+
+    /// The repair runs once per database: a video saved without the key
+    /// after it ran waits for its next probe.
+    #[tokio::test]
+    async fn it_runs_once() {
+        let db = test_db().await;
+        let first = seed(&db, BaseItemKind::Movie, Some("{}")).await;
+        assert_eq!(store_has_subtitles(&db).await.unwrap(), 1);
+        assert_eq!(
+            data(&db, first).await.as_deref(),
+            Some(r#"{"HasSubtitles":false}"#)
+        );
+        let later = seed(&db, BaseItemKind::Movie, Some("{}")).await;
+        assert_eq!(store_has_subtitles(&db).await.unwrap(), 0);
+        assert_eq!(data(&db, later).await.as_deref(), Some("{}"));
+    }
+
+    /// A database with no video writes nothing and is marked done.
+    #[tokio::test]
+    async fn a_database_without_videos_writes_nothing_and_is_marked_done() {
+        let db = test_db().await;
+        seed(&db, BaseItemKind::Audio, Some("{}")).await;
+        assert_eq!(store_has_subtitles(&db).await.unwrap(), 0);
+        assert!(!once(&db, HAS_SUBTITLES_STORED).await.unwrap());
+    }
+
+    /// A partition whose write fails stops the pass with the error and
+    /// leaves the repair due, so the next boot runs it again.
+    #[tokio::test]
+    async fn a_failed_write_leaves_the_repair_due() {
+        let db = test_db().await;
+        let movie = seed(&db, BaseItemKind::Movie, Some("{}")).await;
+        sqlx::query(
+            r#"CREATE TRIGGER "refuse" BEFORE UPDATE ON "BaseItems"
+               BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+        assert!(store_has_subtitles(&db).await.is_err());
+        assert!(once(&db, HAS_SUBTITLES_STORED).await.unwrap());
+        assert_eq!(data(&db, movie).await.as_deref(), Some("{}"));
+    }
+
+    /// Each partition's `UPDATE` seeks the rowid range, never a `Type` index,
+    /// and probes each row's subtitle rows through the stream table's
+    /// `(ItemId, StreamType)` index.
+    #[tokio::test]
+    async fn the_partition_update_seeks_the_rowid_range() {
+        let db = test_db().await;
+        let explain = format!("EXPLAIN QUERY PLAN {}", has_subtitles_update_sql());
+        let plan: Vec<String> =
+            sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain.as_str()))
+                .bind(1_i64)
+                .bind(2_i64)
+                .bind(SUBTITLE)
+                .fetch_all(db.pool())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(_, _, _, detail)| detail)
+                .collect();
+        assert!(
+            plan.iter()
+                .any(|step| step
+                    == "SEARCH BaseItems USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step
+                == "SEARCH s USING COVERING INDEX \
+                    FerrofinIX_MediaStreamInfos_ItemId_StreamType (ItemId=? AND StreamType=?)"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{plan:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod virtual_path_tests {
+    use std::sync::Arc;
+
+    use ferrofin_model::data::BaseItemKind;
+
+    use super::*;
+    use crate::test_support::{seed_folder_item, test_db};
+
+    /// This server's directories: `/pd/data` and `/pd/metadata`.
+    fn paths() -> VirtualPathExpander {
+        VirtualPathExpander::from_paths(Arc::new(crate::FerrofinServerApplicationPaths::new(
+            "/pd", "/pd/log", "/pd/c", "/pd/k", "/pd/w",
+        )))
+    }
+
+    async fn seed(db: &Database, kind: BaseItemKind, path: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        seed_folder_item(db, id, kind, "x", None).await;
+        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .bind(path)
+            .execute(db.writer())
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn seed_stream(db: &Database, item: Uuid, index: i64, path: Option<&str>) {
+        sqlx::query(
+            r#"INSERT INTO "MediaStreamInfos"
+               ("ItemId", "StreamIndex", "StreamType", "IsDefault", "IsExternal", "IsForced", "Path")
+               VALUES (?1, ?2, 2, 0, 1, 0, ?3)"#,
+        )
+        .bind(guid_to_db(item))
+        .bind(index)
+        .bind(path)
+        .execute(db.writer())
+        .await
+        .unwrap();
+    }
+
+    async fn item_path(db: &Database, id: Uuid) -> Option<String> {
+        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn stream_paths(db: &Database, item: Uuid) -> Vec<Option<String>> {
+        sqlx::query_scalar(
+            r#"SELECT "Path" FROM "MediaStreamInfos" WHERE "ItemId" = ?1 ORDER BY "StreamIndex""#,
+        )
+        .bind(guid_to_db(item))
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    }
+
+    /// Every row under the data or metadata directory takes the form a save
+    /// stores; everything else, and a second boot, stays as it is. The
+    /// partition of 2 makes the `BaseItems` pass cross several partitions.
+    #[tokio::test]
+    async fn resolved_rows_under_this_servers_directories_are_stored_tokenised() {
+        let db = test_db().await;
+        let tokenised = [
+            (
+                BaseItemKind::Genre,
+                "/pd/metadata/Genre/Rock",
+                "%MetadataPath%/Genre/Rock",
+            ),
+            (
+                BaseItemKind::Person,
+                "/pd/metadata/People/A/Ann Lee",
+                "%MetadataPath%/People/A/Ann Lee",
+            ),
+            (
+                BaseItemKind::UserView,
+                "/pd/metadata/views/ab12",
+                "%MetadataPath%/views/ab12",
+            ),
+            (
+                BaseItemKind::Folder,
+                "/pd/data/playlists",
+                "%AppDataPath%/playlists",
+            ),
+            (
+                BaseItemKind::Playlist,
+                "/pd/data/playlists/Mix",
+                "%AppDataPath%/playlists/Mix",
+            ),
+            (
+                BaseItemKind::Movie,
+                "/pd/data/livetv/recordings/News.ts",
+                "%AppDataPath%/livetv/recordings/News.ts",
+            ),
+        ];
+        let mut expected = Vec::new();
+        for (kind, stored, form) in tokenised {
+            expected.push((seed(&db, kind, stored).await, Some(form.to_owned())));
+        }
+        for (kind, stored) in [
+            // A library folder lives under the root, which is never tokenised.
+            (
+                BaseItemKind::CollectionFolder,
+                Some("/pd/root/default/Movies"),
+            ),
+            (BaseItemKind::Movie, Some("/media/Movies/A.mkv")),
+            // Only whole directories: a look-alike sibling stays.
+            (BaseItemKind::Movie, Some("/pd/data-other/B.mkv")),
+            (BaseItemKind::Playlist, Some("%AppDataPath%/playlists/Kept")),
+            // Another spelling of the directory would read back differently.
+            (BaseItemKind::Movie, Some("/PD/data/livetv/recordings/C.ts")),
+            (BaseItemKind::Season, None),
+        ] {
+            let id = seed(&db, kind, stored.unwrap_or_default()).await;
+            if stored.is_none() {
+                sqlx::query(r#"UPDATE "BaseItems" SET "Path" = NULL WHERE "Id" = ?1"#)
+                    .bind(guid_to_db(id))
+                    .execute(db.writer())
+                    .await
+                    .unwrap();
+            }
+            expected.push((id, stored.map(ToOwned::to_owned)));
+        }
+        let movie = seed(&db, BaseItemKind::Movie, "/media/Movies/A.mkv").await;
+        seed_stream(&db, movie, 0, None).await;
+        seed_stream(&db, movie, 1, Some("/pd/metadata/library/cf/cf75/A.en.srt")).await;
+        seed_stream(&db, movie, 2, Some("/media/Movies/A.fr.srt")).await;
+        seed_stream(&db, movie, 3, Some("/pd/data/subtitles/A.de.srt")).await;
+
+        assert_eq!(
+            reverse_virtual_paths_in_partitions(&db, &paths(), 2)
+                .await
+                .unwrap(),
+            8
+        );
+        for (id, path) in &expected {
+            assert_eq!(&item_path(&db, *id).await, path);
+        }
+        assert_eq!(
+            stream_paths(&db, movie).await,
+            [
+                None,
+                Some("%MetadataPath%/library/cf/cf75/A.en.srt".to_owned()),
+                Some("/media/Movies/A.fr.srt".to_owned()),
+                Some("%AppDataPath%/subtitles/A.de.srt".to_owned()),
+            ]
+        );
+
+        // Once per database: a row stored resolved after it ran stays so.
+        let later = seed(&db, BaseItemKind::Studio, "/pd/metadata/Studio/S").await;
+        assert_eq!(
+            reverse_stored_virtual_paths(&db, &paths()).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            item_path(&db, later).await.as_deref(),
+            Some("/pd/metadata/Studio/S")
+        );
+    }
+
+    /// The `(Path, rowid)` cursor: three rows sharing a path across a
+    /// partition of 2 are all rewritten, and three that are never rewritten
+    /// (a look-alike sibling) still end the pass.
+    #[tokio::test]
+    async fn rows_sharing_a_path_across_partitions_are_all_rewritten() {
+        let db = test_db().await;
+        let mut shared = Vec::new();
+        for _ in 0..3 {
+            shared.push(seed(&db, BaseItemKind::Movie, "/pd/data/livetv/recordings/A.ts").await);
+            seed(&db, BaseItemKind::Movie, "/pd/data-other/B.ts").await;
+        }
+
+        assert_eq!(
+            reverse_virtual_paths_in_partitions(&db, &paths(), 2)
+                .await
+                .unwrap(),
+            3
+        );
+        for id in shared {
+            assert_eq!(
+                item_path(&db, id).await.as_deref(),
+                Some("%AppDataPath%/livetv/recordings/A.ts")
+            );
+        }
+    }
+
+    /// A metadata directory configured under the data directory: `reverse`
+    /// tries the data directory first, as upstream's `Replace` order does, and
+    /// the row still reads back as stored.
+    #[tokio::test]
+    async fn a_metadata_directory_under_the_data_directory_takes_the_data_token() {
+        let db = test_db().await;
+        let app_paths = Arc::new(crate::FerrofinServerApplicationPaths::new(
+            "/pd", "/pd/log", "/pd/c", "/pd/k", "/pd/w",
+        ));
+        app_paths.set_internal_metadata_path(Some("/pd/data/meta/"));
+        let paths = VirtualPathExpander::from_paths(app_paths);
+        let genre = seed(&db, BaseItemKind::Genre, "/pd/data/meta/Genre/Rock").await;
+
+        assert_eq!(reverse_stored_virtual_paths(&db, &paths).await.unwrap(), 1);
+        assert_eq!(
+            item_path(&db, genre).await.as_deref(),
+            Some("%AppDataPath%/meta/Genre/Rock")
+        );
+    }
+
+    /// A partition whose write fails leaves the repair due; the next boot
+    /// finishes it.
+    #[tokio::test]
+    async fn a_failed_write_leaves_the_repair_due() {
+        let db = test_db().await;
+        let genre = seed(&db, BaseItemKind::Genre, "/pd/metadata/Genre/Rock").await;
+        sqlx::query(
+            r#"CREATE TRIGGER "fail_path" BEFORE UPDATE OF "Path" ON "BaseItems"
+               BEGIN SELECT RAISE(ABORT, 'disk full'); END"#,
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+        assert!(reverse_stored_virtual_paths(&db, &paths()).await.is_err());
+        assert_eq!(
+            item_path(&db, genre).await.as_deref(),
+            Some("/pd/metadata/Genre/Rock")
+        );
+
+        sqlx::query(r#"DROP TRIGGER "fail_path""#)
+            .execute(db.writer())
+            .await
+            .unwrap();
+        assert_eq!(
+            reverse_stored_virtual_paths(&db, &paths()).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            item_path(&db, genre).await.as_deref(),
+            Some("%MetadataPath%/Genre/Rock")
+        );
+    }
+
+    /// The `BaseItems` read is a range seek on `IX_BaseItems_Path` in index
+    /// order: no scan of the table and no sort.
+    #[tokio::test]
+    async fn the_base_items_read_seeks_the_path_index() {
+        let db = test_db().await;
+        let explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            virtual_path_candidates_sql("BaseItems", "Path")
+        );
+        let plan: Vec<String> =
+            sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain.as_str()))
+                .bind("/pd/data")
+                .bind(i64::MIN)
+                .bind("/pd/data]")
+                .bind(2_i64)
+                .fetch_all(db.pool())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(_, _, _, detail)| detail)
+                .collect();
+        assert!(
+            plan.iter()
+                .all(|step| step.starts_with("SEARCH") && step.contains("IX_BaseItems_Path")),
+            "{plan:?}"
+        );
+    }
+
+    /// With no directories (the identity), nothing is read and the repair
+    /// stays due.
+    #[tokio::test]
+    async fn the_identity_rewrites_nothing_and_leaves_the_repair_due() {
+        let db = test_db().await;
+        let genre = seed(&db, BaseItemKind::Genre, "/pd/metadata/Genre/Rock").await;
+        assert_eq!(
+            reverse_stored_virtual_paths(&db, &VirtualPathExpander::identity())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            reverse_stored_virtual_paths(&db, &paths()).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            item_path(&db, genre).await.as_deref(),
+            Some("%MetadataPath%/Genre/Rock")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7493,6 +10681,11 @@ mod program_data_tests {
         /// A child of this one: the deb's old `/var/lib/ferrofin/data` moved to
         /// `/var/lib/ferrofin`.
         Child,
+        /// `--data-dir dB`, stored relative before every directory was made
+        /// absolute (gl-1668).
+        Relative,
+        /// `--data-dir ./data`, the README's quick start, stored the same way.
+        RelativeDot,
     }
 
     /// One row under `old` in each path column besides the item and image
@@ -7570,6 +10763,8 @@ mod program_data_tests {
                 .to_string_lossy()
                 .into_owned(),
             Previous::Child => program_data.join("data").to_string_lossy().into_owned(),
+            Previous::Relative => "dB".to_owned(),
+            Previous::RelativeDot => "./data".to_owned(),
         };
         let mode = derivation(&program_data);
         let root = program_data.join("root");
@@ -7656,6 +10851,8 @@ mod program_data_tests {
     #[case::elsewhere(Previous::Elsewhere)]
     #[case::into_a_subdirectory(Previous::Parent)]
     #[case::out_of_a_subdirectory(Previous::Child)]
+    #[case::relative(Previous::Relative)]
+    #[case::relative_dot(Previous::RelativeDot)]
     #[tokio::test]
     async fn rewrites_each_moved_path_once_where_its_file_is(#[case] previous: Previous) {
         let moved = moved(previous).await;
@@ -7726,6 +10923,7 @@ mod program_data_tests {
         ];
         expected.sort();
         assert_eq!(image_paths(&moved.db).await, expected);
+        assert_eq!(moved.rebase().await, None, "a second start writes nothing");
     }
 
     #[tokio::test]
@@ -7902,6 +11100,39 @@ mod program_data_tests {
         assert_eq!(item_path(&moved.db, moved.aggregate).await, "/srv/library");
     }
 
+    /// A data directory of `""` stored `root/default/…`: its previous
+    /// directory is empty, which would put every stored path under it.
+    #[tokio::test]
+    async fn an_empty_previous_directory_is_no_evidence_of_a_move() {
+        let moved = moved(Previous::Elsewhere).await;
+        for (id, path) in [
+            (moved.aggregate, "root"),
+            (moved.user_root, "root/default"),
+            (moved.library, "root/default/Movies"),
+        ] {
+            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .bind(path)
+                .execute(moved.db.writer())
+                .await
+                .unwrap();
+        }
+
+        let previous = previous_program_data_dirs(
+            &moved.db,
+            &derivation(&moved.program_data),
+            &dirs(&moved.program_data),
+        )
+        .await
+        .unwrap();
+        assert!(previous.is_empty(), "{previous:?}");
+        assert_eq!(moved.rebase().await, None);
+        assert_eq!(
+            item_path(&moved.db, moved.library).await,
+            "root/default/Movies"
+        );
+    }
+
     #[tokio::test]
     async fn a_library_row_whose_id_is_not_its_name_s_is_no_evidence_of_a_move() {
         let moved = moved(Previous::Elsewhere).await;
@@ -7964,5 +11195,126 @@ mod program_data_tests {
         let mut expected = vec![missing, format!("{pd}/config/users/gilesw/profile.png")];
         expected.sort();
         assert_eq!(paths, expected);
+    }
+}
+
+#[cfg(test)]
+mod playlist_container_tests {
+    use std::sync::Arc;
+
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::system::ServerApplicationPaths;
+
+    use super::*;
+    use crate::test_support::{
+        item_repository_over, library_manager_over, seed_named_item, seed_video_item,
+        set_item_path, test_db,
+    };
+
+    const KEY: &str = "playlist_containers_expanded_v1";
+
+    async fn media_type(db: &Database, id: Uuid) -> Option<String> {
+        sqlx::query_scalar(r#"SELECT "MediaType" FROM "BaseItems" WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    }
+
+    /// A write goes ahead only over the entries its plan read: an entry the
+    /// previous version added in between leaves the playlist as it was. A
+    /// playlist with no folder yet holds the marker back until it has one,
+    /// and a playlist the scan found in a library is never changed. An empty
+    /// playlist takes `CreatePlaylist`'s default, `Audio`.
+    #[tokio::test]
+    async fn a_playlist_changed_meanwhile_or_with_no_folder_waits_for_the_next_boot() {
+        let db = test_db().await;
+        let root = tempfile::tempdir().unwrap();
+        let paths: Arc<dyn ServerApplicationPaths> =
+            Arc::new(crate::app_paths::FerrofinServerApplicationPaths::new(
+                root.path(),
+                root.path().join("log"),
+                root.path().join("config"),
+                root.path().join("cache"),
+                root.path().join("web"),
+            ));
+        let manager = crate::FerrofinPlaylistManager::new(
+            db.clone(),
+            library_manager_over(db.clone()),
+            item_repository_over(db.clone()),
+            Arc::clone(&paths),
+        );
+        let (made, scanned, unfiled, movie) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        for (id, name) in [(made, "Made"), (scanned, "Scanned"), (unfiled, "Unfiled")] {
+            seed_named_item(&db, id, BaseItemKind::Playlist, name).await;
+        }
+        let in_playlists = |name: &str| format!("{}/playlists/{name}", paths.data_path());
+        assert!(manager.in_playlists_folder(&in_playlists("Made")));
+        assert!(!manager.in_playlists_folder(&format!("{}/playlists", paths.data_path())));
+        assert!(!manager.in_playlists_folder(&format!("{}/playlists2/Made", paths.data_path())));
+        set_item_path(&db, made, &in_playlists("Made")).await;
+        let library = root.path().join("media/Scanned").display().to_string();
+        set_item_path(&db, scanned, &library).await;
+        seed_video_item(&db, movie, BaseItemKind::Movie).await;
+
+        let plan = manager
+            .saved_container_plan(made, Uuid::nil())
+            .await
+            .unwrap()
+            .expect("a media type is owed");
+        assert!(plan.stamps() && !plan.expands());
+        sqlx::query(
+            r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
+               VALUES (?1, 0, ?2, 0)"#,
+        )
+        .bind(guid_to_db(made))
+        .bind(guid_to_db(movie))
+        .execute(db.writer())
+        .await
+        .unwrap();
+        assert!(!manager.apply_saved_container_plan(&plan).await.unwrap());
+        // A save stores `Unknown` for no media type, as `BaseItemMapper` does.
+        assert_eq!(media_type(&db, made).await.as_deref(), Some("Unknown"));
+
+        let ran = expand_saved_playlist_containers(&db, &manager)
+            .await
+            .unwrap();
+        assert_eq!(
+            ran,
+            ExpandedPlaylists {
+                expanded: 0,
+                stamped: 1,
+                pending: 1
+            }
+        );
+        assert_eq!(media_type(&db, made).await.as_deref(), Some("Video"));
+        assert_eq!(media_type(&db, scanned).await.as_deref(), Some("Unknown"));
+        assert!(db.meta_get(KEY).await.unwrap().is_none());
+
+        set_item_path(&db, unfiled, &in_playlists("Unfiled")).await;
+        let ran = expand_saved_playlist_containers(&db, &manager)
+            .await
+            .unwrap();
+        assert_eq!(
+            ran,
+            ExpandedPlaylists {
+                expanded: 0,
+                stamped: 1,
+                pending: 0
+            }
+        );
+        assert_eq!(media_type(&db, unfiled).await.as_deref(), Some("Audio"));
+        assert!(db.meta_get(KEY).await.unwrap().is_some());
+        assert_eq!(
+            expand_saved_playlist_containers(&db, &manager)
+                .await
+                .unwrap(),
+            ExpandedPlaylists::default()
+        );
     }
 }

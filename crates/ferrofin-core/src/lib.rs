@@ -10,7 +10,7 @@
 //! Sibling managers (MediaEncoder, ImageProcessor, ProviderManager, …) are taken
 //! as `Arc<dyn Trait>` and injected at the composition root (`ferrofin-server`,
 //! Wave 8) — this crate depends only on `ferrofin-traits` for them, not on the
-//! impl crates. Peripheral + deferred-subsystem managers are minimal/stub.
+//! impl crates.
 //!
 //! ## Unit 1 — item repository + query translation (First-Light core)
 //!
@@ -63,8 +63,7 @@
 //!   ([`ferrofin_traits::library::LibraryManager`]);
 //! - [`media_source_manager`] — [`FerrofinMediaSourceManager`]
 //!   ([`ferrofin_traits::library::MediaSourceManager`]), holding in-memory
-//!   live-stream state and injecting `Arc<dyn MediaEncoder>` / `Arc<dyn
-//!   ProviderManager>` for probing;
+//!   live-stream state and injecting `Arc<dyn MediaEncoder>` for probing;
 //! - [`user_view_manager`] — [`FerrofinUserViewManager`]
 //!   ([`ferrofin_traits::library::UserViewManager`]), with
 //!   [`user_view_repository`] holding the boot-time consolidation of
@@ -97,10 +96,8 @@
 //!   reuses the [`kinds`] helpers to branch on an item's kind (the C#
 //!   subclass type-tests). LiveTV channel/programme enrichment runs through the
 //!   late-bound Live TV manager, and `CanDelete` is upstream's `CanDelete(user)`
-//!   in full (`item_deletion::can_delete`). The active-recording rewrite
-//!   (`DtoService.cs:443-466`) is an open work item: the files being written
-//!   are known (`LiveTvManager::active_recording_paths`), the rewrite is not
-//!   applied yet.
+//!   in full (`item_deletion::can_delete`). A video a DVR capture is still
+//!   writing is rewritten as a recording in progress (`DtoService.cs:443-456`).
 //!
 //! ## Unit 7 — session manager + WebSocket wiring
 //!
@@ -110,7 +107,8 @@
 //!   in-memory `SessionInfo` table (the C# `_activeConnections`), reports
 //!   playback through the injected [`UserDataManager`](ferrofin_traits::library::UserDataManager),
 //!   and broadcasts server → client messages as pre-serialized JSON to each
-//!   session's attached WebSocket connections. Sibling managers (user/device/
+//!   session's sink on the `SessionMessageBus`, which `ferrofin-api`'s
+//!   `/socket` handler registers. Sibling managers (user/device/
 //!   user-data/library/DTO) plus the [`EventManager`](ferrofin_traits::events::EventManager)
 //!   are injected. It also runs the idle-playback and inactive-session checks
 //!   (`StartCheckTimers`) and counts live-stream consumers per session.
@@ -123,39 +121,40 @@
 //!   ([`ferrofin_traits::events::ClientEventLogger`]), persisting client-uploaded
 //!   diagnostic documents under the injected paths' log directory with a
 //!   traversal-safe file name.
-//! - [`session_websocket_listener`] — [`FerrofinSessionWebSocketListener`]
-//!   ([`ferrofin_traits::net::WebSocketListener`]) resolving+attaching a
-//!   connection to its session on connect, and [`FerrofinWebSocketManager`]
-//!   ([`ferrofin_traits::net::WebSocketManager`]) validating the upgrade request.
-//!   The actual HTTP → WS upgrade and per-connection receive loop belong to the
-//!   HTTP layer (Wave 7); the injected `WebSocketConnection` does the I/O.
 //!
 //! The session-id derivation reuses [`ferrofin_common::extensions::get_md5`] (the
 //! C# `key.GetMD5().ToString("N")`), not a re-implemented hash.
 //!
-//! ## Unit 9 — deferred-subsystem stubs + scheduled-task registry
+//! ## Unit 9 — channels, SyncPlay, plugins, lyrics, subtitles + scheduled tasks
 //!
-//! The deferred subsystems and the scheduler-less task registry:
 //! - [`channel_manager`] — [`FerrofinChannelManager`]
-//!   ([`ferrofin_traits::stubs::ChannelManager`]), empty channel results;
+//!   ([`ferrofin_traits::stubs::ChannelManager`]): no channel backend can be
+//!   registered, so every channel query is empty (TODO(parity, gl-298): open
+//!   work item: give channels an extension seam);
 //! - [`sync_play_manager`] — [`FerrofinSyncPlayManager`]
-//!   ([`ferrofin_traits::stubs::SyncPlayManager`]), a no-op group coordinator;
+//!   ([`ferrofin_traits::stubs::SyncPlayManager`]), the group registry and the
+//!   per-group playback state machine;
 //! - [`plugin_manager`] — [`FerrofinPluginManager`]
-//!   ([`ferrofin_traits::plugins::PluginManager`]), the Tier-1 registry-backed
-//!   manager over compiled-in plugins (empty until the composition root registers
-//!   any);
+//!   ([`ferrofin_traits::plugins::PluginManager`]), the registry of the
+//!   compiled-in (Tier 1a) and WASM (Tier 1b) plugins, and the WASM installer;
 //! - [`lyric_manager`] — [`FerrofinLyricManager`]
-//!   ([`ferrofin_traits::stubs::LyricManager`]), empty lyrics;
+//!   ([`ferrofin_traits::stubs::LyricManager`]), local `.lrc`/`.elrc`/`.txt`
+//!   lyrics plus remote search and download through the registered providers;
 //! - [`subtitle_manager`] — [`FerrofinSubtitleManager`]
-//!   ([`ferrofin_traits::subtitles::SubtitleManager`]), the portable
-//!   stored-external-subtitle slice (delete a stream + its sidecar); the
-//!   provider fan-out (search/download/upload) is a documented deferral;
-//! - [`scheduled_tasks`] — [`FerrofinTaskManager`] + the local [`ScheduledTask`]
-//!   trait: the task registry over the `ferrofin-model` task DTOs, plus the
-//!   trigger scheduler ([`start_scheduler`](FerrofinTaskManager::start_scheduler)
+//!   ([`ferrofin_traits::subtitles::SubtitleManager`]), search, download and
+//!   upload of external subtitles over the registered providers, and delete;
+//! - [`scheduled_tasks`] — [`FerrofinTaskManager`] + the [`ScheduledTask`]
+//!   trait (defined in `ferrofin-traits`, re-exported here): the task
+//!   registry over the `ferrofin-model` task DTOs, plus the trigger scheduler
+//!   ([`start_scheduler`](FerrofinTaskManager::start_scheduler)
 //!   fires daily/weekly/interval/startup triggers), live progress reporting,
-//!   abortable queued runs, and on-disk trigger-override persistence.
-//!   `FullSystemBackup`/`BackupService` is deferred entirely.
+//!   cooperative stops (a run's token, `Cancelling` until it returns), and
+//!   on-disk trigger-override persistence.
+//!
+//! Backup and restore ([`ferrofin_traits::backup::BackupService`]) live in
+//! [`backup`]: [`backup::FerrofinBackupService`] behind the `/Backup*` routes,
+//! and [`backup::apply_pending_restore`], which the composition root runs at
+//! boot.
 
 pub mod access_schedule_repository;
 pub mod activity_manager;
@@ -168,8 +167,9 @@ mod audio_tags;
 pub mod auth_cache;
 pub mod auth_providers;
 pub mod authorization_context;
+pub mod backup;
 pub mod by_name_store;
-pub mod cached_media_segment_provider;
+pub use ferrofin_providers::cached_media_segment_provider;
 pub mod channel_manager;
 pub mod chapter_image_extractor;
 pub mod chapter_manager;
@@ -177,6 +177,7 @@ pub mod chapter_repository;
 pub mod client_event_logger;
 pub mod collection_manager;
 mod collections_library;
+pub mod config_export;
 pub mod config_import;
 pub mod configuration_manager;
 pub mod db_error;
@@ -228,6 +229,7 @@ pub mod media_stream_repository;
 mod media_stream_selector;
 pub mod mount_table;
 pub mod music_manager;
+pub mod named_configuration_files;
 pub mod next_up_service;
 pub mod notify_watcher;
 pub mod password_reset;
@@ -235,6 +237,8 @@ pub mod path_manager;
 pub mod people_repository;
 pub mod playback_activity;
 pub mod playback_metrics;
+mod playback_sessions_repository;
+pub mod plugin_config_adoption;
 pub mod plugin_manager;
 pub mod plugin_offered_item_repository;
 mod query_restrictions;
@@ -249,7 +253,6 @@ pub mod search_manager;
 pub mod server_discovery;
 pub mod session_bus;
 pub mod session_manager;
-pub mod session_websocket_listener;
 mod shortcut;
 pub mod similar_items_manager;
 mod similar_items_repository;
@@ -304,7 +307,8 @@ pub use file_system::FerrofinFileSystem;
 pub use item_count_service::FerrofinItemCountService;
 pub use item_persistence_service::FerrofinItemPersistenceService;
 pub use item_repository::{
-    ActiveRecordingSlot, ActiveRecordingSource, FerrofinItemRepository, VisibilitySlot,
+    ActiveRecordingSlot, ActiveRecordingSource, FerrofinItemRepository, UserViewMaterialisation,
+    UserViewsSlot, VisibilitySlot,
 };
 pub use item_type_lookup::ItemTypeLookup;
 pub use keyframe_repository::FerrofinKeyframeRepository;
@@ -339,7 +343,6 @@ pub use search_manager::FerrofinSearchManager;
 pub use server_discovery::{ServerDiscovery, ServerDiscoveryError};
 pub use session_bus::FerrofinSessionMessageBus;
 pub use session_manager::FerrofinSessionManager;
-pub use session_websocket_listener::{FerrofinSessionWebSocketListener, FerrofinWebSocketManager};
 pub use similar_items_manager::FerrofinSimilarItemsManager;
 pub use subtitle_manager::FerrofinSubtitleManager;
 pub use sync_play_manager::FerrofinSyncPlayManager;

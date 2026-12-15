@@ -55,8 +55,6 @@ impl FakeDirectoryService {
             name: name.to_owned(),
             extension,
             length,
-            last_write_time_utc: None,
-            creation_time_utc: None,
             is_directory,
         };
         self.dirs.entry(dir.to_owned()).or_default().push(meta);
@@ -395,6 +393,31 @@ fn season_zero_uses_specials_marker() {
     );
 }
 
+/// A negative season number is padded as C#'s `ToString("00")` pads it, sign
+/// in front (`LocalImageProvider.cs:422`), the name the image saver writes.
+#[test]
+fn a_negative_season_finds_its_sign_padded_marker() {
+    let season = ImageItem {
+        kind: ImageItemKind::Season,
+        name: "Season -1".to_owned(),
+        path: None,
+        containing_folder_path: None,
+        file_name_without_extension: None,
+        is_in_mixed_folder: false,
+        index_number: Some(-1),
+        series_folder_path: Some("/media/series".to_owned()),
+        physical_locations: Vec::new(),
+    };
+    let mut fs = FakeDirectoryService::new();
+    fs.file("/media/series", "season-01-poster.png");
+    let images = LocalImageProvider::get_images(&season, &fs);
+    assert!(
+        images
+            .iter()
+            .any(|i| i.file_info.name == "season-01-poster.png")
+    );
+}
+
 /// A season in its own folder, as the scan sees it: its folder is
 /// `/media/series/Season 1`, its series' folder `/media/series`.
 fn folder_season(series_folder: Option<&str>) -> ImageItem {
@@ -711,6 +734,52 @@ fn fs_directory_service_memoizes_missing_directories() {
     std::fs::remove_dir_all(&base).ok();
 }
 
+// `get_file` (`IDirectoryService.GetFile`) answers from the folder's listing:
+// the file's own entry, never a directory's, and nothing for a missing path or
+// one with no folder.
+#[test]
+fn get_file_finds_a_file_in_its_folder_listing() {
+    let mut fs = FakeDirectoryService::new();
+    fs.file("/media/movie", "poster.jpg")
+        .dir("/media/movie", "extrafanart");
+
+    let found = fs.get_file("/media/movie/poster.jpg").expect("the file");
+    assert_eq!(found.full_name, "/media/movie/poster.jpg");
+    assert_eq!(
+        fs.get_file("/media/movie//poster.jpg").map(|f| f.full_name),
+        Some("/media/movie/poster.jpg".to_owned()),
+        "a doubled separator still names the file"
+    );
+    assert_eq!(fs.get_file("/media/movie/extrafanart"), None);
+    assert_eq!(fs.get_file("/media/movie/fanart.jpg"), None);
+    assert_eq!(fs.get_file("/"), None);
+}
+
+// `FsDirectoryService` answers `get_file` with a stat, as upstream's
+// `GetFileSystemEntry` does: a file listed after its folder still resolves, and
+// a directory or a missing path does not.
+#[test]
+fn fs_directory_service_get_file_stats_the_path() {
+    let base = std::env::temp_dir().join(format!("ferrofin-dsf-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(base.join("extrafanart")).expect("create temp dir");
+    let folder = base.to_string_lossy().into_owned();
+    let service = FsDirectoryService::new();
+    assert_eq!(service.file_system_entries(&folder).len(), 1);
+
+    let poster = base.join("poster.jpg");
+    std::fs::write(&poster, b"xy").expect("write poster");
+    let poster = poster.to_string_lossy().into_owned();
+    let found = service.get_file(&poster).expect("the file");
+    assert_eq!(found.full_name, poster);
+    assert_eq!(found.name, "poster.jpg");
+    assert_eq!(found.length, 2);
+    assert!(!found.is_directory);
+    assert_eq!(service.get_file(&format!("{folder}/extrafanart")), None);
+    assert_eq!(service.get_file(&format!("{folder}/fanart.jpg")), None);
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
 /// A stored or found image row of `image_type` at `path`, dated `seconds`
 /// past the epoch, with no dimensions.
 fn image_row(path: &str, image_type: ImageType, seconds: i64) -> ItemImageInfo {
@@ -853,5 +922,54 @@ fn found_images_become_rows_dated_by_their_files() {
             height: 0,
             blur_hash: None,
         }]
+    );
+}
+
+/// `ImageSaver.GetStandardSavePath`'s names for a save that is not local, by
+/// item kind, short or as stored: the per-type table, then the type's name
+/// lower-cased, and an unnamed type's number (`Enum.ToString`).
+#[rstest::rstest]
+#[case("Movie", ImageType::Primary, "poster")]
+#[case(
+    "MediaBrowser.Controller.Entities.Audio.MusicAlbum",
+    ImageType::Primary,
+    "folder"
+)]
+#[case("PhotoAlbum", ImageType::Primary, "folder")]
+#[case("MusicArtist", ImageType::Primary, "folder")]
+#[case("Series", ImageType::Art, "clearart")]
+#[case("Series", ImageType::BoxRear, "back")]
+#[case("Series", ImageType::Thumb, "landscape")]
+#[case("MusicAlbum", ImageType::Disc, "cdart")]
+#[case("Movie", ImageType::Disc, "disc")]
+#[case("Movie", ImageType::Backdrop, "backdrop")]
+#[case("Movie", ImageType::Banner, "banner")]
+#[case("Movie", ImageType::Logo, "logo")]
+#[case("Movie", ImageType::Box, "box")]
+#[case("Movie", ImageType::Menu, "menu")]
+#[case("Movie", ImageType::Screenshot, "screenshot")]
+#[case("Person", ImageType::Profile, "profile")]
+#[case("Movie", ImageType::Unrecognized(42), "42")]
+fn internal_images_are_named_as_upstream_saves_them(
+    #[case] kind: &str,
+    #[case] image_type: ImageType,
+    #[case] stem: &str,
+) {
+    assert_eq!(internal_image_stem(kind, image_type), stem);
+}
+
+/// An item's own folders: Jellyfin's `{xx}/{idN}` first, then the `{ID}`
+/// and `{id}` folders earlier builds saved art in.
+#[test]
+fn an_items_own_folders_put_jellyfins_layout_first() {
+    let id = uuid::Uuid::parse_str("0c6efd17-cf3f-915e-4920-09bd22e572ed").unwrap();
+    let root = std::path::Path::new("/meta/library");
+    assert_eq!(
+        internal_metadata_dirs(root, id),
+        [
+            root.join("0c/0c6efd17cf3f915e492009bd22e572ed"),
+            root.join("0C6EFD17-CF3F-915E-4920-09BD22E572ED"),
+            root.join("0c6efd17-cf3f-915e-4920-09bd22e572ed"),
+        ]
     );
 }

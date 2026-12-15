@@ -9,7 +9,7 @@
 //! [`fetch_movie`] / [`fetch_episode`] / … so tests read fixtures directly and
 //! the un-mockable filesystem access does not enter the parity numbers. The one
 //! filesystem dependency the parsers have (local-artwork resolution) is behind
-//! the [`base_parser::DirectoryService`] trait.
+//! the shared [`crate::DirectoryService`] trait.
 
 pub mod base_parser;
 pub mod config;
@@ -22,7 +22,8 @@ pub mod xml_reader;
 
 use crate::container_types::MetadataResult;
 
-use base_parser::{BaseNfoParser, DirectoryService, ExternalIdSource, FetchError, FetchResult};
+use crate::local_images::DirectoryService;
+use base_parser::{BaseNfoParser, ExternalIdSource, FetchError, FetchResult};
 use config::NfoConfiguration;
 use item::{NfoBaseItem, NfoItemKind};
 use parsers::{
@@ -46,7 +47,8 @@ fn check_fetch(metadata_file: &str) -> FetchResult {
 /// `xml` is its contents.
 ///
 /// # Errors
-/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty.
+/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty, and
+/// the parse's error otherwise ([`BaseNfoParser::fetch`]).
 pub fn fetch_movie(
     result: &mut MetadataResult<NfoBaseItem>,
     metadata_file: &str,
@@ -67,7 +69,8 @@ pub fn fetch_movie(
 /// so this is the same read with no custom element switch.
 ///
 /// # Errors
-/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty.
+/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty, and
+/// the parse's error otherwise ([`BaseNfoParser::fetch`]).
 pub fn fetch_music(
     result: &mut MetadataResult<NfoBaseItem>,
     metadata_file: &str,
@@ -84,7 +87,8 @@ pub fn fetch_music(
 /// Parses a series NFO document into `result` (`SeriesNfoParser.Fetch`).
 ///
 /// # Errors
-/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty.
+/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty, and
+/// the parse's error otherwise ([`BaseNfoParser::fetch`]).
 pub fn fetch_series(
     result: &mut MetadataResult<NfoBaseItem>,
     metadata_file: &str,
@@ -101,7 +105,8 @@ pub fn fetch_series(
 /// Parses a season NFO document into `result` (`SeasonNfoParser.Fetch`).
 ///
 /// # Errors
-/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty.
+/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty, and
+/// the parse's error otherwise ([`BaseNfoParser::fetch`]).
 pub fn fetch_season(
     result: &mut MetadataResult<NfoBaseItem>,
     metadata_file: &str,
@@ -118,7 +123,8 @@ pub fn fetch_season(
 /// Parses a series `<namedseason>` NFO into a season (`SeriesNfoSeasonParser.Fetch`).
 ///
 /// # Errors
-/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty.
+/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty, and
+/// the parse's error otherwise ([`BaseNfoParser::fetch`]).
 pub fn fetch_series_season(
     result: &mut MetadataResult<NfoBaseItem>,
     metadata_file: &str,
@@ -137,7 +143,9 @@ pub fn fetch_series_season(
 /// Uses the episode-specific multi-block merge rather than the base fetch.
 ///
 /// # Errors
-/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty.
+/// Returns [`FetchError::EmptyMetadataFile`] if `metadata_file` is empty, and
+/// [`FetchError::InvalidValue`] for a value whose exception no parser catches
+/// (an empty `<watched/>`, an integer out of range).
 pub fn fetch_episode(
     result: &mut MetadataResult<NfoBaseItem>,
     metadata_file: &str,
@@ -148,8 +156,7 @@ pub fn fetch_episode(
 ) -> FetchResult {
     check_fetch(metadata_file)?;
     let base = BaseNfoParser::new(config, external_ids, directory_service);
-    EpisodeNfoParser.fetch(&base, result, xml);
-    Ok(())
+    EpisodeNfoParser.fetch(&base, result, xml)
 }
 
 /// Creates an empty [`MetadataResult`] wrapping a fresh item of `kind`.

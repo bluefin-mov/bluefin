@@ -40,6 +40,7 @@
 //! | # | Scenario | Expect |
 //! |---|---|---|
 //! | 1 | first scan | all created; every ticked provider called, in order |
+//! | 1b | the next rescan | only the two root folders' images, which validation draws at its opening |
 //! | 2 | rescan, nothing changed | 0 probes, 0 provider requests, 0 writes, all unchanged |
 //! | 3 | touch one file's mtime, rescan | exactly that item: probe + providers + save |
 //! | 4 | NFO newer than DateLastSaved + 1 min | that item's local metadata re-read only |
@@ -255,13 +256,19 @@ fn subtitle_answer(target: &str, addr: std::net::SocketAddr) -> Option<String> {
         "/opensubtitles/download" => {
             json!({"link":format!("http://{addr}/subtitle-file"),"remaining":19}).to_string()
         }
+        "/opensubtitles/infos/languages" => json!({"data":[
+            {"language_code":"en"},{"language_code":"fr"},{"language_code":"es"}
+        ]})
+        .to_string(),
         "/opensubtitles/subtitles" => {
             assert!(target.contains("moviehash="));
             assert!(target.contains("moviehash_match=only"));
             // A nonmatching candidate first must never win perfect-match mode.
-            json!({"data":[
-                {"attributes":{"moviehash_match":false,"files":[{"file_id":99}]}},
-                {"attributes":{"moviehash_match":true,"files":[{"file_id":42}]}}
+            json!({"total_pages":1,"page":1,"data":[
+                {"attributes":{"moviehash_match":false,"feature_details":{"feature_type":"Movie"},
+                               "files":[{"file_id":99}]}},
+                {"attributes":{"moviehash_match":true,"feature_details":{"feature_type":"Movie"},
+                               "files":[{"file_id":42}]}}
             ]})
             .to_string()
         }
@@ -355,7 +362,7 @@ fn movie_answer(id: &str) -> Option<String> {
     Some(format!(
         r#"{{"id": {id}, "title": "{title}", "overview": "About {title}.", "vote_average": 8.0,
                 "release_date": "1999-03-30", {poster} "videos": {}, "credits": {{"cast": {cast}, "crew": []}},
-                "release_dates": {{"results": []}}}}"#,
+                "releases": {{"countries": []}}}}"#,
         trailer(title)
     ))
 }
@@ -401,7 +408,7 @@ fn answer(target: &str) -> Option<String> {
         let episode = |n: u32| {
             format!(
                 r#"{{"id": {n}, "episode_number": {n}, "season_number": 1, "name": "{title} episode {n}",
-                    "overview": "Episode {n} of {title}.", "air_date": "2010-01-0{n}", "vote_average": 7.5, "credits": {{"cast":[],"crew":[]}}, "external_ids": {{"imdb_id":"tt900{n}","tvdb_id":900{n}}}, "videos": {{"results":[]}}}}"#
+                    "overview": "Episode {n} of {title}.", "air_date": "2010-01-0{n}", "vote_average": 7.5, "credits": {{"cast":[],"crew":[]}}, "external_ids": {{"imdb_id":"tt900{n}","tvdb_id":300{n}}}, "videos": {{"results":[]}}}}"#
             )
         };
         let external_ids = if *title == "Harbor" {
@@ -465,13 +472,6 @@ fn tvdb(rest: &str) -> Option<String> {
             r#"{{"data":{{"id":{HARBOR_TVDB},"name":"Harbor","overview":"TVDB's Harbor.",
                 "characters":[{{"personName":"Tess Tvdb","peopleType":"Actor","name":"Keeper"}}]}}}}"#
         ));
-    }
-    if rest == format!("series/{HARBOR_TVDB}/episodes/official") {
-        return Some(
-            r#"{"data":{"episodes":[{"id":3001,"seasonNumber":1,"number":1},
-                {"id":3002,"seasonNumber":1,"number":2}]}}"#
-                .to_owned(),
-        );
     }
     let n = rest
         .strip_prefix("episodes/300")?
@@ -614,9 +614,7 @@ esac
 
 /// The lines of a stub's call log (none before its first call).
 fn lines(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|s| s.lines().map(str::to_owned).collect())
-        .unwrap_or_default()
+    std::fs::read_to_string(path).map_or_default(|s| s.lines().map(str::to_owned).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -890,7 +888,7 @@ impl Writes {
 
     /// How an item is named in the write log: its path under the media root
     /// (`live/Lantern/Season 01`), which tells two "Season 1" rows apart, or
-    /// `Type:Name` for an item outside it (a person, a genre, a year).
+    /// `Type:Name` for an item outside it (a person, a genre).
     fn key(&self, path: Option<&str>, name: Option<&str>, kind: Option<&str>) -> String {
         let root = format!("{}/", self.media.display());
         match path.and_then(|p| p.strip_prefix(&root)) {
@@ -930,12 +928,13 @@ impl Writes {
     }
 
     /// Moves the `BaseItems` row named `name`'s `DateLastSaved` ten minutes
-    /// into the past (in the server's own `datetime_to_db` format).
+    /// into the past, to a whole second, written as the server's own
+    /// `datetime_to_db` writes one (no fraction).
     async fn backdate_last_saved(&self, name: &str) {
         self.assert_quiet("before the backdate").await;
         let done = sqlx::query(
             r#"UPDATE "BaseItems"
-               SET "DateLastSaved" = strftime('%Y-%m-%d %H:%M:%S', 'now', '-10 minutes') || '.0000000'
+               SET "DateLastSaved" = strftime('%Y-%m-%d %H:%M:%S', 'now', '-10 minutes')
                WHERE "Name" = ?1"#,
         )
         .bind(name)
@@ -1306,12 +1305,14 @@ impl Harness {
         Scrape::parse(&response.text().await.expect("metrics text"))
     }
 
-    /// The settle window, MusicBrainz's pace, and the libraries: movies, a
-    /// series, a watched series and music, each with only the remote
-    /// fetchers the stand-in answers for ticked — TMDb's image fetcher for
-    /// movies, every other image fetcher off. The series library runs
-    /// TheTVDB after TheMovieDb for series and episodes, so the first scan
-    /// shows every provider answering, one after the other.
+    /// The settle window, MusicBrainz's pace, no task started by the time of
+    /// day (Intro Skipper's midnight run analysed every season inside a row
+    /// when a run crossed it, gl-1649) nor by Intro Skipper's own timer, and
+    /// the libraries: movies, a series, a watched series and music, each with
+    /// only the remote fetchers the stand-in answers for ticked — TMDb's
+    /// image fetcher for movies, every other image fetcher off. The series
+    /// library runs TheTVDB after TheMovieDb for series and episodes, so the
+    /// first scan shows every provider answering, one after the other.
     async fn configure(&mut self) {
         let mut config = self.get("/System/Configuration").await;
         config["LibraryMonitorDelay"] = json!(SETTLE_SECONDS);
@@ -1322,6 +1323,15 @@ impl Harness {
         self.post(
             &format!("/Plugins/{musicbrainz}/Configuration"),
             Some(&json!({"RateLimit": MUSICBRAINZ_RATE_LIMIT})),
+        )
+        .await;
+        boot::drop_wall_clock_triggers(&self.client, &self.base, &self.auth()).await;
+        // Intro Skipper's automatic analysis starts one to two minutes after
+        // the last video change, so a slow run could see it inside a row too.
+        let intro_skipper = "c83d86bba1e04c35a113e2101cf4ee6b";
+        self.post(
+            &format!("/Plugins/{intro_skipper}/Configuration"),
+            Some(&json!({"AutoDetectIntros": false})),
         )
         .await;
 
@@ -1879,8 +1889,10 @@ async fn rows(h: &Harness) {
     // Every provider the Shows library ticks runs, one after the other
     // (`ExecuteRemoteProviders`): TheTVDB after TheMovieDb, for Harbor and
     // each of its episodes. It resolves Harbor by the TVDB id TMDB's answer
-    // carried, never by a search (`MergeNewData`); the Live library, TMDB
-    // only, never reaches it.
+    // carried, and each episode by the Tvdb id TMDB's episode answer carried
+    // (`MergeNewData`; plugin `v24` takes the lookup's own id first, the
+    // series' listing only without one), never by a search; the Live
+    // library, TMDB only, never reaches it.
     let the_tvdb = of(&first.requests, "tvdb");
     assert!(
         the_tvdb
@@ -1897,6 +1909,10 @@ async fn rows(h: &Harness) {
     assert!(
         the_tvdb.iter().all(|r| !r.contains("/tvdb/search")),
         "row 1: TVDB looked Harbor up by the id TMDB found {the_tvdb:?}"
+    );
+    assert!(
+        the_tvdb.iter().all(|r| !r.contains("/episodes/official")),
+        "row 1: TVDB fetched each episode by the id TMDB found {the_tvdb:?}"
     );
     // Alpha's artwork and its cast member: the person refreshed from TMDb,
     // and both images downloaded.
@@ -1998,6 +2014,21 @@ async fn rows(h: &Harness) {
             .written_items()
             .contains(&"Person:Ada Actor".to_owned()),
         "row 1: {first:?}"
+    );
+
+    // ---- 1b: the next validation draws the two root folders' images ----
+    // Library validation refreshes them at its opening, as upstream's
+    // `ValidateTopLibraryFolders` does: the first found no art to copy yet.
+    let roots = h.rescan("1b").await;
+    assert_eq!(
+        roots.written_items(),
+        ["AggregateFolder:root", "UserRootFolder:Media Folders"],
+        "row 1b: {roots:?}"
+    );
+    assert_eq!(
+        roots.item_tables(),
+        BTreeMap::from([("BaseItemImageInfos", 2), ("BaseItems", 2)]),
+        "row 1b: {roots:?}"
     );
 
     // ---- 2: an unchanged rescan does nothing ----
@@ -2718,11 +2749,11 @@ async fn subtitles_are_downloaded_during_scan(h: &Harness) {
     let subtitles = of(&first.requests, "opensubtitles");
     assert_eq!(
         subtitles.len(),
-        4,
-        "search + login + quota + download: {:?}",
+        5,
+        "login + quota + languages + search + download: {:?}",
         first.requests
     );
-    for path in ["/login", "/infos/user", "/download"] {
+    for path in ["/login", "/infos/user", "/infos/languages", "/download"] {
         assert!(
             subtitles
                 .iter()
@@ -2737,15 +2768,25 @@ async fn subtitles_are_downloaded_during_scan(h: &Harness) {
     assert_eq!(std::fs::read(&french).unwrap(), b"existing French subtitle");
     let id = h.id(&movie).await;
     let streams = h.get(&format!("/Items/{id}?Fields=MediaStreams")).await;
-    assert_eq!(
-        streams["MediaStreams"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|s| s["Type"] == "Subtitle")
-            .count(),
-        2
-    );
+    // The download joins the probe's streams as the probe orders them, the
+    // external subtitles first (`AddExternalSubtitlesAsync`'s rescan, gl-1641).
+    let mut subtitles: Vec<_> = streams["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["Type"] == "Subtitle")
+        .map(|s| s["Index"].as_i64().unwrap())
+        .collect();
+    subtitles.sort_unstable();
+    assert_eq!(subtitles, [0, 1], "{streams}");
+    let video: Vec<_> = streams["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["Type"] == "Video")
+        .map(|s| s["Index"].as_i64().unwrap())
+        .collect();
+    assert_eq!(video, [2], "{streams}");
 
     for mode in ["Default", "FullRefresh"] {
         let mark = h.mark().await;
@@ -2771,7 +2812,7 @@ async fn subtitles_are_downloaded_during_scan(h: &Harness) {
     assert_eq!(
         subtitles.len(),
         2,
-        "search + download, on the first download's login: {:?}",
+        "search + download, on the first search's login: {:?}",
         repaired.requests
     );
     assert!(
@@ -2784,11 +2825,11 @@ async fn subtitles_are_downloaded_during_scan(h: &Harness) {
         !subtitles
             .iter()
             .any(|r| r.contains("/opensubtitles/login") || r.contains("/opensubtitles/infos/user")),
-        "the first download's login is reused: {subtitles:?}"
+        "the first search's login is reused: {subtitles:?}"
     );
     assert_eq!(std::fs::read(&english).unwrap(), content);
 
-    options["DisabledSubtitleFetchers"] = json!(["opensubtitles"]);
+    options["DisabledSubtitleFetchers"] = json!(["Open Subtitles"]);
     options["SubtitleDownloadLanguages"] = json!(["spa"]);
     h.change_structure(
         "/Library/VirtualFolders/LibraryOptions",
@@ -3144,7 +3185,7 @@ fn assert_full_pass(seen: &Seen, movies: f64, keys: &[String], row: &str) {
             && written
                 .iter()
                 .all(|w| w == "movies" || w.starts_with("movies/") || w.contains(':')),
-        "row {row}: the three movies, the location (and their people, genres, years) {written:?}"
+        "row {row}: the three movies, the location (and their people, genres) {written:?}"
     );
 }
 

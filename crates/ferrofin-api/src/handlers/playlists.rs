@@ -17,12 +17,12 @@
 //! Every route is behind `[Authorize]`, so it takes the [`RequireAuth`]
 //! extractor (a missing/invalid token is `401`). The `404 Playlist not found`
 //! path is faithful (it flows from
-//! [`PlaylistManager::get_playlist_for_user`](ferrofin_traits::collections::PlaylistManager)).
+//! [`PlaylistManager::get_playlist_access`](ferrofin_traits::collections::PlaylistManager::get_playlist_access)).
 //!
 //! Ownership and shares are persisted and **enforced**: the `Playlists` table
 //! records the owner + open-access flag and `PlaylistShares` the per-user
 //! permissions, and every route resolves the caller's
-//! [`PlaylistAccess`](ferrofin_traits::collections::PlaylistAccess) first. Edit
+//! [`PlaylistAccess`] first. Edit
 //! actions (update, add/remove/move items) need owner or a `CanEdit` share
 //! (`403` otherwise); share management is owner-only; an invisible playlist is
 //! `404` (the C# `GetPlaylistForUser` null). Playlists predating owner tracking
@@ -30,6 +30,7 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::dto::BaseItemDto;
@@ -46,9 +47,12 @@ use uuid::Uuid;
 
 use crate::auth::RequireAuth;
 use crate::error::{ApiError, ProblemStatus};
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::extract::{
+    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    blank_route_values,
+};
 use crate::handlers::items::effective_user_id;
-use crate::handlers::query_parse::parse_csv_uuids;
+use crate::handlers::query_parse::{parse_csv_strings, parse_csv_uuids};
 use crate::state::AppState;
 
 /// Gates an edit action: owner or a `CanEdit` share passes, anything else is the
@@ -105,7 +109,7 @@ async fn create_playlist(
     Query(query): Query<CreatePlaylistQuery>,
     body: Option<JsonBody<CreatePlaylistDto>>,
 ) -> Result<Json<PlaylistCreationResult>, ApiError> {
-    let body = body.map(|JsonBody(b)| b).unwrap_or_default();
+    let body = body.map_or_default(|JsonBody(b)| b);
 
     let query_ids = parse_csv_uuids(query.ids.as_deref())?;
     let item_id_list = if query_ids.is_empty() {
@@ -165,14 +169,8 @@ async fn get_playlist(
         .playlists
         .get_playlist_access(playlist_id, user_id)
         .await?;
-    let items = state
-        .playlists
-        .get_playlist_items(playlist_id, user_id)
-        .await?;
-    let item_ids = items
-        .iter()
-        .filter_map(|i| Uuid::parse_str(&i.id).ok())
-        .collect();
+    // `GetManageableItems().Select(t => t.Item2.Id)`: the ids alone, no row.
+    let item_ids = state.playlists.get_playlist_item_ids(playlist_id).await?;
     Ok(Json(PlaylistDto {
         open_access: access.open_access,
         shares: state.playlists.get_playlist_shares(playlist_id).await?,
@@ -257,9 +255,9 @@ struct GetPlaylistItemsQuery {
 /// `GET /Playlists/{playlistId}/Items` — the playlist's member items, paged.
 ///
 /// Port of `PlaylistsController.GetPlaylistItems`. Each returned DTO carries its
-/// `PlaylistItemId` (the member item id, matching the minimal port's entry-id
-/// approximation). An invisible playlist is `404`; the separate C# `Forbid()`
-/// branch is unreachable here because visible ⇔ permitted-to-read.
+/// `PlaylistItemId`: the member item id, as upstream's
+/// `Item1.ItemId?.ToString("N")`. An invisible playlist is `404`; the separate
+/// C# `Forbid()` branch is unreachable here because visible ⇔ permitted-to-read.
 #[utoipa::path(
     get,
     path = "/Playlists/{playlistId}/Items",
@@ -286,49 +284,53 @@ async fn get_playlist_items(
         state.users.get_user_by_id(calling_user_id).await?
     };
 
-    let mut items = state
+    let mut members = state
         .playlists
         .get_playlist_items(playlist_id, calling_user_id)
         .await?;
     // `GetManageableItems().Where(i => i.Item2.IsVisible(user))`: a member
-    // the caller may not see is out of the page and the count. Divergence
-    // (gl-1092): the standalone check, which also walks the member's
-    // library, where upstream's `IsVisible` reads only its rating and tags,
-    // so a member from a library the caller was not granted is dropped too.
+    // the caller may not see is out of the page and the count, checked on the
+    // rows just read, once per distinct member. Divergence (gl-1092): the
+    // standalone check, which also walks the member's library, where
+    // upstream's `IsVisible` reads only its rating and tags, so a member from
+    // a library the caller was not granted is dropped too.
     if let Some(user) = &user {
-        let ids: Vec<Uuid> = items
-            .iter()
-            .filter_map(|item| Uuid::parse_str(&item.id).ok())
-            .collect();
-        let visible: std::collections::HashSet<Uuid> = state
+        let ids: Vec<String> = members.items.iter().map(|row| row.id.clone()).collect();
+        let visible = state
             .library
-            .get_visible_item_ids(&ids, user)
-            .await?
-            .into_iter()
-            .collect();
-        items.retain(|item| Uuid::parse_str(&item.id).is_ok_and(|id| visible.contains(&id)));
-    }
-    let total = i32::try_from(items.len()).unwrap_or(i32::MAX);
-
-    if let Some(start) = query.start_index
-        && let Ok(start) = usize::try_from(start)
-    {
-        if start >= items.len() {
-            items.clear();
-        } else {
-            items.drain(0..start);
+            .filter_visible_items_standalone(std::mem::take(&mut members.items), user)
+            .await?;
+        // The filter only drops rows, so with none dropped the entries stand.
+        if visible.len() != ids.len() {
+            let at: std::collections::HashMap<&str, usize> = visible
+                .iter()
+                .enumerate()
+                .map(|(index, row)| (row.id.as_str(), index))
+                .collect();
+            members.entries = members
+                .entries
+                .iter()
+                .filter_map(|&index| at.get(ids.get(index)?.as_str()).copied())
+                .collect();
         }
+        members.items = visible;
     }
-    if let Some(limit) = query.limit
-        && let Ok(limit) = usize::try_from(limit)
-        && limit < items.len()
-    {
-        items.truncate(limit);
-    }
+    let total = i32::try_from(members.entries.len()).unwrap_or(i32::MAX);
 
-    // Built from the CLIENT's parameters, matching C#:
+    // LINQ's `Skip` skips nothing for a negative index and `Take` takes
+    // nothing for a negative limit.
+    let entries = &mut members.entries;
+    if let Some(start) = query.start_index {
+        entries.drain(..usize::try_from(start).unwrap_or(0).min(entries.len()));
+    }
+    if let Some(limit) = query.limit {
+        entries.truncate(usize::try_from(limit).unwrap_or(0));
+    }
+    let items = members.into_entry_rows();
+
+    // Built from the CLIENT's parameters, matching C# (v12.4 dropped
+    // `.AddClientFields(User)` here):
     //   var dtoOptions = new DtoOptions { Fields = fields }
-    //       .AddClientFields(User)
     //       .AddAdditionalDtoOptions(enableImages, enableUserData, imageTypeLimit,
     //                                enableImageTypes);
     //
@@ -428,6 +430,16 @@ struct RemoveItemsQuery {
     entry_ids: Option<String>,
 }
 
+/// `{playlistId}`, the `[FromRoute, Required] string` of
+/// `RemoveItemFromPlaylist`, which the router registers as `{itemId}`: a blank
+/// one is the binder's `400`, before the GUID parse.
+struct RemovedFromPlaylistId;
+
+impl RouteParameter for RemovedFromPlaylistId {
+    const NAME: &'static str = "playlistId";
+    const ROUTE_NAME: &'static str = "itemId";
+}
+
 /// `DELETE /Playlists/{playlistId}/Items` — removes entries from a playlist.
 ///
 /// Port of `PlaylistsController.RemoveItemFromPlaylist`: requires owner or a
@@ -447,6 +459,7 @@ struct RemoveItemsQuery {
 async fn remove_item_from_playlist(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
+    _: RequiredRouteString<RemovedFromPlaylistId>,
     Path(DotnetGuid(playlist_id)): Path<DotnetGuid>,
     Query(query): Query<RemoveItemsQuery>,
 ) -> Result<StatusCode, ApiError> {
@@ -459,17 +472,7 @@ async fn remove_item_from_playlist(
                 .await?,
         )?;
     }
-    let entry_ids: Vec<String> = query
-        .entry_ids
-        .as_deref()
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let entry_ids = parse_csv_strings(query.entry_ids.as_deref());
     // C# `catch (ArgumentException) { return NotFound(); }`: the manager's
     // "no such playlist" is a bare `404` here, which is how an API key, past
     // no gate above, hears that the id names no playlist.
@@ -489,8 +492,10 @@ async fn remove_item_from_playlist(
 /// Port of `PlaylistsController.MoveItem`. Because the normalized axum path
 /// captures both the playlist id and the item id under the same positional name
 /// (`{itemId}`), the three path segments are read positionally through
-/// [`axum::extract::RawPathParams`]. Requires owner or a `CanEdit` share (`403`
-/// otherwise); a missing/invisible playlist is `404`.
+/// [`axum::extract::RawPathParams`]. Both ids are `[FromRoute, Required]
+/// string`s, so a blank one is the binder's `400`, naming each. Requires owner
+/// or a `CanEdit` share (`403` otherwise); a missing/invisible playlist is
+/// `404`.
 #[utoipa::path(
     post,
     path = "/Playlists/{playlistId}/Items/{itemId}/Move/{newIndex}",
@@ -510,14 +515,17 @@ async fn move_item(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
     raw: axum::extract::RawPathParams,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let values: Vec<&str> = raw.iter().map(|(_, value)| value).collect();
     let [playlist_id, item_id, new_index] = values.as_slice() else {
         return Err(ApiError::BadRequest("missing path parameters".to_owned()));
     };
-    let new_index: i32 = new_index
-        .parse()
-        .map_err(|_| ApiError::BadRequest(format!("invalid index {new_index:?}")))?;
+    if let Some(rejection) =
+        blank_route_values([("playlistId", *playlist_id), ("itemId", *item_id)])
+    {
+        return Ok(rejection);
+    }
+    let new_index: i32 = crate::query::bind_route_number(new_index, "newIndex")?;
     let calling_user_id = auth.user_id();
     // `Guid.Parse(playlistId)` here, and `new Guid(playlistId)` in `MoveItemAsync`.
     let playlist_uuid = DotnetGuid::parse(playlist_id)
@@ -537,7 +545,7 @@ async fn move_item(
             calling_user_id,
         )
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `GET /Playlists/{playlistId}/Users` — the playlist's share list.
@@ -632,6 +640,11 @@ async fn get_playlist_user(
 /// Port of `PlaylistsController.UpdatePlaylistUser`: **owner-only** (`403` for
 /// any other caller); a missing/invisible playlist is `404`. The upsert persists
 /// to the `PlaylistShares` table.
+///
+/// The body is `[FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow),
+/// Required]`: an empty body whatever the content type, or `null` with a JSON
+/// one, binds null, and `[Required]` refuses it before the action runs, so it
+/// is a `400` ahead of the `404` and the `403`.
 #[utoipa::path(
     post,
     path = "/Playlists/{playlistId}/Users/{userId}",
@@ -642,6 +655,7 @@ async fn get_playlist_user(
     ),
     responses(
         (status = 204, description = "User's permissions modified"),
+        (status = 400, description = "No body, one that does not bind, or a nil user id"),
         (status = 403, description = "Access forbidden"),
         (status = 404, description = "Playlist not found")
     ),
@@ -652,8 +666,16 @@ async fn update_playlist_user(
     RequireAuth(auth): RequireAuth,
     Path((DotnetGuid(playlist_id), DotnetGuid(user_id))): Path<(DotnetGuid, DotnetGuid)>,
     body: Option<JsonBody<UpdatePlaylistUserDto>>,
-) -> Result<StatusCode, ApiError> {
-    let body = body.map(|JsonBody(b)| b).unwrap_or_default();
+) -> Result<Response, ApiError> {
+    // The one `[Required]` body upstream binds with `EmptyBodyBehavior.Allow`,
+    // so its entry is spelled here, not looked up in `query/body.json`.
+    let Some(JsonBody(body)) = body else {
+        return Ok(ProblemDetails::validation(
+            "",
+            "The updatePlaylistUserRequest field is required.",
+        )
+        .into_response());
+    };
     let access = state
         .playlists
         .get_playlist_access(playlist_id, auth.user_id())
@@ -669,7 +691,7 @@ async fn update_playlist_user(
         can_edit: body.can_edit,
     };
     state.playlists.add_user_to_shares(&request).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `DELETE /Playlists/{playlistId}/Users/{userId}` — revokes a user's share.

@@ -8,8 +8,8 @@
 //! - `POST /ScheduledTasks/Running/{taskId}` — run a task now (`204`; `404` when
 //!   missing).
 //! - `DELETE /ScheduledTasks/Running/{taskId}` — cancel a task (`204`; `404` when
-//!   missing). A running task's spawned run is aborted and recorded as
-//!   `Cancelled`, matching the C# `StopTask`.
+//!   missing). A running task is asked to stop and reads `Cancelling` until its
+//!   run returns and records its result, matching the C# `StopTask`.
 //! - `POST /ScheduledTasks/{taskId}/Triggers` — replace a task's configured
 //!   triggers (`204`; `404` when missing). The triggers are persisted, surfaced
 //!   on the task's next read, and acted on by the registry's scheduler.
@@ -20,15 +20,16 @@
 //! Names, descriptions and categories come back in the request's UI culture:
 //! the core registry localizes them (`ScheduledTask::is_localized`).
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::tasks::{TaskInfo, TaskTriggerInfo};
 
 use crate::auth::RequireAdmin;
 use crate::error::ApiError;
-use crate::extract::{JsonSeqBody, Query};
+use crate::extract::{JsonSeqBody, Query, RequiredRouteString, RouteParameter};
 use crate::state::AppState;
 
 /// Query parameters for `GET /ScheduledTasks` — the hidden/enabled filters.
@@ -75,6 +76,14 @@ async fn get_tasks(
     Ok(Json(tasks))
 }
 
+/// `{taskId}`, the `[FromRoute, Required] string` of `GetTask`, `StartTask`,
+/// `StopTask` and `UpdateTask`.
+struct TaskId;
+
+impl RouteParameter for TaskId {
+    const NAME: &'static str = "taskId";
+}
+
 /// `GET /ScheduledTasks/{taskId}` — a single task by id.
 ///
 /// Port of `ScheduledTasksController.GetTask`: returns the task, or `404` when
@@ -92,7 +101,7 @@ async fn get_tasks(
 async fn get_task(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path(task_id): Path<String>,
+    RequiredRouteString(task_id, _): RequiredRouteString<TaskId>,
 ) -> Result<Json<TaskInfo>, ApiError> {
     let task = state
         .tasks
@@ -105,11 +114,11 @@ async fn get_task(
 /// `POST /ScheduledTasks/Running/{taskId}` — run a task now.
 ///
 /// Port of `ScheduledTasksController.StartTask` → `ITaskManager.Execute`: the
-/// run is queued (it starts immediately on a background task) and the handler
-/// returns `204 No Content` as soon as the task is `Running`, so the dashboard
-/// can track its progress. A missing task is `404`; the underlying registry
-/// maps an already-running task to `400` (the C# guard that only queues an idle
-/// task).
+/// run starts on a background task and the handler returns `204 No Content`
+/// as soon as the task is `Running`, so the dashboard can track its progress.
+/// A missing task is `404`. A task already running or stopping keeps its run
+/// and the request still answers `204`, as upstream's `ExecuteInternal` throws
+/// out of sight.
 #[utoipa::path(
     post,
     path = "/ScheduledTasks/Running/{taskId}",
@@ -123,7 +132,7 @@ async fn get_task(
 async fn start_task(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path(task_id): Path<String>,
+    RequiredRouteString(task_id, _): RequiredRouteString<TaskId>,
 ) -> Result<StatusCode, ApiError> {
     // Mirror the C# 404-before-run: report a missing task as `404` rather than
     // the registry's `NotFound`-mapped `404` from `start_task` (same status, but
@@ -138,8 +147,9 @@ async fn start_task(
 /// `DELETE /ScheduledTasks/Running/{taskId}` — cancel a task.
 ///
 /// Port of `ScheduledTasksController.StopTask` → `ITaskManager.Cancel`. Returns
-/// `204 No Content`; a missing task is `404`. A running task's spawned run is
-/// aborted and recorded as `Cancelled`; an idle task is left idle.
+/// `204 No Content`; a missing task is `404`. A running task is asked to stop
+/// and reads `Cancelling` until its run returns and records its result; an
+/// idle task is left idle.
 #[utoipa::path(
     delete,
     path = "/ScheduledTasks/Running/{taskId}",
@@ -153,7 +163,7 @@ async fn start_task(
 async fn stop_task(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path(task_id): Path<String>,
+    RequiredRouteString(task_id, _): RequiredRouteString<TaskId>,
 ) -> Result<StatusCode, ApiError> {
     state.tasks.cancel_task(&task_id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -162,8 +172,11 @@ async fn stop_task(
 /// `POST /ScheduledTasks/{taskId}/Triggers` — replace a task's triggers.
 ///
 /// Port of `ScheduledTasksController.UpdateTask` → `task.Triggers = triggerInfos`.
-/// Persists the posted trigger list on the task (surfaced on its next read) and
-/// returns `204 No Content`; a missing task is `404`.
+/// Persists the posted trigger list on the task (surfaced on its next read),
+/// its `null` entries dropped, and returns `204 No Content`; a missing task is
+/// `404`. A trigger upstream cannot build, or a failed save, is answered as
+/// upstream's `ExceptionMiddleware` answers the throw: `400` or `500`,
+/// `text/plain`, "Error processing request.".
 #[utoipa::path(
     post,
     path = "/ScheduledTasks/{taskId}/Triggers",
@@ -178,11 +191,21 @@ async fn stop_task(
 async fn update_task_triggers(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path(task_id): Path<String>,
-    JsonSeqBody(triggers): JsonSeqBody<Vec<TaskTriggerInfo>>,
-) -> Result<StatusCode, ApiError> {
-    state.tasks.update_triggers(&task_id, &triggers).await?;
-    Ok(StatusCode::NO_CONTENT)
+    RequiredRouteString(task_id, _): RequiredRouteString<TaskId>,
+    JsonSeqBody(triggers): JsonSeqBody<Vec<Option<TaskTriggerInfo>>>,
+) -> Response {
+    // The `Triggers` setter drops `null` entries ("bad user input").
+    let triggers: Vec<TaskTriggerInfo> = triggers.into_iter().flatten().collect();
+    match state.tasks.update_triggers(&task_id, &triggers).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        // `NotFound()` is an action result, not a throw.
+        Err(error @ ferrofin_traits::error::ServiceError::NotFound(_)) => {
+            ApiError::from(error).into_response()
+        }
+        // `GetTrigger`'s `ArgumentException` and a failed `SaveTriggers` are
+        // throws, answered by `ExceptionMiddleware`.
+        Err(error) => ApiError::from(error).into_exception_response(),
+    }
 }
 
 /// Registers this controller's real routes onto `router`.

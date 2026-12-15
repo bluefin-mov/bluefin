@@ -22,20 +22,22 @@ use ferrofin_model::dto::{BaseItemDto, MediaSourceInfo, NameIdPair, SortOrder};
 use ferrofin_model::entities_media::VirtualFolderInfo;
 use ferrofin_model::live_tv::{
     ChannelMappingOptionsDto, ChannelType, DayPattern, GuideInfo, ItemSortBy, KeepUntil,
-    ListingsProviderInfo, LiveTvInfo, RecordingQuery, RecordingStatus, SeriesTimerInfoDto,
-    TimerInfoDto, TimerQuery, TunerChannelMapping, TunerHostInfo,
+    ListingsProviderInfo, LiveTvInfo, RecordingStatus, SeriesTimerInfoDto, TimerInfoDto,
+    TimerQuery, TunerChannelMapping, TunerHostInfo,
 };
 use ferrofin_model::querying::QueryResult;
 
 use crate::error::ServiceError;
 use crate::options::{DtoOptions, InternalItemsQuery};
+use crate::tasks::TaskProgress;
 
 /// The channel-list query `GET /LiveTv/Channels` binds.
 ///
 /// Port of `MediaBrowser.Model.LiveTv.LiveTvChannelQuery`, with the C# `UserId`
 /// resolved to the requesting user's row (the crate-wide `User` → [`UserEntity`]
-/// rule) — the user drives the favorite/like filters, favorite-first sorting and
-/// the projected `UserData`.
+/// rule) — the user drives the favorite/like filters, favorite-first sorting,
+/// the projected `UserData` and the parental restrictions that filter the
+/// lineup.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // one field per upstream query property
 pub struct LiveTvChannelQuery {
@@ -121,10 +123,9 @@ pub const LIVE_TV_INTERNAL_VERSION_NUMBER: &str = "4";
 /// `(ServiceName + externalId + InternalVersionNumber).ToLowerInvariant().GetMD5()`.
 #[must_use]
 pub fn internal_series_timer_id(external_id: &str) -> String {
-    ferrofin_common::extensions::get_md5(
-        &format!("{LIVE_TV_SERVICE_NAME}{external_id}{LIVE_TV_INTERNAL_VERSION_NUMBER}")
-            .to_lowercase(),
-    )
+    ferrofin_common::extensions::get_md5(&ferrofin_util::string_extensions::lower_invariant(
+        &format!("{LIVE_TV_SERVICE_NAME}{external_id}{LIVE_TV_INTERNAL_VERSION_NUMBER}"),
+    ))
     .simple()
     .to_string()
 }
@@ -201,6 +202,7 @@ pub fn new_timer_defaults(
 /// whole implementation rather than a fallback.
 #[must_use]
 pub fn filter_timers(timers: Vec<TimerInfoDto>, query: &TimerQuery) -> Vec<TimerInfoDto> {
+    use ferrofin_util::guid_extensions::parse_dotnet_guid;
     let matches_opt = |wanted: Option<&str>, actual: Option<&str>| match wanted
         .map(str::trim)
         .filter(|w| !w.is_empty())
@@ -227,37 +229,26 @@ pub fn filter_timers(timers: Vec<TimerInfoDto>, query: &TimerQuery) -> Vec<Timer
                     .map(str::trim)
                     .filter(|c| !c.is_empty())
                     .is_none_or(|wanted| {
-                        Uuid::parse_str(wanted).is_ok_and(|wanted| wanted == timer.base.channel_id)
+                        parse_dotnet_guid(wanted).is_some_and(|wanted| wanted == timer.base.channel_id)
                     })
-                && matches_opt(
-                    query.series_timer_id.as_deref(),
-                    timer.series_timer_id.as_deref(),
-                )
+                // `new Guid(query.SeriesTimerId)`, against the timer's.
+                && query
+                    .series_timer_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|wanted| {
+                        parse_dotnet_guid(wanted).is_some_and(|wanted| {
+                            timer.series_timer_id.as_deref().and_then(parse_dotnet_guid)
+                                == Some(wanted)
+                        })
+                    })
                 && matches_opt(query.id.as_deref(), timer.base.id.as_deref())
         })
         .collect();
     selected.sort_by_key(|timer| timer.base.start_date);
     selected
 }
-
-/// Which recordings a listing may show its caller: the rule the caller's own
-/// read of one applies, which lives above this crate, over the library and the
-/// virtual folders.
-///
-/// Upstream's recordings are library items, so `GetEmbyRecordingsAsync` gets
-/// the same answer from `InternalItemsQuery(user)` under the recording folders
-/// the user may see.
-#[async_trait]
-pub trait RecordingVisibility: Send + Sync {
-    /// Whether the listing may show `recording`, the entity
-    /// [`LiveTvManager::get_recording_item`] resolves for the same row.
-    async fn is_visible(
-        &self,
-        recording: &ferrofin_db::entities::base_items::BaseItemEntity,
-    ) -> Result<bool, ServiceError>;
-}
-
-fn _assert_object_safe_recording_visibility(_: &dyn RecordingVisibility) {}
 
 /// The Live TV manager.
 ///
@@ -370,12 +361,17 @@ pub trait LiveTvManager: Send + Sync {
     /// refresh task's work, not this call's: the caller queues it
     /// (`CancelIfRunningAndQueue<RefreshGuideScheduledTask>()`), and the row
     /// returned here is computed from the saved configuration either way.
+    ///
+    /// `Ok(None)` is a pair stored for a tuner channel id no lineup channel
+    /// has. Upstream queues the refresh there too (the pair can still move a
+    /// channel matched by its number or tuner channel id) and only then
+    /// throws from `.First(...)`; an `Err` comes before the refresh is due.
     async fn set_channel_mapping(
         &self,
         provider_id: &str,
         tuner_channel_id: &str,
         provider_channel_id: &str,
-    ) -> Result<TunerChannelMapping, ServiceError>;
+    ) -> Result<Option<TunerChannelMapping>, ServiceError>;
 
     /// Queries Live TV channels as `BaseItemDto`s (`Type = "TvChannel"`).
     ///
@@ -452,10 +448,32 @@ pub trait LiveTvManager: Send + Sync {
     ///
     /// Port of `GuideManager.RefreshGuide`, i.e. the body of upstream's
     /// `RefreshGuideScheduledTask`. It is the TASK's work: a configuration write
-    /// queues it and returns (`handlers::live_tv::queue_guide_refresh`) rather
-    /// than awaiting it, because the fetches are third-party network I/O and an
-    /// admin request must not hang on them.
+    /// queues the task and returns (`handlers::live_tv::queue_guide_refresh`)
+    /// rather than awaiting it, because the fetches are third-party network I/O
+    /// and an admin request must not hang on them. The task itself calls
+    /// [`refresh_guide_until`](Self::refresh_guide_until).
     async fn refresh_guide(&self) -> Result<(), ServiceError>;
+
+    /// [`refresh_guide`](Self::refresh_guide) for the "Refresh Guide" task,
+    /// which shows its progress and can be stopped:
+    /// `GuideManager.RefreshGuide(progress, cancellationToken)`. `run` carries
+    /// both. The refresh reports through it where upstream's
+    /// `RefreshChannelsInternal` does (10, 15 once the channel items are
+    /// stored, a share of the remaining 85 after each channel's programmes,
+    /// then 100). Its token is checked where upstream checks its own (before
+    /// each service, each channel item and each channel's programmes), and
+    /// ends the tuner and listings fetches upstream hands its token to.
+    ///
+    /// Returns whether the refresh ran to its end: `false` when the token
+    /// ended it, upstream's `OperationCanceledException`. What it wrote before
+    /// the stop stays, and the next refresh writes the rest.
+    ///
+    /// The default runs the whole refresh, for an implementation with nothing
+    /// to report or stop inside; the real manager overrides it.
+    async fn refresh_guide_until(&self, run: &TaskProgress) -> Result<bool, ServiceError> {
+        let _ = run;
+        self.refresh_guide().await.map(|()| true)
+    }
 
     /// The guide's advertised date range.
     ///
@@ -466,10 +484,6 @@ pub trait LiveTvManager: Send + Sync {
     /// stored guide does not cover is how a client ends up scrolling into an
     /// empty week.
     async fn get_guide_info(&self) -> Result<GuideInfo, ServiceError>;
-
-    /// Resolves a channel id to the tuner stream URL that plays it, or `None`
-    /// when the channel is unknown.
-    async fn get_channel_stream_url(&self, id: Uuid) -> Result<Option<String>, ServiceError>;
 
     /// Stamps the Live-TV-only fields onto already-projected channel DTOs,
     /// matching each by its own `Id`.
@@ -548,7 +562,10 @@ pub trait LiveTvManager: Send + Sync {
     /// `M3UTunerHost.CreateMediaSourceInfo` + `Normalize`: an unopened tuner
     /// source (`RequiresOpening`/`RequiresClosing`, placeholder `Index = -1`
     /// streams, the tuner's `RequiredHttpHeaders`), which the media-source
-    /// manager then stamps with the provider-prefixed `OpenToken`.
+    /// manager then stamps with the provider-prefixed `OpenToken`. A channel
+    /// no tuner offers a source for (its tuner was deleted) gets the item's
+    /// own placeholder source instead, still to be opened
+    /// (`GetMediaSourcesInternal`'s fallback), and the open is what fails.
     ///
     /// The default reports no sources — the "no tuner configured" state.
     async fn get_channel_media_sources(
@@ -632,13 +649,19 @@ pub trait LiveTvManager: Send + Sync {
     ///
     /// Port of `LiveTvManager.GetSeriesTimers` (v10.11.8 LiveTvManager.cs:904-930):
     /// `SortBy == "Priority"` orders by priority then name, anything else orders
-    /// by name alone.
+    /// by name alone. The Live TV manager builds each series timer as it reads
+    /// it, as `LiveTvDtoService.GetSeriesTimerInfoDto` does: the channel's
+    /// current name and the library series' artwork.
     async fn get_series_timers(
         &self,
         query: &ferrofin_model::live_tv::SeriesTimerQuery,
     ) -> Result<Vec<SeriesTimerInfoDto>, ServiceError>;
 
-    /// Gets a single series timer by id, or `None` when unknown.
+    /// Gets a single series timer by id, or `None` when unknown: the stored row
+    /// as it is, which the manager's own paths read. `GET
+    /// /LiveTv/SeriesTimers/{timerId}` lists through
+    /// [`get_series_timers`](Self::get_series_timers) instead, as upstream's
+    /// `GetSeriesTimer` does.
     async fn get_series_timer(&self, id: &str) -> Result<Option<SeriesTimerInfoDto>, ServiceError>;
 
     /// Creates a series timer, returning the id the server minted for it.
@@ -678,7 +701,9 @@ pub trait LiveTvManager: Send + Sync {
     /// Lists the timers a query selects.
     ///
     /// Port of `LiveTvManager.GetTimers`. The default filters the full list in
-    /// memory, which is what upstream does — see [`filter_timers`].
+    /// memory, which is what upstream does — see [`filter_timers`]. The Live TV
+    /// manager then builds each timer as it reads it, as
+    /// `LiveTvDtoService.GetTimerInfoDto` does.
     async fn get_timers_matching(
         &self,
         query: &TimerQuery,
@@ -687,30 +712,11 @@ pub trait LiveTvManager: Send + Sync {
     }
 
     // ---- DVR: recordings -------------------------------------------------
-
-    /// Lists recordings as `BaseItemDto`s (`Type = "Recording"`).
-    async fn get_recordings(&self) -> Result<QueryResult<BaseItemDto>, ServiceError>;
-
-    /// Lists the recordings a query selects, projected for `user`.
-    ///
-    /// Port of `LiveTvManager.GetRecordingsAsync`: the in-progress/status/
-    /// channel/series-timer filters, then the drop of a finished recording
-    /// whose file has gone (a library item upstream), then `visible` (when
-    /// given) before paging so `TotalRecordCount` counts only what it keeps,
-    /// then the DTO projection with the list-path `RemoveFields` strip and the
-    /// recording post-pass.
-    ///
-    /// The default ignores the query — the "nothing recorded" state.
-    async fn get_recordings_matching(
-        &self,
-        query: &RecordingQuery,
-        user: Option<&UserEntity>,
-        options: &DtoOptions,
-        visible: Option<&dyn RecordingVisibility>,
-    ) -> Result<QueryResult<BaseItemDto>, ServiceError> {
-        let _ = (query, user, options, visible);
-        self.get_recordings().await
-    }
+    //
+    // A recording is the library item of its file, as upstream's is: `GET
+    // /LiveTv/Recordings` queries the library under the recording folders
+    // (`LiveTvManager.GetEmbyRecordingsAsync`), and a capture in progress is
+    // that item while `Video.IsActiveRecording` holds.
 
     /// The file a capture is writing right now, keyed by the FIRING TIMER's id
     /// — which is what `GET /LiveTv/LiveRecordings/{recordingId}/stream` takes
@@ -739,19 +745,37 @@ pub trait LiveTvManager: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// `BaseItem.MediaType` of a Live TV channel or DVR recording — `"Video"`,
-    /// `"Audio"`, or `None` when `id` is neither.
+    /// `Video.IsActiveRecording`: whether a live capture is writing `path`
+    /// right now (`RecordingsManager.GetActiveRecordingInfo(Path) is not
+    /// null`), by an exact match against
+    /// [`active_recording_paths`](Self::active_recording_paths). A blank path
+    /// is never one, and is not looked up, as upstream returns `null` for it.
+    /// A lookup error is the caller's to handle: each caller keeps its own
+    /// policy.
+    async fn is_active_recording(&self, path: &str) -> Result<bool, ServiceError> {
+        if path.trim().is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .active_recording_paths()
+            .await?
+            .iter()
+            .any(|recording| recording == path))
+    }
+
+    /// `BaseItem.MediaType` of a Live TV channel — `"Video"`, `"Audio"`, or
+    /// `None` when `id` is none.
     ///
     /// The media-source manager needs it for the per-user
     /// `SupportsTranscoding`/`SupportsDirectStream` overwrite
-    /// (`MediaSourceManager.GetPlaybackMediaSources`, v10.11.8
-    /// Emby.Server.Implementations/Library/MediaSourceManager.cs:204-217),
+    /// (`MediaSourceManager.GetPlaybackMediaSources`, v12.4
+    /// Emby.Server.Implementations/Library/MediaSourceManager.cs:409-417),
     /// which branches on `item.MediaType`. Upstream reads it off the
-    /// `LiveTvChannel`/recording `BaseItem` it already has in hand; Ferrofin's
-    /// channels and recordings are not `BaseItems` rows, so the Live TV
-    /// manager answers for them. `LiveTvChannel.MediaType` is
-    /// `ChannelType == Radio ? Audio : Video`, and a recording inherits the
-    /// media type of the channel it was captured from.
+    /// `LiveTvChannel` it already has in hand; a channel the guide has not
+    /// mirrored as a `BaseItems` row has none here, so the Live TV manager
+    /// answers for it. `LiveTvChannel.MediaType` is
+    /// `ChannelType == Radio ? Audio : Video`. A recording is a library item
+    /// and carries its own.
     ///
     /// The default reports `None`, which leaves the source exactly as the
     /// tuner built it — upstream's `user is null` behaviour.
@@ -760,19 +784,37 @@ pub trait LiveTvManager: Send + Sync {
         Ok(None)
     }
 
-    /// The media sources for a recording: while it is being captured, the
-    /// growing file plus the `EncoderPath` a transcode reads it through;
-    /// afterwards, the finished file.
+    /// The media source of the capture writing `path`: the growing file plus
+    /// the `EncoderPath` a transcode reads it through. None when nothing is
+    /// recording it ([`is_active_recording`](Self::is_active_recording)).
     ///
-    /// Port of `MediaSourceManager.GetRecordingStreamMediaSources` (reached
-    /// from `LiveTvMediaSourceProvider.GetMediaSources` when the item has an
-    /// active recording). The default reports none.
+    /// Port of `MediaSourceManager.GetRecordingStreamMediaSources`, which
+    /// `LiveTvMediaSourceProvider.GetMediaSources` reaches for an item whose
+    /// `GetActiveRecordingInfo(item.Path)` answers. The default reports none.
     async fn get_recording_media_sources(
         &self,
-        recording_id: Uuid,
+        path: &str,
     ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
-        let _ = recording_id;
+        let _ = path;
         Ok(Vec::new())
+    }
+
+    /// The capture's half of a recording's DTO, for an item whose file a live
+    /// capture is writing ([`is_active_recording`](Self::is_active_recording)):
+    /// the timer and series-timer links, the programme's window, status and
+    /// flags, how far through it is, and the channel's name and logo tag.
+    /// Leaves `dto` as it is when nothing is recording `path`.
+    ///
+    /// Port of `LiveTvManager.AddInfoToRecordingDto`, which `DtoService`
+    /// calls after its own rewrite (`Type: Recording`, no download, no run
+    /// time). The default has no capture.
+    async fn add_info_to_recording_dto(
+        &self,
+        path: &str,
+        dto: &mut BaseItemDto,
+    ) -> Result<(), ServiceError> {
+        let _ = (path, dto);
+        Ok(())
     }
 
     /// Arms every persisted timer, so a server restart does not lose the
@@ -821,7 +863,7 @@ pub trait LiveTvManager: Send + Sync {
     async fn create_recording_folders(&self) {}
 
     /// The files being written right now, read from memory so a library scan
-    /// can ask for each directory it lists. Unlike
+    /// can ask for each window of items it plans. Unlike
     /// [`active_recording_paths`](Self::active_recording_paths) this keeps a
     /// capture that was told to stop until its file is closed. The default has
     /// none.
@@ -829,35 +871,24 @@ pub trait LiveTvManager: Send + Sync {
         Vec::new()
     }
 
-    /// Drops the finished recordings at or under `path`, whose library item
-    /// was deleted. Upstream's recording is that item, so nothing is left of it
-    /// to list. The default has none.
+    /// Drops the timers' records of their finished files at or under `path`,
+    /// whose library item was deleted, so nothing goes on naming a file that
+    /// is gone. The default has none.
     async fn forget_recordings(&self, path: &str) -> Result<(), ServiceError> {
         let _ = path;
         Ok(())
     }
 
-    /// Gets a single recording by id, or `None` when unknown.
-    async fn get_recording(&self, id: Uuid) -> Result<Option<BaseItemDto>, ServiceError>;
-
-    /// Resolves the stored or synthetic recording entity for item authorization.
-    ///
-    /// A recording can live in the DVR store before a library scan creates its
-    /// BaseItems row. Callers must authorize this entity before accessing it.
-    async fn get_recording_item(
-        &self,
-        _id: Uuid,
-    ) -> Result<Option<ferrofin_db::entities::base_items::BaseItemEntity>, ServiceError> {
-        Ok(None)
+    /// Deletes the file of a recording whose library item is being deleted,
+    /// stopping the capture writing it, if one is, first. `path` is a
+    /// recording when a capture is writing it or it lies under a recording
+    /// folder ([`get_recording_folders`](Self::get_recording_folders)); any
+    /// other file is left. A file already gone is no error. The default
+    /// deletes nothing.
+    async fn delete_recording_file(&self, path: &str) -> Result<(), ServiceError> {
+        let _ = path;
+        Ok(())
     }
-
-    /// The on-disk path of a recording's captured file, or `None` when the
-    /// recording is unknown or has no file yet. Backs
-    /// `GET /LiveTv/LiveRecordings/{recordingId}/stream`.
-    async fn get_recording_path(&self, id: Uuid) -> Result<Option<String>, ServiceError>;
-
-    /// Deletes a recording (its DB row and, when present, its file).
-    async fn delete_recording(&self, id: Uuid) -> Result<(), ServiceError>;
 
     // ---- Schedules Direct ------------------------------------------------
 
@@ -905,5 +936,59 @@ mod new_timer_defaults_tests {
             internal_series_timer_id(""),
             "eb075d6a62e2edc6b764a304633d33c0"
         );
+    }
+
+    /// `ToLowerInvariant` is .NET's one-to-one fold, not `str::to_lowercase`:
+    /// `İ` (U+0130) stays `İ` and a final `Σ` is `σ`. The ids are the same MD5
+    /// calculation with the .NET 10 casing table in `ferrofin-util`'s
+    /// `tests/data/dotnet-invariant-casing.tsv`.
+    #[test]
+    fn internal_series_timer_id_folds_as_to_lower_invariant() {
+        assert_eq!(
+            internal_series_timer_id("\u{0130}"),
+            "afc668e05cee3c87d6ea936527b4189a"
+        );
+        assert_eq!(
+            internal_series_timer_id("\u{039F}\u{0394}\u{039F}\u{03A3}"),
+            "86b8edb1227ed65da8ea4c1a5736e649"
+        );
+    }
+}
+
+#[cfg(test)]
+mod filter_timers_tests {
+    use super::{TimerInfoDto, TimerQuery, filter_timers};
+
+    /// `LiveTvManager.GetTimers` reads `seriesTimerId` with `new Guid`, so each
+    /// spelling .NET reads (N, D, B, P) selects the series timer's timers, and
+    /// text it does not read selects none. A blank one is null to the binder.
+    #[test]
+    fn series_timer_id_matches_as_a_guid() {
+        let series = "0123456789abcdef0123456789abcdef";
+        let timers = vec![
+            TimerInfoDto {
+                series_timer_id: Some(series.to_owned()),
+                ..TimerInfoDto::default()
+            },
+            TimerInfoDto::default(),
+        ];
+        let matching = |wanted: &str| {
+            filter_timers(
+                timers.clone(),
+                &TimerQuery {
+                    series_timer_id: Some(wanted.to_owned()),
+                    ..TimerQuery::default()
+                },
+            )
+            .len()
+        };
+        assert_eq!(matching(series), 1);
+        assert_eq!(matching("01234567-89AB-CDEF-0123-456789ABCDEF"), 1);
+        assert_eq!(matching(" {01234567-89ab-cdef-0123-456789abcdef} "), 1);
+        assert_eq!(matching("(01234567-89ab-cdef-0123-456789abcdef)"), 1);
+        assert_eq!(matching("urn:uuid:01234567-89ab-cdef-0123-456789abcdef"), 0);
+        assert_eq!(matching("fedcba9876543210fedcba9876543210"), 0);
+        assert_eq!(matching("s"), 0);
+        assert_eq!(matching("  "), 2, "a blank one filters nothing");
     }
 }

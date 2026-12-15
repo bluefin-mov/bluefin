@@ -130,25 +130,47 @@ fn server_config(server: &Issued, client_ca: Option<&TestCa>) -> Arc<rustls::Ser
     )
 }
 
-/// An LDAPS listener on 127.0.0.1 that completes one handshake and reports
+/// An LDAPS listener on `localhost` that completes one handshake and reports
 /// whether the client presented a certificate (`Err` when the handshake
 /// failed on the server's side).
+///
+/// It serves 127.0.0.1 and, unless the host has no IPv6 loopback, `[::1]` on
+/// the same port number. A `localhost` client tries `::1` first, so a server on
+/// 127.0.0.1 alone leaves `[::1]` on its port to any other listener on the host
+/// (an IPv6-only service on `[::]`, another test process), which then takes the
+/// connection and fails the handshake (gl-1521).
 async fn ldaps_server(
     config: Arc<rustls::ServerConfig>,
 ) -> (u16, oneshot::Receiver<Result<bool, String>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    ldaps_server_on(listener, config)
+    if let Some((listener, twin)) = ipv6_listener().await {
+        twin.set_nonblocking(true).expect("nonblocking");
+        let twin = TcpListener::from_std(twin).expect("twin");
+        ldaps_server_on(listener, Some(twin), config)
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        ldaps_server_on(listener, None, config)
+    }
 }
 
-/// [`ldaps_server`] on a listener already bound.
+/// [`ldaps_server`] on a listener already bound, and on `twin` too when given:
+/// the first connection to either is the one served.
 fn ldaps_server_on(
     listener: TcpListener,
+    twin: Option<TcpListener>,
     config: Arc<rustls::ServerConfig>,
 ) -> (u16, oneshot::Receiver<Result<bool, String>>) {
     let port = listener.local_addr().expect("addr").port();
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.expect("accept");
+        // Borrowed, so the twin is held as long as the `[::1]` listener.
+        let (tcp, _) = match &twin {
+            Some(twin) => tokio::select! {
+                accepted = listener.accept() => accepted,
+                accepted = twin.accept() => accepted,
+            },
+            None => listener.accept().await,
+        }
+        .expect("accept");
         let outcome = tokio_rustls::TlsAcceptor::from(config)
             .accept(tcp)
             .await
@@ -157,6 +179,33 @@ fn ldaps_server_on(
         let _ = tx.send(outcome);
     });
     (port, rx)
+}
+
+/// A listener on `[::1]`, with the same port held on 127.0.0.1 for as long as
+/// the second value lives; `None` when `[::1]` cannot be bound (no IPv6
+/// loopback) for any reason but the port being in use.
+///
+/// A `localhost` client tries `::1` first. While the twin is held no test
+/// process can serve this port number on 127.0.0.1 alone, so none of their
+/// `localhost` clients lands on this one-shot listener, ending it and resetting
+/// the client waiting in its backlog. The twin is bound first, so the `[::1]`
+/// listener never exists on a port another test serves.
+async fn ipv6_listener() -> Option<(TcpListener, std::net::TcpListener)> {
+    for _ in 0..100 {
+        let twin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+        let port = twin.local_addr().expect("addr").port();
+        // A listening socket refuses every other bind, `SO_REUSEADDR` or not.
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "port is held on 127.0.0.1"
+        );
+        match TcpListener::bind(("::1", port)).await {
+            Ok(listener) => return Some((listener, twin)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(_) => return None,
+        }
+    }
+    panic!("no 127.0.0.1 port whose [::1] twin is free");
 }
 
 /// Writes `contents` to `name` under `dir`.
@@ -201,6 +250,25 @@ async fn ldaps_trusts_a_server_certificate_from_the_custom_root() {
         .await;
     assert!(connection.is_ok(), "{:?}", connection.err());
     assert_eq!(handshake.await.expect("server"), Ok(false));
+}
+
+#[tokio::test]
+async fn the_ldaps_test_server_holds_its_port_on_both_loopbacks() {
+    // Nothing else on the host can listen where a `localhost` client of it
+    // connects. Without an IPv6 loopback, `[::1]` cannot be bound at all.
+    let ca = TestCa::new("Directory CA");
+    let server = ca.issue(&["localhost"], ExtendedKeyUsagePurpose::ServerAuth);
+    let (port, _handshake) = ldaps_server(server_config(&server, None)).await;
+    let ipv4 = std::net::TcpListener::bind(("127.0.0.1", port)).map(|_| ());
+    assert_eq!(
+        ipv4.map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::AddrInUse),
+        "port {port}"
+    );
+    assert!(
+        std::net::TcpListener::bind(("::1", port)).is_err(),
+        "[::1] port {port} is free"
+    );
 }
 
 #[tokio::test]
@@ -400,9 +468,17 @@ async fn certificate_files_that_cannot_be_read_fail_the_connect_step() {
 
 #[tokio::test]
 async fn a_closed_port_or_a_bad_port_fails_the_connect_step() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
+    // Bound for the whole test and never listening, so connecting is refused.
+    // A port bound then dropped is free for another test process's listener.
+    // The hold is exclusive only without `SO_REUSEADDR`, as the assert checks.
+    let held = tokio::net::TcpSocket::new_v4().expect("socket");
+    held.bind("127.0.0.1:0".parse().expect("addr"))
+        .expect("bind");
+    let port = held.local_addr().expect("addr").port();
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "port is held"
+    );
     let mut options = ldaps("127.0.0.1", port, CertificateVerification::None);
     options.use_ssl = false;
 
@@ -532,7 +608,9 @@ fn id_and_op(content: &[u8]) -> (Vec<u8>, u8) {
 }
 
 /// Answers each request on one connection with the replies `answer` gives
-/// for its protocol op tag, until the client unbinds or hangs up.
+/// for its protocol op tag, until the client unbinds or hangs up. It serves
+/// 127.0.0.1 alone, so its clients connect to that, never to `localhost`
+/// (see [`ldaps_server`]).
 async fn ldap_server(answer: impl Fn(u8) -> Vec<Vec<u8>> + Send + 'static) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -870,7 +948,7 @@ fn an_ipv6_address_is_read_with_or_without_brackets() {
 
 #[tokio::test]
 async fn ldaps_to_an_ipv6_address_checks_the_certificate_against_the_address() {
-    let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+    let Some((listener, _twin)) = ipv6_listener().await else {
         eprintln!("skipping: this host has no IPv6 loopback");
         return;
     };
@@ -878,7 +956,7 @@ async fn ldaps_to_an_ipv6_address_checks_the_certificate_against_the_address() {
     let ca = TestCa::new("Directory CA");
     let root = write(&dir, "ca.pem", &ca.issued.pem);
     let for_address = ca.issue(&["::1"], ExtendedKeyUsagePurpose::ServerAuth);
-    let (port, handshake) = ldaps_server_on(listener, server_config(&for_address, None));
+    let (port, mut handshake) = ldaps_server_on(listener, None, server_config(&for_address, None));
     // Bracketed as in a URL here, bare below: both name the address.
     let connection = Ldap3Directory::default()
         .connect(&ldaps(
@@ -887,13 +965,19 @@ async fn ldaps_to_an_ipv6_address_checks_the_certificate_against_the_address() {
             CertificateVerification::CustomRoot(root.clone()),
         ))
         .await;
-    assert!(connection.is_ok(), "{:?}", connection.err());
+    // On failure, the server's side too, so the message names which side failed.
+    assert!(
+        connection.is_ok(),
+        "{:?}; server: {:?}",
+        connection.err(),
+        handshake.try_recv()
+    );
     assert_eq!(handshake.await.expect("server"), Ok(false));
 
     // A certificate for a name, not for the address, is refused.
-    let listener = TcpListener::bind("[::1]:0").await.expect("bind");
+    let (listener, _twin) = ipv6_listener().await.expect("[::1] bound a moment ago");
     let for_name = ca.issue(&["localhost"], ExtendedKeyUsagePurpose::ServerAuth);
-    let (port, _handshake) = ldaps_server_on(listener, server_config(&for_name, None));
+    let (port, mut handshake) = ldaps_server_on(listener, None, server_config(&for_name, None));
     let error = connect_error(
         Ldap3Directory::default()
             .connect(&ldaps(
@@ -905,16 +989,22 @@ async fn ldaps_to_an_ipv6_address_checks_the_certificate_against_the_address() {
     );
     assert!(
         matches!(&error, LdapError::Connect(m) if m.contains("not valid for name")),
-        "{error:?}"
+        "{error:?}; server: {:?}",
+        handshake.try_recv()
     );
 
     // Skip-verify connects to the address whatever the certificate says.
-    let listener = TcpListener::bind("[::1]:0").await.expect("bind");
-    let (port, handshake) = ldaps_server_on(listener, server_config(&for_name, None));
+    let (listener, _twin) = ipv6_listener().await.expect("[::1] bound a moment ago");
+    let (port, mut handshake) = ldaps_server_on(listener, None, server_config(&for_name, None));
     let connection = Ldap3Directory::default()
         .connect(&ldaps("::1", port, CertificateVerification::None))
         .await;
-    assert!(connection.is_ok(), "{:?}", connection.err());
+    assert!(
+        connection.is_ok(),
+        "{:?}; server: {:?}",
+        connection.err(),
+        handshake.try_recv()
+    );
     assert_eq!(handshake.await.expect("server"), Ok(false));
 }
 

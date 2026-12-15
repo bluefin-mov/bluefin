@@ -114,7 +114,8 @@ impl From<SendError> for ImageFetchError {
 impl From<BodyError> for ImageFetchError {
     fn from(error: BodyError) -> Self {
         match error {
-            BodyError::Read(_) => Self::Unavailable,
+            // A body read as bytes is never parsed as JSON.
+            BodyError::Read(_) | BodyError::Decode(_) => Self::Unavailable,
             BodyError::TooLarge => Self::TooLarge,
         }
     }
@@ -231,13 +232,27 @@ pub(crate) async fn download_image(url: &str) -> Result<(Vec<u8>, String), Image
     Ok((image.into_bytes().await?, content_type))
 }
 
-/// GETs `url` for a caller that names the file itself, so it needs no media
-/// type and only the bytes have to be an image. `None` on any failure.
-pub(crate) async fn download_bytes(url: &str) -> Option<Vec<u8>> {
-    fetch_image_bytes(url).await.ok()
+/// [`download_image`] for a caller that goes on without the image (the scan's
+/// download of a person's profile photo, a studio's thumb or an NFO's
+/// artwork): `None` on any failure, its reason logged at debug. A refusal
+/// counts no request failure.
+pub(crate) async fn download_image_or_none(url: &str) -> Option<(Vec<u8>, String)> {
+    match download_image(url).await {
+        Ok(image) => Some(image),
+        Err(error) => {
+            tracing::debug!(
+                item_id = crate::rate_limit::request_item(),
+                url = %ferrofin_util::source_url::redact_url(url),
+                ?error,
+                "remote image dropped"
+            );
+            None
+        }
+    }
 }
 
-/// [`download_bytes`] with the reason it found no image: `404`/`403` is
+/// GETs `url` for a caller that names the file itself, so it needs no media
+/// type and only the bytes have to be an image: `404`/`403` is
 /// [`Missing`](ImageFetchError::Missing), another status that is not a
 /// success [`Unavailable`](ImageFetchError::Unavailable), and a body whose
 /// first bytes are no image [`NotAnImage`](ImageFetchError::NotAnImage).
@@ -378,6 +393,23 @@ mod body_tests {
             .await?
             .into_bytes()
             .await
+    }
+
+    /// gl-76: a download names the server and offers compression, as
+    /// upstream's `NamedClient.Default` does.
+    #[tokio::test]
+    async fn a_download_names_the_server() {
+        let server = MockServer::start_raw(vec![MockServer::raw_ok(PNG_TYPE, &png_of(8))]).await;
+        let url = format!("{}/a.png", server.base_url);
+
+        open_image_capped(&GuardedHttp::open(&IMAGE_FETCH), &url, LIMIT as u64)
+            .await
+            .expect("an image");
+
+        let head = &server.heads()[0];
+        let agent = format!("user-agent: {}\r\n", ferrofin_health::USER_AGENT);
+        assert!(head.contains(&agent.to_ascii_lowercase()), "{head}");
+        assert!(head.contains("accept-encoding: "), "{head}");
     }
 
     /// A body past the limit stops there whether or not it says so up front.
@@ -550,17 +582,27 @@ mod body_tests {
         assert_eq!(failures, 1);
     }
 
-    /// A scan's direct download keeps an image and drops anything else, with
+    /// A scan's direct download (a person's photo, a studio's thumb) keeps an
+    /// image with the type it is stored under, and drops anything else with
     /// no failure counted, so a studio's thumb is not asked for forever.
+    /// gl-219: an image-looking body the response calls `text/html` is no
+    /// image either, as upstream's `SaveImage` refuses it.
+    #[rstest]
+    #[case::an_image(PNG_TYPE, png_of(16), Some((png_of(16), "image/png".to_owned())))]
+    #[case::an_html_type("Content-Type: text/html\r\n", png_of(16), None)]
+    #[case::an_html_body(PNG_TYPE, b"<html></html>".to_vec(), None)]
     #[tokio::test]
-    async fn a_direct_download_keeps_only_an_image() {
-        let server = MockServer::start_raw(vec![MockServer::raw_ok("", &png_of(16))]).await;
-        assert_eq!(download_bytes(&server.base_url).await, Some(png_of(16)));
-
-        let server = MockServer::start_raw(vec![MockServer::raw_ok("", b"<html></html>")]).await;
-        let (bytes, failures) =
-            crate::rate_limit::count_request_failures(download_bytes(&server.base_url)).await;
-        assert_eq!(bytes, None);
+    async fn a_direct_download_keeps_only_an_image(
+        #[case] headers: &str,
+        #[case] body: Vec<u8>,
+        #[case] expected: Option<(Vec<u8>, String)>,
+    ) {
+        let server = MockServer::start_raw(vec![MockServer::raw_ok(headers, &body)]).await;
+        let (download, failures) = crate::rate_limit::count_request_failures(
+            crate::StudiosClient::new().download(&server.base_url),
+        )
+        .await;
+        assert_eq!(download, expected);
         assert_eq!(failures, 0);
     }
 
@@ -635,7 +677,7 @@ mod negative_cache_tests {
     #[test]
     fn the_entry_closest_to_expiring_makes_room() {
         let cache = NegativeImageCache::with_capacity(Duration::from_hours(1), 3);
-        let urls: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
+        let urls: Vec<Uuid> = Vec::from_fn(5, |_| Uuid::new_v4());
         for url in &urls {
             cache.insert(*url);
             std::thread::sleep(Duration::from_millis(1));
@@ -717,8 +759,8 @@ mod quota_tests {
 mod destination_tests {
     use super::*;
     use crate::destination::{self, DestinationPolicy};
-    use crate::guarded_http::MAX_REDIRECTS;
     use crate::mock_http::MockServer;
+    use ferrofin_util::http_client::MAX_REDIRECTS;
     use rstest::rstest;
     use std::net::IpAddr;
     use std::sync::atomic::Ordering;
@@ -737,7 +779,7 @@ mod destination_tests {
     }
 
     fn guarded(allowed_host: &'static str) -> GuardedHttp {
-        GuardedHttp::new(Arc::new(PrivateBut(allowed_host)), false, &IMAGE_FETCH)
+        GuardedHttp::new(Arc::new(PrivateBut(allowed_host)), None, &IMAGE_FETCH)
     }
 
     fn redirect(location: &str) -> Vec<u8> {
@@ -759,7 +801,7 @@ mod destination_tests {
         let server = MockServer::start_raw(vec![MockServer::raw_ok(PNG_HEADER, PNG)]).await;
         let http = GuardedHttp::new(
             Arc::new(destination::ImageDestinations::default()),
-            false,
+            None,
             &IMAGE_FETCH,
         );
         let err = open_image_capped(&http, &format!("{}/a.png", server.base_url), 1024)
@@ -882,15 +924,21 @@ mod destination_tests {
 
     /// With a proxy configured, which would resolve a name out of the
     /// resolver's sight, a name is checked on the server's own answer before
-    /// anything is sent, then reached at the addresses checked (the hosts the
-    /// proxy settings exclude go there directly; this test sets no proxy, so
-    /// all do). An address literal is checked as it is, and a name the server
-    /// cannot resolve is not sent to the proxy unchecked.
+    /// anything is sent (and again at connect for the hosts the proxy
+    /// settings do not cover, which go there directly; this test sets no
+    /// proxy, so all do). An address literal is checked as it is, and a name
+    /// the server cannot resolve is not sent to the proxy unchecked.
     #[tokio::test]
     async fn through_a_proxy_a_destination_is_checked_before_it_is_sent() {
         let server = MockServer::start_raw(vec![MockServer::raw_ok(PNG_HEADER, PNG)]).await;
         let at = |host: &str| format!("http://{host}:{}/a.png", port(&server));
-        let proxied = |allowed| GuardedHttp::new(Arc::new(PrivateBut(allowed)), true, &IMAGE_FETCH);
+        let proxied = |allowed| {
+            GuardedHttp::new(
+                Arc::new(PrivateBut(allowed)),
+                Some(Vec::new()),
+                &IMAGE_FETCH,
+            )
+        };
 
         let image = open_image_capped(&proxied("localhost"), &at("localhost"), 1024)
             .await
@@ -931,12 +979,13 @@ mod destination_tests {
             crate::rate_limit::count_request_failures(download_artwork(private)).await;
         assert!(matches!(outcome, Err(ArtworkDownloadFailure::Skip)));
         assert_eq!(failures, 0);
-        assert_eq!(download_bytes(private).await, None);
+        assert!(download_image(private).await.is_err());
     }
 
     /// The resolver refuses at connect time too: a name whose answer turns
     /// private after the check before sending (DNS rebinding) never reaches
-    /// that address.
+    /// that address, with a proxy configured or not (a host the proxied
+    /// client reaches directly; this test sets no proxy, so all are).
     #[tokio::test]
     async fn a_name_that_turns_private_after_the_check_is_refused_at_connect() {
         /// Allows the first lookup's addresses, then refuses every private one.
@@ -956,20 +1005,25 @@ mod destination_tests {
             .await
             .expect("localhost")
             .len();
-        let http = GuardedHttp::new(
-            Arc::new(Rebinding {
-                allowed,
-                checks: std::sync::atomic::AtomicUsize::new(0),
-            }),
-            false,
-            &IMAGE_FETCH,
-        );
-        let url = format!("http://localhost:{}/a.png", port(&server));
-        let err = open_image_capped(&http, &url, 1024)
-            .await
-            .err()
-            .expect("refused at connect");
-        assert!(matches!(err, ImageFetchError::Unavailable), "{err:?}");
+        for proxy in [None, Some(Vec::new())] {
+            let http = GuardedHttp::new(
+                Arc::new(Rebinding {
+                    allowed,
+                    checks: std::sync::atomic::AtomicUsize::new(0),
+                }),
+                proxy.clone(),
+                &IMAGE_FETCH,
+            );
+            let url = format!("http://localhost:{}/a.png", port(&server));
+            let err = open_image_capped(&http, &url, 1024)
+                .await
+                .err()
+                .expect("refused at connect");
+            assert!(
+                matches!(err, ImageFetchError::Unavailable),
+                "{proxy:?}: {err:?}"
+            );
+        }
         assert_eq!(server.requests(), 0, "nothing reached the address");
     }
 }
@@ -1048,7 +1102,7 @@ fn is_svg(head: &[u8]) -> bool {
             .map_or(&[], |at| &text[at + end.len()..])
     }
 
-    let mut rest = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let mut rest = head.trim_prefix(b"\xEF\xBB\xBF");
     loop {
         rest = rest.trim_ascii_start();
         if rest.starts_with(b"<?") {
@@ -1181,7 +1235,15 @@ pub enum ArtworkDownloadFailure {
     Stop,
 }
 
-pub(crate) async fn download_artwork(url: &str) -> Result<ArtworkDownload, ArtworkDownloadFailure> {
+/// Downloads an image `url` under the server's image limits: no private
+/// address unless the [`ImageDestinations`](crate::destination::ImageDestinations)
+/// let it, no body over `image_download_max_mb`, and nothing that is not an
+/// image. Also how a repository plugin's image is fetched.
+///
+/// # Errors
+/// [`Skip`](ArtworkDownloadFailure::Skip) for a missing, refused or oversized
+/// image, [`Stop`](ArtworkDownloadFailure::Stop) for any other failure.
+pub async fn download_artwork(url: &str) -> Result<ArtworkDownload, ArtworkDownloadFailure> {
     let image = open_image(url).await.map_err(artwork_failure)?;
     let content_type = image.content_type.clone();
     let content_length = image.content_length;
@@ -1202,12 +1264,19 @@ fn artwork_failure(error: ImageFetchError) -> ArtworkDownloadFailure {
     match error {
         ImageFetchError::Missing | ImageFetchError::Refused => ArtworkDownloadFailure::Skip,
         ImageFetchError::TooLarge => {
-            tracing::debug!("artwork is over image_download_max_mb; trying the next candidate");
+            tracing::debug!(
+                item_id = crate::rate_limit::request_item(),
+                "artwork is over image_download_max_mb; trying the next candidate"
+            );
             ArtworkDownloadFailure::Skip
         }
         ImageFetchError::NotAnImage(reason) => {
             crate::rate_limit::note_request_failure();
-            tracing::warn!(%reason, "artwork provider returned a non-image response");
+            tracing::warn!(
+                item_id = crate::rate_limit::request_item(),
+                %reason,
+                "artwork provider returned a non-image response"
+            );
             ArtworkDownloadFailure::Stop
         }
         ImageFetchError::Unavailable | ImageFetchError::Storage(_) => ArtworkDownloadFailure::Stop,

@@ -19,8 +19,13 @@
 //! The media-segment task runs the registered providers; season fingerprinting
 //! and guest analysis retain their own producer passes and persistent output.
 //!
-//! The C# `IProgress<double>` maps to [`TaskProgress`]; `CancellationToken`s
-//! are dropped (a queued run is cancelled by aborting its tokio task).
+//! The C# `IProgress<double>` and `CancellationToken` both map to
+//! [`TaskProgress`]. Every task here checks [`TaskProgress::stop_requested`]
+//! where upstream checks its token, between its items (gl-1709). The chapter
+//! extractor, the subtitle downloader and audio normalization's ffmpeg run
+//! also take the token itself; the keyframe extractor and the five tasks
+//! gl-2006 lists do not yet, so an item still running when the stop wait ends
+//! is dropped mid-item there.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -58,45 +63,68 @@ use ferrofin_traits::subtitles::{SubtitleManager, SubtitleSearchRequest};
 use ferrofin_traits::system::PathManager;
 use ferrofin_traits::system::ServerApplicationPaths;
 use ferrofin_traits::trickplay::TrickplayManager;
+use ferrofin_util::ticks::TICKS_PER_SECOND;
 use uuid::Uuid;
 
 use crate::db_error::db_err;
 
-use super::{ScheduledTask, TaskProgress};
-
-/// 100-nanosecond ticks per second (the `TaskTriggerInfo` time unit).
-const TICKS_PER_SECOND: i64 = 10_000_000;
+use super::{ScheduledTask, TaskProgress, interval_hours};
 
 /// The upstream Library category's localization key.
 pub(super) const LIBRARY: &str = "TasksLibraryCategory";
 
-/// Items examined per page (the upstream `QueryPageLimit`). The extensions'
-/// library walks (Intro Skipper's queue, Merge Versions) read their rows in
-/// pages of the same size.
-pub const PAGE_SIZE: i32 = 100;
+pub use ferrofin_traits::tasks::PAGE_SIZE;
 
-/// An interval trigger firing every `hours` hours.
-fn interval_hours(hours: i64) -> TaskTriggerInfo {
-    TaskTriggerInfo {
-        type_: TaskTriggerInfoType::IntervalTrigger,
-        interval_ticks: Some(hours * 3600 * TICKS_PER_SECOND),
-        ..TaskTriggerInfo::default()
-    }
+/// A query's items read [`PAGE_SIZE`] at a time, counting those done:
+/// upstream's `GetCount`, then `StartIndex += Pagesize` until the count is
+/// walked, `numComplete++` before each progress report.
+struct Pages<'a> {
+    library: &'a Arc<dyn LibraryManager>,
+    query: &'a InternalItemsQuery,
+    total: i32,
+    start_index: i32,
+    done: i32,
 }
 
-/// Fetches one page of items for a query.
-async fn page(
-    library: &Arc<dyn LibraryManager>,
-    base: &InternalItemsQuery,
-    start_index: i32,
-) -> Result<Vec<BaseItemEntity>, ServiceError> {
-    library
-        .get_item_list(&InternalItemsQuery {
-            start_index: Some(start_index),
-            limit: Some(PAGE_SIZE),
-            ..base.clone()
+impl<'a> Pages<'a> {
+    /// Counts the query's items; no page is read yet.
+    async fn new(
+        library: &'a Arc<dyn LibraryManager>,
+        query: &'a InternalItemsQuery,
+    ) -> Result<Self, ServiceError> {
+        Ok(Self {
+            library,
+            query,
+            total: library.get_count(query).await?.max(0),
+            start_index: 0,
+            done: 0,
         })
-        .await
+    }
+
+    /// The next page, or `None` once the count is walked. A page can come back
+    /// short or empty (items removed since the count, or rows of an unknown
+    /// stored `Type`, which the read skips) with more after it.
+    async fn next(&mut self) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
+        if self.start_index >= self.total {
+            return Ok(None);
+        }
+        let items = self
+            .library
+            .get_item_list(&InternalItemsQuery {
+                start_index: Some(self.start_index),
+                limit: Some(PAGE_SIZE),
+                ..self.query.clone()
+            })
+            .await?;
+        self.start_index += PAGE_SIZE;
+        Ok(Some(items))
+    }
+
+    /// Counts one item done and returns the fraction of the count now done.
+    fn complete_one(&mut self) -> f64 {
+        self.done += 1;
+        f64::from(self.done) / f64::from(self.total.max(1))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -176,24 +204,27 @@ impl ScheduledTask for KeyframeExtractionTask {
             include_owned_items: true,
             ..InternalItemsQuery::default()
         };
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
-        while start_index < total {
-            let items = page(&self.library, &query, start_index).await?;
-            if items.is_empty() {
-                break;
-            }
+        let mut pages = Pages::new(&self.library, &query).await?;
+        while let Some(items) = pages.next().await? {
             for item in &items {
-                done += 1;
-                progress.report(100.0 * f64::from(done) / f64::from(total.max(1)));
+                if progress.stop_requested() {
+                    return Ok(());
+                }
+                progress.report(100.0 * pages.complete_one());
                 let Ok(item_id) = Uuid::parse_str(&item.id) else {
                     continue;
                 };
-                // Only local files supported.
-                let Some(path) = item.path.as_deref().filter(|p| Path::new(p).exists()) else {
+                // Only local files supported: `File.Exists`, false for a disc
+                // rip's folder. `tokio::fs`, as the media-segment task stats.
+                let Some(path) = item.path.as_deref() else {
                     continue;
                 };
+                if !tokio::fs::metadata(path)
+                    .await
+                    .is_ok_and(|meta| meta.is_file())
+                {
+                    continue;
+                }
                 for extractor in &self.extractors {
                     // The cache stores what an extractor extracts.
                     if extractor
@@ -205,7 +236,6 @@ impl ScheduledTask for KeyframeExtractionTask {
                     }
                 }
             }
-            start_index += PAGE_SIZE;
         }
         progress.report(100.0);
         Ok(())
@@ -276,7 +306,9 @@ fn lower_normalization_priority(child: &tokio::process::Child, program: &str) {
 /// Parses the integrated-loudness value from ffmpeg `ebur128` stderr output.
 ///
 /// Port of the C# `^\s+I:\s+(.*?)\s+LUFS` regex: the first summary line of the
-/// form `I: -23.1 LUFS` wins.
+/// form `I: -23.1 LUFS` wins. The value is a float, as upstream's `float.Parse`
+/// and `float?` column make it, widened for the `REAL` column: `-23.1` is
+/// stored as `-23.100000381469727`, as Jellyfin stores it.
 #[must_use]
 pub fn parse_lufs(stderr: &str) -> Option<f64> {
     for line in stderr.lines() {
@@ -287,9 +319,9 @@ pub fn parse_lufs(stderr: &str) -> Option<f64> {
         if parts.next() == Some("I:")
             && let Some(value) = parts.next()
             && parts.next() == Some("LUFS")
-            && let Ok(lufs) = value.parse::<f64>()
+            && let Ok(lufs) = value.parse::<f32>()
         {
-            return Some(lufs);
+            return Some(f64::from(lufs));
         }
     }
     None
@@ -331,8 +363,13 @@ impl AudioNormalizationTask {
         }
     }
 
-    /// Measures integrated LUFS for the given ffmpeg input arguments.
-    async fn measure(&self, input_args: Vec<String>) -> Result<Option<f64>, ServiceError> {
+    /// Measures integrated LUFS for the given ffmpeg input arguments; `None`
+    /// also when the run is asked to stop, which ends ffmpeg.
+    async fn measure(
+        &self,
+        input_args: Vec<String>,
+        progress: &TaskProgress,
+    ) -> Result<Option<f64>, ServiceError> {
         let mut args = vec!["-hide_banner".to_owned()];
         args.extend(input_args);
         args.extend(
@@ -340,11 +377,17 @@ impl AudioNormalizationTask {
                 .iter()
                 .map(|s| (*s).to_owned()),
         );
-        let stderr = match self
-            .runner
-            .run_stderr(&self.encoder.encoder_path(), &args)
+        let program = self.encoder.encoder_path();
+        let Some(run) = progress
+            .cancel_token()
+            .unless_cancelled(self.runner.run_stderr(&program, &args))
             .await
-        {
+        else {
+            // Upstream's `CalculateLUFSAsync` throws here: the run is cancelled.
+            progress.stopped();
+            return Ok(None);
+        };
+        let stderr = match run {
             Ok(stderr) => stderr,
             Err(error) => {
                 tracing::warn!(%error, "failed to start audio normalization analysis");
@@ -372,39 +415,42 @@ impl AudioNormalizationTask {
     }
 
     /// Album pass: concat every track of a multi-track album and measure once.
+    /// Returns how many albums it measured.
     async fn scan_albums(
         &self,
         folder_ids: &[Uuid],
         progress: &TaskProgress,
         base: f64,
         span: f64,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<usize, ServiceError> {
         let query = InternalItemsQuery {
             include_item_types: vec![BaseItemKind::MusicAlbum],
             recursive: true,
             ancestor_ids: folder_ids.to_vec(),
             ..InternalItemsQuery::default()
         };
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
-        while start_index < total {
-            let albums = page(&self.library, &query, start_index).await?;
-            if albums.is_empty() {
-                break;
-            }
+        let mut pages = Pages::new(&self.library, &query).await?;
+        let mut measured = 0;
+        while let Some(albums) = pages.next().await? {
             for album in &albums {
-                done += 1;
-                self.normalize_album(album).await?;
-                progress.report(base + span * f64::from(done) / f64::from(total.max(1)));
+                if progress.stop_requested() {
+                    return Ok(measured);
+                }
+                let fraction = pages.complete_one();
+                measured += usize::from(self.normalize_album(album, progress).await?);
+                progress.report(base + span * fraction);
             }
-            start_index += PAGE_SIZE;
         }
-        Ok(())
+        Ok(measured)
     }
 
-    /// Measures one album's LUFS over its tracks, unless it already has one.
-    async fn normalize_album(&self, album: &BaseItemEntity) -> Result<(), ServiceError> {
+    /// Measures one album's LUFS over its tracks, unless it already has one;
+    /// whether it saved a reading.
+    async fn normalize_album(
+        &self,
+        album: &BaseItemEntity,
+        progress: &TaskProgress,
+    ) -> Result<bool, ServiceError> {
         if album.lufs.is_none()
             && album.normalization_gain.is_none()
             && let Ok(album_id) = Uuid::parse_str(&album.id)
@@ -426,16 +472,23 @@ impl AudioNormalizationTask {
                 .collect();
             // Album gain is useless for single-track albums (upstream skip).
             if track_paths.len() > 1 {
-                tracing::info!(
+                // Information upstream; debug here, one per album: the run's
+                // summary is the info line (LOGGING.md rule 1).
+                tracing::debug!(
                     album = album.name.as_deref().unwrap_or_default(),
+                    item_id = %album_id,
                     "calculating album LUFS"
                 );
-                if let Some(lufs) = self.measure_album(&album.id, &track_paths).await? {
+                if let Some(lufs) = self
+                    .measure_album(&album.id, &track_paths, progress)
+                    .await?
+                {
                     self.save_lufs(&album.id, lufs).await?;
+                    return Ok(true);
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Measures an album's LUFS over an ffmpeg concat list of its tracks.
@@ -443,6 +496,7 @@ impl AudioNormalizationTask {
         &self,
         album_id: &str,
         track_paths: &[String],
+        progress: &TaskProgress,
     ) -> Result<Option<f64>, ServiceError> {
         // Same scratch directory the frame extractor uses, named once on the
         // paths trait so the two cannot drift apart.
@@ -459,14 +513,17 @@ impl AudioNormalizationTask {
         std::fs::write(&concat, lines.join("\n"))
             .map_err(|e| ServiceError::backend(e.to_string()))?;
         let measured = self
-            .measure(vec![
-                "-f".to_owned(),
-                "concat".to_owned(),
-                "-safe".to_owned(),
-                "0".to_owned(),
-                "-i".to_owned(),
-                concat.to_string_lossy().into_owned(),
-            ])
+            .measure(
+                vec![
+                    "-f".to_owned(),
+                    "concat".to_owned(),
+                    "-safe".to_owned(),
+                    "0".to_owned(),
+                    "-i".to_owned(),
+                    concat.to_string_lossy().into_owned(),
+                ],
+                progress,
+            )
             .await;
         if let Err(e) = std::fs::remove_file(&concat) {
             tracing::warn!(path = %concat.display(), error = %e, "failed to delete concat file");
@@ -474,43 +531,42 @@ impl AudioNormalizationTask {
         measured
     }
 
-    /// Track pass: measure each track that has no LUFS yet.
+    /// Track pass: measure each track that has no LUFS yet. Returns how many
+    /// tracks it measured.
     async fn scan_tracks(
         &self,
         folder_ids: &[Uuid],
         progress: &TaskProgress,
         base: f64,
         span: f64,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<usize, ServiceError> {
         let query = InternalItemsQuery {
             include_item_types: vec![BaseItemKind::Audio],
             recursive: true,
             ancestor_ids: folder_ids.to_vec(),
             ..InternalItemsQuery::default()
         };
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
-        while start_index < total {
-            let tracks = page(&self.library, &query, start_index).await?;
-            if tracks.is_empty() {
-                break;
-            }
+        let mut pages = Pages::new(&self.library, &query).await?;
+        let mut measured = 0;
+        while let Some(tracks) = pages.next().await? {
             for track in &tracks {
-                done += 1;
+                if progress.stop_requested() {
+                    return Ok(measured);
+                }
+                let fraction = pages.complete_one();
                 if track.lufs.is_none()
                     && track.normalization_gain.is_none()
                     && let Some(path) = track.path.clone()
                     && crate::media_info_resolver::is_file_protocol(&path)
-                    && let Some(lufs) = self.measure(vec!["-i".to_owned(), path]).await?
+                    && let Some(lufs) = self.measure(vec!["-i".to_owned(), path], progress).await?
                 {
                     self.save_lufs(&track.id, lufs).await?;
+                    measured += 1;
                 }
-                progress.report(base + span * f64::from(done) / f64::from(total.max(1)));
+                progress.report(base + span * fraction);
             }
-            start_index += PAGE_SIZE;
         }
-        Ok(())
+        Ok(measured)
     }
 }
 
@@ -553,9 +609,17 @@ impl ScheduledTask for AudioNormalizationTask {
             progress.report(100.0);
             return Ok(());
         }
-        self.scan_albums(&folder_ids, progress, 0.0, 50.0).await?;
-        self.scan_tracks(&folder_ids, progress, 50.0, 50.0).await?;
-        progress.report(100.0);
+        let albums = self.scan_albums(&folder_ids, progress, 0.0, 50.0).await?;
+        let stopped = progress.stop_requested();
+        let tracks = if stopped {
+            0
+        } else {
+            self.scan_tracks(&folder_ids, progress, 50.0, 50.0).await?
+        };
+        tracing::info!(albums, tracks, "audio normalization: measured LUFS");
+        if !stopped {
+            progress.report(100.0);
+        }
         Ok(())
     }
 }
@@ -602,21 +666,25 @@ impl ChapterImagesTask {
         item_id: Uuid,
         streams: &[ferrofin_db::entities::base_items::MediaStreamInfoEntity],
         extract: bool,
+        cancel: &crate::ScanCancel,
     ) -> Result<bool, ServiceError> {
         // Read just before the refresh, as upstream does: a scan may rewrite
         // a video's chapters while the run works through the page, and the
-        // save and the prune below must not undo that.
+        // save and the prune below must not undo that. Watched from before
+        // the read: a changed file's prune while this refreshes drops the
+        // save, which would put the old file's chapters back over the new
+        // file's, where upstream saves them (gl-1694).
+        let watch = self.chapters.watch_chapter_data(item_id).await;
         let mut chapters = self.chapters.get_chapters(item_id).await?;
         let outcome = self
             .extractor
-            .refresh(
-                video,
-                &mut chapters,
-                Some(streams),
-                extract,
-                &crate::ScanCancel::default(),
-            )
+            .refresh(video, &mut chapters, Some(streams), extract, cancel)
             .await?;
+        if outcome.cancelled {
+            // Upstream's `ThrowIfCancellationRequested` before an extraction:
+            // nothing saved. The run's loop stops without recording a failure.
+            return Ok(false);
+        }
         if outcome.changed {
             // ChapterManager.SaveChapters retains only markers inside runtime.
             let saved = chapters
@@ -624,7 +692,11 @@ impl ChapterImagesTask {
                 .filter(|chapter| chapter.start_position_ticks < video.run_time_ticks.unwrap_or(0))
                 .cloned()
                 .collect::<Vec<_>>();
-            self.chapters.save_chapters(item_id, &saved).await?;
+            if !self.chapters.save_refreshed_chapters(watch, &saved).await? {
+                // The prune took the images this refresh would prune.
+                tracing::debug!(%item_id, "the file changed while its chapter images were refreshed; nothing saved");
+                return Ok(outcome.success);
+            }
         }
         outcome.prune_unused_images(&chapters);
         Ok(outcome.success)
@@ -719,14 +791,13 @@ impl ScheduledTask for ChapterImagesTask {
         // Lossy: the file is only ever appended to, so a key torn mid-write by
         // a crash must cost that one key, not the whole history.
         let mut failed: std::collections::BTreeSet<String> = std::fs::read(&fail_history_path)
-            .map(|bytes| {
+            .map_or_default(|bytes| {
                 String::from_utf8_lossy(&bytes)
                     .split('|')
                     .filter(|s| !s.is_empty())
                     .map(str::to_lowercase)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         // A blocklist this large is almost always the fingerprint of a past
         // systemic failure (an unwritable temp directory failing every
@@ -752,14 +823,8 @@ impl ScheduledTask for ChapterImagesTask {
             recursive: true,
             ..InternalItemsQuery::default()
         };
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
-        while start_index < total {
-            let videos = page(&self.library, &query, start_index).await?;
-            if videos.is_empty() {
-                break;
-            }
+        let mut pages = Pages::new(&self.library, &query).await?;
+        while let Some(videos) = pages.next().await? {
             // The page's streams in one read rather than one per video
             // (gl-1279); like the page's rows, they are not written back.
             // The filter is the loop's skips below.
@@ -770,8 +835,10 @@ impl ScheduledTask for ChapterImagesTask {
                 .collect();
             let streams = self.extractor.streams_batch(&ids).await?;
             for video in &videos {
-                progress.report(100.0 * f64::from(done) / f64::from(total.max(1)));
-                done += 1;
+                if progress.stop_requested() {
+                    return Ok(());
+                }
+                progress.report(100.0 * pages.complete_one());
                 let Some(path) = video.path.as_deref().filter(|path| !path.is_empty()) else {
                     continue;
                 };
@@ -793,14 +860,19 @@ impl ScheduledTask for ChapterImagesTask {
                         item_id,
                         streams.get(&item_id).map_or(&[], Vec::as_slice),
                         !failed.contains(&history_key),
+                        progress.cancel_token(),
                     )
                     .await?;
                 if !success {
+                    // Stopped before or during an extraction: no failure. Upstream's
+                    // history write takes the cancelled token and throws first.
+                    if progress.stop_requested() {
+                        return Ok(());
+                    }
                     append_failure_history(&fail_history_path, &history_key)?;
                     failed.insert(history_key);
                 }
             }
-            start_index += PAGE_SIZE;
         }
         progress.report(100.0);
         Ok(())
@@ -808,8 +880,8 @@ impl ScheduledTask for ChapterImagesTask {
 }
 
 /// Records one extraction failure in the chapter-image failure history as soon
-/// as it happens, as upstream does, so a run the scheduler stops (max runtime,
-/// dashboard Stop, shutdown: its future is dropped) keeps every failure it
+/// as it happens, as upstream does, so a run whose future the scheduler drops
+/// (shutdown, or a stop it did not answer in time) keeps every failure it
 /// found. An append (`|key`, the `|`-separated format upstream reads) instead
 /// of upstream's whole-file rewrite: rewriting per failure made a systemic
 /// failure quadratic in the history's own size.
@@ -892,7 +964,7 @@ impl PeopleValidationTask {
     }
 
     /// Phase 1: merge duplicate people and drop orphans.
-    async fn dedupe_and_orphans(&self) -> Result<(), ServiceError> {
+    async fn dedupe_and_orphans(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
         let dup_groups: Vec<String> = sqlx::query_scalar(
             r#"SELECT GROUP_CONCAT("Id")
                FROM "Peoples"
@@ -903,6 +975,11 @@ impl PeopleValidationTask {
         .await
         .map_err(db_err)?;
         for group in dup_groups {
+            // Each of upstream's merge writes takes the run's token, so a stop
+            // ends the run at the next group's (gl-1709).
+            if progress.stop_requested() {
+                return Ok(());
+            }
             let ids: Vec<&str> = group.split(',').collect();
             let Some((keep, dups)) = ids.split_first() else {
                 continue;
@@ -930,6 +1007,10 @@ impl PeopleValidationTask {
                     .await
                     .map_err(db_err)?;
             }
+        }
+        // The orphan delete takes the token upstream too.
+        if progress.stop_requested() {
+            return Ok(());
         }
         let orphans = sqlx::query(
             r#"DELETE FROM "Peoples"
@@ -1013,6 +1094,11 @@ impl PeopleValidationTask {
         let mut refreshed = 0usize;
         let mut failed = false;
         for (index, id) in ids.iter().enumerate() {
+            // `ThrowIfCancellationRequested()` before each person, in
+            // `PeopleValidator.Run` and `RefreshPeopleImagesAsync` (gl-1709).
+            if progress.stop_requested() {
+                break;
+            }
             if let Ok(item_id) = Uuid::parse_str(id) {
                 match self
                     .providers
@@ -1116,12 +1202,23 @@ impl ScheduledTask for PeopleValidationTask {
             tracing::info!("skipping people validation: a library scan is running");
             return Ok(());
         }
-        self.dedupe_and_orphans().await?;
+        // A stop ends the run between the phases too: each one upstream
+        // takes the run's token (gl-1709).
+        self.dedupe_and_orphans(progress).await?;
+        if progress.stop_requested() {
+            return Ok(());
+        }
         progress.report(33.0);
         self.validate_person_items().await?;
         self.refresh_new_person_items(progress, 50.0, 16.0).await?;
+        if progress.stop_requested() {
+            return Ok(());
+        }
         progress.report(66.0);
         self.refresh_person_items(progress, 66.0, 34.0).await?;
+        if progress.stop_requested() {
+            return Ok(());
+        }
         progress.report(100.0);
         Ok(())
     }
@@ -1203,17 +1300,13 @@ impl ScheduledTask for SubtitleDownloadTask {
             include_owned_items: true,
             ..InternalItemsQuery::default()
         };
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
-        while start_index < total {
-            let videos = page(&self.library, &query, start_index).await?;
-            if videos.is_empty() {
-                break;
-            }
+        let mut pages = Pages::new(&self.library, &query).await?;
+        while let Some(videos) = pages.next().await? {
             for video in &videos {
-                progress.report(100.0 * f64::from(done) / f64::from(total.max(1)));
-                done += 1;
+                if progress.stop_requested() {
+                    return Ok(());
+                }
+                progress.report(100.0 * pages.complete_one());
                 let Some(options) = ferrofin_model::entities_media::owning_library(
                     &folders,
                     video.top_parent_id.as_deref(),
@@ -1225,11 +1318,20 @@ impl ScheduledTask for SubtitleDownloadTask {
                 if !self.downloader.is_task_candidate(video, options).await? {
                     continue;
                 }
-                self.downloader
-                    .download_missing(video, options, &crate::ScanCancel::new())
-                    .await;
+                // `SubtitleScheduledTask.DownloadSubtitles`' rescan: a saved
+                // subtitle has no stream until the video's refresh probes it.
+                if self
+                    .downloader
+                    .download_missing(video, options, progress.cancel_token())
+                    .await
+                    && let Err(error) = self
+                        .library
+                        .refresh_item_metadata(video, &MetadataRefreshOptions::default())
+                        .await
+                {
+                    tracing::error!(item_id = %video.id, path = video.path.as_deref().unwrap_or_default(), %error, "error refreshing a video after its subtitle download");
+                }
             }
-            start_index += PAGE_SIZE;
         }
         progress.report(100.0);
         Ok(())
@@ -1289,20 +1391,15 @@ impl ScheduledTask for LyricDownloadTask {
         vec![interval_hours(24)]
     }
     async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
+        use ferrofin_providers::rate_limit::for_item;
         let query = InternalItemsQuery {
             include_item_types: vec![BaseItemKind::Audio],
             is_virtual_item: Some(false),
             recursive: true,
             ..InternalItemsQuery::default()
         };
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
-        while start_index < total {
-            let items = page(&self.library, &query, start_index).await?;
-            if items.is_empty() {
-                break;
-            }
+        let mut pages = Pages::new(&self.library, &query).await?;
+        while let Some(items) = pages.next().await? {
             let ids: Vec<Uuid> = items
                 .iter()
                 .filter_map(|item| Uuid::parse_str(&item.id).ok())
@@ -1315,28 +1412,35 @@ impl ScheduledTask for LyricDownloadTask {
                 .into_iter()
                 .collect();
             for item in &items {
-                done += 1;
-                progress.report(100.0 * f64::from(done) / f64::from(total.max(1)));
+                // `cancellationToken.ThrowIfCancellationRequested()` before each
+                // item: a stop ends the run here, as stopped (gl-1709).
+                if progress.stop_requested() {
+                    return Ok(());
+                }
+                progress.report(100.0 * pages.complete_one());
                 let Ok(item_id) = Uuid::parse_str(&item.id) else {
                     continue;
                 };
                 if with_lyrics.contains(&item_id) {
                     continue;
                 }
-                match self.lyrics.search_lyrics_automatically(item_id).await {
+                // The lyric providers' failures name the item.
+                let search = self.lyrics.search_lyrics_automatically(item_id);
+                match for_item(item_id, search).await {
                     Ok(results) => {
                         if let Some(first) = results.first()
-                            && let Err(e) = self.lyrics.download_lyrics(item_id, &first.id).await
+                            && let Err(e) =
+                                for_item(item_id, self.lyrics.download_lyrics(item_id, &first.id))
+                                    .await
                         {
-                            tracing::warn!(item = %item.id, error = %e, "lyric download failed");
+                            tracing::warn!(%item_id, error = %e, "lyric download failed");
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(item = %item.id, error = %e, "lyric search failed");
+                        tracing::warn!(%item_id, error = %e, "lyric search failed");
                     }
                 }
             }
-            start_index += PAGE_SIZE;
         }
         progress.report(100.0);
         Ok(())
@@ -1412,22 +1516,43 @@ impl TmdbUpcomingEpisodesTask {
             .library
             .get_item_ids(&virtual_of(BaseItemKind::Episode))
             .await?;
+        let mut removed = 0;
+        // `ThrowIfCancellationRequested()` before each virtual episode and
+        // each virtual season (gl-1709); the count is logged all the same.
+        let mut stopped = false;
         for (i, id) in episodes.iter().enumerate() {
-            tracing::info!(
+            if progress.stop_requested() {
+                stopped = true;
+                break;
+            }
+            // Information upstream; debug here, one per episode: the count
+            // below is the info line (LOGGING.md rule 1), as the scan's own
+            // removals are.
+            tracing::debug!(
                 item_id = %id,
                 "removing a virtual episode: the TMDb missing episode provider is disabled"
             );
-            if let Err(err) = self.library.delete_item(*id, &options).await {
-                tracing::warn!(item_id = %id, %err, "could not remove the virtual episode");
+            match self.library.delete_item(*id, &options).await {
+                Ok(()) => removed += 1,
+                Err(err) => {
+                    tracing::warn!(item_id = %id, %err, "could not remove the virtual episode");
+                }
             }
             #[allow(clippy::cast_precision_loss)] // a progress ratio
             progress.report(95.0 * (i + 1) as f64 / episodes.len() as f64);
         }
-        for season in self
-            .library
-            .get_item_ids(&virtual_of(BaseItemKind::Season))
-            .await?
-        {
+        let seasons = if stopped {
+            Vec::new()
+        } else {
+            self.library
+                .get_item_ids(&virtual_of(BaseItemKind::Season))
+                .await?
+        };
+        for season in seasons {
+            if progress.stop_requested() {
+                stopped = true;
+                break;
+            }
             let episodes = self
                 .library
                 .get_item_ids(&InternalItemsQuery {
@@ -1444,7 +1569,15 @@ impl TmdbUpcomingEpisodesTask {
                 tracing::warn!(item_id = %season, %err, "could not remove the virtual season");
             }
         }
-        progress.report(100.0);
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                "removed the virtual episodes: the TMDb missing episode provider is disabled"
+            );
+        }
+        if !stopped {
+            progress.report(100.0);
+        }
         Ok(())
     }
 
@@ -1502,6 +1635,10 @@ impl ScheduledTask for TmdbUpcomingEpisodesTask {
                 ..InternalItemsQuery::default()
             })
             .await?;
+        // Only the id (for the log) and the path (the refresh's target) are
+        // kept, not the rows: the refresh loop below runs for hours. The list
+        // itself stays one query, as upstream's: its `SortName` order is not
+        // total, so `OFFSET` pages could skip or repeat a tied series.
         let mut series = Vec::new();
         for row in candidates {
             let Ok(id) = Uuid::parse_str(&row.id) else {
@@ -1511,7 +1648,7 @@ impl ScheduledTask for TmdbUpcomingEpisodesTask {
             let ended = crate::item_data::read_series_status(row.data.as_deref())
                 .is_some_and(|status| status.eq_ignore_ascii_case("Ended"));
             if !ended || !self.library_enabled(id, &settings).await? {
-                series.push(row);
+                series.push((row.id, row.path));
             }
         }
         if series.is_empty() {
@@ -1523,8 +1660,12 @@ impl ScheduledTask for TmdbUpcomingEpisodesTask {
             image_refresh_mode: ferrofin_traits::providers::MetadataRefreshMode::ValidationOnly,
             ..MetadataRefreshOptions::default()
         };
-        for (i, row) in series.iter().enumerate() {
-            if let Some(path) = row.path.clone().filter(|p| !p.is_empty()) {
+        for (i, (id, path)) in series.iter().enumerate() {
+            // `ThrowIfCancellationRequested()` before each series (gl-1709).
+            if progress.stop_requested() {
+                return Ok(());
+            }
+            if let Some(path) = path.clone().filter(|p| !p.is_empty()) {
                 match self
                     .library
                     .run_refresh_scan(
@@ -1540,7 +1681,7 @@ impl ScheduledTask for TmdbUpcomingEpisodesTask {
                         return Ok(());
                     }
                     Err(err) => tracing::warn!(
-                        item_id = %row.id,
+                        item_id = %id,
                         %err,
                         "could not refresh the series' upcoming episodes"
                     ),
@@ -1565,21 +1706,24 @@ pub struct TrickplayImagesTask {
     library: Arc<dyn LibraryManager>,
     folders: Arc<dyn VirtualFolderManager>,
     trickplay: Arc<dyn TrickplayManager>,
+    streams: Arc<dyn MediaStreamRepository>,
 }
 
 impl TrickplayImagesTask {
-    /// Builds the task over the library, virtual-folder (per-library options)
-    /// and trickplay-manager seams.
+    /// Builds the task over the library, virtual-folder (per-library options),
+    /// trickplay-manager and stored-stream seams.
     #[must_use]
     pub fn new(
         library: Arc<dyn LibraryManager>,
         folders: Arc<dyn VirtualFolderManager>,
         trickplay: Arc<dyn TrickplayManager>,
+        streams: Arc<dyn MediaStreamRepository>,
     ) -> Self {
         Self {
             library,
             folders,
             trickplay,
+            streams,
         }
     }
 }
@@ -1636,16 +1780,24 @@ impl ScheduledTask for TrickplayImagesTask {
             );
         }
         let mut complete = true;
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
-        while start_index < total {
-            let items = page(&self.library, &query, start_index).await?;
-            if items.is_empty() {
-                break;
-            }
+        let mut pages = Pages::new(&self.library, &query).await?;
+        while let Some(items) = pages.next().await? {
+            // Each video gets its page row, as upstream hands over the page's
+            // `Video`, and the page's streams, read once (gl-1375). The filter
+            // is the loop's skips below.
+            let ids: Vec<Uuid> = items
+                .iter()
+                .filter(|item| crate::trickplay_manager::is_library_video(item))
+                .filter_map(|item| Uuid::parse_str(&item.id).ok())
+                .collect();
+            let page_streams = self.streams.get_media_streams_batch(&ids).await?;
             for item in &items {
-                done += 1;
+                // `cancellationToken.ThrowIfCancellationRequested()` before each
+                // item: a stop ends the run here, as stopped (gl-1709).
+                if progress.stop_requested() {
+                    return Ok(());
+                }
+                let fraction = pages.complete_one();
                 // The pin declares SourceTypes but never consumes it in query
                 // translation. Retain physical Video kinds, including channel
                 // VOD rows; the manager checks live-stream completion.
@@ -1661,15 +1813,22 @@ impl ScheduledTask for TrickplayImagesTask {
                 .and_then(|folder| folder.library_options.clone())
                 .unwrap_or_default();
                 if let Ok(item_id) = Uuid::parse_str(&item.id) {
+                    let streams = page_streams.get(&item_id).map_or(&[][..], Vec::as_slice);
                     let refreshed = match &check {
                         Some(check) => self
                             .trickplay
-                            .check_trickplay_data(item_id, check, &options)
+                            .check_trickplay_for_media(item_id, item, streams, check, &options)
                             .await
                             .map(|matched| complete &= matched),
                         None => {
                             self.trickplay
-                                .refresh_trickplay_data(item_id, false, &options)
+                                .refresh_trickplay_for_media(
+                                    item_id,
+                                    item,
+                                    Some(streams),
+                                    false,
+                                    &options,
+                                )
                                 .await
                         }
                     };
@@ -1678,9 +1837,8 @@ impl ScheduledTask for TrickplayImagesTask {
                         tracing::warn!(item_id = %item.id, error = %e, "trickplay generation failed");
                     }
                 }
-                progress.report(100.0 * f64::from(done) / f64::from(total.max(1)));
+                progress.report(100.0 * fraction);
             }
-            start_index += PAGE_SIZE;
         }
         if let Some(check) = check {
             if complete {
@@ -1754,6 +1912,10 @@ impl ScheduledTask for MediaSegmentExtractionTask {
         vec![interval_hours(12)]
     }
     async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
+        // `ExecuteAsync` opens with `ThrowIfCancellationRequested()`.
+        if progress.stop_requested() {
+            return Ok(());
+        }
         progress.report(0.0);
         let query = InternalItemsQuery {
             media_types: vec![MediaType::Video, MediaType::Audio],
@@ -1770,17 +1932,16 @@ impl ScheduledTask for MediaSegmentExtractionTask {
             include_owned_items: true,
             ..InternalItemsQuery::default()
         };
-        let total = self.library.get_count(&query).await?.max(0);
-        let mut done = 0i32;
-        let mut start_index = 0i32;
+        let mut pages = Pages::new(&self.library, &query).await?;
         let mut providers_run = 0usize;
-        while start_index < total {
-            let items = page(&self.library, &query, start_index).await?;
-            if items.is_empty() {
-                break;
-            }
+        while let Some(items) = pages.next().await? {
             for item in &items {
-                done += 1;
+                // `cancellationToken.ThrowIfCancellationRequested()` before each
+                // item: a stop ends the run here, as stopped (gl-1709).
+                if progress.stop_requested() {
+                    return Ok(());
+                }
+                let fraction = pages.complete_one();
                 // Only local files are supported (upstream's `IsFileProtocol
                 // && File.Exists`); a missing file — or a directory, a disc
                 // rip's, which `File.Exists` is false for — is skipped, not an
@@ -1800,22 +1961,25 @@ impl ScheduledTask for MediaSegmentExtractionTask {
                         {
                             Ok(ran) => providers_run += ran,
                             Err(e) => {
-                                tracing::warn!(item = %item.id, path, error = %e, "media segment providers failed");
+                                tracing::warn!(item_id = %item.id, path, error = %e, "media segment providers failed");
                             }
                         },
                         // A row whose id is not a GUID cannot be addressed by
                         // any provider; saying so keeps "4000 items, 0
                         // providers ran" answerable.
                         Err(e) => {
-                            tracing::debug!(item = %item.id, error = %e, "skipping item with an unparseable id");
+                            tracing::debug!(item_id = %item.id, error = %e, "skipping item with an unparseable id");
                         }
                     }
                 }
-                progress.report(100.0 * f64::from(done) / f64::from(total.max(1)));
+                progress.report(100.0 * fraction);
             }
-            start_index += PAGE_SIZE;
         }
-        tracing::info!(items = done, providers_run, "media segment scan finished");
+        tracing::info!(
+            items = pages.done,
+            providers_run,
+            "media segment scan finished"
+        );
         progress.report(100.0);
         Ok(())
     }
@@ -1885,7 +2049,7 @@ mod tests {
             .await
             .expect("sh runs");
         assert_eq!(stderr, "title: caf\u{fffd}\n    I: -23.1 LUFS\n");
-        assert_eq!(parse_lufs(&stderr), Some(-23.1));
+        assert_eq!(parse_lufs(&stderr), Some(f64::from(-23.1_f32)));
 
         let clean = super::TokioFfmpegRunner
             .run_stderr("sh", &["-c".to_owned(), "printf 'ok' >&2".to_owned()])
@@ -1905,7 +2069,9 @@ mod tests {
             "    I:         -23.1 LUFS\n",
             "    Threshold: -33.6 LUFS\n",
         );
-        assert_eq!(parse_lufs(stderr), Some(-23.1));
+        // Parsed as a float, as upstream's `float.Parse`, and stored widened,
+        // as its `float?` column is: not -23.1.
+        assert_eq!(parse_lufs(stderr), Some(-23.100_000_381_469_727));
         assert_eq!(parse_lufs("no summary here"), None);
         assert_eq!(parse_lufs("    I: not-a-number LUFS"), None);
         assert_eq!(parse_lufs("I: -21.0 LUFS"), None);
@@ -2111,11 +2277,14 @@ mod tests {
         }
     }
 
-    /// A [`SubtitleManager`] fake recording searches/downloads.
+    /// A [`SubtitleManager`] fake recording searches/downloads, and the
+    /// run's progress as each search starts.
     #[derive(Default)]
     struct FakeSubtitles {
         searches: Mutex<Vec<SubtitleSearchRequest>>,
         downloads: Mutex<Vec<(Uuid, String)>>,
+        progress: TaskProgress,
+        progress_at_search: Mutex<Vec<f64>>,
     }
 
     #[async_trait]
@@ -2125,6 +2294,10 @@ mod tests {
             request: &SubtitleSearchRequest,
         ) -> Result<Vec<RemoteSubtitleInfo>, ServiceError> {
             self.searches.lock().expect("lock").push(request.clone());
+            self.progress_at_search
+                .lock()
+                .expect("lock")
+                .push(self.progress.current());
             Ok(vec![RemoteSubtitleInfo {
                 id: Some("sub-1".to_owned()),
                 is_hash_match: Some(true),
@@ -2160,6 +2333,9 @@ mod tests {
             })
         }
         async fn delete_subtitles(&self, _item_id: Uuid, _index: i32) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn drop_missing_subtitle_rows(&self, _item_id: Uuid) -> Result<(), ServiceError> {
             unimplemented!("fake")
         }
         async fn get_supported_providers(
@@ -2354,6 +2530,8 @@ mod tests {
         stall_after_reads: std::sync::atomic::AtomicUsize,
         reads: std::sync::atomic::AtomicUsize,
         stalled: tokio::sync::Notify,
+        /// Cancelled by every read: a stop landing while a video refreshes.
+        stop_on_read: Mutex<Option<crate::ScanCancel>>,
     }
 
     #[async_trait]
@@ -2383,6 +2561,9 @@ mod tests {
             if self.fail_read.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(ServiceError::backend("temporary chapter read failure"));
             }
+            if let Some(stop) = self.stop_on_read.lock().expect("lock").as_ref() {
+                stop.cancel();
+            }
             let reads = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if reads
                 >= self
@@ -2403,9 +2584,26 @@ mod tests {
     /// one page of items from a single list query. The long-running tasks run
     /// ffmpeg or network work per item, so a task that loads the whole library
     /// at once holds every row for hours; over this fake it fails instead.
+    ///
+    /// Every other method, defaulted ones included, forwards to the real
+    /// manager, so a task test runs the real body, never a trait default;
+    /// `missing_trait_methods` fails clippy when a method is left out.
     struct OnePageAtATime(Arc<dyn LibraryManager>);
 
+    impl OnePageAtATime {
+        fn one_page(items: Vec<BaseItemEntity>) -> Result<Vec<BaseItemEntity>, ServiceError> {
+            if items.len() > usize::try_from(PAGE_SIZE).expect("page size") {
+                return Err(ServiceError::backend(format!(
+                    "{} items in one list: page the query",
+                    items.len()
+                )));
+            }
+            Ok(items)
+        }
+    }
+
     #[async_trait]
+    #[deny(clippy::missing_trait_methods)]
     impl LibraryManager for OnePageAtATime {
         async fn get_item_by_id(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
             self.0.get_item_by_id(id).await
@@ -2415,6 +2613,13 @@ mod tests {
             query: &InternalItemsQuery,
         ) -> Result<ferrofin_model::querying::QueryResult<BaseItemEntity>, ServiceError> {
             self.0.query_items(query).await
+        }
+        async fn apply_user_view_builder(
+            &self,
+            query: &mut InternalItemsQuery,
+            view: &BaseItemEntity,
+        ) -> Result<(Option<BaseItemKind>, bool), ServiceError> {
+            self.0.apply_user_view_builder(query, view).await
         }
         async fn get_item_ids(
             &self,
@@ -2426,14 +2631,7 @@ mod tests {
             &self,
             query: &InternalItemsQuery,
         ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-            let items = self.0.get_item_list(query).await?;
-            if items.len() > usize::try_from(PAGE_SIZE).expect("page size") {
-                return Err(ServiceError::backend(format!(
-                    "{} items in one list: page the query",
-                    items.len()
-                )));
-            }
-            Ok(items)
+            Self::one_page(self.0.get_item_list(query).await?)
         }
         async fn get_latest_item_list(
             &self,
@@ -2441,13 +2639,6 @@ mod tests {
             collection_type: ferrofin_model::data::CollectionType,
         ) -> Result<Vec<BaseItemEntity>, ServiceError> {
             self.0.get_latest_item_list(query, collection_type).await
-        }
-        async fn create_items(
-            &self,
-            items: &[BaseItemEntity],
-            parent_id: Option<Uuid>,
-        ) -> Result<(), ServiceError> {
-            self.0.create_items(items, parent_id).await
         }
         async fn update_items(
             &self,
@@ -2544,6 +2735,328 @@ mod tests {
         }
         async fn queue_library_scan(&self) -> Result<(), ServiceError> {
             self.0.queue_library_scan().await
+        }
+        async fn get_item_by_id_for_user(
+            &self,
+            id: Uuid,
+            user: Option<&ferrofin_db::entities::users::UserEntity>,
+        ) -> Result<Option<BaseItemEntity>, ServiceError> {
+            self.0.get_item_by_id_for_user(id, user).await
+        }
+        async fn get_item_by_id_for_user_with_chain(
+            &self,
+            id: Uuid,
+            user: Option<&ferrofin_db::entities::users::UserEntity>,
+        ) -> Result<Option<(BaseItemEntity, Vec<BaseItemEntity>)>, ServiceError> {
+            self.0.get_item_by_id_for_user_with_chain(id, user).await
+        }
+        async fn containing_folder_path(&self, item: &BaseItemEntity) -> Option<String> {
+            self.0.containing_folder_path(item).await
+        }
+        async fn get_inherited_content_type(
+            &self,
+            item: &BaseItemEntity,
+        ) -> Result<Option<ferrofin_model::data::CollectionType>, ServiceError> {
+            self.0.get_inherited_content_type(item).await
+        }
+        async fn get_configured_content_type(
+            &self,
+            item: &BaseItemEntity,
+        ) -> Result<Option<ferrofin_model::data::CollectionType>, ServiceError> {
+            self.0.get_configured_content_type(item).await
+        }
+        async fn build_access_filter(
+            &self,
+            user: &ferrofin_db::entities::users::UserEntity,
+        ) -> Result<Option<InternalItemsQuery>, ServiceError> {
+            self.0.build_access_filter(user).await
+        }
+        async fn is_item_visible(
+            &self,
+            item: &BaseItemEntity,
+            user: &ferrofin_db::entities::users::UserEntity,
+        ) -> Result<bool, ServiceError> {
+            self.0.is_item_visible(item, user).await
+        }
+        async fn filter_visible_items(
+            &self,
+            items: Vec<BaseItemEntity>,
+            user: &ferrofin_db::entities::users::UserEntity,
+        ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+            self.0.filter_visible_items(items, user).await
+        }
+        async fn is_item_visible_standalone(
+            &self,
+            item: &BaseItemEntity,
+            user: &ferrofin_db::entities::users::UserEntity,
+        ) -> Result<bool, ServiceError> {
+            self.0.is_item_visible_standalone(item, user).await
+        }
+        async fn get_visible_item_ids(
+            &self,
+            ids: &[Uuid],
+            user: &ferrofin_db::entities::users::UserEntity,
+        ) -> Result<Vec<Uuid>, ServiceError> {
+            self.0.get_visible_item_ids(ids, user).await
+        }
+        async fn filter_visible_items_standalone(
+            &self,
+            items: Vec<BaseItemEntity>,
+            user: &ferrofin_db::entities::users::UserEntity,
+        ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+            self.0.filter_visible_items_standalone(items, user).await
+        }
+        async fn get_parentally_allowed_item_ids(
+            &self,
+            ids: &[Uuid],
+            user: &ferrofin_db::entities::users::UserEntity,
+        ) -> Result<Vec<Uuid>, ServiceError> {
+            self.0.get_parentally_allowed_item_ids(ids, user).await
+        }
+        async fn get_extra_owner_ids_batch(
+            &self,
+            items: &[BaseItemEntity],
+        ) -> Result<std::collections::HashMap<Uuid, Vec<Uuid>>, ServiceError> {
+            self.0.get_extra_owner_ids_batch(items).await
+        }
+        async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
+            self.0.item_exists(id).await
+        }
+        async fn get_item_images(
+            &self,
+            item_id: Uuid,
+        ) -> Result<Vec<ferrofin_traits::options::ItemImageInfo>, ServiceError> {
+            self.0.get_item_images(item_id).await
+        }
+        async fn get_item_images_to_serve(
+            &self,
+            item_id: Uuid,
+        ) -> Result<ferrofin_traits::options::ItemImagesToServe, ServiceError> {
+            self.0.get_item_images_to_serve(item_id).await
+        }
+        async fn get_chapter_image(
+            &self,
+            item_id: Uuid,
+            index: i32,
+        ) -> Result<Option<ferrofin_traits::options::ItemImageInfo>, ServiceError> {
+            self.0.get_chapter_image(item_id, index).await
+        }
+        async fn swap_images(
+            &self,
+            item_id: Uuid,
+            image_type: ferrofin_model::entities::ImageType,
+            index1: i32,
+            index2: i32,
+        ) -> Result<bool, ServiceError> {
+            self.0
+                .swap_images(item_id, image_type, index1, index2)
+                .await
+        }
+        async fn get_ancestors(
+            &self,
+            item_id: Uuid,
+        ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
+            self.0.get_ancestors(item_id).await
+        }
+        async fn get_user_root_folder(&self) -> Result<Option<BaseItemEntity>, ServiceError> {
+            self.0.get_user_root_folder().await
+        }
+        async fn get_episode_order_rows(
+            &self,
+            query: &InternalItemsQuery,
+        ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+            Self::one_page(self.0.get_episode_order_rows(query).await?)
+        }
+        async fn update_item_provider_ids(
+            &self,
+            item_id: Uuid,
+            provider_ids: &[(String, String)],
+        ) -> Result<(), ServiceError> {
+            self.0.update_item_provider_ids(item_id, provider_ids).await
+        }
+        async fn update_item_rating(&self, item: BaseItemEntity) -> Result<(), ServiceError> {
+            self.0.update_item_rating(item).await
+        }
+        async fn get_locked_fields_batch(
+            &self,
+            item_ids: &[Uuid],
+        ) -> Result<
+            std::collections::HashMap<Uuid, Vec<ferrofin_model::entities::MetadataField>>,
+            ServiceError,
+        > {
+            self.0.get_locked_fields_batch(item_ids).await
+        }
+        async fn update_item_locked_fields(
+            &self,
+            item_id: Uuid,
+            field_ids: &[i32],
+        ) -> Result<(), ServiceError> {
+            self.0.update_item_locked_fields(item_id, field_ids).await
+        }
+        async fn merge_versions(&self, ids: &[Uuid]) -> Result<(), ServiceError> {
+            self.0.merge_versions(ids).await
+        }
+        async fn remove_alternate_sources(&self, item_id: Uuid) -> Result<(), ServiceError> {
+            self.0.remove_alternate_sources(item_id).await
+        }
+        async fn get_additional_parts(
+            &self,
+            video: &BaseItemEntity,
+            user: Option<&ferrofin_db::entities::users::UserEntity>,
+        ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+            self.0.get_additional_parts(video, user).await
+        }
+        async fn update_people(
+            &self,
+            item: &BaseItemEntity,
+            people: &[ferrofin_db::entities::base_items::PeopleEntity],
+        ) -> Result<(), ServiceError> {
+            self.0.update_people(item, people).await
+        }
+        async fn get_people_page(
+            &self,
+            query: &ferrofin_traits::options::InternalPeopleQuery,
+        ) -> Result<
+            ferrofin_model::querying::QueryResult<ferrofin_db::entities::base_items::PeopleEntity>,
+            ServiceError,
+        > {
+            self.0.get_people_page(query).await
+        }
+        async fn get_people_batch(
+            &self,
+            item_ids: &[Uuid],
+        ) -> Result<
+            std::collections::HashMap<Uuid, Vec<ferrofin_db::entities::base_items::PeopleEntity>>,
+            ServiceError,
+        > {
+            self.0.get_people_batch(item_ids).await
+        }
+        fn empty_by_name_item(&self, kind: BaseItemKind) -> BaseItemEntity {
+            self.0.empty_by_name_item(kind)
+        }
+        async fn find_named_item(
+            &self,
+            kind: BaseItemKind,
+            name: &str,
+        ) -> Result<Option<BaseItemEntity>, ServiceError> {
+            self.0.find_named_item(kind, name).await
+        }
+        async fn get_named_item(
+            &self,
+            kind: BaseItemKind,
+            name: &str,
+        ) -> Result<Option<BaseItemEntity>, ServiceError> {
+            self.0.get_named_item(kind, name).await
+        }
+        async fn get_people_items(
+            &self,
+            query: &ferrofin_traits::options::InternalPeopleQuery,
+        ) -> Result<ferrofin_model::querying::QueryResult<BaseItemEntity>, ServiceError> {
+            self.0.get_people_items(query).await
+        }
+        async fn get_named_items(
+            &self,
+            kind: BaseItemKind,
+            names: &[String],
+        ) -> Result<Vec<Option<BaseItemEntity>>, ServiceError> {
+            self.0.get_named_items(kind, names).await
+        }
+        async fn get_named_item_ids(
+            &self,
+            kind: BaseItemKind,
+            names: &[String],
+        ) -> Result<Vec<Option<Uuid>>, ServiceError> {
+            self.0.get_named_item_ids(kind, names).await
+        }
+        async fn get_years(
+            &self,
+            query: &InternalItemsQuery,
+        ) -> Result<ferrofin_model::querying::QueryResult<BaseItemEntity>, ServiceError> {
+            self.0.get_years(query).await
+        }
+        async fn get_distinct_years(
+            &self,
+            query: &InternalItemsQuery,
+        ) -> Result<Vec<i32>, ServiceError> {
+            self.0.get_distinct_years(query).await
+        }
+        async fn get_tag_names(
+            &self,
+            query: &InternalItemsQuery,
+        ) -> Result<Vec<String>, ServiceError> {
+            self.0.get_tag_names(query).await
+        }
+        async fn get_media_stream_languages_by_type(
+            &self,
+            stream_types: &[ferrofin_model::entities::MediaStreamType],
+            query: &InternalItemsQuery,
+        ) -> Result<
+            std::collections::HashMap<ferrofin_model::entities::MediaStreamType, Vec<String>>,
+            ServiceError,
+        > {
+            self.0
+                .get_media_stream_languages_by_type(stream_types, query)
+                .await
+        }
+        async fn queue_library_scan_scoped(&self, library_id: Uuid) -> Result<(), ServiceError> {
+            self.0.queue_library_scan_scoped(library_id).await
+        }
+        async fn queue_refresh_scan(
+            &self,
+            target: ferrofin_traits::library::ScanTarget,
+            options: &MetadataRefreshOptions,
+        ) -> Result<(), ServiceError> {
+            self.0.queue_refresh_scan(target, options).await
+        }
+        async fn run_refresh_scan(
+            &self,
+            target: ferrofin_traits::library::ScanTarget,
+            options: &MetadataRefreshOptions,
+        ) -> Result<bool, ServiceError> {
+            self.0.run_refresh_scan(target, options).await
+        }
+        async fn queue_item_refresh(
+            &self,
+            item: &BaseItemEntity,
+            options: &MetadataRefreshOptions,
+        ) -> Result<(), ServiceError> {
+            self.0.queue_item_refresh(item, options).await
+        }
+        async fn refresh_item_metadata(
+            &self,
+            item: &BaseItemEntity,
+            options: &MetadataRefreshOptions,
+        ) -> Result<bool, ServiceError> {
+            self.0.refresh_item_metadata(item, options).await
+        }
+        async fn refresh_full_item(
+            &self,
+            item: &BaseItemEntity,
+            options: &MetadataRefreshOptions,
+        ) -> Result<bool, ServiceError> {
+            self.0.refresh_full_item(item, options).await
+        }
+        async fn run_library_scan(
+            &self,
+            trigger: ferrofin_traits::library::ScanTrigger,
+            progress: Option<ferrofin_traits::library::ScanProgressSink>,
+        ) -> Result<bool, ServiceError> {
+            self.0.run_library_scan(trigger, progress).await
+        }
+        async fn run_requested_library_scans(
+            &self,
+            progress: Option<ferrofin_traits::library::ScanProgressSink>,
+        ) -> Result<bool, ServiceError> {
+            self.0.run_requested_library_scans(progress).await
+        }
+        async fn stopped_scan_ended(&self) {
+            self.0.stopped_scan_ended().await;
+        }
+        fn is_scan_running(&self) -> bool {
+            self.0.is_scan_running()
+        }
+        async fn shutdown_scans(&self) {
+            self.0.shutdown_scans().await;
         }
     }
 
@@ -2644,7 +3157,26 @@ mod tests {
             paths,
         );
         assert_eq!(task.key(), "AudioNormalization");
-        task.execute(&TaskProgress::default()).await.expect("run");
+        // gl-275: one info line for the run, the album's own line at debug.
+        let logs = crate::test_support::CapturedLogs::default();
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .finish(),
+            );
+            task.execute(&TaskProgress::default()).await.expect("run");
+        }
+        let text = logs.text();
+        assert!(!text.contains("calculating album LUFS"), "{text}");
+        let summaries: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("audio normalization: measured LUFS"))
+            .collect();
+        assert_eq!(summaries.len(), 1, "{text}");
+        assert!(summaries[0].contains("albums=1 tracks=2"), "{text}");
 
         let lufs: Vec<(String, Option<f64>)> =
             sqlx::query_as(r#"SELECT "Id", "LUFS" FROM "BaseItems" WHERE "LUFS" IS NOT NULL"#)
@@ -2672,6 +3204,64 @@ mod tests {
         assert!(calls[0].iter().any(|a| a == "concat"));
     }
 
+    /// A stop cuts an album measurement's ffmpeg off: no reading, the concat
+    /// list removed, the run stopped (upstream's `CalculateLUFSAsync` throws,
+    /// and its `finally` deletes the list).
+    #[tokio::test]
+    async fn a_stop_ends_an_album_measurement_and_removes_its_concat_list() {
+        let db = test_db().await;
+        let media = tempfile::tempdir().expect("tempdir");
+        let paths = Arc::new(crate::FerrofinServerApplicationPaths::new(
+            media.path().join("data"),
+            media.path().join("logs"),
+            media.path().join("config"),
+            media.path().join("cache"),
+            media.path().join("web"),
+        ));
+        let concat = Path::new(&paths.temp_path()).join("album.concat");
+        let task = AudioNormalizationTask::new(
+            db.clone(),
+            library_manager_over(db.clone()),
+            Arc::new(FakeFolders(Vec::new())),
+            Arc::new(FakeEncoder {
+                fail_extract: false,
+            }),
+            Arc::new(EndlessRunner),
+            paths,
+        );
+        let progress = TaskProgress::default();
+        let stop = progress.cancel_token().clone();
+        let tracks = ["a.flac".to_owned(), "b.flac".to_owned()];
+        let stopped = async {
+            tokio::join!(task.measure_album("album", &tracks, &progress), async {
+                while !concat.exists() {
+                    tokio::task::yield_now().await;
+                }
+                stop.cancel();
+            })
+        };
+        let (measured, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+            .await
+            .expect("the stop ends the measurement");
+        assert_eq!(measured.expect("measure"), None);
+        assert!(progress.was_stopped(), "the run is recorded Cancelled");
+        assert!(!concat.exists(), "the concat list is removed");
+    }
+
+    /// An ffmpeg that never exits.
+    struct EndlessRunner;
+
+    #[async_trait]
+    impl FfmpegRunner for EndlessRunner {
+        async fn run_stderr(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> Result<String, ServiceError> {
+            std::future::pending().await
+        }
+    }
+
     /// The measured value is assigned to `BaseItem.LUFS`, whose setter runs
     /// `FiniteOrNull`: a `nan` or infinite reading is no measurement, so
     /// nothing is stored and the next run measures again.
@@ -2683,6 +3273,8 @@ mod tests {
             ("nan", None),
             ("-inf", None),
             ("inf", None),
+            // Past a float's range: parsed as infinity, so no measurement.
+            ("1e39", None),
             ("-21.5", Some(-21.5)),
         ] {
             let task = AudioNormalizationTask::new(
@@ -2705,7 +3297,10 @@ mod tests {
                 )),
             );
             let measured = task
-                .measure(vec!["-i".to_owned(), "t.flac".to_owned()])
+                .measure(
+                    vec!["-i".to_owned(), "t.flac".to_owned()],
+                    &TaskProgress::default(),
+                )
                 .await
                 .expect("measure");
             assert_eq!(measured, expected, "{reading}");
@@ -3128,6 +3723,74 @@ mod tests {
         assert_eq!(downloads.as_slice(), &[(movie, "sub-1".to_owned())]);
     }
 
+    /// The scans a library manager was asked to run, by scope.
+    #[derive(Default)]
+    struct RecordingScans(Mutex<Vec<ferrofin_traits::library::ScanTarget>>);
+
+    #[async_trait]
+    impl crate::library_manager::ScanRunner for RecordingScans {
+        async fn run(
+            &self,
+            scope: &ferrofin_traits::library::ScanTarget,
+            _run: crate::library_scan::ScanRun<'_>,
+        ) -> Result<crate::library_scan::ScanOutcome, ServiceError> {
+            self.0.lock().expect("lock").push(scope.clone());
+            Ok(crate::library_scan::ScanOutcome::default())
+        }
+    }
+
+    /// `SubtitleScheduledTask.DownloadSubtitles`: a video a subtitle was
+    /// saved for is refreshed, whose probe records the new stream (gl-1641).
+    #[tokio::test]
+    async fn subtitle_download_refreshes_the_video_it_saved_for() {
+        let db = test_db().await;
+        let media = tempfile::tempdir().expect("tempdir");
+        let scans = Arc::new(RecordingScans::default());
+        let library: Arc<dyn LibraryManager> = Arc::new(
+            crate::test_support::concrete_library_manager_over(db.clone())
+                .with_scan_runner(scans.clone()),
+        );
+        let (folder, movie) = (Uuid::from_u128(0x5F), Uuid::from_u128(0x52));
+        // A video in a library refreshes through the scan of its path.
+        crate::test_support::seed_top_parented_item(
+            &db,
+            movie,
+            BaseItemKind::Movie,
+            "Film",
+            folder,
+        )
+        .await;
+        let path = media.path().join("film.mkv");
+        std::fs::write(&path, b"x").expect("write");
+        set_path(&db, movie, &path.to_string_lossy()).await;
+        set_media_type(&db, movie, "Video").await;
+        let subtitles = Arc::new(FakeSubtitles::default());
+        let task = SubtitleDownloadTask::new(
+            library,
+            Arc::new(folder_with(
+                LibraryOptions {
+                    subtitle_download_languages: Some(vec!["eng".to_owned()]),
+                    ..LibraryOptions::default()
+                },
+                Some(folder),
+                &media.path().to_string_lossy(),
+            )),
+            Arc::new(crate::subtitle_downloader::SubtitleDownloader::new(
+                &(subtitles.clone() as Arc<dyn SubtitleManager>),
+                Arc::new(FakeStreams::new(Vec::new())),
+            )),
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+
+        assert_eq!(subtitles.downloads.lock().expect("lock").len(), 1);
+        assert_eq!(
+            *scans.0.lock().expect("lock"),
+            [ferrofin_traits::library::ScanTarget::Items(vec![
+                path.to_string_lossy().into_owned()
+            ])]
+        );
+    }
+
     #[tokio::test]
     async fn subtitle_download_pages_past_the_first_page() {
         let db = test_db().await;
@@ -3164,6 +3827,48 @@ mod tests {
         task.execute(&TaskProgress::default()).await.expect("run");
 
         assert_eq!(subtitles.searches.lock().expect("lock").len(), count);
+    }
+
+    /// `SubtitleScheduledTask.cs:156-160` counts a video before it reports
+    /// it, so the last video reads n/n, not (n-1)/n.
+    #[tokio::test]
+    async fn subtitle_download_counts_a_video_before_reporting_it() {
+        let db = test_db().await;
+        let media = tempfile::tempdir().expect("tempdir");
+        for n in 0..2u128 {
+            let movie = Uuid::from_u128(0x2000 + n);
+            seed_named_item(&db, movie, BaseItemKind::Movie, "Film").await;
+            let path = media.path().join(format!("{n}.mkv"));
+            std::fs::write(&path, b"x").expect("write");
+            set_path(&db, movie, &path.to_string_lossy()).await;
+            set_media_type(&db, movie, "Video").await;
+        }
+        let progress = TaskProgress::default();
+        let subtitles = Arc::new(FakeSubtitles {
+            progress: progress.clone(),
+            ..FakeSubtitles::default()
+        });
+        let task = SubtitleDownloadTask::new(
+            library_manager_over(db.clone()),
+            Arc::new(folder_with(
+                LibraryOptions {
+                    subtitle_download_languages: Some(vec!["eng".to_owned()]),
+                    ..LibraryOptions::default()
+                },
+                None,
+                &media.path().to_string_lossy(),
+            )),
+            Arc::new(crate::subtitle_downloader::SubtitleDownloader::new(
+                &(subtitles.clone() as Arc<dyn SubtitleManager>),
+                Arc::new(FakeStreams::new(Vec::new())),
+            )),
+        );
+        task.execute(&progress).await.expect("run");
+
+        assert_eq!(
+            *subtitles.progress_at_search.lock().expect("lock"),
+            [50.0, 100.0]
+        );
     }
 
     // -- Download missing lyrics ---------------------------------------------
@@ -3211,7 +3916,74 @@ mod tests {
         );
     }
 
+    /// gl-1709: `ThrowIfCancellationRequested()` before each audio item, so a
+    /// stop requested before the run searches nothing and is stopped.
+    #[tokio::test]
+    async fn lyric_download_stops_before_its_first_item_once_asked() {
+        let db = test_db().await;
+        let missing = Uuid::from_u128(0x63);
+        seed_item(&db, missing, BaseItemKind::Audio).await;
+        let lyrics = Arc::new(FakeLyrics {
+            existing: Vec::new(),
+            downloads: Mutex::new(Vec::new()),
+            automated_searches: Mutex::new(Vec::new()),
+        });
+        let streams =
+            crate::media_stream_repository::FerrofinMediaStreamRepository::new(db.clone());
+        let task = LyricDownloadTask::new(
+            library_manager_over(db.clone()),
+            lyrics.clone(),
+            Arc::new(streams),
+        );
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert!(lyrics.automated_searches.lock().expect("lock").is_empty());
+        assert!(progress.was_stopped(), "recorded Cancelled");
+    }
+
     // -- Generate Trickplay Images -------------------------------------------
+
+    /// gl-1709: `ThrowIfCancellationRequested()` before each video, so a stop
+    /// requested before the run refreshes none, and the pass is not finished.
+    #[tokio::test]
+    async fn trickplay_task_stops_before_its_first_video_once_asked() {
+        let db = test_db().await;
+        let video = Uuid::from_u128(0x73);
+        seed_item(&db, video, BaseItemKind::Movie).await;
+        set_media_type(&db, video, "Video").await;
+        set_path(&db, video, "/media/movies/c.mkv").await;
+        let trickplay = Arc::new(FakeTrickplay {
+            check: Some(ferrofin_traits::trickplay::TrickplayCheck {
+                previous_widths: vec![320],
+                settings: "new".to_owned(),
+            }),
+            ..FakeTrickplay::default()
+        });
+        let task = TrickplayImagesTask::new(
+            library_manager_over(db.clone()),
+            Arc::new(folder_with(
+                LibraryOptions {
+                    enable_trickplay_image_extraction: true,
+                    ..LibraryOptions::default()
+                },
+                None,
+                "/media/movies",
+            )),
+            trickplay.clone(),
+            Arc::new(FakeStreams::new(Vec::new())),
+        );
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert!(trickplay.refreshed.lock().expect("lock").is_empty());
+        assert!(trickplay.checked.lock().expect("lock").is_empty());
+        assert!(
+            trickplay.finished.lock().expect("lock").is_empty(),
+            "the checking pass is not finished"
+        );
+        assert!(progress.was_stopped(), "recorded Cancelled");
+    }
 
     #[rstest::rstest]
     #[tokio::test]
@@ -3245,6 +4017,7 @@ mod tests {
                 "/media/movies",
             )),
             trickplay.clone(),
+            Arc::new(FakeStreams::new(Vec::new())),
         );
         assert_eq!(task.key(), "RefreshTrickplayImages");
         assert_eq!(
@@ -3297,6 +4070,7 @@ mod tests {
                 "/media/movies",
             )),
             trickplay.clone(),
+            Arc::new(FakeStreams::new(Vec::new())),
         );
         task.execute(&TaskProgress::default()).await.expect("run");
 
@@ -3392,7 +4166,12 @@ mod tests {
             crate::test_support::save_item(&db, &entity).await;
         }
         let manager = Arc::new(FakeTrickplay::default());
-        let task = TrickplayImagesTask::new(library_manager_over(db), folders, manager.clone());
+        let task = TrickplayImagesTask::new(
+            library_manager_over(db),
+            folders,
+            manager.clone(),
+            Arc::new(FakeStreams::new(Vec::new())),
+        );
         task.execute(&TaskProgress::default()).await.unwrap();
         let mut calls = manager.refreshed.lock().unwrap().clone();
         calls.sort();
@@ -3435,7 +4214,12 @@ mod tests {
             after_refresh: Some((folders.clone(), "Deep".to_owned(), options)),
             ..Default::default()
         });
-        let task = TrickplayImagesTask::new(library_manager_over(db), folders, manager.clone());
+        let task = TrickplayImagesTask::new(
+            library_manager_over(db),
+            folders,
+            manager.clone(),
+            Arc::new(FakeStreams::new(Vec::new())),
+        );
         task.execute(&TaskProgress::default()).await.unwrap();
         let calls = manager.refreshed.lock().unwrap();
         assert_eq!(calls.len(), 2);
@@ -3731,6 +4515,116 @@ mod tests {
                 (person_item, FullRefresh, FullRefresh),
             ],
         );
+    }
+
+    /// gl-1709: `ExecuteAsync` opens with `ThrowIfCancellationRequested()`, so
+    /// a stop requested before the run hands no item over and is stopped.
+    #[tokio::test]
+    async fn media_segment_extraction_stops_before_it_starts_once_asked() {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let item = Uuid::from_u128(0xA7);
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        set_media_type(&db, item, "Video").await;
+        let path = dir.path().join("a.mkv");
+        std::fs::write(&path, b"x").expect("write");
+        set_path(&db, item, &path.to_string_lossy()).await;
+        let segments = Arc::new(FakeSegments::default());
+        let task =
+            MediaSegmentExtractionTask::new(library_manager_over(db.clone()), segments.clone());
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert!(segments.ran.lock().expect("lock").is_empty());
+        assert!(
+            progress.reported().is_none(),
+            "stopped before its 0 % report"
+        );
+        assert!(progress.was_stopped(), "recorded Cancelled");
+    }
+
+    /// gl-1709: each of upstream's merge writes takes the run's token, and
+    /// each person's refresh is preceded by `ThrowIfCancellationRequested()`,
+    /// so a stop requested before the run merges no duplicate, refreshes no
+    /// person, and is stopped.
+    #[tokio::test]
+    async fn people_validation_stops_before_its_first_duplicate_once_asked() {
+        let db = test_db().await;
+        let person = Uuid::from_u128(0xC4);
+        seed_named_item(&db, person, BaseItemKind::Person, "John Roe").await;
+        crate::people_repository::seed_people_row(&db, Uuid::from_u128(0xC5), "John Roe", "Actor")
+            .await;
+        crate::people_repository::seed_people_row(&db, Uuid::from_u128(0xC6), "John Roe", "Actor")
+            .await;
+        let providers = Arc::new(RecordingProviders::default());
+        let task = PeopleValidationTask::new(
+            db.clone(),
+            providers.clone(),
+            library_manager_over(db.clone()),
+            crate::people_repository::FerrofinPeopleRepository::new(db.clone()),
+        );
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert_eq!(
+            crate::people_repository::people_row_count(&db).await,
+            2,
+            "no duplicate is merged"
+        );
+        assert!(providers.refreshed.lock().expect("lock").is_empty());
+        assert!(progress.reported().is_none(), "no phase after it reports");
+        assert!(progress.was_stopped(), "recorded Cancelled");
+    }
+
+    /// gl-1709: the orphan sweep's delete takes the token upstream, so a run
+    /// stopped with no duplicate to merge leaves an orphaned `Peoples` row.
+    #[tokio::test]
+    async fn people_validation_stops_before_its_orphan_sweep_once_asked() {
+        let db = test_db().await;
+        crate::people_repository::seed_people_row(&db, Uuid::from_u128(0xCA), "Orphan", "Actor")
+            .await;
+        let providers = Arc::new(RecordingProviders::default());
+        let task = unwired_people_task(&db, providers);
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert_eq!(
+            crate::people_repository::people_row_count(&db).await,
+            1,
+            "the orphan is not swept"
+        );
+        assert!(progress.was_stopped(), "recorded Cancelled");
+    }
+
+    /// gl-1709: a stop arriving during the run ends it before the next
+    /// person, and the phases after it do not run: the new people are
+    /// refreshed one at a time, the image pass never starts, and the run is
+    /// stopped short of 66 %.
+    #[tokio::test]
+    async fn people_validation_stops_between_people_and_skips_the_later_phases() {
+        let db = test_db().await;
+        let movie = Uuid::from_u128(0xC9);
+        seed_item(&db, movie, BaseItemKind::Movie).await;
+        for (id, name) in [(0xC7, "Ann Lee"), (0xC8, "Bob Ray")] {
+            seed_named_item(&db, Uuid::from_u128(id), BaseItemKind::Person, name).await;
+            // A credit on an item keeps the person through validation.
+            crate::people_repository::seed_credit(&db, movie, Uuid::from_u128(id + 0x10), name)
+                .await;
+        }
+        let progress = TaskProgress::default();
+        let providers = Arc::new(RecordingProviders {
+            stop: Some(progress.cancel_token().clone()),
+            ..RecordingProviders::default()
+        });
+        let task = unwired_people_task(&db, providers.clone());
+        task.execute(&progress).await.expect("run");
+        assert_eq!(
+            providers.refreshed.lock().expect("lock").len(),
+            1,
+            "the second person is never reached"
+        );
+        assert!(progress.was_stopped(), "recorded Cancelled");
+        assert!(progress.current() < 66.0, "{}", progress.current());
     }
 
     /// `PeopleValidationTask.ExecuteAsync` returns at once while a library
@@ -4042,13 +4936,15 @@ mod tests {
         );
     }
 
-    /// Spellings sharing a clean name are one person on one row: it survives
-    /// the loss of the spelling it carries, as the credit left still resolves
-    /// to it, and no second item appears. The name-keyed sweep deleted it.
+    /// Spellings sharing a clean name are two people, as `GetPerson` reads
+    /// them (gl-1079): a library an earlier Ferrofin scanned kept the second
+    /// spelling on the first one's item, and the run gives it an item of its
+    /// own, refreshed with the providers like any new person.
     #[tokio::test]
-    async fn refresh_people_keeps_the_item_a_second_spelling_resolves_to() {
+    async fn refresh_people_gives_a_second_spelling_an_item_of_its_own() {
         let run = PeopleRun::new().await;
-        run.credit(0xA10, &["H Jon Benjamin"]).await;
+        run.credit(0xA10, &["H Jon Benjamin", "H. Jon Benjamin"])
+            .await;
         let first = run.id_of("H. Jon Benjamin");
         seed_named_item(&run.db, first, BaseItemKind::Person, "H. Jon Benjamin").await;
         crate::test_support::set_clean_name(&run.db, first, "H. Jon Benjamin").await;
@@ -4056,18 +4952,24 @@ mod tests {
 
         run.run().await;
 
-        assert_eq!(run.names().await, ["H. Jon Benjamin"]);
+        assert_eq!(run.names().await, ["H Jon Benjamin", "H. Jon Benjamin"]);
+        let refreshed = run.refreshed();
+        assert_eq!(refreshed.first(), Some(&run.id_of("H Jon Benjamin")));
+        assert!(!refreshed.contains(&first), "{refreshed:?}");
     }
 
     /// An item whose id is not the derived one, as in a database whose metadata
     /// moved: its exact-name credit keeps it, and no second item is made for
-    /// the credit, which would refresh every person of such a library.
+    /// the credit, which would refresh every person of such a library. It is
+    /// the item the person reads open, too.
     #[tokio::test]
     async fn refresh_people_keeps_a_credited_name_under_another_id() {
+        use ferrofin_traits::persistence::PeopleRepository as _;
         let run = PeopleRun::new().await;
         run.credit(0xA20, &["Moved Mary"]).await;
         let moved = Uuid::from_u128(0xA2F);
         seed_named_item(&run.db, moved, BaseItemKind::Person, "Moved Mary").await;
+        crate::test_support::set_clean_name(&run.db, moved, "Moved Mary").await;
         run.mark_refreshed(moved).await;
 
         run.run().await;
@@ -4079,6 +4981,15 @@ mod tests {
             Vec::<Uuid>::new(),
             "nothing new to refresh"
         );
+        let people = crate::people_repository::FerrofinPeopleRepository::new(run.db.clone())
+            .with_identity(PeopleRun::mode(), PeopleRun::root(&run.people_root));
+        assert_eq!(
+            people
+                .find_person_item_ids(&["Moved Mary".to_owned()])
+                .await
+                .expect("read"),
+            [Some(moved)]
+        );
     }
 
     /// A [`ProviderManager`] fake recording `refresh_single_item` calls; the
@@ -4087,6 +4998,9 @@ mod tests {
     struct RecordingProviders {
         refreshed: Mutex<Vec<(Uuid, MetadataRefreshOptions)>>,
         failing: Vec<Uuid>,
+        /// A run token this fake cancels after its first refresh, as a stop
+        /// arriving during the run.
+        stop: Option<crate::ScanCancel>,
     }
 
     #[async_trait]
@@ -4115,6 +5029,9 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push((item_id, options.clone()));
+            if let Some(stop) = &self.stop {
+                stop.cancel();
+            }
             if self.failing.contains(&item_id) {
                 return Err(ServiceError::backend("disk I/O error"));
             }
@@ -4241,6 +5158,66 @@ mod tests {
         assert!(keyframe_data.is_empty(), "{keyframe_data:?}");
     }
 
+    /// `ThrowIfCancellationRequested` before each video: a stop requested
+    /// while one is extracted ends the run before the next, as stopped.
+    #[tokio::test]
+    async fn keyframe_task_stops_before_the_next_video_once_asked() {
+        let db = test_db().await;
+        let media = tempfile::tempdir().expect("tempdir");
+        for (id, name) in [
+            (Uuid::from_u128(0xB6), "one.mkv"),
+            (Uuid::from_u128(0xB7), "two.mkv"),
+        ] {
+            seed_item(&db, id, BaseItemKind::Movie).await;
+            set_media_type(&db, id, "Video").await;
+            let path = media.path().join(name);
+            std::fs::write(&path, b"x").expect("write");
+            set_path(&db, id, &path.to_string_lossy()).await;
+        }
+        let progress = TaskProgress::default();
+        let extracted = Arc::new(Mutex::new(Vec::new()));
+        let task = KeyframeExtractionTask::with_extractors(
+            library_manager_over(db.clone()),
+            vec![Arc::new(StoppingExtractor {
+                stop: progress.cancel_token().clone(),
+                extracted: Arc::clone(&extracted),
+            })],
+        );
+        task.execute(&progress).await.expect("run");
+        assert_eq!(
+            extracted.lock().expect("log").len(),
+            1,
+            "the second video is never reached"
+        );
+        assert!(progress.was_stopped(), "the run is recorded Cancelled");
+    }
+
+    /// A keyframe extractor that asks its run to stop as it extracts.
+    struct StoppingExtractor {
+        stop: crate::ScanCancel,
+        extracted: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl KeyframeExtractor for StoppingExtractor {
+        fn is_metadata_based(&self) -> bool {
+            false
+        }
+
+        async fn try_extract_keyframes(
+            &self,
+            _item_id: Uuid,
+            file_path: &str,
+        ) -> Option<ferrofin_keyframes::keyframe_data::KeyframeData> {
+            self.extracted
+                .lock()
+                .expect("log")
+                .push(file_path.to_owned());
+            self.stop.cancel();
+            None
+        }
+    }
+
     /// A keyframe extractor that logs `name:file` for each call and answers
     /// for files ending in `answers_for`.
     struct LoggingExtractor {
@@ -4263,8 +5240,7 @@ mod tests {
         ) -> Option<ferrofin_keyframes::keyframe_data::KeyframeData> {
             let file = Path::new(file_path)
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             self.log
                 .lock()
                 .expect("log")
@@ -4295,6 +5271,14 @@ mod tests {
         seed_item(&db, gone, BaseItemKind::Episode).await;
         set_media_type(&db, gone, "Video").await;
         set_path(&db, gone, &media.path().join("gone.mkv").to_string_lossy()).await;
+        // A disc rip's folder: `File.Exists` is false for a directory, so it
+        // is skipped too.
+        let rip = Uuid::from_u128(0xB8);
+        let rip_dir = media.path().join("rip.mkv");
+        std::fs::create_dir(&rip_dir).expect("rip folder");
+        seed_item(&db, rip, BaseItemKind::Movie).await;
+        set_media_type(&db, rip, "Video").await;
+        set_path(&db, rip, &rip_dir.to_string_lossy()).await;
 
         let log = Arc::new(Mutex::new(Vec::new()));
         // Registered ffprobe first, as upstream registers them.
@@ -4320,7 +5304,8 @@ mod tests {
         let mut calls = log.lock().expect("log").clone();
         calls.sort();
         // The Matroska extractor answers for the `.mkv`, so ffprobe never sees
-        // it; the `.mp4` falls through to ffprobe; the missing file is skipped.
+        // it; the `.mp4` falls through to ffprobe; the missing file and the
+        // rip's folder are skipped.
         assert_eq!(calls, ["ffprobe:b.mp4", "matroska:a.mkv", "matroska:b.mp4"]);
     }
 
@@ -4451,6 +5436,7 @@ mod tests {
             stall_after_reads: std::sync::atomic::AtomicUsize::new(usize::MAX),
             reads: std::sync::atomic::AtomicUsize::new(0),
             stalled: tokio::sync::Notify::new(),
+            stop_on_read: Mutex::new(None),
         });
         let streams = Arc::new(FakeStreams::new(vec![MediaStreamInfoEntity {
             item_id: movie.to_string(),
@@ -4494,7 +5480,7 @@ mod tests {
 
     #[tokio::test]
     async fn chapter_images_page_past_the_first_page() {
-        let files: Vec<String> = (0..past_one_page()).map(|n| format!("{n}.mkv")).collect();
+        let files: Vec<String> = Vec::from_fn(past_one_page(), |n| format!("{n}.mkv"));
         let names: Vec<&str> = files.iter().map(String::as_str).collect();
         let (media, _movie, chapters, streams, task) = chapter_task_parts(false, &names).await;
         task.execute(&TaskProgress::default()).await.expect("run");
@@ -4525,7 +5511,7 @@ mod tests {
         let (media, movie, chapters, task) = chapter_task_fixture(false).await;
         let mut damaged = task.library.get_item_by_id(movie).await.unwrap().unwrap();
         damaged.id = "not-a-guid".to_owned();
-        task.library.create_items(&[damaged], None).await.unwrap();
+        task.library.update_items(&[damaged], None).await.unwrap();
 
         task.execute(&TaskProgress::default())
             .await
@@ -4573,8 +5559,35 @@ mod tests {
         drop(media);
     }
 
-    // The scheduler stops a run (4 h max runtime, dashboard Stop, shutdown) by
-    // aborting its future; a failure found before that must already be on
+    /// A stop landing while a video refreshes ends the run without
+    /// blocklisting the video: upstream's history write takes the cancelled
+    /// token and throws before it writes.
+    #[tokio::test]
+    async fn a_chapter_refresh_cut_off_by_a_stop_is_not_a_failure() {
+        let (media, _movie, chapters, task) =
+            chapter_task_fixture_for(true, &["first.mkv", "second.mkv"]).await;
+        let progress = TaskProgress::default();
+        *chapters.stop_on_read.lock().expect("lock") = Some(progress.cancel_token().clone());
+        task.execute(&progress).await.expect("run");
+
+        assert!(progress.was_stopped(), "the run is recorded Cancelled");
+        assert_eq!(
+            chapters.reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second video is never reached"
+        );
+        assert!(
+            !media
+                .path()
+                .join("cache")
+                .join("chapter-failures.txt")
+                .exists(),
+            "nothing blocklisted"
+        );
+    }
+
+    // The scheduler drops a run's future (shutdown, or a stop the run did not
+    // answer in time); a failure found before that must already be on
     // disk, or the next run retries it — upstream writes it per failure.
     #[tokio::test]
     async fn a_failure_is_recorded_before_an_aborted_run_reaches_the_end() {
@@ -4680,6 +5693,69 @@ mod tests {
             "owned extras participate in the actual scheduled query"
         );
         assert_eq!(fixture.encoder.calls.lock().unwrap().len(), 1);
+    }
+
+    /// gl-1694: a changed file's prune while the task refreshes a video's
+    /// chapter images, followed by the scan's save of the new file's chapters,
+    /// is not undone by the task saving the old file's chapters back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chapter_refresh_the_prune_lands_in_saves_nothing() {
+        use ferrofin_traits::persistence::ChapterRepository as _;
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let fixture = crate::chapter_image_extractor::tests::Fixture::new(
+            crate::chapter_image_extractor::tests::RecordingEncoder::holding(
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            ),
+        )
+        .await;
+        let id = Uuid::parse_str(&fixture.video.id).unwrap();
+        let chapter =
+            |name: &str, start_position_ticks| ferrofin_db::entities::base_items::ChapterEntity {
+                item_id: fixture.video.id.clone(),
+                chapter_index: 0,
+                image_date_modified: None,
+                image_path: None,
+                start_position_ticks,
+                name: Some(name.to_owned()),
+            };
+        let repo = Arc::new(crate::FerrofinChapterRepository::new(fixture.db.clone()));
+        repo.save_chapters(id, &[chapter("Old", 0)]).await.unwrap();
+        let library = library_manager_over(fixture.db.clone());
+        let chapters = Arc::new(crate::FerrofinChapterManager::new(
+            repo.clone(),
+            library.clone(),
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let task = ChapterImagesTask::new(
+            library,
+            fixture.folders.clone(),
+            Arc::clone(&chapters) as Arc<dyn ChapterManager>,
+            fixture.extractor.clone(),
+            Arc::new(crate::FerrofinServerApplicationPaths::new(
+                temp.path().join("data"),
+                temp.path().join("log"),
+                temp.path().join("config"),
+                temp.path().join("cache"),
+                temp.path().join("web"),
+            )),
+        );
+        let run = tokio::spawn(async move { task.execute(&TaskProgress::default()).await });
+
+        entered.notified().await;
+        chapters.delete_chapter_data(id).await.expect("prune");
+        let new = [chapter("New", 0), chapter("New 2", 300_000_000)];
+        repo.save_chapters(id, &new).await.expect("the scan's save");
+        release.notify_one();
+        run.await.unwrap().expect("run");
+
+        let saved = repo.get_chapters(id).await.unwrap();
+        let names: Vec<_> = saved.iter().map(|c| c.name.as_deref()).collect();
+        assert_eq!(names, [Some("New"), Some("New 2")]);
+        assert!(saved.iter().all(|c| c.image_path.is_none()), "{saved:?}");
     }
 
     #[tokio::test]
@@ -4864,7 +5940,41 @@ mod tests {
             Arc::clone(&library),
         );
         assert_eq!(task.key(), "TmdbRefreshUpcomingEpisodes");
-        task.execute(&TaskProgress::default()).await.expect("run");
+        // gl-1709: a stop requested before the run removes nothing, and the
+        // run is stopped.
+        let stopped = TaskProgress::default();
+        stopped.cancel_token().cancel();
+        task.execute(&stopped).await.expect("stopped run");
+        assert!(stopped.was_stopped(), "recorded Cancelled");
+        assert!(
+            library.get_item_by_id(ours).await.expect("read").is_some(),
+            "a stopped run removes no virtual episode"
+        );
+        // gl-275: one info line for the run, each episode's at debug.
+        let logs = crate::test_support::CapturedLogs::default();
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .finish(),
+            );
+            task.execute(&TaskProgress::default()).await.expect("run");
+            // Nothing left to remove: no line.
+            task.execute(&TaskProgress::default()).await.expect("rerun");
+        }
+        let text = logs.text();
+        assert!(!text.contains("removing a virtual episode"), "{text}");
+        let summaries: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("removed the virtual episodes"))
+            .collect();
+        assert_eq!(summaries.len(), 1, "{text}");
+        assert!(
+            summaries[0].ends_with("the TMDb missing episode provider is disabled removed=1"),
+            "{text}"
+        );
 
         let alive = |id| {
             let library = Arc::clone(&library);
@@ -4877,6 +5987,60 @@ mod tests {
             "another provider's virtual episode stays"
         );
         assert!(alive(file).await, "a file's episode stays");
+    }
+
+    /// gl-1709: with no virtual episode left, a stop is seen before the first
+    /// virtual season, which stays.
+    #[tokio::test]
+    async fn tmdb_upcoming_episodes_stops_before_its_first_virtual_season() {
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
+
+        let db = test_db().await;
+        let library = library_manager_over(db.clone());
+        let persistence = crate::FerrofinItemPersistenceService::new(db.clone());
+        let season = Uuid::from_u128(0x75);
+        persistence
+            .save_items(&[BaseItemEntity {
+                id: guid_to_db(season),
+                type_: crate::item_type_lookup::stored_type_name(BaseItemKind::Season)
+                    .expect("type")
+                    .to_owned(),
+                name: Some("Season 1".to_owned()),
+                is_virtual_item: true,
+                is_folder: true,
+                ..BaseItemEntity::default()
+            }])
+            .await
+            .expect("save");
+        persistence
+            .save_provider_id(season, "Tmdb", "63057")
+            .await
+            .expect("tmdb id");
+        let task = TmdbUpcomingEpisodesTask::new(
+            Arc::new(ferrofin_providers::TmdbClient::new()),
+            Arc::clone(&library),
+        );
+        let progress = TaskProgress::default();
+        progress.cancel_token().cancel();
+        task.execute(&progress).await.expect("run");
+        assert!(progress.was_stopped(), "recorded Cancelled");
+        assert!(
+            library
+                .get_item_by_id(season)
+                .await
+                .expect("read")
+                .is_some(),
+            "the empty virtual season stays"
+        );
+        // Without the stop it goes: the check, not the query, kept it.
+        task.execute(&TaskProgress::default()).await.expect("run");
+        assert!(
+            library
+                .get_item_by_id(season)
+                .await
+                .expect("read")
+                .is_none()
+        );
     }
 
     /// `GetDefaultTriggers`: every `MissingEpisodeRefreshIntervalDays` days,

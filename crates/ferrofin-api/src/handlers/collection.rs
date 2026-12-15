@@ -13,7 +13,7 @@
 //! `401`, a caller without the permission `403`). Item id
 //! lists arrive as the comma-delimited `ids` query parameter (Jellyfin's
 //! `CommaDelimitedCollectionModelBinder`) and are split via
-//! [`parse_csv_uuids`](crate::handlers::query_parse::parse_csv_uuids). The work
+//! `parse_csv_uuids`. The work
 //! is delegated to the [`CollectionManager`](ferrofin_traits::collections::CollectionManager)
 //! seam on [`AppState`].
 
@@ -87,7 +87,6 @@ async fn create_collection(
         name: query.name.unwrap_or_default(),
         parent_id: query.parent_id,
         is_locked: query.is_locked,
-        provider_ids: std::collections::HashMap::new(),
         item_id_list,
         user_ids,
     };

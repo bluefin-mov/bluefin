@@ -150,8 +150,6 @@ pub struct InternalItemsQuery {
     /// Exact names (cleaned), matched as a set — the batch form of [`Self::name`]
     /// used to resolve many by-name items (people, years) in one query.
     pub names: Vec<String>,
-    /// Whether the raw (un-normalized) name is matched.
-    pub use_raw_name: Option<bool>,
 
     // --- person / id sets ---
     /// Restrict to items featuring this person (by name).
@@ -393,7 +391,10 @@ pub struct InternalItemsQuery {
     pub linked_child_ancestor_ids: Vec<Uuid>,
     /// Restrict to items under these top-level parents.
     pub top_parent_ids: Vec<Uuid>,
-    /// The preset library views to include.
+    /// The preset library views to include. Upstream's `UserRootFolder`
+    /// copies them into a `UserViewQuery`, but nothing sets them on a query,
+    /// so they are always empty; the `/UserViews` presets travel on
+    /// [`UserViewQuery`](crate::options::UserViewQuery).
     pub preset_views: Vec<Option<CollectionType>>,
     /// Restrict to these trailer types.
     pub trailer_types: Vec<TrailerType>,
@@ -423,7 +424,11 @@ pub struct InternalItemsQuery {
     pub group_by_presentation_unique_key: bool,
     /// Whether results are grouped by series presentation unique key.
     pub group_by_series_presentation_unique_key: bool,
-    /// Whether a total record count is computed (defaults `true`).
+    /// Whether a total record count is computed (defaults `true`). What a
+    /// path answers without one is upstream's: the page's length from the
+    /// repository's own query (`GetItems`), `0` from `QueryWithPostFiltering`
+    /// and the by-name listings, and every row still from the listings
+    /// upstream pages with `SortAndPage`.
     pub enable_total_record_count: bool,
     /// Whether the query is forced to run directly against the store.
     pub force_direct: bool,
@@ -519,6 +524,12 @@ pub struct InternalItemsQuery {
     /// Bluefin opt-in: apply the requested sort to the complete search match set.
     /// False retains Jellyfin's relevance-first search ordering.
     pub search_order_by_requested: bool,
+    /// Whether `search_term` is matched as v12.4's `SqlSearchProvider` matches
+    /// it, which `GET /Items` and `GET /Search/Hints` search through: the term
+    /// trimmed, and `SortName` matched too. Otherwise it is `TranslateQuery`'s
+    /// `SearchTerm` predicate (`GetResumeItems`, the by-name lists, a plugin's
+    /// query).
+    pub provider_search: bool,
     /// A series-timer id filter.
     pub series_timer_id: Option<String>,
     /// Whether deserialization of full items is skipped (id-only results).
@@ -573,7 +584,6 @@ impl Default for InternalItemsQuery {
             path: None,
             name: None,
             names: Vec::new(),
-            use_raw_name: None,
             person: None,
             person_ids: Vec::new(),
             item_ids: Vec::new(),
@@ -696,6 +706,7 @@ impl Default for InternalItemsQuery {
             min_width: None,
             search_term: None,
             search_order_by_requested: false,
+            provider_search: false,
             series_timer_id: None,
             skip_deserialization: false,
             include_extras: false,

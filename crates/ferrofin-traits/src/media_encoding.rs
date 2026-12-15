@@ -38,6 +38,7 @@ use ferrofin_model::media_info::MediaInfo;
 use uuid::Uuid;
 
 use crate::error::ServiceError;
+use crate::filesystem::OpenedFile;
 
 /// A parked media-probe request: which file to probe and how.
 ///
@@ -73,7 +74,10 @@ pub enum TranscodingJobType {
 /// Port of the identity/reporting subset of `MediaEncoding/TranscodingJob.cs`.
 /// The full C# type owns the ffmpeg `Process` and mutable progress counters;
 /// the seam only needs to *name* a job (by play-session id, path, and type) and
-/// report its current progress, so this carries just that identifying surface.
+/// report its current progress, so this carries that identifying surface, plus
+/// the source the job reads and the user it was started for, which a later
+/// stream request of the same play session reads
+/// ([`Self::media_source_for`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscodingJobHandle {
     /// The playback-session id this job serves, if any.
@@ -89,12 +93,48 @@ pub struct TranscodingJobHandle {
     /// Teardown closes it when no session still needs it, so a client that
     /// vanishes without a `PlaybackStopped` does not hold a tuner open.
     pub live_stream_id: Option<String>,
+    /// The source the job reads (C# `TranscodingJob.MediaSource`), which a
+    /// stream request naming the job's play session reads too
+    /// ([`MediaSourceManager::get_stream_media_source`](crate::library::MediaSourceManager::get_stream_media_source)).
+    /// `None` for a job registered without one.
+    pub media_source: Option<std::sync::Arc<MediaSourceInfo>>,
+    /// The authenticated user the job was started for; `None` for a userless
+    /// API key and for a job registered without one.
+    pub user_id: Option<Uuid>,
+}
+
+impl TranscodingJobHandle {
+    /// The job's source as a stream request for `user_id` reads it
+    /// (`StreamingHelpers.GetStreamingState`'s `currentJob.MediaSource`).
+    ///
+    /// A request naming a user reads only a job started for that user: the
+    /// stream routes hold such a request to what the user may open, which the
+    /// job's own request passed. A request naming none (no credential, an API
+    /// key) reads any job's, as upstream.
+    #[must_use]
+    pub fn media_source_for(&self, user_id: Option<Uuid>) -> Option<&MediaSourceInfo> {
+        self.media_source
+            .as_deref()
+            .filter(|_| user_id.is_none() || self.user_id == user_id)
+    }
+}
+
+/// The play session whose running job a stream request reads its source from
+/// (`StreamingHelpers.GetStreamingState`): its `PlaySessionId` when that is not
+/// blank and no live stream is named, else `None`.
+#[must_use]
+pub fn stream_job_session<'a>(
+    play_session_id: Option<&'a str>,
+    live_stream_id: Option<&str>,
+) -> Option<&'a str> {
+    let named = |id: &str| !id.trim().is_empty();
+    play_session_id.filter(|id| named(id) && !live_stream_id.is_some_and(named))
 }
 
 /// A snapshot of a transcode's progress, reported to the session layer.
 ///
 /// Port of the `ReportTranscodingProgress` argument bundle; grouped into one
-/// struct so the trait method stays object-safe and readable.
+/// struct so the session reporter's progress call takes one argument.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TranscodingProgress {
     /// The current transcoding position, in ticks (100 ns units).
@@ -112,8 +152,9 @@ pub struct TranscodingProgress {
 /// Wraps the ffmpeg/ffprobe subprocess: probing, frame and image extraction.
 ///
 /// Port of the object-safe, domain-tree-free subset of `IMediaEncoder`. The
-/// hardware-capability probes and `EncodingJobInfo`-coupled command builders are
-/// deferred to the Wave 6 implementation (see the module docs).
+/// hardware-capability probes and `EncodingJobInfo`-coupled command builders
+/// live with the encoder implementation in `ferrofin-mediaencoding`, not on
+/// this seam (see the module docs).
 #[async_trait]
 pub trait MediaEncoder: Send + Sync {
     /// The resolved path to the `ffmpeg` binary. Port of the `EncoderPath`
@@ -129,8 +170,9 @@ pub trait MediaEncoder: Send + Sync {
     async fn set_ffmpeg_path(&self) -> Result<bool, ServiceError>;
 
     /// Probes a media source, returning its container/stream information. Port
-    /// of `GetMediaInfo(MediaInfoRequest, …)`; returns [`MediaSourceInfo`]
-    /// pending a ported `MediaInfo` (see the module docs).
+    /// of `GetMediaInfo(MediaInfoRequest, …)`; returns the narrower
+    /// [`MediaSourceInfo`], and [`Self::get_media_info_full`] the full
+    /// [`MediaInfo`] (see the module docs).
     async fn get_media_info(
         &self,
         request: &MediaInfoRequest,
@@ -180,7 +222,10 @@ pub trait MediaEncoder: Send + Sync {
     /// ffmpeg exposes as a stream) of a video file to a temporary file in
     /// `format`, returning its path. Port of the `ExtractVideoImage(inputFile,
     /// container, mediaSource, imageStream, imageStreamIndex, targetFormat, …)`
-    /// overload `EmbeddedImageProvider` calls.
+    /// overload `EmbeddedImageProvider` calls. `image_stream` is the picked
+    /// embedded-image stream, which the extraction takes as its video stream
+    /// (deinterlaced when ffprobe calls it interlaced); an attachment passes
+    /// `None`.
     ///
     /// The default reports the operation as unsupported, for encoders (and
     /// test doubles) that only extract frames.
@@ -194,10 +239,18 @@ pub trait MediaEncoder: Send + Sync {
         input_file: &str,
         container: &str,
         media_source: &MediaSourceInfo,
+        image_stream: Option<&MediaStream>,
         stream_index: i32,
         format: ImageFormat,
     ) -> Result<String, ServiceError> {
-        let _ = (input_file, container, media_source, stream_index, format);
+        let _ = (
+            input_file,
+            container,
+            media_source,
+            image_stream,
+            stream_index,
+            format,
+        );
         Err(ServiceError::backend(
             "this media encoder cannot extract embedded image streams",
         ))
@@ -242,14 +295,12 @@ impl EncoderSupport for NoEncoders {
 
 /// Extracts evenly spaced trickplay thumbnail frames from a video file.
 ///
-/// Port of the software path of
-/// `IMediaEncoder.ExtractVideoImagesOnIntervalAccelerated`: one ffmpeg run with
-/// an `fps=1/interval` + width-bounded `scale` filter chain writing numbered
-/// JPEG thumbnails into a directory. The hardware-acceleration and
-/// keyframe-only variants ride the deferred hw-accel matrix (see the
-/// `ferrofin-mediaencoding` crate docs) and are not modeled at this seam; the
-/// trickplay manager's `EnableHwAcceleration`/`EnableHwEncoding`/
-/// `EnableKeyFrameOnlyExtraction` options therefore select the software path.
+/// Port of `IMediaEncoder.ExtractVideoImagesOnIntervalAccelerated`: one ffmpeg
+/// run with an `fps=1/interval` + width-bounded `scale` filter chain writing
+/// numbered JPEG thumbnails into a directory. The [`TrickplayExtraction`]
+/// request carries the trickplay options `EnableHwAcceleration` (the hardware
+/// path), `EnableHwEncoding` (a hardware MJPEG encoder) and
+/// `EnableKeyFrameOnlyExtraction` (decode keyframes only).
 ///
 /// This is a separate small trait (rather than a `MediaEncoder` method) so the
 /// trickplay manager in `ferrofin-core` can depend on exactly this capability.
@@ -404,15 +455,25 @@ pub trait KeyframeExtractor: Send + Sync {
 /// Compile-time assertion that [`KeyframeExtractor`] is object-safe.
 fn _assert_object_safe_keyframe_extractor(_: &dyn KeyframeExtractor) {}
 
-/// Manages live transcode jobs: lookup, keep-alive pings, progress, teardown.
+/// Manages live transcode jobs: lookup, keep-alive pings, teardown.
 ///
-/// Port of the object-safe subset of `ITranscodeManager`. `StartFfMpeg` (which
-/// takes an un-ported `StreamState` + `CancellationTokenSource`) and the
-/// `LockAsync` disposable are deferred to the Wave 6 implementation.
+/// Port of the object-safe subset of `ITranscodeManager`. `StartFfMpeg` and
+/// `LockAsync` are not on this seam: `ferrofin-mediaencoding`'s
+/// `TranscodeManagerImpl::start_ffmpeg` starts a job from a
+/// `StartFfMpegRequest`, and the HLS stream manager holds the per-playlist lock
+/// `LockAsync` takes upstream. Nor are the request and progress hooks, which
+/// live only on `TranscodeManagerImpl`. `OnTranscodeBeginRequest` /
+/// `OnTranscodeEndRequest` are its `begin_request_guard` and the
+/// `stream_progress` / `segment_progress` observers of a progressive stream,
+/// each ending the request when dropped (a disconnect included).
+/// `ReportTranscodingProgress` is its `update_transcoding_jobs` pass over each
+/// job's ffmpeg progress.
 #[async_trait]
 pub trait TranscodeManager: Send + Sync {
     /// Looks up a running job by its playback-session id. Port of the
-    /// `GetTranscodingJob(string playSessionId)` overload.
+    /// `GetTranscodingJob(string playSessionId)` overload, which
+    /// `StreamingHelpers.GetStreamingState` asks for the source a transcode
+    /// reads.
     async fn get_transcoding_job_by_session(
         &self,
         play_session_id: &str,
@@ -438,36 +499,17 @@ pub trait TranscodeManager: Send + Sync {
     /// Kills the transcode jobs for a device (optionally scoped to one play
     /// session). Port of `KillTranscodingJobs(deviceId, playSessionId,
     /// deleteFiles)`; the `deleteFiles` predicate is replaced by a flag.
+    ///
+    /// Returns once the jobs are stopped and their partial files deleted,
+    /// which `DeletePartialStreamFiles` first waits 1.5 s for and retries for
+    /// up to about 6 s. The deletions run on tasks of their own, so a caller
+    /// that stops waiting does not cut them off. Files a job started on the
+    /// same output meanwhile owns are left to it (gl-1876).
     async fn kill_transcoding_jobs(
         &self,
         device_id: &str,
         play_session_id: Option<&str>,
         delete_files: bool,
-    ) -> Result<(), ServiceError>;
-
-    /// Reports a job's current progress to the session layer. Port of
-    /// `ReportTranscodingProgress(job, state, …)`; the progress arguments are
-    /// bundled into [`TranscodingProgress`].
-    async fn report_transcoding_progress(
-        &self,
-        job: &TranscodingJobHandle,
-        progress: TranscodingProgress,
-    ) -> Result<(), ServiceError>;
-
-    /// Called when a client begins requesting a transcode output, returning the
-    /// (existing) job serving that path. Port of `OnTranscodeBeginRequest(path,
-    /// type)`.
-    async fn on_transcode_begin_request(
-        &self,
-        path: &str,
-        job_type: TranscodingJobType,
-    ) -> Result<Option<TranscodingJobHandle>, ServiceError>;
-
-    /// Called when a transcode output is finished with, allowing teardown. Port
-    /// of `OnTranscodeEndRequest(job)`.
-    async fn on_transcode_end_request(
-        &self,
-        job: &TranscodingJobHandle,
     ) -> Result<(), ServiceError>;
 }
 
@@ -553,16 +595,17 @@ pub struct TrimmedSubtitle {
     pub data: Vec<u8>,
 }
 
-/// An extracted attachment: its metadata plus the extracted bytes.
+/// An extracted attachment: its metadata plus the extracted file, opened.
 ///
 /// Port of the C# `(MediaAttachment Attachment, Stream Stream)` tuple returned
-/// by `IAttachmentExtractor.GetAttachment`; the `Stream` becomes the bytes.
-#[derive(Debug, Clone, PartialEq)]
+/// by `IAttachmentExtractor.GetAttachment`; the `Stream` (`AsyncFile.OpenRead`
+/// of the cached file) becomes an [`OpenedFile`], streamed, never read whole.
+#[derive(Debug)]
 pub struct ExtractedAttachment {
     /// The attachment's stream metadata.
     pub attachment: MediaAttachment,
-    /// The extracted attachment bytes.
-    pub data: Vec<u8>,
+    /// The extracted attachment file, open from its start.
+    pub file: OpenedFile,
 }
 
 /// Extracts embedded font/cover attachments from media containers.
@@ -571,7 +614,8 @@ pub struct ExtractedAttachment {
 /// `GetAttachment` becomes an [`item_id`](Uuid).
 #[async_trait]
 pub trait AttachmentExtractor: Send + Sync {
-    /// Extracts one attachment (by index) from an item's media source. Port of
+    /// Extracts one attachment (by index) from an item's media source into the
+    /// cache and opens the cached file. Port of
     /// `GetAttachment(item, mediaSourceId, attachmentStreamIndex, …)`.
     async fn get_attachment(
         &self,
@@ -587,6 +631,15 @@ pub trait AttachmentExtractor: Send + Sync {
         input_file: &str,
         media_source: &MediaSourceInfo,
     ) -> Result<(), ServiceError>;
+
+    /// Stops the extractions still running as the host tears down (a shutdown
+    /// or a restart), killing their ffmpeg and deleting the outputs each one
+    /// names, refuses new ones, and returns once they are gone, so no ffmpeg outlives
+    /// the server lifetime that started it.
+    ///
+    /// An extractor that runs no extraction of its own has nothing to stop, so
+    /// the default does nothing.
+    async fn shutdown(&self) {}
 }
 
 /// Compile-time assertion that [`AttachmentExtractor`] is object-safe.
@@ -847,15 +900,17 @@ impl Default for HlsStreamRequest {
 /// Port of the `(path, MimeTypes.GetMimeType(path))` pair the streaming
 /// controllers hand to `FileStreamResponseHelpers.GetStaticFileResult`. The
 /// caller (a `ferrofin-api` handler) streams the file at [`path`](Self::path) with
-/// [`content_type`](Self::content_type); the transcode job that produced it is
-/// kept alive / torn down by the [`HlsStreamManager`] internally.
+/// [`content_type`](Self::content_type), and keeps [`progress`](Self::progress)
+/// for as long as the response body lives.
 #[derive(Clone)]
 pub struct ServedFile {
     /// The absolute path of the file to serve.
     pub path: String,
     /// The MIME type to serve it as (e.g. `video/mp2t`, `application/x-mpegURL`).
     pub content_type: String,
-    /// Bound to the producing job at resolution, before any seek replacement.
+    /// Bound to the producing job at resolution, before any seek replacement:
+    /// the job's active request, released when the response body ends or is
+    /// dropped.
     pub progress: Option<std::sync::Arc<dyn TranscodeStreamProgress>>,
 }
 
@@ -971,17 +1026,24 @@ pub trait HlsStreamManager: Send + Sync {
     /// `GetHlsVideoSegmentLegacy`/`GetHlsPlaylistLegacy`/`GetHlsAudioSegmentLegacy`
     /// serve path: `file_name` (`<segmentId><ext>`) must resolve *inside* the
     /// transcode folder. `require_m3u8` rejects a non-playlist match (the
-    /// playlist-legacy route). Marks the owning job as begun so its keep-alive
-    /// timer is refreshed. [`ServiceError::InvalidInput`] on a traversal/miss.
+    /// playlist-legacy route). `playlist_id` is the legacy video segment's
+    /// `{playlistId}`: the folder must hold a file with the segment's extension
+    /// or `.m3u8` whose path contains it. The served file's
+    /// [`ServedFile::progress`] keeps that playlist's job (the served file's
+    /// own without `playlist_id`) active until the response completes.
     ///
     /// # Errors
     ///
     /// Returns [`ServiceError::InvalidInput`] when `file_name` escapes the
-    /// transcode folder or does not resolve to an on-disk file.
+    /// transcode folder (or is not a playlist under `require_m3u8`), and
+    /// [`ServiceError::NotFound`] when no file matches `playlist_id` or the
+    /// file does not exist, and [`ServiceError::Backend`] when the transcode
+    /// folder cannot be prepared or listed.
     async fn resolve_transcode_file(
         &self,
         file_name: &str,
         require_m3u8: bool,
+        playlist_id: Option<&str>,
     ) -> Result<ServedFile, ServiceError>;
 
     /// Runs the **progressive transcode** branch of `/Videos/{id}/stream` (and
@@ -1000,7 +1062,9 @@ pub trait HlsStreamManager: Send + Sync {
     ) -> Result<ServedFile, ServiceError>;
 
     /// Stops the active encoding(s) for `request`'s device / play session,
-    /// deleting their partial files.
+    /// deleting their partial files once it has returned (unless a job takes
+    /// the output meanwhile, gl-1876): upstream does not await
+    /// `KillTranscodingJobs` here.
     ///
     /// Port of `HlsSegmentController.StopEncodingProcess` → `KillTranscodingJobs`.
     /// Only [`device_id`](HlsStreamRequest::device_id) and
@@ -1039,6 +1103,24 @@ pub trait HlsStreamManager: Send + Sync {
         ))
     }
 
+    /// [`Self::stop_encoding`], returning only once the partial files are
+    /// deleted too (unless a job takes the output meanwhile, gl-1876), as the
+    /// playback-stop reports await `KillTranscodingJobs`
+    /// (see [`TranscodeManager::kill_transcoding_jobs`]).
+    ///
+    /// The default is [`Self::stop_encoding`], for a manager whose stop leaves
+    /// nothing to wait for.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ServiceError`] if the kill cannot be dispatched.
+    async fn stop_encoding_awaiting_deletion(
+        &self,
+        request: &HlsStreamRequest,
+    ) -> Result<(), ServiceError> {
+        self.stop_encoding(request).await
+    }
+
     /// Refreshes the keep-alive timer for the transcoding job(s) of a play
     /// session so an active-but-paused transcode is not reaped.
     ///
@@ -1061,7 +1143,8 @@ pub trait HlsStreamManager: Send + Sync {
     ///
     /// Port of `TranscodeManager.GetTranscodingJob(playSessionId)`, which
     /// `PlaystateController.ValidatePlayMethod` asks before it keeps a
-    /// reported `Transcode`.
+    /// reported `Transcode`, and `StreamingHelpers.GetStreamingState` for the
+    /// source a direct-play request reads.
     ///
     /// # Errors
     ///
@@ -1085,7 +1168,61 @@ fn _assert_object_safe_hls_stream_manager(_: &dyn HlsStreamManager) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{TranscodingJobType, TranscodingProgress};
+    use super::{TranscodingJobHandle, TranscodingJobType, TranscodingProgress};
+    use ferrofin_model::dto::MediaSourceInfo;
+    use uuid::Uuid;
+
+    /// A request naming a user reads only that user's job's source; one naming
+    /// none reads any job's; a job registered without a source has none.
+    #[test]
+    fn a_jobs_source_is_read_by_its_own_user_or_a_request_naming_none() {
+        let (owner, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let job = |user_id, source: bool| TranscodingJobHandle {
+            play_session_id: Some("session".to_owned()),
+            path: "/transcodes/out.m3u8".to_owned(),
+            job_type: TranscodingJobType::Hls,
+            device_id: None,
+            live_stream_id: None,
+            media_source: source.then(|| std::sync::Arc::new(MediaSourceInfo::default())),
+            user_id,
+        };
+        for (job_user, source, request_user, read) in [
+            (Some(owner), true, Some(owner), true),
+            (Some(owner), true, None, true),
+            (None, true, None, true),
+            (Some(owner), true, Some(other), false),
+            (None, true, Some(owner), false),
+            (Some(owner), false, Some(owner), false),
+            (Some(owner), false, None, false),
+        ] {
+            assert_eq!(
+                job(job_user, source)
+                    .media_source_for(request_user)
+                    .is_some(),
+                read,
+                "job {job_user:?} with a source {source}, request {request_user:?}"
+            );
+        }
+    }
+
+    /// `GetStreamingState` asks for the job only with a `PlaySessionId` that is
+    /// not blank and no live stream named.
+    #[test]
+    fn a_stream_reads_a_job_only_for_a_named_session_without_a_live_stream() {
+        for (session, live, expected) in [
+            (Some("s1"), None, Some("s1")),
+            (Some("s1"), Some(" "), Some("s1")),
+            (Some("s1"), Some("live"), None),
+            (Some(" \t"), None, None),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                super::stream_job_session(session, live),
+                expected,
+                "{session:?} {live:?}"
+            );
+        }
+    }
 
     #[test]
     fn transcoding_progress_default_is_all_none() {

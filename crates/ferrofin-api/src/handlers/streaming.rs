@@ -17,7 +17,6 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::entities::VideoType;
-use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::filesystem::OpenedFile;
 use ferrofin_traits::media_encoding::HlsStreamRequest;
 use ferrofin_traits::options::AuthorizationInfo;
@@ -28,7 +27,6 @@ use uuid::Uuid;
 use crate::auth::user_authorization;
 use crate::error::ApiError;
 use crate::handlers::hls::transcode_stream_fallback;
-use crate::handlers::live_tv::recording_visible;
 use crate::state::AppState;
 
 /// What a static (direct-play) request is served from: the requested media
@@ -51,6 +49,9 @@ pub(crate) struct StaticSource {
     /// The `User-Agent` the source requires (an IPTV tuner's), sent when a
     /// remote target is relayed.
     pub user_agent: Option<String>,
+    /// The source's container (`MediaSourceInfo.Container`, upstream's
+    /// `state.InputContainer`), which types a file when the request names none.
+    pub container: Option<String>,
 }
 
 /// Holds a request that names a user to that user's account and libraries,
@@ -76,12 +77,13 @@ pub(crate) struct StaticSource {
 /// the account rules already: running them again reads nothing, and keeps this
 /// the one check every route calls.
 ///
-/// An id with no `BaseItems` row is no item of a library. A DVR recording's id
-/// has none (a scan gives its file a library item with another id) and answers
-/// to [`recording_refused`]. Anything else is left for the route, which finds an
-/// unmirrored channel's tuner or answers as it always has. An open live stream
+/// An id with no `BaseItems` row is no item of a library: it is left for the
+/// route, which finds an unmirrored channel's tuner or answers as it always
+/// has. A DVR recording is its file's library item. An open live stream
 /// is not checked: its id is a capability, as on `PlaybackInfo`, which reads it
-/// by id once the item passes.
+/// by id once the item passes. Nor is the source of a running job a request's
+/// `PlaySessionId` names: it is read only from a job started for this user,
+/// whose own request passed this check ([`static_source`]).
 ///
 /// [`get_item_by_id_for_user`]: ferrofin_traits::library::LibraryManager::get_item_by_id_for_user
 pub(crate) async fn require_streamable_item(
@@ -100,12 +102,7 @@ pub(crate) async fn require_streamable_item(
     if !policy.enable_media_playback || !state.users.current_media_playback_allowed(user).await? {
         return Err(ApiError::Forbidden("media playback refused".into()));
     }
-    let refused = match row_access(state, item_id, user).await? {
-        RowAccess::Visible => false,
-        RowAccess::Hidden => true,
-        RowAccess::Absent => recording_refused(state, &policy, item_id, user).await?,
-    };
-    if refused {
+    if matches!(row_access(state, item_id, user).await?, RowAccess::Hidden) {
         return Err(ApiError::NotFound(format!("item {item_id}")));
     }
     // `GetStaticMediaSources(item, …, user)` keeps a hidden version out of
@@ -149,49 +146,41 @@ async fn row_access(state: &AppState, id: Uuid, user: &UserEntity) -> Result<Row
     })
 }
 
-/// Whether `user` is refused the DVR recording `id`, `false` when it is none.
-///
-/// `PlaybackInfo` finds no item for a recording's id, for any caller, so the
-/// rule is that of the one route that reads it, `GET /LiveTv/Recordings/{id}`:
-/// "Live TV access" ([`RequireLiveTvAccess`](crate::auth::RequireLiveTvAccess)),
-/// which is what shuts an account out of the DVR, and then the recording's own
-/// visibility ([`recording_visible`]), which holds a file inside a library to
-/// that library.
-async fn recording_refused(
-    state: &AppState,
-    policy: &UserPolicy,
-    id: Uuid,
-    user: &UserEntity,
-) -> Result<bool, ApiError> {
-    let Some(live_tv) = state.live_tv.as_ref() else {
-        return Ok(false);
-    };
-    let Some(recording) = live_tv.get_recording_item(id).await? else {
-        return Ok(false);
-    };
-    if !policy.is_administrator && !policy.enable_live_tv_access {
-        return Ok(true);
-    }
-    Ok(!recording_visible(state, recording, user).await?)
-}
-
 /// Resolves the direct-play source a stream request names.
 ///
 /// The source is chosen by
 /// [`get_stream_media_source`](ferrofin_traits::library::MediaSourceManager::get_stream_media_source),
-/// as for a transcode: the open live stream, else the version
+/// as for a transcode: the open live stream, else the source of the job
+/// running for `play_session_id` (one started for `user_id` when it names a
+/// user, [`TranscodingJobHandle::media_source_for`]), else the version
 /// `media_source_id` names, else the item's first. It is read from its encoder
 /// path when it names one. Returns `404` when there is no such source, or it
 /// has neither an encoder path nor a path (nothing to direct-stream).
+///
+/// [`TranscodingJobHandle::media_source_for`]: ferrofin_traits::media_encoding::TranscodingJobHandle::media_source_for
 pub(crate) async fn static_source(
     state: &AppState,
     item_id: Uuid,
     media_source_id: Option<&str>,
     live_stream_id: Option<&str>,
+    play_session_id: Option<&str>,
+    user_id: Option<Uuid>,
 ) -> Result<StaticSource, ApiError> {
+    let job = match ferrofin_traits::media_encoding::stream_job_session(
+        play_session_id,
+        live_stream_id,
+    ) {
+        Some(id) => state.hls.get_transcoding_job(id).await?,
+        None => None,
+    };
     let source = state
         .media_sources
-        .get_stream_media_source(item_id, media_source_id, live_stream_id)
+        .get_stream_media_source(
+            item_id,
+            media_source_id,
+            live_stream_id,
+            job.as_ref().and_then(|job| job.media_source_for(user_id)),
+        )
         .await?;
     // `EncodingHelper.AttachMediaSourceInfo`: a source that names how it is read
     // (an in-progress recording's `LiveRecordings` URL) is read that way.
@@ -216,11 +205,13 @@ pub(crate) async fn static_source(
         is_live_stream: source.live_stream_id.is_some(),
         is_infinite_stream: source.is_infinite_stream,
         user_agent,
+        container: source.container,
     })
 }
 
 /// The container a `stream.{container}` route segment names, or `None` when the
-/// segment is not that route.
+/// segment is not that route. The subtitle routes' `Stream.{routeFormat}` is
+/// the same literal.
 ///
 /// The route registers as one capture (`routes::to_axum_path`), so the literal
 /// is checked here, in any case, as ASP.NET matches a route's literals. The
@@ -249,6 +240,8 @@ pub(crate) async fn static_or_transcode(
             item_id,
             req.media_source_id.as_deref(),
             req.live_stream_id.as_deref(),
+            req.play_session_id.as_deref(),
+            req.user_id,
         )
         .await?;
         if is_audio || !matches!(source.video_type, Some(VideoType::BluRay | VideoType::Dvd)) {
@@ -267,9 +260,9 @@ pub(crate) async fn static_or_transcode(
 /// `AudioHelper.GetAudioStream`: the `DirectStreamProvider` is read as
 /// `file.ts`, an HTTP input goes through `GetStaticRemoteStreamResult`, any
 /// other non-file protocol is `400 Input protocol … cannot be streamed
-/// statically`, and a file with `IsInfiniteStream` is a `ProgressiveFileStream`
-/// typed by `output_container` (an in-progress recording names an encoder
-/// path, so it is relayed instead).
+/// statically`, and a file, or with `IsInfiniteStream` a `ProgressiveFileStream`
+/// (an in-progress recording names an encoder path, so it is relayed instead),
+/// is typed by [`static_content_type`].
 pub(crate) async fn serve_static_source(
     state: &AppState,
     source: StaticSource,
@@ -334,13 +327,28 @@ async fn static_source_response(
             Ok(crate::handlers::live_tv::progressive_response(
                 std::path::PathBuf::from(&source.path),
                 0,
-                infinite_stream_content_type(output_container, &source.path),
+                static_content_type(output_container, &source)
+                    .unwrap_or(ferrofin_model::net::mime_types::DEFAULT_MIME_TYPE),
             ))
         }
         MediaProtocol::File if state.has_scoped_media() => {
             serve_scoped_file(state, source.path, output_container, request).await
         }
-        MediaProtocol::File => serve_static_file(&source.path, request).await,
+        MediaProtocol::File => {
+            let mut response = serve_static_file(&source.path, request).await?;
+            // `GetStaticFileResult(path, contentType)`: the type ServeFile guessed
+            // from the path gives way to the request's, or to
+            // `MimeTypes.GetMimeType(path)`'s default when neither names one.
+            if let Some(value) = response.headers_mut().get_mut(header::CONTENT_TYPE)
+                && let Ok(typed) = header::HeaderValue::from_str(
+                    static_content_type(output_container, &source)
+                        .unwrap_or(ferrofin_model::net::mime_types::DEFAULT_MIME_TYPE),
+                )
+            {
+                *value = typed;
+            }
+            Ok(response)
+        }
         MediaProtocol::Http => {
             serve_remote_static(
                 &source.path,
@@ -356,14 +364,27 @@ async fn static_source_response(
     }
 }
 
-/// The type of a file stream still being written: `state.GetMimeType("." +
-/// state.OutputContainer, false) ?? state.GetMimeType(state.MediaPath)`, where
-/// the container of a request naming none is `ts`, as
-/// `StreamingHelpers.GetStreamingState` sets it for an infinite source.
-fn infinite_stream_content_type(output_container: Option<&str>, path: &str) -> &'static str {
-    use ferrofin_model::net::mime_types::{get_mime_type, get_mime_type_or};
-    let container = output_container.filter(|c| !c.is_empty()).unwrap_or("ts");
-    get_mime_type_or(&format!(".{container}"), None).unwrap_or_else(|| get_mime_type(path))
+/// The type of a static file stream: `state.GetMimeType("." +
+/// state.OutputContainer, false) ?? state.GetMimeType(state.MediaPath)`. The
+/// container is the request's (the `stream.{container}` route's, else the
+/// `Container` query); naming none, it is `ts` for a live or infinite source
+/// and the source's input container otherwise, as
+/// `StreamingHelpers.GetStreamingState` sets it (its URL-extension step never
+/// fires: it takes the extension of what follows the path's last `.`).
+/// `None` when neither the container nor the path has a type in the ported
+/// table, where upstream's last resort is `application/octet-stream`.
+fn static_content_type(
+    output_container: Option<&str>,
+    source: &StaticSource,
+) -> Option<&'static str> {
+    use ferrofin_model::net::mime_types::get_mime_type_or;
+    let container = output_container
+        .filter(|c| !c.is_empty())
+        .or_else(|| (source.is_live_stream || source.is_infinite_stream).then_some("ts"))
+        .or(source.container.as_deref())
+        .unwrap_or_default();
+    get_mime_type_or(&format!(".{container}"), None)
+        .or_else(|| get_mime_type_or(&source.path, None))
 }
 
 /// The unique id of the shared buffer a live source reads, from the
@@ -398,9 +419,9 @@ async fn serve_remote_static(
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     // `NamedClient.Default` always names the server; a source's required agent
     // replaces it per request (reqwest fills only headers a request leaves unset).
+    // A redirect it does not follow (https to http) is relayed as its 3xx.
     let client = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("Ferrofin/", env!("CARGO_PKG_VERSION")))
+        ferrofin_util::http_client::builder(ferrofin_health::USER_AGENT)
             .build()
             .unwrap_or_default()
     });
@@ -495,16 +516,128 @@ pub(crate) async fn serve_static_file_without_ranges(
     Ok(response)
 }
 
-/// Serves the file at `path` for `request`, honouring `Range`/`HEAD`.
+/// `PhysicalFile(path, MimeTypes.GetMimeType(path), true)`: [`serve_static_file`]
+/// typed by the ported `MimeTypes` table, not by the type `ServeFile` guessed
+/// (which only its 200 and 206 carry).
+pub(crate) async fn serve_physical_file(
+    path: &str,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let mut response = serve_static_file(path, request).await?;
+    if let Some(value) = response.headers_mut().get_mut(header::CONTENT_TYPE) {
+        *value =
+            header::HeaderValue::from_static(ferrofin_model::net::mime_types::get_mime_type(path));
+    }
+    Ok(response)
+}
+
+/// The file `LibraryController.GetFile` and `GetDownload` hand `PhysicalFile`:
+/// a link whose final target exists is served, and typed, as that target
+/// (`FileSystemHelper.ResolveLinkTarget(path, returnFinalTarget: true)`), any
+/// other path as given. A directory, or a link to one, is `PhysicalFile`'s
+/// `FileNotFoundException`, a `404`, where `ServeFile` would open it.
+pub(crate) async fn physical_file_path(path: String) -> Result<String, ApiError> {
+    let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+        // Missing, or not a file path at all: ServeFile answers the 404.
+        return Ok(path);
+    };
+    let target = if meta.is_symlink() {
+        // shortcut: a target that is not UTF-8 is served through the link and typed by
+        // its name; serve a PathBuf if such a library ever turns up.
+        tokio::fs::canonicalize(&path)
+            .await
+            .ok()
+            .and_then(|target| target.into_os_string().into_string().ok())
+    } else {
+        None
+    };
+    let is_dir = match &target {
+        Some(target) => tokio::fs::metadata(target).await.is_ok_and(|m| m.is_dir()),
+        None => meta.is_dir(),
+    };
+    if is_dir {
+        // A static message: the body must not carry the on-disk path.
+        return Err(ApiError::NotFound("not a file".to_owned()));
+    }
+    Ok(target.unwrap_or(path))
+}
+
+/// Serves the file at `path` for `request`, honouring `Range`/`HEAD` as
+/// `PhysicalFile(…, enableRangeProcessing: true)` does.
 ///
-/// Delegates to [`tower_http::services::ServeFile`], which performs the
-/// `Range`/`HEAD`/`206 Partial Content`/`404` handling; its infallible response is
-/// mapped into an axum body. A resolution/IO failure surfaces as `404`.
-pub(crate) async fn serve_static_file(path: &str, request: Request) -> Result<Response, ApiError> {
-    let response = ServeFile::new(path)
-        .oneshot(request)
-        .await
-        .map_err(|e| ApiError::NotFound(e.to_string()))?;
+/// Delegates to [`tower_http::services::ServeFile`] (through [`serve_file`]),
+/// which performs the `Range`/`HEAD`/`206 Partial Content`/`404` handling. A
+/// resolution/IO failure surfaces as `404`.
+///
+/// Where ASP.NET's `RangeHelper.ParseRange` and `FileResultHelper.IfRangeValid`
+/// answer otherwise, the request is changed first or served again. Several
+/// ranges, in one header or in several, and a range that does not parse are
+/// ignored and the whole file served, where `ServeFile` answers `416` (or `206`
+/// for the first header); one range is read as [`one_byte_range`] does. A
+/// `Range` whose `If-Range` no longer holds is ignored too: `ServeFile` never
+/// reads `If-Range`, so it is checked against the validators of its answer, and
+/// the file is served again without the range when it fails. A suffix longer
+/// than the file is served again as the whole file in a `206`, and a range of
+/// an empty file is a `416`.
+pub(crate) async fn serve_static_file(
+    path: &str,
+    mut request: Request,
+) -> Result<Response, ApiError> {
+    let headers = request.headers_mut();
+    let range = one_byte_range(headers);
+    // Handed on in the one form ServeFile parses, which is stricter than
+    // ASP.NET's: it answers 416 to a value ASP.NET ignores or reads.
+    match range.and_then(|(first, last)| {
+        let bound = |n: Option<u64>| n.map_or_else(String::new, |n| n.to_string());
+        header::HeaderValue::try_from(format!("bytes={}-{}", bound(first), bound(last))).ok()
+    }) {
+        Some(value) => headers.insert(header::RANGE, value),
+        None => headers.remove(header::RANGE),
+    };
+    let if_range = headers
+        .remove(header::IF_RANGE)
+        .filter(|_| headers.contains_key(header::RANGE));
+    // What ServeFile cannot settle before it opens the file: whether an
+    // If-Range holds, and whether a suffix is longer than the file.
+    let again = (if_range.is_some() || matches!(range, Some((None, _)))).then(|| {
+        let mut again = Request::new(Body::empty());
+        *again.method_mut() = request.method().clone();
+        *again.uri_mut() = request.uri().clone();
+        *again.headers_mut() = request.headers().clone();
+        again
+    });
+    let mut response = serve_file(path, request).await?;
+    if let Some(mut again) = again {
+        let status = response.status();
+        if matches!(
+            status,
+            StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+        ) && if_range.is_some_and(|if_range| !if_range_valid(&if_range, response.headers()))
+        {
+            again.headers_mut().remove(header::RANGE);
+            response = serve_file(path, again).await?;
+        } else if status == StatusCode::RANGE_NOT_SATISFIABLE
+            && matches!(range, Some((None, Some(suffix))) if suffix > 0)
+            && complete_length(response.headers()).is_some_and(|length| length > 0)
+        {
+            // NormalizeRange: a suffix longer than the file is all of it.
+            again
+                .headers_mut()
+                .insert(header::RANGE, header::HeaderValue::from_static("bytes=0-"));
+            response = serve_file(path, again).await?;
+        }
+    }
+    if response.status() == StatusCode::PARTIAL_CONTENT
+        && complete_length(response.headers()) == Some(0)
+    {
+        // ParseRange: no range of an empty file is satisfiable, where
+        // ServeFile answers one that starts at 0 with an empty 206.
+        *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            header::HeaderValue::from_static("bytes */0"),
+        );
+    }
     // A path the database resolved but the filesystem rejects otherwise
     // surfaces as a bare 404 indistinguishable from a missing route — name the
     // fs-level cause (stale NFS handle, permissions, moved file) in the log.
@@ -520,6 +653,13 @@ pub(crate) async fn serve_static_file(path: &str, request: Request) -> Result<Re
             .map_or_else(|| "unreadable".to_owned(), |e| e.to_string());
         tracing::warn!(path, error = reason, "direct-stream file is not accessible");
     }
+    Ok(response)
+}
+
+/// One [`ServeFile`] answer for `request`, its infallible response mapped into
+/// an axum body.
+async fn serve_file(path: &str, request: Request) -> Result<Response, ApiError> {
+    let Ok(response) = ServeFile::new(path).oneshot(request).await;
     Ok(response.map(Body::new))
 }
 
@@ -651,6 +791,86 @@ fn scoped_range(value: &str, length: u64) -> Option<(u64, u64)> {
         )
     };
     (start < length && end >= start).then_some((start, end))
+}
+
+/// The most digits `RangeItemHeaderValue` reads in a range part
+/// (`HttpRuleParser.MaxInt64Digits`), leading zeros included.
+const MAX_INT64_DIGITS: usize = 19;
+
+/// The one byte range of `headers`' `Range`, as `RangeHelper.ParseRange`
+/// reads it through `RangeHeaderValue`: `(first, last)`, `first` `None` for a
+/// suffix and `last` `None` for an open end. `None` when it ignores the header:
+/// several values, a `,`, or a value that does not parse (a reversed range, a
+/// part that is not digits, longer than [`MAX_INT64_DIGITS`] or past
+/// `i64::MAX`). Spaces and tabs may surround each part, and numbers may have
+/// leading zeros. The unit must be `bytes`, in any case: ASP.NET never checks
+/// it and reads any unit as bytes, where RFC 9110 section 14.2 says to ignore
+/// one not understood.
+fn one_byte_range(headers: &HeaderMap) -> Option<(Option<u64>, Option<u64>)> {
+    let mut values = headers.get_all(header::RANGE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let value = value.to_str().ok()?;
+    let (unit, spec) = value.split_once('=')?;
+    let space = [' ', '\t'];
+    if value.contains(',') || !unit.trim_matches(space).eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (first, last) = spec.split_once('-')?;
+    let bound = |part: &str| -> Option<Option<u64>> {
+        let part = part.trim_matches(space);
+        if part.is_empty() {
+            return Some(None);
+        }
+        if part.len() > MAX_INT64_DIGITS || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i64>()
+            .ok()
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Some)
+    };
+    match (bound(first)?, bound(last)?) {
+        (None, None) => None,
+        (Some(first), Some(last)) if first > last => None,
+        range => Some(range),
+    }
+}
+
+/// The complete length a `Content-Range` names: `10` in `bytes 2-5/10` and
+/// in `bytes */10`.
+fn complete_length(served: &HeaderMap) -> Option<u64> {
+    let value = served.get(header::CONTENT_RANGE)?.to_str().ok()?;
+    value.rsplit_once('/')?.1.parse().ok()
+}
+
+/// `FileResultHelper.IfRangeValid` against the validators `served` carries: a
+/// date fails once the file's `Last-Modified` is later, an entity tag when it
+/// is not strongly equal to the `ETag`, and a value that parses as neither
+/// passes. `PhysicalFile` sends no `ETag`, so upstream never fails a tag;
+/// `ServeFile` sends one, which a client may send back.
+fn if_range_valid(if_range: &header::HeaderValue, served: &HeaderMap) -> bool {
+    let Ok(value) = if_range.to_str() else {
+        return true;
+    };
+    let weak = value.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("w/"));
+    let tag = if weak { &value[2..] } else { value };
+    if tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"') {
+        return served
+            .get(header::ETAG)
+            .is_none_or(|etag| !weak && etag.as_bytes() == tag.as_bytes());
+    }
+    let date = |value: &str| httpdate::parse_http_date(value).ok();
+    match (
+        date(value),
+        served
+            .get(header::LAST_MODIFIED)
+            .and_then(|modified| date(modified.to_str().ok()?)),
+    ) {
+        (Some(since), Some(modified)) => modified <= since,
+        _ => true,
+    }
 }
 
 /// How much of a file one blocking-pool hop of [`opened_file_response`] reads.
@@ -927,6 +1147,65 @@ mod remote_static_tests {
         }
     }
 
+    /// `NamedClient.Default`'s headers go to the origin: the server's
+    /// `User-Agent` and the `Accept` list.
+    #[tokio::test]
+    async fn the_origin_is_asked_with_the_default_client_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/media.mkv", listener.local_addr().expect("addr"));
+        let head = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0_u8; 4096];
+            let read = stream.read(&mut buffer).await.expect("read");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase()
+        });
+        serve_remote_static(&url, None, Request::new(Body::empty()), GUARD)
+            .await
+            .expect("relayed");
+
+        let head = head.await.expect("head");
+        let agent = format!(
+            "\r\nuser-agent: {}\r\n",
+            ferrofin_health::USER_AGENT.to_ascii_lowercase()
+        );
+        assert!(head.contains(&agent), "{head}");
+        assert!(
+            head.contains(
+                "\r\naccept: application/json; q=1.0, application/xml; q=0.9, */*; q=0.8\r\n"
+            ),
+            "{head}"
+        );
+    }
+
+    /// A redirect the client does not follow (https to http, or past the
+    /// limit) is relayed with its status, as `GetStaticRemoteStreamResult`
+    /// copies `response.StatusCode`, not answered as a failure.
+    #[tokio::test]
+    async fn a_redirect_the_client_does_not_follow_is_relayed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/media.mkv", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /media.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let response = serve_remote_static(&url, None, Request::new(Body::empty()), GUARD)
+            .await
+            .expect("relayed");
+        assert_eq!(response.status(), axum::http::StatusCode::FOUND);
+    }
+
     /// The timeout stops at the headers (`ResponseHeadersRead`): a body that
     /// takes longer than it is relayed whole, never cut off.
     #[tokio::test]
@@ -1146,4 +1425,10 @@ mod transcode_body_tests {
         assert_eq!(observer.bytes.load(Ordering::SeqCst), 0);
         assert!(observer.completed.load(Ordering::SeqCst));
     }
+}
+
+fn infinite_stream_content_type(output_container: Option<&str>, path: &str) -> &'static str {
+    use ferrofin_model::net::mime_types::{get_mime_type, get_mime_type_or};
+    let container = output_container.filter(|c| !c.is_empty()).unwrap_or("ts");
+    get_mime_type_or(&format!(".{container}"), None).unwrap_or_else(|| get_mime_type(path))
 }
