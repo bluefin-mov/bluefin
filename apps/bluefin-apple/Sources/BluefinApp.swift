@@ -1702,6 +1702,17 @@ struct SportsLiveActivityButton: View {
 
 enum BluefinCategory: Int, CaseIterable, Identifiable {
     case home = 0, sports = 6, shows = 5, movies = 1, liveTV = 4, music = 2
+    case podcasts = 10, audiobooks = 11, books = 12, youtube = 13
+
+    var section: MediaSection? {
+        switch self {
+        case .podcasts: .podcasts
+        case .audiobooks: .audiobooks
+        case .books: .books
+        case .youtube: .youtube
+        default: nil
+        }
+    }
     var id: Int { rawValue }
     var title: String {
         switch self {
@@ -1711,6 +1722,7 @@ enum BluefinCategory: Int, CaseIterable, Identifiable {
         case .movies: "Movies"
         case .liveTV: "Live TV"
         case .music: "Music"
+        default: section?.rawValue ?? ""
         }
     }
     var symbol: String {
@@ -1721,6 +1733,7 @@ enum BluefinCategory: Int, CaseIterable, Identifiable {
         case .movies: "film"
         case .liveTV: "dot.radiowaves.left.and.right"
         case .music: "music.note"
+        default: section?.symbol ?? "square.grid.2x2"
         }
     }
     var videoItemType: String? {
@@ -1732,7 +1745,7 @@ enum BluefinCategory: Int, CaseIterable, Identifiable {
         case .movies: .movies
         case .music: .music
         case .liveTV: .liveTv
-        case .home, .sports: .all
+        case .home, .sports, .podcasts, .audiobooks, .books, .youtube: .all
         }
     }
 }
@@ -1828,23 +1841,21 @@ struct LibraryTabs: View {
     @State private var previousTab = BluefinCategory.home.rawValue
     #endif
 
-    #if !os(tvOS)
-    @AppStorage("bluefin.tabOrder") private var tabOrder = ""
+    @AppStorage(BluefinTabLayout.storageKey) private var tabOrder = ""
     @State private var showingTabEditor = false
     private var tabLayout: BluefinTabLayout { BluefinTabLayout(savedOrder: tabOrder) }
 
+    #if !os(tvOS)
     private var tabSelection: Binding<Int> {
         Binding(get: { tabLayout.selection(selectedTab, compact: true) }, set: select)
     }
     #endif
 
     private func select(_ tab: Int) {
-        #if !os(tvOS)
         if tab == BluefinTabLayout.more {
             selectedTab = tab
             return
         }
-        #endif
         guard BluefinCategory(rawValue: tab) != nil else { return }
         visitedTabs.insert(tab)
         if tab == BluefinCategory.home.rawValue { showHome() }
@@ -1911,6 +1922,13 @@ struct LibraryTabs: View {
                 #endif
             }
             .modifier(LibraryFeedback(active: utility == nil))
+            .sheet(isPresented: $showingTabEditor) {
+                #if os(tvOS)
+                TelevisionTabEditor(order: $tabOrder)
+                #else
+                tabEditor
+                #endif
+            }
             #if os(iOS) && !targetEnvironment(macCatalyst)
             .onOpenURL { url in
                 guard let route = WidgetRoute.admitted(url, authenticated: store.session != nil, preview: store.preview) else { return }
@@ -1922,6 +1940,16 @@ struct LibraryTabs: View {
             }
             #elseif os(tvOS)
             .background { TVTopShelfSync(sports: store.sports) }
+            #if targetEnvironment(simulator)
+            .onAppear {
+                store.prepareFocusFixture()
+                if TVNavigationLayout.storageKey != TVNavigationLayout.preference,
+                   let raw = ProcessInfo.processInfo.environment["BLUEFIN_CATEGORY_FIXTURE"],
+                   let id = Int(raw), BluefinCategory(rawValue: id) != nil {
+                    select(id)
+                }
+            }
+            #endif
             .onChange(of: selectedTab) { next in
                 if previousTab == 0 && next != 0 {
                     topShelfItem = nil
@@ -1944,7 +1972,9 @@ struct LibraryTabs: View {
                     let item = try await store.detail(MediaItem(Id: id))
                     try Task.checkCancellation()
                     selectedTab = BluefinCategory.home.rawValue
-                    topShelfItem = item
+                    guard TopShelfSnapshot.itemID(for: url) == id else { return }
+                    if url.host == "play" && item.playsVideoOnSelection { await store.play(item) }
+                    else { topShelfItem = item }
                 } catch is CancellationError {} catch {
                     store.error = "This title is no longer available."
                 }
@@ -1978,7 +2008,7 @@ struct LibraryTabs: View {
         .background(BluefinBackground())
         #else
         let wide = BluefinNavigationLayout.usesSidebar(width: viewport.width, height: viewport.height)
-        let width = min(260, max(140, viewport.width * 0.23))
+        let width = min(236, max(158, viewport.width * 0.21))
         #if os(iOS)
         if #available(iOS 16, macCatalyst 16, *) {
             HStack(alignment: .top, spacing: 0) {
@@ -2016,13 +2046,15 @@ struct LibraryTabs: View {
 
     #if os(tvOS)
     @State private var restoreLayoutFocus = false
-    private static let settingsTab = -1
+    private static let settingsTab = -3
     private static let searchTab = -2
     private var televisionCategories: [BluefinCategory] {
-        [.home, .movies, .shows, .liveTV, .sports, .music]
+        tabLayout.visible(compact: true)
     }
     private var televisionSelection: Binding<Int> {
-        Binding(get: { selectedTab }, set: { tab in
+        Binding(get: {
+            selectedTab == Self.settingsTab ? BluefinTabLayout.more : tabLayout.selection(selectedTab, compact: true)
+        }, set: { tab in
             if tab == Self.settingsTab || tab == Self.searchTab {
                 selectedTab = tab
             } else {
@@ -2031,37 +2063,112 @@ struct LibraryTabs: View {
         })
     }
 
-    @ViewBuilder private var televisionTopBar: some View {
-        if #available(tvOS 18, *) {
-            TabView(selection: televisionSelection) {
-                ForEach(televisionCategories) { category in
-                    Tab(value: category.rawValue) {
-                        televisionTabContent(category)
-                    } label: { Text(category.title) }
+    @FocusState private var focusedTopTab: Int?
+    @Namespace private var topFocus
+
+    private var televisionTopBar: some View {
+        VStack(spacing: 22) {
+            HStack(spacing: 24) {
+                HStack(spacing: 4) {
+                    ForEach(televisionCategories) { category in
+                        topButton(category.rawValue, title: category.title)
+                    }
+                    topButton(BluefinTabLayout.more, title: "More…")
+                    topButton(Self.searchTab, title: "Search", symbol: "magnifyingglass")
                 }
-                Tab(value: Self.settingsTab) { televisionSettings } label: { Text("Settings") }
-                Tab(value: Self.searchTab) { televisionSearch } label: { Text("Search") }
-            }
-            .tabViewStyle(.tabBarOnly)
-        } else {
-            TabView(selection: televisionSelection) {
-                ForEach(televisionCategories) { category in
-                    televisionTabContent(category)
-                        .tabItem { Text(category.title) }
-                        .tag(category.rawValue)
+                .padding(8)
+                .modifier(BluefinGlassSurface(cornerRadius: 48))
+                Button { utility = .connect } label: {
+                    Image(systemName: "qrcode").frame(width: 34)
                 }
-                televisionSettings.tabItem { Text("Settings") }.tag(Self.settingsTab)
-                televisionSearch.tabItem { Text("Search") }.tag(Self.searchTab)
+                .buttonStyle(TVActionStyle(bar: true))
+                .padding(8)
+                .modifier(BluefinGlassSurface(cornerRadius: 48))
+                .accessibilityLabel("Bluefin Connect")
+                .accessibilityIdentifier("top-connect")
             }
+            .font(.system(size: 32, weight: .semibold, design: .rounded))
+            .frame(maxWidth: .infinity)
+            .focusSection()
+            Group {
+                if selectedTab == Self.searchTab { televisionSearch }
+                else if televisionSelection.wrappedValue == BluefinTabLayout.more { televisionMore }
+                else if let category = BluefinCategory(rawValue: selectedTab) {
+                    televisionTabContent(category).id(category.rawValue)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .focusSection()
         }
+        .focusScope(topFocus)
+        .onAppear {
+            if !restoreLayoutFocus { focusedTopTab = televisionSelection.wrappedValue }
+        }
+        .background(BluefinBackground())
+    }
+
+    private func topButton(_ id: Int, title: String, symbol: String? = nil) -> some View {
+        let selected = televisionSelection.wrappedValue == id
+        return Button { televisionSelection.wrappedValue = id } label: {
+            if let symbol { Image(systemName: symbol).frame(width: 34) }
+            else { Text(title).minimumScaleFactor(0.82) }
+        }
+        .buttonStyle(TVActionStyle(primary: selected, bar: true))
+        .focused($focusedTopTab, equals: id)
+        .prefersDefaultFocus(selected && !restoreLayoutFocus, in: topFocus)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("top-\(id)")
     }
 
     @ViewBuilder private func televisionTabContent(_ category: BluefinCategory) -> some View {
         if visitedTabs.contains(category.rawValue) {
             categoryNavigation(category)
-                .accessibilityIdentifier("category-\(category.rawValue)")
         } else {
             Color.clear.accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private var televisionMore: some View {
+        if selectedTab == Self.settingsTab {
+            televisionSettings.onExitCommand { select(BluefinTabLayout.more) }
+        } else if let category = BluefinCategory(rawValue: selectedTab), tabLayout.overflow.contains(category) {
+            televisionTabContent(category)
+                .onExitCommand { select(BluefinTabLayout.more) }
+        } else {
+            VStack(alignment: .leading, spacing: 46) {
+                HStack {
+                    Button { utility = .collections } label: {
+                        Label("Collections", systemImage: "square.stack")
+                    }.accessibilityIdentifier("openCollections")
+                    Spacer()
+                    Button { selectedTab = Self.settingsTab } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }.accessibilityIdentifier("more-settings")
+                    Button { showingTabEditor = true } label: {
+                        Label("Edit navigation", systemImage: "slider.horizontal.3")
+                    }.accessibilityIdentifier("editTabs")
+                }
+                .focusSection()
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 42), count: 2), spacing: 38) {
+                    ForEach(tabLayout.overflow) { category in
+                        Button { select(category.rawValue) } label: {
+                            HStack(spacing: 28) {
+                                Image(systemName: category.symbol).frame(width: 60)
+                                Text(category.title).lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                            .padding(.horizontal, 36).frame(height: 145)
+
+                        }
+                        .accessibilityIdentifier("more-\(category.id)")
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 82).padding(.top, 52)
+            .buttonStyle(TVSettingStyle())
         }
     }
 
@@ -2075,7 +2182,7 @@ struct LibraryTabs: View {
     private var televisionSidebar: some View {
         GeometryReader { viewport in
             HStack(spacing: 0) {
-                ScrollView {
+                ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
                         Button { utility = .connect } label: {
                             HStack(spacing: 10) {
@@ -2086,7 +2193,7 @@ struct LibraryTabs: View {
                         .accessibilityLabel("Bluefin Connect")
                         .accessibilityIdentifier("sidebar-bluefin-connect")
                         .padding(.bottom, 16)
-                        ForEach(BluefinCategory.allCases) { category in
+                        ForEach(televisionCategories) { category in
                             let selected = selectedTab == category.rawValue
                             Button { select(category.rawValue) } label: {
                                 BluefinSidebarRow(title: category.title, symbol: category.symbol, selected: selected)
@@ -2095,14 +2202,20 @@ struct LibraryTabs: View {
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .accessibilityIdentifier("sidebar-category-\(category.rawValue)")
                         }
+                        Button { select(BluefinTabLayout.more) } label: {
+                            BluefinSidebarRow(title: "More…", symbol: "ellipsis.circle", selected: televisionSelection.wrappedValue == BluefinTabLayout.more)
+                        }
+                        .accessibilityIdentifier("sidebar-more")
                     }
                     .buttonStyle(.plain)
                     .padding(.horizontal, 20).padding(.vertical, 24)
                 }
-                .frame(width: min(380, max(280, viewport.size.width * 0.22)))
-                .overlay(alignment: .trailing) {
-                    Rectangle().fill(BluefinStyle.decorativeLine).frame(width: 1)
-                }
+                .frame(width: min(368, max(290, viewport.size.width * 0.21)))
+                .mask(BluefinRailFade(inset: 24))
+                .padding(.vertical, 14)
+                .background { Color.clear.modifier(BluefinGlassSurface(cornerRadius: 46, sidebar: true)) }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 24)
                 .focusSection()
                 .accessibilityIdentifier("navigationSidebar")
                 VStack(spacing: 12) {
@@ -2114,12 +2227,6 @@ struct LibraryTabs: View {
                             Button { selectedTab = Self.searchTab } label: {
                                 Image(systemName: "magnifyingglass").frame(width: 58, height: 58)
                             }.accessibilityLabel("Search")
-                            Button { selectedTab = Self.settingsTab } label: {
-                                Image(systemName: "gearshape").frame(width: 58, height: 58)
-                            }
-                            .accessibilityLabel("Settings")
-                            .accessibilityIdentifier("sidebar-settings")
-                            .accessibilityAddTraits(selectedTab == Self.settingsTab ? .isSelected : [])
                         }
                         .buttonStyle(.plain)
                         .padding(.horizontal, 14).padding(.vertical, 4)
@@ -2130,7 +2237,7 @@ struct LibraryTabs: View {
                     .focusSection()
                     Group {
                         if selectedTab == Self.searchTab { televisionSearch }
-                        else if selectedTab == Self.settingsTab { televisionSettings }
+                        else if televisionSelection.wrappedValue == BluefinTabLayout.more { televisionMore }
                         else if let category = BluefinCategory(rawValue: selectedTab) {
                             categoryNavigation(category)
                                 .accessibilityIdentifier("category-\(category.rawValue)")
@@ -2186,9 +2293,6 @@ struct LibraryTabs: View {
         #endif
         .background(BluefinStyle.background)
         .tint(BluefinStyle.accent)
-        .sheet(isPresented: $showingTabEditor) {
-            tabEditor
-        }
     }
 
     private var tabEditor: some View {
@@ -2197,7 +2301,7 @@ struct LibraryTabs: View {
                 Section {
                     ForEach(tabLayout.order) { category in
                         Label(category.title, systemImage: category.symbol)
-                            .listRowBackground(BluefinStyle.secondaryBackground)
+                            .listRowBackground(BluefinStyle.listSurface)
                     }
                     .onMove { offsets, destination in
                         tabOrder = tabLayout.moving(from: offsets, to: destination)
@@ -2228,9 +2332,12 @@ struct LibraryTabs: View {
                             Label(category.title, systemImage: category.symbol)
                         }
                         .accessibilityIdentifier("more-\(category.rawValue)")
-                        .listRowBackground(BluefinStyle.secondaryBackground)
+                        .listRowBackground(BluefinStyle.listSurface)
                     }
                     addToLibraryButton
+                    Button { utility = .account } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }.accessibilityIdentifier("more-settings")
                 }
                 .navigationTitle("More")
                 .modifier(BluefinTabBarVisibility(hidden: wide))
@@ -2295,19 +2402,21 @@ struct LibraryTabs: View {
     }
 
     @ViewBuilder private func categoryContent(_ category: BluefinCategory) -> some View {
-        if category == .home && store.shouldShowPublicHome {
+        if let section = category.section {
+            MediaDestinationView(section: section, query: "")
+        } else if category == .home && store.shouldShowPublicHome {
             FreeMediaBrowseView(title: category.title, scope: .all)
         } else if category == .sports {
             SportsDashboard(sports: store.sports)
         } else if category == .liveTV {
-            PublicLiveTVView { connectedCategoryContent(category) }
+            LiveGuideView()
         } else if !store.canBrowseLibrary && category != .music {
             switch category {
             case .home: EmptyView()
             case .shows, .movies:
                 CombinedLibraryView(title: category.title, scope: category.searchScope)
             case .sports, .liveTV: EmptyView()
-            case .music: EmptyView()
+            case .music, .podcasts, .audiobooks, .books, .youtube: EmptyView()
             }
         } else {
             connectedCategoryContent(category)
@@ -2316,9 +2425,20 @@ struct LibraryTabs: View {
 
     @ViewBuilder private func connectedCategoryContent(_ category: BluefinCategory) -> some View {
         switch category {
+        case .podcasts, .audiobooks, .books, .youtube: EmptyView()
         case .home:
             #if os(tvOS)
             TVHomeView(shelfItem: $topShelfItem, sports: store.sports)
+                .environment(\.focusHomeNavigation, {
+                    if televisionLayout == .topBar {
+                        focusedTopTab = nil
+                        Task { @MainActor in
+                            await Task.yield()
+                            focusedTopTab = televisionSelection.wrappedValue
+                        }
+                    }
+                    else { focusedSidebarCategory = BluefinCategory.home.rawValue }
+                })
             #else
             HomeView(sports: store.sports)
             #endif
@@ -2327,12 +2447,7 @@ struct LibraryTabs: View {
         case .shows, .movies:
             CombinedLibraryView(title: category.title, scope: category.searchScope)
         case .liveTV:
-            #if os(tvOS)
-            if store.session != nil && !store.preview { LiveGuideView() }
-            else { LiveTVView() }
-            #else
-            LiveTVView()
-            #endif
+            LiveGuideView()
         case .music:
             MusicHubView(openSearch: { openSearch(category: .music) }, openSettings: {
                 #if os(tvOS)
@@ -2395,6 +2510,8 @@ struct LibraryTabs: View {
                     Label("Bluefin Connect", systemImage: "qrcode")
                 }
                 .accessibilityIdentifier("moreBluefinConnect")
+                Button { select(BluefinTabLayout.more) } label: { Label("All sections", systemImage: "square.grid.2x2") }
+                Button { showingTabEditor = true } label: { Label("Edit navigation", systemImage: "slider.horizontal.3") }
                 addToLibraryButton
                 Button { utility = .collections } label: { Label("Collections", systemImage: "square.stack") }
                     .accessibilityIdentifier("openCollections")
@@ -2418,19 +2535,19 @@ struct LibraryTabs: View {
     }
 
     private func navigationSidebar(width: CGFloat?, compact: Bool) -> some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: compact ? 4 : 8) {
+        ScrollView(.vertical, showsIndicators: false) {
+        VStack(alignment: .leading, spacing: compact ? 1 : 8) {
             Button { utility = .connect } label: {
-                HStack(spacing: 6) {
-                    BluefinMark().frame(width: 40, height: 40)
-                    Text("Bluefin").font(.system(.title3, design: .rounded).bold())
+                HStack(spacing: 5) {
+                    BluefinMark().frame(width: compact ? 33 : 40, height: compact ? 33 : 40)
+                    Text("Bluefin").font(.system(compact ? .headline : .title3, design: .rounded).bold()).lineLimit(1).minimumScaleFactor(0.85)
                 }
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Bluefin Connect")
             .accessibilityIdentifier("sidebar-bluefin-connect")
-            .padding(.bottom, compact ? 6 : 12)
-            ForEach(BluefinCategory.allCases) { category in
+            .padding(.leading, compact ? 7 : 12).padding(.bottom, compact ? 2 : 12)
+            ForEach(tabLayout.visible(compact: true)) { category in
                 let selected = selectedTab == category.rawValue
                 Button { select(category.rawValue) } label: {
                     BluefinSidebarRow(title: category.title, symbol: category.symbol, selected: selected)
@@ -2440,7 +2557,12 @@ struct LibraryTabs: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("sidebar-category-\(category.rawValue)")
             }
-            Divider().overlay(BluefinStyle.decorativeLine).padding(.vertical, compact ? 4 : 8)
+            Button { select(BluefinTabLayout.more) } label: {
+                BluefinSidebarRow(title: "More…", symbol: "ellipsis.circle", selected: tabSelection.wrappedValue == BluefinTabLayout.more)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("sidebar-more")
+            Divider().overlay(BluefinStyle.decorativeLine).padding(.vertical, compact ? 2 : 8)
             sidebarUtility("Sources", symbol: "line.3.horizontal.decrease", identifier: "addToLibrary") {
                 utility = .addToLibrary
             }
@@ -2449,18 +2571,38 @@ struct LibraryTabs: View {
             }
             Spacer()
         }
+        .padding(.horizontal, compact ? 7 : 12)
+        .padding(.top, compact ? 10 : 22)
+        .padding(.bottom, compact ? 34 : 22)
         }
-        .padding(.horizontal, compact ? 8 : 20).padding(.top, compact ? 10 : 38).frame(width: width)
         .frame(maxHeight: .infinity)
-        .background(BluefinStyle.background)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(BluefinStyle.decorativeLine).frame(width: 1).allowsHitTesting(false)
-        }
+        .mask(BluefinRailFade(inset: compact ? 10 : 22))
+        .padding(.vertical, compact ? 9 : 10)
+        // The lens belongs outside the scroll viewport. Content can move without
+        // slicing the specular edge or clipping the shadow of the whole rail.
+        .background { Color.clear.modifier(BluefinGlassSurface(cornerRadius: compact ? 30 : 36, sidebar: true)) }
+        .padding(.horizontal, compact ? 6 : 12)
+        .padding(.vertical, compact ? 9 : 14)
+        .frame(width: width)
         .accessibilityIdentifier("navigationSidebar")
     }
     #endif
 
 
+}
+
+// Fade only moving content. Masking the glass itself would flatten its rim.
+private struct BluefinRailFade: View {
+    let inset: CGFloat
+    var body: some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                .frame(height: inset)
+            Color.black
+            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                .frame(height: inset)
+        }
+    }
 }
 
 private struct BluefinSidebarRow: View {
@@ -2470,21 +2612,28 @@ private struct BluefinSidebarRow: View {
     @Environment(\.isFocused) private var focused
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol).frame(width: 28)
-            Text(title).lineLimit(1).minimumScaleFactor(0.82)
+        HStack(spacing: 8) {
+            #if os(tvOS)
+            Image(systemName: symbol).frame(width: 42)
+            #else
+            Image(systemName: symbol).frame(width: 21)
+            #endif
+            Text(title).lineLimit(2).minimumScaleFactor(0.82).multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .font(.callout.weight(selected ? .semibold : .medium))
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         #if os(tvOS)
         .padding(.vertical, 14).padding(.horizontal, 8)
         #endif
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 9)
         .foregroundStyle(selected || focused ? BluefinStyle.onPrimary : BluefinStyle.text)
-        .background(selected || focused ? BluefinStyle.primaryFill : BluefinStyle.background, in: Capsule())
+        .background {
+            if selected || focused { BluefinSelection(shape: Capsule()) }
+        }
         .overlay {
-            if focused { Capsule().strokeBorder(BluefinStyle.text, lineWidth: 2) }
+            if focused { Capsule().strokeBorder(BluefinStyle.brand, lineWidth: 2) }
         }
         .contentShape(Capsule())
     }
@@ -2668,11 +2817,7 @@ struct HomeSourcesAndSports: View {
         SportsHomeSection(sports: sports)
         FreeLibraryShelves(scope: .all)
         HomePersonalSources()
-        NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
-            Label("Manage sources", systemImage: "slider.horizontal.3")
-        }
-        .bluefinActionStyle().padding(.horizontal, 24)
-        .accessibilityIdentifier("homeAddToLibrary")
+
     }
 }
 
@@ -2681,11 +2826,6 @@ struct HomePersonalSources: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            NavigationLink(destination: LibrariesView().bluefinBackNavigation()) {
-                Label("Collections", systemImage: "square.stack")
-            }
-            .bluefinActionStyle()
-            .accessibilityIdentifier("homePersonalLibraries")
             #if !os(tvOS)
             HomeDeviceMedia(model: store.deviceMusic)
             #endif
@@ -2748,6 +2888,17 @@ private struct HomeDeviceMedia: View {
 }
 #endif
 
+#if os(tvOS)
+private struct HeroButtonFocus: ViewModifier {
+    @Environment(\.focusHomeNavigation) private var returnToNavigation
+    func body(content: Content) -> some View {
+        content.onMoveCommand { move in
+            if move == .up { returnToNavigation?() }
+        }
+    }
+}
+#endif
+
 struct FeaturedItem: View {
     let item: MediaItem
     var viewport = CGSize(width: 390, height: 750)
@@ -2761,16 +2912,21 @@ struct FeaturedItem: View {
                 Button { Task { await store.play(item) } } label: {
                     Label(item.resumeTicks > 0 ? "Resume" : "Play", systemImage: "play.fill")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(BluefinStyle.primaryFill).foregroundStyle(BluefinStyle.onPrimary)
+                .bluefinActionStyle(primary: true)
                 .disabled(store.startingPlayback)
                 .accessibilityIdentifier("featuredPlay")
+                #if os(tvOS)
+                .modifier(HeroButtonFocus())
+                #endif
             }
             MediaNavigationLink(destination: .detail(item)) {
                 Label("Details", systemImage: "info.circle")
             }
-            .buttonStyle(.bordered).tint(BluefinStyle.accent).foregroundStyle(BluefinStyle.text)
+            .bluefinActionStyle()
             .accessibilityIdentifier("featuredDetails")
+                #if os(tvOS)
+                .modifier(HeroButtonFocus())
+                #endif
         }
     }
 }
@@ -2799,11 +2955,25 @@ struct HomeFeatureCard<Art: View, Actions: View>: View {
         let artHeight = min(layout.artworkHeight, max(160, viewport.width * 0.76))
         Group {
             if layout.wide {
+                #if os(tvOS)
+                ZStack(alignment: .leading) {
+                    boundedArt(height: min(520, max(340, viewport.height * 0.55)))
+                        .frame(width: viewport.width * 0.68)
+                        .mask(LinearGradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: BluefinStyle.deepNavy, location: 0.42),
+                        ], startPoint: .leading, endPoint: .trailing))
+                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    information.frame(width: viewport.width * 0.45, alignment: .leading)
+                }
+                #else
                 HStack(spacing: 0) {
                     information.frame(maxWidth: viewport.width * 0.45, alignment: .leading)
                     boundedArt(height: artHeight)
                         .mask(LinearGradient(colors: [.clear, BluefinStyle.deepNavy, BluefinStyle.deepNavy], startPoint: .leading, endPoint: .trailing))
                 }
+                #endif
             } else if textSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 0) {
                     boundedArt(height: artHeight)
@@ -2821,8 +2991,9 @@ struct HomeFeatureCard<Art: View, Actions: View>: View {
                 }
             }
         }
-        .background(BluefinStyle.background)
+        #if !os(tvOS)
         .accessibilityIdentifier("homeFeaturedTitle")
+        #endif
     }
 
     private func boundedArt(height: CGFloat) -> some View {
@@ -2885,7 +3056,15 @@ struct MediaShelf: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(title).font(.title2.weight(.semibold)).padding(.horizontal, shelfInset).accessibilityAddTraits(.isHeader)
+            HStack {
+                Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                #if os(tvOS)
+                if title == "Continue watching" {
+                    Spacer()
+                    Label("Hold for details", systemImage: "hand.tap").font(.caption).foregroundStyle(BluefinStyle.secondaryText)
+                }
+                #endif
+            }.padding(.horizontal, shelfInset)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: shelfSpacing) {
                     ForEach(items) { item in
@@ -2896,6 +3075,7 @@ struct MediaShelf: View {
                             else { Poster(item: item).frame(width: posterWidth) }
                         }
                             .bluefinMediaCardStyle()
+                            .accessibilityIdentifier("media-\(item.Id)")
                     }
                 }.padding(.horizontal, shelfInset).padding(.vertical, shelfVerticalInset)
                 #if os(tvOS)
@@ -2994,49 +3174,129 @@ struct LandscapeMediaTile: View {
 
 struct LibrariesView: View {
     @EnvironmentObject private var store: LibraryStore
-    var body: some View {
-        List {
-            Section("Library") {
-                NavigationLink(destination: CombinedLibraryView(title: "All media", scope: .all)) {
-                    Label("All media", systemImage: "rectangle.stack")
-                }
-                NavigationLink(destination: CombinedLibraryView(title: "Movies", scope: .movies)) {
-                    Label("Movies", systemImage: "film")
-                }
-                NavigationLink(destination: CombinedLibraryView(title: "TV Shows", scope: .tvShows)) {
-                    Label("TV Shows", systemImage: "tv")
-                }
-            }
-            Section {
-                NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
-                    Label("Manage sources", systemImage: "slider.horizontal.3")
-                }
-                if !store.libraries.isEmpty {
-                    sourceLibraries
-                }
-            }
-            Section("More") {
-                NavigationLink(destination: DownloadsView(offline: store.offline).bluefinBackNavigation()) { Label("Downloads", systemImage: "arrow.down.circle") }
-                NavigationLink(destination: ConnectedAppsView().bluefinBackNavigation()) { Label("Streaming apps", systemImage: "arrow.up.forward.app") }
-                if !store.preview {
-                    MediaNavigationLink(destination: .trailerCatalog) { Label("Trailers", systemImage: "film.stack") }
-                    MediaNavigationLink(destination: .channels) { Label("Live TV", systemImage: "dot.radiowaves.left.and.right") }
-                }
-            }
-        }.navigationTitle("Collections")
+    @StateObject private var model = UnifiedSearchModel()
+    @State private var query = ""
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private func matches(_ title: String) -> Bool { term.isEmpty || title.localizedCaseInsensitiveContains(term) }
+    private func service(_ name: String) -> Bool {
+        let value = name.lowercased().filter { $0.isLetter || $0.isNumber }
+        return ["netflix","primevideo","amazonprime","amazonstudios","appletv","disney","disneyplus",
+                "peacock","paramount","paramountplus","hbomax","max","hbo","hulu","showtime","starz","crunchyroll",
+                "discovery","discoveryplus","mubi","tubi","amc","britbox","plutotv","rakutentv"].contains(value)
     }
-
-    private var sourceLibraries: some View {
-        NavigationLink("Source libraries") {
-            List { ForEach(store.libraries) { library in
-                MediaNavigationLink(destination: .collection(title: library.title, parent: library, types: nil)) {
-                    Label(library.title, systemImage: symbol(library.CollectionType))
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 26) {
+                #if os(tvOS)
+                TVSearchField(prompt: "Find collections, studios and genres", text: $query)
+                #else
+                TextField("Find collections, studios and genres", text: $query).autocorrectionDisabled().textFieldStyle(.roundedBorder)
+                #endif
+                if model.facetsLoading { ProgressView("Finding collections") }
+                let facets = model.facets
+                facetRow("Collections", options: facets.collections, kind: "BoxSet")
+                let services = facets.studios.filter { service($0.name) }
+                facetRow("Streaming services", options: services, kind: "Studio")
+                let tags = facets.tags.filter { service($0) && matches($0) && !services.map(\.name).contains($0) }
+                choices(services.isEmpty ? "Streaming services" : "Tagged services", labels: tags, byTag: true)
+                facetRow("Studios", options: facets.studios.filter { !service($0.name) }, kind: "Studio")
+                choices("Genres", labels: (facets.genres ?? []).filter(matches), byTag: false)
+                choices("Tags", labels: facets.tags.filter { !service($0) && matches($0) }, byTag: true)
+                if let problem = model.facetsProblem {
+                    Button("Retry collections") { Task { await model.loadFacets(store: store) } }
+                        .bluefinActionStyle().accessibilityHint(problem)
                 }
-            } }.navigationTitle("Source libraries")
+                if term.isEmpty {
+                    if !store.libraries.isEmpty {
+                        Text("Your libraries").font(.title2.bold())
+                        LazyVGrid(columns: columns, spacing: 24) {
+                            ForEach(store.libraries) { library in
+                                MediaNavigationLink(destination: .collection(title: library.title, parent: library, types: nil)) {
+                                    VStack(alignment: .leading) {
+                                        Artwork(item: library, backdrop: true).aspectRatio(16/9, contentMode: .fit)
+                                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                                        Text(library.title).font(.headline)
+                                    }
+                                }.bluefinMediaCardStyle()
+                            }
+                        }
+                    }
+                    LazyVGrid(columns: columns, spacing: 18) {
+                        NavigationLink(destination: CombinedLibraryView(title: "All media", scope: .all)) {
+                            Label("All media", systemImage: "rectangle.stack")
+                        }
+                        if !store.preview && store.session != nil {
+                            MediaNavigationLink(destination: .trailerCatalog) { Label("Trailers", systemImage: "film.stack") }
+                        }
+                        NavigationLink(destination: DownloadsView(offline: store.offline).bluefinBackNavigation()) {
+                            Label("Downloads", systemImage: "arrow.down.circle")
+                        }
+                        NavigationLink(destination: ConnectedAppsView().bluefinBackNavigation()) {
+                            Label("Streaming apps", systemImage: "arrow.up.forward.app")
+                        }
+                    }.bluefinActionStyle()
+                } else if !model.facetsLoading && !(facets.studios.map(\.name) + facets.collections.map(\.name) +
+                        (facets.genres ?? []) + facets.tags).contains(where: matches) {
+                    Text("No matching collections").foregroundStyle(.secondary)
+                }
+            }.padding(32)
+        }.bluefinScreenSurface()
+        .task(id: store.accountContext) { await model.loadFacets(store: store) }
+    }
+    private var columns: [GridItem] {
+        #if os(tvOS)
+        [GridItem(.adaptive(minimum: 340), spacing: 30)]
+        #else
+        [GridItem(.adaptive(minimum: 155), spacing: 14)]
+        #endif
+    }
+    @ViewBuilder private func choices(_ heading: String, labels: [String], byTag: Bool) -> some View {
+        if !labels.isEmpty {
+            Text(heading).font(.title2.bold())
+            LazyVGrid(columns: columns, spacing: 18) {
+                ForEach(labels, id: \.self) { label in
+                    let filters = byTag ? UnifiedSearchFilters(tag: label) : UnifiedSearchFilters(genre: label)
+                    NavigationLink(destination: ItemGrid(title: label, parent: nil, selection: filters)) {
+                        Text(label).font(.headline).lineLimit(2).frame(maxWidth: .infinity, minHeight: 62)
+                            .padding(.horizontal, 12).background(BluefinStyle.brand.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+                    }.bluefinMediaCardStyle()
+                }
+            }
         }
     }
-    private func symbol(_ collection: String?) -> String {
-        switch collection { case "movies": return "film"; case "tvshows": return "tv"; case "music": return "music.note"; case "livetv": return "dot.radiowaves.left.and.right"; case "books": return "book"; default: return "square.stack" }
+    @ViewBuilder private func facetRow(_ title: String, options: [UnifiedSearchFacetOption], kind: String) -> some View {
+        let visible = options.filter { matches($0.name) }
+        if !visible.isEmpty {
+            Text(title).font(.title2.bold())
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 24) {
+                    ForEach(visible) { option in
+                        let item = MediaItem(Id: option.id, Name: option.name, Type: kind)
+                        let filters = kind == "BoxSet" ? UnifiedSearchFilters(collectionID: option.id) : UnifiedSearchFilters(studioID: option.id)
+                        NavigationLink(destination: ItemGrid(title: option.name, parent: nil, selection: filters)) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Artwork(item: item, contentMode: .fit, showsFallbackSymbol: false)
+                                    .background {
+                                        VStack { Image(systemName: kind == "BoxSet" ? "square.stack" : "film")
+                                            Text(option.name).lineLimit(2).font(.headline) }
+                                    }
+                                    .aspectRatio(16/9, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                                Text(option.name).lineLimit(1).font(.headline)
+                            }
+                            #if os(tvOS)
+                            .frame(width: 345)
+                            #else
+                            .frame(width: 185)
+                            #endif
+                        }.bluefinMediaCardStyle()
+                    }
+                }.padding(12)
+                #if os(tvOS)
+                .focusSection()
+                #endif
+            }
+        }
     }
 }
 
@@ -3047,12 +3307,13 @@ struct ItemGrid: View {
     var includeItemTypes: String? = nil
     var relationship: RelatedMediaList? = nil
     var showsHeading = true
+    var selection = UnifiedSearchFilters()
     @EnvironmentObject private var store: LibraryStore
     @StateObject private var model = PagedMediaModel()
     @State private var sort = LibrarySearchSort.titleAscending
     @ScaledMetric(relativeTo: .subheadline) private var textHeight: CGFloat = 76
     private var identity: String {
-        "\(parent?.Id ?? "")|\(query)|\(includeItemTypes ?? "")|\(String(describing: relationship))|\(sort.rawValue)|\(store.accountContext)"
+        "\(parent?.Id ?? "")|\(query)|\(includeItemTypes ?? "")|\(String(describing: relationship))|\(selection)|\(sort.rawValue)|\(store.accountContext)"
     }
     private var minimumWidth: CGFloat {
         #if os(tvOS)
@@ -3142,7 +3403,11 @@ struct ItemGrid: View {
                 sort = .relevance
                 return
             }
-            let filters = UnifiedSearchFilters(sort: sort)
+            let filters: UnifiedSearchFilters = {
+                var chosen = selection
+                chosen.sort = sort
+                return chosen
+            }()
             let context = store.accountContext
             await model.start(identity: identity) { start, limit in
                 guard store.accountContext == context else { throw CancellationError() }
@@ -3448,6 +3713,28 @@ struct DetailView: View {
     }
 }
 
+#if os(tvOS)
+private struct TVSettingStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        SettingFace(configuration: configuration)
+    }
+    private struct SettingFace: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isFocused) private var focused
+        var body: some View {
+            configuration.label.padding(.horizontal, 14).frame(minHeight: 76)
+                .foregroundStyle(focused ? BluefinStyle.deepNavy : BluefinStyle.text)
+                .background {
+                    if focused {
+                        BluefinSelection(shape: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    } else { BluefinStyle.brand.opacity(0.14) }
+                }.clipShape(RoundedRectangle(cornerRadius: 22))
+                .opacity(configuration.isPressed ? 0.76 : 1)
+        }
+    }
+}
+#endif
+
 struct SettingsView: View {
     private var version: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -3467,7 +3754,88 @@ struct SettingsView: View {
     #endif
     @EnvironmentObject private var store: LibraryStore
     var body: some View {
+        #if os(tvOS)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                HStack {
+                    Text(store.session?.username ?? (store.preview ? "Sample library" : "This Apple TV"))
+                        .font(.title2.bold())
+                    Spacer()
+                    if let session = store.session, let host = URL(string: session.server)?.host {
+                        Text(host).foregroundStyle(BluefinStyle.secondaryText)
+                    }
+                }
+                HStack(spacing: 32) {
+                    Button { connect?() } label: {
+                        tile("Bluefin Connect", "Pair or share a library", "qrcode")
+                    }.accessibilityIdentifier("connect")
+                    NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
+                        tile("Libraries & sources", "Media, feeds and providers", "rectangle.stack.badge.plus")
+                    }.accessibilityIdentifier("settingsLibrariesAndSources")
+                }.focusSection()
+                HStack(spacing: 32) {
+                    Button {
+                        restoreLayoutFocus.wrappedValue = true
+                        televisionLayout = televisionLayout.alternate
+                    } label: {
+                        tile("Navigation", televisionLayout.title, televisionLayout == .topBar ? "menubar.rectangle" : "sidebar.left")
+                    }
+                    .focused($navigationFocused)
+                    .task {
+                        guard restoreLayoutFocus.wrappedValue else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        navigationFocused = true
+                        restoreLayoutFocus.wrappedValue = false
+                    }
+                    .accessibilityLabel("Navigation").accessibilityValue(televisionLayout.title)
+                    .accessibilityHint(televisionLayout.switchTitle).accessibilityIdentifier("tvNavigationLayout")
+                    Button { appearance = (appearance + 1) % 3 } label: {
+                        tile("Appearance", appearance == 1 ? "Light" : appearance == 2 ? "Dark" : "System", "circle.lefthalf.filled")
+                    }
+                }.focusSection()
+                HStack(spacing: 32) {
+                    if let openRooms {
+                        Button(action: openRooms) { tile("Watch together", "Start or join a room", "person.2") }
+                            .accessibilityIdentifier("openWatchRooms")
+                    }
+                    NavigationLink(destination: AudioSettingsView(preferences: store.audio)) {
+                        tile("Audio", "Playback and equalizer", "waveform")
+                    }
+                }.focusSection()
+                HStack(spacing: 32) {
+                    if TopShelfSnapshot.directory != nil {
+                        Button { showTopShelf.toggle() } label: {
+                            tile("Apple TV Home Screen", showTopShelf ? "Library previews on" : "Library previews off", "tv")
+                        }
+                    }
+                    NavigationLink(destination: preferences.bluefinBackNavigation()) {
+                        tile("More settings", "Account, services and about", "gearshape")
+                    }
+                }.focusSection()
+            }
+            .padding(.horizontal, 55).padding(.vertical, 28)
+            .buttonStyle(TVSettingStyle())
+        }.bluefinScreenSurface()
+        #else
+        preferences
+        #endif
+    }
+    #if os(tvOS)
+    private func tile(_ title: String, _ description: String, _ symbol: String) -> some View {
+        HStack(spacing: 26) {
+            Image(systemName: symbol).frame(width: 54)
+            VStack(alignment: .leading, spacing: 7) {
+                Text(title).font(.headline)
+                Text(description).font(.caption).opacity(0.88)
+            }.lineLimit(1).minimumScaleFactor(0.76)
+            Spacer(minLength: 0)
+        }.padding(.horizontal, 30).frame(maxWidth: .infinity, minHeight: 134)
+    }
+    #endif
+    private var preferences: some View {
         BluefinForm {
+            #if !os(tvOS)
             Section("Your library") {
                 NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
                     Label("Libraries & sources", systemImage: "rectangle.stack.badge.plus")
@@ -3494,35 +3862,16 @@ struct SettingsView: View {
                     Button(store.preview ? "Leave preview" : "Sign out") { Task { Artwork.clearCache(); await store.signOut() } }
                 }
             }
+            #else
+            if store.signedIn {
+                Section("Account") {
+                    Button(store.preview ? "Leave preview" : "Sign out") { Task { Artwork.clearCache(); await store.signOut() } }
+                }
+            }
+            #endif
             if store.session != nil && !store.preview { HomeHistorySettings() }
+            #if !os(tvOS)
             Section("Appearance") {
-                #if os(tvOS)
-                Button {
-                    restoreLayoutFocus.wrappedValue = true
-                    televisionLayout = televisionLayout.alternate
-                } label: {
-                    HStack(spacing: 20) {
-                        Label("Navigation", systemImage: televisionLayout == .topBar ? "menubar.rectangle" : "sidebar.left")
-                        Text(televisionLayout.title).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(televisionLayout.switchTitle)
-                        Image(systemName: "arrow.left.arrow.right")
-                    }
-                }
-                .focused($navigationFocused)
-                .task {
-                    // Changing navigation rebuilds the page. Keep the remote on the same control.
-                    guard restoreLayoutFocus.wrappedValue else { return }
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    navigationFocused = true
-                    restoreLayoutFocus.wrappedValue = false
-                }
-                .accessibilityLabel("Navigation")
-                .accessibilityValue(televisionLayout.title)
-                .accessibilityHint(televisionLayout.switchTitle)
-                .accessibilityIdentifier("tvNavigationLayout")
-                #endif
                 Picker("Appearance", selection: $appearance) {
                     Text("System").tag(0)
                     Text("Light").tag(1)
@@ -3530,7 +3879,6 @@ struct SettingsView: View {
                 }
                 .tint(BluefinStyle.text)
             }
-            #if !os(tvOS)
             Section("On this device") {
                 Button { store.deviceMusicVisible = true } label: { Label("Music on this device", systemImage: "music.note.house") }
             }
@@ -3545,11 +3893,6 @@ struct SettingsView: View {
                 if store.session != nil && !store.preview { NavigationLink(destination: IrohSettingsView()) { Label("Direct Iroh transport", systemImage: "network") } }
             }
             Section("Home integrations") {
-                #if os(tvOS)
-                if TopShelfSnapshot.directory != nil {
-                    Toggle("Show recently added titles on the Apple TV Home Screen", isOn: $showTopShelf)
-                }
-                #endif
                 if store.sports.available { NavigationLink(destination: SportsSettingsView(sports: store.sports)) { Label("Sports preferences", systemImage: "sportscourt") } }
                 NavigationLink(destination: HomeAssistantView()) { Label("Home Assistant", systemImage: "house") }
                 if store.session != nil && !store.preview { NavigationLink(destination: MusicAssistantView()) { Label("Music Assistant", systemImage: "music.note.list") } }

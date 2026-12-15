@@ -176,7 +176,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 currentCoroutineContext().ensureActive()
                 checkAdmission()
                 player.setMediaItem(MediaItem.Builder().setUri(channel.streamUrl)
-                    .setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8).build())
+                    .setMimeType(if (channel.id.startsWith("public-live-rp-")) "audio/aac" else androidx.media3.common.MimeTypes.APPLICATION_M3U8).build())
                 player.prepare(); player.play()
                 status = channel.name + " · " + channel.credit
             } else if (preview) {

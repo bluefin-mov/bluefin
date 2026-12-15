@@ -62,7 +62,21 @@ fn record(row: &Value, detail: bool) -> Option<Record> {
             duration_seconds: row["duration"]
                 .as_f64()
                 .filter(|v| v.is_finite() && *v > 0.0),
-            artwork: None,
+            artwork: ["previewPath", "thumbnailPath"].into_iter().find_map(|key| {
+                let path = row[key].as_str()?;
+                let name = path.strip_prefix("/lazy-static/thumbnails/")?;
+                if !uuid(name.strip_suffix(".jpg")?) {
+                    return None;
+                }
+                Some(Artwork {
+                    url: format!("https://video.blender.org{path}"),
+                    creator: "Blender Studio".into(),
+                    license_name: "Publisher preview · see original video for terms".into(),
+                    license_url: source.clone(),
+                    attribution: format!("{title} — preview supplied by Blender Studio."),
+                    source_url: source.clone(),
+                })
+            }),
             source_url: source.clone(),
             license: License {
                 name: label.clone(),
@@ -178,6 +192,19 @@ mod tests {
         d["channel"]["host"] = json!("example.invalid");
         assert!(records(&d).unwrap().is_empty());
     }
+    #[test]
+    fn previews_only_use_official_thumbnail_ids() {
+        let mut movie = detail();
+        movie["previewPath"] = json!("https://other.example/cross-origin.jpg");
+        movie["thumbnailPath"] = json!("/lazy-static/thumbnails/../../private.jpg");
+        assert!(record(&movie, true).unwrap().item.artwork.is_none());
+        movie["thumbnailPath"] = json!("/lazy-static/thumbnails/2059efac-4400-42d6-be93-71668ed4751f.jpg");
+        assert_eq!(
+            record(&movie, true).unwrap().item.artwork.unwrap().url,
+            "https://video.blender.org/lazy-static/thumbnails/2059efac-4400-42d6-be93-71668ed4751f.jpg"
+        );
+    }
+
     #[test]
     fn provider_asset_cannot_be_replaced_by_another_movie() {
         let mut d = detail();

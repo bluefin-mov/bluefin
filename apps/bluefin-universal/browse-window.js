@@ -65,12 +65,11 @@ function subtitle(item){
 }
 function artwork(item,landscape=false){
  const valid=value=>typeof value==='string'&&/^(?:[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/i.test(value)&&!/^0+$/.test(value.replaceAll('-',''));
- // Episode stills are deliberately excluded. Missing series art gets a
- // neutral placeholder while playback continues to use the episode's ID.
+ const episode=landscape&&item.Type==='Episode'&&valid(item.Id)?[{id:item.Id.replaceAll('-','').toLowerCase(),type:'Primary'}]:[];
  const series=item.Type==='Episode',owner=series?(valid(item.SeriesId)?item.SeriesId:valid(item.ParentThumbItemId)?item.ParentThumbItemId:null):item.Id;
- if(!valid(owner))return [];
+ if(!valid(owner))return episode;
  const key=owner.replaceAll('-','').toLowerCase();
- return (landscape?['Thumb','Backdrop','Primary']:['Primary','Thumb','Backdrop']).map(type=>({id:key,type}));
+ return episode.concat((landscape?['Thumb','Backdrop','Primary']:['Primary','Thumb','Backdrop']).map(type=>({id:key,type})));
 }
 // A group is presentation only. Opening a copy always uses its own source record.
 function rankedWorks(entries,query='',sort='relevance'){

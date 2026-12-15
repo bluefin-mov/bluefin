@@ -40,6 +40,45 @@ fn carries_account_authority(headers: &HeaderMap) -> bool {
     })
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchQuery {
+    q: String,
+    cursor: Option<String>,
+}
+impl crate::extract::QueryParameters for SearchQuery {
+    const COLLECTIONS: &'static [(&'static str, char)] = &[];
+}
+
+async fn search(
+    State(state): State<AppState>,
+    RequireAuth(auth): RequireAuth,
+    Query(query): Query<SearchQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    if auth.is_api_key
+        || !auth.is_authenticated
+        || auth.user_id().is_nil()
+        || !auth
+            .user_policy
+            .as_ref()
+            .is_some_and(|p| p.enable_media_playback)
+    {
+        return Err(ApiError::Forbidden("Media playback access required".into()));
+    }
+    let term = query.q.trim();
+    if !(2..=160).contains(&term.chars().count()) || term.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("Enter 2 to 160 characters.".into()));
+    }
+    let service = state
+        .youtube()
+        .ok_or_else(|| ApiError::ServiceUnavailable("YouTube search is not configured.".into()))?;
+    let results = service
+        .search(auth.user_id(), term, query.cursor.as_deref())
+        .await
+        .ok_or_else(|| ApiError::ServiceUnavailable("YouTube search is unavailable.".into()))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(results)).into_response())
+}
+
 async fn prepare(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
@@ -129,7 +168,7 @@ async fn public_catalog(
 
 /// Neither endpoint accepts a key or a provider URL from the client.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
-    router.route(
+    router.route("/Bluefin/YouTube/Search", get(search)).route(
         "/Bluefin/YouTube/Prepare",
         post(prepare).layer(DefaultBodyLimit::max(1024)),
     )

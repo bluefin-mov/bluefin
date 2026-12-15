@@ -1,0 +1,24 @@
+# Development teams with keychain sharing and a Top Shelf ID but no common App Group.
+include:
+  - project-personal.yml
+name: BluefinShelf
+targets:
+  BluefinTV:
+    dependencies:REPLACE:
+      - target: BluefinTopShelf
+        embed: true
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) BLUEFIN_SHELF_KEYCHAIN"
+        CODE_SIGN_ENTITLEMENTS: TopShelf/SharedKeychain.entitlements
+    info:
+      properties:
+        BluefinShelfGroup: "$(AppIdentifierPrefix)org.glopyglerky.bluefin.shelf-preview"
+  BluefinTopShelf:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) BLUEFIN_SHELF_KEYCHAIN"
+        CODE_SIGN_ENTITLEMENTS: TopShelf/SharedKeychain.entitlements
+    info:
+      properties:
+        BluefinShelfGroup: "$(AppIdentifierPrefix)org.glopyglerky.bluefin.shelf-preview"

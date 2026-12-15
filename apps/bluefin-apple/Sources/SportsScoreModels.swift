@@ -81,6 +81,11 @@ struct SportsScoreEvent: Decodable, Identifiable, Sendable {
         let awayScore: String?
         let scoring: Bool
         let teamId: String?
+        var location: [Int]? = nil
+        var surfacePoint: CGPoint? {
+            guard let location, location.count == 2, location.allSatisfy({ (0...1000).contains($0) }) else { return nil }
+            return CGPoint(x: CGFloat(location[0]) / 1000, y: CGFloat(location[1]) / 1000)
+        }
     }
     let id: String
     let league: String
@@ -504,5 +509,73 @@ enum SportsLogoResource {
         guard hash.utf8.count == 64,
               hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
         return hash
+    }
+}
+
+
+/// Stable competition IDs keep similarly named leagues, tours and divisions distinct.
+struct ScoreCompetition: Codable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    var legacy: SportsScoreLeague? {
+        SportsScoreLeague.allCases.first { ScoreCompetition($0).id == id }
+    }
+    var sport: String { id.split(separator: ":").dropFirst().first.map(String.init) ?? "" }
+    init(_ league: SportsScoreLeague) {
+        let slug = league == .mls ? "usa.1" : league == .epl ? "eng.1" : league.rawValue
+        self.init(league.sport, slug, league.title)
+    }
+    init(_ sport: String, _ slug: String, _ title: String) {
+        self.id = "espn:\(sport):\(slug)"
+        self.title = title
+    }
+    init(_ record: SportsDiscoveryRecord) {
+        id = record.id
+        title = Self.suggestions.first { $0.id == record.id }?.title ?? record.name
+    }
+
+    // Instant shortcuts even while the full, paginated directory is loading.
+    static let suggestions = SportsScoreLeague.allCases.map(ScoreCompetition.init) + [
+        Self("football", "college-football", "College football"),
+        Self("basketball", "womens-college-basketball", "Women’s college basketball"),
+        Self("basketball", "mens-college-basketball", "Men’s college basketball"),
+        Self("soccer", "uefa.champions", "Champions League"),
+        Self("hockey", "pwhl", "PWHL"), Self("racing", "f1", "Formula 1"),
+        Self("racing", "nascar-premier", "NASCAR Cup"),
+        Self("golf", "pga", "PGA Tour"), Self("golf", "lpga", "LPGA"),
+        Self("tennis", "atp", "ATP"), Self("tennis", "wta", "WTA"),
+        Self("baseball", "college-baseball", "College baseball"),
+        Self("baseball", "college-softball", "College softball"),
+        Self("volleyball", "womens-college-volleyball", "Women’s college volleyball"),
+        Self("volleyball", "mens-college-volleyball", "Men’s college volleyball"),
+        Self("hockey", "mens-college-hockey", "Men’s college hockey"),
+        Self("hockey", "womens-college-hockey", "Women’s college hockey"),
+        Self("lacrosse", "pll", "PLL"), Self("mma", "ufc", "UFC"), Self("football", "cfl", "CFL")
+    ]
+    static let initial = Array(suggestions.prefix(7))
+    static var storageKey: String {
+        let key = "bluefin.sports.competitions.v1"
+        #if os(tvOS) && targetEnvironment(simulator)
+        return key + TVNavigationLayout.storageKey
+        #else
+        return key
+        #endif
+    }
+    static func order(_ data: Data) -> [Self] {
+        guard data.count <= 65536, let decoded = try? JSONDecoder().decode([Self].self, from: data) else { return initial }
+        var seen = Set<String>()
+        let rows = decoded.prefix(128).filter {
+            SportsDiscoveryValidation.competition($0.id) && SportsDiscoveryValidation.text($0.title, limit: 256)
+                && seen.insert($0.id).inserted
+        }
+        return rows.isEmpty ? initial : rows
+    }
+    static func visible(_ order: [Self], count: Int, active: Self) -> [Self] {
+        var row = Array(order.prefix(max(1, count)))
+        if !row.contains(where: { $0.id == active.id }) {
+            if !row.isEmpty { row.removeLast() }
+            row.append(active)
+        }
+        return row
     }
 }

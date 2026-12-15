@@ -410,7 +410,10 @@ private enum CombinedCatalogSource {
         do {
             let registry = try await FreeLibraryAPI.sources(country: configuration.country)
             guard !Task.isCancelled, generation == token, store.accountContext == context else { return }
+            let podcastSources = Set(ExternalLibraryPreferences.decode(configuration.customSources)
+                .filter { $0.descriptor.kind == "rss" }.map(\.id))
             let sources: [CombinedCatalogSource] = registry.filter { source in
+                (request.filters.scope == .all || !podcastSources.contains(source.id)) &&
                 configuration.enabled(source) && source.eligibility.eligible &&
                     source.mediaTypes.contains { FreeLibraryPresentation.matches($0, scope: request.filters.scope) }
             }.map { .free($0) }

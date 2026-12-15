@@ -39,9 +39,9 @@ private struct QuickAccessView: View {
                      green: Double((hex >> 8) & 255) / 255,
                      blue: Double(hex & 255) / 255)
     }
-    private var background: Color { color(0xCCD0D3, 0x061727) }
-    private var text: Color { color(0x061727, 0xCCD0D3) }
-    private var accent: Color { color(0x061727, 0x8289A5) }
+    private var background: Color { color(0xA2ACB0, 0x071828) }
+    private var text: Color { color(0x071828, 0xA2ACB0) }
+    private var accent: Color { color(0x071828, 0x8088A5) }
     private var statusText: String {
         switch entry.status {
         case .signedOut: "Sign in on your iPhone"

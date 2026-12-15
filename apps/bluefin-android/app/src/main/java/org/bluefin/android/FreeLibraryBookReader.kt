@@ -62,7 +62,7 @@ private fun renderSourceBookPage(context: Context, bytes: ByteArray, index: Int)
                     val scale = minOf(2.0, 2048.0 / maxOf(page.width, page.height).coerceAtLeast(1))
                     val bitmap = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1),
                         (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-                    bitmap.eraseColor(android.graphics.Color.rgb(204, 208, 211))
+                    bitmap.eraseColor(android.graphics.Color.rgb(162, 172, 176))
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     return SourceBookPage(bitmap, renderer.pageCount)
                 }

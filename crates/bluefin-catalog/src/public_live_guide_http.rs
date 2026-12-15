@@ -179,6 +179,8 @@ pub async fn dispatch(input: &Value) -> Result<Value> {
     let mut unavailable = Vec::new();
     for id in ids {
         let key = match id.as_str() {
+            // Continuous radio has no scheduled programme grid.
+            id if id.starts_with("public-live-rp-") => continue,
             "public-live-ebs" => "EBS".to_owned(),
             "public-live-ebsplus" => "EBS+".to_owned(),
             _ => {

@@ -12,7 +12,7 @@ import java.net.URI
 
 internal fun publicDirectoryIdentity(id: String) = id.matches(Regex("public-live-iptv-[0-9a-f]{24}"))
 data class PublicLiveAccess(val enabled: Boolean, val directoryEnabled: Boolean, val country: String, val revision: Long) {
-    fun permits(id: String) = enabled && (id in setOf("public-live-ebs", "public-live-ebsplus") || directoryEnabled && publicDirectoryIdentity(id))
+    fun permits(id: String) = enabled && (PublicLiveChannel.isFixed(id) || directoryEnabled && publicDirectoryIdentity(id))
     fun request() = JSONObject().put("providerId", "iptv-org").put("enabled", directoryEnabled).put("freeTVEnabled", enabled)
 }
 data class PublicLivePlayback(val channel: PublicLiveChannel, val access: PublicLiveAccess,

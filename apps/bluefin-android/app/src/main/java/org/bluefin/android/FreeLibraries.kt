@@ -342,11 +342,12 @@ suspend fun CoreClient.freeLibrarySources(access: FreeLibraryAccess, current: ()
     }
 }
 suspend fun CoreClient.freeLibraryBrowse(source: String, access: FreeLibraryAccess, cursor: String? = null,
-    query: String? = null, parent: String? = null, current: () -> Boolean): FreeLibraryPage {
+    query: String? = null, parent: String? = null, archiveShelf: String? = null, current: () -> Boolean): FreeLibraryPage {
     checkFreeLibraryCurrent(current)
     require(query == null || query.toByteArray(Charsets.UTF_8).size <= 120 && query.none(Char::isISOControl))
     require(parent == null || validLibraryParent(source, parent))
     val request = access.request(source)
+    if (source == "internet-archive" && archiveShelf != null && parent == null) request.put("archiveShelf", archiveShelf)
     cursor?.let { request.put("cursor", it) }; query?.takeIf(String::isNotBlank)?.let { request.put("query", it) }
     parent?.let { request.put("parentItemId", it) }
     val external = access.customSources[source]
@@ -377,6 +378,7 @@ internal fun isFreeLibraryArtwork(raw: String): Boolean {
     val uri = URI(raw)
     val image = listOf(".jpg", ".jpeg", ".png", ".webp").any { uri.path.lowercase(Locale.ROOT).endsWith(it) }
     return image && when (uri.host) {
+        "video.blender.org" -> Regex("/lazy-static/thumbnails/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}[.]jpg").matches(uri.path)
         "studio.blender.org" -> uri.path.startsWith("/files/public/thumbnail/")
         "thumb.wikimedia.org" -> uri.path == "/wikipedia/commons/thumb/a/a5/Spring_-_Blender_Open_Movie.webm/960px-Spring_-_Blender_Open_Movie.webm.jpg"
         "durian.blender.org" -> uri.path.startsWith("/wp-content/uploads/")

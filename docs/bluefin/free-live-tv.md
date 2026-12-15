@@ -1,8 +1,8 @@
 # Free Live TV
 
-The standalone Live TV screen includes the European Commission's EBS and EBS+ channels without an account or media server. Settings > Free TV can hide the built-in lineup. Connecting a library retains its existing channels, guide and recording paths.
+Open **Live TV** to browse the guide. The Apple, Android and web apps combine public channels with channels from a connected library. A new installation needs no account or tuner to browse the public lineup. Free TV and the public directory have separate switches. The lineup depends on the current upstream snapshot, the selected region and network availability.
 
-These are real broadcaster streams, not looping sample files. EBS carries EU-related news, public events and recorded coverage. EBS+ provides additional coverage and can show a holding screen between events. Bluefin does not manufacture programme listings, claim every channel is always on air, or infer a working video pipeline from a successful playlist request.
+The fixed catalog includes European Commission coverage on EBS and EBS+ and four live [Radio Paradise mixes](https://radioparadise.com/listen/stream-links). EBS+ can show a holding screen between events. Radio Paradise supplies continuous audio. A station may broadcast without publishing a schedule.
 
 ## Source and rights
 
@@ -15,19 +15,13 @@ The two exact HTTPS HLS addresses are advertised by the Commission's own current
 
 The published embed resolves its relative scripts under /corporateplayer/. Bluefin reads no private service or credentials, copies no player implementation, and uses its native media player. Original audio and interpretation tracks remain available when included by the broadcaster.
 
-## Apple navigation
+## Using the guide
 
-On iPhone and Apple TV, Live TV opens with Guide and Sources controls, followed
-by an All, Free, Library and Playlists source selector. Search filters the free
-lineup and the public directory. The broadcaster-country filter belongs to the
-directory and does not change the user's content-rights country.
+Select a channel name to watch or change its favorite status. Holding the name toggles the favorite directly. Favorites for public stations stay on the device. Connected channel favorites belong to the signed-in account.
 
-The public channel list shows station artwork, descriptions, and the current and
-upcoming programmes in local time. Bluefin reads the European Commission’s
-[EbS programme grid](https://audiovisual.ec.europa.eu/en/ebs/grid) for the two
-featured channels. The public directory uses its published US XMLTV feed and
-matches listings to an exact station and feed. When a broadcaster leaves time
-unscheduled or supplies no listings, the channel remains available to watch.
+On Apple TV, moving right from the last program advances the time window. Earlier, Now and Later move the guide without changing the source. The shaded area ends at the current time. Search filters public stations and can find upcoming programs from a connected library. Select an upcoming library airing to request a recording when the account and recorder support it. Public directory links provide no recording service.
+
+For EBS and EBS+, Bluefin reads the European Commission’s [programme grid](https://audiovisual.ec.europa.eu/en/ebs/grid). The public directory uses a published US XMLTV feed. Bluefin matches the station and feed identifier and shows times in the local time zone. If no program matches, the channel stays available without a guessed title or time.
 
 The connected antenna guide starts with a two-hour window and provides date,
 Earlier, Now, Later and favorite-channel controls. It uses the tuners and
@@ -38,11 +32,7 @@ come from that tuner's lineup. For other tuners, or channels the regional feed
 omits, an administrator can assign an XMLTV or Schedules Direct provider in the
 server's Live TV settings and map each channel to its station.
 
-Use Sources to manage source switches and add a playlist. Saved playlists are
-available from the Playlists selection and appear before the public directory
-in All. Library opens the connected channel list on iPhone or the guide on
-Apple TV. Switching categories preserves completed channel pages and cancels
-unfinished requests while the category is hidden.
+On Apple devices, use the playlist control next to Search to open saved playlists. Manage sources and free channel preferences in Settings.
 
 ## Playback boundary
 
@@ -50,13 +40,13 @@ bluefin-catalog owns the bounded fixed channel catalog and exact identifier reso
 
 A source review on 29 November 2026 confirmed both master and media playlists from the broadcaster. That observation does not substitute for the release's native playback acceptance. Historical NASA TV playlists were excluded because the tested master still responded while its child playlist returned 404.
 
-The initial lineup contains these two source-reviewed channels. It is not a claim that every free or ad-supported service can be retransmitted by Bluefin. Adding a provider requires its actual authorized playback or handoff contract; availability alone is insufficient to remove its ads, account requirements, geographic limits or rights notices.
+Each broadcaster retains its own conditions for playback, attribution, territories and commercial use. A successful playlist request alone does not verify decoding or grant redistribution rights.
 
 ## Android and browser adapters
 
-Android and Android TV resolve the shared native operations without adding account fields, then hand the exact released stream to Media3. Their Live TV screen has a device preference for the free lineup and a separate route to connected-library channels. Public playback uses the normal foreground reader lifecycle, rechecks the current account and preference, and sends no library playback reports.
+Android and Android TV resolve the shared native operations without adding account fields, then hand the exact released stream to Media3. The guide pages through the public directory alongside any connected channels. Public playback uses the normal foreground reader lifecycle, rechecks the current account and preference, and sends no library playback reports.
 
-The universal browser loads the same serialized catalog from its release package when its optional Wasm engine is unavailable. The Rust regression compares those asset bytes semantically with the canonical catalog; packaging gives the catalog a content-derived name and binds the presentation script to it. Selecting a channel validates its fixed identifier and origin again. Playback uses native HLS or the existing bundled HLS decoder, retains bounded buffers and retries, and retires stale preparations on stop, account change or page departure. Public output is not routed through an authenticated library lease or room.
+The universal browser loads the same serialized catalog from its release package when its optional Wasm engine is unavailable. The Rust regression compares those asset bytes semantically with the canonical catalog; packaging gives the catalog a content-derived name and binds the presentation script to it. Selecting a channel validates its fixed identifier and origin again. Video playback uses native HLS or the bundled HLS decoder. Radio Paradise uses the broadcaster’s AAC stream. Playback retires stale preparations on stop, account change or page departure. Public output is not routed through an authenticated library lease or room.
 
 ## Public channel directory
 
@@ -64,7 +54,16 @@ The IPTV.org source connects to the complete upstream channel and stream APIs. I
 is enabled by default with its own persistent switch under Free TV. Browse/search
 pages contain up to 40 channels. Country means the broadcaster's country; it does
 not assert that the broadcaster grants viewing rights in a particular territory.
-The two directly reviewed European Commission streams remain available separately.
+The fixed stations remain available when the directory is disabled.
+
+The [featured list](../../crates/bluefin-catalog/src/public_live_featured.txt) orders 175 public station and feed identities across news, movies, family, sports and other categories. It contains no playback addresses. The directory applies eligibility checks before ranking, then includes the remaining eligible channels. A feed can disappear or change without an app release. Private tuners, household playlist URLs and account credentials stay with the library.
+
+On Android, Bluefin fetches the same published `iptv-org/api` branch through
+[jsDelivr](https://cdn.jsdelivr.net/gh/iptv-org/api@gh-pages/) because some
+Android certificate providers reject GitHub Pages. The CDN receives the
+directory request and may serve a cached copy. These requests include no
+Bluefin credentials or library identifiers. The current directory response must
+include a valid removal list before Bluefin will show a stream.
 
 The [upstream API](https://github.com/iptv-org/api) supplies channels, streams, station logos, countries and a
 blocklist. Its [usage instructions and rights notice](https://github.com/iptv-org/iptv#legal)
@@ -100,7 +99,7 @@ from metadata availability and unit tests.
 ## Your own public playlists
 
 Libraries & sources > Add a source also accepts an extended M3U live-channel
-playlist. Saved playlists appear under Live TV > Playlists on Apple clients and retain the
+playlist. Saved playlists appear in the Live TV playlist control on Apple clients and retain the
 same source switch, remove, search and paging controls as other added libraries.
 The app reads at most 8 MiB and 25,000 entries per playlist. It resolves an exact
 item against that playlist again before playing and offers no broadcast download.

@@ -1692,7 +1692,7 @@ struct MeshPairingView: View {
                         }.disabled(model.busy)
                     }
                 }
-                .listRowBackground(BluefinStyle.background)
+                .listRowBackground(BluefinStyle.listSurface)
             }
             if model.ownsPresentation(presentationID), model.busy { ProgressView("Connecting securely") }
             if let message = libraryLinks.status {
@@ -1701,7 +1701,7 @@ struct MeshPairingView: View {
             if model.ownsPresentation(presentationID), let problem = model.problem {
                 Text(problem).foregroundStyle(BluefinStyle.secondaryText)
                     .accessibilityIdentifier("meshPairingError")
-                    .listRowBackground(BluefinStyle.background)
+                    .listRowBackground(BluefinStyle.listSurface)
             }
         }
         .bluefinScreenSurface()

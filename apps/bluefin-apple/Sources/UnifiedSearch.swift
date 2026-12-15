@@ -543,6 +543,9 @@ struct UnifiedSearchResults: View {
                     CombinedCatalogResults(query: query, scope: filters.scope, sort: filters.sort,
                                          filters: filters.libraryOnly ? filters : nil)
                 }
+                if combined && filters.scope == .all && !filters.libraryOnly {
+                    MediaDestinations(query: query)
+                }
                 if !combined && canSearchLibrary && current {
                     ForEach(model.orderedLanes, id: \.self) { lane in
                         if let page = model.laneModels[lane] {
@@ -682,6 +685,7 @@ private struct SearchExploreSection: View {
     }
 
     var body: some View {
+        MediaDestinations()
         Section("Free libraries") {
             NavigationLink(destination: FreeLibraryDirectoryView()) {
                 Label("Books, audiobooks, films and music", systemImage: "books.vertical")
@@ -1583,6 +1587,10 @@ private struct SearchProgrammeDestination: View {
                         Text(start.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
                     }
                     if let overview = programme.Overview, !overview.isEmpty { Text(overview) }
+                    if let channelID = programme.ChannelId {
+                        GuideRecording(programID: programme.Id, channelID: channelID,
+                            start: programme.airingStart, end: programme.airingEnd, timer: programme.TimerId)
+                    }
                     if let problem { Text(problem).foregroundStyle(.secondary) }
                     if opening { ProgressView("Opening channel") }
                     else if isAiring && programme.ChannelId != nil {

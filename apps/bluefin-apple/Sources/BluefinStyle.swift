@@ -2,13 +2,20 @@ import SwiftUI
 
 /// Semantic colors shared by the native library and playback views.
 enum BluefinStyle {
-    static let navy: UInt32 = 0x061727
-    static let silver: UInt32 = 0xCCD0D3
-    static let periwinkle: UInt32 = 0x8289A5
+    static let navy: UInt32 = 0x071828
+    static let silver: UInt32 = 0xA2ACB0
+    // Median sRGB of the four reference wordmarks, excluding anti-aliased edges.
+    static let periwinkle: UInt32 = 0x8088A5
 
     static let deepNavy = Color(uiColor: uiColor(navy))
     static let moonSilver = Color(uiColor: uiColor(silver))
     static let background = adaptive(light: silver, dark: navy)
+    // A tvOS list draws focus behind the row. Opaque row fills would hide it.
+    #if os(tvOS)
+    static let listSurface = Color.clear
+    #else
+    static let listSurface = background
+    #endif
     static let secondaryBackground = background
     static let hover = background
     static let text = adaptive(light: navy, dark: silver)
@@ -42,19 +49,7 @@ enum BluefinStyle {
         let foreground = adaptiveUIColor(light: navy, dark: silver)
         UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self]).tintColor = foreground
         #if os(tvOS)
-        let navigation = UITabBarAppearance()
         let label = uiColor(navy)
-        navigation.selectionIndicatorTintColor = uiColor(periwinkle)
-        for item in [navigation.stackedLayoutAppearance, navigation.inlineLayoutAppearance,
-                     navigation.compactInlineLayoutAppearance] {
-            for state in [item.normal, item.selected, item.disabled] {
-                state.titleTextAttributes = [.foregroundColor: foreground]
-                state.iconColor = foreground
-            }
-            item.focused.titleTextAttributes = [.foregroundColor: label]
-            item.focused.iconColor = label
-        }
-        UITabBar.appearance().standardAppearance = navigation
         let segmented = UISegmentedControl.appearance()
         segmented.selectedSegmentTintColor = uiColor(periwinkle)
         segmented.setTitleTextAttributes([.foregroundColor: foreground], for: .normal)
@@ -79,8 +74,85 @@ enum BluefinStyle {
 
 }
 
+/// A seamless, static grain. Adjacent samples differ by about half a code
+/// value, with larger variations across 4, 16 and 64 pixels. No per-frame noise.
+enum BluefinGrain {
+    static let navy = tile(BluefinStyle.navy)
+    static let silver = tile(BluefinStyle.silver)
+    static let accent = tile(BluefinStyle.periwinkle)
+    // Compensate for the underlying native lens using sRGB interior samples.
+    // Leave specular edges and accessibility overrides to the system.
+    #if os(iOS)
+    static let lightLens = tile(BluefinStyle.periwinkle, lift: 1)
+    static let darkLens = tile(BluefinStyle.periwinkle, lift: 1, greenLift: 0)
+    #else
+    static let lightLens = tile(BluefinStyle.periwinkle, lift: 2)
+    static let darkLens = accent
+    #endif
+
+    private static func tile(_ color: UInt32, lift: Int = 0, greenLift: Int? = nil) -> UIImage {
+        let side = 256
+        var pixels = [UInt8](repeating: 255, count: side * side * 4)
+        var field = [Double](repeating: 0, count: side * side)
+        var seed: UInt32 = 0xd31f7a6b
+        let accent = color == BluefinStyle.periwinkle
+        let octaves = accent ? [(1, 1.14), (4, 5.3), (8, 5.7), (32, 1.3)]
+                              : [(1, 0.52), (4, 0.98), (16, 1.05), (64, 1.51)]
+        for (size, amplitude) in octaves {
+            let n = side / size
+            let values = (0..<(n*n)).map { _ -> Double in
+                seed = 1664525 &* seed &+ 1013904223
+                return (Double(seed) / Double(UInt32.max) * 2 - 1) * amplitude
+            }
+            for y in 0..<side {
+                let v = Double(y % size) / Double(size)
+                let a = (y / size) * n
+                let b = (a + n) % (n * n)
+                for x in 0..<side {
+                    let u = Double(x % size) / Double(size)
+                    let i = x / size, j = (i + 1) % n
+                    let left = values[a+i] * (1-v) + values[b+i] * v
+                    let right = values[a+j] * (1-v) + values[b+j] * v
+                    field[y*side+x] += left * (1-u) + right * u
+                }
+            }
+        }
+        let components = [Int(color >> 16), Int((color >> 8) & 255), Int(color & 255)]
+        // Keep the three channels correlated. The blue channel varies less in the reference.
+        let gain = accent ? [1.1, 1.0, 0.78] : [1.0, 1.0, 1.0]
+        let center = field.reduce(0, +) / Double(field.count)
+        for (i, offset) in field.enumerated() {
+            for c in 0..<3 {
+                pixels[i*4+c] = UInt8(clamping: components[c] + (c == 1 ? (greenLift ?? lift) : lift) + Int(((offset-center) * gain[c]).rounded()))
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let image = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                 bytesPerRow: side*4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return UIImage() }
+        // Grain is defined in reference pixels. On a Retina screen its
+        // features should remain fine, even on a small sidebar selection.
+        #if os(tvOS)
+        let density: CGFloat = 1
+        #else
+        let density: CGFloat = accent ? 3 : 2
+        #endif
+        return UIImage(cgImage: image, scale: density, orientation: .up)
+    }
+}
+
 struct BluefinBackground: View {
-    var body: some View { BluefinStyle.background.ignoresSafeArea() }
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    var body: some View {
+        BluefinStyle.background.overlay {
+            if contrast == .standard {
+                Image(uiImage: scheme == .dark ? BluefinGrain.navy : BluefinGrain.silver)
+                    .resizable(resizingMode: .tile).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }.ignoresSafeArea()
+    }
 }
 
 struct BluefinForm<Content: View>: View {
@@ -89,7 +161,7 @@ struct BluefinForm<Content: View>: View {
     var body: some View {
         Form {
             Group(content: content)
-                .listRowBackground(BluefinStyle.secondaryBackground)
+                .listRowBackground(BluefinStyle.listSurface)
         }
         .bluefinScreenSurface()
     }
@@ -119,6 +191,7 @@ extension View {
 struct BluefinGlassSurface: ViewModifier {
     var enabled = true
     var cornerRadius: CGFloat = 24
+    var sidebar = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -130,7 +203,11 @@ struct BluefinGlassSurface: ViewModifier {
             if #available(iOS 26.0, tvOS 26.0, macOS 26.0, watchOS 26.0, *) {
                 // Native glass adapts to all supported system settings. Reduce Motion
                 // must not be interpreted as a request to turn transparency off.
-                content.glassEffect(.regular.tint(BluefinStyle.background), in: shape)
+                if sidebar {
+                    content.glassEffect(.regular.tint(BluefinStyle.background.opacity(0.38)), in: shape)
+                } else {
+                    content.glassEffect(.regular, in: shape)
+                }
             } else {
                 fallback(content, shape: shape)
             }
@@ -153,7 +230,117 @@ struct BluefinGlassSurface: ViewModifier {
     }
 }
 
+/// Tint the actual system lens. The texture stabilizes its center against
+/// bright artwork and dark content while leaving the perimeter responsive.
+struct BluefinSelection<S: InsettableShape>: View {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduced
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+    private var grain: some View {
+        Image(uiImage: BluefinGrain.accent).resizable(resizingMode: .tile)
+    }
+    @ViewBuilder private var surface: some View {
+        if contrast == .increased || reduced {
+            BluefinStyle.brand.clipShape(shape)
+        } else {
+            #if !os(visionOS)
+            if #available(iOS 26, tvOS 26, macOS 26, watchOS 26, *) {
+                Color.clear.glassEffect(.regular.tint(BluefinStyle.brand), in: shape)
+                    .overlay {
+                        Image(uiImage: scheme == .light ? BluefinGrain.lightLens : BluefinGrain.darkLens)
+                            .resizable(resizingMode: .tile)
+                            .mask { shape.inset(by: 1.5).fill(.primary).blur(radius: 1.4) }
+                            .opacity(0.84)
+                    }
+            } else {
+                grain.clipShape(shape)
+            }
+            #else
+            grain.clipShape(shape)
+            #endif
+        }
+    }
+    var body: some View {
+        surface.allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+private struct BluefinPrimaryButton: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.body.weight(.semibold))
+            .padding(.horizontal, 18).frame(minHeight: 44)
+            .foregroundStyle(BluefinStyle.onPrimary)
+            .background { BluefinSelection(shape: Capsule()) }
+            .contentShape(Capsule())
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(enabled ? 1 : 0.45)
+    }
+}
+
 #if os(tvOS)
+struct TVActionStyle: ButtonStyle {
+    var primary = false
+    var bar = false
+    func makeBody(configuration: Configuration) -> some View {
+        Face(configuration: configuration, primary: primary, bar: bar)
+    }
+    private struct Face: View {
+        let configuration: ButtonStyleConfiguration
+        let primary: Bool
+        let bar: Bool
+        @Environment(\.isFocused) var focused
+        @Environment(\.isEnabled) var enabled
+        var body: some View {
+            configuration.label
+                .lineLimit(1)
+                .padding(.horizontal, bar ? 26 : 28)
+                .frame(minHeight: bar ? 64 : 72)
+                .foregroundStyle(focused || (primary && !bar) ? BluefinStyle.deepNavy : BluefinStyle.text)
+                .background {
+                    if focused || (primary && !bar) {
+                        BluefinSelection(shape: Capsule())
+                    } else {
+                        Capsule().fill(BluefinStyle.brand.opacity(primary ? 0.24 : bar ? 0 : 0.15))
+                    }
+                }
+                .overlay {
+                    if primary && bar && !focused { Capsule().strokeBorder(BluefinStyle.brand, lineWidth: 2) }
+                }
+                .scaleEffect(focused ? 1.045 : 1)
+                .contentShape(Capsule())
+                .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.45)
+        }
+    }
+}
+
+struct TVSearchField: View {
+    let prompt: String
+    @Binding var text: String
+    @FocusState private var focused: Bool
+    var body: some View {
+        TextField(prompt, text: $text)
+            .autocorrectionDisabled().submitLabel(.search)
+            .focused($focused)
+            .frame(minHeight: 78)
+            .overlay {
+                if focused {
+                    HStack {
+                        Image(systemName: "magnifyingglass")
+                        Text(text.isEmpty ? prompt : text).lineLimit(1)
+                        Spacer()
+                    }
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(BluefinStyle.deepNavy)
+                    .padding(.horizontal, 30).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background { BluefinSelection(shape: Capsule()) }
+                    .accessibilityHidden(true).allowsHitTesting(false)
+                }
+            }.clipShape(Capsule())
+    }
+}
+
 enum BluefinTVLayout {
     static let contentInset: CGFloat = 36
     static let sectionSpacing: CGFloat = 38
@@ -184,17 +371,9 @@ extension View {
 extension View {
     @ViewBuilder func bluefinActionStyle(primary: Bool = false) -> some View {
         #if os(tvOS)
-        if #available(tvOS 26.0, *) {
-            if primary {
-                buttonStyle(.glassProminent).tint(BluefinStyle.brand).foregroundStyle(BluefinStyle.onPrimary)
-            } else {
-                buttonStyle(.glass(.regular.tint(BluefinStyle.background))).foregroundStyle(BluefinStyle.text)
-            }
-        } else if primary {
-            buttonStyle(.borderedProminent).tint(BluefinStyle.brand).foregroundStyle(BluefinStyle.onPrimary)
-        } else { buttonStyle(.bordered).tint(BluefinStyle.background).foregroundStyle(BluefinStyle.text) }
+        buttonStyle(TVActionStyle(primary: primary))
         #else
-        if primary { buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill).foregroundStyle(BluefinStyle.onPrimary) }
+        if primary { buttonStyle(BluefinPrimaryButton()) }
         else { buttonStyle(.bordered) }
         #endif
     }

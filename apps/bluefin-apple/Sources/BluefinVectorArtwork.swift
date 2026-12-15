@@ -114,9 +114,9 @@ struct BluefinQrDrawing {
 /// Keeping one transform also keeps the waves stationary when the fin becomes a QR code.
 enum BluefinBrandDrawing {
     static let canvas = CGRect(x: 200, y: 210, width: 610, height: 610)
-    static let ink = CGColor(srgbRed: 6.0 / 255, green: 23.0 / 255, blue: 39.0 / 255, alpha: 1)
-    static let paper = CGColor(srgbRed: 204.0 / 255, green: 208.0 / 255, blue: 211.0 / 255, alpha: 1)
-    static let accent = CGColor(srgbRed: 130.0 / 255, green: 137.0 / 255, blue: 165.0 / 255, alpha: 1)
+    static let ink = BluefinStyle.uiColor(BluefinStyle.navy).cgColor
+    static let paper = BluefinStyle.uiColor(BluefinStyle.silver).cgColor
+    static let accent = BluefinStyle.uiColor(BluefinStyle.periwinkle).cgColor
 
     static let fin: CGPath = {
         let path = CGMutablePath()
@@ -221,8 +221,11 @@ enum BluefinBrandDrawing {
         context.translateBy(x: -canvas.minX, y: -canvas.minY)
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
-        context.setFillColor(qr?.background ?? (dark ? ink : paper))
-        context.fill(canvas)
+        // A plain mark floats on the current material. Only a QR needs a paper field.
+        if let qr {
+            context.setFillColor(qr.background)
+            context.fill(canvas)
+        }
         context.setFillColor(qr?.paper ?? (dark ? paper : ink))
         context.addPath(fin)
         context.fillPath()

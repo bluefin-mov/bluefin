@@ -91,8 +91,8 @@ external publisher playback/reading remain separate qualification requirements.
 
 ### Appearance and window orientation
 
-The application and native Media3 controls use navy #061727, silver #CCD0D3 and
-periwinkle #8289A5. Navy and silver exchange foreground/background roles with
+The application and native Media3 controls use navy #071828, silver #A2ACB0 and
+periwinkle #8088A5. Navy and silver exchange foreground/background roles with
 system appearance; selection and the current timeline marker use periwinkle.
 Media content and caption accessibility settings retain their own presentation.
 

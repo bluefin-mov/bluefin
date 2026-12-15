@@ -67,10 +67,25 @@ struct BluefinTabBarVisibility: ViewModifier {
     }
 }
 
+#endif
+
 struct BluefinTabLayout {
+    static var storageKey: String {
+        #if os(tvOS) && targetEnvironment(simulator)
+        if TVNavigationLayout.storageKey != TVNavigationLayout.preference {
+            return TVNavigationLayout.storageKey + ".order"
+        }
+        #endif
+        return "bluefin.tabOrder"
+    }
     static let more = -1
-    static let defaultOrder: [BluefinCategory] = [.home, .shows, .movies, .music, .sports, .liveTV]
+    static let defaultOrder: [BluefinCategory] = [.home, .shows, .movies, .music, .sports, .liveTV,
+                                                  .podcasts, .audiobooks, .books, .youtube]
+    #if os(tvOS)
+    static let visibleCount = 6
+    #else
     static let visibleCount = 4
+    #endif
 
     let order: [BluefinCategory]
 
@@ -100,6 +115,85 @@ struct BluefinTabLayout {
     }
 }
 
+#if os(tvOS)
+struct TelevisionTabEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var order: String
+    @State private var draft: BluefinTabLayout
+    @State private var moving: BluefinCategory?
+    @FocusState private var focus: BluefinCategory?
+
+    init(order: Binding<String>) {
+        _order = order
+        _draft = State(initialValue: BluefinTabLayout(savedOrder: order.wrappedValue))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            HStack {
+                Text("Edit navigation").font(.title2.bold())
+                Spacer()
+                Button("Cancel") { dismiss() }.disabled(moving != nil)
+                Button("Done") {
+                    order = draft.order.map { String($0.rawValue) }.joined(separator: ",")
+                    dismiss()
+                }
+                .disabled(moving != nil)
+                .accessibilityIdentifier("saveTabs")
+            }
+            Text(moving == nil ? "Select a section to move it. The first six appear in navigation." :
+                "Move up or down, then press Select to drop. Press Back to undo this move.")
+                .font(.callout).foregroundStyle(.secondary)
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(spacing: 16) {
+                        ForEach(draft.order) { item in
+                            let index = draft.order.firstIndex(of: item) ?? 0
+                            Button {
+                                if moving == nil { beforeMove = draft }
+                                moving = moving == nil ? item : nil
+                            } label: {
+                                HStack(spacing: 20) {
+                                    Text(String(index + 1)).monospacedDigit().frame(width: 54)
+                                    Image(systemName: item.symbol).frame(width: 54)
+                                    Text(item.title)
+                                    Spacer()
+                                    Text(index < BluefinTabLayout.visibleCount ? "Pinned" : "More").font(.caption)
+                                    Image(systemName: moving == item ? "arrow.up.arrow.down" : "line.3.horizontal")
+                                }
+                                .padding(.horizontal, 22).frame(height: 68)
+                            }
+                            .bluefinActionStyle()
+                            .id(item)
+                            .disabled(moving != nil && moving != item)
+                            .focused($focus, equals: item)
+                            .accessibilityIdentifier("reorder-\(item.id)")
+                            .accessibilityValue("\(index + 1)")
+                        }
+                    }.padding(32)
+                }
+                .onMoveCommand { direction in
+                    guard let item = moving, let i = draft.order.firstIndex(of: item),
+                          direction == .up || direction == .down else { return }
+                    let next = direction == .up ? i - 1 : i + 1
+                    guard draft.order.indices.contains(next) else { return }
+                    draft = BluefinTabLayout(savedOrder: draft.moving(from: IndexSet(integer: i), to: next > i ? next + 1 : next))
+                    focus = item
+                    reader.scrollTo(item, anchor: .center)
+                }
+            }
+        }
+        .frame(maxWidth: 1200)
+        .padding(48)
+        .onExitCommand {
+            if let beforeMove, moving != nil { draft = beforeMove; moving = nil }
+            else { dismiss() }
+        }
+    }
+
+    @State private var beforeMove: BluefinTabLayout?
+}
+#else
 /// The system tab view owns safe areas. Compact navigation uses an explicit
 /// More destination so opening a nested screen always changes Bluefin's route.
 struct BluefinNativeTabs<Content: View, More: View>: View {
@@ -616,8 +710,10 @@ private struct AccountActionLabel: View {
             .foregroundStyle(focused && enabled ? BluefinStyle.onPrimary : BluefinStyle.text.opacity(enabled ? 1 : 0.55))
             .padding(.horizontal, 24).padding(.vertical, 16)
             .frame(maxWidth: primary ? .infinity : nil)
-            .background(focused && enabled ? BluefinStyle.primaryFill : (primary && enabled ? BluefinStyle.hover : BluefinStyle.secondaryBackground),
-                        in: Capsule())
+            .background {
+                if focused && enabled { BluefinSelection(shape: Capsule()) }
+                else { Capsule().fill(BluefinStyle.secondaryBackground) }
+            }
         #else
         Text(title).frame(maxWidth: primary ? .infinity : nil)
         #endif
@@ -629,7 +725,7 @@ private extension View {
         #if os(tvOS)
         buttonStyle(.plain)
         #else
-        if primary { buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill).foregroundStyle(BluefinStyle.onPrimary) }
+        if primary { bluefinActionStyle(primary: true) }
         else { buttonStyle(.bordered) }
         #endif
     }
@@ -762,7 +858,19 @@ struct AccountHTTP: Sendable {
 }
 
 #if os(tvOS)
+private struct HomeNavigationFocusKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var focusHomeNavigation: (() -> Void)? {
+        get { self[HomeNavigationFocusKey.self] }
+        set { self[HomeNavigationFocusKey.self] = newValue }
+    }
+}
+
 struct TVHomeView: View {
+    @FocusState private var heroFocused: Bool
     @EnvironmentObject private var store: LibraryStore
     @Binding var shelfItem: MediaItem?
     @ObservedObject var sports: SportsStore
@@ -787,6 +895,7 @@ struct TVHomeView: View {
 
     private var home: some View {
         GeometryReader { viewport in
+            ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: BluefinTVLayout.sectionSpacing) {
                     if store.preview {
@@ -797,6 +906,9 @@ struct TVHomeView: View {
                     if let featured = store.home.resume.first ?? store.home.featured {
                         FeaturedItem(item: featured, viewport: viewport.size)
                             .padding(.horizontal, BluefinTVLayout.contentInset)
+                            .frame(maxWidth: .infinity)
+                            .focusSection()
+                            .focused($heroFocused)
                     }
                     if (store.loading || (!store.initialHomeLoaded && !store.preview)) && store.home.latest.isEmpty && store.home.resume.isEmpty && store.home.nextUp.isEmpty {
                         ProgressView("Loading your library").padding(.horizontal, BluefinTVLayout.contentInset)
@@ -811,7 +923,11 @@ struct TVHomeView: View {
                         }.padding(.horizontal, BluefinTVLayout.contentInset)
                     }
                     if store.preview { HomePersonalSources() } else { HomeSourcesAndSports(sports: sports) }
-                }.padding(.vertical, 24)
+                }.padding(.vertical, 24).id("home-start")
+            }
+            .onChange(of: heroFocused) { focused in
+                if focused { scroll.scrollTo("home-start", anchor: .top) }
+            }
             }
         }
         .background(BluefinBackground())
@@ -856,12 +972,12 @@ private struct TelevisionMediaStyle: ButtonStyle {
                 .contentShape(Rectangle())
                 .background {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(BluefinStyle.text.opacity(focused ? 0.10 : 0))
+                        .fill(BluefinStyle.brand.opacity(focused ? 0.19 : 0))
                         .padding(-6)
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(BluefinStyle.text, lineWidth: 4)
+                        .strokeBorder(ImagePaint(image: Image(uiImage: BluefinGrain.accent)), lineWidth: 6)
                         .padding(-7)
                         .opacity(focused ? 1 : 0)
                         .allowsHitTesting(false)

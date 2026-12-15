@@ -197,7 +197,7 @@ internal fun youtubePlayerHtml(target: YouTubeEmbedTarget, appId: String, occurr
     if (target.selection.startSeconds > 0) params["start"] = target.selection.startSeconds.toString()
     val url = "https://www.youtube-nocookie.com/embed/" + checked.first() + "?" +
         params.entries.joinToString("&") { it.key + "=" + URLEncoder.encode(it.value, "UTF-8") }
-    val color = if (dark) "#061727" else "#CCD0D3"
+    val color = if (dark) "#071828" else "#A2ACB0"
     return "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
         "<meta name=\"referrer\" content=\"strict-origin-when-cross-origin\">" +
         "<style>html,body{margin:0;width:100%;height:100%;background:" + color + ";overflow:hidden}" +

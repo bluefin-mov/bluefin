@@ -8,6 +8,7 @@ pub const TABS: [Section; 4] = [
     Section::Movies,
     Section::Music,
 ];
+#[cfg(test)]
 pub const MORE: [Section; 5] = [
     Section::Sports,
     Section::Guide,
@@ -16,9 +17,53 @@ pub const MORE: [Section; 5] = [
     Section::Account,
 ];
 
-pub fn entry(ui: &mut Ui, dest: Option<Section>, current: Section, compact: bool) -> Response {
+pub fn ordered(saved: &[String]) -> Vec<Section> {
+    let mut result = Vec::with_capacity(6);
+    let existing = saved.iter().filter_map(|label| {
+        Section::PRIMARY.into_iter().find(|dest| dest.title() == label)
+    });
+    for dest in existing.chain(TABS).chain([Section::Sports, Section::Guide]) {
+        if !result.contains(&dest) { result.push(dest); }
+    }
+    result
+}
+
+pub fn editor(ui: &mut Ui, draft: &mut Vec<Section>) {
+    ui.label("Drag to reorder. The first four sections are pinned.");
+    let mut movement = None;
+    for (i, dest) in draft.iter().enumerate() {
+        if i == 4 {
+            ui.separator();
+            ui.strong("More");
+        }
+        ui.horizontal(|ui| {
+            let row = ui.add_sized([132.0, 32.0], egui::Button::new(format!("≡  {}", dest.title())).sense(Sense::drag()));
+            if row.drag_stopped() {
+                let offset = (row.drag_delta().y / 38.0).round() as isize;
+                let mut target = i.saturating_add_signed(offset).min(draft.len() - 1);
+                if let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) {
+                    let delta = ((pointer.y - row.rect.center().y) / 38.0).round() as isize;
+                    target = i.saturating_add_signed(delta).min(draft.len() - 1);
+                }
+                movement = Some((i, target));
+            }
+            if ui.add_enabled(i > 0, egui::Button::new("↑")).on_hover_text("Move up").clicked() {
+                movement = Some((i, i - 1));
+            }
+            if ui.add_enabled(i + 1 < draft.len(), egui::Button::new("↓")).on_hover_text("Move down").clicked() {
+                movement = Some((i, i + 1));
+            }
+        });
+    }
+    if let Some((from, to)) = movement {
+        let value = draft.remove(from);
+        draft.insert(to, value);
+    }
+}
+
+pub fn entry(ui: &mut Ui, dest: Option<Section>, current: Section, compact: bool, pins: &[Section]) -> Response {
     let label = dest.map_or("More", Section::title);
-    let selected = dest.map_or(!TABS.contains(&current), |s| s == current);
+    let selected = dest.map_or(!pins.contains(&current), |s| s == current);
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(
         vec2(width, if compact { 54.0 } else { 44.0 }),

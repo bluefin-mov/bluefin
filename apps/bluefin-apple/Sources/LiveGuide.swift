@@ -6,9 +6,6 @@ struct LiveGuideView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.bluefinCategoryIsActive) private var active
     @Environment(\.dynamicTypeSize) private var dynamicType
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     #if os(tvOS)
     @ScaledMetric(relativeTo: .body) private var televisionRowHeight = TVGuideProgramText.rowHeight
     #endif
@@ -29,6 +26,72 @@ struct LiveGuideView: View {
     @State private var loadedReload: UUID?
     @State private var horizontalOffset: CGFloat = 0
     @State private var selectedProgram: GuideProgramSelection?
+    @State private var selectedChannel: MediaItem?
+    @State private var searching = false
+    @State private var searchText = ""
+    @State private var filter = ""
+    @State private var matchingPrograms: [LiveProgram] = []
+    @State private var searchFailure = false
+    @State private var changedFavorites: [String: Bool] = [:]
+    @State private var favoritePending = Set<String>()
+    @State private var heldChannel: String?
+    @AppStorage("bluefin.freeTV.favoriteChannels") private var publicFavorites = Data()
+    @AppStorage(PublicLiveCatalog.enabledPreference) private var publicEnabled = true
+    @AppStorage(PublicLiveDirectoryConfiguration.enabledKey) private var directoryEnabled = true
+    @AppStorage(PublicLiveDirectoryConfiguration.countryKey) private var country = "unselected"
+    @AppStorage(ExternalLibraryPreferences.key) private var customSources = "[]"
+    @StateObject private var free = GuidePublicStore()
+    @State private var libraryNames = Set<String>()
+
+    private var publicRows: [PublicLiveChannel] {
+        guard hasLibrary, !favorites, loadedChannelScope == channelScope else { return free.channels }
+        return free.channels.filter { !libraryNames.contains($0.name.lowercased()) }
+    }
+
+    private var configuration: PublicLiveDirectoryConfiguration {
+        .init(enabled: directoryEnabled, freeTVEnabled: publicEnabled,
+              country: PublicCatalogRegion.codes.contains(country) ? country : "unselected")
+    }
+    private var hasLibrary: Bool { store.session != nil && !store.preview }
+    private var saved: Set<String> {
+        (try? JSONDecoder().decode(Set<String>.self, from: publicFavorites)) ?? []
+    }
+    private var publicKey: String {
+        "\(configuration)|\(filter)|\(favorites)|\(favorites ? publicFavorites.count : 0)|\(reload)|\(active)"
+    }
+    private var hasPlaylists: Bool {
+        ExternalLibraryPreferences.decode(customSources).contains { $0.descriptor.kind == "m3u" }
+    }
+    private func isFavorite(_ channel: MediaItem) -> Bool {
+        if channel.Id.hasPrefix("public-live-") { return saved.contains(channel.Id) }
+        return changedFavorites[channel.Id] ?? channel.UserData?.IsFavorite ?? false
+    }
+    private func toggleFavorite(_ channel: MediaItem) {
+        let next = !isFavorite(channel)
+        if channel.Id.hasPrefix("public-live-") {
+            var ids = saved
+            if next { ids.insert(channel.Id) } else { ids.remove(channel.Id) }
+            if let data = try? JSONEncoder().encode(ids) { publicFavorites = data }
+            return
+        }
+        guard favoritePending.insert(channel.Id).inserted else { return }
+        let context = store.accountContext
+        Task {
+            defer { if context == store.accountContext { favoritePending.remove(channel.Id) } }
+            do {
+                try await store.setFavorite(channel, value: next)
+                guard context == store.accountContext else { return }
+                changedFavorites[channel.Id] = next
+                if favorites { reload = UUID() }
+            } catch {
+                if context == store.accountContext { store.error = "Couldn’t update this channel’s favorite status." }
+            }
+        }
+    }
+    private func moveWindow(_ direction: Int) {
+        followsNow = false
+        windowStart = windowStart.addingTimeInterval(Double(direction * hours) * 3600)
+    }
 
     private static let pageSize = 40
     private struct ProgramPage: Decodable { let Items: [LiveProgram]; let TotalRecordCount: Int? }
@@ -45,10 +108,10 @@ struct LiveGuideView: View {
         return now.timeIntervalSince(hour) >= 1800 ? hour.addingTimeInterval(1800) : hour
     }
     private var identity: String {
-        "\(store.accountContext)|\(store.session.map(OfflineLibrary.identity) ?? "")|\(hours)|\(windowStart.timeIntervalSince1970)|\(favorites)|\(reload)"
+        "\(store.accountContext)|\(store.session.map(OfflineLibrary.identity) ?? "")|\(hours)|\(windowStart.timeIntervalSince1970)|\(favorites)|\(filter)|\(reload)"
     }
     private var channelScope: String {
-        "\(store.accountContext)|\(store.session.map(OfflineLibrary.identity) ?? "")|\(favorites)"
+        "\(store.accountContext)|\(store.session.map(OfflineLibrary.identity) ?? "")|\(favorites)|\(filter)"
     }
     private var rowHeight: CGFloat {
         #if os(tvOS)
@@ -58,11 +121,6 @@ struct LiveGuideView: View {
         #endif
     }
     private var failure: String? { pages[anchorOffset]?.failure ?? pages[0]?.failure }
-
-    private var elapsedFill: Color {
-        if reduceTransparency { return BluefinStyle.hover }
-        return BluefinStyle.brand.opacity(contrast == .increased ? 0.22 : colorScheme == .dark ? 0.12 : 0.10)
-    }
 
     private var nowButton: some View {
         Button { followsNow = true; windowStart = Self.initialStart(); reload = UUID() } label: {
@@ -75,34 +133,31 @@ struct LiveGuideView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            if store.preview || store.session == nil {
-                LibraryConnectionPrompt(title: "Programme guide",
-                    message: "Connect a library to see its programme schedule. Free channels remain available from Live TV.")
+            controls
+            if searching {
+                #if os(tvOS)
+                TVSearchField(prompt: "Find channels or programs", text: $searchText).padding(.horizontal, 36)
+                #else
+                TextField("Find channels or programs", text: $searchText)
+                    .textFieldStyle(.roundedBorder).padding(.horizontal)
+                #endif
+            }
+            if !matchingPrograms.isEmpty { searchMatches }
+            if searchFailure { Text("Program search could not refresh.").font(.caption) }
+            if !publicRows.isEmpty || free.hasNext || (loadedChannelScope == channelScope && total > 0) {
+                schedule
+            } else if free.loading || (hasLibrary && (!pageTasks.isEmpty || loadedIdentity != identity)) {
+                ProgressView("Loading channels")
+                Spacer()
             } else {
-                controls
-                // Keep loaded channel rows mounted while their time window refreshes.
-                // A different account or channel filter must hide the previous rows.
-                if loadedChannelScope != channelScope || (total == 0 && loadedIdentity != identity) {
-                    ProgressView("Loading channels")
-                    Spacer()
-                } else if total == 0 {
-                    if let failure {
-                        Text(failure).foregroundStyle(.secondary)
-                        Button("Try again") { requestPage(0, retry: true) }
-                    } else if !pageTasks.isEmpty {
-                        ProgressView("Loading channels")
-                    } else {
-                        EmptyLibrary(title: "No channels", message: favorites ? "Your account has no favorite live channels." : "Your server has not provided live channels for this account.", symbol: "tv")
-                    }
-                    Spacer()
-                } else {
-                    schedule
-                    if let failure {
-                        HStack {
-                            Text(failure).font(.caption).foregroundStyle(.secondary)
-                            Button("Retry") { requestPage(anchorOffset, retry: true) }
-                        }.padding(.horizontal)
-                    }
+                EmptyLibrary(title: favorites ? "No favorite channels" : "No matching channels",
+                    message: favorites ? "Hold a channel name in the guide to add it." : "Check your channel sources or try another search.", symbol: "tv")
+                Spacer()
+            }
+            if let failure = failure ?? free.failure {
+                HStack {
+                    Text(failure).font(.caption)
+                    Button("Retry") { reload = UUID() }.bluefinActionStyle()
                 }
             }
         }
@@ -122,11 +177,95 @@ struct LiveGuideView: View {
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
             }
         }
+        .task(id: publicKey) {
+            guard active else { return }
+            await free.load(configuration, query: filter, favorites: favorites ? saved : nil)
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 900_000_000_000) } catch { return }
+                if phase == .active { free.refreshListings() }
+            }
+        }
+        .task(id: searchText) {
+            do { try await Task.sleep(nanoseconds: 280_000_000) } catch { return }
+            filter = String(searchText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        }
+        .task(id: "\(filter)|\(store.accountContext)|\(active)") {
+            matchingPrograms = []; searchFailure = false
+            guard active, hasLibrary, !filter.isEmpty else { return }
+            do {
+                let result: ProgramPage = try await store.authenticated("livePrograms", fields: [
+                    "searchTerm": filter, "minEndDate": Date().ISO8601Format(), "limit": 40])
+                guard !Task.isCancelled else { return }
+                matchingPrograms = result.Items.filter { $0.ChannelId != nil && ($0.end ?? .distantPast) > Date() }
+            } catch { if !Task.isCancelled { searchFailure = true } }
+        }
+        .onChange(of: store.accountContext) { _ in
+            selectedChannel = nil; selectedProgram = nil; changedFavorites = [:]; favoritePending = []
+        }
         .onDisappear { stopRequests() }
+        .sheet(item: $selectedChannel) { channel in
+            BluefinNavigation {
+                VStack(spacing: 24) {
+                    Text(channel.title).font(.title2.bold())
+                    Button { selectedChannel = nil; Task { await store.play(channel) } } label: {
+                        Label("Watch live", systemImage: "play.fill")
+                    }.bluefinActionStyle()
+                    Button {
+                        toggleFavorite(channel)
+                    } label: {
+                        Label(isFavorite(channel) ? "Remove from favorites" : "Add to favorites",
+                            systemImage: isFavorite(channel) ? "star.fill" : "star")
+                    }.bluefinActionStyle().disabled(favoritePending.contains(channel.Id))
+                        .accessibilityIdentifier("guideToggleFavorite")
+                    if let source = free.byID[channel.Id] {
+                        NavigationLink(destination: PublicLiveChannelDetail(channel: source, programs: free.listings[channel.Id] ?? [])) {
+                            Label("Station information", systemImage: "info.circle")
+                        }.bluefinActionStyle()
+                    } else {
+                        MediaNavigationLink(destination: .channel(channel)) {
+                            Label("Channel schedule", systemImage: "calendar")
+                        }.bluefinActionStyle()
+                    }
+                    Button("Done") { selectedChannel = nil }.bluefinActionStyle()
+                }.padding(24)
+            }.environmentObject(store)
+        }
         .bluefinRefresh { followsNow = true; windowStart = Self.initialStart(); reload = UUID() }
         .sheet(item: $selectedProgram) { selection in
             BluefinNavigation { GuideProgramDetails(selection: selection) }
                 .environmentObject(store)
+        }
+    }
+
+    private var searchMatches: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 18) {
+                ForEach(matchingPrograms) { program in
+                    Button {
+                        guard let id = program.ChannelId else { return }
+                        let channel = pages.values.flatMap(\.channels).first { MediaItem.matchesID($0.Id, id) }
+                            ?? MediaItem(Id: id, Name: "Live TV", Type: "TvChannel")
+                        selectedProgram = GuideProgramSelection(channel: channel, program: program, accountContext: store.accountContext)
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(program.title).font(.headline).lineLimit(1)
+                            if let start = program.start { Text(start.formatted(date: .abbreviated, time: .shortened)).font(.caption) }
+                        }.frame(maxWidth: 380).padding(12)
+                    }.bluefinMediaCardStyle()
+                }
+            }.padding(.horizontal, 18)
+        }
+    }
+    @ViewBuilder private var guideSearch: some View {
+        Button {
+            searching.toggle()
+            if !searching { searchText = ""; filter = "" }
+        } label: { Image(systemName: searching ? "xmark" : "magnifyingglass") }
+            .accessibilityLabel(searching ? "Close search" : "Search Live TV")
+            .accessibilityIdentifier("guideSearch")
+        if hasPlaylists {
+            NavigationLink(destination: List { SavedLiveLibrarySources() }) { Image(systemName: "list.bullet") }
+                .accessibilityLabel("Saved playlists")
         }
     }
 
@@ -138,8 +277,10 @@ struct LiveGuideView: View {
             Button { followsNow = false; windowStart = windowStart.addingTimeInterval(7200) } label: { Label("Later", systemImage: "chevron.right") }
             Spacer()
             Text(windowStart.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary)
+                .accessibilityIdentifier("guideDate")
+                .accessibilityValue(windowStart.ISO8601Format())
             Button(favorites ? "All channels" : "Favorites") { favorites.toggle() }
-            MediaNavigationLink(destination: .channels) { Text("Channels") }
+            guideSearch
             if store.sports.available {
                 NavigationLink("Sports", destination: NativeSportsGuide(sports: store.sports).bluefinBackNavigation())
             }
@@ -170,6 +311,7 @@ struct LiveGuideView: View {
                           systemImage: "calendar")
                 }.accessibilityIdentifier("guideDay")
                 Spacer(minLength: 8)
+                guideSearch
                 Picker("Guide window", selection: $hours) {
                     Text("2 hours").tag(2)
                     Text("6 hours").tag(6)
@@ -214,10 +356,26 @@ struct LiveGuideView: View {
                         ScrollView(.vertical, showsIndicators: true) {
                             LazyVStack(spacing: 1, pinnedViews: [.sectionHeaders]) {
                                 Section {
-                                    ForEach(0..<total, id: \.self) { index in
+                                    ForEach(0..<(loadedChannelScope == channelScope ? total : 0), id: \.self) { index in
                                         scheduleRow(index, channelWidth: channelWidth, timelineWidth: timelineWidth,
                                                     visibleTimelineWidth: max(0, viewport.size.width - channelWidth), now: clock.date)
                                             .onAppear { rowAppeared(index) }
+                                    }
+                                    ForEach(publicRows) { channel in
+                                        HStack(spacing: 0) {
+                                            channelLabel(channel.item, width: channelWidth)
+                                                .offset(x: horizontalOffset).zIndex(2)
+                                            programRow(channel.item, programs: free.programs(channel.id), width: timelineWidth,
+                                                visibleWidth: max(0, viewport.size.width - channelWidth), now: clock.date,
+                                                loading: free.listings[channel.id] == nil && free.guideLoading)
+                                        }
+                                        .task(id: channel.id + String(free.revision)) {
+                                            await free.appeared(channel.id)
+                                        }
+                                    }
+                                    if free.loading { ProgressView("Loading public channels") }
+                                    if free.hasNext {
+                                        Button("More channels") { Task { await free.nextPage() } }.bluefinActionStyle()
                                     }
                                 } header: {
                                     timeHeader(channelWidth: channelWidth, timelineWidth: timelineWidth)
@@ -301,10 +459,12 @@ struct LiveGuideView: View {
     }
 
     private func channelLabel(_ channel: MediaItem, width: CGFloat) -> some View {
-        MediaNavigationLink(destination: .channel(channel)) {
+        Button {
+            if heldChannel != channel.Id { selectedChannel = channel }
+        } label: {
             #if os(tvOS)
             HStack(spacing: 12) {
-                Artwork(item: channel, thumbnailWidth: 160, contentMode: .fit)
+                channelArt(channel)
                     .frame(width: 54, height: 42)
                 Text([channel.Number, channel.title].compactMap { $0 }.joined(separator: " · "))
                     .font(.callout.weight(.medium)).lineLimit(2)
@@ -312,18 +472,39 @@ struct LiveGuideView: View {
             }
             .padding(.horizontal, 12)
             .frame(width: max(0, width - 16), height: rowHeight - 16)
-            .background(BluefinStyle.background)
             #else
             VStack(spacing: 4) {
-                Artwork(item: channel, thumbnailWidth: 160, contentMode: .fit)
+                channelArt(channel)
                     .frame(width: min(width - 20, 90), height: 36)
                 Text([channel.Number, channel.title].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption2.weight(.medium)).lineLimit(2)
             }
             .frame(width: width, height: rowHeight)
-            .background(BluefinStyle.background)
             #endif
-        }.guideButtonStyle().accessibilityLabel("\(channel.Number ?? "") \(channel.title)")
+        }.guideButtonStyle()
+        .background(BluefinStyle.background)
+        .overlay(alignment: .topTrailing) {
+            if isFavorite(channel) {
+                Image(systemName: "star.fill").font(.caption2).foregroundStyle(BluefinStyle.accent)
+                    .padding(3).allowsHitTesting(false)
+            }
+        }
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.55).onEnded { _ in
+            heldChannel = channel.Id
+            toggleFavorite(channel)
+            Task {
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                if heldChannel == channel.Id { heldChannel = nil }
+            }
+        })
+        .accessibilityHint("Select for options. Hold to change favorites.")
+        .accessibilityIdentifier("guide-channel-" + channel.Id)
+        .accessibilityLabel("\(channel.Number ?? "") \(channel.title)")
+    }
+
+    @ViewBuilder private func channelArt(_ channel: MediaItem) -> some View {
+        if let source = free.byID[channel.Id] { PublicStationArt(channel: source) }
+        else { Artwork(item: channel, thumbnailWidth: 160, contentMode: .fit) }
     }
 
     private func programRow(_ channel: MediaItem, programs: [LiveProgram], width: CGFloat, visibleWidth: CGFloat, now: Date, loading: Bool) -> some View {
@@ -336,12 +517,18 @@ struct LiveGuideView: View {
             ForEach(timeline.segments(programs)) { segment in
                 let cellWidth = width * (timeline.fraction(at: segment.end) - timeline.fraction(at: segment.start))
                 programCell(segment, channel: channel, width: cellWidth, now: now, loading: loading)
+                    #if os(tvOS)
+                    .onMoveCommand { direction in
+                        if direction == .right && segment.end == timeline.end { moveWindow(1) }
+                    }
+                    #endif
             }
         }
         .frame(width: width, height: rowHeight)
         .background(alignment: .leading) {
             // Paint behind programme labels, only across the visible elapsed interval.
-            Rectangle().fill(elapsedFill).frame(width: elapsedWidth)
+            Image(uiImage: BluefinGrain.accent).resizable(resizingMode: .tile)
+                .frame(width: elapsedWidth, height: rowHeight).clipped()
                 .offset(x: visibleStart).allowsHitTesting(false).accessibilityHidden(true)
         }
         .background(BluefinStyle.secondaryBackground)
@@ -350,15 +537,18 @@ struct LiveGuideView: View {
     @ViewBuilder private func programCell(_ segment: GuideTimeline.Segment, channel: MediaItem, width: CGFloat, now: Date, loading: Bool) -> some View {
         let program = segment.program
         let active = program.map { ($0.start ?? .distantFuture) <= now && ($0.end ?? .distantPast) > now } ?? false
-        let title = program?.title ?? "Watch \(channel.title)"
+        let radio = channel.Id.hasPrefix("public-live-rp-")
+        let title = program?.title ?? (radio ? "Listen to \(channel.title)" : "Watch \(channel.title)")
         let episode = program?.EpisodeTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let subtitle = program == nil ? (loading ? "Loading schedule…" : "Schedule unavailable")
+        let subtitle = program == nil ? (radio ? "Live radio" : loading ? "Loading schedule…" : "No listing")
             : (episode?.isEmpty == false ? episode : nil) ?? (active ? "On now" : "")
+        let duration = max(1, segment.end.timeIntervalSince(segment.start))
+        let elapsed = width * CGFloat(min(1, max(0, now.timeIntervalSince(segment.start) / duration)))
         if width < 12 {
             Color.clear.frame(width: width, height: rowHeight)
         } else if let program {
             Button { selectedProgram = GuideProgramSelection(channel: channel, program: program, accountContext: store.accountContext) } label: {
-                programLabel(title: title, subtitle: subtitle, width: width, active: active)
+                programLabel(title: title, subtitle: subtitle, width: width, elapsed: elapsed)
             }.guideButtonStyle(inset: min(8, width / 2))
                 .accessibilityLabel("\(title), \(subtitle), \(segment.start.formatted(date: .omitted, time: .shortened)), \(channel.title)")
                 .accessibilityValue(active ? "On now" : "")
@@ -370,18 +560,34 @@ struct LiveGuideView: View {
                 }
         } else {
             Button { Task { await store.play(channel) } } label: {
-                programLabel(title: title, subtitle: subtitle, width: width, active: active)
+                programLabel(title: title, subtitle: subtitle, width: width, elapsed: elapsed)
             }.guideButtonStyle(inset: min(8, width / 2)).disabled(store.startingPlayback)
                 .accessibilityLabel("\(title), \(subtitle)")
         }
     }
 
-    @ViewBuilder private func programLabel(title: String, subtitle: String, width: CGFloat, active: Bool) -> some View {
+    @ViewBuilder private func programLabel(title: String, subtitle: String, width: CGFloat, elapsed: CGFloat) -> some View {
+        #if os(tvOS)
+        let inset = min(8, width / 2)
+        #else
+        let inset: CGFloat = 0
+        #endif
+        let label = programText(title: title, subtitle: subtitle, width: width)
+        // Keep both parts of a title readable as the fill passes behind it.
+        label.overlay(alignment: .leading) {
+            if elapsed > inset {
+                label.foregroundStyle(BluefinStyle.deepNavy)
+                    .mask(alignment: .leading) { Rectangle().frame(width: elapsed - inset) }
+                    .accessibilityHidden(true).allowsHitTesting(false)
+            }
+        }
+    }
+
+    @ViewBuilder private func programText(title: String, subtitle: String, width: CGFloat) -> some View {
         #if os(tvOS)
         TVGuideProgramText(title: title, subtitle: subtitle)
             .frame(width: max(0, width - 16), height: rowHeight - 16, alignment: .leading)
             .clipped()
-            .background(active ? BluefinStyle.accent.opacity(0.18) : Color.clear)
         #else
         VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
@@ -393,7 +599,6 @@ struct LiveGuideView: View {
             Rectangle().fill(BluefinStyle.controlBorder.opacity(0.5)).frame(width: 1)
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
-        .background(active ? (reduceTransparency ? BluefinStyle.hover : BluefinStyle.accent.opacity(0.18)) : Color.clear)
         .padding(.trailing, 1)
         .contentShape(Rectangle())
         #endif
@@ -409,6 +614,7 @@ struct LiveGuideView: View {
             stopRequests()
             generation = UUID()
             if loadedChannelScope != channelScope {
+                libraryNames = []
                 pages = [:]
                 total = 0
                 anchorOffset = 0
@@ -482,9 +688,11 @@ struct LiveGuideView: View {
             if channels.isEmpty {
                 var fields: [String: Any] = ["startIndex": offset, "limit": Self.pageSize]
                 if favorites { fields["isFavorite"] = true }
+                if !filter.isEmpty { fields["searchTerm"] = filter }
                 let response: ItemPage = try await RustBridge.call("liveChannels", session: session, fields: fields)
                 guard current() else { return }
                 channels = response.Items
+                libraryNames.formUnion(channels.map { $0.title.lowercased() })
                 if let reported = response.TotalRecordCount { total = max(0, reported) }
                 else if channels.count < Self.pageSize { total = offset + channels.count }
                 else { total = max(total, offset + channels.count + Self.pageSize) }
@@ -560,10 +768,14 @@ private struct GuideProgramDetails: View {
                 Button { Task { if isCurrentAccount { await store.play(selection.channel) } } } label: {
                     Label("Watch channel live", systemImage: "play.fill")
                 }
-                .buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill).foregroundStyle(BluefinStyle.onPrimary)
+                .bluefinActionStyle(primary: true)
                 .disabled(!isCurrentAccount || store.startingPlayback)
-                MediaNavigationLink(destination: .channel(selection.channel)) { Label("Channel schedule", systemImage: "list.bullet") }
-                    .disabled(!isCurrentAccount)
+                if !selection.channel.Id.hasPrefix("public-live-") {
+                    GuideRecording(programID: program.Id, channelID: selection.channel.Id,
+                                   start: program.start, end: program.end, timer: program.TimerId)
+                    MediaNavigationLink(destination: .channel(selection.channel)) { Label("Channel schedule", systemImage: "list.bullet") }
+                        .bluefinActionStyle().disabled(!isCurrentAccount)
+                }
             }.padding(24).frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity)
         }
         .background(BluefinBackground())
@@ -623,7 +835,7 @@ struct GuideTimeline {
 private extension View {
     @ViewBuilder func guideButtonStyle(inset: CGFloat = 8) -> some View {
         #if os(tvOS)
-        buttonStyle(.card).tint(BluefinStyle.brand).padding(inset)
+        buttonStyle(GuideFocusStyle()).padding(inset)
         #else
         buttonStyle(.plain)
         #endif
@@ -647,3 +859,187 @@ struct TVGuideProgramText: View {
     }
 }
 #endif
+
+
+#if os(tvOS)
+private struct GuideFocusStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Face(label: configuration.label) }
+    private struct Face: View {
+        let label: ButtonStyleConfiguration.Label
+        @Environment(\.isFocused) private var focused
+        var body: some View {
+            label.foregroundStyle(focused ? BluefinStyle.deepNavy : BluefinStyle.text)
+                .background {
+                    if focused {
+                        BluefinSelection(shape: RoundedRectangle(cornerRadius: 14))
+                    }
+                }
+                .overlay {
+                    if focused {
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(BluefinStyle.deepNavy, lineWidth: 3)
+                            .allowsHitTesting(false)
+                    }
+                }.contentShape(Rectangle())
+        }
+    }
+}
+#endif
+
+/// Keep public URLs and programme identities out of account requests. Directory
+/// pages and schedules are loaded as their rows approach the viewport.
+@MainActor final class GuidePublicStore: ObservableObject {
+    @Published private(set) var channels: [PublicLiveChannel] = []
+    @Published private(set) var listings: [String: [PublicGuideProgram]] = [:]
+    @Published private(set) var failure: String?
+    @Published private(set) var loading = false
+    @Published private(set) var guideLoading = false
+    @Published private(set) var hasNext = false
+    private(set) var byID: [String: PublicLiveChannel] = [:]
+    @Published private(set) var revision = 0
+    private var configuration: PublicLiveDirectoryConfiguration?
+    private var query = ""
+    private var cursor: String?
+    private var visited = Set<String>()
+    private var requested = Set<String>()
+    private var guideTasks: [Task<Void, Never>] = []
+    private var outstanding = 0
+
+    func load(_ config: PublicLiveDirectoryConfiguration, query: String, favorites: Set<String>?) async {
+        revision += 1
+        let generation = revision
+        guideTasks.forEach { $0.cancel() }; guideTasks = []; requested = []
+        outstanding = 0; guideLoading = false
+        channels = []; byID = [:]; listings = [:]; failure = nil
+        cursor = nil; visited = []; hasNext = false; loading = false
+        configuration = config; self.query = query
+        guard config.freeTVEnabled else { return }
+        loading = true
+        if let favorites {
+            for id in favorites.sorted() {
+                if let station = try? await PublicLiveCatalog.resolve(id) {
+                    guard revision == generation, !Task.isCancelled else { return }
+                    if query.isEmpty || station.name.localizedStandardContains(query) { append([station]) }
+                }
+                guard revision == generation, !Task.isCancelled else { return }
+            }
+            loading = false
+        } else {
+            let broadcasts = (try? await PublicLiveCatalog.channels()) ?? []
+            guard revision == generation, !Task.isCancelled else { return }
+            let fixed = broadcasts.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
+            append(fixed.filter { !$0.id.hasPrefix("public-live-rp-") })
+            loading = false
+            if config.enabled {
+                hasNext = true
+                await nextPage()
+            }
+            guard revision == generation, !Task.isCancelled else { return }
+            append(fixed.filter { $0.id.hasPrefix("public-live-rp-") })
+        }
+    }
+
+    private func append(_ stations: [PublicLiveChannel]) {
+        for station in stations where byID[station.id] == nil {
+            byID[station.id] = station
+            channels.append(station)
+        }
+    }
+    func nextPage() async {
+        guard hasNext, let configuration, !loading else { return }
+        let generation = revision
+        loading = true
+        defer { if revision == generation { loading = false } }
+        do {
+            let page = try await PublicLiveDirectoryAPI.page(configuration: configuration, query: query, cursor: cursor)
+            guard revision == generation, !Task.isCancelled else { return }
+            append(page.items)
+            cursor = page.nextCursor
+            hasNext = cursor.map { visited.insert($0).inserted } ?? false
+            failure = nil
+        } catch {
+            if revision == generation && !Task.isCancelled {
+                failure = "Public channels couldn’t refresh."
+                hasNext = false
+            }
+        }
+    }
+    func refreshListings() {
+        guard !guideLoading else { return }
+        requested = []
+        guideTasks = []
+        revision += 1
+    }
+    func appeared(_ id: String) async {
+        guard let index = channels.firstIndex(where: { $0.id == id }) else { return }
+        let start = index / 20 * 20
+        let ids = channels.dropFirst(start).prefix(20).map(\.id).filter { requested.insert($0).inserted }
+        if !ids.isEmpty {
+            let generation = revision
+            guideLoading = true
+            outstanding += 1
+            guideTasks.append(Task { [weak self] in
+                let page: PublicGuideListings? = try? await FreeLibraryAPI.request("publicLiveGuide", fields: ["channelIds": ids])
+                guard let self, generation == self.revision, !Task.isCancelled else { return }
+                let groups = page?.byChannel(ids) ?? [:]
+                for key in ids { self.listings[key] = groups[key] ?? [] }
+                self.outstanding -= 1
+                self.guideLoading = self.outstanding > 0
+            })
+        }
+        if index + 6 >= channels.count && !loading {
+            // The page belongs to this guide, independent of row recycling.
+            Task { [weak self] in await self?.nextPage() }
+        }
+    }
+    func programs(_ id: String) -> [LiveProgram] {
+        (listings[id] ?? []).map {
+            LiveProgram(Id: id + "-" + $0.start.ISO8601Format(), Name: $0.title, Overview: $0.description,
+                        ChannelId: id, StartDate: $0.start.ISO8601Format(), EndDate: $0.end.ISO8601Format())
+        }
+    }
+}
+
+struct GuideRecording: View {
+    let programID: String
+    let channelID: String
+    let start: Date?
+    let end: Date?
+    let timer: String?
+    @EnvironmentObject private var store: LibraryStore
+    @State private var busy = false
+    @State private var scheduled = false
+    @State private var failed = false
+    private struct Result: Decodable, Sendable { let scheduled: Bool }
+    var body: some View {
+        if let start, let end, start < end, end > Date(), store.session != nil, !store.preview,
+           !channelID.hasPrefix("public-live-"), !channelID.isEmpty, !programID.isEmpty {
+            if scheduled || timer?.isEmpty == false {
+                Label("Recording scheduled", systemImage: "checkmark.circle")
+            } else {
+                Button { record() } label: {
+                    Label(busy ? "Scheduling…" : "Record program", systemImage: "record.circle")
+                }.bluefinActionStyle().disabled(busy).accessibilityIdentifier("recordProgram")
+                if failed {
+                    Text("Couldn’t confirm the recording. Check the DVR schedule and your recording permissions before retrying.")
+                        .font(.caption)
+                }
+            }
+        }
+    }
+    private func record() {
+        guard !busy, !scheduled else { return }
+        busy = true; failed = false
+        let context = store.accountContext
+        Task {
+            defer { busy = false }
+            do {
+                let result: Result = try await store.authenticated("recordProgram",
+                    fields: ["programId": programID, "channelId": channelID])
+                guard context == store.accountContext else { return }
+                scheduled = result.scheduled
+                failed = !scheduled
+            } catch { if context == store.accountContext { failed = true } }
+        }
+    }
+}

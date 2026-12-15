@@ -535,8 +535,8 @@ sub publicG3Visual(view as Object)
     if sport<>"football" and sport<>"baseball" then return
     group=m.g3Visual
     group.RemoveChildrenIndex(group.GetChildCount(),0)
-    textColor="0xCCD0D3FF": background="0x061727FF"
-    if m.appearance="light" then textColor="0x061727FF": background="0xCCD0D3FF"
+    textColor="0xA2ACB0FF": background="0x071828FF"
+    if m.appearance="light" then textColor="0x071828FF": background="0xA2ACB0FF"
     if sport="football"
         field=contest.football
         if field=invalid
@@ -550,7 +550,7 @@ sub publicG3Visual(view as Object)
         for value=0 to 4
             tick=group.CreateChild("Rectangle"): tick.translation=[value*210,38]: tick.width=2: tick.height=12: tick.color=textColor
         end for
-        marker=group.CreateChild("Rectangle"): marker.translation=[(100-field.yardsToEndzone)*8.4-3,30]: marker.width=6: marker.height=30: marker.color="0x8289A5FF"
+        marker=group.CreateChild("Rectangle"): marker.translation=[(100-field.yardsToEndzone)*8.4-3,30]: marker.width=6: marker.height=30: marker.color="0x8088A5FF"
         if field.firstDown<>invalid
             line=group.CreateChild("Rectangle"): line.translation=[(100-field.firstDown.yardsToEndzone)*8.4-1,24]: line.width=2: line.height=42: line.color=textColor
         end if
@@ -569,7 +569,7 @@ sub publicG3Visual(view as Object)
             value=state[fields[index]]
             baseOutline=group.CreateChild("Rectangle"): baseOutline.translation=positions[index]: baseOutline.width=52: baseOutline.height=42: baseOutline.color=textColor
             inset=group.CreateChild("Rectangle"): inset.translation=[positions[index][0]+3,positions[index][1]+3]: inset.width=46: inset.height=36: inset.color=background
-            if value=true then inset.color="0x8289A5FF"
+            if value=true then inset.color="0x8088A5FF"
             label=group.CreateChild("Label"): label.translation=[positions[index][0]+3,positions[index][1]+5]: label.width=46: label.height=28: label.color=textColor: label.horizAlign="center"
             label.text=names[index]
             if value=invalid then label.text="?"

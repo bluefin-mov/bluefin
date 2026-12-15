@@ -716,7 +716,7 @@ internal data class DiscoveryFollowTarget(val competitionId: String, val partici
         }
     }
 }
-private fun legacyDiscoveryCompetition(league: String): String? = when (league) {
+internal fun legacyDiscoveryCompetition(league: String): String? = when (league) {
     "nhl" -> "espn:hockey:nhl"; "nfl" -> "espn:football:nfl"; "nba" -> "espn:basketball:nba"
     "mlb" -> "espn:baseball:mlb"; "wnba" -> "espn:basketball:wnba"
     "epl" -> "espn:soccer:eng.1"; "mls" -> "espn:soccer:usa.1"; else -> null

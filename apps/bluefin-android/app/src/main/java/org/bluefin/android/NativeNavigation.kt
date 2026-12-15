@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.font.FontWeight
@@ -21,8 +24,22 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
-private val destinations = listOf("Home", "Sports", "TV Shows", "Movies", "Live TV", "Music")
-private val compactDestinations = listOf("Home", "TV Shows", "Movies", "Music")
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.window.Dialog
+
+internal val mediaSections = mapOf("Podcasts" to "rss", "Audiobooks" to "catalog", "Books" to "opds", "YouTube" to "youtube")
+internal val destinations = listOf("Home", "TV Shows", "Movies", "Music", "Sports", "Live TV") + mediaSections.keys
+internal fun navigationOrder(raw: String?) =
+    (raw.orEmpty().split('|').filter { it in destinations } + destinations).distinct()
+internal fun moveDestination(order: List<String>, name: String, index: Int): List<String> {
+    if (name !in order || index !in order.indices) return order
+    return order.toMutableList().apply { remove(name); add(index, name) }
+}
+
 internal fun destinationIcon(name: String): Int = when (name) {
     "Home" -> R.drawable.bluefin_nav_home
     "Sports" -> R.drawable.bluefin_nav_sports
@@ -30,30 +47,42 @@ internal fun destinationIcon(name: String): Int = when (name) {
     "Movies" -> R.drawable.bluefin_nav_movies
     "Live TV" -> R.drawable.bluefin_nav_live
     "More" -> R.drawable.bluefin_more
+    "Podcasts" -> R.drawable.bluefin_nav_podcasts
+    "Audiobooks" -> R.drawable.bluefin_nav_audiobooks
+    "Books" -> R.drawable.bluefin_nav_books
+    "YouTube" -> R.drawable.bluefin_nav_video
     else -> R.drawable.bluefin_nav_music
 }
 
-@Composable private fun LandscapeDestinations(selected: String, onSection: (String) -> Unit,
+@Composable private fun LandscapeDestinations(pins: List<String>, selected: String, onSection: (String) -> Unit,
     onLogo: () -> Unit, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
-    Column(modifier.fillMaxHeight().verticalScroll(rememberScrollState()).focusGroup().padding(10.dp),
+    val shape = RoundedCornerShape(28.dp)
+    val lens = Brush.linearGradient(listOf(
+        colors.onSurface.copy(alpha = .13f), colors.onSurface.copy(alpha = .045f),
+        colors.primary.copy(alpha = .09f)
+    ))
+    Column(modifier.fillMaxHeight().padding(horizontal = 9.dp, vertical = 14.dp)
+        .clip(shape).background(lens).border(1.dp, colors.onSurface.copy(alpha = .22f), shape)
+        .padding(vertical = 8.dp).verticalScroll(rememberScrollState()).focusGroup().padding(7.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             DeviceLinkLogo(onLogo, Modifier.size(44.dp))
             Text("Bluefin", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         }
-        destinations.forEach { name ->
-            val active = selected == name
+        (pins + "More").forEach { name ->
+            val active = selected == name || (name == "More" && selected in destinations && selected !in pins)
             var focused by remember { mutableStateOf(false) }
-            val foreground = if (focused) colors.surface else if (active) colors.onPrimary else colors.onSurface
+            val foreground = if (focused || active) colors.onPrimary else colors.onSurface
             Row(Modifier.fillMaxWidth().clip(CircleShape)
-                .background(if (focused) colors.onSurface else if (active) colors.primary else androidx.compose.ui.graphics.Color.Transparent)
+                .periwinkleSelection(focused || active)
                 .onFocusChanged { focused = it.isFocused }.semantics { this.selected = active }
                 .clickable(role = Role.Tab) { onSection(name) }
                 .heightIn(min = 48.dp).padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(painterResource(destinationIcon(name)), null, Modifier.size(22.dp), tint = foreground)
-                Text(name, color = foreground, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(if (name == "More") "More…" else name, color = foreground,
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -71,16 +100,19 @@ internal fun destinationIcon(name: String): Int = when (name) {
     bottom: @Composable () -> Unit = {},
     content: @Composable () -> Unit
 ) {
-    var menu by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("navigation", 0) }
+    var order by remember { mutableStateOf(navigationOrder(prefs.getString("bluefin.tabOrder", null))) }
+    val compactDestinations = order.take(4)
+    var editing by remember { mutableStateOf(false) }
     var more by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val expanded = television || maxWidth > maxHeight
-        val railWidth = (maxWidth * .23f).coerceIn(172.dp, 320.dp)
+        val railWidth = (maxWidth * .21f).coerceIn(180.dp, 242.dp)
         val fullBrand = !expanded && maxWidth >= 438.dp
         Row(Modifier.fillMaxSize()) {
             if (expanded) {
-                LandscapeDestinations(selected, onSection, onLogo, Modifier.width(railWidth))
-                VerticalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .24f))
+                LandscapeDestinations(compactDestinations, selected, { if (it == "More") more = true else onSection(it) }, onLogo, Modifier.width(railWidth))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
@@ -91,34 +123,12 @@ internal fun destinationIcon(name: String): Int = when (name) {
                     }
                     Row(Modifier.align(Alignment.CenterEnd).clip(CircleShape)
                         .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .1f)), verticalAlignment = Alignment.CenterVertically) {
-                        if (!connected && !expanded) TextButton(onClick = onConnect) { Text("Connect", color = MaterialTheme.colorScheme.onSurface) }
+                        if (expanded || !connected) TextButton(onClick = onConnect) { Text("Connect", color = MaterialTheme.colorScheme.onSurface) }
                         IconButton(onClick = { onUtility("Search") }) {
                             Icon(painterResource(R.drawable.bluefin_nav_search), contentDescription = "Search")
                         }
-                        Box {
-                            IconButton(onClick = { menu = true }) {
-                                Icon(painterResource(R.drawable.bluefin_more), contentDescription = "More")
-                            }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(text = { Text("Bluefin Connect") }, onClick = { menu = false; onConnect() })
-                                HorizontalDivider()
-                                if (!expanded) {
-                                    listOf("Sports", "Live TV").forEach { title ->
-                                        DropdownMenuItem(
-                                            text = { Text(title) },
-                                            leadingIcon = { Icon(painterResource(destinationIcon(title)), contentDescription = null) },
-                                            onClick = { menu = false; onSection(title) }
-                                        )
-                                    }
-                                    HorizontalDivider()
-                                }
-                                listOf("Libraries & sources", "Collections", "Queue", "Downloads", "Settings").forEach { title ->
-                                    DropdownMenuItem(text = { Text(title) }, onClick = {
-                                        menu = false
-                                        onUtility(title)
-                                    })
-                                }
-                            }
+                        IconButton(onClick = { more = true }) {
+                            Icon(painterResource(R.drawable.bluefin_more), contentDescription = "More")
                         }
                     }
                 }
@@ -133,7 +143,7 @@ internal fun destinationIcon(name: String): Int = when (name) {
                             val active = name == selected || (name == "More" && selected !in compactDestinations)
                             val fg = if (active) colors.onPrimary else colors.onSurface
                             Column(Modifier.weight(1f).clip(CircleShape)
-                                .background(if (active) colors.primary else androidx.compose.ui.graphics.Color.Transparent)
+                                .periwinkleSelection(active)
                                 .semantics { this.selected = active }
                                 .clickable(role = Role.Tab) { if (name == "More") more = true else onSection(name) }
                                 .heightIn(min = 52.dp).padding(vertical = 4.dp),
@@ -144,21 +154,118 @@ internal fun destinationIcon(name: String): Int = when (name) {
                             }
                         }
                     }
-                    if (more) AlertDialog(onDismissRequest = { more = false }, title = { Text("More") },
-                        text = { Column {
-                            listOf("Sports", "Live TV", "Collections", "Search", "Libraries & sources", "Bluefin Connect", "Settings").forEach { name ->
+                }
+            }
+        }
+    }
+    if (editing) {
+        NavigationEditor(order, television, { editing = false }) {
+            order = it
+            prefs.edit().putString("bluefin.tabOrder", it.joinToString("|")).apply()
+            editing = false
+        }
+    } else if (more) {
+        val options = listOf("Edit navigation", "Settings") + order.drop(4) +
+            listOf("Search", "Libraries & sources", "Collections", "Queue", "Downloads", "Bluefin Connect")
+        Dialog(onDismissRequest = { more = false }) {
+            Surface(shape = MaterialTheme.shapes.extraLarge) {
+                Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState())) {
+                    Text("More", style = MaterialTheme.typography.headlineSmall)
+                    options.chunked(2).forEach { pair ->
+                        Row(Modifier.fillMaxWidth()) {
+                            pair.forEach { name ->
                                 TextButton(onClick = {
-                                    more = false
-                                    when (name) {
-                                        "Sports", "Live TV" -> onSection(name)
-                                        "Bluefin Connect" -> onConnect()
-                                        else -> onUtility(name)
+                                    if (name == "Edit navigation") editing = true
+                                    else {
+                                        more = false
+                                        when (name) {
+                                            in destinations -> onSection(name)
+                                            "Bluefin Connect" -> onConnect()
+                                            else -> onUtility(name)
+                                        }
                                     }
-                                }, modifier = Modifier.fillMaxWidth()) {
-                                    Text(name, color = colors.onSurface, modifier = Modifier.fillMaxWidth())
+                                }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                                    Text(name, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.fillMaxWidth())
                                 }
                             }
-                        } }, confirmButton = { TextButton(onClick = { more = false }) { Text("Done") } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun NavigationEditor(order: List<String>, television: Boolean,
+    cancel: () -> Unit, save: (List<String>) -> Unit) {
+    var draft by remember { mutableStateOf(order) }
+    var moving by remember { mutableStateOf<String?>(null) }
+    var before by remember { mutableStateOf(order) }
+    val step = with(LocalDensity.current) { 58.dp.toPx() }
+    val scroll = rememberScrollState()
+    fun move(name: String, delta: Int) {
+        draft = moveDestination(draft, name, draft.indexOf(name) + delta)
+    }
+    Dialog(onDismissRequest = {
+        if (moving != null) { draft = before; moving = null } else cancel()
+    }) {
+        Surface(shape = MaterialTheme.shapes.extraLarge) {
+            Column(Modifier.padding(18.dp)) {
+                Text("Edit navigation", style = MaterialTheme.typography.titleLarge)
+                Text(if (television) "Select a section, move with ↑ or ↓ and select again to drop."
+                    else "Hold and drag to reorder. The first four are pinned.")
+                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
+                    draft.forEachIndexed { index, name ->
+                        key(name) {
+                            val picked = moving == name
+                            Row(Modifier.height(58.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = {
+                                    if (moving == null) { before = draft; moving = name } else moving = null
+                                }, modifier = Modifier.weight(1f).fillMaxHeight().onPreviewKeyEvent { event ->
+                                    if (!picked || event.key !in listOf(Key.DirectionUp, Key.DirectionDown)) false
+                                    else {
+                                        if (event.type == KeyEventType.KeyDown) move(name, if (event.key == Key.DirectionUp) -1 else 1)
+                                        true
+                                    }
+                                }.pointerInput(name, step) {
+                                    var distance = 0f
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = { before = draft; moving = name; distance = 0f },
+                                        onDragCancel = { moving = null; draft = before },
+                                        onDragEnd = { moving = null },
+                                        onDrag = { change, amount ->
+                                            change.consume()
+                                            distance += amount.y
+                                            val offset = (distance / step).toInt()
+                                            if (offset != 0) {
+                                                move(name, offset)
+                                                distance -= step * offset
+                                            }
+                                        }
+                                    )
+                                }, colors = ButtonDefaults.textButtonColors(
+                                    containerColor = if (picked) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent,
+                                    contentColor = if (picked) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface)) {
+                                    Text((index + 1).toString() + "  " + name, modifier = Modifier.weight(1f))
+                                    if (television) Text(if (index < 4) "Pinned" else "More")
+                                }
+                                if (!television) for (delta in listOf(-1, 1)) {
+                                    val label = "Move $name " + if (delta == -1) "up" else "down"
+                                    IconButton(onClick = { move(name, delta) }, enabled = (index + delta) in draft.indices,
+                                        modifier = Modifier.semantics { contentDescription = label }) {
+                                        Text(if (delta == -1) "↑" else "↓")
+                                    }
+                                }
+                            }
+                            LaunchedEffect(picked, index) {
+                                if (picked) scroll.scrollTo(((index - 2) * step).toInt().coerceAtLeast(0))
+                            }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = cancel) { Text("Cancel") }
+                    Button(enabled = moving == null, onClick = { save(draft) }) { Text("Done") }
                 }
             }
         }

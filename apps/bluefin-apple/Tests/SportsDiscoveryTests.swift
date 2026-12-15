@@ -7,6 +7,25 @@ import XCTest
 #endif
 
 final class SportsDiscoveryTests: XCTestCase {
+    func testSportsBarAllowsEveryCompetitionAndRestoresOrder() throws {
+        let college = ScoreCompetition("football", "college-football", "College football")
+        let tennis = ScoreCompetition("tennis", "wta", "WTA")
+        let malformed = ScoreCompetition("football", "../nfl", "Wrong")
+        let encoded = try JSONEncoder().encode([college, tennis, malformed, college] + ScoreCompetition.initial)
+        let order = ScoreCompetition.order(encoded)
+        XCTAssertEqual(order, [college, tennis] + ScoreCompetition.initial)
+        XCTAssertEqual(ScoreCompetition.visible(order, count: 2, active: tennis), [college, tennis])
+        XCTAssertEqual(ScoreCompetition.visible(order, count: 2, active: ScoreCompetition(.mls)), [college, ScoreCompetition(.mls)])
+        XCTAssertEqual(ScoreCompetition.order(Data("[]".utf8)), ScoreCompetition.initial)
+        XCTAssertEqual(ScoreCompetition.order(Data("x".utf8)), ScoreCompetition.initial)
+        XCTAssertNil(college.legacy)
+        XCTAssertEqual(ScoreCompetition.initial.compactMap(\.legacy), SportsScoreLeague.allCases)
+        for entry in ScoreCompetition.suggestions {
+            let request = SportsDiscoveryRequest(operation: .competition, competitionId: entry.id, date: "2026-12-15")
+            XCTAssertEqual(try request.fields()["competitionId"] as? String, entry.id)
+        }
+    }
+
     private var request: SportsDiscoveryRequest {
         SportsDiscoveryRequest(operation: .contest, competitionId: "espn:golf:pga", date: "2026-11-29", eventId: "9", contestId: "9")
     }

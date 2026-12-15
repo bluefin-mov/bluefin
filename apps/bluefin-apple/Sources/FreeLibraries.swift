@@ -77,10 +77,42 @@ struct FreeLibraryItem: Codable, Sendable, Identifiable {
         return .init(Id: "free-library:" + key, Name: title, Type: type, Overview: description,
                      RunTimeTicks: ticks, Artists: creator.isEmpty ? nil : [creator])
     }
+    // Provider previews are display-only. A book's text license never
+    // becomes a grant to export the publisher's cover.
+    var publisherPreview: URL? {
+        if sourceId == "gutenberg", id.hasPrefix("ebook-") {
+            let number = String(id.dropFirst(6))
+            guard !number.isEmpty, number.count <= 12, number.utf8.allSatisfy({ (48...57).contains($0) }),
+                  sourceUrl == "https://www.gutenberg.org/ebooks/" + number else { return nil }
+            return URL(string: "https://www.gutenberg.org/cache/epub/\(number)/pg\(number).cover.medium.jpg")
+        }
+        if sourceId == "internet-archive", id.hasPrefix("archive-") {
+            let slug = String(id.dropFirst(8).prefix(while: { $0 != ":" }))
+            guard !slug.contains(".."), slug != ".", (1...100).contains(slug.utf8.count),
+                  slug.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+                      (48...57).contains($0) || [45,46,95].contains($0) }),
+                  sourceUrl == "https://archive.org/details/" + slug else { return nil }
+            return URL(string: "https://archive.org/services/img/" + slug)
+        }
+        return nil
+    }
     var artworkURL: URL? {
+        if artwork == nil { return publisherPreview }
         guard let artwork, !artwork.licenseName.isEmpty, !artwork.attribution.isEmpty,
               Self.webURL(artwork.licenseUrl) != nil, Self.webURL(artwork.sourceUrl) != nil else { return nil }
-        return Self.webURL(artwork.url)
+        guard let url = Self.webURL(artwork.url) else { return nil }
+        // Archive downloads redirect to a changing storage host. Their cover
+        // endpoint serves the same edition directly without following a redirect.
+        if sourceId == "librivox", ["archive.org", "www.archive.org"].contains(url.host ?? ""),
+           url.pathComponents.count >= 4, url.pathComponents[1] == "download" {
+            let slug = url.pathComponents[2]
+            if !slug.contains(".."), slug != ".", (1...128).contains(slug.utf8.count),
+               slug.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+                    (48...57).contains($0) || [45,46,95].contains($0) }) {
+                return URL(string: "https://archive.org/services/img/" + slug)
+            }
+        }
+        return url
     }
     static func webURL(_ value: String) -> URL? {
         guard value.utf8.count <= 4096, let url = URL(string: value), url.scheme == "https",
@@ -219,11 +251,12 @@ enum FreeLibraryPreferences {
         return sources
     }
     static func page(source: FreeLibrarySource, configuration: FreeLibraryConfiguration,
-                     cursor: String? = nil, query: String = "", parent: String? = nil) async throws -> FreeLibraryPage {
+                     cursor: String? = nil, query: String = "", parent: String? = nil, archiveShelf: String? = nil) async throws -> FreeLibraryPage {
         guard configuration.enabled(source), source.eligibility.eligible else {
             throw BluefinError.message("This free library is turned off or unavailable in the selected country.")
         }
         var fields = configuration.fields(for: source)
+        if let archiveShelf, source.id == "internet-archive", parent == nil { fields["archiveShelf"] = archiveShelf }
         if let cursor { fields["cursor"] = cursor }
         if !query.isEmpty { fields["query"] = query }
         let external = source.id.hasPrefix("custom-")

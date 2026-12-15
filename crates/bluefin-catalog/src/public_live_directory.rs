@@ -265,6 +265,29 @@ fn strings(value: &Value, key: &str, limit: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// Two US feeds currently ship without a station key. Bind only exact
+// provider records while listed. Never guess a schedule from a title.
+fn reviewed_feed(stream: &Value) -> Option<&'static str> {
+    if !stream["channel"].is_null() || !stream["feed"].is_null() {
+        return None;
+    }
+    let url = public_url(stream["url"].as_str()?).ok()?;
+    if url.path() != "/playlist.m3u8" || url.query().is_some() {
+        return None;
+    }
+    match (stream["title"].as_str()?, url.host_str()?) {
+        ("Sesame Street", "amg00722-amg00722c6-amgplt0022.playout.now3.amagi.tv") => {
+            Some("SesameStreet.us")
+        }
+        ("WBTV: MythBusters", "amg00136-wbd-amg00136c44-vizio-us-9172.playouts.now.amagi.tv") => {
+            Some("Mythbusters.us")
+        }
+        _ => None,
+    }
+}
+
+const FEATURED: &str = include_str!("public_live_featured.txt");
+
 /// Join the provider's channel metadata, stream list and mandatory removal list.
 /// Entries requiring credentials or a forged player context are never playable.
 pub fn from_upstream(channels: &Value, streams: &Value, blocklist: &Value) -> Result<Catalog> {
@@ -314,6 +337,10 @@ pub fn from_upstream_with_metadata(
             .insert(text(row, "channel", 256).ok_or("The upstream channel blocklist is invalid")?);
     }
     let mut metadata = BTreeMap::new();
+    let sesame = json!({"id":"SesameStreet.us","name":"Sesame Street","country":"US",
+        "is_nsfw":false,"categories":["kids"],"website":"https://www.sesamestreet.org/"});
+    let supplement = !blocked.contains("SesameStreet.us")
+        && !rows(channels)?.iter().any(|c| c["id"] == "SesameStreet.us");
     for row in rows(channels)? {
         let Some(id) = text(row, "id", 256) else {
             continue;
@@ -332,27 +359,54 @@ pub fn from_upstream_with_metadata(
             metadata.insert(id, row);
         }
     }
-    let mut selected: BTreeMap<String, (u32, DirectoryChannel)> = BTreeMap::new();
+    let mut selected: BTreeMap<String, ((u32, bool), DirectoryChannel)> = BTreeMap::new();
     for stream in rows(streams)? {
         if requires_header(stream, "referrer") || requires_header(stream, "user_agent") {
             continue;
         }
-        let Some(channel_id) = text(stream, "channel", 256) else {
+        let reviewed = reviewed_feed(stream);
+        let Some(channel_id) = text(stream, "channel", 256).or(reviewed) else {
             continue;
         };
-        let Some(row) = metadata.get(channel_id) else {
+        let Some(row) = metadata
+            .get(channel_id)
+            .copied()
+            .or_else(|| (supplement && reviewed == Some("SesameStreet.us")).then_some(&sesame))
+        else {
             continue;
         };
         let Some(stream_url) = text(stream, "url", 3072).and_then(public_stream) else {
             continue;
         };
         let feed = match stream.get("feed") {
+            _ if reviewed.is_some() => "US",
             None | Some(Value::Null) => "",
             Some(Value::String(s)) if s.len() <= 256 && !s.chars().any(char::is_control) => s,
             _ => continue,
         };
         let id = digest(PREFIX, &format!("{channel_id}\n{feed}"), 12);
-        let rank = quality(stream);
+        // Prefer the working US rendition when the provider lists multiple
+        // equal-resolution copies. The host never admits a missing stream.
+        let preferred = matches!(
+            (
+                channel_id,
+                feed,
+                url::Url::parse(&stream_url)
+                    .ok()
+                    .as_ref()
+                    .and_then(url::Url::host_str)
+            ),
+            (
+                "WorldPokerTour.us",
+                "US",
+                Some("pb-41uwb26l8gvwx.akamaized.net")
+            ) | (
+                "TheDesignNetwork.us",
+                "SD",
+                Some("amg00441-amg00441c1-rakuten-us-6050.playouts.now.amagi.tv")
+            )
+        );
+        let rank = (quality(stream), preferred);
         if selected
             .get(&id)
             .is_some_and(|(previous, _)| *previous >= rank)
@@ -405,7 +459,24 @@ pub fn from_upstream_with_metadata(
         }));
     }
     let mut channels: Vec<_> = selected.into_values().map(|(_, channel)| channel).collect();
-    channels.sort_by_cached_key(|channel| (channel.name.to_lowercase(), channel.id.clone()));
+    // Rank only surviving records. Closed, removed and blocked feeds cannot
+    // be reintroduced by their position in the default guide.
+    let priority: BTreeMap<_, _> = FEATURED
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .enumerate()
+        .map(|(rank, key)| (key, rank))
+        .collect();
+    channels.sort_by_cached_key(|channel| {
+        (
+            priority
+                .get(channel.guide_key.as_str())
+                .copied()
+                .unwrap_or(usize::MAX),
+            channel.name.to_lowercase(),
+            channel.id.clone(),
+        )
+    });
     let mut scope = String::new();
     for channel in &channels {
         scope.push_str(&channel.id);
@@ -541,6 +612,49 @@ mod tests {
         json!({"channel":id,"feed":null,"title":id,"url":format!("https://media.example.org/{id}/master.m3u8"),
             "quality":"720p","referrer":null,"user_agent":null,"labels":[]})
     }
+    #[test]
+    fn featured_channels_still_require_current_eligible_feeds() {
+        let keys: Vec<_> = FEATURED.lines().filter(|s| !s.starts_with('#')).collect();
+        assert!(
+            keys.iter()
+                .all(|key| key.contains('@') && !key.contains('/'))
+        );
+        assert_eq!(keys.len(), keys.iter().collect::<BTreeSet<_>>().len());
+        let mut news = stream("NBCNewsNOW.us");
+        news["feed"] = json!("SD");
+        let channels = json!([metadata("A.us"), metadata("NBCNewsNOW.us")]);
+        let streams = json!([stream("A.us"), news]);
+        let request = Request::parse(&request()).unwrap();
+        let results = |block: Value| {
+            from_upstream(&channels, &streams, &block)
+                .unwrap()
+                .respond(&request)
+                .unwrap()
+        };
+        let first = results(json!([]));
+        assert_eq!(first["items"][0]["name"], "NBCNewsNOW.us");
+        assert_eq!(first["items"][1]["name"], "A.us");
+        let removed = results(json!([{"channel":"NBCNewsNOW.us"}]));
+        assert_eq!(removed["total"], 1);
+        assert_eq!(removed["items"][0]["name"], "A.us");
+    }
+
+    #[test]
+    fn anonymous_us_feeds_require_a_current_exact_listing() {
+        let mut entry = json!({"channel":null,"feed":null,"title":"Sesame Street",
+            "url":"https://amg00722-amg00722c6-amgplt0022.playout.now3.amagi.tv/playlist.m3u8"});
+        let rows = |v: &Value, block: Value| {
+            from_upstream(&json!([]), &json!([v]), &block)
+                .unwrap()
+                .channels
+                .len()
+        };
+        assert_eq!(rows(&entry, json!([])), 1);
+        assert_eq!(rows(&entry, json!([{"channel":"SesameStreet.us"}])), 0);
+        entry["url"] = json!("https://other.example.org/playlist.m3u8");
+        assert_eq!(rows(&entry, json!([])), 0);
+    }
+
     #[test]
     fn switches_and_account_rejection_precede_all_upstream_work() {
         for field in ["enabled", "freeTVEnabled"] {

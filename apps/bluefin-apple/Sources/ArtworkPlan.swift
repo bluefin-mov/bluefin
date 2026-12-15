@@ -29,8 +29,15 @@ enum ArtworkPlan {
                 return MediaItem.matchesID(parent, series)
             }
             if backdrop {
-                // Thumb is the series' landscape title card. Backdrop and poster
-                // remain fallbacks for libraries without a title card.
+                // The playback item owns its still. Keep series artwork for portrait cards.
+                if item.Type == "Episode" {
+                    // Older libraries can advertise only inherited art. Avoid a
+                    // speculative download when the server already supplied it.
+                    let probeStill = item.SeriesId != nil || item.ParentBackdropImageTags?.first == nil
+                    append(item.Id, "Primary", item.ImageTags?["Primary"], allowUntagged: probeStill)
+                    append(item.Id, "Thumb", item.ImageTags?["Thumb"])
+                    append(item.Id, "Backdrop/0", item.BackdropImageTags?.first)
+                }
                 if belongsToSeries(item.ParentThumbItemId) {
                     append(item.ParentThumbItemId, "Thumb", item.ParentThumbImageTag)
                 }
@@ -44,14 +51,17 @@ enum ArtworkPlan {
             if belongsToSeries(item.ParentPrimaryImageItemId) {
                 append(item.ParentPrimaryImageItemId, "Primary", item.ParentPrimaryImageTag)
             }
-            // An episode still is not series art. Missing series identity/art
-            // keeps the neutral TV placeholder instead of showing the wrong image.
             return result
         }
-        if item.Type == "Movie" {
+        if ["Movie", "Program", "TvChannel", "Series", "Video", "BoxSet", "Studio", "Trailer"].contains(item.Type ?? "") {
             if backdrop {
-                append(item.Id, "Thumb", item.ImageTags?["Thumb"], allowUntagged: true)
-                append(item.Id, "Backdrop/0", item.BackdropImageTags?.first, allowUntagged: true)
+                append(item.Id, "Backdrop/0", item.BackdropImageTags?.first)
+                append(item.Id, "Thumb", item.ImageTags?["Thumb"])
+                if item.Type == "Program" || item.Type == "TvChannel" {
+                    append(item.Id, "Primary", item.ImageTags?["Primary"], allowUntagged: true)
+                }
+                append(item.Id, "Backdrop/0", nil, allowUntagged: true)
+                append(item.Id, "Thumb", nil, allowUntagged: true)
             }
             append(item.Id, "Primary", item.ImageTags?["Primary"], allowUntagged: true)
             return result

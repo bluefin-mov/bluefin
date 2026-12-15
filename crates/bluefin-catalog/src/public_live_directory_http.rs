@@ -12,6 +12,12 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
+// Some Android trust providers reject the Pages certificate when its chain
+// has no OCSP endpoint. Fetch the same published branch over verified HTTPS.
+// Use one host for all files, including the mandatory removal list.
+#[cfg(target_os = "android")]
+const BASE: &str = "https://cdn.jsdelivr.net/gh/iptv-org/api@gh-pages/";
+#[cfg(not(target_os = "android"))]
 const BASE: &str = "https://iptv-org.github.io/api/";
 const MAX_BODY: usize = 12 * 1024 * 1024;
 const MAX_BLOCKLIST: usize = 1024 * 1024;
@@ -83,7 +89,7 @@ pub(crate) async fn acquire() -> Result<Arc<Catalog>> {
         .user_agent("BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)")
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(20))
-        .resolve_to_addrs("iptv-org.github.io", &addresses)
+        .resolve_to_addrs(url.host_str().ok_or("Missing directory host")?, &addresses)
         .pool_max_idle_per_host(0)
         .build()
         .map_err(|_| "Public channel transport is unavailable")?;
@@ -132,7 +138,15 @@ async fn fetch(
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|_| "The public channel directory could not be reached")?;
+        .map_err(|error| {
+            if error.is_timeout() {
+                "The public channel directory timed out. Check the network and try again."
+            } else if error.is_connect() {
+                "Couldn’t connect to the public channel directory. Check the network and device clock."
+            } else {
+                "The public channel directory could not be reached"
+            }
+        })?;
     if matches!(
         response.status(),
         reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE

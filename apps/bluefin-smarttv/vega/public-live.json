@@ -18,5 +18,45 @@
     "licenseUrl": "https://audiovisual.ec.europa.eu/en/conditions-of-use",
     "credit": "Source: European Union audiovisual service. CC BY 4.0 unless the broadcaster marks an exception. Presented unchanged; no endorsement implied.",
     "artworkUrl": "https://i.imgur.com/7V012zQ.png"
+  },
+  {
+    "id": "public-live-rp-aac",
+    "name": "Radio Paradise Main Mix",
+    "description": "Live radio · Main Mix from Radio Paradise.",
+    "streamUrl": "https://stream.radioparadise.com/aac-320",
+    "sourceUrl": "https://radioparadise.com/",
+    "licenseUrl": "https://radioparadise.com/listen/stream-links",
+    "credit": "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+    "artworkUrl": "https://radioparadise.com/apple-touch-icon.png"
+  },
+  {
+    "id": "public-live-rp-mellow",
+    "name": "Radio Paradise Mellow Mix",
+    "description": "Live radio · Mellow Mix from Radio Paradise.",
+    "streamUrl": "https://stream.radioparadise.com/mellow-320",
+    "sourceUrl": "https://radioparadise.com/",
+    "licenseUrl": "https://radioparadise.com/listen/stream-links",
+    "credit": "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+    "artworkUrl": "https://radioparadise.com/apple-touch-icon.png"
+  },
+  {
+    "id": "public-live-rp-rock",
+    "name": "Radio Paradise Rock Mix",
+    "description": "Live radio · Rock Mix from Radio Paradise.",
+    "streamUrl": "https://stream.radioparadise.com/rock-320",
+    "sourceUrl": "https://radioparadise.com/",
+    "licenseUrl": "https://radioparadise.com/listen/stream-links",
+    "credit": "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+    "artworkUrl": "https://radioparadise.com/apple-touch-icon.png"
+  },
+  {
+    "id": "public-live-rp-global",
+    "name": "Radio Paradise Global Mix",
+    "description": "Live radio · Global Mix from Radio Paradise.",
+    "streamUrl": "https://stream.radioparadise.com/global-320",
+    "sourceUrl": "https://radioparadise.com/",
+    "licenseUrl": "https://radioparadise.com/listen/stream-links",
+    "credit": "Radio Paradise · Listener-supported radio. Music rights remain with their respective owners.",
+    "artworkUrl": "https://radioparadise.com/apple-touch-icon.png"
   }
 ]

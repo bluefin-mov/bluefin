@@ -67,7 +67,7 @@ private class DiscoveryNames {
 }
 
 @Composable internal fun PublicSportsDiscoveryScreen(model: LibraryModel, television: Boolean,
-    connect: () -> Unit, selectLibraryChannel: (LibraryItem) -> Unit, done: () -> Unit) {
+    connect: () -> Unit, selectLibraryChannel: (LibraryItem) -> Unit, initial: SportsShortcut? = null, done: () -> Unit) {
     var owner by remember(model.core) { mutableStateOf(model.core.account) }
     LaunchedEffect(model.core) {
         while (true) { if (model.core.account != owner) owner = model.core.account; delay(250) }
@@ -76,7 +76,11 @@ private class DiscoveryNames {
     val following = rememberSportsDiscoveryFollowing()
     val followingNames = PublicSportsDiscoveryFollowing.names(context, following)
     var showFollowing by remember(owner) { mutableStateOf(false) }
-    val routes = remember(model.core, owner) { mutableStateListOf(DiscoveryRoute("Explore sports", PublicSportsDiscoveryRequest(), owner)) }
+    val routes = remember(model.core, owner, initial) {
+        val first = if (initial == null) PublicSportsDiscoveryRequest() else PublicSportsDiscoveryRequest(
+            "publicSportsCompetition", competitionId = initial.id, date = LocalDate.now().toString())
+        mutableStateListOf(DiscoveryRoute(initial?.title ?: "Explore sports", first, owner))
+    }
     val names = remember(model.core, owner) { DiscoveryNames() }
     val route = routes.last()
     fun back() {
@@ -197,7 +201,7 @@ private class DiscoveryNames {
             if (retry) load.retry(::valid, fetch) else load.load(point, reset, ::valid, fetch)
             if (!valid()) return@launch
             if (restoringFirstPage && load.problem == null) list.scrollToItem(0)
-            if (load.wantsDetails && valid()) load.loadDetails(::valid) { selection, cursor, selected ->
+            if ((load.wantsDetails || load.response?.contest?.capabilities?.summary == true) && valid()) load.loadDetails(::valid) { selection, cursor, selected ->
                 core.publicSportsDiscovery(selection, cursor, selected)
             }
         }.also { work = it }
@@ -276,6 +280,15 @@ private class DiscoveryNames {
                     if (request.sport == null) "Choose a sport, then a competition."
                     else "Competitions are reported by ESPN. Historical entries may have no current schedule.")
                 if (request.operation == "publicSportsCompetition") {
+                    val context = LocalContext.current
+                    val competition = requireNotNull(request.competitionId)
+                    var shortcuts by remember(competition) { mutableStateOf(SportsShortcuts.read(context)) }
+                    val pinned = shortcuts.find { it.id == competition }
+                    if (pinned?.league == null) TextButton(onClick = {
+                        shortcuts = if (pinned != null) shortcuts - pinned else
+                            listOf(SportsShortcut(competition, response?.competition?.name ?: route.title)) + shortcuts
+                        SportsShortcuts.save(context, shortcuts)
+                    }) { Text(if (pinned == null) "Pin to scores" else "Remove from scores") }
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { setDate(LocalDate.parse(request.date).minusDays(1).toString()) },
                             enabled = request.date!! > "1900-01-01") { Text("Previous day") }

@@ -4,14 +4,19 @@ struct SportsDiscoveryView: View {
     @ObservedObject var sports: SportsStore
     @EnvironmentObject private var library: LibraryStore
     @State private var steps: [Step] = []
+
+    init(sports: SportsStore, competition: ScoreCompetition, date: String) {
+        self.sports = sports
+        _day = State(initialValue: date)
+        _steps = State(initialValue: [Step(title: competition.title, request:
+            SportsDiscoveryRequest(operation: .competition, competitionId: competition.id, date: date))])
+    }
     @State private var day = SportsScoreDate.key(Date())
-    @State private var dateDraft = SportsScoreDate.key(Date())
-    @State private var dateFailure: String?
     @StateObject private var following = SportsDiscoveryFollowingStore()
     @State private var showingFollowing = false
     @State private var followingLoadContext: UUID?
     @AppStorage(SportsPreferences.deviceFollowingKey) private var deviceFollowing = Data()
-    private struct Step { let title: String; var request: SportsDiscoveryRequest }
+    private struct Step { let title: String; var request: SportsDiscoveryRequest; var skipIfSingle = false }
     private var request: SportsDiscoveryRequest { steps.last?.request ?? SportsDiscoveryRequest() }
     var body: some View {
         VStack(spacing: 0) {
@@ -19,7 +24,7 @@ struct SportsDiscoveryView: View {
                 Spacer()
                 Button { showingFollowing = true } label: {
                     Label("Following" + (following.targets.isEmpty ? "" : " (\(following.targets.count))"), systemImage: "star")
-                }.buttonStyle(.bordered).accessibilityIdentifier("sportsDiscoveryFollowing")
+                }.bluefinActionStyle().accessibilityIdentifier("sportsDiscoveryFollowing")
             }.padding(.horizontal, 20).padding(.top, 8)
             if let failure = following.failure {
                 VStack(alignment: .leading, spacing: 6) {
@@ -28,21 +33,18 @@ struct SportsDiscoveryView: View {
                         .disabled(following.saving || sports.loading || sports.saving)
                 }.padding(.horizontal, 20).padding(.vertical, 8)
             }
-            if !steps.isEmpty {
+            if steps.count > 1 {
                 HStack {
                     Button { steps.removeLast() } label: { Label("Back", systemImage: "chevron.left") }
                     Spacer()
                     Text(steps.last?.title ?? "Explore sports").font(.headline).lineLimit(2)
                 }.padding(.horizontal, 20).padding(.vertical, 12)
             }
-            if request.operation == .competition {
-                dateControls.padding(.horizontal, 20).padding(.bottom, 12)
-            }
             SportsDiscoveryPage(request: request, sports: sports, following: following, selectRecord: select,
                 selectEvent: select, selectContest: select)
                 .id(request.key + "|" + String(describing: library.accountContext))
         }
-        .background(BluefinBackground()).navigationTitle("Explore sports")
+        .background(BluefinBackground())
         .modifier(MusicNavigationTitle(large: false))
         .sheet(isPresented: $showingFollowing) {
             NavigationView {
@@ -53,7 +55,7 @@ struct SportsDiscoveryView: View {
         }
         .task(id: library.accountContext) { await reloadFollowing() }
         .onChange(of: library.accountContext) { _ in
-            steps = []; showingFollowing = false
+            steps = Array(steps.prefix(1)); showingFollowing = false
             if !following.isBound(sports: sports, session: library.session, context: library.accountContext) {
                 followingLoadContext = nil; following.invalidate()
             }
@@ -84,50 +86,9 @@ struct SportsDiscoveryView: View {
     }
     private func openFollowing(_ choice: SportsDiscoveryFollowChoice, date: String) {
         guard let request = try? SportsDiscoveryFollowing.request(for: choice.target, date: date) else { return }
-        day = date; dateDraft = date; dateFailure = nil
-        steps = [Step(title: choice.competitionName, request: request)]
+        day = date
+        steps = Array(steps.prefix(1)) + [Step(title: choice.competitionName, request: request)]
         showingFollowing = false
-    }
-    private var dateControls: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Button("Previous day") { moveDay(-1) }
-                Spacer()
-                Button("Today") { setDay(SportsScoreDate.key(Date())) }
-                Spacer()
-                Button("Next day") { moveDay(1) }
-            }.font(.callout)
-            HStack {
-                TextField("YYYY-MM-DD", text: $dateDraft)
-                    #if !os(tvOS)
-                    .textFieldStyle(.roundedBorder)
-                    #endif
-                    .accessibilityLabel("Sports date in year month day format")
-                Button("Go") {
-                    if SportsDiscoveryValidation.date(dateDraft) { setDay(dateDraft) }
-                    else { dateFailure = "Enter a valid date from 1900 through 2200." }
-                }
-            }
-            if let dateFailure { Text(dateFailure).font(.caption).foregroundStyle(.secondary) }
-        }
-    }
-    private func setDay(_ value: String) {
-        guard SportsDiscoveryValidation.date(value) else { return }
-        day = value; dateDraft = value; dateFailure = nil
-        if let index = steps.lastIndex(where: { $0.request.operation == .competition }) {
-            steps[index].request.date = value
-            steps = Array(steps.prefix(index + 1))
-        }
-    }
-    private func moveDay(_ delta: Int) {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "yyyy-MM-dd"
-        if let value = formatter.date(from: day),
-           let next = formatter.calendar.date(byAdding: .day, value: delta, to: value) {
-            setDay(formatter.string(from: next))
-        }
     }
     private func select(_ record: SportsDiscoveryRecord) {
         let next = request.sport == nil && request.operation == .directory
@@ -138,10 +99,11 @@ struct SportsDiscoveryView: View {
     private func select(_ event: SportsDiscoveryEvent) {
         guard let competition = request.competitionId, let date = request.date else { return }
         steps.append(Step(title: event.name, request: SportsDiscoveryRequest(operation: .event,
-            competitionId: competition, date: date, eventId: event.id)))
+            competitionId: competition, date: date, eventId: event.id), skipIfSingle: event.contestCount == 1))
     }
     private func select(_ contest: SportsDiscoveryContest) {
         guard let competition = request.competitionId, let date = request.date, let event = request.eventId else { return }
+        if request.operation == .event && steps.last?.skipIfSingle == true { steps.removeLast() }
         steps.append(Step(title: contest.name ?? "Contest", request: SportsDiscoveryRequest(operation: .contest,
             competitionId: competition, date: date, eventId: event, contestId: contest.id, participantIds: contest.selectionIds)))
     }
@@ -168,15 +130,13 @@ private struct SportsDiscoveryPage: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
-                if let name = displayed?.competition?.name { Text(name).font(.title2.bold()) }
+
                 HStack {
-                    Text(request.operation == .directory && request.sport == nil
-                        ? "Choose a sport" : request.operation == .directory ? "Choose a competition" : "Reported events and results")
-                        .font(.headline)
+                    Text(displayed?.competition?.name ?? "Scores & play-by-play").font(.headline)
                     Spacer()
                     Button("Refresh") { run { current in
                         await feed.refresh(request, current: current)
-                        if feed.wantsDetails { await feed.loadDetails(current: current) }
+                        await feed.loadDetails(current: current)
                     } }
                         .disabled(feed.loading)
                 }
@@ -208,16 +168,17 @@ private struct SportsDiscoveryPage: View {
                     if response.events != nil {
                         ForEach(feed.events) { event in
                             Button { selectEvent(event) } label: { eventRow(event) }
-                                .buttonStyle(.plain).accessibilityIdentifier("sportsDiscoveryEvent-" + event.id)
+                                .bluefinMediaCardStyle().accessibilityIdentifier("sportsDiscoveryEvent-" + event.id)
                             Divider()
                         }
                     }
                     if let event = response.event {
-                        eventRow(event)
+                        if response.contest == nil { eventRow(event) }
+                        else { Text(event.name).font(.title3.bold()) }
                         if response.contests != nil {
                             ForEach(feed.contests) { contest in
                                 Button { selectContest(contest) } label: { contestSummary(contest) }
-                                    .buttonStyle(.plain).accessibilityIdentifier("sportsDiscoveryContest-" + contest.id)
+                                    .bluefinMediaCardStyle().accessibilityIdentifier("sportsDiscoveryContest-" + contest.id)
                                 Divider()
                             }
                         }
@@ -248,10 +209,11 @@ private struct SportsDiscoveryPage: View {
                     Text("The directory can include historical competitions. A listed competition does not guarantee a current schedule or live data.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                NavigationLink(destination: SportsGuideDashboard(sports: sports)) {
-                    Label("Sports on your live TV", systemImage: "tv")
-                }.buttonStyle(.bordered)
-            }.padding(20).frame(maxWidth: 960).frame(maxWidth: .infinity)
+            }.padding(20)
+            #if !os(tvOS)
+            .frame(maxWidth: 960)
+            #endif
+            .frame(maxWidth: .infinity)
         }
         .onAppear { visible = true }
         .onDisappear { visible = false; feed.invalidate() }
@@ -261,19 +223,24 @@ private struct SportsDiscoveryPage: View {
             let context = library.accountContext
             let current = { active && library.accountContext == context }
             await feed.activate(request, current: current)
-            if feed.wantsDetails { await feed.loadDetails(current: current) }
+            if current(), !Task.isCancelled, request.operation == .event,
+               feed.response?.event?.contestCount == 1, feed.contests.count == 1, let single = feed.contests.first {
+                selectContest(single)
+                return
+            }
+            await feed.loadDetails(current: current)
             while request.polls, !Task.isCancelled, current() {
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
                 guard current() else { return }
                 await feed.activate(request, current: current)
-                if feed.wantsDetails { await feed.loadDetails(current: current) }
+                await feed.loadDetails(current: current)
             }
         }
         .bluefinRefresh {
             let context = library.accountContext
             let current = { active && library.accountContext == context }
             await feed.refresh(request, current: current)
-            if feed.wantsDetails { await feed.loadDetails(current: current) }
+            await feed.loadDetails(current: current)
         }
     }
     private func run(_ action: @escaping (() -> Bool) async -> Void) {
@@ -338,11 +305,16 @@ private struct SportsDiscoveryPage: View {
     @ViewBuilder private func contestDetail(_ contest: SportsDiscoveryContest, response: SportsDiscoveryResponse) -> some View {
         status(contest.status)
         if let round = contest.round { Text(round).font(.headline) }
-        SportsDiscoveryLiveState(contest: contest)
+        if contest.participants.count <= 2 {
+            ForEach(contest.participants) { person in participantLine(person) }
+        }
+        SportsDiscoveryLiveState(contest: contest, sport: response.competition?.sport ?? "")
         ForEach(feed.details == nil ? feed.participants : contest.participants) { person in
             VStack(alignment: .leading, spacing: 10) {
-                participantLine(person)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: person.score)
+                if contest.participants.count > 2 {
+                    participantLine(person)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: person.score)
+                } else { Text(person.name).font(.headline) }
                 if let competitionId = request.competitionId {
                     ForEach(SportsDiscoveryFollowing.choices(competitionId: competitionId,
                         competitionName: response.competition?.name ?? competitionId, participant: person)) { choice in
@@ -360,10 +332,12 @@ private struct SportsDiscoveryPage: View {
                 }
             }.padding(16).background(BluefinStyle.secondaryBackground, in: RoundedRectangle(cornerRadius: 18))
         }
-        if contest.detailCapabilities.summary {
+        if feed.loadingDetails && feed.details == nil {
+            ProgressView("Loading play-by-play")
+        } else if contest.detailCapabilities.summary && feed.details == nil && feed.detailFailure == nil {
             Button(feed.loadingDetails ? "Loading details" : feed.details == nil ? "Load statistics and play-by-play" : "Refresh statistics and play-by-play") {
                 run { current in await feed.loadDetails(current: current) }
-            }.buttonStyle(.bordered).disabled(feed.loadingDetails)
+            }.bluefinActionStyle().disabled(feed.loadingDetails)
         } else if contest.detailCapabilities.plays == "unsupported" {
             Text("Play-by-play is not available for this format. Reported participant scores, rounds and metrics are shown above.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -371,6 +345,19 @@ private struct SportsDiscoveryPage: View {
         if let problem = feed.detailFailure {
             Text(problem).font(.callout).foregroundStyle(.secondary)
             Button("Retry detailed feed") { run { current in await feed.loadDetails(current: current) } }.disabled(feed.loadingDetails)
+        }
+        if !contest.plays.isEmpty {
+            Text("Play-by-play").font(.title3.bold())
+            ForEach(contest.plays.reversed()) { play in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        if let period = play.period { Text("Period \(period)") }
+                        if let clock = play.clock { Text(clock).monospacedDigit() }
+                        if play.scoring { Text("Scoring play").bold() }
+                    }.font(.caption).foregroundStyle(.secondary)
+                    Text(play.text).font(.callout)
+                }.padding(.vertical, 5)
+            }
         }
         if !contest.stats.isEmpty {
             Text("Statistics").font(.title3.bold())
@@ -403,19 +390,7 @@ private struct SportsDiscoveryPage: View {
                 }.padding(.vertical, 5)
             }
         }
-        if !contest.plays.isEmpty {
-            Text("Play-by-play").font(.title3.bold())
-            ForEach(contest.plays.reversed()) { play in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        if let period = play.period { Text("Period \(period)") }
-                        if let clock = play.clock { Text(clock).monospacedDigit() }
-                        if play.scoring { Text("Scoring play").bold() }
-                    }.font(.caption).foregroundStyle(.secondary)
-                    Text(play.text).font(.callout)
-                }.padding(.vertical, 5)
-            }
-        }
+
     }
     private func coverageView(_ value: SportsDiscoveryCoverage, event: SportsDiscoveryEvent) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -487,6 +462,7 @@ private struct SportsDiscoveryScoreSegment: View {
 
 private struct SportsDiscoveryLiveState: View {
     let contest: SportsDiscoveryContest
+    let sport: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var possession: String? {
         let id = contest.reportedState?.possessionTeamId ?? contest.state.possessionParticipantId
@@ -497,12 +473,14 @@ private struct SportsDiscoveryLiveState: View {
             if contest.status.state == "in" {
                 if let possession { Label(possession + " in possession", systemImage: "circle.inset.filled").font(.headline) }
                 if let down = contest.football?.downAndDistance ?? contest.state.downAndDistance { Text(down) }
-                if let yards = contest.football?.yardsToEndzone ?? contest.state.yardsToEndzone {
-                    Text("\(yards) yards to the end zone").font(.callout)
-                    ProgressView(value: Double(100 - yards), total: 100)
-                        .accessibilityLabel("Reported distance to the end zone")
-                        .accessibilityValue("\(yards) yards")
-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: yards)
+                if sport == "football", let yards = contest.football?.yardsToEndzone ?? contest.state.yardsToEndzone,
+                   (0...100).contains(yards) {
+                    let team = contest.football?.possessionTeamId ?? contest.state.possessionParticipantId
+                    let home = contest.participants.first(where: { $0.id == team })?.side == "home"
+                    let x = CGFloat(home ? yards : 100 - yards) / 100
+                    SportsSurface(sport: sport, point: CGPoint(x: x, y: 0.5), caption: "\(yards) yards to the end zone")
+                } else if let play = contest.plays.last(where: { $0.surfacePoint != nil }), let point = play.surfacePoint {
+                    SportsSurface(sport: sport, point: point, caption: SportsSurface.caption(sport, play))
                 }
                 let baseball = contest.reportedState?.baseball
                 if let balls = baseball?.balls ?? contest.state.balls { Text("Balls: \(balls)") }
@@ -519,8 +497,9 @@ private struct SportsDiscoveryLiveState: View {
         let second = baseball?.onSecond ?? contest.state.onSecond
         let third = baseball?.onThird ?? contest.state.onThird
         if first != nil || second != nil || third != nil {
-            HStack(spacing: 16) {
-                base("First base", first); base("Second base", second); base("Third base", third)
+            VStack(spacing: 2) {
+                base("Second base", second)
+                HStack(spacing: 40) { base("Third base", third); base("First base", first) }
             }
         }
     }

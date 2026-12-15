@@ -78,6 +78,7 @@ private struct ServerActionView: View {
                     }
                     if let receipt { Text(receipt.message).accessibilityAddTraits(.updatesFrequently) }
                     else {
+                        Text("Approval is separate from permission to obtain a copy. Check that your library can use an authorized source.").font(.footnote)
                         Toggle("I am authorized to request this media", isOn: $confirmed)
                         Button(action.label) { Task { await submit() } }
                             .disabled(busy || !confirmed || (form.requiresSelection && selections.isEmpty))

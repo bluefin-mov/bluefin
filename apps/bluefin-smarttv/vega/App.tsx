@@ -35,8 +35,8 @@ async function bounded<T>(operation: Promise<T>): Promise<T> {
   finally { if (timer) clearTimeout(timer); }
 }
 
-const moonlitLight = {background:'#CCD0D3',panel:'#CCD0D3',hover:'#8289A5',text:'#061727',muted:'#061727',accent:'#8289A5',line:'#061727'};
-const moonlitDark = {background:'#061727',panel:'#061727',hover:'#8289A5',text:'#CCD0D3',muted:'#CCD0D3',accent:'#8289A5',line:'#CCD0D3'};
+const moonlitLight = {background:'#A2ACB0',panel:'#A2ACB0',hover:'#8088A5',text:'#071828',muted:'#071828',accent:'#8088A5',line:'#071828'};
+const moonlitDark = {background:'#071828',panel:'#071828',hover:'#8088A5',text:'#A2ACB0',muted:'#A2ACB0',accent:'#8088A5',line:'#A2ACB0'};
 
 export function App({deviceId}: Props) {
   const appearance = useColorScheme() === 'light' ? 'light' : 'dark';
@@ -296,9 +296,12 @@ export function App({deviceId}: Props) {
     try {
       await bounded(p.initialize());if(!current())return;
       await bounded(p.setMediaControlFocus(component));if(!current())return;
-      const a=createPublicAdaptive(p,fault);adaptive.current=a;
       setPlaying(true);setPlayerExpanded(true);running.current=true;
-      await bounded(a.load(url));if(!current())return;
+      if (channel.id.startsWith('public-live-rp-')) p.src=url;
+      else {
+        const a=createPublicAdaptive(p,fault);adaptive.current=a;
+        await bounded(a.load(url));if(!current())return;
+      }
       await bounded(p.play());if(!current())return;
       setStatus(channel.name+' · '+channel.credit);
     } catch(error) {if(video.current===p)await stop();throw error;}
@@ -478,7 +481,7 @@ export function App({deviceId}: Props) {
       onFocus={() => setFocused(label)} onPress={() => catalogue?browseAction(action):run(action)}
       style={{paddingHorizontal:18,paddingVertical:13,margin:6,borderRadius:60,borderWidth:3,
         borderColor:focused===label?palette.text:'transparent',backgroundColor:focused===label||first?palette.accent:palette.panel}}>
-      <Text style={{color:focused===label||first?'#061727':palette.text,fontWeight:'600',fontSize:22}}>{label}</Text></Pressable>;
+      <Text style={{color:focused===label||first?'#071828':palette.text,fontWeight:'600',fontSize:22}}>{label}</Text></Pressable>;
   }
   function card(item:Item) {
     const progress=item.RunTimeTicks?Math.min(1,(item.UserData?.PlaybackPositionTicks||0)/item.RunTimeTicks):0;
@@ -489,9 +492,9 @@ export function App({deviceId}: Props) {
       style={{width:190,height:['MusicAlbum','MusicArtist','Audio'].includes(item.Type)?190:['Movie','Series','Season'].includes(item.Type)?285:150,margin:10,backgroundColor:palette.panel,borderRadius:14,overflow:'hidden',
        borderWidth:3,borderColor:focused===item.Id?palette.accent:palette.line}}>
       <AccountArtwork client={session.current} item={item}/>
-      <View style={{position:'absolute',bottom:0,left:0,right:0,padding:12,backgroundColor:'#061727dd'}}>
-        <Text numberOfLines={3} style={{color:'#CCD0D3',fontSize:20,fontWeight:'600'}}>{item.Name}</Text>
-        {progress>0&&<View style={{height:4,backgroundColor:'#CCD0D3',marginTop:8}}><View style={{height:4,width:(progress*100+'%') as any,backgroundColor:'#8289A5'}}/></View>}
+      <View style={{position:'absolute',bottom:0,left:0,right:0,padding:12,backgroundColor:'#071828dd'}}>
+        <Text numberOfLines={3} style={{color:'#A2ACB0',fontSize:20,fontWeight:'600'}}>{item.Name}</Text>
+        {progress>0&&<View style={{height:4,backgroundColor:'#A2ACB0',marginTop:8}}><View style={{height:4,width:(progress*100+'%') as any,backgroundColor:'#8088A5'}}/></View>}
       </View>
     </Pressable>
     </View>;
@@ -648,7 +651,7 @@ export function App({deviceId}: Props) {
               if(lyric.index>=0&&(index<lyric.index-1||index>lyric.index+3))return null;
               const current=index===lyric.index,cue=current&&lyric.cue;
               return <Text key={index} style={{color:palette.text,opacity:current?1:.7,fontWeight:current?'700':'500',fontSize:34,marginBottom:14}}>
-                {cue?<>{line.text.slice(0,cue.from)}<Text style={{backgroundColor:palette.accent,color:'#061727'}}>{line.text.slice(cue.from,cue.to)}</Text>{line.text.slice(cue.to)}</>:line.text}
+                {cue?<>{line.text.slice(0,cue.from)}<Text style={{backgroundColor:palette.accent,color:'#071828'}}>{line.text.slice(cue.from,cue.to)}</Text>{line.text.slice(cue.to)}</>:line.text}
               </Text>;
             })}
         </ScrollView>}

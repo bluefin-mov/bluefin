@@ -21,6 +21,7 @@ export function grantResource(root, candidate) {
 
 // Public playback has its own fixed broadcaster roots; account grants stay unchanged.
 export function publicResource(root, candidate) {
+  if (root === candidate && /^https:\/\/stream\.radioparadise\.com\/(aac|rock|mellow|global)-320$/.test(root)) return root;
   if (!/^https:\/\/streams\.prd\.commavservices\.eu\/live\/(ebs|ebsplus)\/index\.m3u8$/.test(root)) throw Error('Invalid public channel');
   const url = new URL(candidate);
   if (url.protocol !== 'https:' || url.hostname !== 'streams.prd.commavservices.eu' || url.port || url.username || url.password || url.search || url.hash) throw Error('Invalid public media resource');

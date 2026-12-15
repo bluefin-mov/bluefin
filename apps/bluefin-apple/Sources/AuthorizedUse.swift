@@ -9,7 +9,7 @@ struct AuthorizedUseView: View {
         BluefinForm {
             Section("Your libraries and accounts") {
                 Text(BluefinAuthorizedUse.connectionNotice)
-                Text("Follow applicable law, rights-holder permissions and provider terms. Owning a copy or account does not authorize every form of copying, recording or sharing.")
+                Text("Follow applicable law, rights-holder permissions and provider terms. Owning a disc, tape or digital copy does not automatically give you permission to download another copy from a third party. Check the source and the rights for each use.")
             }
             Section("Discovery and playback") {
                 Text("A title, guide entry or provider link does not prove subscription access, regional availability, recording permission or sharing rights. The server or provider authorizes access.")
@@ -21,6 +21,7 @@ struct AuthorizedUseView: View {
             Section("Independent software") {
                 Text("Bluefin is independent of Apple, Jellyfin, Plex and connected providers. Their names identify compatibility. Media, artwork, lyrics and other third-party materials retain their owners' rights.")
                 Text("Bluefin does not bundle, install or require the arr applications. Optional integrations connect separate applications through supported interfaces.")
+                Text("Bluefin is provided as is, without warranty to the extent permitted by law. Third-party services can change or stop working. Your statutory rights still apply.")
                 NavigationLink("Software licenses", destination: SoftwareLicensesView())
                 Link("Project source", destination: URL(string: "https://github.com/glopyglerky/bluefin")!)
             }

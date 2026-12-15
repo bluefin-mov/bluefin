@@ -9,6 +9,13 @@ you own or are authorized to access. Follow applicable law, rights-holder
 permissions, your subscription and provider terms. Owning a device, disc or
 account does not authorize every form of copying, conversion, recording or sharing.
 
+For example, owning a physical copy does not by itself grant permission to
+download a copy from a third party. In the United States, ownership of a copy
+and copyright are distinct under [17 USC § 202](https://www.law.cornell.edu/uscode/text/17/202).
+Reproduction and distribution are among the rights covered by
+[17 USC § 106](https://www.law.cornell.edu/uscode/text/17/106), subject to statutory exceptions.
+Check the source and your permission before approving a request or starting a download.
+
 ## Discovery is separate from access
 
 A search result, guide entry, provider link or availability label is information

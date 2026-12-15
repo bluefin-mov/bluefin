@@ -1176,9 +1176,9 @@ test('the adaptive bar follows iOS landscape order and keeps More for portrait',
  const t=setupLegacy();await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);t.ui.render();
  const nav=findElement(t.root,e=>e.tagName==='NAV');
  assert.deepEqual(nav.children.filter(e=>e.tagName==='BUTTON').map(e=>e.textContent.trim()),
-  ['Home','Sports','TV Shows','Movies','Live TV','Music','More']);
+  ['Home','TV Shows','Movies','Music','More']);
  assert(!findElement(nav,e=>e.id==='bluefin-navigation-library'));
- assert.equal(findElement(nav,e=>e.id==='bluefin-navigation-settings').textContent.trim(),'Settings');
+ assert(!findElement(nav,e=>e.id==='bluefin-navigation-settings'));
  await findElement(nav,e=>e.tagName==='BUTTON'&&e.textContent.trim()==='More').listeners.click();
  assert.equal(t.ui.state.sheet,'more');
  const menu=findElement(t.root,e=>e.getAttribute('role')==='dialog');
@@ -1194,6 +1194,19 @@ test('the adaptive bar follows iOS landscape order and keeps More for portrait',
  assert(t.requests.some(r=>new URL(r.url).searchParams.get('IncludeItemTypes')==='Series'));
  await t.ui.openSearch();assert.equal(t.ui.state.route.filters.scope,'all');assert.equal(t.ui.state.tab,'TV Shows');
  t.ui.render();assert(findElement(t.root,e=>e.attributes['aria-label']==='Collections'));
+});
+test('More promotes overflow sections, survives reload and repairs invalid preferences',async()=>{
+ const saved=new Map([['bluefin.tabOrder.v1','["movies","movies","bogus","home","shows","music"]']]);
+ const storage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)};
+ const launch=async()=>{
+  const t=setupLegacy({storage});await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);t.ui.render();return t;
+ };
+ const t=await launch();
+ const click=label=>findElement(t.root,e=>e.tagName==='BUTTON'&&(e.getAttribute('aria-label')===label||e.textContent.trim()===label)).listeners.click();
+ await click('More');await click('Edit navigation');await click('Move Sports up');await click('Save order');
+ assert.deepEqual(JSON.parse(saved.get('bluefin.tabOrder.v1')).slice(0,5),['movies','home','shows','sports','music']);
+ const restored=await launch(),nav=findElement(restored.root,e=>e.tagName==='NAV');
+ assert.deepEqual(nav.children.filter(e=>e.tagName==='BUTTON').map(e=>e.textContent.trim()),['Movies','Home','TV Shows','Sports','More']);
 });
 test('moonlit refined search sends exact server filters again after duplicate rows',async()=>{
  const studio='44444444444444448444444444444444',collection='55555555555545558555555555555555';
@@ -2796,13 +2809,13 @@ test('library alternate sort and watch filters reach every server range',async()
  await t.ui.startSearch('ocean',{scope:'library'});
  const q=new URL(t.requests.at(-1).url).searchParams;assert.equal(q.has('SortBy'),false);assert.equal(q.has('SearchOrder'),false);
 });
-test('home cards show series titles and series art without changing episode playback',async()=>{
+test('home cards show series titles and prefer episode stills before series art',async()=>{
  const episode={Id:'66666666666646668666666666666666',Type:'Episode',Name:'The Big Quiet',SeriesName:'The Adventures of Pete & Pete',SeriesId:'77777777777747778777777777777777',ParentIndexNumber:2,IndexNumber:4};
  const t=setupLegacy({apiResponse:u=>u.pathname.endsWith('/Resume')?jsonReply({Items:[episode]}):undefined});
  await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);t.ui.render();
  const heading=findElement(t.root,e=>e.tagName==='H2'&&e.textContent==='The Adventures of Pete & Pete');assert(heading);
  assert.match(t.root.textContent,/S2 E4 · The Big Quiet/);
- const artwork=findElement(t.root,e=>e.dataset.artSources?.includes(episode.SeriesId));assert(artwork);assert(!artwork.dataset.artSources.includes(episode.Id));
+ const artwork=findElement(t.root,e=>e.dataset.artSources?.includes(episode.SeriesId));assert(artwork);assert(artwork.dataset.artSources.indexOf(episode.Id)>=0 && artwork.dataset.artSources.indexOf(episode.Id)<artwork.dataset.artSources.indexOf(episode.SeriesId));
  assert.equal(t.ui.state.featured.Id,episode.Id);
 });
 test('collections expose a bounded scroll region without page buttons',async()=>{
@@ -4938,9 +4951,9 @@ test('portrait and landscape chrome follows orientation even at tablet widths an
  layout.width=1100;layout.height=1400;t.events.resize();assert.equal(t.context.document.documentElement.style.getPropertyValue('--bluefin-measured-nav-height'),'100px');assert.equal(t.ui.state.player,player);
 });
 test('authored browser UI colors remain within navy silver and periwinkle in both appearances',()=>{
- const css=source('bluefin.css'),allowed=new Set(['061727','ccd0d3','8289a5']);
+ const css=source('bluefin.css'),allowed=new Set(['071828','a2acb0','8088a5']);
  for(const match of css.matchAll(/#([0-9a-f]{6})(?:[0-9a-f]{2})?\b/ig))assert(allowed.has(match[1].toLowerCase()),match[0]);
- for(const match of css.matchAll(/rgba?\((\d+),(\d+),(\d+)/g))assert(['6,23,39','204,208,211','130,137,165'].includes(match.slice(1).join(',')),match[0]);
+ for(const match of css.matchAll(/rgba?\((\d+),(\d+),(\d+)/g))assert(['7,24,40','162,172,176','128,136,165'].includes(match.slice(1).join(',')),match[0]);
  assert.match(css,/@media\(orientation:landscape\)/);assert.match(css,/@media\(orientation:portrait\)/);
 });
 
@@ -5470,7 +5483,7 @@ test('signed-out channel search submits its filter and retains it on the next pu
   return jsonReply(page);
  }});
  ctx.after(()=>t.events.pagehide());await t.ui.openPublicBrowse('Live TV');
- const query=findElement(t.root,node=>node.placeholder==='Search channels and categories');
+ const query=findElement(t.root,node=>node.placeholder==='Find channels or programs');
  assert(query);query.value='ABC News Live';
  const form=findElement(t.root,node=>node.tagName==='FORM'&&node.children.includes(query));
  form.onsubmit({preventDefault(){}});
@@ -5620,14 +5633,17 @@ test('Explore sports traverses the selected hierarchy and participant details th
  assert.match(t.root.textContent,/Participant 1/);assert.equal(t.ui.state.session,null);
  assert(t.requests.every(request=>['sports.core.api.espn.com','site.api.espn.com'].includes(new URL(request.url).hostname)));
  assert(t.requests.every(request=>request.options.credentials==='omit'&&request.options.redirect==='error'&&!request.options.headers.Authorization));
- assert(!fixture.calls.some(input=>input.detail));
+ const day=fixture.calls.find(input=>input.operation==='publicSportsCompetition').date;
+ assert.match(day,/^\d{4}-\d{2}-\d{2}$/);
+ assert.deepEqual(fixture.calls.filter(input=>input.detail),[{...fixture.F.selection,date:day,detail:true}]);
 });
 test('Explore sports summary errors retain the contest and explicit Retry resolves its exact game',async(testContext)=>{
  const fixture=discoveryPresentationFixture(),t=setup({engine:async()=>fixture.engine,apiResponse:()=>jsonReply({})});
  testContext.after(()=>t.events.pagehide());fixture.failSummary=true;
  await t.ui.openSportsDiscovery(fixture.F.selection,'Selected game');
  const before=t.ui.state.route.window.latest;
- let control=findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.includes('Load details'));assert(control);control.listeners.click();await finishDiscoveryAction();
+ let control;
+ assert.deepEqual(fixture.calls.at(-1),{...fixture.F.selection,detail:true});
  assert.match(t.root.textContent,/Summary temporarily unavailable/);assert.match(t.root.textContent,/Participant 1/);assert.strictEqual(t.ui.state.route.window.latest,before);
  fixture.failSummary=false;control=findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.includes('Retry details'));assert(control);control.listeners.click();await finishDiscoveryAction();
  assert.match(t.root.textContent,/Total yards/);assert.match(t.root.textContent,/The reported scoring play/);

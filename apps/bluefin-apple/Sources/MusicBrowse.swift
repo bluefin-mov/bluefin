@@ -249,7 +249,7 @@ struct MusicHomeView: View {
                 } icon: { Image(systemName: "play.fill") }
             }
             .disabled(store.startingPlayback)
-            .listRowBackground(BluefinStyle.background)
+            .listRowBackground(BluefinStyle.listSurface)
         }
         if !store.preview { AppleMusicListenShelf(model: store.appleMusic) }
         if !personalMusic { freeMusic() }
@@ -265,13 +265,13 @@ struct MusicHomeView: View {
                 }
             }
             Button(action: showSearch) { Label("Search music", systemImage: "magnifyingglass") }
-        }.listRowBackground(BluefinStyle.background)
+        }.listRowBackground(BluefinStyle.listSurface)
         #endif
         let featured = recommendations.first ?? recent.items.first
         if let featured {
             Section {
                 MusicFeaturedCard(item: featured, personalized: !recommendations.isEmpty)
-            }.listRowBackground(BluefinStyle.background)
+            }.listRowBackground(BluefinStyle.listSurface)
         }
         let picks = recommendations.filter { $0.Id != featured?.Id }
         let albums = recent.items.filter { $0.Id != featured?.Id }
@@ -285,14 +285,14 @@ struct MusicHomeView: View {
                 Label("Retry recently added albums", systemImage: "arrow.clockwise")
                     .font(.subheadline)
             }
-            .listRowBackground(BluefinStyle.background)
+            .listRowBackground(BluefinStyle.listSurface)
         }
     }
 
     @ViewBuilder private func freeMusic() -> some View {
         if !store.preview {
             Section { FreeLibraryShelves(scope: .music) }
-                .listRowInsets(EdgeInsets()).listRowBackground(BluefinStyle.background)
+                .listRowInsets(EdgeInsets()).listRowBackground(BluefinStyle.listSurface)
         }
         PreloadedSampleShelf(scope: .music)
     }
@@ -301,7 +301,7 @@ struct MusicHomeView: View {
         Section {
             MusicBrowseShelf(title: title, items: items)
                 .listRowInsets(EdgeInsets())
-        }.listRowBackground(BluefinStyle.background)
+        }.listRowBackground(BluefinStyle.listSurface)
     }
 
     private func load() async {

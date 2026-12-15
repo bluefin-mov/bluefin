@@ -27,22 +27,22 @@ private actor AdmissionEvents {
         let posters = ArtworkPlan.sources(for: episode, backdrop: false)
         precondition(posters.first == ArtworkSource(id: "series", kind: "Primary", tag: "poster-v2"))
         let cards = ArtworkPlan.sources(for: episode, backdrop: true)
-        precondition(cards.first == ArtworkSource(id: "series", kind: "Thumb", tag: "title-card-v4"))
+        precondition(cards.first == ArtworkSource(id: "episode", kind: "Primary", tag: "still-v1"))
         precondition(cards.contains(ArtworkSource(id: "series", kind: "Backdrop/0", tag: "wide-v3")))
-        precondition(cards.allSatisfy { $0.id == "series" }, "Episode stills must not replace series art")
+        precondition(cards.contains(ArtworkSource(id: "series", kind: "Thumb", tag: "title-card-v4")), "Series art must remain available if the episode still fails")
         let legacy = MediaItem(Id: "episode", Name: "Episode name", Type: "Episode", SeriesName: "Show", SeriesId: "series")
         precondition(legacy.displaySubtitle == "Episode name", "Missing episode numbers must not become S1 E1")
-        precondition(ArtworkPlan.sources(for: legacy, backdrop: true).map(\.kind) == ["Thumb", "Backdrop/0", "Primary"])
+        precondition(ArtworkPlan.sources(for: legacy, backdrop: true).map(\.kind) == ["Primary", "Thumb", "Backdrop/0", "Primary"])
         let noSeries = MediaItem(Id: "episode", Name: "Episode name", Type: "Episode", IndexNumber: 4)
         precondition(noSeries.displayTitle == "Episode name" && noSeries.displaySubtitle == "E4")
-        precondition(ArtworkPlan.sources(for: noSeries, backdrop: true).isEmpty)
+        precondition(ArtworkPlan.sources(for: noSeries, backdrop: true).first?.id == "episode")
         let movie = MediaItem(Id: "movie", Name: "Movie", Type: "Movie", ProductionYear: 1995,
                               ImageTags: ["Primary": "poster", "Thumb": "movie-card"], BackdropImageTags: ["scene"],
                               ParentBackdropItemId: "collection", ParentBackdropImageTags: ["unrelated"],
                               ParentPrimaryImageItemId: "collection", ParentPrimaryImageTag: "unrelated",
                               ParentThumbItemId: "collection", ParentThumbImageTag: "unrelated")
         precondition(movie.displayTitle == "Movie" && movie.displaySubtitle == "1995")
-        precondition(ArtworkPlan.sources(for: movie, backdrop: true).first == ArtworkSource(id: "movie", kind: "Thumb", tag: "movie-card"))
+        precondition(ArtworkPlan.sources(for: movie, backdrop: true).first == ArtworkSource(id: "movie", kind: "Backdrop/0", tag: "scene"))
         precondition(ArtworkPlan.sources(for: movie, backdrop: true).allSatisfy { $0.id == "movie" })
         let song = try decoder.decode(MediaItem.self, from: Data(#"""
         {"Id":"song","Type":"Audio","AlbumId":"album","AlbumPrimaryImageTag":"cover",

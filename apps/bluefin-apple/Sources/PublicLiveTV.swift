@@ -26,6 +26,12 @@ struct PublicLiveChannel: Decodable, Sendable, Identifiable {
     var item: MediaItem { .init(Id: id, Name: name, Type: "TvChannel", Overview: description) }
     var streamURL: URL? {
         if isDirectoryChannel { return FreeLibraryItem.webURL(streamUrl) }
+        if id.hasPrefix("public-live-rp-") {
+            let mix = String(id.dropFirst("public-live-rp-".count))
+            guard ["aac", "rock", "global", "mellow"].contains(mix),
+                  streamUrl == "https://stream.radioparadise.com/\(mix)-320" else { return nil }
+            return URL(string: streamUrl)
+        }
         let slug: String
         switch id {
         case "public-live-ebs": slug = "ebs"
@@ -45,6 +51,9 @@ struct PublicLiveChannel: Decodable, Sendable, Identifiable {
         return publicSource(licenseUrl)
     }
     private func publicSource(_ value: String) -> URL? {
+        if id.hasPrefix("public-live-rp-") {
+            return ["https://radioparadise.com/", "https://radioparadise.com/listen/stream-links"].contains(value) ? URL(string: value) : nil
+        }
         guard let url = URL(string: value), url.scheme == "https",
               url.host == "audiovisual.ec.europa.eu", url.port == nil || url.port == 443,
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return nil }

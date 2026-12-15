@@ -40,6 +40,7 @@ struct Budget {
     global: Option<(Instant, u32)>,
     public_minute: Option<(Instant, u32)>,
     public_day: Option<(Instant, u32)>,
+    search_day: Option<(Instant, u32)>,
 }
 
 impl Service {
@@ -148,6 +149,55 @@ impl Service {
             *used += 1;
         }
         true
+    }
+
+    // Only signed-in viewers can spend the separate search budget. No account
+    // identity, playback grant or credential is included in the query string.
+    pub(crate) async fn search(
+        &self,
+        viewer: Uuid,
+        term: &str,
+        cursor: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        if !(2..=160).contains(&term.chars().count())
+            || term.chars().any(char::is_control)
+            || cursor.is_some_and(|c| !valid_search_token(c))
+        {
+            return None;
+        }
+        let _permit = self.requests.try_acquire().ok()?;
+        let now = Instant::now();
+        if !self.admit(viewer, now).await {
+            return None;
+        }
+        {
+            let mut budget = self.budget.lock().await;
+            let count = quota_counter(&mut budget.search_day, now, 86_400);
+            if *count >= 90 {
+                return None;
+            }
+            *count += 1;
+        }
+        let target = "https://www.googleapis.com/youtube/v3/search";
+        #[cfg(test)]
+        let target = self.test_endpoint.as_deref().unwrap_or(target);
+        let mut params = vec![
+            ("q", term),
+            ("type", "video"),
+            ("part", "snippet"),
+            ("maxResults", "20"),
+            ("videoEmbeddable", "true"),
+            ("videoSyndicated", "true"),
+            (
+                "fields",
+                "nextPageToken,items(id/videoId,snippet(title,channelTitle))",
+            ),
+        ];
+        if let Some(token) = cursor {
+            params.push(("pageToken", token));
+        }
+        let body = self.metadata(target, &params).await?;
+        search_results(&body)
     }
 
     async fn lookup(&self, id: &str) -> Option<Preparation> {
@@ -287,6 +337,49 @@ impl Service {
         }
         Some(body)
     }
+}
+
+fn valid_search_token(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+}
+
+fn search_results(bytes: &[u8]) -> Option<serde_json::Value> {
+    use serde_json::{Value, json};
+    let response: Value = serde_json::from_slice(bytes).ok()?;
+    let rows = response["items"].as_array()?;
+    if rows.len() > 20 {
+        return None;
+    }
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        let id = row["id"]["videoId"].as_str()?;
+        if !valid_video_id(id) {
+            return None;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        let label = |key: &str| {
+            let text = row["snippet"][key].as_str()?.trim();
+            if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
+                return None;
+            }
+            Some(
+                text.replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&amp;", "&"),
+            )
+        };
+        items.push(json!({"id":id, "title":label("title")?, "channel":label("channelTitle")?}));
+    }
+    let next = response["nextPageToken"]
+        .as_str()
+        .filter(|s| valid_search_token(s));
+    Some(json!({"items":items,"next":next}))
 }
 
 fn quota_counter(window: &mut Option<(Instant, u32)>, now: Instant, seconds: u64) -> &mut u32 {
@@ -457,6 +550,36 @@ mod tests {
                 .availability,
             Availability::NotFound
         );
+    }
+    #[tokio::test]
+    async fn search_is_bounded_and_forwards_only_query_and_public_metadata() {
+        use crate::extract::Query;
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/search", listener.local_addr().unwrap());
+        let server = Router::new().route("/search", get(|headers: HeaderMap, Query(query): Query<Vec<(String,String)>>| async move {
+            let q: HashMap<_,_> = query.into_iter().collect();
+            assert!(headers.contains_key("x-goog-api-key"));
+            assert!(!headers.contains_key("authorization") && !headers.contains_key("cookie"));
+            assert_eq!(q["q"], "Piano & jazz"); assert_eq!(q["videoEmbeddable"],"true");
+            assert_eq!(q["pageToken"],"PAGE2");assert!(!q.contains_key("key"));
+            Json(serde_json::json!({"items":[{"id":{"videoId":"abcdefghijk"},"snippet":{"title":"Music &amp; art","channelTitle":"Studio","private":"omit"}}],"nextPageToken":"PAGE3"}))
+        }));
+        let task = tokio::spawn(async move {
+            axum::serve(listener, server).await.unwrap();
+        });
+        let mut service = Service::new("fixture_private_credential_12345".into()).unwrap();
+        Arc::get_mut(&mut service).unwrap().test_endpoint = Some(url);
+        let viewer = Uuid::from_u128(4);
+        assert!(service.search(viewer, "Piano", Some("../")).await.is_none());
+        assert!(service.search(viewer,"Piano & jazz",Some("PAGE2")).await.is_some_and(|v|
+            v == serde_json::json!({"items":[{"id":"abcdefghijk","title":"Music & art","channel":"Studio"}],"next":"PAGE3"})));
+        assert!(
+            search_results(br#"{"items":[{"id":{"videoId":"https://example.org"}}]}"#).is_none()
+        );
+        service.budget.lock().await.search_day = Some((Instant::now(), 90));
+        assert!(service.search(viewer, "Piano", None).await.is_none());
+        task.abort();
     }
     #[tokio::test]
     async fn quota_budget_is_bounded_per_viewer_and_recovers_after_one_minute() {

@@ -123,12 +123,34 @@ internal fun freeLibraryRequestFields(operation: String, fields: JSONObject): JS
     return copy
 }
 
+internal fun FreeLibraryItem.displayArtwork(): String? {
+    artwork?.let {
+        if (sourceId == "librivox") {
+            val slug = Regex("""https://(?:www\.)?archive\.org/download/([a-zA-Z0-9._-]{1,128})/[^?#]+""")
+                .matchEntire(it.url)?.groupValues?.get(1)
+            if (slug != null && slug != "." && !slug.contains("..")) return "https://archive.org/services/img/$slug"
+        }
+        return it.url
+    }
+    if (sourceId == "gutenberg" && id.matches(Regex("ebook-[0-9]{1,12}"))) {
+        val book = id.removePrefix("ebook-")
+        if (sourceUrl == "https://www.gutenberg.org/ebooks/$book")
+            return "https://www.gutenberg.org/cache/epub/$book/pg$book.cover.medium.jpg"
+    }
+    if (sourceId == "internet-archive" && id.startsWith("archive-")) {
+        val work = id.removePrefix("archive-").substringBefore(':')
+        if (work != "." && !work.contains("..") && work.matches(Regex("[a-zA-Z0-9._-]{1,100}")) &&
+            sourceUrl == "https://archive.org/details/$work") return "https://archive.org/services/img/$work"
+    }
+    return null
+}
+
 @Composable internal fun FreeLibraryArtworkView(item: FreeLibraryItem, modifier: Modifier) {
-    val artwork = item.artwork ?: return
-    var bitmap by remember(artwork.url) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(artwork.url) {
-        bitmap = if (!isExternalSourceId(item.sourceId) && isFreeLibraryArtwork(artwork.url))
-            Artwork.publicPortrait(artwork.url) else Artwork.publicSourcePortrait(artwork.url)
+    val url = item.displayArtwork()
+    var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(url) {
+        if (url != null) bitmap = if (!isExternalSourceId(item.sourceId) && isFreeLibraryArtwork(url))
+            Artwork.publicPortrait(url) else Artwork.publicSourcePortrait(url)
     }
     if (bitmap != null) Image(bitmap!!.asImageBitmap(), contentDescription = null, modifier = modifier,
         contentScale = ContentScale.Crop)
@@ -136,8 +158,8 @@ internal fun freeLibraryRequestFields(operation: String, fields: JSONObject): JS
 }
 
 @Composable internal fun AddExternalSource(core: CoreClient, context: Context,
-    access: FreeLibraryAccess, done: () -> Unit) {
-    var kind by remember { mutableStateOf("rss") }
+    access: FreeLibraryAccess, initialKind: String = "rss", done: () -> Unit) {
+    var kind by remember { mutableStateOf(initialKind) }
     var url by remember { mutableStateOf("") }
     var title by remember { mutableStateOf("") }
     var problem by remember { mutableStateOf<String?>(null) }

@@ -1,6 +1,6 @@
 ' Original native SceneGraph adapter. Roku cannot execute the Rust/WASM policy.
 sub init()
-    m.top.backgroundColor = "0x061727FF"
+    m.top.backgroundColor = "0x071828FF"
     m.list = m.top.findNode("list")
     m.artPreview = m.top.findNode("artPreview")
     m.artPoster = m.top.findNode("artPoster")
@@ -1029,23 +1029,29 @@ end sub
 
 
 ' The packaged catalog is compared with the shared Rust catalog by its tests.
-' Only these two exact stream identities can reach the anonymous native player.
+' Only these exact stream identities can reach the anonymous native player.
 function publicLiveChannels() as Object
     text = ReadAsciiFile("pkg:/source/public-live.json")
     if Len(text) > 32768 then return []
     values = ParseJson(text)
     if Type(values) <> "roArray" then return []
-    if values.Count() <> 2 then return []
+    if values.Count() <> 6 then return []
+    radio = {"public-live-rp-aac":"aac","public-live-rp-global":"global","public-live-rp-rock":"rock","public-live-rp-mellow":"mellow"}
     seen = {}
     for each channel in values
         if Type(channel) <> "roAssociativeArray" then return []
         path = ""
         if channel.id = "public-live-ebs" then path = "ebs"
         if channel.id = "public-live-ebsplus" then path = "ebsplus"
-        if path = "" then return []
+        if radio.DoesExist(channel.id)
+            path = radio[channel.id]
+            if channel.streamUrl <> "https://stream.radioparadise.com/" + path + "-320" then return []
+        else
+            if path = "" then return []
+            if channel.streamUrl <> "https://streams.prd.commavservices.eu/live/" + path + "/index.m3u8" then return []
+        end if
         if seen.DoesExist(path) then return []
         seen[path] = true
-        if channel.streamUrl <> "https://streams.prd.commavservices.eu/live/" + path + "/index.m3u8" then return []
         if GetInterface(channel.name, "ifString") = invalid or GetInterface(channel.credit, "ifString") = invalid then return []
     end for
     return values
@@ -1118,8 +1124,13 @@ sub beginPublicLive(id as String)
     content.url = channel.streamUrl
     content.title = channel.name
     content.description = channel.credit
-    content.streamFormat = "hls"
-    m.player = m.video
+    if Left(channel.id, 15) = "public-live-rp-"
+        content.streamFormat = "aac"
+        m.player = m.audio
+    else
+        content.streamFormat = "hls"
+        m.player = m.video
+    end if
     m.publicPlaying = true
     m.player.content = content
     showNativeVideo()
@@ -1813,11 +1824,11 @@ sub refreshAccountQrAppearance()
 end sub
 
 sub applyAppearance()
-    textColor = "0xCCD0D3FF"
-    background = "0x061727FF"
+    textColor = "0xA2ACB0FF"
+    background = "0x071828FF"
     if m.appearance = "light"
-        textColor = "0x061727FF"
-        background = "0xCCD0D3FF"
+        textColor = "0x071828FF"
+        background = "0xA2ACB0FF"
     end if
     m.top.backgroundColor = background
     publicBookAppearance(background,textColor)
@@ -1827,15 +1838,15 @@ sub applyAppearance()
     m.top.findNode("artPanel").color = background
     m.top.findNode("artCaption").color = background
     m.artTitle.color = textColor
-    m.artProgress.color = "0x8289A5FF"
+    m.artProgress.color = "0x8088A5FF"
     panel = "pkg:/images/theme-navy.png"
     if m.appearance = "light" then panel = "pkg:/images/theme-silver.png"
     m.guide.programTitleColor = textColor
-    m.guide.programTitleFocusedColor = "0x061727FF"
+    m.guide.programTitleFocusedColor = "0x071828FF"
     m.guide.channelInfoTextColor = textColor
     m.guide.timeLabelColor = textColor
     m.guide.programNowNextTimeColor = textColor
-    m.guide.programNowNextTimeFocusedColor = "0x061727FF"
+    m.guide.programNowNextTimeFocusedColor = "0x071828FF"
     m.guide.channelInfoBackgroundBitmapUri = panel
     m.guide.programBackgroundBitmapUri = panel
     m.guide.timeBarBitmapUri = panel
@@ -1843,13 +1854,13 @@ sub applyAppearance()
     m.guide.overlayBitmapUri = "pkg:/images/theme-clear.png"
     m.guide.showPastTimeScreen = false
     m.guide.nowBarBitmapUri = "pkg:/images/theme-mask.png"
-    m.guide.nowBarBlendColor = "0x8289A5FF"
+    m.guide.nowBarBlendColor = "0x8088A5FF"
     m.guide.nowBarWidth = 4
     for each list in [m.list, m.categories, m.utilities]
         list.color = textColor
-        list.focusedColor = "0x061727FF"
-        list.focusBitmapBlendColor = "0x8289A5FF"
-        list.focusFootprintBlendColor = "0x8289A5FF"
+        list.focusedColor = "0x071828FF"
+        list.focusBitmapBlendColor = "0x8088A5FF"
+        list.focusFootprintBlendColor = "0x8088A5FF"
     end for
     mark = "pkg:/images/bluefin-mark-dark.png"
     if m.appearance = "light" then mark = "pkg:/images/bluefin-mark-light.png"

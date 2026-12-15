@@ -56,6 +56,7 @@ struct MediaItem: Codable, Identifiable, Hashable {
     var Number: String?
     var CurrentProgram: LiveProgram?
     var ChannelId: String?
+    var TimerId: String?
     var StartDate: String?
     var EndDate: String?
     var ParentIndexNumber: Int?
@@ -191,6 +192,7 @@ struct LiveProgram: Codable, Hashable, Identifiable {
     var Name: String?
     var Overview: String?
     var ChannelId: String?
+    var TimerId: String?
     var StartDate: String?
     var EndDate: String?
     var IsSports: Bool?

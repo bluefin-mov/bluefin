@@ -105,7 +105,7 @@ class YouTubeEmbedTest {
         assertTrue(html.contains("origin=https%3A%2F%2Forg.bluefin.android"))
         assertTrue(html.contains("controls=1")); assertTrue(html.contains("autoplay=0"))
         assertTrue(html.contains("strict-origin-when-cross-origin")); assertTrue(html.contains("min-height:200px"))
-        assertTrue(html.contains("#061727")); assertFalse(html.contains("#000"))
+        assertTrue(html.contains("#071828")); assertFalse(html.contains("#000"))
         assertFalse(html.contains("controls=0")); assertFalse(html.contains("autoplay=1")); assertFalse(html.contains("modestbranding"))
         assertEquals("https://org.bluefin.android", youtubeAppOrigin("org.bluefin.android"))
     }
@@ -119,7 +119,7 @@ class YouTubeEmbedTest {
         assertTrue(html.contains("/embed/M7lc1UVf-VE?"))
         assertTrue(html.contains("playlist=dQw4w9WgXcQ%2Caaaaaaaaaaa"))
         assertFalse(html.contains("PLC77007E23FF423C6")); assertFalse(html.contains("listType"))
-        assertTrue(html.contains("#CCD0D3"))
+        assertTrue(html.contains("#A2ACB0"))
         fails { youtubePlayerHtml(target(), "org.bluefin.android", "occurrence", false, 1200) }
     }
 

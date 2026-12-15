@@ -117,13 +117,13 @@ struct Artwork: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+                if showsFallbackSymbol || imageKey == key && image != nil {
+                    LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+                }
                 if item.Id.hasPrefix("preview") { PreviewArtwork(music: ["Audio", "MusicAlbum", "MusicArtist"].contains(item.Type ?? "")) }
                 else if let image, imageKey == key { Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode) }
-                else if showsFallbackSymbol {
-                    VStack(spacing: 12) {
-                        Image(systemName: symbol).font(.system(size: backdrop ? 72 : 40, weight: .ultraLight)).opacity(0.5)
-                    }.foregroundStyle(BluefinStyle.secondaryText)
+                else if showsFallbackSymbol && (imageKey == key || store.session == nil) {
+                    EditionCover(title: item.title, credit: item.Artists?.first ?? "", kind: item.Type ?? "")
                 }
             }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
         }

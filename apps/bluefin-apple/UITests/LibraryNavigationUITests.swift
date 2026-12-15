@@ -14,6 +14,38 @@ import UIKit
         try super.tearDownWithError()
     }
 
+    func testSelectedGlassInBothAppearances() {
+        continueAfterFailure = false
+        for (name, mode) in [("Light", "1"), ("Dark", "2")] {
+            let app = XCUIApplication()
+            app.launchArguments = ["-bluefin.appearance", mode]
+            app.launch()
+            XCUIDevice.shared.orientation = .landscapeLeft
+            defer { app.terminate() }
+            let selected = app.buttons["sidebar-category-0"]
+            XCTAssertTrue(selected.waitForExistence(timeout: 15))
+            XCTAssertTrue(selected.isSelected)
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = "Phone\(name)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            let rail = app.scrollViews["navigationSidebar"]
+            if rail.exists {
+                rail.swipeUp()
+                let bottom = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                bottom.name = "Scrolled\(name)"
+                bottom.lifetime = .keepAlways
+                add(bottom)
+            }
+            XCUIDevice.shared.orientation = .portrait
+            XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 8))
+            let portrait = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            portrait.name = "Portrait\(name)"
+            portrait.lifetime = .keepAlways
+            add(portrait)
+        }
+    }
+
     func testOverflowAndExpandedMoreKeepTheProductionFallbackPlayer() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
@@ -59,7 +91,8 @@ import UIKit
 
         let sidebar = app.descendants(matching: .any).matching(identifier: "navigationSidebar").firstMatch
         XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
-        let home = app.buttons["sidebar-category-0"]
+        XCTAssertTrue(app.buttons["sidebar-more"].exists)
+        let home = app.buttons["more-0"]
         XCTAssertTrue(home.waitForExistence(timeout: 10))
         XCTAssertTrue(home.isHittable)
         home.tap()
