@@ -30,6 +30,21 @@ pub fn schema_head() -> i64 {
         .map_or(0, |migration| migration.version)
 }
 
+/// The `FerrofinMeta` key holding the build (its `git describe`, the
+/// server's version) of the last start that got through its start-time
+/// conversions and imports ([`Database::record_started`]). The export
+/// refuses a database that records another build, so a data directory is
+/// exported only as this version's start left it (gl-1910).
+///
+/// shortcut: a build stamped with no version (no `FERROFIN_GIT_DESCRIBE` and
+/// no `.git`, such as a plain `docker build .`) reports the crate's
+/// placeholder version, and a local build keeps the describe of the commit it
+/// was first built at, so two such builds can record the same and only the
+/// migration head tells them apart; release builds are always stamped. Stamp
+/// every build, or record a hash of the binary, if an unstamped build ever
+/// has to export.
+pub const STARTED_KEY: &str = "started_by";
+
 /// A `BaseItems` row projected down to what the inherited-images walk and
 /// the Episode/Season/Audio parent blocks of the DTO service read off a
 /// parent: its kind, the three ids the walk follows, the album-artist name
@@ -48,9 +63,11 @@ pub struct ImageParentRow {
     pub parent_id: Option<String>,
     /// `OwnerId`, if any.
     pub owner_id: Option<String>,
-    /// `SeriesId`, if any (a season's display parent).
+    /// `SeriesId`, if any (a season's display parent; the zero GUID reads as `None`).
+    #[sqlx(try_from = "crate::entities::unset::NonNilGuid")]
     pub series_id: Option<String>,
-    /// `SeasonId`, if any (an episode's display parent).
+    /// `SeasonId`, if any (an episode's display parent; the zero GUID reads as `None`).
+    #[sqlx(try_from = "crate::entities::unset::NonNilGuid")]
     pub season_id: Option<String>,
     /// The pipe-joined album artists (`AlbumArtists`), if any.
     pub album_artists: Option<String>,
@@ -116,6 +133,39 @@ pub struct Database {
     file_path: Option<std::path::PathBuf>,
 }
 
+/// The writer pool's options: one connection, which hands its automatic
+/// checkpoints to `checkpoints`' task, and whose every acquire (of a new
+/// connection or an idle one) and release `holds` records for
+/// [`crate::writer_holds::watch`].
+pub(crate) fn writer_pool_options(
+    checkpoints: &Arc<crate::wal_checkpoints::WalCheckpoints>,
+    holds: &Arc<crate::writer_holds::WriterHolds>,
+) -> SqlitePoolOptions {
+    // The callbacks own `checkpoints` and `holds` for the pool's life, which
+    // is what keeps the WAL hook's context alive under every connection.
+    let take_over = Arc::clone(checkpoints);
+    let (connected, acquired, released) = (Arc::clone(holds), Arc::clone(holds), Arc::clone(holds));
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            let checkpoints = Arc::clone(&take_over);
+            let holds = Arc::clone(&connected);
+            Box::pin(async move {
+                checkpoints.take_over(conn).await?;
+                holds.acquired();
+                Ok(())
+            })
+        })
+        .before_acquire(move |_, _| {
+            acquired.acquired();
+            Box::pin(std::future::ready(Ok(true)))
+        })
+        .after_release(move |_, _| {
+            released.released();
+            Box::pin(std::future::ready(Ok(true)))
+        })
+}
+
 impl Database {
     /// Opens a pool against the SQLite database at `url`, creating the file if
     /// it does not exist.
@@ -144,7 +194,7 @@ impl Database {
     /// [`Database::connect`] with an explicit pool size and statement cache.
     ///
     /// `pool_size` `Some(n)` pins the pool at exactly `n` connections; `None`
-    /// uses the sizing formula ([`default_pool_size`]). `statement_cache` is
+    /// uses the sizing formula (`default_pool_size`). `statement_cache` is
     /// how many prepared statements each connection keeps, reader and writer
     /// pools alike; `None` keeps [`DEFAULT_STATEMENT_CACHE_CAPACITY`]. The
     /// composition root resolves its config layers (`FERROFIN_DB_POOL` /
@@ -214,6 +264,21 @@ impl Database {
             adopt_jellyfin_database(&mut conn, path).await?;
             let snapshot = backup_before_migrations(&mut conn, path).await?;
             MIGRATOR.run(&mut conn).await?;
+            // Every boot, and never fatal (a failure warns and the next boot
+            // tries again): see `drop_planner_statistics`.
+            match drop_planner_statistics(&mut conn).await {
+                Ok(true) => tracing::info!(
+                    "dropped the planner statistics (sqlite_stat1, sqlite_stat4) an ANALYZE \
+                     left: an earlier version's Optimize Database task, a manual one, or the \
+                     Jellyfin this database came from"
+                ),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "could not drop the planner statistics; queries may not follow their \
+                     pinned plans until a later boot drops them"
+                ),
+            }
             log_dangling_row_cleanup(&mut conn).await?;
             crate::normalized_usernames::repair(&mut conn).await?;
             foreign_key_check(&mut conn).await?;
@@ -303,21 +368,22 @@ impl Database {
                     .clone()
                     .busy_timeout(std::time::Duration::ZERO),
             );
-        // Every writer connection hands its automatic checkpoints to the task.
-        // The callback owns `checkpoints` for the pool's life, which is what
-        // keeps the hook's context alive under every connection.
-        let take_over = Arc::clone(&checkpoints);
-        let writer = SqlitePoolOptions::new()
-            .max_connections(1)
-            .after_connect(move |conn, _| {
-                let checkpoints = Arc::clone(&take_over);
-                Box::pin(async move { checkpoints.take_over(conn).await })
-            })
+        let writer_holds = Arc::new(crate::writer_holds::WriterHolds::default());
+        let writer = writer_pool_options(&checkpoints, &writer_holds)
             .connect_with(write_options)
             .await?;
         tokio::spawn(tracing::Instrument::instrument(
             crate::wal_checkpoints::run(checkpointer.clone(), Arc::clone(&checkpoints)),
             tracing::info_span!(parent: None, "wal_checkpoints"),
+        ));
+        // Warns once the writer stays out longer than a write waits for it.
+        tokio::spawn(tracing::Instrument::instrument(
+            crate::writer_holds::watch(
+                writer.clone(),
+                Arc::clone(&writer_holds),
+                writer.options().get_acquire_timeout(),
+            ),
+            tracing::info_span!(parent: None, "writer_holds"),
         ));
         // One-time at startup: the reader pool size is the concurrent-read thread
         // count (each sqlx SQLite connection owns a dedicated OS thread), the
@@ -425,7 +491,8 @@ impl Database {
         self.rows.enable(ttl);
     }
 
-    /// Whether [`Database::enable_row_cache`] has run.
+    /// Whether [`Database::enable_row_cache`] has run. Test-only: the server's
+    /// integration tests check with it that the composition root turned the caches on.
     #[must_use]
     pub fn row_cache_enabled(&self) -> bool {
         self.rows.enabled()
@@ -663,6 +730,9 @@ impl Database {
 
     /// Every Live TV tuner host as `(id, url, type, data)`, id-ordered.
     ///
+    /// Test-only, but not `#[cfg(test)]`: its callers are tests in this crate's
+    /// `tests/` and in `ferrofin-core`. The server reads these rows through `ferrofin-livetv`.
+    ///
     /// # Errors
     ///
     /// Returns an error if the query fails.
@@ -676,6 +746,9 @@ impl Database {
     }
 
     /// Every Live TV listing provider as `(id, type, path)`, id-ordered.
+    ///
+    /// Test-only, but not `#[cfg(test)]`: its callers are tests in this crate's
+    /// `tests/` and in `ferrofin-core`. The server reads these rows through `ferrofin-livetv`.
     ///
     /// # Errors
     ///
@@ -988,6 +1061,33 @@ impl Database {
         Ok(out)
     }
 
+    /// Records that a start of `build` (the server's version) got through its
+    /// start-time conversions and imports on this database, under
+    /// [`STARTED_KEY`], which the export requires of the build exporting it.
+    /// Only for a start where every one succeeded: a start where one failed
+    /// (it warned, and runs again at the next start) calls
+    /// [`Database::clear_started`] instead (gl-1952).
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the write fails.
+    pub async fn record_started(&self, build: &str) -> Result<()> {
+        self.meta_set(STARTED_KEY, build).await
+    }
+
+    /// Removes the record [`Database::record_started`] left, for a start
+    /// where a start-time conversion failed, so the export refuses the
+    /// database until a start gets through them all (gl-1952).
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the write fails.
+    pub async fn clear_started(&self) -> Result<()> {
+        sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+            .bind(STARTED_KEY)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
     /// Reads a `FerrofinMeta` value (Ferrofin's own key/value table), or [`None`]
     /// when the key is unset.
     ///
@@ -1035,26 +1135,13 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn jellyfin_migration_applied(&self, migration_id: &str) -> Result<bool> {
-        let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        if exists.is_none() {
-            return Ok(false);
-        }
-        let applied: Option<i64> = sqlx::query_scalar(
-            r#"SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = ?1 LIMIT 1"#,
-        )
-        .bind(migration_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(applied.is_some())
+        jellyfin_migration_applied(&mut *self.pool.acquire().await?, migration_id).await
     }
 
     /// Plants an adoption record as the gate would — for tests of the boot
     /// repairs that key on it (an in-memory database never goes through the
-    /// gate).
+    /// gate). Test-only, but not `#[cfg(test)]`: its callers are
+    /// `ferrofin-core`'s unit tests, which `#[cfg(test)]` here would not reach.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the write fails.
@@ -1073,20 +1160,6 @@ impl Database {
         Ok(())
     }
 
-    /// The writer-pool half of a membership import: marks the adoption
-    /// record's import as done. Callers run it inside the same transaction
-    /// as the imported rows via [`Self::writer`]; this convenience is for the
-    /// non-transactional case.
-    ///
-    /// # Errors
-    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the write fails.
-    pub async fn mark_membership_import_done(&self) -> Result<()> {
-        sqlx::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
-            .execute(&self.writer)
-            .await?;
-        Ok(())
-    }
-
     /// The single-connection **writer** pool, for `INSERT`/`UPDATE`/`DELETE`
     /// (`.execute(...)`) and write transactions (`.begin()`).
     ///
@@ -1094,6 +1167,14 @@ impl Database {
     /// rather than colliding inside SQLite and burning the busy timeout. For
     /// the in-memory test database this is the same pool as
     /// [`Database::pool`].
+    ///
+    /// A write transaction that reads before it writes begins with
+    /// `.begin_with("BEGIN IMMEDIATE")`. Another process (the previous version
+    /// during a rolling update) still writes the same file, and SQLite waits
+    /// out the busy timeout only for a lock taken with no transaction open: a
+    /// deferred transaction that has read fails its first write at once, with
+    /// `SQLITE_BUSY` while the other holds the lock, or `SQLITE_BUSY_SNAPSHOT`
+    /// when it committed after the read.
     #[must_use]
     pub fn writer(&self) -> &SqlitePool {
         &self.writer
@@ -1133,7 +1214,7 @@ impl Database {
 
     /// Folds the whole write-ahead log back into the database file and empties
     /// it (`PRAGMA wal_checkpoint(TRUNCATE)`), as the optimization task does
-    /// after its vacuum.
+    /// before and after its vacuum.
     ///
     /// It takes its turn with the checkpoint task, so it waits for a
     /// checkpoint the writer's commits started, however long that takes,
@@ -1227,7 +1308,7 @@ impl Database {
     /// boot's, the file as it was before the first attempt).
     ///
     /// The snapshot is written under a temporary name and only renamed into
-    /// place once it is complete and on disk ([`publish_snapshot`]), so an
+    /// place once it is complete and on disk (`publish_snapshot`), so an
     /// existing one is never a copy a full disk or a kill cut short. Something
     /// other than a file on the snapshot's name (a directory) is no snapshot:
     /// the rename onto it fails, and so does the repair, rather than run with
@@ -1516,8 +1597,9 @@ const JELLYFIN_12_2_OPTIONAL_MIGRATIONS: [&str; 4] = [
 /// retired routines a given install may or may not have recorded) are set
 /// aside — anything newer, older or partial is
 /// refused rather than half-adopted. `baselined_versions` are the Ferrofin
-/// migrations whose *shape* the database already has, recorded as applied
-/// without executing; every other migration runs.
+/// migrations whose *shape* the database already has, or whose data change it
+/// must not get (`0010`, `0054`), recorded as applied without executing; every other
+/// migration runs.
 #[derive(Debug, Clone, Copy)]
 pub struct JellyfinGeneration {
     /// The release name, as shown in logs and errors (`"10.11.8"`, `"10.11.11"`,
@@ -1539,7 +1621,14 @@ pub struct JellyfinGeneration {
 }
 
 /// The generations Ferrofin adopts. `0001`–`0007` are the 10.11.8 shape every
-/// generation already has; `0030` (the `NormalizedUsername` column and index)
+/// generation already has; `0010` (which dates the played rows an early
+/// Ferrofin left undated) is baselined everywhere, because Jellyfin leaves a
+/// played row undated on purpose (`Video.PropagatePlayedState`, a
+/// `Played`-only `POST /UserItems/{id}/UserData`) and the adoption time is no
+/// play date; so is `0054` (which clears the resume positions builds before
+/// v1.4.0 saved for songs and some video extras), because a Jellyfin database
+/// holds one only where a client set it through that endpoint, and Jellyfin
+/// keeps it; `0030` (the `NormalizedUsername` column and index)
 /// is baselined wherever the database already owns it, `0032` (the 12.0
 /// shape) for 12.0, 12.1 and 12.2, and `0040` (12.2's partial `OwnerId`
 /// indexes) for 12.2 only. `0031`, `0033`, `0034`, `0039`, `0041`, `0042` and
@@ -1555,35 +1644,35 @@ pub const JELLYFIN_GENERATIONS: [JellyfinGeneration; 5] = [
         migration_ids: &JELLYFIN_10_11_8_MIGRATIONS,
         additional_ids: &[],
         optional_ids: &[],
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 54],
     },
     JellyfinGeneration {
         name: "10.11.11",
         migration_ids: &JELLYFIN_10_11_8_MIGRATIONS,
         additional_ids: &JELLYFIN_10_11_X_ADDITIVE_MIGRATIONS,
         optional_ids: &[],
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 30],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 54],
     },
     JellyfinGeneration {
         name: "12.0.0",
         migration_ids: &JELLYFIN_12_0_MIGRATIONS,
         additional_ids: &[],
         optional_ids: &JELLYFIN_12_0_OPTIONAL_MIGRATIONS,
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 30, 32],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 54],
     },
     JellyfinGeneration {
         name: "12.1.0",
         migration_ids: &JELLYFIN_12_0_MIGRATIONS,
         additional_ids: &JELLYFIN_12_1_ADDITIVE_MIGRATIONS,
         optional_ids: &JELLYFIN_12_1_OPTIONAL_MIGRATIONS,
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 30, 32],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 54],
     },
     JellyfinGeneration {
         name: "12.2.0",
         migration_ids: &JELLYFIN_12_0_MIGRATIONS,
         additional_ids: &JELLYFIN_12_2_ADDITIVE_MIGRATIONS,
         optional_ids: &JELLYFIN_12_2_OPTIONAL_MIGRATIONS,
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 30, 32, 40],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 40, 54],
     },
 ];
 
@@ -1614,7 +1703,7 @@ impl JellyfinGeneration {
 }
 
 /// The generation whose id set equals `applied` (sorted), if any.
-fn match_generation(applied: &[String]) -> Option<&'static JellyfinGeneration> {
+pub(crate) fn match_generation(applied: &[String]) -> Option<&'static JellyfinGeneration> {
     JELLYFIN_GENERATIONS.iter().find(|g| g.matches(applied))
 }
 
@@ -1676,7 +1765,8 @@ pub struct AdoptionState {
 /// refused loudly rather than half-adopted. On adoption the file is copied
 /// aside once (`<db>.pre-ferrofin`); then, in **one transaction**, that
 /// generation's `baselined_versions` are recorded in `_sqlx_migrations`
-/// without executing (the database already has their shape) and a
+/// without executing (the database already has their shape, or must not get
+/// their data change) and a
 /// `FerrofinAdoption` row is written — the durable "this database was newly
 /// adopted from generation X" fact the one-shot boot repairs key on. The
 /// caller's normal `MIGRATOR.run` then applies everything else.
@@ -1771,6 +1861,29 @@ async fn adopt_jellyfin_database(
         "adopted an existing Jellyfin database in place"
     );
     Ok(())
+}
+
+/// [`Database::jellyfin_migration_applied`] on one connection, so a boot
+/// repair can read it inside its own transaction.
+pub(crate) async fn jellyfin_migration_applied(
+    conn: &mut sqlx::SqliteConnection,
+    migration_id: &str,
+) -> Result<bool> {
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory'",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+    let applied: Option<i64> = sqlx::query_scalar(
+        r#"SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = ?1 LIMIT 1"#,
+    )
+    .bind(migration_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(applied.is_some())
 }
 
 /// The code-created adoption record — like `_sqlx_migrations`, it lives
@@ -2000,7 +2113,7 @@ fn log_is_empty(path: &std::path::Path) -> bool {
 /// The temporary name a snapshot is written under until it is complete
 /// (`backup` with `.partial` appended), after removing whatever an earlier,
 /// interrupted attempt left there.
-fn start_snapshot(backup: &std::path::Path) -> Result<std::path::PathBuf> {
+pub(crate) fn start_snapshot(backup: &std::path::Path) -> Result<std::path::PathBuf> {
     let mut partial = backup.as_os_str().to_owned();
     partial.push(".partial");
     let partial = std::path::PathBuf::from(partial);
@@ -2022,7 +2135,7 @@ fn start_snapshot(backup: &std::path::Path) -> Result<std::path::PathBuf> {
 /// crash. Until then only `partial` exists, so a snapshot that a full disk or a
 /// kill cut short is never taken for a complete one: the next attempt removes
 /// it and starts over.
-fn publish_snapshot(partial: &std::path::Path, backup: &std::path::Path) -> Result<()> {
+pub(crate) fn publish_snapshot(partial: &std::path::Path, backup: &std::path::Path) -> Result<()> {
     let failed = |source| crate::DbError::Backup {
         path: backup.display().to_string(),
         source,
@@ -2040,7 +2153,7 @@ fn publish_snapshot(partial: &std::path::Path, backup: &std::path::Path) -> Resu
 /// Passes `written` through, removing the half-written `partial` first when
 /// it failed: a copy cut short by a full disk must not keep holding the space
 /// the migrations after it need.
-fn abandon_on_error(partial: &std::path::Path, written: Result<()>) -> Result<()> {
+pub(crate) fn abandon_on_error<T>(partial: &std::path::Path, written: Result<T>) -> Result<T> {
     if written.is_err()
         && let Err(error) = std::fs::remove_file(partial)
         && error.kind() != std::io::ErrorKind::NotFound
@@ -2084,7 +2197,7 @@ fn log_kept_snapshot(backup: &std::path::Path) {
 
 /// The `VACUUM INTO` statement that writes a copy of the database to `dest`,
 /// its quotes doubled for the SQL string literal.
-fn vacuum_into(dest: &std::path::Path) -> String {
+pub(crate) fn vacuum_into(dest: &std::path::Path) -> String {
     let dest = dest.to_string_lossy().replace('\'', "''");
     format!("VACUUM INTO '{dest}'")
 }
@@ -2244,6 +2357,29 @@ async fn log_dangling_row_cleanup(conn: &mut sqlx::SqliteConnection) -> Result<(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Drops the planner statistics `ANALYZE` writes, `sqlite_stat1` and
+/// `sqlite_stat4`, and says whether there were any. Ferrofin's plan pins and
+/// `EXPLAIN QUERY PLAN` tests assume the planner has none. `0033` dropped
+/// `sqlite_stat1` once, but the Optimize Database task's `PRAGMA optimize`
+/// recreated both on every server that ran long enough, and a manual
+/// `ANALYZE` would too, so this runs on every boot rather than as a
+/// migration. Beside a previous version still running, a statistics table its
+/// task writes after this ran stays until the next boot.
+async fn drop_planner_statistics(conn: &mut sqlx::SqliteConnection) -> Result<bool> {
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('sqlite_stat1', 'sqlite_stat4')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if present > 0 {
+        sqlx::raw_sql("DROP TABLE IF EXISTS sqlite_stat1; DROP TABLE IF EXISTS sqlite_stat4;")
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(present > 0)
 }
 
 /// How many prepared statements each pooled connection keeps when the
@@ -2430,6 +2566,24 @@ pub fn init_sqlite() -> bool {
 #[cfg(test)]
 mod tests {
 
+    /// A start's record is written, replaced by a later build's, and removed
+    /// by a start whose conversions did not all succeed (gl-1952); removing
+    /// it again is a no-op.
+    #[tokio::test]
+    async fn a_start_record_is_written_and_cleared() {
+        let db = Database::connect_in_memory().await.expect("memory");
+        db.run_migrations().await.expect("migrate");
+        db.record_started("v1").await.expect("record");
+        db.record_started("v2").await.expect("record again");
+        assert_eq!(
+            db.meta_get(STARTED_KEY).await.expect("read").as_deref(),
+            Some("v2")
+        );
+        db.clear_started().await.expect("clear");
+        db.clear_started().await.expect("clear again");
+        assert_eq!(db.meta_get(STARTED_KEY).await.expect("read"), None);
+    }
+
     /// The gate on the post-migration `foreign_key_check`.
     ///
     /// The check is skipped on a boot whose `MIGRATOR.run` applied nothing —
@@ -2462,6 +2616,29 @@ mod tests {
             memory.snapshot_once("db.pre-rehome").await.expect("memory"),
             None
         );
+    }
+
+    /// Temporary storage stays on disk: the bundled SQLite's compile-time
+    /// default, which no connection overrides, so the Optimize Database task's
+    /// vacuum writes its copy of the database to a file, as Jellyfin's does
+    /// under its `temp_store=1`.
+    #[tokio::test]
+    async fn temp_store_stays_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("jellyfin.db");
+        let db = Database::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .expect("connect");
+        for (name, pool) in [("writer", db.writer()), ("readers", db.pool())] {
+            let (on_disk, temp_store): (bool, i64) = sqlx::query_as(
+                "SELECT sqlite_compileoption_used('TEMP_STORE=1'), temp_store FROM pragma_temp_store",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("compile options");
+            assert!(on_disk, "built with SQLITE_TEMP_STORE=1");
+            assert_eq!(temp_store, 0, "the {name} pool overrides the default");
+        }
     }
 
     /// An existing repair snapshot is kept as an earlier boot left it, and
@@ -3682,21 +3859,19 @@ mod tests {
         // Saturate the 2-connection reader pool with slow-ish reads while a
         // write goes through the dedicated writer — the write must not wait on
         // (or error against) the reader pool. WAL keeps them independent.
-        let readers: Vec<_> = (0..2)
-            .map(|_| {
-                let db = db.clone();
-                tokio::spawn(async move {
-                    // A long JOIN-ish scan holds a reader connection a while.
-                    let _: i64 = sqlx::query_scalar(
-                        r#"SELECT COUNT(*) FROM "BaseItems" a, "BaseItems" b, "BaseItems" c"#,
-                    )
-                    .fetch_one(db.pool())
-                    .await
-                    .expect("read");
-                    0
-                })
+        let readers: Vec<_> = Vec::from_fn(2, |_| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                // A long JOIN-ish scan holds a reader connection a while.
+                let _: i64 = sqlx::query_scalar(
+                    r#"SELECT COUNT(*) FROM "BaseItems" a, "BaseItems" b, "BaseItems" c"#,
+                )
+                .fetch_one(db.pool())
+                .await
+                .expect("read");
+                0
             })
-            .collect();
+        });
         sqlx::query(
             r#"INSERT INTO "ActivityLogs"
                ("Name","Type","UserId","DateCreated","LogSeverity","RowVersion")
@@ -3872,6 +4047,31 @@ mod tests {
             > 0
     }
 
+    /// Statistics an earlier `OptimizeDatabaseTask` (`PRAGMA optimize`) or a
+    /// hand-run `ANALYZE` left behind are dropped on the next boot, `stat4`
+    /// with `stat1`, and a boot with none to drop opens as before.
+    #[tokio::test]
+    async fn every_boot_drops_the_planner_statistics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("sqlite://{}", dir.path().join("ferrofin.db").display());
+        let db = Database::connect(&url).await.expect("connect");
+        // The placeholder `BaseItems` row gives `ANALYZE` an indexed table to sample.
+        sqlx::query("ANALYZE")
+            .execute(db.writer())
+            .await
+            .expect("analyze");
+        assert!(table_exists(&db, "sqlite_stat1").await);
+        assert!(table_exists(&db, "sqlite_stat4").await);
+        db.close().await;
+
+        for _ in 0..2 {
+            let db = Database::connect(&url).await.expect("reopen");
+            assert!(!table_exists(&db, "sqlite_stat1").await);
+            assert!(!table_exists(&db, "sqlite_stat4").await);
+            db.close().await;
+        }
+    }
+
     #[test]
     fn the_convergence_migration_is_never_baselined() {
         for generation in &JELLYFIN_GENERATIONS {
@@ -3881,6 +4081,18 @@ mod tests {
                 generation.name
             );
             assert!(generation.baselined_versions.contains(&7));
+            // `0010` would date Jellyfin's undated played rows with the adoption time.
+            assert!(
+                generation.baselined_versions.contains(&10),
+                "{}: 0010 must not run on an adopted database",
+                generation.name
+            );
+            // `0054` would clear a position a client set on a song through the API.
+            assert!(
+                generation.baselined_versions.contains(&54),
+                "{}: 0054 must not run on an adopted database",
+                generation.name
+            );
         }
         let by_name = |name: &str| {
             JELLYFIN_GENERATIONS
@@ -4001,6 +4213,166 @@ mod tests {
         Database::connect_sized(&url, Some(2))
             .await
             .expect("re-open after adoption");
+    }
+
+    /// Jellyfin leaves a played row without a date on purpose: marking one
+    /// version played marks its alternates played without a date
+    /// (`Video.PropagatePlayedState`), as does a `Played`-only
+    /// `POST /UserItems/{id}/UserData`. Adoption keeps the `NULL`: `0010`,
+    /// which dates Ferrofin's own early watch history, is recorded for an
+    /// adopted database without running.
+    #[tokio::test]
+    async fn adoption_keeps_a_played_row_without_a_date() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("jellyfin.db");
+        seed_jellyfin_fixture(&path, &JELLYFIN_10_11_8_MIGRATIONS).await;
+        {
+            use sqlx::ConnectOptions;
+            let mut conn = SqliteConnectOptions::new()
+                .filename(&path)
+                .connect()
+                .await
+                .expect("open fixture db");
+            sqlx::raw_sql(
+                r#"INSERT INTO "Users"
+                    ("Id","AuthenticationProviderId","DisplayCollectionsView","DisplayMissingEpisodes",
+                     "EnableAutoLogin","EnableLocalPassword","EnableNextEpisodeAutoPlay",
+                     "EnableUserPreferenceAccess","HidePlayedInLatest","InternalId",
+                     "InvalidLoginAttemptCount","MaxActiveSessions","MustUpdatePassword",
+                     "PasswordResetProviderId","PlayDefaultAudioTrack","RememberAudioSelections",
+                     "RememberSubtitleSelections","RowVersion","SubtitleMode","SyncPlayAccess","Username")
+                   VALUES ('EEF5FFE4-B970-4ED2-8CE8-F1881E032051','auth',0,0,0,0,1,1,1,1,0,0,0,
+                           'reset',1,1,1,0,0,0,'viewer');
+                   INSERT INTO "BaseItems" ("Id","IsFolder","IsInMixedFolder","IsLocked","IsMovie",
+                     "IsRepeat","IsSeries","IsVirtualItem","Type")
+                   VALUES ('00000000-0000-0000-0000-0000000000AA',0,0,0,1,0,0,0,
+                           'MediaBrowser.Controller.Entities.Movies.Movie'),
+                          ('00000000-0000-0000-0000-0000000000BB',0,0,0,1,0,0,0,
+                           'MediaBrowser.Controller.Entities.Movies.Movie');
+                   INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite",
+                     "LastPlayedDate","PlayCount","PlaybackPositionTicks","Played")
+                   VALUES ('00000000-0000-0000-0000-0000000000AA',
+                           'EEF5FFE4-B970-4ED2-8CE8-F1881E032051','aa',0,
+                           '2025-05-05 20:15:00.1234567',1,0,1),
+                          ('00000000-0000-0000-0000-0000000000BB',
+                           'EEF5FFE4-B970-4ED2-8CE8-F1881E032051','bb',0,NULL,0,0,1);"#,
+            )
+            .execute(&mut conn)
+            .await
+            .expect("seed a played version and its alternate");
+            sqlx::Connection::close(conn).await.expect("close");
+        }
+
+        let url = format!("sqlite://{}", path.display());
+        let db = Database::connect_sized(&url, Some(2))
+            .await
+            .expect("adoption succeeds");
+        let dates: Vec<(String, Option<String>)> = sqlx::query_as(
+            r#"SELECT "CustomDataKey", "LastPlayedDate" FROM "UserData" ORDER BY 1"#,
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("user data");
+        assert_eq!(
+            dates,
+            [
+                (
+                    "aa".to_owned(),
+                    Some("2025-05-05 20:15:00.1234567".to_owned())
+                ),
+                ("bb".to_owned(), None),
+            ],
+            "adoption dates no play Jellyfin left undated"
+        );
+        // Baselined rows are recorded with no execution time.
+        let ran_for: i64 = sqlx::query_scalar(
+            r#"SELECT execution_time FROM "_sqlx_migrations" WHERE version = 10"#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("0010 is recorded");
+        assert_eq!(ran_for, 0, "0010 is recorded without running");
+    }
+
+    /// A position a client set on a song through `POST /UserItems/{id}/UserData`
+    /// is one Jellyfin keeps, so adoption keeps it: `0054`, which clears the
+    /// positions Ferrofin builds before v1.4.0 saved for songs, is recorded for
+    /// an adopted database without running.
+    #[tokio::test]
+    async fn adoption_keeps_a_songs_position() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("jellyfin.db");
+        seed_jellyfin_fixture(&path, &JELLYFIN_10_11_8_MIGRATIONS).await;
+        {
+            use sqlx::ConnectOptions;
+            let mut conn = SqliteConnectOptions::new()
+                .filename(&path)
+                .connect()
+                .await
+                .expect("open fixture db");
+            sqlx::raw_sql(
+                r#"INSERT INTO "Users"
+                    ("Id","AuthenticationProviderId","DisplayCollectionsView","DisplayMissingEpisodes",
+                     "EnableAutoLogin","EnableLocalPassword","EnableNextEpisodeAutoPlay",
+                     "EnableUserPreferenceAccess","HidePlayedInLatest","InternalId",
+                     "InvalidLoginAttemptCount","MaxActiveSessions","MustUpdatePassword",
+                     "PasswordResetProviderId","PlayDefaultAudioTrack","RememberAudioSelections",
+                     "RememberSubtitleSelections","RowVersion","SubtitleMode","SyncPlayAccess","Username")
+                   VALUES ('EEF5FFE4-B970-4ED2-8CE8-F1881E032051','auth',0,0,0,0,1,1,1,1,0,0,0,
+                           'reset',1,1,1,0,0,0,'listener');
+                   INSERT INTO "BaseItems" ("Id","IsFolder","IsInMixedFolder","IsLocked","IsMovie",
+                     "IsRepeat","IsSeries","IsVirtualItem","Type")
+                   VALUES ('00000000-0000-0000-0000-0000000000AA',0,0,0,0,0,0,0,
+                           'MediaBrowser.Controller.Entities.Audio.Audio');
+                   INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite",
+                     "PlayCount","PlaybackPositionTicks","Played")
+                   VALUES ('00000000-0000-0000-0000-0000000000AA',
+                           'EEF5FFE4-B970-4ED2-8CE8-F1881E032051','aa',0,1,2000000000,0);"#,
+            )
+            .execute(&mut conn)
+            .await
+            .expect("seed a song with a position");
+            sqlx::Connection::close(conn).await.expect("close");
+        }
+
+        let url = format!("sqlite://{}", path.display());
+        let db = Database::connect_sized(&url, Some(2))
+            .await
+            .expect("adoption succeeds");
+        let position: i64 = sqlx::query_scalar(r#"SELECT "PlaybackPositionTicks" FROM "UserData""#)
+            .fetch_one(db.pool())
+            .await
+            .expect("user data");
+        assert_eq!(
+            position, 2_000_000_000,
+            "adoption keeps the song's position"
+        );
+        let ran_for: i64 = sqlx::query_scalar(
+            r#"SELECT execution_time FROM "_sqlx_migrations" WHERE version = 54"#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("0054 is recorded");
+        assert_eq!(ran_for, 0, "0054 is recorded without running");
+    }
+
+    /// A Ferrofin-native database keeps `0010`'s backfill: there a played row
+    /// without a date is history an early build failed to date at playback
+    /// start.
+    #[tokio::test]
+    async fn a_native_database_dates_its_undated_played_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ferrofin.db");
+        let url = seed_pre_0007_database(&path).await;
+        let db = Database::connect_sized(&url, Some(1))
+            .await
+            .expect("upgrade");
+        let dated: Vec<bool> =
+            sqlx::query_scalar(r#"SELECT "LastPlayedDate" IS NOT NULL FROM "UserData""#)
+                .fetch_all(db.pool())
+                .await
+                .expect("user data");
+        assert_eq!(dated, [true], "0010 dated the native played row");
     }
 
     /// Applies the two 10.11.10 schema steps to a seeded 10.11.8 fixture, the
@@ -4131,6 +4503,101 @@ mod tests {
         Database::connect_sized(&url, Some(2))
             .await
             .expect("re-open after adoption");
+    }
+
+    /// Jellyfin's `UpdateNormalizedUsername` saves every user it changes, and EF
+    /// bumps each one's `RowVersion`. Upgrading 10.11.8 changes every key (from
+    /// `AddNormalizedUsername`'s ''), an all-caps name's included; a 10.11.11
+    /// database already ran it, so adopting one bumps nothing.
+    #[rstest::rstest]
+    #[case::from_10_11_8(false, [4, 1, 8])]
+    #[case::from_10_11_11(true, [3, 0, 7])]
+    #[tokio::test]
+    async fn adoption_bumps_row_versions_as_update_normalized_username_does(
+        #[case] newer: bool,
+        #[case] expected: [i64; 3],
+    ) {
+        use sqlx::ConnectOptions;
+        async fn read(db: &Database) -> Vec<(String, i64)> {
+            sqlx::query_as(
+                r#"SELECT "NormalizedUsername", "RowVersion" FROM "Users" ORDER BY "Id""#,
+            )
+            .fetch_all(db.pool())
+            .await
+            .expect("users")
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("jellyfin.db");
+        let mut ids = JELLYFIN_10_11_8_MIGRATIONS.to_vec();
+        if newer {
+            ids.extend(JELLYFIN_10_11_X_ADDITIVE_MIGRATIONS);
+        }
+        seed_jellyfin_fixture(&path, &ids).await;
+        let users = [("a", "münchen", 3), ("b", "ı", 0), ("c", "ADMIN", 7)];
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .expect("open fixture db");
+        if newer {
+            sqlx::query(r#"ALTER TABLE "Users" ADD "NormalizedUsername" TEXT NOT NULL DEFAULT ''"#)
+                .execute(&mut conn)
+                .await
+                .expect("add column");
+        }
+        for (internal_id, (id, name, row_version)) in (1_i64..).zip(users) {
+            sqlx::query(
+                r#"INSERT INTO "Users" ("Id","AuthenticationProviderId","DisplayCollectionsView",
+                   "DisplayMissingEpisodes","EnableAutoLogin","EnableLocalPassword",
+                   "EnableNextEpisodeAutoPlay","EnableUserPreferenceAccess","HidePlayedInLatest",
+                   "InternalId","InvalidLoginAttemptCount","MaxActiveSessions","MustUpdatePassword",
+                   "PasswordResetProviderId","PlayDefaultAudioTrack","RememberAudioSelections",
+                   "RememberSubtitleSelections","RowVersion","SubtitleMode","SyncPlayAccess",
+                   "Username")
+                   VALUES (?1,'auth',0,0,0,0,1,1,1,?2,0,0,0,'reset',1,1,1,?3,0,0,?4)"#,
+            )
+            .bind(id)
+            .bind(internal_id)
+            .bind(row_version)
+            .bind(name)
+            .execute(&mut conn)
+            .await
+            .expect("insert user");
+            if newer {
+                sqlx::query(r#"UPDATE "Users" SET "NormalizedUsername" = ?2 WHERE "Id" = ?1"#)
+                    .bind(id)
+                    .bind(ferrofin_util::string_extensions::upper_invariant(name))
+                    .execute(&mut conn)
+                    .await
+                    .expect("Jellyfin's key");
+            }
+        }
+        if newer {
+            sqlx::query(
+                r#"CREATE UNIQUE INDEX "IX_Users_NormalizedUsername" ON "Users" ("NormalizedUsername")"#,
+            )
+            .execute(&mut conn)
+            .await
+            .expect("unique index");
+        }
+        sqlx::Connection::close(conn).await.expect("close");
+
+        let url = format!("sqlite://{}", path.display());
+        let db = Database::connect_sized(&url, Some(1))
+            .await
+            .expect("adoption succeeds");
+        let want: Vec<(String, i64)> = ["MÜNCHEN", "ı", "ADMIN"]
+            .into_iter()
+            .map(str::to_owned)
+            .zip(expected)
+            .collect();
+        assert_eq!(read(&db).await, want);
+        // Once: the next boot finds the repair done.
+        drop(db);
+        let db = Database::connect_sized(&url, Some(1))
+            .await
+            .expect("re-open");
+        assert_eq!(read(&db).await, want);
     }
 
     #[rstest::rstest]
@@ -4932,8 +5399,9 @@ mod tests {
                 membership_import_done: false
             })
         );
-        // 0033's hygiene ran on this path too.
+        // 0033's hygiene ran on this path too, and the boot drops stat4.
         assert!(!table_exists(&db, "sqlite_stat1").await);
+        assert!(!table_exists(&db, "sqlite_stat4").await);
         let ef_rows: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "__EFMigrationsHistory""#)
             .fetch_one(db.pool())
             .await

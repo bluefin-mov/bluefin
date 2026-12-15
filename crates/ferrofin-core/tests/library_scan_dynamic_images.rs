@@ -112,7 +112,7 @@ async fn scan_generates_the_genre_collage_from_the_library_posters() {
         .expect("the scan generated a Primary for the genre");
     assert_eq!(
         Path::new(&primary.path),
-        meta_root.join(guid_to_db(genre_id)).join("primary.png"),
+        jellyfin_art_dir(tmp.path(), genre_id).join("poster.png"),
         "written into the genre's own art folder"
     );
     let decoded = image::open(&primary.path).expect("a decodable PNG");
@@ -191,7 +191,8 @@ fn png(colour: [u8; 3]) -> Vec<u8> {
 /// is true), with the file's own modification time — so neither a rescan nor
 /// a full-refresh validation draws the collage over it. A row adopted from
 /// Jellyfin stores that path as `%MetadataPath%/Genre/…`, which the item read
-/// expands (gl-848) and every save keeps as stored.
+/// expands (gl-848); every save stores it that way, a Ferrofin row's too
+/// (`ReverseVirtualPath`, gl-1581).
 #[rstest::rstest]
 #[case::ferrofin(false)]
 #[case::adopted(true)]
@@ -323,15 +324,10 @@ async fn an_uploaded_genre_primary_survives_rescans(#[case] adopted: bool) {
             .fetch_one(db.pool())
             .await
             .expect("stored path");
-    let expected = if adopted {
-        "%MetadataPath%/Genre/Crime".to_owned()
-    } else {
-        genre_dir.to_string_lossy().into_owned()
-    };
     assert_eq!(
         stored.as_deref(),
-        Some(expected.as_str()),
-        "the saves keep the path as stored"
+        Some("%MetadataPath%/Genre/Crime"),
+        "every save stores the path tokenised"
     );
 }
 
@@ -514,6 +510,168 @@ async fn a_photo_album_refresh_redraws_its_image_as_its_options_say(
     );
 }
 
+/// Leaves the file at `path` read-only until dropped.
+struct ReadOnly(std::path::PathBuf);
+
+impl ReadOnly {
+    /// `None`, with the file as it was, where a read-only file can still be
+    /// written (running as root).
+    fn new(path: std::path::PathBuf) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        let guard = Self(path);
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&guard.0)
+            .is_ok()
+        {
+            eprintln!("skipped: a read-only file is writable here (running as root?)");
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+/// The path of the row's Primary file.
+async fn primary_path(lib: &PhotoLibrary, id: uuid::Uuid) -> std::path::PathBuf {
+    lib.items
+        .get_image_infos(id)
+        .await
+        .expect("images")
+        .into_iter()
+        .find(|i| i.image_type == ImageType::Primary)
+        .expect("a Primary")
+        .path
+        .into()
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+/// gl-593: the generated Primary is the last of a photo album's providers, so
+/// its refresh's stamp waits for the draw (`RunCustomProvider` counts a
+/// failed draw, and `RefreshMetadata` then stamps nothing), and a drawn image
+/// saves the row even where the walk saved nothing (`SaveInternal`'s
+/// `updateType > None`): its `DateLastSaved`, and so its Etag, moves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_album_refresh_stamp_waits_for_its_draw() {
+    let lib = PhotoLibrary::scanned(RED).await;
+    let album = lib.row(BaseItemKind::PhotoAlbum, "Trip").await;
+    let album_id = uuid::Uuid::parse_str(&album.id).expect("id");
+    let first = album
+        .date_last_refreshed
+        .expect("the first scan stamped it");
+    let path = ScanTarget::Paths(vec![lib.album_dir.to_string_lossy().into_owned()]);
+    let above = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::None,
+        image_refresh_mode: MetadataRefreshMode::None,
+        ..MetadataRefreshOptions::default()
+    };
+    let refresh = |mode| {
+        let options = MetadataRefreshOptions {
+            metadata_refresh_mode: mode,
+            image_refresh_mode: mode,
+            ..MetadataRefreshOptions::default()
+        };
+        let lib = &lib;
+        let path = &path;
+        let above = &above;
+        async move {
+            let cancel = ScanCancel::new();
+            lib.scanner
+                .scan_target(
+                    path,
+                    ScanRun::new(&options, above, &cancel).with_passes(ScanPasses::Touched),
+                )
+                .await
+                .expect("refresh");
+        }
+    };
+
+    // A full refresh whose draw cannot replace the album's image file.
+    let primary = primary_path(&lib, album_id).await;
+    {
+        let Some(_guard) = ReadOnly::new(primary.clone()) else {
+            return;
+        };
+        refresh(MetadataRefreshMode::FullRefresh).await;
+    }
+    let failed = lib.row(BaseItemKind::PhotoAlbum, "Trip").await;
+    assert_eq!(
+        failed.date_last_refreshed,
+        Some(first),
+        "a failed draw withholds the stamp"
+    );
+
+    // The same refresh, drawn.
+    refresh(MetadataRefreshMode::FullRefresh).await;
+    let drawn = lib.row(BaseItemKind::PhotoAlbum, "Trip").await;
+    assert!(drawn.date_last_refreshed.expect("stamped") > first);
+
+    // A default refresh that changes nothing but the image it draws: the
+    // album lost its Primary, file and all, so the gate opens.
+    lib.persistence
+        .save_item_images(album_id, &[])
+        .await
+        .expect("drop the primary");
+    std::fs::remove_file(&primary).expect("remove the file");
+    refresh(MetadataRefreshMode::Default).await;
+    let redrawn = lib.row(BaseItemKind::PhotoAlbum, "Trip").await;
+    assert_eq!(
+        lib.primary_colour(BaseItemKind::PhotoAlbum, "Trip").await,
+        RED
+    );
+    assert!(
+        redrawn.date_last_saved > drawn.date_last_saved,
+        "the drawn image saved the row"
+    );
+    assert!(
+        redrawn.date_last_refreshed > drawn.date_last_refreshed,
+        "with the stamp the refresh earned"
+    );
+}
+
+/// gl-593: library validation draws the photo albums its walk refreshed in
+/// its closing passes too, so a full-refresh validation whose album draw
+/// fails leaves the album as last refreshed, and the next one stamps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_validation_withholds_the_stamp_of_a_failed_album_draw() {
+    let lib = PhotoLibrary::scanned(RED).await;
+    let album = lib.row(BaseItemKind::PhotoAlbum, "Trip").await;
+    let album_id = uuid::Uuid::parse_str(&album.id).expect("id");
+    let first = album.date_last_refreshed.expect("stamped");
+    let full = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+        image_refresh_mode: MetadataRefreshMode::FullRefresh,
+        ..MetadataRefreshOptions::default()
+    };
+    {
+        let Some(_guard) = ReadOnly::new(primary_path(&lib, album_id).await) else {
+            return;
+        };
+        lib.scanner.scan_with(None, &full).await.expect("scan");
+    }
+    assert_eq!(
+        lib.row(BaseItemKind::PhotoAlbum, "Trip")
+            .await
+            .date_last_refreshed,
+        Some(first),
+        "a failed draw withholds the stamp"
+    );
+    lib.scanner.scan_with(None, &full).await.expect("scan");
+    assert!(
+        lib.row(BaseItemKind::PhotoAlbum, "Trip")
+            .await
+            .date_last_refreshed
+            .expect("stamped")
+            > first
+    );
+}
+
 /// gl-590: a Primary uploaded to a photo album whose library does not save
 /// local metadata stays in the album's internal folder, as upstream's does,
 /// and a default rescan finds it current and leaves it alone.
@@ -608,12 +766,7 @@ async fn uploads_save_beside_their_path_for_the_overriding_kinds(
     let images = lib.items.get_image_infos(id).await.expect("images");
     let want = match beside {
         Some(name) => path.join(name),
-        None => lib
-            .tmp
-            .path()
-            .join("metadata/library")
-            .join(guid_to_db(id))
-            .join("primary.png"),
+        None => jellyfin_art_dir(lib.tmp.path(), id).join("poster.png"),
     };
     assert_eq!(
         images
@@ -626,6 +779,154 @@ async fn uploads_save_beside_their_path_for_the_overriding_kinds(
         !lib.tmp.path().join("photos/Mix-poster.png").exists(),
         "nothing written into the media library"
     );
+}
+
+/// gl-1741: "Replace all metadata" with "Replace existing images" removes an
+/// upload wherever the saver put it, and a backdrop the item lists beside
+/// it (`ItemImageProvider.RemoveImages`' `IsSaveLocalMetadataEnabled()`
+/// arm); a file there that the item does not list stays. A box set inside a
+/// media library is opened to it only by the library's "Save artwork into
+/// media folders": without it, the upload in the metadata folder goes and
+/// the media folder is left as it is. In a home-video library, whose images
+/// are its photos, nothing beside the item goes even with the opt-in.
+#[rstest::rstest]
+#[case::box_set(BOX_SET, "data/collections/Mix [boxset]", true, None, true, &[])]
+#[case::music_genre(MUSIC_GENRE, "metadata/MusicGenre/Mix", false, None, true, &[])]
+#[case::box_set_in_a_library(
+    BOX_SET,
+    "photos/Mix [boxset]",
+    true,
+    None,
+    false,
+    &[ImageType::Backdrop]
+)]
+#[case::box_set_in_an_opted_in_library(
+    BOX_SET,
+    "opted/Mix [boxset]",
+    true,
+    Some(CollectionTypeOptions::movies),
+    true,
+    &[]
+)]
+#[case::box_set_in_an_opted_in_home_video_library(
+    BOX_SET,
+    "opted/Mix [boxset]",
+    true,
+    Some(CollectionTypeOptions::homevideos),
+    true,
+    &[ImageType::Primary, ImageType::Backdrop]
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_all_images_removes_the_art_saved_beside_the_item(
+    #[case] type_: &str,
+    #[case] path: &str,
+    #[case] is_folder: bool,
+    #[case] opted_in: Option<CollectionTypeOptions>,
+    #[case] saved_beside: bool,
+    #[case] kept: &[ImageType],
+) {
+    let lib = PhotoLibrary::scanned(RED).await;
+    if let Some(kind) = opted_in {
+        let opted = lib.tmp.path().join("opted");
+        std::fs::create_dir_all(&opted).expect("library folder");
+        lib.vf
+            .add_virtual_folder(
+                "Opted",
+                Some(kind),
+                &LibraryOptions {
+                    path_infos: vec![MediaPathInfo {
+                        path: opted.to_string_lossy().into_owned(),
+                    }],
+                    save_local_metadata: true,
+                    ..LibraryOptions::default()
+                },
+            )
+            .await
+            .expect("opted-in library");
+    }
+    let id = uuid::Uuid::new_v4();
+    let path = lib.tmp.path().join(path);
+    std::fs::create_dir_all(&path).expect("item folder");
+    lib.persistence
+        .save_items(&[BaseItemEntity {
+            id: guid_to_db(id),
+            type_: type_.to_owned(),
+            name: Some("Mix".to_owned()),
+            path: Some(path.to_string_lossy().into_owned()),
+            is_folder,
+            // Refreshed before: a Default refresh asks no remote provider.
+            date_last_refreshed: Some(chrono::Utc::now()),
+            ..BaseItemEntity::default()
+        }])
+        .await
+        .expect("row");
+    let manager = lib.uploader().await;
+    manager
+        .save_image(id, &png(BLUE), "image/png", ImageType::Primary, None)
+        .await
+        .expect("upload");
+    let backdrop = path.join("backdrop.png");
+    let unlisted = path.join("notes.png");
+    for file in [&backdrop, &unlisted] {
+        std::fs::write(file, png(RED)).expect("beside file");
+    }
+    let mut images = lib.items.get_image_infos(id).await.expect("images");
+    let upload = images
+        .iter()
+        .find(|i| i.image_type == ImageType::Primary)
+        .map(|i| std::path::PathBuf::from(&i.path))
+        .expect("the upload");
+    assert_eq!(
+        upload.starts_with(&path),
+        saved_beside,
+        "{}",
+        upload.display()
+    );
+    images.push(ferrofin_traits::options::ItemImageInfo {
+        path: backdrop.to_string_lossy().into_owned(),
+        image_type: ImageType::Backdrop,
+        date_modified: chrono::Utc::now(),
+        width: 0,
+        height: 0,
+        blur_hash: None,
+    });
+    lib.persistence
+        .save_item_images(id, &images)
+        .await
+        .expect("backdrop row");
+
+    manager
+        .refresh_single_item(
+            id,
+            &MetadataRefreshOptions {
+                remove_old_metadata: true,
+                replace_all_images: true,
+                ..MetadataRefreshOptions::default()
+            },
+        )
+        .await
+        .expect("refresh");
+
+    let left: Vec<ImageType> = lib
+        .items
+        .get_image_infos(id)
+        .await
+        .expect("images")
+        .iter()
+        .map(|i| i.image_type)
+        .collect();
+    assert_eq!(left, kept);
+    assert_eq!(
+        upload.exists(),
+        kept.contains(&ImageType::Primary),
+        "the upload"
+    );
+    assert_eq!(
+        backdrop.exists(),
+        kept.contains(&ImageType::Backdrop),
+        "the listed backdrop"
+    );
+    assert!(unlisted.exists(), "a file the item does not list stays");
 }
 
 /// A library tile is recorded as any saved image is: its size and blurhash
@@ -915,6 +1216,175 @@ async fn a_library_whose_locations_changed_redraws_its_tile() {
         !restarted.take_library_requires_refresh(library_id),
         "unchanged locations require no refresh"
     );
+}
+
+/// The `UserRootFolder` row the library hangs under.
+async fn user_root_of(lib: &PhotoLibrary) -> BaseItemEntity {
+    lib.items
+        .get_item_list(&InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::UserRootFolder],
+            ..InternalItemsQuery::default()
+        })
+        .await
+        .expect("query")
+        .into_iter()
+        .next()
+        .expect("the root the library hangs under")
+}
+
+/// gl-595: the `AggregateFolder`'s refresh (`ScanTarget::All` with the
+/// folder-refresh closing passes, told apart from the user root's) runs its
+/// own `FolderImageProvider`, forced by a full refresh and stamped; the user
+/// root's refresh of every library leaves the aggregate alone.
+#[rstest::rstest]
+#[case::aggregate(true)]
+#[case::user_root(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_aggregate_folders_refresh_draws_its_own_image(#[case] aggregate: bool) {
+    let lib = PhotoLibrary::scanned(RED).await;
+    let root = uuid::Uuid::new_v4();
+    lib.persistence
+        .save_items(&[BaseItemEntity {
+            id: guid_to_db(root),
+            type_: "MediaBrowser.Controller.Entities.AggregateFolder".to_owned(),
+            name: Some("root".to_owned()),
+            path: Some(lib.tmp.path().join("root").to_string_lossy().into_owned()),
+            is_folder: true,
+            ..BaseItemEntity::default()
+        }])
+        .await
+        .expect("aggregate");
+    let library = lib.row(BaseItemKind::CollectionFolder, "Photos").await;
+    let library_id = uuid::Uuid::parse_str(&library.id).expect("id");
+    lib.persistence
+        .set_ancestors(library_id, &[root])
+        .await
+        .expect("ancestors");
+
+    let full = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+        image_refresh_mode: MetadataRefreshMode::FullRefresh,
+        ..MetadataRefreshOptions::default()
+    };
+    let cancel = ScanCancel::new();
+    lib.scanner
+        .scan_target(
+            &ScanTarget::All,
+            ScanRun::new(&full, &full, &cancel)
+                .with_passes(ScanPasses::Touched)
+                .with_aggregate(aggregate),
+        )
+        .await
+        .expect("refresh");
+    let row = lib.row(BaseItemKind::AggregateFolder, "root").await;
+    let images = lib.items.get_image_infos(root).await.expect("images");
+    assert_eq!(
+        images.iter().any(|i| i.image_type == ImageType::Primary),
+        aggregate,
+        "{images:?}"
+    );
+    assert_eq!(row.date_last_refreshed.is_some(), aggregate);
+}
+
+/// gl-950: library validation refreshes the user root at its opening, as
+/// upstream's `ValidateTopLibraryFolders` does, before any library is walked:
+/// a fresh library's first validation finds no tile to copy and records the
+/// refresh; the next validation copies the tile the first one drew.
+#[tokio::test(flavor = "multi_thread")]
+async fn library_validation_refreshes_the_user_root_before_the_walk() {
+    let lib = PhotoLibrary::scanned(RED).await;
+    let root = user_root_of(&lib).await;
+    let root_id = uuid::Uuid::parse_str(&root.id).expect("id");
+    assert!(
+        root.date_last_refreshed.is_some(),
+        "the first validation records the root's refresh"
+    );
+    assert!(
+        lib.items
+            .get_image_infos(root_id)
+            .await
+            .expect("images")
+            .is_empty(),
+        "no library tile existed when the root was refreshed"
+    );
+
+    lib.scanner.scan_all().await.expect("scan");
+    let copy = primary_of(&lib.items, root_id).await;
+    assert_eq!(
+        image::open(&copy.path)
+            .expect("decodable")
+            .to_rgb8()
+            .get_pixel(10, 10)
+            .0,
+        dimmed(RED),
+        "the next validation copies the library's tile"
+    );
+}
+
+/// gl-950: every library validation refreshes the user root, as upstream's
+/// `ValidateTopLibraryFolders` does (`GetUserRootFolder().RefreshMetadata()`,
+/// Default options). A root never refreshed runs every provider, so its
+/// current image is recopied from the library tile past the date gate, and
+/// its `DateLastRefreshed` is stamped; the next validation leaves both.
+#[tokio::test(flavor = "multi_thread")]
+async fn library_validation_refreshes_the_user_root() {
+    const GREEN: [u8; 3] = [30, 180, 30];
+    let lib = PhotoLibrary::scanned(RED).await;
+    let root = uuid::Uuid::parse_str(&user_root_of(&lib).await.id).expect("id");
+    let colour = || async {
+        image::open(primary_of(&lib.items, root).await.path)
+            .expect("decodable")
+            .to_rgb8()
+            .get_pixel(10, 10)
+            .0
+    };
+    // A root whose current copy was drawn before it was ever refreshed (a
+    // root row written by an older Ferrofin carries no stamp).
+    let mut row = user_root_of(&lib).await;
+    row.date_last_refreshed = None;
+    lib.persistence
+        .save_items(std::slice::from_ref(&row))
+        .await
+        .expect("unstamp");
+    let dir = jellyfin_art_dir(lib.tmp.path(), root);
+    std::fs::create_dir_all(&dir).expect("art dir");
+    let copy = dir.join("primary.png");
+    let draw_green = || async {
+        image::RgbImage::from_pixel(40, 60, image::Rgb(GREEN))
+            .save(&copy)
+            .expect("copy");
+        set_primary_of(
+            &lib.items,
+            &lib.persistence,
+            root,
+            &copy.to_string_lossy(),
+            // Its file's time: an image touched on disk since is redrawn.
+            std::fs::metadata(&copy)
+                .and_then(|meta| meta.modified())
+                .expect("mtime")
+                .into(),
+        )
+        .await;
+    };
+    draw_green().await;
+
+    lib.scanner.scan_all().await.expect("scan");
+    assert_eq!(
+        colour().await,
+        dimmed(RED),
+        "the root's first refresh runs every provider"
+    );
+    let stamped = user_root_of(&lib).await.date_last_refreshed;
+    assert!(stamped.is_some(), "the root's refresh is recorded");
+
+    draw_green().await;
+    lib.scanner.scan_all().await.expect("scan");
+    assert_eq!(
+        colour().await,
+        GREEN,
+        "a refreshed root's current image is behind its gate"
+    );
+    assert_eq!(user_root_of(&lib).await.date_last_refreshed, stamped);
 }
 
 /// The row's Primary image row.
@@ -1336,7 +1806,7 @@ async fn a_media_subfolder_image_is_not_the_librarys() {
             .expect("id");
     let primary = primary_of(&lib.items, library).await.path;
     assert!(
-        primary.ends_with("primary.png") && !primary.contains("Trip"),
+        primary.ends_with("poster.png") && !primary.contains("Trip"),
         "the library keeps its collage: {primary}"
     );
 }

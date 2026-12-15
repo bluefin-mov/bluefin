@@ -42,7 +42,7 @@ impl From<BodyError> for CatalogFetchError {
     fn from(value: BodyError) -> Self {
         match value {
             BodyError::Read(_) => Self::Unavailable,
-            BodyError::TooLarge => Self::InvalidResponse,
+            BodyError::Decode(_) | BodyError::TooLarge => Self::InvalidResponse,
         }
     }
 }

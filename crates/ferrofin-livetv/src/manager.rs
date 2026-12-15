@@ -15,6 +15,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
+use ferrofin_util::numeric_collation::invariant_numeric_cmp;
+use ferrofin_util::string_extensions::lower_invariant;
 use sqlx::{QueryBuilder, Row, Sqlite};
 use uuid::Uuid;
 
@@ -42,34 +44,32 @@ use ferrofin_traits::media_encoding::MediaEncoder;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery, ItemImageInfo};
 use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository, ParentalRestrictions};
 use ferrofin_traits::providers::{ParentalRatingScorer, ProviderManager};
-use ferrofin_traits::stubs::{
-    LiveStreamFile, LiveTvChannelQuery, LiveTvManager, RecordingVisibility,
-};
+use ferrofin_traits::stubs::{LiveStreamFile, LiveTvChannelQuery, LiveTvManager};
 use ferrofin_traits::system::LocalApiAccess;
+use ferrofin_traits::tasks::{ScanCancel, TaskProgress};
 use serde::de::DeserializeOwned;
 
 use crate::dvr::{ActiveRecording, RecorderKind, RecordingInput, TimerRecordingInfo};
 use crate::error::LiveTvError;
 use crate::fetch::SourceFetcher;
-use crate::guide_repository::PROGRAM_SELECT;
+use crate::guide_repository::{PROGRAM_SELECT, UserRestrictions};
 use crate::mapping::{
     EpgChannel, EpgChannelData, TunerChannel, epg_channel_for_tuner_channel,
-    eq_ordinal_ignore_case, is_listing_provider_enabled_for_tuner, m3u_channel_id,
+    eq_ordinal_ignore_case, is_listing_provider_enabled_for_tuner, ordinal_ignore_case_key,
     tuner_channel_mapping,
 };
 use crate::projection::{
-    ChannelRow, ProgramImages, ProgramRow as GuideProgramRow, channel_entity,
-    channel_images_update, channel_item_update, is_artwork_url, program_entity,
-    program_images_update, program_item_update, remove_fields,
+    ChannelAggregate, ChannelRow, ProgramImages, ProgramRow as GuideProgramRow, carries_tags,
+    channel_aggregate_update, channel_entity, channel_images_update, channel_item_update,
+    is_artwork_url, program_entity, program_images_update, program_item_update, remove_fields,
 };
 use crate::schedules_direct::{SchedulesDirect, SdChannel, SdProgram};
 use crate::stream::{LiveStreamHandle, LiveStreamKind, TunerStreamSource};
 use crate::xmltv::{Xmltv, XmltvChannel, XmltvProgramme, read_xmltv_each};
 use crate::xmltv_cache::XmlTvDocument;
 
-/// SQLite's conservative default bind-parameter limit (`SQLITE_MAX_VARIABLE_NUMBER`
-/// is 999 before 3.32, 32766 after); multi-row inserts chunk to stay under it.
-const SQLITE_BIND_LIMIT: usize = 999;
+mod jellyfin_timers;
+pub use jellyfin_timers::{ImportedTimers, import_jellyfin_timers};
 
 /// How many programme item rows one `save_items`/`delete_items`/
 /// `save_item_values_for_items` call carries.
@@ -184,6 +184,10 @@ fn start_day(start_date: &str) -> &str {
 /// Port of `LiveTvDtoService.ServiceName` (v10.11.8 LiveTvDtoService.cs:30).
 const LIVE_TV_SERVICE_NAME: &str = "Emby";
 
+/// The provider key a channel item names its service under
+/// (`GuideManager.ExternalServiceTag`).
+const EXTERNAL_SERVICE_TAG: &str = "ExternalServiceId";
+
 /// The id-scheme version `LiveTvDtoService` appends before hashing.
 ///
 /// Port of `LiveTvDtoService.InternalVersionNumber` (v10.11.8
@@ -217,54 +221,15 @@ fn new_item_id(type_full_name: &str, lowercased_key: &str) -> Uuid {
     ferrofin_common::extensions::get_md5(&format!("{type_full_name}{lowercased_key}"))
 }
 
-/// .NET `string.ToLowerInvariant`, which is **not** Rust's
-/// [`str::to_lowercase`].
-///
-/// `ToLowerInvariant` is documented to perform *simple* case mapping — it maps
-/// each code point independently and never changes the string's length — while
-/// `str::to_lowercase` performs *full*, context-sensitive Unicode lowercasing.
-/// They differ on two things that can reach these hash inputs, because the
-/// programme half of the key embeds the XMLTV `channel` attribute verbatim and
-/// that is arbitrary text:
-///
-/// - **Final sigma.** `str::to_lowercase` implements the `Final_Sigma`
-///   condition, so a trailing `Σ` becomes `ς` (U+03C2); the simple mapping
-///   always yields `σ` (U+03C3). A Greek channel id ending in a capital sigma
-///   would otherwise derive a programme GUID Jellyfin never mints.
-/// - **U+0130** (`İ`). Its *full* lowercase mapping expands to two code points
-///   (`i` + U+0307 combining dot above); the simple mapping is the single
-///   `i`. `SpecialCasing.txt` lists U+0130 as the only **unconditional**
-///   multi-code-point lowercase mapping — every other multi-char entry is
-///   conditional (final sigma above, plus the `lt`/`tr`/`az` locale rules,
-///   which the invariant culture does not apply) — so special-casing it here
-///   makes the rest of the fold exact rather than merely closer.
-///
-/// This lives next to its callers rather than beside
-/// [`ferrofin_common::extensions::get_md5`] (the other .NET string primitive it
-/// is always paired with) only because those are the sole callers; move it
-/// there the moment a second subsystem needs the same fold.
-fn to_lower_invariant(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c == '\u{0130}' {
-            out.push('i');
-            continue;
-        }
-        // `char::to_lowercase` is already context-free, so with U+0130 handled
-        // above it yields exactly one char for every input; the fallback keeps
-        // this total rather than relying on that. The iterator is never empty.
-        out.push(c.to_lowercase().next().unwrap_or(c));
-    }
-    out
-}
-
 /// The internal item GUID of a Live TV channel, from its tuner-facing external id.
 ///
 /// Port of `LiveTvDtoService.GetInternalChannelId` (v10.11.8 LiveTvDtoService.cs:403-408).
+/// Its `ToLowerInvariant` is [`lower_invariant`], the simple per-character fold
+/// that keeps `İ` (U+0130) and maps a final `Σ` to `σ`, never [`str::to_lowercase`].
 fn internal_channel_id(external_id: &str) -> Uuid {
     new_item_id(
         crate::projection::CHANNEL_TYPE_NAME,
-        &to_lower_invariant(&format!(
+        &lower_invariant(&format!(
             "{LIVE_TV_SERVICE_NAME}{external_id}{LIVE_TV_INTERNAL_VERSION}"
         )),
     )
@@ -273,11 +238,12 @@ fn internal_channel_id(external_id: &str) -> Uuid {
 /// The internal item GUID of a Live TV programme, from its listings-facing
 /// external id.
 ///
-/// Port of `LiveTvDtoService.GetInternalProgramId` (v10.11.8 LiveTvDtoService.cs:424-429).
+/// Port of `LiveTvDtoService.GetInternalProgramId` (v10.11.8 LiveTvDtoService.cs:424-429),
+/// folded as [`internal_channel_id`] is.
 fn internal_program_id(external_id: &str) -> Uuid {
     new_item_id(
         crate::projection::PROGRAM_TYPE_NAME,
-        &to_lower_invariant(&format!(
+        &lower_invariant(&format!(
             "{LIVE_TV_SERVICE_NAME}{external_id}{LIVE_TV_INTERNAL_VERSION}"
         )),
     )
@@ -333,7 +299,7 @@ fn add_provider_metadata(
             for channel in lineup.iter_mut() {
                 let tuner = matcher_channel(
                     channel.external_id.clone(),
-                    m3u_channel_id(url, &channel.url),
+                    crate::mapping::m3u_channel_id(url, &channel.url),
                     host_id,
                     channel.guide_key.clone(),
                     channel.number.clone().unwrap_or_default(),
@@ -353,6 +319,25 @@ fn add_provider_metadata(
             }
         }
     }
+}
+
+/// `BaseTunerHost.GetChannels`' `newChannels`: the channels of `lineup` whose
+/// id no earlier tuner of the same type listed, with `listed` holding the ids
+/// those tuners listed and taking these. So a channel two tuners list is the
+/// first tuner's, and one playlist's own repeats stay.
+fn new_channels(
+    listed: &mut HashSet<String>,
+    lineup: Vec<crate::tuner_host::TunerChannel>,
+) -> Vec<crate::tuner_host::TunerChannel> {
+    let new: Vec<_> = lineup
+        .into_iter()
+        .filter(|ch| !listed.contains(&ordinal_ignore_case_key(&ch.external_id)))
+        .collect();
+    listed.extend(
+        new.iter()
+            .map(|ch| ordinal_ignore_case_key(&ch.external_id)),
+    );
+    new
 }
 
 /// Says once per guide refresh how many of a playlist's or guide's artwork
@@ -414,13 +399,17 @@ const PROGRAM_UPSERT_CONFLICT: &str = r#" ON CONFLICT("Id") DO UPDATE SET
                     "IsSports"=excluded."IsSports","ExternalId"=excluded."ExternalId",
                     "IsLive"=excluded."IsLive","ExternalSeriesId"=excluded."ExternalSeriesId",
                     "SeasonNumber"=excluded."SeasonNumber","EpisodeNumber"=excluded."EpisodeNumber",
-                    "ShowId"=excluded."ShowId"
+                    "ShowId"=excluded."ShowId","Etag"=excluded."Etag",
+                    "Audio"=excluded."Audio","IsHD"=excluded."IsHD",
+                    "OriginalAirDate"=excluded."OriginalAirDate",
+                    "SeriesZap2It"=excluded."SeriesZap2It"
                 WHERE "DateCreated" IS NULL
                    OR ("ChannelId","StartDate","EndDate","Title","EpisodeTitle","Overview",
                        "Genres","ImageUrl","ProductionYear","EpisodeNum","IsNew","IsPremiere",
                        "IsRepeat","OfficialRating","IsMovie","IsSeries","IsNews","IsKids",
                        "IsSports","ExternalId","IsLive","ExternalSeriesId","SeasonNumber",
-                       "EpisodeNumber","ShowId")
+                       "EpisodeNumber","ShowId","Etag","Audio","IsHD","OriginalAirDate",
+                       "SeriesZap2It")
                IS NOT (excluded."ChannelId",excluded."StartDate",excluded."EndDate",
                        excluded."Title",excluded."EpisodeTitle",excluded."Overview",
                        excluded."Genres",excluded."ImageUrl",excluded."ProductionYear",
@@ -429,14 +418,17 @@ const PROGRAM_UPSERT_CONFLICT: &str = r#" ON CONFLICT("Id") DO UPDATE SET
                        excluded."IsSeries",excluded."IsNews",excluded."IsKids",
                        excluded."IsSports",excluded."ExternalId",excluded."IsLive",
                        excluded."ExternalSeriesId",excluded."SeasonNumber",
-                       excluded."EpisodeNumber",excluded."ShowId")"#;
+                       excluded."EpisodeNumber",excluded."ShowId",excluded."Etag",
+                       excluded."Audio",excluded."IsHD",excluded."OriginalAirDate",
+                       excluded."SeriesZap2It")"#;
 
 /// The on-disk locations the Live TV engine reads and writes.
 ///
 /// Ports the three application paths the C# Live TV code reaches for:
 /// `IConfigurationManager.GetTranscodePath()` (the live-stream buffer),
 /// `CommonApplicationPaths.DataPath` (`livetv/recordings`), and the
-/// `livetv` named-configuration file that holds `LiveTvOptions`.
+/// `livetv` named-configuration file that holds `LiveTvOptions`; and the
+/// internal metadata directory, which only Ferrofin's own rule reads.
 #[derive(Debug, Clone, Default)]
 pub struct LiveTvPaths {
     /// Where a shared live stream's `{uniqueId}.ts` buffer is written
@@ -445,8 +437,12 @@ pub struct LiveTvPaths {
     /// The server data directory, under which `livetv/recordings` is the
     /// default DVR target (C# `CommonApplicationPaths.DataPath`).
     pub data_dir: PathBuf,
-    /// The `named/livetv.json` file holding the dashboard's `LiveTvOptions`.
+    /// The `livetv.json` file holding the dashboard's `LiveTvOptions`.
     pub options_file: PathBuf,
+    /// The internal metadata directory, the only place a Live TV image row's
+    /// local file is read from
+    /// ([`live_tv_image_is_internal`](ferrofin_traits::options::live_tv_image_is_internal)).
+    pub metadata_dir: ferrofin_util::directory_path::DirectoryPath,
 }
 
 /// Concrete Live TV manager backed by [`Database`] and a [`SourceFetcher`].
@@ -529,7 +525,9 @@ pub struct FerrofinLiveTvManager {
     /// One `CreateRecordingFolders` pass at a time. Upstream's triggers can
     /// overlap, and two passes would each add a "Recordings" library.
     recording_folders_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes writing `named/livetv.json` with a save over the API, which
+    /// One `EnforceKeepUpTo` pass at a time (`_recordingDeleteSemaphore`).
+    keep_up_to_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes writing `livetv.json` with a save over the API, which
     /// holds the same lock
     /// ([`set_recording_library`](Self::set_recording_library)).
     options_write_lock: Arc<OnceLock<Arc<tokio::sync::Mutex<()>>>>,
@@ -553,33 +551,32 @@ pub struct FerrofinLiveTvManager {
     /// Serializes the WRITE half of a guide refresh, so two passes can never
     /// interleave their inserts and prunes.
     ///
-    /// Port of `_taskManager.CancelIfRunningAndQueue<RefreshGuideScheduledTask>()`:
-    /// upstream there is exactly ONE guide-refresh task, and queuing it cancels
-    /// the running one. Ferrofin reaches `refresh_guide` from the scheduled task
-    /// AND from the queued refresh the tuner-host/listings-provider writes
-    /// trigger, so without this two passes could overlap and one's
-    /// `CleanDatabase` prune would delete the listings the other had just
-    /// written.
+    /// Upstream there is exactly ONE guide-refresh task, and the task registry
+    /// runs one of its runs at a time: a Live TV configuration write cancels
+    /// the running one and queues the next
+    /// (`_taskManager.CancelIfRunningAndQueue<RefreshGuideScheduledTask>()`, as
+    /// here). This lock is for a caller of `refresh_guide` outside the task:
+    /// without it two passes could overlap and one's `CleanDatabase` prune
+    /// would delete the listings the other had just written.
     ///
-    /// It is taken AFTER every fetch has returned, never around one: upstream
-    /// cancels the in-flight refresh, we queue behind it (a pass a newer one
-    /// supersedes skips its write, see `refresh_generation`), and queuing behind
-    /// a lock that is waiting on a third-party HTTP source is how one wedged
-    /// tuner URL stalls the whole subsystem. It does cover each guide document's
+    /// It is taken AFTER every fetch has returned, never around one: a pass
+    /// queues behind the one writing (a pass a newer one supersedes skips its
+    /// write, see `refresh_generation`), and queuing behind a lock that is
+    /// waiting on a third-party HTTP source is how one wedged tuner URL stalls
+    /// the whole subsystem. It does cover each guide document's
     /// second, local read (`insert_programs` keeps only the airings of the
     /// channels the stored lineup binds), which is bounded by the document,
     /// not by a remote source.
     guide_lock: Arc<tokio::sync::Mutex<()>>,
     /// Counts guide refreshes, so a newer one supersedes an older one still
-    /// fetching: the half of `CancelIfRunningAndQueue` the write lock does not
-    /// give.
+    /// fetching, for passes the task registry does not order (see
+    /// `guide_lock`): a run of the task is stopped through its own token
+    /// instead.
     ///
     /// Every refresh takes the next generation. A pass that finds a newer
     /// generation stops asking Schedules Direct for more stations and skips its
     /// write half; the newer pass rewrites the guide from the current
-    /// configuration. Without it, the two saves of jellyfin-web's SD setup and
-    /// every mapping edit would each run a full SD pass, up to three requests
-    /// per bound station, against SD's daily request limit.
+    /// configuration.
     refresh_generation: Arc<AtomicU64>,
     /// The Schedules Direct listings provider (and its country list), sharing
     /// the fetcher and caching under the application cache directory.
@@ -814,6 +811,15 @@ fn sd_program_class(program: &SdProgram) -> ProgramClass {
 /// each with its end, for `PreCacheImages`.
 type RefreshedAirings = Vec<(Uuid, Option<DateTime<Utc>>)>;
 
+/// One channel's turn of the guide mirror's writes: the items to save, their
+/// values, the listings' images and the external ids.
+type ProgramWrites = (
+    Vec<BaseItemEntity>,
+    Vec<(Uuid, Vec<(i32, String)>)>,
+    Vec<(Uuid, ProgramImages)>,
+    Vec<(Uuid, Vec<(String, String)>)>,
+);
+
 /// A guide write's rows, built as the write draws them.
 ///
 /// Boxed so the iterator's closure types never reach the futures holding it
@@ -836,8 +842,26 @@ struct ProgramRow<'a> {
     genres: Option<String>,
     class: ProgramClass,
     fields: ProgramFields<'a>,
+    /// What the listing sets beyond the airing's own columns.
+    listing: ProgramListing,
     /// The listing's artwork, for the item mirror's `UpdateImages`.
     images: ProgramImages,
+}
+
+/// The `ProgramInfo` fields `GuideManager.GetProgram` stores that only one of
+/// the listings providers fills.
+#[derive(Debug, Clone, Default)]
+struct ProgramListing {
+    /// `Etag`: XMLTV's [`xmltv_etag`], or Schedules Direct's `md5`.
+    etag: Option<String>,
+    /// `Audio` (Schedules Direct), as its stored `ProgramAudio` number.
+    audio: Option<i32>,
+    /// `IsHD` (Schedules Direct).
+    is_hd: Option<bool>,
+    /// `OriginalAirDate` (Schedules Direct), as stored.
+    original_air_date: Option<String>,
+    /// `SeriesProviderIds["Zap2It"]` (Schedules Direct).
+    series_zap2it: Option<String>,
 }
 
 /// The rows one XMLTV airing becomes: one for each tuner channel that takes its
@@ -859,6 +883,11 @@ fn xmltv_program_rows<'a>(
         serde_json::to_string(&prog.categories).ok()
     };
     let class = classes.classify(prog);
+    // Computed by the provider, before `ListingsManager` suffixes the id.
+    let listing = ProgramListing {
+        etag: xmltv_etag(prog, &class),
+        ..ProgramListing::default()
+    };
     channels.iter().map(move |(channel_id, channel_external)| {
         // `ListingsManager.GetProgramsAsync` (v10.11.8
         // ListingsManager.cs:151-155) suffixes the provider's id with
@@ -869,9 +898,10 @@ fn xmltv_program_rows<'a>(
             .as_ref()
             .map(|base| format!("{base}_{channel_external}"));
         let id = external_id.as_deref().map_or_else(
-            // No start attribute means upstream has no id to build
-            // either; keep the row addressable rather than dropping
-            // it, keyed on what it does have.
+            // No readable start: upstream builds the id from year 1, the
+            // same for every such airing of the channel; this one keys it
+            // on the channel and title instead (the parity row's
+            // divergence).
             || internal_program_id(&format!("{channel_external}_{}", prog.title)),
             internal_program_id,
         );
@@ -884,6 +914,7 @@ fn xmltv_program_rows<'a>(
             genres: genres.clone(),
             class: class.clone(),
             fields: ProgramFields::of_xmltv(prog),
+            listing: listing.clone(),
             // `XmlTvListingsProvider.GetProgramInfo`'s `ImageUrl`,
             // `ThumbImageUrl` and `BackdropImageUrl`.
             images: ProgramImages {
@@ -892,6 +923,49 @@ fn xmltv_program_rows<'a>(
                 backdrop: prog.backdrop_image.clone(),
             },
         }
+    })
+}
+
+/// The airing's `ProgramInfo.Etag`, as `XmlTvListingsProvider.GetProgramInfoWithEtag`
+/// computes it over the fields `GetProgramInfo` fills (after its movie reset).
+fn xmltv_etag(prog: &XmltvProgramme, class: &ProgramClass) -> Option<String> {
+    fn non_empty(s: Option<&str>) -> Option<&str> {
+        s.filter(|s| !s.is_empty())
+    }
+    crate::xmltv_etag::xmltv_program_etag(&crate::xmltv_etag::EtagInput {
+        id: class.external_id.as_deref(),
+        channel_id: &prog.channel_id,
+        // `XmlTvProgram.Title` is null for a programme with no `<title>`.
+        name: (!prog.missing_title).then_some(prog.title.as_str()),
+        official_rating: non_empty(prog.rating.as_deref()),
+        overview: prog.desc.as_deref(),
+        start: prog.start.map(|d| d.to_utc()),
+        end: prog.stop.map(|d| d.to_utc()),
+        genres: prog
+            .categories
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !c.trim().is_empty())
+            .collect(),
+        is_repeat: class.is_repeat,
+        episode_title: class.episode_title.as_deref(),
+        image_url: non_empty(prog.icon.as_deref()),
+        thumb_image_url: non_empty(prog.still_image.as_deref()),
+        backdrop_image_url: non_empty(prog.backdrop_image.as_deref()),
+        is_movie: class.is_movie,
+        is_sports: class.is_sports,
+        // The provider's `Episode?.Episode is not null`, which the movie reset
+        // clears with the episode number.
+        is_series: class.episode_number.is_some(),
+        is_live: prog.is_live,
+        is_news: class.is_news,
+        is_kids: class.is_kids,
+        is_premiere: prog.is_premiere,
+        production_year: prog.year,
+        series_id: class.external_series_id.as_deref(),
+        show_id: Some(&class.show_id),
+        season_number: class.season_number,
+        episode_number: class.episode_number,
     })
 }
 
@@ -922,7 +996,7 @@ struct ProgramClass {
 
 /// The listings provider's category lists (`ListingsProviderInfo`), each
 /// falling back to Jellyfin's defaults when the provider carries none, held
-/// folded by `upper_invariant` so an airing folds only its own categories.
+/// folded by `ordinal_ignore_case_key` so an airing folds only its own categories.
 struct CategoryClasses {
     news: Vec<String>,
     sports: Vec<String>,
@@ -933,15 +1007,15 @@ struct CategoryClasses {
 impl CategoryClasses {
     fn from_provider(provider: &ListingsProviderInfo) -> Self {
         let defaults = ListingsProviderInfo::default();
-        let pick = |own: &Option<Vec<String>>, default: &Option<Vec<String>>| {
-            own.as_ref()
-                .or(default.as_ref())
-                .map(|list| {
-                    list.iter()
-                        .map(|entry| ferrofin_util::string_extensions::upper_invariant(entry))
-                        .collect()
-                })
-                .unwrap_or_default()
+        // A null entry matches no category: upstream's span `Contains` reads it
+        // as empty, and an airing's blank categories are dropped before it.
+        let pick = |own: &Option<Vec<Option<String>>>, default: &Option<Vec<Option<String>>>| {
+            own.as_ref().or(default.as_ref()).map_or_default(|list| {
+                list.iter()
+                    .flatten()
+                    .map(|entry| ordinal_ignore_case_key(entry))
+                    .collect()
+            })
         };
         Self {
             news: pick(&provider.news_categories, &defaults.news_categories),
@@ -952,8 +1026,9 @@ impl CategoryClasses {
     }
 
     /// `programCategories.Any(c => list.Contains(c, OrdinalIgnoreCase))`, over
-    /// a list and categories both already folded by `upper_invariant` (.NET's
-    /// per-character invariant simple uppercase, which `OrdinalIgnoreCase` uses).
+    /// a list and categories both already folded by `ordinal_ignore_case_key`
+    /// (not `upper_invariant`: `OrdinalIgnoreCase` keeps the long `ſ`, which
+    /// `ToUpperInvariant` maps to `S`).
     fn any_in(list: &[String], categories: &[String]) -> bool {
         categories.iter().any(|c| list.contains(c))
     }
@@ -993,7 +1068,7 @@ impl CategoryClasses {
             .categories
             .iter()
             .filter(|c| !c.trim().is_empty())
-            .map(|c| ferrofin_util::string_extensions::upper_invariant(c))
+            .map(|c| ordinal_ignore_case_key(c))
             .collect();
         let (season_number, episode_number) = (prog.season_number, prog.episode_number);
         let is_movie = Self::any_in(&self.movie, &categories);
@@ -1005,15 +1080,25 @@ impl CategoryClasses {
         } else {
             prog.sub_title.clone()
         };
-        let is_series = !is_movie && (episode_number.is_some() || episode_title.is_some());
-        // `program.Title?.GetMD5()`: no title, no series id.
-        let external_series_id = episode_number.filter(|_| !prog.title.is_empty()).map(|_| {
+        // `!string.IsNullOrEmpty(info.EpisodeTitle)`: an empty `<sub-title/>`
+        // is no episode title.
+        let is_series = !is_movie
+            && (episode_number.is_some()
+                || episode_title.as_deref().is_some_and(|t| !t.is_empty()));
+        // `program.Title?.GetMD5()`: an empty title still hashes; none does not.
+        let external_series_id = episode_number.filter(|_| !prog.missing_title).map(|_| {
             ferrofin_common::extensions::get_md5(&prog.title)
                 .simple()
                 .to_string()
         });
         ProgramClass {
-            show_id: Self::show_id(prog, season_number, episode_number),
+            // `if (string.IsNullOrWhiteSpace(program.ProgramId)) { … md5 … } else
+            // { programInfo.ShowId = program.ProgramId; }`.
+            show_id: prog
+                .program_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| Self::show_id(prog, season_number, episode_number)),
             is_movie,
             is_series,
             is_news: Self::any_in(&self.news, &categories),
@@ -1276,6 +1361,7 @@ impl FerrofinLiveTvManager {
             encoder: None,
             recording_library: Arc::new(OnceLock::new()),
             recording_folders_lock: Arc::new(tokio::sync::Mutex::new(())),
+            keep_up_to_lock: Arc::new(tokio::sync::Mutex::new(())),
             options_write_lock: Arc::new(OnceLock::new()),
             self_writes: None,
             release_date_format: crate::recording_metadata::default_release_date_format(),
@@ -1333,7 +1419,7 @@ impl FerrofinLiveTvManager {
     /// Reads the server's `PreferredMetadataLanguage` through `language`, each
     /// time a guide is read, so a changed setting applies to the next read.
     /// It is the language an XMLTV guide is read in when its provider names
-    /// none ([`guide_language`](Self::guide_language)). Without one (tests) a
+    /// none (`guide_language`). Without one (tests) a
     /// guide is read with no language.
     #[must_use]
     pub fn with_metadata_language(
@@ -1363,6 +1449,7 @@ impl FerrofinLiveTvManager {
     }
 
     /// Replaces the tuner HTTP seam (tests serve an in-memory broadcast).
+    #[cfg(test)]
     #[must_use]
     pub fn with_tuner_source(mut self, source: Arc<dyn TunerStreamSource>) -> Self {
         self.tuner_source = source;
@@ -1403,7 +1490,8 @@ impl FerrofinLiveTvManager {
     }
 
     /// Attaches the DTO service the channel/programme projections run through
-    /// (builder form, for tests and simple wiring).
+    /// (builder form, for tests; the composition root uses `set_dto`).
+    #[cfg(test)]
     #[must_use]
     pub fn with_dto(self, dto: Arc<dyn DtoService>) -> Self {
         let _ = self.dto.set(dto);
@@ -1468,9 +1556,13 @@ impl FerrofinLiveTvManager {
     /// `programs` come one group per channel, and each group's images are
     /// read when its turn comes, as upstream pre-caches each channel's
     /// programmes once it has stored them.
-    async fn pre_cache_images(&self, programs: &[RefreshedAirings]) {
+    ///
+    /// A `stop` ends it before the next channel's images, as upstream's
+    /// refresh throws before its next channel; returns whether every
+    /// channel had its turn.
+    async fn pre_cache_images(&self, programs: &[RefreshedAirings], stop: &ScanCancel) -> bool {
         let (Some(store), Some(images)) = (self.item_store.get(), self.images.get()) else {
-            return;
+            return true;
         };
         let max_cache_date = Utc::now() + chrono::Duration::days(PRE_CACHE_DAYS);
         let parallelism = std::thread::available_parallelism()
@@ -1481,7 +1573,12 @@ impl FerrofinLiveTvManager {
         let mut seen: HashSet<String> = HashSet::new();
         let mut failed = 0_usize;
         let mut downloads = tokio::task::JoinSet::new();
+        let mut finished = true;
         for group in programs {
+            if stop.is_cancelled() {
+                finished = false;
+                break;
+            }
             let ids: Vec<Uuid> = group
                 .iter()
                 .filter(|(_, end)| end.is_some_and(|end| end < max_cache_date))
@@ -1512,7 +1609,7 @@ impl FerrofinLiveTvManager {
                     failed += 1;
                 }
                 let providers = Arc::clone(&images.providers);
-                downloads.spawn(async move {
+                downloads.spawn(tracing::Instrument::in_current_span(async move {
                     providers
                         .cached_remote_image(&path)
                         .await
@@ -1520,7 +1617,7 @@ impl FerrofinLiveTvManager {
                             tracing::debug!(%error, "live tv: could not pre-cache a programme image");
                         })
                         .is_ok()
-                });
+                }));
             }
         }
         while let Some(done) = downloads.join_next().await {
@@ -1534,18 +1631,19 @@ impl FerrofinLiveTvManager {
                 "live tv: some programme images could not be pre-cached"
             );
         }
+        finished
     }
 
-    /// The `ChannelPrimaryImageTag` of each channel among `rows` that has a
+    /// The `ChannelPrimaryImageTag` of each of the channels `ids` that has a
     /// Primary image (`LiveTvDtoService.GetImageTag`), by channel id.
-    async fn channel_image_tags(&self, rows: &[&GuideProgramRow]) -> HashMap<Uuid, String> {
+    async fn channel_image_tags(&self, ids: &[Uuid]) -> HashMap<Uuid, String> {
         let mut tags = HashMap::new();
         let (Some(store), Some(images)) = (self.item_store.get(), self.images.get()) else {
             return tags;
         };
-        let ids: Vec<Uuid> = rows
+        let ids: Vec<Uuid> = ids
             .iter()
-            .filter_map(|row| Uuid::parse_str(&row.channel_id).ok())
+            .copied()
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -1628,8 +1726,13 @@ impl FerrofinLiveTvManager {
             return Ok(());
         };
         let view_id = self.live_tv_view_id().await;
-        let rows =
-            crate::guide_repository::channel_rows(&self.db, &LiveTvChannelQuery::default()).await?;
+        let rows = crate::guide_repository::channel_rows(
+            &self.db,
+            &LiveTvChannelQuery::default(),
+            None,
+            false,
+        )
+        .await?;
         // The channel items already stored, read ONCE: the merge below needs
         // them (the C# loads each item before assigning to it) and so does
         // `CleanDatabase`.
@@ -1665,13 +1768,19 @@ impl FerrofinLiveTvManager {
                 store.persistence.save_items(batch).await?;
             }
         }
-        Self::reattach_channel_user_data(store, &created).await;
-        // The channel's Primary image (`GetChannel`), once its item exists.
         let channels: Vec<(Uuid, &ChannelRow)> = rows
             .iter()
             .filter_map(|row| Uuid::parse_str(&row.id).ok().map(|id| (id, row)))
             .collect();
         let ids: Vec<Uuid> = channels.iter().map(|(id, _)| *id).collect();
+        // Each channel's ancestor, the Live TV view: upstream's save writes
+        // `GetAncestorIds()` (`ItemPersistenceService.cs:321-322, 424-477`).
+        // Every channel on every refresh, not only the rows saved, so one an
+        // earlier build stored without it gets it (gl-1638).
+        store.persistence.set_parent_ancestors(&ids).await?;
+        Self::save_channel_service_ids(store, &rows).await?;
+        Self::reattach_channel_user_data(store, &created).await;
+        // The channel's Primary image (`GetChannel`), once its item exists.
         let refused = rows
             .iter()
             .filter_map(|row| row.image_url.as_deref())
@@ -1783,19 +1892,30 @@ impl FerrofinLiveTvManager {
     /// airings the guide holds (upstream's `newProgramIdList`), for the
     /// `CleanDatabase` at the end, which reads the stored ids alone
     /// (`GetItemIdsList`, :346), and the id and end of each one written, for
-    /// `PreCacheImages`.
+    /// `PreCacheImages`. Each channel's airings are also folded into its
+    /// aggregate (`IsMovie`, `IsSeries`, the "Kids" tag), which is stored on
+    /// the channel items once every channel is done
+    /// ([`Self::save_channel_aggregates`]).
     ///
     /// `listings` are the airings this pass wrote, with their listing's
     /// artwork: `GuideManager.UpdateImages` runs on those, as upstream runs it
     /// on the programmes the listings returned, and each channel takes its own
     /// out of the map. Returned are the programmes created or updated, with
     /// their end, one group per channel, for `PreCacheImages`.
+    ///
+    /// `None` when `run`'s token ended it before a channel
+    /// (`cancellationToken.ThrowIfCancellationRequested()` at the top of
+    /// upstream's per-channel loop, :234): the channels before it are
+    /// mirrored whole, and nothing is cleaned, which needs every channel's
+    /// airings. Each channel done moves `run` on by its share of the 85
+    /// points after 15, as that loop's `progress.Report` does (:337).
     async fn sync_program_items(
         &self,
         mut listings: HashMap<Uuid, ProgramImages>,
-    ) -> Result<Vec<RefreshedAirings>, ServiceError> {
+        run: &TaskProgress,
+    ) -> Result<Option<Vec<RefreshedAirings>>, ServiceError> {
         let Some(store) = self.item_store.get() else {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         };
         warn_refused_artwork(
             listings.values().map(ProgramImages::refused).sum(),
@@ -1805,19 +1925,40 @@ impl FerrofinLiveTvManager {
         // Upstream's `newProgramIdList`: every airing the guide still holds.
         let mut kept: HashSet<Uuid> = HashSet::new();
         let mut refreshed = Vec::new();
-        for channel_id in crate::guide_repository::all_channel_ids(&self.db).await? {
+        // What each channel's airings add up to (`RefreshChannelsInternal`),
+        // a channel with none included; stored once every channel is done.
+        let mut aggregates: Vec<(Uuid, ChannelAggregate)> = Vec::new();
+        let channel_ids = crate::guide_repository::all_channel_ids(&self.db).await?;
+        let channels = channel_ids.len();
+        for (done, channel_id) in channel_ids.into_iter().enumerate() {
+            if run.cancel_token().is_cancelled() {
+                return Ok(None);
+            }
             let rows = crate::guide_repository::channel_program_rows(&self.db, &channel_id).await?;
-            if rows.is_empty() {
-                continue;
+            if let Ok(id) = Uuid::parse_str(&channel_id) {
+                aggregates.push((id, ChannelAggregate::of(&rows)));
             }
-            kept.extend(rows.iter().filter_map(|row| Uuid::parse_str(&row.id).ok()));
-            let written =
-                Self::sync_channel_program_items(&self.db, store, &rows, view_id, &mut listings)
-                    .await?;
-            if !written.is_empty() {
-                refreshed.push(written);
+            if !rows.is_empty() {
+                kept.extend(rows.iter().filter_map(|row| Uuid::parse_str(&row.id).ok()));
+                let written = Self::sync_channel_program_items(
+                    &self.db,
+                    store,
+                    &rows,
+                    view_id,
+                    &mut listings,
+                )
+                .await?;
+                if !written.is_empty() {
+                    refreshed.push(written);
+                }
             }
+            // `progress.Report((85 * percent) + 15)` after each channel, one
+            // with no airing included (:334-337).
+            #[allow(clippy::cast_precision_loss)] // a progress ratio
+            let percent = (done + 1) as f64 / channels as f64;
+            run.report((85.0 * percent) + 15.0);
         }
+        Self::save_channel_aggregates(&self.db, store, &aggregates).await?;
         // What is left was written this pass and replaced since (a later
         // provider rewrote its channel's guide): it has no guide row, so its
         // item goes in the clean below.
@@ -1845,7 +1986,92 @@ impl FerrofinLiveTvManager {
                 store.persistence.delete_items(chunk).await?;
             }
         }
-        Ok(refreshed)
+        Ok(Some(refreshed))
+    }
+
+    /// `item.SetProviderId(ExternalServiceTag, serviceName)` in `GetChannel`
+    /// (`GuideManager.cs:430-437`): every channel item carries the
+    /// `ExternalServiceId` provider row naming its service, written only where
+    /// it is missing or names another, so an unchanged lineup writes nothing.
+    /// The item's other provider ids stay as they are.
+    async fn save_channel_service_ids(
+        store: &LiveTvItemStore,
+        rows: &[ChannelRow],
+    ) -> Result<(), ServiceError> {
+        let ids: Vec<Uuid> = rows
+            .iter()
+            .filter_map(|row| Uuid::parse_str(&row.id).ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let stored = store.persistence.provider_ids_for_items(&ids).await?;
+        for id in ids {
+            let current = stored.get(&id).and_then(|ids| {
+                ids.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(EXTERNAL_SERVICE_TAG))
+                    .map(|(_, value)| value.as_str())
+            });
+            if current.is_none_or(|value| !value.eq_ignore_ascii_case(LIVE_TV_SERVICE_NAME)) {
+                store
+                    .persistence
+                    .save_provider_id(id, EXTERNAL_SERVICE_TAG, LIVE_TV_SERVICE_NAME)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores each channel's [`ChannelAggregate`] on its item
+    /// ([`channel_aggregate_update`]), and the tag values of those whose tags
+    /// moved, so the user's blocked and allowed tags and `tags=Kids` see the
+    /// "Kids" tag. A channel whose stored tags were never indexed has them
+    /// written once, as the programmes' are. An unchanged guide writes nothing.
+    ///
+    /// The items are read here, after every channel's airings are done, so a
+    /// metadata editor's write during the guide refresh is not reverted with a
+    /// row read before it.
+    async fn save_channel_aggregates(
+        db: &Database,
+        store: &LiveTvItemStore,
+        aggregates: &[(Uuid, ChannelAggregate)],
+    ) -> Result<(), ServiceError> {
+        let ids: Vec<Uuid> = aggregates.iter().map(|(id, _)| *id).collect();
+        let stored: HashMap<Uuid, BaseItemEntity> = store
+            .items
+            .retrieve_items(&ids)
+            .await?
+            .into_iter()
+            .filter(|row| row.type_ == crate::projection::CHANNEL_TYPE_NAME)
+            .filter_map(|row| Uuid::parse_str(&row.id).ok().map(|id| (id, row)))
+            .collect();
+        let tagged: Vec<Uuid> = stored
+            .iter()
+            .filter(|(_, row)| carries_tags(row.tags.as_deref()))
+            .map(|(id, _)| *id)
+            .collect();
+        let indexed = crate::guide_repository::programs_with_tag_values(db, &tagged).await?;
+        let mut rows: Vec<BaseItemEntity> = Vec::new();
+        let mut values: Vec<(Uuid, Vec<(i32, String)>)> = Vec::new();
+        for (id, aggregate) in aggregates {
+            let Some(current) = stored.get(id) else {
+                continue;
+            };
+            let updated = channel_aggregate_update(current, *aggregate);
+            let saved = updated.as_ref().unwrap_or(current);
+            let unindexed = carries_tags(saved.tags.as_deref()) && !indexed.contains(id);
+            if saved.tags != current.tags || unindexed {
+                values.push((*id, item_values_of(saved)));
+            }
+            rows.extend(updated);
+        }
+        for chunk in rows.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
+            store.persistence.save_items(chunk).await?;
+        }
+        for chunk in values.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
+            store.persistence.save_item_values_for_items(chunk).await?;
+        }
+        Ok(())
     }
 
     /// One channel's turn of [`Self::sync_program_items`]: `GetProgram` over
@@ -1870,20 +2096,17 @@ impl FerrofinLiveTvManager {
         // needs them (the C# loads `existingPrograms` before assigning). They
         // are read by id, so an airing finds its item whichever channel the
         // item was stored under.
-        let stored: HashMap<Uuid, BaseItemEntity> = store
-            .items
-            .retrieve_items(&ids)
-            .await?
-            .into_iter()
-            .filter(|row| row.type_ == crate::projection::PROGRAM_TYPE_NAME)
-            .filter_map(|row| Uuid::parse_str(&row.id).ok().map(|id| (id, row)))
-            .collect();
+        let stored = Self::program_items_by_id(store, &ids).await?;
         let tagged: Vec<Uuid> = stored
             .iter()
             .filter(|(_, row)| row.tags.is_some())
             .map(|(id, _)| *id)
             .collect();
         let indexed = crate::guide_repository::programs_with_tag_values(db, &tagged).await?;
+        // The programmes' external ids, which `GetProgram` replaces with the
+        // listing's when it saves one.
+        let stored_ids = store.persistence.provider_ids_for_items(&ids).await?;
+        let mut ids_to_write: Vec<(Uuid, Vec<(String, String)>)> = Vec::new();
         // Every airing as `CreateItems`/`UpdateItemsAsync` would save it, with
         // the row stored for it.
         let mut items: Vec<(BaseItemEntity, Option<&BaseItemEntity>)> = Vec::new();
@@ -1899,18 +2122,31 @@ impl FerrofinLiveTvManager {
         // their end.
         let mut written: HashSet<Uuid> = HashSet::new();
         let mut ends: HashMap<Uuid, Option<DateTime<Utc>>> = HashMap::new();
+        // The airings `GetProgram`'s fast path leaves as they are, images too.
+        let mut unchanged_ids: HashSet<Uuid> = HashSet::new();
         for row in rows {
             let fresh = program_entity(row, parse_dt, view_id);
             let id = Uuid::parse_str(&fresh.id).ok();
             let stored_row = id.and_then(|id| stored.get(&id));
+            let listed = crate::projection::program_provider_ids(row);
+            let current = id
+                .and_then(|id| stored_ids.get(&id))
+                .map_or(&[][..], Vec::as_slice);
+            // `GuideManager.cs:512-518`: an XMLTV airing whose etag equals the
+            // stored one returns before any field is assigned, so an editor's
+            // change to it stays.
+            let unchanged =
+                stored_row.is_some() && crate::projection::xmltv_etag_unchanged(current, &listed);
+            let unindexed = |prev: &BaseItemEntity| {
+                prev.tags.is_some() && id.is_some_and(|id| !indexed.contains(&id))
+            };
             // A new airing without genres or tags has no links to replace and
             // none to write.
             let values_changed = stored_row.map_or_else(
                 || fresh.genres.is_some() || fresh.tags.is_some(),
                 |prev| {
-                    prev.genres != fresh.genres
-                        || prev.tags != fresh.tags
-                        || (prev.tags.is_some() && id.is_some_and(|id| !indexed.contains(&id)))
+                    unindexed(prev)
+                        || (!unchanged && (prev.genres != fresh.genres || prev.tags != fresh.tags))
                 },
             );
             if let Some(id) = id {
@@ -1919,14 +2155,25 @@ impl FerrofinLiveTvManager {
             let item = match stored_row {
                 // `isNew` — `CreateItems` stores the item whole.
                 None => Some(fresh),
+                Some(_) if unchanged => None,
                 // `isUpdated` — only the fields the listing owns are assigned
                 // onto the STORED row, and it is written back only when one of
                 // them actually changed.
                 Some(prev) => program_item_update(prev, &fresh),
             };
             if let Some(id) = id {
+                if unchanged {
+                    unchanged_ids.insert(id);
+                }
                 if item.is_some() {
                     written.insert(id);
+                }
+                if crate::projection::program_provider_ids_replaced(
+                    current,
+                    &listed,
+                    item.is_some(),
+                ) {
+                    ids_to_write.push((id, listed));
                 }
                 // The merged row's values: an editor's studios stay linked.
                 if values_changed && let Some(saved) = item.as_ref().or(stored_row) {
@@ -1950,24 +2197,62 @@ impl FerrofinLiveTvManager {
             .map(|(item, _)| item)
             .collect();
         drop(stored);
-        for chunk in save.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
-            store.persistence.save_items(chunk).await?;
-        }
-        drop(save);
-        for chunk in values_to_write.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
-            store.persistence.save_item_values_for_items(chunk).await?;
-        }
-        // `UpdateImages`, for the airings the listings returned. An image
-        // change alone also makes the programme "updated" upstream.
+        // `UpdateImages`, for the airings the listings returned.
         let listed: Vec<(Uuid, ProgramImages)> = ids
             .iter()
             .filter_map(|id| listings.remove(id).map(|images| (*id, images)))
+            .filter(|(id, _)| !unchanged_ids.contains(id))
             .collect();
-        Self::sync_program_images(store, &listed, &mut written).await?;
+        let writes = (save, values_to_write, listed, ids_to_write);
+        Self::write_program_items(store, writes, &mut written).await?;
         Ok(written
             .into_iter()
             .map(|id| (id, ends.get(&id).copied().flatten()))
             .collect())
+    }
+
+    /// The programme items stored under `ids`, by id, in one `retrieve_items`
+    /// call; an id with no programme item is absent.
+    async fn program_items_by_id(
+        store: &LiveTvItemStore,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, BaseItemEntity>, ServiceError> {
+        Ok(store
+            .items
+            .retrieve_items(ids)
+            .await?
+            .into_iter()
+            .filter(|row| row.type_ == crate::projection::PROGRAM_TYPE_NAME)
+            .filter_map(|row| Uuid::parse_str(&row.id).ok().map(|id| (id, row)))
+            .collect())
+    }
+
+    /// Writes one channel's turn of the programme mirror, in an order a failure
+    /// part-way can recover from: the items, their values, their images
+    /// (`UpdateImages`; an image change alone also makes the programme
+    /// "updated" upstream, so it joins `written`), and last their external ids.
+    /// A stored etag that matches sends the next refresh down `GetProgram`'s
+    /// fast path, which skips the images, so it lands after them.
+    async fn write_program_items(
+        store: &LiveTvItemStore,
+        (save, values, images, ids): ProgramWrites,
+        written: &mut HashSet<Uuid>,
+    ) -> Result<(), ServiceError> {
+        for chunk in save.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
+            store.persistence.save_items(chunk).await?;
+        }
+        drop(save);
+        for chunk in values.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
+            store.persistence.save_item_values_for_items(chunk).await?;
+        }
+        Self::sync_program_images(store, &images, written).await?;
+        for chunk in ids.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
+            store
+                .persistence
+                .replace_provider_ids_for_items(chunk)
+                .await?;
+        }
+        Ok(())
     }
 
     /// `GuideManager.UpdateImages` over the airings in `listed`, writing the
@@ -2018,7 +2303,7 @@ impl FerrofinLiveTvManager {
     /// get their pass.
     async fn refresh_series_timers(&self) -> Result<(), ServiceError> {
         let timers = self
-            .get_series_timers(&ferrofin_model::live_tv::SeriesTimerQuery::default())
+            .stored_series_timers(&ferrofin_model::live_tv::SeriesTimerQuery::default())
             .await?;
         for timer in timers {
             let Some(id) = timer.base.id.as_deref() else {
@@ -2183,12 +2468,13 @@ impl FerrofinLiveTvManager {
 
         // 14 columns per row; chunked multi-row insert instead of one round-trip
         // per channel.
-        for (chunk_index, chunk) in channels.chunks(SQLITE_BIND_LIMIT / 14).enumerate() {
+        let rows_per_statement = ferrofin_db::BATCH_BIND_CHUNK / 14;
+        for (chunk_index, chunk) in channels.chunks(rows_per_statement).enumerate() {
             let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
                 r#"INSERT INTO "FerrofinLiveTvChannels"
                    ("Id","TunerHostId","TvgId","Name","Number","ImageUrl","ChannelType","StreamUrl","SortIndex","DateCreated","ExternalId","IsHd","VideoCodec","AudioCodec") "#,
             );
-            let base = chunk_index * (SQLITE_BIND_LIMIT / 14);
+            let base = chunk_index * rows_per_statement;
             qb.push_values(chunk.iter().enumerate(), |mut b, (offset, ch)| {
                 // `GuideManager.GetChannel` stores the item under
                 // `GetInternalChannelId(serviceName, channelInfo.Id)`, where
@@ -2266,7 +2552,34 @@ impl FerrofinLiveTvManager {
                 .map(sd_epg_channel)
                 .collect());
         }
-        let document = self.xmltv.get_xml(info).await?;
+        // `GetXml` rethrows what failed when no copy is cached. A file or
+        // directory that is not there, the guide or the cache file it writes,
+        // is `FileNotFoundException` or `DirectoryNotFoundException`, a 404
+        // (`ExceptionMiddleware.GetStatusCode`); an empty path is
+        // `ArgumentException`, a 400. A missing `Path` keeps its 500, the
+        // `NullReferenceException` upstream throws. `GetXml` logs the failure
+        // before it rethrows; the answer leaves the path out, as Lineups is
+        // open to users who are not administrators.
+        let document = self.xmltv.get_xml(info).await.map_err(|e| {
+            let Some(path) = info.path.as_deref() else {
+                return e;
+            };
+            let e = crate::fetch::missing_file_is_not_found(e);
+            let ServiceError::NotFound(cause) = &e else {
+                return e;
+            };
+            tracing::warn!(
+                listings_provider = info.id.as_deref().unwrap_or_default(),
+                path = %crate::fetch::redact_url(path),
+                error = %cause,
+                "live tv: XMLTV guide read failed"
+            );
+            if path.is_empty() {
+                ServiceError::InvalidInput("listing provider Path is empty".into())
+            } else {
+                ServiceError::not_found("XMLTV guide")
+            }
+        })?;
         // The channels only: every airing's children are read past, unbuilt.
         let (_, guide) = parse_guide(document, self.guide_language(info)).await?;
         // Upstream's `GetChannels` throws on a bad document, so the mapping
@@ -2313,7 +2626,7 @@ impl FerrofinLiveTvManager {
 
     /// Stores a listings provider, the configuration half of
     /// `ListingsManager.SaveListingProvider` (and of `SetChannelMapping`,
-    /// which saves without validating).
+    /// which saves without validating or dropping the cached guide).
     ///
     /// The id rule is upstream's: a posted id that matches a configured
     /// provider ignoring case replaces it, keeping the posted spelling
@@ -2355,28 +2668,89 @@ impl FerrofinLiveTvManager {
             &data,
         )
         .await?;
-
-        // `InvalidateListingsProviderCache(info.Id)`: a changed Path must not
-        // keep serving the old document.
-        if let Some(stored) = stored.as_deref().filter(|stored| *stored != id) {
-            self.xmltv.invalidate(stored).await;
-        }
-        self.xmltv.invalidate(&id).await;
         Ok(info)
     }
 
-    /// Every tuner channel this listings provider supplies listings for, with
-    /// its stored key alongside the external `ChannelInfo.Id` clients see.
+    /// Every tuner channel this listings provider supplies listings for, each
+    /// tuner read now.
     ///
-    /// Port of `ListingsManager.GetChannelsForListingsProvider`: each tuner
-    /// host's lineup, filtered by `IsListingProviderEnabledForTuner`.
+    /// Port of `ListingsManager.GetChannelsForListingsProvider` (v12.4
+    /// ListingsManager.cs:483-500): each registered host's
+    /// `GetChannels(enableCache: false)`, filtered by
+    /// `IsListingProviderEnabledForTuner`. `BaseTunerHost.GetChannels`
+    /// (BaseTunerHost.cs:77-135) fetches every configured tuner of the host's
+    /// type, leaves out a channel whose `Id` an earlier tuner of that type
+    /// listed, and logs and skips a tuner it cannot read.
     async fn channels_for_listings_provider(
+        &self,
+        info: &ListingsProviderInfo,
+    ) -> Result<Vec<TunerChannel>, ServiceError> {
+        let tuners = self.get_tuner_hosts().await?;
+        let mut out = Vec::new();
+        for host in self.hosts.iter().filter(|h| h.is_supported()) {
+            let mut listed = HashSet::new();
+            let of_host = tuners.iter().filter(|t| {
+                t.type_
+                    .as_deref()
+                    .is_some_and(|ty| ty.eq_ignore_ascii_case(host.type_id()))
+            });
+            for tuner in of_host {
+                // As the refresh: a tuner with no id has no stored channels either.
+                let Some(host_id) = tuner.id.as_deref() else {
+                    continue;
+                };
+                // Names the tuner on the host's own logs, as the refresh does.
+                let lineup = tracing::Instrument::instrument(
+                    host.get_channels(tuner),
+                    tracing::info_span!("tuner_lineup", tuner = %host_id),
+                );
+                let lineup = match lineup.await {
+                    Ok(lineup) => lineup,
+                    Err(e) => {
+                        tracing::warn!(
+                            tuner = %host_id,
+                            error = %e,
+                            "live tv: tuner lineup fetch failed; its channels are left out of the channel mapping"
+                        );
+                        continue;
+                    }
+                };
+                let new = new_channels(&mut listed, lineup);
+                if !is_listing_provider_enabled_for_tuner(info, host_id) {
+                    continue;
+                }
+                out.extend(new.into_iter().map(|ch| {
+                    matcher_channel(
+                        ch.external_id,
+                        crate::mapping::m3u_channel_id(
+                            tuner.url.as_deref().unwrap_or_default(),
+                            &ch.url,
+                        ),
+                        host_id,
+                        ch.guide_key,
+                        ch.number.unwrap_or_default(),
+                        ch.name,
+                    )
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The tuner channels this listings provider supplies listings for, from
+    /// the lineup the guide refresh stored, with each channel's stored key
+    /// alongside the external `ChannelInfo.Id` clients see.
+    ///
+    /// [`Self::bind_guide_channels`] reads it right after the refresh's
+    /// `replace_channels`, where it equals the lineup just fetched, so the
+    /// guide write needs no second fetch of each tuner.
+    async fn stored_channels_for_listings_provider(
         &self,
         info: &ListingsProviderInfo,
     ) -> Result<Vec<(String, TunerChannel)>, ServiceError> {
         let mut out = Vec::new();
         for tuner in self.get_tuner_hosts().await? {
-            let (Some(host_id), Some(url)) = (tuner.id.as_deref(), tuner.url.as_deref()) else {
+            let Some(host_id) = tuner.id.as_deref() else {
                 continue;
             };
             if !is_listing_provider_enabled_for_tuner(info, host_id) {
@@ -2387,7 +2761,10 @@ impl FerrofinLiveTvManager {
                     row.id,
                     matcher_channel(
                         row.external_id,
-                        m3u_channel_id(url, &row.stream_url),
+                        crate::mapping::m3u_channel_id(
+                            tuner.url.as_deref().unwrap_or_default(),
+                            &row.stream_url,
+                        ),
                         host_id,
                         row.tvg_id,
                         row.number,
@@ -2404,8 +2781,10 @@ impl FerrofinLiveTvManager {
     /// `XmlTvListingsProvider.GetProgramsAsync` hands the window straight to
     /// `XmlTvReader.GetProgrammes(channelId, start, end)`, which keeps a
     /// programme that *overlaps* it — an airing already in progress when the
-    /// refresh runs is part of the guide. An airing with no `stop` is treated as
-    /// instantaneous at its start.
+    /// refresh runs is part of the guide. `PopulateHeader` makes a missing or
+    /// unreadable `start` or `stop` `DateTimeOffset.MinValue`, so an airing
+    /// with no stop always ends before the window and is dropped, and one with
+    /// no start but a stop inside the window is kept.
     ///
     /// The boundary form (`end >= start`, `start < end`) is the one that
     /// reproduces the oracle: on the lab fixture Jellyfin retains exactly the
@@ -2417,14 +2796,10 @@ impl FerrofinLiveTvManager {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> bool {
-        let Some(prog_start) = prog.start.map(|d| d.with_timezone(&Utc)) else {
-            // No start attribute: upstream's reader cannot place it either, and
-            // the row is already unaddressable. Keep it rather than silently
-            // shrinking the lineup.
-            return true;
+        let Some(prog_end) = prog.stop.map(|d| d.with_timezone(&Utc)) else {
+            return false;
         };
-        let prog_end = prog.stop.map_or(prog_start, |d| d.with_timezone(&Utc));
-        prog_end >= start && prog_start < end
+        prog_end >= start && prog.start.is_none_or(|d| d.with_timezone(&Utc) < end)
     }
 
     /// The number of days of guide data a refresh ingests and
@@ -2454,10 +2829,15 @@ impl FerrofinLiveTvManager {
     /// from the CHANNEL's external id (`ListingsManager.GetProgramsAsync`,
     /// v10.11.8 ListingsManager.cs:151-155), not from its item GUID, and one
     /// guide channel can legitimately feed more than one tuner channel.
+    ///
+    /// A channel in `filled` is left out: an earlier provider of this refresh
+    /// wrote airings on it, and `GetProgramsAsync` returns the first
+    /// provider's.
     async fn bind_guide_channels(
         &self,
         epg_channels: &[EpgChannel],
         provider: &ListingsProviderInfo,
+        filled: &HashSet<String>,
     ) -> Result<HashMap<String, Vec<(String, String)>>, ServiceError> {
         let epg = provider_index(provider, epg_channels);
         let regional = provider
@@ -2465,13 +2845,29 @@ impl FerrofinLiveTvManager {
             .as_deref()
             .is_some_and(crate::hdhomerun::is_vendor_guide);
         let mut by_epg_channel: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for (stored_id, tuner_channel) in self.channels_for_listings_provider(provider).await? {
+        let channels = self.stored_channels_for_listings_provider(provider).await?;
+        // A saved Bluefin guide can map one station to multiple tuner channels,
+        // including a mapping from before the HDHomeRun ID change. Preserve the
+        // existing DVR keys for that station only. Fresh lineups use stable IDs.
+        let legacy_stations: HashSet<_> = channels
+            .iter()
+            .filter_map(|(_, channel)| channel.legacy_id.as_deref())
+            .filter_map(|legacy| {
+                let mapped = crate::mapping::mapped_channel(legacy, &provider.channel_mappings);
+                (mapped != legacy).then(|| epg.by_id(mapped)).flatten()
+            })
+            .map(|station| station.id.as_str())
+            .collect();
+        for (stored_id, tuner_channel) in channels {
+            if filled.contains(&stored_id) {
+                continue;
+            }
             if let Some(matched) =
                 epg_channel_for_tuner_channel(&provider.channel_mappings, &tuner_channel, &epg)
             {
                 // The same regional station can tune through either of two devices.
                 // Their stream URLs differ, but their channel and airing identities must agree.
-                let external = if regional {
+                let external = if regional || !legacy_stations.contains(matched.id.as_str()) {
                     tuner_channel.id
                 } else {
                     tuner_channel.legacy_id.unwrap_or(tuner_channel.id)
@@ -2511,21 +2907,27 @@ impl FerrofinLiveTvManager {
     /// the item mirror need. XMLTV does not group a channel's airings
     /// together, so they are not written a channel at a time as upstream
     /// writes them; the write is one transaction either way.
+    ///
+    /// A channel in `filled` is not touched, and a channel this write puts an
+    /// airing on joins it ([`Self::bind_guide_channels`]).
     async fn insert_programs(
         &self,
         document: XmlTvDocument,
         channels: &[XmltvChannel],
         provider: &ListingsProviderInfo,
         window: (DateTime<Utc>, DateTime<Utc>),
+        filled: &mut HashSet<String>,
     ) -> Result<HashMap<Uuid, ProgramImages>, ServiceError> {
         let classes = CategoryClasses::from_provider(provider);
         let (window_start, window_end) = window;
 
         let epg_channels: Vec<EpgChannel> = channels.iter().map(epg_channel).collect();
-        let by_epg_channel = self.bind_guide_channels(&epg_channels, provider).await?;
+        let by_epg_channel = self
+            .bind_guide_channels(&epg_channels, provider, filled)
+            .await?;
         // The channels this document is authoritative for — the ones the ladder
-        // actually bound, so the write replaces only those and a second
-        // listings provider's airings survive this pass.
+        // bound and no earlier provider filled, so the write replaces only those
+        // and another listings provider's airings survive this pass.
         let touched: Vec<String> = by_epg_channel
             .values()
             .flatten()
@@ -2580,7 +2982,7 @@ impl FerrofinLiveTvManager {
                 break;
             }
         }
-        write.finish(&touched).await
+        write.finish(&touched, filled).await
     }
 
     /// Inserts the Schedules Direct airings fetched for one provider, binding
@@ -2590,13 +2992,15 @@ impl FerrofinLiveTvManager {
     ///
     /// Only the channels bound to a station whose airings were fetched are
     /// replaced: a station the refresh could not read keeps its stored guide.
+    /// `filled` as for [`Self::insert_programs`].
     async fn insert_schedules_direct_programs(
         &self,
         channels: &[EpgChannel],
         programs: &HashMap<String, Vec<SdProgram>>,
         provider: &ListingsProviderInfo,
+        filled: &mut HashSet<String>,
     ) -> Result<HashMap<Uuid, ProgramImages>, ServiceError> {
-        let by_station = self.bind_guide_channels(channels, provider).await?;
+        let by_station = self.bind_guide_channels(channels, provider, filled).await?;
         let touched: Vec<String> = by_station
             .iter()
             .filter(|(station, _)| programs.contains_key(*station))
@@ -2616,6 +3020,13 @@ impl FerrofinLiveTvManager {
                     serde_json::to_string(&program.genres).ok()
                 };
                 let class = sd_program_class(program);
+                let listing = ProgramListing {
+                    etag: program.etag.clone(),
+                    audio: Some(program.audio.json_value()),
+                    is_hd: Some(program.is_hd),
+                    original_air_date: program.original_air_date.map(datetime_to_db),
+                    series_zap2it: program.series_id.clone().filter(|id| !id.trim().is_empty()),
+                };
                 channels.iter().map(move |(channel_id, channel_external)| {
                     // `ListingsManager.GetProgramsAsync`: `program.Id += "_" + channel.Id`.
                     let external_id = format!("{}_{channel_external}", program.id);
@@ -2628,6 +3039,7 @@ impl FerrofinLiveTvManager {
                         genres: genres.clone(),
                         class: class.clone(),
                         fields: ProgramFields::of_schedules_direct(program),
+                        listing: listing.clone(),
                         // `SchedulesDirect.GetProgram`'s `ImageUrl` and
                         // `ThumbImageUrl`; it sets no backdrop.
                         images: ProgramImages {
@@ -2640,7 +3052,7 @@ impl FerrofinLiveTvManager {
             })
         }));
 
-        self.write_program_rows(rows, &touched).await
+        self.write_program_rows(rows, &touched, filled).await
     }
 
     /// Whether a refresh newer than `generation` has started.
@@ -2765,7 +3177,7 @@ impl FerrofinLiveTvManager {
             for channel in lineup {
                 let tuner_channel = matcher_channel(
                     channel.external_id.clone(),
-                    m3u_channel_id(url, &channel.url),
+                    crate::mapping::m3u_channel_id(url, &channel.url),
                     host_id,
                     channel.guide_key.clone(),
                     channel.number.clone().unwrap_or_default(),
@@ -2829,7 +3241,8 @@ impl FerrofinLiveTvManager {
     }
 
     /// Replaces the airings on `touched` with `rows`, in one [`GuideWrite`],
-    /// and returns each written airing's id with its listing's artwork.
+    /// adds the channels it wrote an airing on to `filled`, and returns each
+    /// written airing's id with its listing's artwork.
     ///
     /// `rows` is drawn one statement's worth at a time, so the whole guide's
     /// rows never exist at once; only the id and artwork of each are kept, for
@@ -2838,6 +3251,7 @@ impl FerrofinLiveTvManager {
         &self,
         mut rows: ProgramRows<'_>,
         touched: &[String],
+        filled: &mut HashSet<String>,
     ) -> Result<HashMap<Uuid, ProgramImages>, ServiceError> {
         let mut write = GuideWrite::begin(&self.db).await?;
         let mut chunk: Vec<ProgramRow<'_>> = Vec::with_capacity(PROGRAM_ROWS_PER_STATEMENT);
@@ -2854,16 +3268,16 @@ impl FerrofinLiveTvManager {
                 break;
             }
         }
-        write.finish(touched).await
+        write.finish(touched, filled).await
     }
 }
 
 /// The columns of one programme row in [`GuideWrite::upsert`]'s insert.
-const PROGRAM_COLUMNS: usize = 27;
+const PROGRAM_COLUMNS: usize = 32;
 
-/// The programme rows one insert statement carries: as many as fit under
-/// [`SQLITE_BIND_LIMIT`].
-const PROGRAM_ROWS_PER_STATEMENT: usize = SQLITE_BIND_LIMIT / PROGRAM_COLUMNS;
+/// The programme rows one insert statement carries: as many as fit in
+/// [`ferrofin_db::BATCH_BIND_CHUNK`] binds.
+const PROGRAM_ROWS_PER_STATEMENT: usize = ferrofin_db::BATCH_BIND_CHUNK / PROGRAM_COLUMNS;
 
 /// One listings provider's write of its airings, in one transaction: an
 /// upsert of every airing it emits for the channels it binds, then the removal
@@ -2893,7 +3307,12 @@ impl GuideWrite {
     /// Starts the write's transaction on the database's writer.
     async fn begin(db: &Database) -> Result<Self, ServiceError> {
         Ok(Self {
-            tx: db.writer().begin().await.map_err(db_err)?,
+            // Reads before it writes: lock first (see `Database::writer`).
+            tx: db
+                .writer()
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(db_err)?,
             now: datetime_to_db(Utc::now()),
             written: HashMap::new(),
         })
@@ -2910,7 +3329,8 @@ impl GuideWrite {
                     "Genres","ImageUrl","ProductionYear","EpisodeNum","IsNew","IsPremiere",
                     "IsRepeat","OfficialRating","IsMovie","IsSeries","IsNews","IsKids",
                     "IsSports","IsLive","ExternalId","ExternalSeriesId","SeasonNumber",
-                    "EpisodeNumber","DateCreated","ShowId") "#,
+                    "EpisodeNumber","DateCreated","ShowId","Etag","Audio","IsHD",
+                    "OriginalAirDate","SeriesZap2It") "#,
             );
             // Every row is stamped now; on a conflict the stored instant wins.
             let now = &self.now;
@@ -2944,7 +3364,12 @@ impl GuideWrite {
                     .push_bind(class.season_number)
                     .push_bind(class.episode_number)
                     .push_bind(now)
-                    .push_bind(&class.show_id);
+                    .push_bind(&class.show_id)
+                    .push_bind(&row.listing.etag)
+                    .push_bind(row.listing.audio)
+                    .push_bind(row.listing.is_hd.map(i32::from))
+                    .push_bind(&row.listing.original_air_date)
+                    .push_bind(&row.listing.series_zap2it);
             });
             qb.push(PROGRAM_UPSERT_CONFLICT);
             qb.build().execute(&mut *self.tx).await.map_err(db_err)?;
@@ -2955,20 +3380,24 @@ impl GuideWrite {
     }
 
     /// Removes the airings stored on `touched` that this write did not emit,
-    /// one channel's at a time, commits, and returns what it wrote.
+    /// one channel's at a time, adds each channel it emitted an airing on to
+    /// `filled`, commits, and returns what it wrote.
     async fn finish(
         mut self,
         touched: &[String],
+        filled: &mut HashSet<String>,
     ) -> Result<HashMap<Uuid, ProgramImages>, ServiceError> {
         for channel_id in touched {
-            let left: Vec<String> =
+            let (kept, left): (Vec<String>, Vec<String>) =
                 crate::guide_repository::channel_program_ids(&mut self.tx, channel_id)
                     .await?
                     .into_iter()
-                    .filter(|id| {
-                        !Uuid::parse_str(id).is_ok_and(|id| self.written.contains_key(&id))
-                    })
-                    .collect();
+                    .partition(|id| {
+                        Uuid::parse_str(id).is_ok_and(|id| self.written.contains_key(&id))
+                    });
+            if !kept.is_empty() {
+                filled.insert(channel_id.clone());
+            }
             crate::guide_repository::delete_programs_in(&mut self.tx, &left).await?;
         }
         self.tx.commit().await.map_err(db_err)?;
@@ -3014,8 +3443,11 @@ impl LiveTvManager for FerrofinLiveTvManager {
     }
 
     async fn get_tuner_hosts(&self) -> Result<Vec<TunerHostInfo>, ServiceError> {
+        // In the order the tuners were added, as upstream's `TunerHosts` array
+        // keeps them (`SaveTunerHost` appends or replaces in place): a row's
+        // rowid survives the save's upsert and an id rename.
         let rows =
-            sqlx::query(r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY "Id""#)
+            sqlx::query(r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY rowid"#)
                 .fetch_all(self.db.pool())
                 .await
                 .map_err(db_err)?;
@@ -3207,8 +3639,10 @@ impl LiveTvManager for FerrofinLiveTvManager {
     }
 
     async fn get_listing_providers(&self) -> Result<Vec<ListingsProviderInfo>, ServiceError> {
+        // In the order they were added, as `get_tuner_hosts`: the order the
+        // guide refresh asks them in.
         let rows = sqlx::query(
-            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY "Id""#,
+            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY rowid"#,
         )
         .fetch_all(self.db.pool())
         .await
@@ -3243,6 +3677,12 @@ impl LiveTvManager for FerrofinLiveTvManager {
             }
         }
         let saved = self.store_listing_provider(info).await?;
+        // `InvalidateListingsProviderCache(info.Id)`: a changed Path must not
+        // keep serving the old document. The cache file is named by the parsed
+        // GUID, so this also drops one cached under another casing of the id.
+        if let Some(id) = saved.id.as_deref() {
+            self.xmltv.invalidate(id).await;
+        }
         self.spawn_recording_folders();
         Ok(saved)
     }
@@ -3315,7 +3755,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         Ok(ChannelMappingOptionsDto {
             tuner_channels: tuner_channels
                 .iter()
-                .map(|(_, c)| tuner_channel_mapping(c, &info.channel_mappings, &epg))
+                .map(|c| tuner_channel_mapping(c, &info.channel_mappings, &epg))
                 .collect(),
             provider_channels: provider_channels
                 .into_iter()
@@ -3324,7 +3764,10 @@ impl LiveTvManager for FerrofinLiveTvManager {
                     id: Some(c.id),
                 })
                 .collect(),
-            mappings: info.channel_mappings,
+            // A null mapping is always left out. Upstream lists it (`[null]`)
+            // only when no listed tuner channel's lookup reaches it; one that
+            // does dereferences it and throws (a Jellyfin bug not ported).
+            mappings: info.channel_mappings.into_iter().flatten().collect(),
             provider_name: Some(provider_name.to_owned()),
         })
     }
@@ -3334,44 +3777,50 @@ impl LiveTvManager for FerrofinLiveTvManager {
         provider_id: &str,
         tuner_channel_id: &str,
         provider_channel_id: &str,
-    ) -> Result<TunerChannelMapping, ServiceError> {
+    ) -> Result<Option<TunerChannelMapping>, ServiceError> {
         // Port of `ListingsManager.SetChannelMapping`. The pair list is
         // rebuilt, not upserted: every pair keyed on this tuner channel is
         // removed first, and a replacement is stored only when the two ids
         // differ and the pair is new — so re-posting a channel onto itself is
         // the documented "unmap" gesture.
+        // A null mapping matches neither test and is kept as stored; upstream's
+        // `.Any(...)`, or its `.Where(...)` when `.Any` stops at an earlier
+        // match, dereferences it and fails the save, a Jellyfin bug not ported.
         let mut info = self.listing_provider_by_id(provider_id).await?;
         let tuner_channels = self.channels_for_listings_provider(&info).await?;
-        let (_, channel) = tuner_channels
-            .iter()
-            .find(|(_, c)| {
-                eq_ordinal_ignore_case(&c.id, tuner_channel_id)
-                    || c.legacy_id
-                        .as_deref()
-                        .is_some_and(|id| eq_ordinal_ignore_case(id, tuner_channel_id))
-            })
-            .ok_or_else(|| ServiceError::not_found(format!("tuner channel {tuner_channel_id}")))?;
-        let matches_channel = |key: &str| {
-            eq_ordinal_ignore_case(key, &channel.id)
-                || channel
-                    .legacy_id
+        let channel = tuner_channels.iter().find(|c| {
+            eq_ordinal_ignore_case(&c.id, tuner_channel_id)
+                || c.legacy_id
                     .as_deref()
+                    .is_some_and(|id| eq_ordinal_ignore_case(id, tuner_channel_id))
+        });
+        // Save mappings for temporarily unavailable tuners too. Known legacy
+        // keys are rewritten to the current station identifier on save.
+        let canonical = channel.map_or(tuner_channel_id, |c| c.id.as_str());
+        let matches_channel = |key: &str| {
+            eq_ordinal_ignore_case(key, canonical)
+                || channel
+                    .and_then(|c| c.legacy_id.as_deref())
                     .is_some_and(|id| eq_ordinal_ignore_case(id, key))
         };
-        let already = info.channel_mappings.iter().any(|pair| {
+        let already = info.channel_mappings.iter().flatten().any(|pair| {
             pair.name.as_deref().is_some_and(matches_channel)
                 && pair
                     .value
                     .as_deref()
                     .is_some_and(|v| eq_ordinal_ignore_case(v, provider_channel_id))
         });
-        info.channel_mappings
-            .retain(|pair| !pair.name.as_deref().is_some_and(matches_channel));
+        info.channel_mappings.retain(|pair| {
+            !pair
+                .as_ref()
+                .and_then(|p| p.name.as_deref())
+                .is_some_and(matches_channel)
+        });
         if !matches_channel(provider_channel_id) && !already {
-            info.channel_mappings.push(NameValuePair {
-                name: Some(channel.id.clone()),
+            info.channel_mappings.push(Some(NameValuePair {
+                name: Some(canonical.to_owned()),
                 value: Some(provider_channel_id.to_owned()),
-            });
+            }));
         }
         // Stored as it is: `SetChannelMapping` saves the configuration
         // without running the provider's `Validate`.
@@ -3390,7 +3839,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // configuration and the tuner lineup, exactly as the C# computes it —
         // it never depended on the refresh having finished.
 
-        Ok(tuner_channel_mapping(channel, &info.channel_mappings, &epg))
+        Ok(channel.map(|c| tuner_channel_mapping(c, &info.channel_mappings, &epg)))
     }
 
     async fn get_channels(
@@ -3399,30 +3848,42 @@ impl LiveTvManager for FerrofinLiveTvManager {
         options: &DtoOptions,
     ) -> Result<QueryResult<BaseItemDto>, ServiceError> {
         // Port of `LiveTvManager.GetInternalChannels` + the controller's
-        // projection. The generic item repository upstream runs this over SQL;
-        // Ferrofin filters and sorts the loaded lineup instead — identical
-        // results, one query. An IPTV lineup can run to thousands of channels,
-        // so the read derives only the guide kinds this query filters on.
-        let mut rows: Vec<ChannelRow> =
-            crate::guide_repository::channel_rows(&self.db, query).await?;
-
-        // Favourite/like filters and favourite-first sorting read the user's
-        // channel user-data (C# pushes the same predicates into SQL).
+        // projection. The generic item repository upstream runs this over SQL.
+        // Here the read lists only the channels whose item is stored, as
+        // upstream lists the items, applies the user's parental restrictions
+        // (as `new InternalItemsQuery(user)` does) and the kind filters over
+        // them, and orders them over those items as `ApplyOrder` does; the
+        // type, favourite and like filters run over the loaded lineup, which
+        // keeps that order, all before the page is cut.
+        let restrictions = self
+            .user_restrictions(&InternalItemsQuery {
+                user: query.user.clone(),
+                ..InternalItemsQuery::default()
+            })
+            .await?;
         let user_id = query
             .user
             .as_ref()
             .and_then(|u| Uuid::parse_str(&u.id).ok());
-        let needs_user_data = query.enable_favorite_sorting
-            || query.is_favorite.is_some()
-            || query.is_liked.is_some();
+        let stored_user = user_id.map(guid_to_db);
+        let mut rows: Vec<ChannelRow> = crate::guide_repository::listed_channel_rows(
+            &self.db,
+            query,
+            restrictions.as_ref(),
+            self.item_store.get().is_some(),
+            stored_user.as_deref(),
+        )
+        .await?;
+
+        // The favourite and like filters read the user's channel user data
+        // (C# pushes the same predicates into SQL).
         let user_data = match user_id {
-            Some(uid) if needs_user_data => {
+            Some(uid) if query.is_favorite.is_some() || query.is_liked.is_some() => {
                 crate::guide_repository::channel_user_data(&self.db, uid).await?
             }
             _ => HashMap::new(),
         };
         crate::projection::filter_channel_rows(&mut rows, query, &user_data);
-        crate::projection::sort_channel_rows(&mut rows, query, &user_data);
 
         let total = i32::try_from(rows.len()).unwrap_or(i32::MAX);
         let start_index = query.start_index.unwrap_or(0);
@@ -3521,7 +3982,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // between them and report a total the page cannot contain.
         let now = Utc::now();
         let start_index = query.start_index.unwrap_or(0);
-        let restrictions = self.program_restrictions(query).await?;
+        let restrictions = self.user_restrictions(query).await?;
         let restrictions = restrictions.as_ref();
         let rows: Vec<GuideProgramRow> = program_rows_query(query, now, restrictions)
             .build_query_as()
@@ -3534,8 +3995,10 @@ impl LiveTvManager for FerrofinLiveTvManager {
             .program_dtos(&rows, &list_options, query.user.as_deref())
             .await?;
 
-        // Same rule as the item repository: the count is only bought when
-        // paging actually truncated the result.
+        // `BaseItemRepository.GetItems`' rule: the count is only bought when
+        // paging may have truncated the result. Otherwise the total is the
+        // page's length, also with the count off (`QueryItems` reads
+        // `GetItemList`, and `QueryResult` totals its items).
         let total = if query.enable_total_record_count && (query.limit.is_some() || start_index > 0)
         {
             let mut cb: QueryBuilder<Sqlite> = QueryBuilder::new(PROGRAM_COUNT);
@@ -3547,7 +4010,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
                 .map_err(db_err)?;
             i32::try_from(count).unwrap_or(i32::MAX)
         } else {
-            i32::try_from(items.len()).unwrap_or(i32::MAX) + start_index
+            i32::try_from(items.len()).unwrap_or(i32::MAX)
         };
         Ok(QueryResult::new(Some(start_index), Some(total), items))
     }
@@ -3668,15 +4131,32 @@ impl LiveTvManager for FerrofinLiveTvManager {
     }
 
     async fn refresh_guide(&self) -> Result<(), ServiceError> {
+        // Nobody watches or stops this one: a caller outside the task's run.
+        self.refresh_guide_until(&TaskProgress::default())
+            .await
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_lines)] // one pass: the fetches, then the writes under the guide lock
+    async fn refresh_guide_until(&self, run: &TaskProgress) -> Result<bool, ServiceError> {
+        let stop = run.cancel_token();
         // `GuideManager.RefreshGuide` starts here.
         self.create_recording_folders().await;
+        // `cancellationToken.ThrowIfCancellationRequested()` before each
+        // service (:120), of which a stock server has one. `Ok(false)` is that
+        // throw, here and at every check below.
+        if stop.is_cancelled() {
+            return Ok(false);
+        }
+        // `RefreshChannelsInternal` opens with `progress.Report(10)` (:181),
+        // before it reads the service's channels. With one service,
+        // `RefreshGuide` passes its reports on unscaled (:109-126).
+        run.report(10.0);
         let generation = self.refresh_generation.fetch_add(1, Ordering::SeqCst) + 1;
         // FETCH FIRST, OUTSIDE THE LOCK. `guide_lock` exists to keep two passes
         // from interleaving their WRITES (see the field doc); holding it across
         // the tuner/guide fetches would put unbounded third-party network I/O
-        // inside it, so one wedged M3U source would stall every later refresh —
-        // a failure mode upstream does not have, because its one scheduled task
-        // is CANCELLED when the next run is queued rather than queued behind.
+        // inside it, so one wedged M3U source would stall every later refresh.
         // The one read inside it is local: each fetched document's airings,
         // which bind to the channels the write half stores.
         //
@@ -3690,6 +4170,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         let mut tuner_lineups: Vec<(String, String, Vec<crate::tuner_host::TunerChannel>)> =
             Vec::new();
         let mut providers = self.get_listing_providers().await?;
+        let mut listed: HashMap<&str, HashSet<String>> = HashMap::new();
         for tuner in self.get_tuner_hosts().await? {
             let Some(id) = tuner.id.clone() else {
                 clean_database = false;
@@ -3716,7 +4197,13 @@ impl LiveTvManager for FerrofinLiveTvManager {
                 host.get_channels(&tuner),
                 tracing::info_span!("tuner_lineup", tuner = %id),
             );
-            match lineup.await {
+            // The fetch takes the token upstream (`GetChannels(enableCache,
+            // cancellationToken)`): a stop ends the one in flight, and a
+            // stopped refresh starts none.
+            let Some(lineup) = stop.unless_cancelled(lineup).await else {
+                return Ok(false);
+            };
+            match lineup {
                 Ok(channels) => {
                     if !providers
                         .iter()
@@ -3733,7 +4220,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
                                     id: Some(regional_id),
                                     type_: Some("xmltv".into()),
                                     path: Some(path),
-                                    enabled_tuners: vec![id.clone()],
+                                    enabled_tuners: vec![Some(id.clone())],
                                     enable_all_tuners: false,
                                     ..ListingsProviderInfo::default()
                                 });
@@ -3749,6 +4236,8 @@ impl LiveTvManager for FerrofinLiveTvManager {
                             }
                         }
                     }
+                    let channels =
+                        new_channels(listed.entry(host.type_id()).or_default(), channels);
                     tuner_lineups.push((id, tuner.url.clone().unwrap_or_default(), channels));
                 }
                 Err(e) => {
@@ -3781,9 +4270,11 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // (`insert_programs`).
         let mut guides: Vec<(ListingsProviderInfo, GuideSource)> = Vec::new();
         for provider in providers {
-            let (source, complete) = self
-                .fetch_guide_source(&provider, &tuner_lineups, window, generation)
-                .await?;
+            let fetch = self.fetch_guide_source(&provider, &tuner_lineups, window, generation);
+            let Some(fetched) = stop.unless_cancelled(fetch).await else {
+                return Ok(false);
+            };
+            let (source, complete) = fetched?;
             clean_database &= complete;
             if let Some(source) = source {
                 guides.push((provider, source));
@@ -3800,14 +4291,19 @@ impl LiveTvManager for FerrofinLiveTvManager {
         if self.superseded(generation) {
             // A newer refresh started while this one fetched; it writes the
             // guide from the configuration as it is now. (Should that pass
-            // fail before its write, the guide waits for the next refresh, as
-            // a cancelled task upstream leaves it.)
+            // fail or be stopped before its write, the guide waits for the
+            // next refresh, as a cancelled task upstream leaves it.)
             tracing::debug!("live tv: guide refresh superseded by a newer one; not writing");
-            return Ok(());
+            return Ok(true);
         }
         let guard = self.guide_lock.lock().await;
         let mut kept_channels: HashSet<String> = HashSet::new();
         for (id, _, channels) in &tuner_lineups {
+            // Before each channel item upstream (:196); a tuner's channels
+            // are one write here.
+            if stop.is_cancelled() {
+                return Ok(false);
+            }
             kept_channels.extend(self.replace_channels(id, channels).await?);
         }
         // The airings this pass wrote, with the artwork their listing gave
@@ -3815,19 +4311,48 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // A provider that could not be read writes none, so its cached
         // airings keep the images they have.
         let mut kept_programs: HashMap<Uuid, ProgramImages> = HashMap::new();
+        // `ListingsManager.GetProgramsAsync` takes a channel's airings from the
+        // first provider, in the order they were added, with any for it: a
+        // channel an earlier provider filled is neither written nor cleaned by
+        // a later one.
+        let mut filled: HashSet<String> = HashSet::new();
         // By value: each document goes as soon as its airings are written,
         // rather than living through the item mirror below.
         for (provider, source) in guides {
-            kept_programs.extend(match source {
+            // Before each channel's programmes upstream (:234); a provider's
+            // airings are one write here.
+            if stop.is_cancelled() {
+                return Ok(false);
+            }
+            let written = match source {
                 GuideSource::XmlTv { document, channels } => {
-                    self.insert_programs(document, &channels, &provider, window)
+                    self.insert_programs(document, &channels, &provider, window, &mut filled)
                         .await?
                 }
                 GuideSource::SchedulesDirect { channels, programs } => {
-                    self.insert_schedules_direct_programs(&channels, &programs, &provider)
-                        .await?
+                    self.insert_schedules_direct_programs(
+                        &channels,
+                        &programs,
+                        &provider,
+                        &mut filled,
+                    )
+                    .await?
                 }
-            });
+            };
+            // Extending an empty map reserves a second table the size of
+            // `written` while `written` still holds the first.
+            if kept_programs.is_empty() {
+                kept_programs = written;
+            } else {
+                kept_programs.extend(written);
+            }
+        }
+        // `CleanDatabase` checks before each stored item (:356). It also
+        // reports after each one (:384), on the task's own progress; the
+        // clean-ups here and in the two item mirrors below delete as sets and
+        // report nothing (gl-2027).
+        if stop.is_cancelled() {
+            return Ok(false);
         }
         if clean_database {
             self.clean_guide(&kept_channels, &kept_programs).await?;
@@ -3837,10 +4362,20 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // item (and cleans the departed ones) before it fetches programmes —
         // a programme item is parented to its channel's item.
         self.sync_channel_items().await?;
+        // `progress.Report(15)` (:221): every channel item is stored. They
+        // are one write here, so none of upstream's values between 10 and 15,
+        // one after each channel item (:218), is reported (gl-2027).
+        run.report(15.0);
         // Every provider has spoken, so the programme table now holds exactly
         // upstream's `newProgramIdList` across all services — the set its
         // `CleanDatabase(newProgramIdList, [LiveTvProgram])` is taken over.
-        let refreshed = self.sync_program_items(kept_programs).await?;
+        let Some(refreshed) = self.sync_program_items(kept_programs, run).await? else {
+            return Ok(false);
+        };
+        // `RefreshChannelsInternal` ends on `progress.Report(100)` (:340) and
+        // `RefreshGuide` reports its one service done (:151), a lineup with no
+        // channel included.
+        run.report(100.0);
         // `RefreshGuide`'s tail: `RefreshSeriesTimers` then `RefreshTimers`
         // (v12.2 src/Jellyfin.LiveTv/Guide/GuideManager.cs:163-164).
         self.refresh_series_timers().await?;
@@ -3849,8 +4384,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // channel's programmes as it stores them; here they all go once the
         // guide is written.
         drop(guard);
-        self.pre_cache_images(&refreshed).await;
-        Ok(())
+        Ok(self.pre_cache_images(&refreshed, stop).await)
     }
 
     async fn get_guide_info(&self) -> Result<GuideInfo, ServiceError> {
@@ -3887,7 +4421,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         let has_channel_info = options.fields.contains(&ItemFields::ChannelInfo);
         let has_channel_image = options.fields.contains(&ItemFields::ChannelImage);
         let tags = if has_channel_image {
-            self.channel_image_tags(&rows.values().collect::<Vec<_>>())
+            self.channel_image_tags(&program_channel_ids(rows.values()))
                 .await
         } else {
             HashMap::new()
@@ -3905,19 +4439,14 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // page, so a programme reached through `/Items` carries its
         // `TimerId`/`SeriesTimerId` exactly as one reached through
         // `/LiveTv/Programs` does.
-        let timers = self
-            .scheduled_timers_for(dtos.iter().filter_map(|dto| rows.get(&dto.id)))
-            .await?;
-        if timers.is_empty() {
-            return Ok(());
-        }
-        for dto in dtos.iter_mut() {
-            let Some(row) = rows.get(&dto.id) else {
-                continue;
-            };
-            Self::apply_recording_info(dto, row, &timers);
-        }
-        Ok(())
+        let mut programs: Vec<_> = dtos
+            .iter_mut()
+            .filter_map(|dto| {
+                let row = rows.get(&dto.id)?;
+                Some((dto, row))
+            })
+            .collect();
+        self.add_recording_info(&mut programs).await
     }
 
     async fn add_channel_info(
@@ -3949,11 +4478,14 @@ impl LiveTvManager for FerrofinLiveTvManager {
                 ChannelType::Tv
             });
             // `GuideManager.GetChannel` stores `ProviderIds[ExternalServiceId]
-            // = "Emby"`; the DTO service projected `{}` (the guide cache has no
-            // `BaseItemProviders` rows), so fill it here when the field was
-            // requested.
+            // = "Emby"`, as the guide refresh now does too; a channel the
+            // refresh has not reached yet has no row, so fill it here when the
+            // field was requested.
             if let Some(provider_ids) = dto.provider_ids.as_mut() {
-                provider_ids.insert("ExternalServiceId".to_owned(), "Emby".to_owned());
+                provider_ids.insert(
+                    EXTERNAL_SERVICE_TAG.to_owned(),
+                    LIVE_TV_SERVICE_NAME.to_owned(),
+                );
             }
         }
         if !options.add_current_program {
@@ -3997,17 +4529,6 @@ impl LiveTvManager for FerrofinLiveTvManager {
         Ok(())
     }
 
-    async fn get_channel_stream_url(&self, id: Uuid) -> Result<Option<String>, ServiceError> {
-        let url: Option<String> = sqlx::query_scalar(
-            r#"SELECT "StreamUrl" FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(id))
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(url)
-    }
-
     async fn get_channel_media_sources(
         &self,
         id: Uuid,
@@ -4017,14 +4538,41 @@ impl LiveTvManager for FerrofinLiveTvManager {
         else {
             return Ok(Vec::new());
         };
-        let tuner = self.tuner_host(&tuner_host_id).await?;
         // Each host builds its own sources: the M3U host has exactly one, and
         // an HDHomeRun offers a source per transcode profile the device
         // supports (`BaseTunerHost.GetChannelStreamMediaSources`).
-        let host = self.host_for(&tuner)?;
-        let mut sources = host.channel_media_sources(&tuner, &channel).await?;
+        let mut sources = match self.tuner_host(&tuner_host_id).await {
+            Ok(tuner) => {
+                let mut sources = self
+                    .host_for(&tuner)?
+                    .channel_media_sources(&tuner, &channel)
+                    .await?;
+                sources.iter_mut().for_each(crate::stream::normalize);
+                sources
+            }
+            // The tuner was deleted, and its channels stay listed until the
+            // guide refresh prunes them (migration 0046).
+            Err(ServiceError::NotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        if sources.is_empty() {
+            // `DefaultLiveTvService.GetChannelStreamMediaSources` throws
+            // `NotImplementedException` when no tuner offers a source, and
+            // `GetMediaSourcesInternal` answers the item's own placeholder
+            // (`LiveTvChannel.GetMediaSources`, not normalized) forced to
+            // `RequiresOpening`, so the open is what fails: "Tuner not found.".
+            sources.push(MediaSourceInfo {
+                id: Some(id.simple().to_string()),
+                name: crate::guide_repository::channel_row(&self.db, id)
+                    .await?
+                    .map(|row| row.name),
+                // `RunTimeTicks is null`: a channel item has none.
+                is_infinite_stream: true,
+                requires_opening: true,
+                ..MediaSourceInfo::default()
+            });
+        }
         for source in &mut sources {
-            crate::stream::normalize(source);
             Self::stamp_source(source);
             // `LiveTvMediaSourceProvider.GetMediaSourcesInternal`: the open
             // token is `{item type}_{item id "N"}_{source id}`. The
@@ -4206,7 +4754,32 @@ impl LiveTvManager for FerrofinLiveTvManager {
             .await
     }
 
+    async fn get_timers_matching(
+        &self,
+        query: &ferrofin_model::live_tv::TimerQuery,
+    ) -> Result<Vec<TimerInfoDto>, ServiceError> {
+        // `LiveTvManager.GetTimers`: the service's timers, filtered, each built
+        // by `GetTimerInfoDto` as it is read.
+        let mut timers = ferrofin_traits::stubs::filter_timers(self.get_timers().await?, query);
+        for timer in &mut timers {
+            self.build_timer_dto(timer).await?;
+        }
+        Ok(timers)
+    }
+
     async fn create_timer(&self, mut timer: TimerInfoDto) -> Result<String, ServiceError> {
+        // `LiveTvDtoService.GetTimerInfo` turns the posted ids into the
+        // programme's listing id before `CreateTimer` looks for its timer. Here
+        // the posted ids find the guide row, and the timer takes its ids from
+        // it: `ProgramId` in the `N` spelling the guide links by
+        // (`timer_program_ids`) and the row's listing id, so the check below
+        // finds a timer stored under either.
+        let program = self.program_row_for_timer(&timer.base).await?;
+        if let Some(program) = &program {
+            // `CopyProgramInfoToTimerInfo`: the guide is the authority on what
+            // this timer is actually recording.
+            copy_program_into_timer(program, &mut timer);
+        }
         // Port of `DefaultLiveTvService.CreateTimer`: one timer per programme —
         // a cancelled or completed one is revived, a live one is a conflict.
         if let Some(existing) = self.timer_for_program(&timer).await? {
@@ -4238,11 +4811,6 @@ impl LiveTvManager for FerrofinLiveTvManager {
         timer.base.type_ = Some("Timer".to_owned());
         timer.base.service_name = Some(ferrofin_traits::stubs::LIVE_TV_SERVICE_NAME.to_owned());
         timer.base.server_id = Some(self.server_id.clone());
-        // `CopyProgramInfoToTimerInfo`: the guide is the authority on what this
-        // timer is actually recording.
-        if let Some(program) = self.program_row_for_timer(&timer.base).await? {
-            copy_program_into_timer(&program, &mut timer);
-        }
         // `ExternalChannelId = info.ChannelId` (LiveTvDtoService.cs:69).
         timer.base.external_channel_id = self.channel_external_id(timer.base.channel_id).await?;
         // `info.IsManual = true` (DefaultLiveTvService.cs:255).
@@ -4302,19 +4870,38 @@ impl LiveTvManager for FerrofinLiveTvManager {
         let Some(program) = self.program_row(program_id).await? else {
             return Ok(defaults);
         };
+        // `GetNewTimerDefaults(programId)` takes `Name`, `Overview` and
+        // `EndDate` from the stored programme item (`GetItemById`), a metadata
+        // editor's change included; an airing with no stored item keeps its
+        // guide row's.
+        let stored = match self.item_store.get() {
+            Some(store) => Self::program_items_by_id(store, &[program_id])
+                .await?
+                .remove(&program_id),
+            None => None,
+        };
+        let (name, overview, end) = match stored {
+            Some(item) => (item.name, item.overview, item.end_date),
+            None => (
+                Some(program.title.clone()),
+                program.overview.clone(),
+                program.end_date.as_deref().and_then(parse_dt),
+            ),
+        };
 
         // `LiveTvManager.GetNewTimerDefaults(programId)`: the programme's own
         // identity replaces the standing defaults.
         defaults.record_new_only = !program.is_repeat;
         defaults.skip_episodes_in_library = defaults.record_new_only;
-        defaults.base.name = Some(program.title.clone());
-        defaults.base.overview.clone_from(&program.overview);
+        defaults.base.name.clone_from(&name);
+        defaults.base.overview = overview;
         defaults.base.channel_id = Uuid::parse_str(&program.channel_id).unwrap_or_default();
         defaults.base.channel_name = Some(program.channel_name.clone());
         if let Some(start) = parse_dt(&program.start_date) {
             defaults.base.start_date = start;
         }
-        if let Some(end) = program.end_date.as_deref().and_then(parse_dt) {
+        // `if (program.EndDate.HasValue) info.EndDate = program.EndDate.Value`.
+        if let Some(end) = end {
             defaults.base.end_date = end;
         }
         // The client posts these straight back as the new timer, so the
@@ -4325,6 +4912,12 @@ impl LiveTvManager for FerrofinLiveTvManager {
             .base
             .external_program_id
             .clone_from(&program.external_id);
+        // `GetSeriesTimerInfoDto`'s `FillImages(dto, info.Name, info.SeriesId)`.
+        // The defaults take the programme's name, but no series id:
+        // `GetNewTimerDefaultsInternal` builds its `ProgramInfo` without one.
+        self.fill_images(name.as_deref(), None, true, false)
+            .await?
+            .onto_series_timer(&mut defaults);
         Ok(defaults)
     }
 
@@ -4332,12 +4925,15 @@ impl LiveTvManager for FerrofinLiveTvManager {
         &self,
         query: &ferrofin_model::live_tv::SeriesTimerQuery,
     ) -> Result<Vec<SeriesTimerInfoDto>, ServiceError> {
-        let mut timers: Vec<SeriesTimerInfoDto> = self
-            .json_list(
-                "FerrofinLiveTvSeriesTimers",
-                r#"SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers""#,
-            )
-            .await?;
+        let mut timers = Vec::new();
+        for (id, data, series_id) in crate::dvr_repository::series_timer_rows(&self.db).await? {
+            if let Some(mut timer) = self.parse_stored_row("FerrofinLiveTvSeriesTimers", &id, &data)
+            {
+                self.build_series_timer_dto(&mut timer, series_id.as_deref())
+                    .await?;
+                timers.push(timer);
+            }
+        }
         sort_series_timers(&mut timers, query);
         Ok(timers)
     }
@@ -4533,105 +5129,6 @@ impl LiveTvManager for FerrofinLiveTvManager {
         .await
     }
 
-    async fn get_recordings(&self) -> Result<QueryResult<BaseItemDto>, ServiceError> {
-        self.get_recordings_matching(
-            &ferrofin_model::live_tv::RecordingQuery::default(),
-            None,
-            &DtoOptions::default(),
-            None,
-        )
-        .await
-    }
-
-    async fn get_recordings_matching(
-        &self,
-        query: &ferrofin_model::live_tv::RecordingQuery,
-        user: Option<&UserEntity>,
-        options: &DtoOptions,
-        visible: Option<&dyn RecordingVisibility>,
-    ) -> Result<QueryResult<BaseItemDto>, ServiceError> {
-        use futures_util::StreamExt as _;
-        // Read once: `usable_cores` reads the cgroup files on every call.
-        static CHECKS_AT_ONCE: OnceLock<usize> = OnceLock::new();
-
-        let mut rows = crate::dvr_repository::recording_rows(&self.db, query).await?;
-        // Every row is checked, not just the page's: the files that have gone
-        // decide `TotalRecordCount` and where the page starts. On a network
-        // share each check is a round trip, so they overlap, as many at a time
-        // as the server has usable cores.
-        // Collected first: a stream `map` closure over borrowed rows makes the
-        // returned future not provably `Send` (higher-ranked lifetime).
-        let checks: Vec<_> = rows
-            .iter()
-            .map(|row| async move {
-                Self::recording_file_is_gone(row)
-                    .await
-                    .then(|| row.id.clone())
-            })
-            .collect();
-        let gone: HashSet<String> = futures_util::stream::iter(checks)
-            .buffer_unordered(*CHECKS_AT_ONCE.get_or_init(|| {
-                usize::try_from(ferrofin_db::database::usable_cores()).unwrap_or(1)
-            }))
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
-        rows.retain(|row| !gone.contains(&row.id));
-        let rows = Self::visible_recording_rows(rows, visible).await?;
-        let start_index = query.start_index.unwrap_or(0);
-        let total = i32::try_from(rows.len()).unwrap_or(i32::MAX);
-        let page: Vec<crate::projection::RecordingRow> = rows
-            .into_iter()
-            .skip(usize::try_from(start_index).unwrap_or(0))
-            .take(
-                query
-                    .limit
-                    .and_then(|l| usize::try_from(l).ok())
-                    .unwrap_or(usize::MAX),
-            )
-            .collect();
-
-        // `RemoveFields(options)` on the list path, as the channel and
-        // programme lists do.
-        let mut list_options = options.clone();
-        remove_fields(&mut list_options);
-        let dtos = self.recording_dtos(&page, &list_options, user).await?;
-        Ok(QueryResult::new(Some(start_index), Some(total), dtos))
-    }
-
-    async fn get_recording_item(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
-        Ok(crate::dvr_repository::recording_row(&self.db, id)
-            .await?
-            .map(|row| crate::projection::recording_entity(&row, parse_dt)))
-    }
-
-    async fn get_recording(&self, id: Uuid) -> Result<Option<BaseItemDto>, ServiceError> {
-        let Some(row) = crate::dvr_repository::recording_row(&self.db, id).await? else {
-            return Ok(None);
-        };
-        if Self::recording_file_is_gone(&row).await {
-            return Ok(None);
-        }
-        // The single-recording path keeps every requested field (upstream's
-        // `GetRecording` uses `new DtoOptions()` and never strips).
-        Ok(self
-            .recording_dtos(
-                std::slice::from_ref(&row),
-                &DtoOptions::with_all_fields(true),
-                None,
-            )
-            .await?
-            .pop())
-    }
-
-    async fn get_recording_path(&self, id: Uuid) -> Result<Option<String>, ServiceError> {
-        let Some(row) = crate::dvr_repository::recording_row(&self.db, id).await? else {
-            return Ok(None);
-        };
-        // Only report a path that actually points at a captured file.
-        Ok(row.path.filter(|p| !p.is_empty()))
-    }
-
     async fn get_active_recording_path(
         &self,
         timer_id: &str,
@@ -4669,96 +5166,111 @@ impl LiveTvManager for FerrofinLiveTvManager {
     async fn live_tv_media_type(&self, id: Uuid) -> Result<Option<String>, ServiceError> {
         // `LiveTvChannel.MediaType => ChannelType == ChannelType.Radio ?
         // MediaType.Audio : MediaType.Video` — the same mapping
-        // `add_channel_info`/`add_recording_info` already apply to the DTO.
-        if let Some(row) = crate::guide_repository::channel_row(&self.db, id).await? {
-            return Ok(Some(radio_or_tv_media_type(&row.channel_type).to_owned()));
-        }
-        // A recording is the capture of one channel's airing, so it carries
-        // that channel's media type (upstream's `RecordingHelper` builds an
-        // `Audio` item for a radio programme and a `Movie`/`Episode`/`Video`
-        // for a television one — all `MediaType.Video`).
-        let Some(recording) = crate::dvr_repository::recording_row(&self.db, id).await? else {
-            return Ok(None);
-        };
-        let Ok(channel_id) = Uuid::parse_str(&recording.channel_id) else {
-            return Ok(None);
-        };
-        Ok(crate::guide_repository::channel_row(&self.db, channel_id)
+        // `projection::channel_media_type` stores and `apply_program_info`
+        // gives a programme.
+        Ok(crate::guide_repository::channel_row(&self.db, id)
             .await?
             .map(|row| radio_or_tv_media_type(&row.channel_type).to_owned()))
     }
 
     async fn get_recording_media_sources(
         &self,
-        recording_id: Uuid,
+        path: &str,
     ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
-        let Some(row) = crate::dvr_repository::recording_row(&self.db, recording_id).await? else {
+        let Some(active) = self.active_recording_at(path).await? else {
             return Ok(Vec::new());
         };
-        let active = row
-            .timer_id
-            .as_deref()
-            .and_then(|id| self.active_recordings_lock().get(id).cloned());
-
-        if let Some(active) = active {
-            // Port of `MediaSourceManager.GetRecordingStreamMediaSources`: the
-            // growing file is the path, and `EncoderPath` is how a transcode
-            // reads it — progressively, back through this server.
-            let base_url = self.local_api_url().await?;
-            return Ok(vec![MediaSourceInfo {
-                id: Some(active.timer_id.clone()),
-                encoder_path: Some(format!(
-                    "{base_url}/LiveTv/LiveRecordings/{}/stream",
-                    active.timer_id
-                )),
-                encoder_protocol: Some(MediaProtocol::Http),
-                path: Some(active.path.display().to_string()),
-                protocol: MediaProtocol::File,
-                supports_direct_play: false,
-                supports_direct_stream: true,
-                supports_transcoding: true,
-                is_infinite_stream: true,
-                requires_opening: false,
-                requires_closing: false,
-                buffer_ms: Some(0),
-                ignore_dts: true,
-                ignore_index: true,
-                ..MediaSourceInfo::default()
-            }]);
-        }
-
-        // A finished recording is an ordinary file.
-        let Some(path) = row.path.as_deref().filter(|p| !p.is_empty()) else {
-            return Ok(Vec::new());
-        };
+        // Port of `MediaSourceManager.GetRecordingStreamMediaSources`: the
+        // growing file is the path, and `EncoderPath` is how a transcode reads
+        // it — progressively, back through this server.
+        let base_url = self.local_api_url().await?;
         Ok(vec![MediaSourceInfo {
-            id: Some(recording_id.simple().to_string()),
-            path: Some(path.to_owned()),
+            id: Some(active.timer_id.clone()),
+            encoder_path: Some(format!(
+                "{base_url}/LiveTv/LiveRecordings/{}/stream",
+                active.timer_id
+            )),
+            encoder_protocol: Some(MediaProtocol::Http),
+            path: Some(active.path.display().to_string()),
             protocol: MediaProtocol::File,
-            container: Some(LIVE_STREAM_BUFFER_CONTAINER.to_owned()),
-            name: Some(row.name.clone()),
+            supports_direct_play: false,
+            supports_direct_stream: true,
+            supports_transcoding: true,
+            is_infinite_stream: true,
+            requires_opening: false,
+            requires_closing: false,
+            buffer_ms: Some(0),
+            ignore_dts: true,
+            ignore_index: true,
             ..MediaSourceInfo::default()
         }])
     }
 
-    async fn delete_recording(&self, id: Uuid) -> Result<(), ServiceError> {
-        // A capture still running has to stop before its file can go.
-        let row = crate::dvr_repository::recording_row(&self.db, id).await?;
-        if let Some(timer_id) = row.as_ref().and_then(|row| row.timer_id.as_deref()) {
-            self.cancel_recording(timer_id);
-        }
-        let path = row.and_then(|row| row.path);
-        if let Some(path) = &path {
-            // Best-effort: a row whose file has already gone still deletes.
-            let _ = tokio::fs::remove_file(path).await;
-        }
-        crate::dvr_repository::delete_recording(&self.db, id).await?;
-        // The library item goes with the file, as upstream's `DeleteItem`
-        // removes it. The refresh of a path that has gone drops its row.
-        if let Some(path) = &path {
-            self.refresh_recording_path(path).await;
+    async fn add_info_to_recording_dto(
+        &self,
+        path: &str,
+        dto: &mut BaseItemDto,
+    ) -> Result<(), ServiceError> {
+        let Some(active) = self.active_recording_at(path).await? else {
+            return Ok(());
+        };
+        let info = &active.info;
+        dto.series_timer_id = info.series_timer_id.clone().filter(|id| !id.is_empty());
+        dto.timer_id = Some(info.id.clone()).filter(|id| !id.is_empty());
+        dto.start_date = Some(info.start_date);
+        dto.end_date = Some(info.end_date);
+        // `info.Status`: `GetActiveRecordingInfo` answers only while the
+        // timer is `InProgress`.
+        dto.status = Some(crate::dvr_repository::status_name(
+            RecordingStatus::InProgress,
+        ));
+        dto.is_repeat = Some(info.is_repeat);
+        dto.episode_title.clone_from(&info.episode_title);
+        dto.is_movie = Some(info.is_movie);
+        dto.is_series = Some(info.is_program_series);
+        dto.is_sports = Some(info.is_sports);
+        dto.is_live = Some(info.is_live);
+        dto.is_news = Some(info.is_news);
+        dto.is_kids = Some(info.is_kids);
+        dto.is_premiere = Some(info.is_premiere);
+        dto.completion_percentage = completion_percentage(info);
+        if !info.channel_id.is_nil()
+            && let Some(channel) =
+                crate::guide_repository::channel_row(&self.db, info.channel_id).await?
+        {
+            dto.channel_name = Some(channel.name);
+            dto.channel_primary_image_tag = self
+                .channel_image_tags(&[info.channel_id])
+                .await
+                .remove(&info.channel_id);
         }
         Ok(())
+    }
+
+    async fn delete_recording_file(&self, path: &str) -> Result<(), ServiceError> {
+        let timer = self
+            .active_recordings_lock()
+            .values()
+            .find(|recording| recording.path.to_string_lossy() == path)
+            .map(|recording| recording.timer_id.clone());
+        let in_a_folder = self
+            .get_recording_folders()
+            .await?
+            .iter()
+            .flat_map(|folder| &folder.locations)
+            .any(|location| std::path::Path::new(path).starts_with(location));
+        if let Some(timer) = &timer {
+            self.cancel_recording(timer);
+        } else if !in_a_folder {
+            // Not a recording: the route deletes its item only, as upstream.
+            return Ok(());
+        }
+        match tokio::fs::remove_file(path).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(crate::error::LiveTvError::io(format!("delete {path}"), error).into())
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn forget_recordings(&self, path: &str) -> Result<(), ServiceError> {
@@ -4778,8 +5290,8 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // that hangs up must not stop a pass between adding a library and
         // saving that it did, which would leave the library unrecorded.
         let manager = self.clone();
-        // The caller's own span, or a root of its own for the two that have
-        // none: a save's worker and a queued guide refresh.
+        // The caller's own span, or a root of its own for a caller that has
+        // none, such as a save's worker.
         let span = match tracing::Span::current() {
             current if current.is_none() => {
                 tracing::info_span!(parent: None, "recording_folders", trigger = "api")
@@ -4936,7 +5448,7 @@ impl FerrofinLiveTvManager {
         query: &InternalItemsQuery,
         now: DateTime<Utc>,
     ) -> Result<Vec<GuideProgramRow>, ServiceError> {
-        let restrictions = self.program_restrictions(query).await?;
+        let restrictions = self.user_restrictions(query).await?;
         program_rows_query(query, now, restrictions.as_ref())
             .build_query_as()
             .fetch_all(self.db.pool())
@@ -4945,10 +5457,12 @@ impl FerrofinLiveTvManager {
     }
 
     /// The parental restrictions of `query`'s user, which a guide read applies
-    /// over the programme items, as upstream's `new InternalItemsQuery(user)`
-    /// in `GetPrograms`, `GetRecommendedProgramsInternal` and `AddChannelInfo`
-    /// does; `None` without a user, a user nothing restricts, or an item layer.
-    async fn program_restrictions(
+    /// over the programme or channel items, as upstream's
+    /// `new InternalItemsQuery(user)` in `GetPrograms`,
+    /// `GetRecommendedProgramsInternal`, `AddChannelInfo` and
+    /// `GetInternalChannels` does; `None` without a user, a user nothing
+    /// restricts, or an item layer.
+    async fn user_restrictions(
         &self,
         query: &InternalItemsQuery,
     ) -> Result<Option<(&dyn ParentalRestrictions, InternalItemsQuery)>, ServiceError> {
@@ -4962,10 +5476,15 @@ impl FerrofinLiveTvManager {
             .map(|resolved| (store.restrictions.as_ref(), resolved)))
     }
 
-    /// Projects guide programme rows into `BaseItemDto`s: the synthetic
-    /// entities run through the DTO service, then the two upstream
+    /// Projects guide programme rows into `BaseItemDto`s: each airing's stored
+    /// programme item runs through the DTO service, then the two upstream
     /// post-passes ([`Self::add_info_to_program_dto`],
     /// [`Self::add_recording_info`]).
+    ///
+    /// Upstream's guide reads project the stored `LiveTvProgram` items
+    /// (`QueryItems`, `GetItemById`), so what the metadata editor wrote onto a
+    /// programme shows here as on `/Items/{id}`. An airing with no stored item,
+    /// or a manager without an item store, projects its guide row.
     async fn program_dtos(
         &self,
         rows: &[GuideProgramRow],
@@ -4975,10 +5494,25 @@ impl FerrofinLiveTvManager {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let ids: Vec<Uuid> = rows
+            .iter()
+            .filter_map(|row| Uuid::parse_str(&row.id).ok())
+            .collect();
+        let mut stored = match self.item_store.get() {
+            Some(store) => Self::program_items_by_id(store, &ids).await?,
+            None => HashMap::new(),
+        };
         let view_id = self.live_tv_view_id().await;
         let entities: Vec<_> = rows
             .iter()
-            .map(|r| program_entity(r, parse_dt, view_id))
+            .map(|r| {
+                // Taken, not cloned: a guide row's id is its primary key, so
+                // a page names each airing once.
+                Uuid::parse_str(&r.id)
+                    .ok()
+                    .and_then(|id| stored.remove(&id))
+                    .unwrap_or_else(|| program_entity(r, parse_dt, view_id))
+            })
             .collect();
         let mut dtos = self
             .dto_service()?
@@ -4989,7 +5523,7 @@ impl FerrofinLiveTvManager {
         let has_channel_info = options.fields.contains(&ItemFields::ChannelInfo);
         let has_channel_image = options.fields.contains(&ItemFields::ChannelImage);
         let tags = if has_channel_image {
-            self.channel_image_tags(&rows.iter().collect::<Vec<_>>())
+            self.channel_image_tags(&program_channel_ids(rows.iter()))
                 .await
         } else {
             HashMap::new()
@@ -5000,7 +5534,8 @@ impl FerrofinLiveTvManager {
                 .and_then(|id| tags.get(&id));
             Self::apply_program_info(dto, row, has_channel_info, has_channel_image, tag);
         }
-        self.add_recording_info(&mut dtos, rows).await?;
+        let mut programs: Vec<_> = dtos.iter_mut().zip(rows).collect();
+        self.add_recording_info(&mut programs).await?;
         Ok(dtos)
     }
 
@@ -5050,41 +5585,69 @@ impl FerrofinLiveTvManager {
     }
 
     /// Port of `LiveTvManager.AddRecordingInfo`: links each programme DTO to
-    /// the timer that records it (`ProgramId == program.ExternalId`), setting
-    /// `TimerId`/`Status` (unless cancelled/errored) and `SeriesTimerId`.
+    /// the timer that records it (its `ProgramId` names the programme, see
+    /// [`Self::timer_program_ids`]), setting `TimerId`/`Status` (unless
+    /// cancelled/errored) and `SeriesTimerId`.
     ///
-    /// The upstream fallback that matches a *series timer* by its `SeriesId`
-    /// has nothing to match here: Ferrofin's stored `SeriesTimerInfoDto`
-    /// carries no series id (the DTO shape has none), so only the direct
-    /// `timer.SeriesTimerId` link is applied.
+    /// A programme whose timer gives no `SeriesTimerId`, or that has no timer,
+    /// takes the first series timer (in `GetSeriesTimersInternal`'s name
+    /// order) whose `SeriesId` equals its `ExternalSeriesId`, ignoring case:
+    /// an airing the fan-out does not schedule, such as one on another
+    /// channel, still shows the series recording it belongs to.
     async fn add_recording_info(
         &self,
-        dtos: &mut [BaseItemDto],
-        rows: &[GuideProgramRow],
+        programs: &mut [(&mut BaseItemDto, &GuideProgramRow)],
     ) -> Result<(), ServiceError> {
-        if dtos.is_empty() {
-            return Ok(());
-        }
         // One timer read for the page (upstream lazily loads the list once).
-        let timers = self.scheduled_timers_for(rows.iter()).await?;
-        if timers.is_empty() {
-            return Ok(());
-        }
-        for (dto, row) in dtos.iter_mut().zip(rows) {
-            Self::apply_recording_info(dto, row, &timers);
+        let timers = self
+            .scheduled_timers_for(programs.iter().map(|(_, row)| *row))
+            .await?;
+        // `seriesTimerList ??= …`: read once, only when a programme needs it.
+        let mut series_timers = None;
+        for (dto, row) in programs.iter_mut() {
+            if Self::apply_recording_info(dto, row, &timers) {
+                continue;
+            }
+            let Some(series_id) = row
+                .external_series_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            if series_timers.is_none() {
+                series_timers = Some(self.series_timers_by_name().await?);
+            }
+            if let Some((id, ..)) = series_timers
+                .iter()
+                .flatten()
+                .find(|(_, _, s)| eq_ordinal_ignore_case(s, series_id))
+            {
+                dto.series_timer_id = Some(id.clone());
+            }
         }
         Ok(())
     }
 
+    /// The stored series timers with a listings series id, as `(Id, Name,
+    /// SeriesId)`, ordered by name the way `GetSeriesTimersInternal` orders a
+    /// default `SeriesTimerQuery` (see [`sort_series_timers`]); a stable sort,
+    /// so a tie keeps the order they were stored in.
+    async fn series_timers_by_name(&self) -> Result<Vec<(String, String, String)>, ServiceError> {
+        let mut rows = crate::dvr_repository::series_timer_series_ids(&self.db).await?;
+        rows.sort_by(|a, b| invariant_numeric_cmp(&a.1, &b.1));
+        Ok(rows)
+    }
+
     /// The `GetTimersAsync` timers (every one but the `Completed`) whose
-    /// `ProgramId` is one of these programmes' `ExternalId`s: all that
+    /// `ProgramId` names one of these programmes: all that
     /// [`Self::apply_recording_info`] can match on the page, in the same
     /// `StartDate` order, so its first match is upstream's `FirstOrDefault`.
     async fn scheduled_timers_for(
         &self,
         rows: impl Iterator<Item = &GuideProgramRow>,
     ) -> Result<Vec<TimerInfoDto>, ServiceError> {
-        let ids: Vec<&str> = rows.filter_map(|row| row.external_id.as_deref()).collect();
+        let ids: Vec<String> = rows.flat_map(Self::timer_program_ids).collect();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -5097,20 +5660,37 @@ impl FerrofinLiveTvManager {
         )
     }
 
-    /// [`Self::add_recording_info`]'s per-programme body, over an
-    /// already-loaded timer list.
-    fn apply_recording_info(dto: &mut BaseItemDto, row: &GuideProgramRow, timers: &[TimerInfoDto]) {
-        let Some(external_id) = row.external_id.as_deref() else {
-            return;
-        };
+    /// The ids a timer's `ProgramId` names this programme by (ignoring ASCII
+    /// case): its internal id in the `N` spelling, which `create_timer` and the
+    /// series fan-out store, and the guide's own id, which a timer stored with
+    /// `ProgramId` naming its listing carries. Upstream's `TimerInfo.ProgramId`
+    /// is always the guide's id (`LiveTvDtoService.GetTimerInfo` takes
+    /// `ExternalProgramId`, else the programme item's `ExternalId`).
+    fn timer_program_ids(row: &GuideProgramRow) -> impl Iterator<Item = String> {
+        Uuid::parse_str(&row.id)
+            .ok()
+            .map(|id| id.simple().to_string())
+            .into_iter()
+            .chain(row.external_id.clone())
+    }
+
+    /// [`Self::add_recording_info`]'s per-programme timer link, over an
+    /// already-loaded timer list. Returns whether the timer gave the programme
+    /// its `SeriesTimerId` (upstream's `foundSeriesTimer`).
+    fn apply_recording_info(
+        dto: &mut BaseItemDto,
+        row: &GuideProgramRow,
+        timers: &[TimerInfoDto],
+    ) -> bool {
+        let ids: Vec<String> = Self::timer_program_ids(row).collect();
         let timer = timers.iter().find(|t| {
             t.base
                 .program_id
                 .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(external_id))
+                .is_some_and(|p| ids.iter().any(|id| p.eq_ignore_ascii_case(id)))
         });
         let Some(timer) = timer else {
-            return;
+            return false;
         };
         if !matches!(
             timer.status,
@@ -5121,7 +5701,182 @@ impl FerrofinLiveTvManager {
         }
         if let Some(series_timer_id) = timer.series_timer_id.as_deref().filter(|s| !s.is_empty()) {
             dto.series_timer_id = Some(series_timer_id.to_owned());
+            return true;
         }
+        false
+    }
+
+    /// The read half of `LiveTvDtoService.GetTimerInfoDto` (v12.4
+    /// LiveTvDtoService.cs:52-110), which upstream runs on every read of a
+    /// timer (`LiveTvManager.GetTimers`), so the stored row is never changed.
+    ///
+    /// The guide programme the timer names becomes `ProgramInfo`
+    /// (`GetBaseItemDto(program, new DtoOptions())`), with the timer's id and
+    /// status unless it is cancelled or failed, its series timer, and for a
+    /// series timer's timer the artwork [`Self::fill_images`] finds by the
+    /// timer's name and the programme's series (`TimerInfo.SeriesId` is the
+    /// programme's, `CopyProgramInfoToTimerInfo`). The channel gives its
+    /// current name and logo tag, the run time is the timer's window, and the
+    /// programme's item id is derived from its listing id ([`derive_program_id`]).
+    async fn build_timer_dto(&self, timer: &mut TimerInfoDto) -> Result<(), ServiceError> {
+        // `GetTimerInfoDto` builds a new DTO: the programme and the channel's
+        // name and logo come only from this read, and it sets no parent
+        // backdrop, so a stored or posted value of any of them is dropped.
+        timer.program_info = None;
+        timer.base.channel_name = None;
+        timer.base.channel_primary_image_tag = None;
+        timer.base.parent_backdrop_item_id = None;
+        timer.base.parent_backdrop_image_tags = None;
+        timer.run_time_ticks =
+            Some((timer.base.end_date - timer.base.start_date).num_milliseconds() * 10_000);
+        // `string.IsNullOrEmpty(info.SeriesTimerId) ? null : …`.
+        timer.series_timer_id = timer.series_timer_id.take().filter(|id| !id.is_empty());
+        derive_program_id(&mut timer.base);
+        if let Some(program) = self.program_row_for_timer(&timer.base).await?
+            && let Some(mut info) = self
+                .program_dtos(std::slice::from_ref(&program), &DtoOptions::default(), None)
+                .await?
+                .pop()
+        {
+            if !matches!(
+                timer.status,
+                RecordingStatus::Cancelled | RecordingStatus::Error
+            ) {
+                info.timer_id.clone_from(&timer.base.id);
+                info.status = Some(recording_status_name(timer.status));
+            }
+            info.series_timer_id.clone_from(&timer.series_timer_id);
+            if timer.series_timer_id.is_some() {
+                let has_backdrop = info
+                    .parent_backdrop_image_tags
+                    .as_ref()
+                    .is_some_and(|tags| !tags.is_empty());
+                self.fill_images(
+                    timer.base.name.as_deref(),
+                    program.external_series_id.as_deref(),
+                    false,
+                    has_backdrop,
+                )
+                .await?
+                .onto_item(&mut info);
+            }
+            timer.program_info = Some(Box::new(info));
+        }
+        let channel_id = timer.base.channel_id;
+        if !channel_id.is_nil()
+            && let Some(channel) =
+                crate::guide_repository::channel_row(&self.db, channel_id).await?
+        {
+            timer.base.channel_name = Some(channel.name);
+            timer.base.channel_primary_image_tag = self
+                .channel_image_tags(&[channel_id])
+                .await
+                .remove(&channel_id);
+        }
+        Ok(())
+    }
+
+    /// The read half of `LiveTvManager.GetSeriesTimers` and
+    /// `LiveTvDtoService.GetSeriesTimerInfoDto` (v12.4 LiveTvManager.cs:909-955,
+    /// LiveTvDtoService.cs:113-159), which build each series timer as it is
+    /// read: the channel's current name (none without a channel), the
+    /// programme's item id ([`derive_program_id`]), and the artwork
+    /// [`Self::fill_images`] finds by the timer's name and `series_id`, its
+    /// stored `SeriesTimerInfo.SeriesId`.
+    async fn build_series_timer_dto(
+        &self,
+        timer: &mut SeriesTimerInfoDto,
+        series_id: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        // `GetSeriesTimerInfoDto` builds a new DTO, and sets neither.
+        timer.base.channel_primary_image_tag = None;
+        timer.image_tags.clear();
+        derive_program_id(&mut timer.base);
+        timer.base.channel_name = if timer.base.channel_id.is_nil() {
+            None
+        } else {
+            crate::guide_repository::channel_row(&self.db, timer.base.channel_id)
+                .await?
+                .map(|channel| channel.name)
+        };
+        self.fill_images(timer.base.name.as_deref(), series_id, true, false)
+            .await?
+            .onto_series_timer(timer);
+        Ok(())
+    }
+
+    /// Port of `LiveTvDtoService.FillImages` (v12.4 LiveTvDtoService.cs:161-360,
+    /// both overloads): the artwork of the library series named `name`, for a
+    /// timer card.
+    ///
+    /// The first `Series` of that name with a Thumb gives its Thumb and its
+    /// Backdrop. The Primary is the first `Series` of that name with one when
+    /// `series_primary` (the `SeriesTimerInfoDto` overload); otherwise, or
+    /// failing that, the first guide programme with one in the listings series
+    /// `series_id` (by `name` when there is none), whose Backdrop is taken too
+    /// when neither the series nor the DTO (`has_backdrop`) has one. An image
+    /// whose tag cannot be computed is left out, as upstream's catch does.
+    ///
+    /// A lookup whose only filter would be a blank name is not run: upstream's
+    /// query then filters on nothing and takes the library's first series or
+    /// programme. Whether to port that waits on the owner (gl-1790).
+    async fn fill_images(
+        &self,
+        name: Option<&str>,
+        series_id: Option<&str>,
+        series_primary: bool,
+        has_backdrop: bool,
+    ) -> Result<ParentArtwork, ServiceError> {
+        let mut art = ParentArtwork::default();
+        let (Some(store), Some(images)) = (self.item_store.get(), self.images.get()) else {
+            return Ok(art);
+        };
+        let processor = images.processor.as_ref();
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        let series_id = series_id.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(name) = name
+            && let Some(series) = first_with_image(
+                store,
+                BaseItemKind::Series,
+                ImageType::Thumb,
+                Some(name),
+                None,
+            )
+            .await?
+        {
+            let stored = item_images(store, &series).await?;
+            art.thumb = image_tag(processor, &series, &stored, ImageType::Thumb).await;
+            art.backdrop = image_tag(processor, &series, &stored, ImageType::Backdrop).await;
+        }
+        let mut primary = None;
+        if series_primary && let Some(name) = name {
+            primary = first_with_image(
+                store,
+                BaseItemKind::Series,
+                ImageType::Primary,
+                Some(name),
+                None,
+            )
+            .await?;
+        }
+        if primary.is_none() && (name.is_some() || series_id.is_some()) {
+            primary = first_with_image(
+                store,
+                BaseItemKind::LiveTvProgram,
+                ImageType::Primary,
+                if series_id.is_none() { name } else { None },
+                series_id,
+            )
+            .await?;
+        }
+        if let Some(item) = primary {
+            let stored = item_images(store, &item).await?;
+            art.primary = image_tag(processor, &item, &stored, ImageType::Primary).await;
+            if !has_backdrop && art.backdrop.is_none() {
+                art.backdrop = image_tag(processor, &item, &stored, ImageType::Backdrop).await;
+            }
+        }
+        Ok(art)
     }
 
     // ---- DVR ------------------------------------------------------------
@@ -5241,9 +5996,9 @@ impl FerrofinLiveTvManager {
 
     /// `OnNamedConfigurationUpdated` for a save of a tuner or a listings
     /// provider, which upstream keeps in the `livetv` configuration. Its
-    /// `async void` is waited for by nobody, so neither is this: the handler's
-    /// `queue_guide_refresh` comes right after the save, and a client that
-    /// hangs up during a pass must not lose it.
+    /// `async void` is waited for by nobody, so neither is this: the handler
+    /// queues the guide refresh right after the save, and a client that hangs
+    /// up during a pass must not lose it.
     fn spawn_recording_folders(&self) {
         if self.recording_library.get().is_none() {
             return;
@@ -5378,29 +6133,28 @@ impl FerrofinLiveTvManager {
         .map_err(|e| failed(&e))
     }
 
-    /// Whether a finished recording's file has gone from under the server. A
-    /// recording is a library item upstream, so that ends it.
-    /// ([`forget_recordings`](LiveTvManager::forget_recordings) is the same for
-    /// a library delete, which can take the folder too.)
-    ///
-    /// A capture still has a file to come, a file that cannot be checked is
-    /// taken to be there, and so is one whose folder has gone too, which is
-    /// what an unmounted share looks like: upstream keeps an offline library's
-    /// items.
-    async fn recording_file_is_gone(row: &crate::projection::RecordingRow) -> bool {
-        let path = match row.path.as_deref() {
-            Some(path) if !path.is_empty() && row.status != "InProgress" => {
-                std::path::Path::new(path)
-            }
-            _ => return false,
+    /// `RecordingsManager.GetActiveRecordingInfo(path)`: the capture writing
+    /// `path` (compared as upstream does, `Ordinal`), unless it was told to
+    /// stop or its timer is no longer `InProgress`.
+    async fn active_recording_at(
+        &self,
+        path: &str,
+    ) -> Result<Option<ActiveRecording>, ServiceError> {
+        if path.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(active) = self
+            .active_recordings_lock()
+            .values()
+            .find(|recording| !recording.is_cancelled() && recording.path.to_string_lossy() == path)
+            .cloned()
+        else {
+            return Ok(None);
         };
-        if tokio::fs::try_exists(path).await.unwrap_or(true) {
-            return false;
-        }
-        match path.parent() {
-            Some(folder) => tokio::fs::try_exists(folder).await.unwrap_or(false),
-            None => false,
-        }
+        let timer = self.get_timer(&active.timer_id).await?;
+        Ok(timer
+            .is_some_and(|timer| timer.status == RecordingStatus::InProgress)
+            .then_some(active))
     }
 
     /// Port of `RecordingsManager.TriggerRefresh`. A failure is logged: the
@@ -5508,6 +6262,23 @@ impl FerrofinLiveTvManager {
                         series_id,
                     })
             }))
+    }
+
+    /// Every stored series timer as stored, in the query's order: upstream's
+    /// `GetSeriesTimersInternal`, which the guide refresh walks, with none of
+    /// what [`Self::build_series_timer_dto`] adds on a read.
+    async fn stored_series_timers(
+        &self,
+        query: &ferrofin_model::live_tv::SeriesTimerQuery,
+    ) -> Result<Vec<SeriesTimerInfoDto>, ServiceError> {
+        let mut timers: Vec<SeriesTimerInfoDto> = self
+            .json_list(
+                "FerrofinLiveTvSeriesTimers",
+                r#"SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers""#,
+            )
+            .await?;
+        sort_series_timers(&mut timers, query);
+        Ok(timers)
     }
 
     /// Writes a series timer through, DTO and identity columns together.
@@ -5670,10 +6441,7 @@ impl FerrofinLiveTvManager {
         for (program, mut timer) in candidates {
             let id = timer.base.id.clone().unwrap_or_default();
             all_ids.push(id.clone());
-            let existing = match self.get_timer(&id).await? {
-                Some(found) => Some(found),
-                None => self.timer_for_program(&timer).await?,
-            };
+            let existing = self.find_or_adopt_series_child(&id, &timer).await?;
             match existing {
                 None => {
                     if self
@@ -5833,6 +6601,113 @@ impl FerrofinLiveTvManager {
         .find_map(|(id, data)| self.parse_stored_row("FerrofinLiveTvTimers", &id, &data)))
     }
 
+    /// The stored timer for a series child the fan-out derived as `timer`,
+    /// under id `id`: by that id, else by its programme
+    /// (`_timerManager.GetTimer(timer.Id) ?? GetTimerByProgramId(timer.ProgramId)`,
+    /// v12.4 DefaultLiveTvService.cs:716-719), else one stored under its
+    /// channel's previous external id, which this adopts and so writes
+    /// ([`Self::rekeyed_series_child`]).
+    async fn find_or_adopt_series_child(
+        &self,
+        id: &str,
+        timer: &TimerInfoDto,
+    ) -> Result<Option<TimerInfoDto>, ServiceError> {
+        if let Some(found) = self.get_timer(id).await? {
+            return Ok(Some(found));
+        }
+        if let Some(found) = self.timer_for_program(timer).await? {
+            return Ok(Some(found));
+        }
+        self.rekeyed_series_child(timer).await
+    }
+
+    /// The child its series timer scheduled for `timer`'s showing while the
+    /// showing's channel had another external id, carried over to the id
+    /// `timer` derives (gl-1863).
+    ///
+    /// An airing's listing key ends in its channel's external id
+    /// (`ListingsManager.GetProgramsAsync`: `program.Id += "_" + channel.Id`),
+    /// and a child's id is derived from that key. So when a channel's id
+    /// changes (v1.5.2 maps an HDHomeRun channel under `hdhr_{GuideNumber}`,
+    /// where earlier releases used the M3U shape), neither the id nor the
+    /// programme finds its children any more: a showing cancelled by hand was
+    /// scheduled again, and a showing being recorded got a second timer that
+    /// started a second capture. Upstream has no such lookup, and needs none:
+    /// it derives the channel item's id and its airings' key suffix from the
+    /// same `ChannelInfo.Id`, so when that id changes (an M3U tuner's URL is
+    /// edited, say) the channel item changes too, and the old children are on
+    /// another channel. This lookup matches only what v1.5.2's change left: a
+    /// child of the same series timer on the same channel at the same start,
+    /// not `Completed`, whose listing key is this airing's under another
+    /// channel id.
+    ///
+    /// A child being captured keeps its id, which the fire guards
+    /// ([`FiringClaim`] and the active recordings) are keyed on. It only takes
+    /// the airing's new keys, so [`refresh_timers`](Self::refresh_timers) keeps
+    /// it and the next pass finds it by programme. Any other child moves to the
+    /// derived id with its status, its `IsManual` flag and its own settings, and
+    /// the pass goes on as though it had been found by id.
+    async fn rekeyed_series_child(
+        &self,
+        timer: &TimerInfoDto,
+    ) -> Result<Option<TimerInfoDto>, ServiceError> {
+        let (Some(series_timer_id), Some(key), Some(channel)) = (
+            timer.series_timer_id.as_deref(),
+            timer.base.external_program_id.as_deref(),
+            timer.base.external_channel_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        // `{listing id}_`: the key without this channel's id.
+        let Some(listing) = key.strip_suffix(channel) else {
+            return Ok(None);
+        };
+        let found = crate::dvr_repository::series_timers_at(
+            &self.db,
+            series_timer_id,
+            timer.base.channel_id,
+            timer.base.start_date,
+        )
+        .await?
+        .into_iter()
+        .filter_map(|(id, data)| {
+            self.parse_stored_row::<TimerInfoDto>("FerrofinLiveTvTimers", &id, &data)
+                .map(|child| (id, child))
+        })
+        .find(|(_, child)| {
+            child
+                .base
+                .external_program_id
+                .as_deref()
+                .is_some_and(|k| k != key && k.starts_with(listing))
+        });
+        let Some((old_id, mut child)) = found else {
+            return Ok(None);
+        };
+        let capturing = self.active_recordings_lock().contains_key(&old_id)
+            || self
+                .firing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&old_id);
+        if capturing {
+            update_existing_timer_with_new_metadata(&mut child, timer);
+            self.persist_timer(&child).await?;
+        } else {
+            self.disarm_timer(&old_id);
+            child.base.id.clone_from(&timer.base.id);
+            child.base.external_id.clone_from(&timer.base.external_id);
+            crate::dvr_repository::rekey_timer(&self.db, &old_id, &child).await?;
+            self.forget_row_state(&old_id);
+        }
+        tracing::debug!(
+            timer_id = old_id,
+            capturing,
+            "live tv: a series showing follows its channel's new external id"
+        );
+        Ok(Some(child))
+    }
+
     /// One guide programme by id, or `None` when it is not in the guide.
     async fn program_row(&self, id: Uuid) -> Result<Option<GuideProgramRow>, ServiceError> {
         Ok(self
@@ -5943,7 +6818,15 @@ impl FerrofinLiveTvManager {
         // `cancel_recording`'s job (C# `RecordingsManager.CancelRecording`);
         // this only stops one that has not started.
         let manager = self.clone();
-        tokio::spawn(async move {
+        // A root of its own, whoever armed it: the capture it runs logs under
+        // the timer's id.
+        let span = tracing::info_span!(
+            parent: None,
+            "dvr_recording",
+            timer_id = %id,
+            trigger = "schedule"
+        );
+        let fire = async move {
             if !delay.is_zero() {
                 // A shutdown wakes the wait, so a timer due in days does not
                 // keep this lifetime's manager alive until then (gl-141).
@@ -5970,7 +6853,8 @@ impl FerrofinLiveTvManager {
                 armed.remove(&id);
             }
             manager.on_timer_fired(id).await;
-        });
+        };
+        tokio::spawn(tracing::Instrument::instrument(fire, span));
     }
 
     /// Cancels the pending fire of one timer (C# `TimerManager.StopTimer`).
@@ -6233,7 +7117,7 @@ impl FerrofinLiveTvManager {
         };
         // `ReportFileSystemChangeBeginning(recordingPath)`, completed once the
         // empty-file cleanup and the refresh are done (`RecordingsManager.cs:342,400`).
-        let _write = SelfWrite::begin(self.self_writes.as_ref(), target.to_string_lossy());
+        let write = SelfWrite::begin(self.self_writes.as_ref(), target.to_string_lossy());
 
         let capture = self
             .capture(
@@ -6255,11 +7139,12 @@ impl FerrofinLiveTvManager {
         if crate::dvr::is_empty_file(&target).await {
             let _ = tokio::fs::remove_file(&target).await;
         }
-        // `TriggerRefresh(recordingPath)`: scans leave a file being written
-        // alone (`paths_being_recorded`), so this is what makes the recording
-        // a library item.
+        // `TriggerRefresh(recordingPath)`: the capture has been deregistered,
+        // so the item made as it started is now complete media, and probed.
         self.refresh_recording_path(&target.to_string_lossy()).await;
         let recorded = tokio::fs::try_exists(&target).await.unwrap_or(false);
+        // External post-processors must not remain inside our own-write span.
+        drop(write);
         self.settle_timer(timer, &info, recording_id, &target, recorded, outcome)
             .await
     }
@@ -6314,8 +7199,9 @@ impl FerrofinLiveTvManager {
         Ok((recording_id, outcome))
     }
 
-    /// C# `OnStarted`: the recording row, the active-recording registry and the
-    /// timer's status all move together, before the first byte is written.
+    /// C# `OnStarted`: the timer's record of its file, the active-recording
+    /// registry and the timer's status all move together, before the first
+    /// byte is written.
     async fn start_capture(
         &self,
         timer: &mut TimerInfoDto,
@@ -6326,7 +7212,8 @@ impl FerrofinLiveTvManager {
     ) -> Result<(Uuid, Arc<std::sync::atomic::AtomicBool>), ServiceError> {
         let _ = opened;
         let recording_id = Uuid::new_v4();
-        let recording = ActiveRecording::new(info.id.clone(), recording_id, target.to_path_buf());
+        let recording =
+            ActiveRecording::new(info.id.clone(), target.to_path_buf()).with_info(info.clone());
         let cancel = recording.cancellation();
         crate::dvr_repository::insert_recording(
             &self.db,
@@ -6340,61 +7227,165 @@ impl FerrofinLiveTvManager {
             .insert(info.id.clone(), recording);
         timer.status = RecordingStatus::InProgress;
         self.persist_timer(timer).await?;
-        // `SaveRecordingMetadata`, which upstream's `async void OnStarted`
-        // runs without the recorder waiting on it. A failure is logged, as
-        // its catch-all logs it: a sidecar never fails a recording.
-        if options.save_recording_nfo {
-            let info = info.clone();
-            let target = target.to_path_buf();
-            let series = series.map(std::path::Path::to_path_buf);
-            let release_date = Arc::clone(&self.release_date_format);
-            let span = tracing::info_span!("recording_nfo", timer_id = %info.id);
-            tokio::spawn(tracing::Instrument::instrument(
-                async move {
-                    if let Err(error) = crate::recording_metadata::save_recording_nfo(
-                        &info,
-                        &target,
-                        series.as_deref(),
-                        &release_date,
-                        Utc::now(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            path = %target.display(),
-                            %error,
-                            "live tv: could not save the recording's NFO"
-                        );
-                    }
-                },
-                span,
-            ));
-        }
-        // `OnStarted`'s `CreateRecordingFolders`, which is what makes a first
-        // recording's directory a library, and which upstream's `async void`
-        // keeps from holding the recorder up. The recorder makes the directory
-        // upstream before this runs, so it is made here first; failing to make
-        // it is the recorder's to report.
+        // The recorder makes the directory upstream before `OnStarted` runs,
+        // so it is made here first; failing to make it is the recorder's to
+        // report.
         if let Err(error) = crate::dvr::create_target_dir(target).await {
             tracing::debug!(path = %target.display(), %error, "live tv: no recording directory yet");
         }
+        // The rest of upstream's `async void OnStarted`, in its order and
+        // without the recorder waiting on it: `SaveRecordingMetadata` (the
+        // NFO, then the images), `CreateRecordingFolders` (which makes a first
+        // recording's directory a library), then `TriggerRefresh`, which gives
+        // the file its library item while it is still being written.
         let manager = self.clone();
+        let started = info.clone();
+        let target_path = target.to_path_buf();
+        let series_path = series.map(std::path::Path::to_path_buf);
+        let (save_nfo, save_images) = (options.save_recording_nfo, options.save_recording_images);
         tokio::spawn(tracing::Instrument::instrument(
-            async move { manager.create_recording_folders().await },
+            async move {
+                manager
+                    .save_recording_metadata(
+                        &started,
+                        &target_path,
+                        series_path.as_deref(),
+                        (save_nfo, save_images),
+                    )
+                    .await;
+                manager.create_recording_folders().await;
+                manager
+                    .refresh_recording_path(&target_path.to_string_lossy())
+                    .await;
+            },
             tracing::info_span!(
                 parent: None,
-                "recording_folders",
+                "recording_started",
                 trigger = "schedule",
                 timer_id = %info.id
             ),
         ));
-        // TODO(parity, open work item — NOT an accepted divergence; gl-749):
-        // with `save_recording_images`, upstream also copies the programme's
-        // artwork beside the recording (`SaveRecordingImages`), but the guide
-        // carries no programme images yet (gl-367). Un-defer path: once it
-        // does, port `SaveRecordingImages` into `recording_metadata` and call
-        // it here, gated on that option.
+        // `OnStarted` ends with `EnforceKeepUpTo`, which its `async void`
+        // keeps from holding the recorder up.
+        let manager = self.clone();
+        let series_timer_id = timer.series_timer_id.clone();
+        let series = series.map(std::path::Path::to_path_buf);
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                if let Err(error) = manager
+                    .enforce_keep_up_to(series_timer_id.as_deref(), series.as_deref())
+                    .await
+                {
+                    tracing::error!(%error, "live tv: error deleting the recordings past a series timer's Keep up to");
+                }
+            },
+            tracing::info_span!(
+                parent: None,
+                "keep_up_to",
+                trigger = "schedule",
+                timer_id = %info.id
+            ),
+        ));
         Ok((recording_id, cancel))
+    }
+
+    /// `SaveRecordingMetadata`: the NFO, then the images, as `save` asks. A
+    /// failure is logged, as its catch-all logs it: a sidecar never fails a
+    /// recording, and a failed NFO leaves the images unsaved.
+    async fn save_recording_metadata(
+        &self,
+        info: &TimerRecordingInfo,
+        target: &std::path::Path,
+        series: Option<&std::path::Path>,
+        (save_nfo, save_images): (bool, bool),
+    ) {
+        if save_nfo
+            && let Err(error) = crate::recording_metadata::save_recording_nfo(
+                info,
+                target,
+                series,
+                &self.release_date_format,
+                Utc::now(),
+            )
+            .await
+        {
+            tracing::warn!(
+                path = %target.display(),
+                %error,
+                "live tv: could not save the recording's NFO"
+            );
+            return;
+        }
+        if save_images {
+            self.save_recording_images(info, target).await;
+        }
+    }
+
+    /// `SaveRecordingImages`: the guide programme's artwork copied beside the
+    /// recording ([`recording_images`](crate::recording_metadata::recording_images)),
+    /// each image made local first through the remote-image cache (the
+    /// download half of `ConvertImageToLocal`). A failure is logged and the
+    /// next image tried, as upstream's catch around each does.
+    async fn save_recording_images(&self, info: &TimerRecordingInfo, recording: &std::path::Path) {
+        let (Some(program), Some(store), Some(images)) = (
+            info.program_item_id,
+            self.item_store.get(),
+            self.images.get(),
+        ) else {
+            return;
+        };
+        let rows = match store.items.get_image_infos(program).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(item_id = %program, %error, "live tv: could not read the programme images to save beside the recording");
+                return;
+            }
+        };
+        let chosen =
+            crate::recording_metadata::recording_images(recording, info.is_program_series, &rows);
+        for (image, name) in chosen {
+            // A Live TV row holds what a guide supplied, so its local file is
+            // read only in the metadata directory; upstream copies any.
+            let local = if !image.is_local_file() {
+                images
+                    .providers
+                    .cached_remote_image(&image.path)
+                    .await
+                    .map_err(|error| error.to_string())
+            } else if ferrofin_traits::options::live_tv_image_is_internal(
+                &image.path,
+                &self.paths.metadata_dir.resolve(),
+            )
+            .await
+            {
+                Ok(image.path.clone())
+            } else {
+                Err("its file is outside the metadata directory".to_owned())
+            };
+            let local = match local {
+                Ok(local) => local,
+                Err(error) => {
+                    tracing::warn!(
+                        item_id = %program,
+                        image_type = ?image.image_type,
+                        %error,
+                        "live tv: could not make a programme image local to save beside the recording"
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) =
+                crate::recording_metadata::copy_recording_image(std::path::Path::new(&local), &name)
+                    .await
+            {
+                tracing::warn!(
+                    path = %name.display(),
+                    image_type = ?image.image_type,
+                    %error,
+                    "live tv: could not copy a programme image beside the recording"
+                );
+            }
+        }
     }
 
     /// Runs the recorder upstream's `GetRecorder` would have chosen.
@@ -6549,6 +7540,27 @@ impl FerrofinLiveTvManager {
                 timer.status = RecordingStatus::Completed;
                 self.persist_timer(&timer).await?;
                 tracing::info!(timer_id = info.id, path = %target.display(), "live tv: recording completed");
+                // Jellyfin v12.4 RecordingsManager.RecordStream calls
+                // PostProcessRecording only after retaining the capture and
+                // persisting Completed. A script failure must not retry capture
+                // or remove an otherwise successful recording.
+                let options = self.live_tv_options().await;
+                match crate::recording_postprocess::run(&options, target).await {
+                    Ok(Some(status)) => {
+                        tracing::info!(
+                            timer_id = info.id,
+                            exit_code = status.code(),
+                            "live tv: recording post-processing completed"
+                        );
+                        // The processor may replace the file, changing codecs or duration.
+                        // Recording libraries need not have a filesystem watcher enabled.
+                        self.refresh_recording_path(&target.to_string_lossy()).await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::error!(timer_id = info.id, path = %target.display(), %error, "live tv: recording post-processing failed");
+                    }
+                }
             }
             // Nothing was captured: the row and the timer both go, as upstream
             // deletes a timer whose file never appeared.
@@ -6562,88 +7574,179 @@ impl FerrofinLiveTvManager {
         Ok(())
     }
 
-    /// The rows `visible` keeps, in order; every row when there is no filter.
-    ///
-    /// Each row is asked about as the entity [`Self::get_recording_item`]
-    /// builds for it, which is what the caller's own read of one checks.
-    async fn visible_recording_rows(
-        rows: Vec<crate::projection::RecordingRow>,
-        visible: Option<&dyn RecordingVisibility>,
-    ) -> Result<Vec<crate::projection::RecordingRow>, ServiceError> {
-        let Some(visible) = visible else {
-            return Ok(rows);
+    /// Port of `RecordingsManager.EnforceKeepUpTo`: once a series timer's
+    /// recording has started, its oldest finished recordings past the series
+    /// timer's `KeepUpTo` are deleted, the one starting counted among those
+    /// kept (`Skip(KeepUpTo - 1)`); then the oldest files in the series'
+    /// folder past it. A file being recorded is never one of them; the
+    /// library's delete of a non-episode video that is not in a mixed folder
+    /// still removes that folder, as upstream's `Video.GetDeletePaths` does.
+    async fn enforce_keep_up_to(
+        &self,
+        series_timer_id: Option<&str>,
+        series_path: Option<&std::path::Path>,
+    ) -> Result<(), ServiceError> {
+        let (Some(series_timer_id), Some(series_path)) = (
+            series_timer_id.filter(|id| !id.trim().is_empty()),
+            series_path.filter(|path| !path.as_os_str().to_string_lossy().trim().is_empty()),
+        ) else {
+            return Ok(());
         };
-        let mut kept = Vec::with_capacity(rows.len());
-        for row in rows {
-            if visible
-                .is_visible(&crate::projection::recording_entity(&row, parse_dt))
-                .await?
-            {
-                kept.push(row);
+        let Some(series_timer) = self.get_series_timer(series_timer_id).await? else {
+            return Ok(());
+        };
+        let Some(keep) = series_timer
+            .keep_up_to
+            .checked_sub(1)
+            .and_then(|keep| usize::try_from(keep).ok())
+        else {
+            return Ok(());
+        };
+        if *self.stopped.borrow() {
+            return Ok(());
+        }
+        let _one_pass = self.keep_up_to_lock.lock().await;
+        if *self.stopped.borrow() {
+            return Ok(());
+        }
+
+        // A finished timer's file (upstream's `TimerInfo.RecordingPath`) is on
+        // its recording row, the newest row first.
+        let mut recording_paths: HashMap<String, String> = HashMap::new();
+        let completed = ferrofin_model::live_tv::RecordingQuery {
+            status: Some(RecordingStatus::Completed),
+            ..ferrofin_model::live_tv::RecordingQuery::default()
+        };
+        for row in crate::dvr_repository::recording_rows(&self.db, &completed).await? {
+            if let (Some(timer_id), Some(path)) = (
+                row.timer_id,
+                row.path.filter(|path| !path.trim().is_empty()),
+            ) {
+                recording_paths.entry(timer_id).or_insert(path);
             }
         }
-        Ok(kept)
-    }
-
-    /// Projects recording rows through the DTO service and applies the
-    /// recording post-pass.
-    async fn recording_dtos(
-        &self,
-        rows: &[crate::projection::RecordingRow],
-        options: &DtoOptions,
-        user: Option<&UserEntity>,
-    ) -> Result<Vec<BaseItemDto>, ServiceError> {
-        let entities: Vec<_> = rows
-            .iter()
-            .map(|row| crate::projection::recording_entity(row, parse_dt))
-            .collect();
-        let mut dtos = self
-            .dto_service()?
-            .get_base_item_dtos(&entities, options, user, None, true)
-            .await?;
-        Self::add_info_to_recording_dtos(&mut dtos, rows);
-        Ok(dtos)
-    }
-
-    /// Port of `LiveTvManager.AddInfoToRecordingDto`: the timer link, the
-    /// status, the programme flags, the channel name and how far through the
-    /// capture is.
-    ///
-    /// Upstream reaches this only for an item with an ACTIVE recording
-    /// (`DtoService` gates it on `GetActiveRecordingInfo(item.Path)`), and that
-    /// same branch re-types the item as a `Recording` with no runtime and no
-    /// download. A finished recording is an ordinary library `Video` and gets
-    /// none of it — so neither does one here.
-    fn add_info_to_recording_dtos(
-        dtos: &mut [BaseItemDto],
-        rows: &[crate::projection::RecordingRow],
-    ) {
-        for (dto, row) in dtos.iter_mut().zip(rows) {
-            if row.status != "InProgress" {
+        let mut finished = Vec::new();
+        for timer in self.all_timers().await? {
+            let of_series = timer
+                .series_timer_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(series_timer_id));
+            if timer.status != RecordingStatus::Completed || !of_series {
                 continue;
             }
-            // The in-progress shape: jellyfin-web keys its recording card and
-            // its progress bar off `Type === "Recording"`.
-            dto.type_ = BaseItemKind::Recording;
-            dto.can_download = Some(false);
-            dto.run_time_ticks = None;
-            dto.series_timer_id = row.series_timer_id.clone().filter(|id| !id.is_empty());
-            dto.timer_id = row.timer_id.clone().filter(|id| !id.is_empty());
-            dto.start_date = parse_dt(&row.start_date);
-            dto.end_date = row.end_date.as_deref().and_then(parse_dt);
-            dto.status = Some(row.status.clone());
-            dto.is_repeat = Some(row.is_repeat);
-            dto.episode_title.clone_from(&row.episode_title);
-            dto.is_movie = Some(row.is_movie);
-            dto.is_series = Some(row.is_series);
-            dto.is_sports = Some(row.is_sports);
-            dto.is_live = Some(row.is_live);
-            dto.is_news = Some(row.is_news);
-            dto.is_kids = Some(row.is_kids);
-            dto.is_premiere = Some(row.is_premiere);
-            dto.channel_name.clone_from(&row.channel_name);
-            dto.completion_percentage = completion_percentage(row, parse_dt);
+            let Some(id) = timer.base.id else { continue };
+            let Some(path) = recording_paths.remove(&id) else {
+                continue;
+            };
+            if file_exists(&path).await {
+                finished.push((timer.base.end_date, id, path));
+            }
         }
+        // `OrderByDescending(EndDate)`, a stable sort as LINQ's is.
+        finished.sort_by_key(|(end_date, ..)| std::cmp::Reverse(*end_date));
+        for (_, timer_id, path) in finished.into_iter().skip(keep) {
+            if *self.stopped.borrow() {
+                return Ok(());
+            }
+            if self.paths_being_recorded().contains(&path) {
+                continue;
+            }
+            // The span's `timer_id` is the capture starting, so the deleted
+            // recording is named by its file alone.
+            match self.delete_library_item_for_timer(&timer_id, &path).await {
+                Ok(()) => tracing::info!(
+                    path,
+                    "live tv: deleted a recording past its series timer's Keep up to"
+                ),
+                Err(error) => {
+                    tracing::error!(path, %error, "live tv: error deleting a recording");
+                }
+            }
+        }
+
+        match self.recording_library.get() {
+            Some(library) => {
+                self.enforce_keep_up_to_in_folder(library.as_ref(), series_path, keep)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// `EnforceKeepUpTo`'s pass over the series folder: its files that exist,
+    /// newest `DateCreated` first, past the first `keep`, go with their items.
+    async fn enforce_keep_up_to_in_folder(
+        &self,
+        library: &dyn RecordingLibrary,
+        series_path: &std::path::Path,
+        keep: usize,
+    ) -> Result<(), ServiceError> {
+        let Some(series) = library
+            .find_by_path(&series_path.to_string_lossy(), true)
+            .await?
+        else {
+            return Ok(());
+        };
+        let mut files = Vec::new();
+        for (id, path) in library.files_under(series).await? {
+            if file_exists(&path).await {
+                files.push((id, path));
+            }
+        }
+        for (id, path) in files.into_iter().skip(keep) {
+            if self.paths_being_recorded().contains(&path) {
+                continue;
+            }
+            // A recording is that item: its row goes with it, as a library
+            // delete's `forget_recordings`.
+            let deleted = match library.delete_item(id).await {
+                Ok(()) => crate::dvr_repository::delete_recordings_at(&self.db, &path).await,
+                Err(error) => Err(error),
+            };
+            match deleted {
+                Ok(()) => tracing::info!(
+                    item_id = %id,
+                    path,
+                    "live tv: deleted a series recording past its series timer's Keep up to"
+                ),
+                Err(error) => {
+                    tracing::error!(item_id = %id, path, %error, "live tv: error deleting an item");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Port of `RecordingsManager.DeleteLibraryItemForTimer`: the library
+    /// item at a finished timer's file goes with the file, else the file
+    /// alone; then its recording rows and the timer.
+    async fn delete_library_item_for_timer(
+        &self,
+        timer_id: &str,
+        path: &str,
+    ) -> Result<(), ServiceError> {
+        let library = self.recording_library.get();
+        let item = match library {
+            Some(library) => library.find_by_path(path, false).await?,
+            None => None,
+        };
+        match (library, item) {
+            (Some(library), Some(item)) => library.delete_item(item).await?,
+            _ => {
+                if file_exists(path).await {
+                    tokio::fs::remove_file(path).await.map_err(|error| {
+                        ServiceError::from(crate::error::LiveTvError::io(
+                            format!("delete {path}"),
+                            error,
+                        ))
+                    })?;
+                }
+            }
+        }
+        crate::dvr_repository::delete_recordings_at(&self.db, path).await?;
+        // `TimerManager.Delete`: the row, and any fire still armed.
+        self.disarm_timer(timer_id);
+        self.delete_by_id(DELETE_TIMER_SQL, timer_id).await
     }
 
     /// The open-live-stream map, locked. The guard never spans an `.await`.
@@ -6992,6 +8095,13 @@ impl FerrofinLiveTvManager {
     }
 }
 
+/// `File.Exists`: a file is there, following links; a directory is not.
+async fn file_exists(path: &str) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
 /// The guide query a series timer's fan-out runs (`GetTimersForSeries`): the
 /// airings not over yet, by the listings series id or, when the listings
 /// carry none, by title, on the series timer's channel unless it records any
@@ -7018,15 +8128,18 @@ fn series_programs_query(stored: &StoredSeriesTimer, now: DateTime<Utc>) -> Inte
 }
 
 /// The statement [`FerrofinLiveTvManager::query_program_rows`] runs for
-/// `query`: [`PROGRAM_SELECT`] with its filters, order and page.
+/// `query`: [`PROGRAM_SELECT`] with its filters, order and page. Each guide row
+/// is joined to the programme item the guide refresh stores under its id, which
+/// the order reads as upstream's `ApplyOrder` reads the `LiveTvProgram` items.
 fn program_rows_query(
     query: &InternalItemsQuery,
     now: DateTime<Utc>,
-    restrictions: ProgramRestrictions<'_>,
+    restrictions: UserRestrictions<'_>,
 ) -> QueryBuilder<Sqlite> {
     let mut qb = QueryBuilder::new(PROGRAM_SELECT);
+    qb.push(r#" LEFT JOIN "BaseItems" item ON item."Id" = p."Id""#);
     push_program_filters(&mut qb, query, now, restrictions);
-    push_program_order(&mut qb, &query.order_by);
+    push_program_order(&mut qb, query);
     push_program_paging(&mut qb, query.limit, query.start_index.unwrap_or(0));
     qb
 }
@@ -7044,22 +8157,23 @@ fn push_separator(qb: &mut QueryBuilder<Sqlite>, first: &mut bool) {
 /// `BaseItemRepository.TranslateQuery`: the channel scope, the start/end date
 /// window (with `HasAired` *overriding* the end-date bounds exactly as upstream
 /// does), the airing flag, the exact-name scope `librarySeriesId` sets, and the
-/// genre scope.
+/// genre scopes, by name and by id.
 ///
 /// The classification flags (`IsMovie`/`IsSeries`/`IsNews`/`IsKids`/`IsSports`)
-/// match the columns the guide refresh derives per listings provider.
-/// `GenreIds` is deliberately not faked — it needs genre identity rows the
-/// guide cache does not hold — and `SeriesTimerId` never reaches this builder:
-/// `get_programs` answers it with the empty result upstream returns when the
-/// series-timer scope cannot be built.
+/// match the columns the guide refresh derives per listings provider:
+/// `IsMovie`/`IsSeries` each their own, and `IsNews`/`IsKids`/`IsSports` as
+/// upstream's tags, any one of the `true` ones and none of the `false` ones.
+/// `SeriesTimerId` never reaches this builder: `get_programs` answers it with
+/// the empty result upstream returns when the series-timer scope cannot be
+/// built.
 ///
 /// `restrictions` are the user's parental restrictions, from
-/// [`FerrofinLiveTvManager::program_restrictions`].
+/// [`FerrofinLiveTvManager::user_restrictions`].
 fn push_program_filters(
     qb: &mut QueryBuilder<Sqlite>,
     query: &InternalItemsQuery,
     now: DateTime<Utc>,
-    restrictions: ProgramRestrictions<'_>,
+    restrictions: UserRestrictions<'_>,
 ) {
     let mut first = true;
 
@@ -7090,9 +8204,6 @@ fn push_program_filters(
     for (column, wanted) in [
         (r#"p."IsMovie""#, query.is_movie),
         (r#"p."IsSeries""#, query.is_series),
-        (r#"p."IsNews""#, query.is_news),
-        (r#"p."IsKids""#, query.is_kids),
-        (r#"p."IsSports""#, query.is_sports),
     ] {
         if let Some(wanted) = wanted {
             push_separator(qb, &mut first);
@@ -7100,11 +8211,56 @@ fn push_program_filters(
         }
     }
 
+    push_program_tags(qb, query, &mut first);
+    push_program_genres(qb, query, &mut first);
+
+    if let Some(restrictions) = restrictions {
+        push_separator(qb, &mut first);
+        crate::guide_repository::push_item_restrictions(qb, r#"p."Id""#, restrictions);
+    }
+}
+
+/// Pushes the `IsNews`/`IsKids`/`IsSports` scopes of a program query. They are
+/// tag sugar upstream (v12.4 `TranslateQuery.cs:224-258`): a programme carries
+/// ANY of the `true` flags' tags (`:665-670`) and none of the `false` ones'
+/// (`:672-677`).
+fn push_program_tags(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery, first: &mut bool) {
+    let tags = [
+        (r#"p."IsNews""#, query.is_news),
+        (r#"p."IsKids""#, query.is_kids),
+        (r#"p."IsSports""#, query.is_sports),
+    ];
+    // Bound, not literal: SQLite rates `= 1`/`= 0` likelier true than `= ?`,
+    // which moves the plans the_category_flags_keep_the_guide_plans pins.
+    if tags.iter().any(|(_, wanted)| *wanted == Some(true)) {
+        push_separator(qb, first);
+        qb.push("(");
+        let mut any = qb.separated(" OR ");
+        for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(true)) {
+            any.push(*column)
+                .push_unseparated(" = ")
+                .push_bind_unseparated(1);
+        }
+        qb.push(")");
+    }
+    for (column, _) in tags.iter().filter(|(_, wanted)| *wanted == Some(false)) {
+        push_separator(qb, first);
+        qb.push(*column).push(" = ").push_bind(0);
+    }
+}
+
+/// Pushes the genre scopes of a program query: by name and by id, each
+/// keeping the airings with any one of the requested genres.
+fn push_program_genres(
+    qb: &mut QueryBuilder<Sqlite>,
+    query: &InternalItemsQuery,
+    first: &mut bool,
+) {
     if !query.genres.is_empty() {
         // `Genres` holds the XMLTV `<category>` list as a JSON array; upstream
         // matches any one of the requested genres by clean value
         // (`TranslateQuery.cs:658-662`).
-        push_separator(qb, &mut first);
+        push_separator(qb, first);
         qb.push(
             r#"EXISTS (SELECT 1 FROM json_each(p."Genres") WHERE ferrofin_clean_value("value") IN ("#,
         );
@@ -7115,10 +8271,27 @@ fn push_program_filters(
         qb.push("))");
     }
 
-    push_program_restrictions(qb, &mut first, restrictions);
+    if !query.genre_ids.is_empty() {
+        // `WhereReferencedItem(Genre, GenreIds)` (v12.4 TranslateQuery.cs:653-656,
+        // JellyfinQueryHelperExtensions.cs:130-152): the airings whose stored
+        // item has a genre value equal to the clean name of a referenced item.
+        // The guide refresh writes an airing's genres as `ItemValues` under the
+        // guide row's id, so an airing whose item is not stored yet is not
+        // listed, as upstream lists only the stored items.
+        push_separator(qb, first);
+        qb.push(
+            r#"EXISTS (SELECT 1 FROM "ItemValuesMap" ivm JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId" WHERE ivm."ItemId" = p."Id" AND iv."Type" = "#,
+        )
+        .push_bind(i32::from(ferrofin_db::enums::ItemValueType::Genre))
+        .push(r#" AND iv."CleanValue" IN (SELECT ref."CleanName" FROM "BaseItems" ref WHERE ref."Id" IN ("#);
+        let mut list = qb.separated(",");
+        for id in ferrofin_db::padded_in_list(&query.genre_ids) {
+            list.push_bind(guid_to_db(*id));
+        }
+        qb.push(")))");
+    }
 }
 
-/// Appends the guide's series identity, exact title and text-search predicates.
 fn push_program_text_filters(
     qb: &mut QueryBuilder<Sqlite>,
     first: &mut bool,
@@ -7219,62 +8392,177 @@ fn push_program_time_filters(
     }
 }
 
-/// The user's maximum rating, blocked unrated kinds and inherited tags, as
-/// `TranslateQuery` applies them to the programme items upstream lists. An
-/// airing whose item is not stored yet is not shown to such a user.
-fn push_program_restrictions(
+/// Pushes the `ORDER BY` clause. With no key sent, C#
+/// `LiveTvManager.GetPrograms` orders by start date "to take advantage of a
+/// specialized index"; then `BaseItemRepository.ApplyOrder` (v12.4
+/// QueryBuilding.cs:306-384) orders the stored programme items, with
+/// `StartDate` read from the guide row.
+///
+/// [`push_apply_order`] applies them. No id key follows, as none does
+/// upstream: a third key after `StartDate, SortName` tips SQLite's sort-cost
+/// estimate, and the default order then scans and sorts the whole guide
+/// instead of walking its start-date index and sorting each start's ties.
+fn push_program_order(qb: &mut QueryBuilder<Sqlite>, query: &InternalItemsQuery) {
+    let start_date = [(ItemSortBy::StartDate, SortOrder::Ascending)];
+    let requested = if query.order_by.is_empty() {
+        &start_date[..]
+    } else {
+        &query.order_by[..]
+    };
+    let user = query.user_id().map(guid_to_db);
+    push_apply_order(qb, requested, user.as_deref(), r#"p."StartDate""#);
+}
+
+/// Pushes `BaseItemRepository.ApplyOrder`'s `ORDER BY` (v12.4
+/// QueryBuilding.cs:306-384) for `requested` over the stored item `item`, each
+/// key [`push_item_sort_key`] with `start_date` for `StartDate`:
+/// - `Default` is dropped, and no key left sorts by `SortName` alone;
+/// - a leading `SortName` is followed by `Name` in its direction;
+/// - `SortName` ascending breaks the last ties unless `SortName` or `Name` was
+///   asked for;
+/// - a `SeriesDatePlayed` key hands the order to `ApplySeriesDatePlayedOrder`:
+///   the played date of the series the row is, which no programme or channel
+///   is, then `SortName` ascending.
+pub(crate) fn push_apply_order(
     qb: &mut QueryBuilder<Sqlite>,
-    first: &mut bool,
-    restrictions: ProgramRestrictions<'_>,
+    requested: &[(ItemSortBy, SortOrder)],
+    user: Option<&str>,
+    start_date: &'static str,
 ) {
-    if let Some((filter, user)) = restrictions {
-        push_separator(qb, first);
-        qb.push(r#"EXISTS (SELECT 1 FROM "BaseItems" bi WHERE bi."Id" = p."Id""#);
-        filter.push_restrictions(qb, user, "bi");
-        qb.push(")");
-    }
-}
-
-/// A user's parental restrictions for a guide read: the item layer's
-/// predicate and the query its user's preferences were loaded onto.
-type ProgramRestrictions<'a> = Option<&'a (&'a dyn ParentalRestrictions, InternalItemsQuery)>;
-
-/// The guide column a sort key reads, or `None` when the guide cache holds
-/// nothing to sort by (those keys are skipped rather than faked).
-fn program_sort_column(sort: ItemSortBy) -> Option<&'static str> {
-    match sort {
-        ItemSortBy::Default | ItemSortBy::StartDate => Some(r#"p."StartDate""#),
-        ItemSortBy::Name | ItemSortBy::SortName => Some(r#"p."Title""#),
-        ItemSortBy::OfficialRating => Some(r#"p."OfficialRating""#),
-        ItemSortBy::ProductionYear => Some(r#"p."ProductionYear""#),
-        ItemSortBy::Random => Some("RANDOM()"),
-        _ => None,
-    }
-}
-
-/// Pushes the `ORDER BY` clause, falling back to start-date ascending — the
-/// order C# `LiveTvManager.GetPrograms` relies on ("order by start date to take
-/// advantage of a specialized index"). The id tiebreaker makes paging stable
-/// across requests.
-fn push_program_order(qb: &mut QueryBuilder<Sqlite>, order_by: &[(ItemSortBy, SortOrder)]) {
-    let mut wrote = false;
-    for (column, order) in order_by {
-        let Some(sql) = program_sort_column(*column) else {
-            continue;
-        };
-        qb.push(if wrote { ", " } else { " ORDER BY " })
-            .push(sql)
-            .push(if *order == SortOrder::Descending {
-                " DESC"
-            } else {
+    let keys: Vec<&(ItemSortBy, SortOrder)> = requested
+        .iter()
+        .filter(|(by, _)| *by != ItemSortBy::Default)
+        .collect();
+    qb.push(" ORDER BY ");
+    if keys.is_empty()
+        || keys
+            .iter()
+            .any(|(by, _)| *by == ItemSortBy::SeriesDatePlayed)
+    {
+        qb.push(r#"item."SortName""#);
+    } else {
+        for (index, (by, order)) in keys.iter().enumerate() {
+            if index > 0 {
+                qb.push(", ");
+            }
+            // `SortOrder == Ascending ? ThenBy : ThenByDescending`.
+            let direction = if *order == SortOrder::Ascending {
                 " ASC"
-            });
-        wrote = true;
+            } else {
+                " DESC"
+            };
+            push_item_sort_key(qb, *by, user, start_date);
+            qb.push(direction);
+            if index == 0 && *by == ItemSortBy::SortName {
+                qb.push(r#", item."Name""#).push(direction);
+            }
+        }
+        if keys
+            .iter()
+            .all(|(by, _)| !matches!(by, ItemSortBy::SortName | ItemSortBy::Name))
+        {
+            qb.push(r#", item."SortName" ASC"#);
+        }
     }
-    if !wrote {
-        qb.push(r#" ORDER BY p."StartDate" ASC"#);
+}
+
+/// Pushes what C# `OrderMapper.MapOrderByField` (v12.4 OrderMapper.cs:30-90)
+/// sorts `by` on, over the stored programme or channel item `item`, as the
+/// item repository's `translate_query` maps it for `/Items`.
+///
+/// `StartDate` reads `start_date`: a programme's guide row, which holds the
+/// same instant and carries the index the default order walks, or a channel
+/// item's own column. The user-data keys read `user`'s rows; without a user,
+/// `DatePlayed` reads every user's, as upstream's does, and the others fall
+/// back to `SortName` as `/Items` does (upstream reads the missing user's id
+/// and fails). A programme or channel is never a folder and has no alternate
+/// versions, so its played date is its own rows' and it is played when its
+/// own row says so.
+fn push_item_sort_key(
+    qb: &mut QueryBuilder<Sqlite>,
+    by: ItemSortBy,
+    user: Option<&str>,
+    start_date: &'static str,
+) {
+    use ferrofin_db::enums::ItemValueType;
+
+    if by == ItemSortBy::DatePlayed {
+        qb.push(
+            r#"(SELECT MAX(ud."LastPlayedDate") FROM "UserData" ud WHERE ud."ItemId" = item."Id""#,
+        );
+        if let Some(user) = user {
+            qb.push(r#" AND ud."UserId" = "#).push_bind(user.to_owned());
+        }
+        qb.push(")");
+        return;
     }
-    qb.push(r#", p."Id""#);
+    if let Some(user) = user {
+        let (head, tail) = match by {
+            ItemSortBy::IsPlayed => ("(SELECT COUNT(*) > 0", r#" AND ud."Played" = 1)"#),
+            ItemSortBy::IsUnplayed => ("(SELECT COUNT(*) = 0", r#" AND ud."Played" = 1)"#),
+            // `UserData.Where(user).OrderBy(CustomDataKey).FirstOrDefault()`.
+            ItemSortBy::PlayCount => (
+                r#"(SELECT ud."PlayCount""#,
+                r#" ORDER BY ud."CustomDataKey" LIMIT 1)"#,
+            ),
+            // `… .Select((bool?)f.IsFavorite).FirstOrDefault() ?? false`.
+            ItemSortBy::IsFavoriteOrLiked => (
+                r#"COALESCE((SELECT ud."IsFavorite""#,
+                r#" ORDER BY ud."CustomDataKey" LIMIT 1), 0)"#,
+            ),
+            _ => ("", ""),
+        };
+        if !head.is_empty() {
+            qb.push(head)
+                .push(r#" FROM "UserData" ud WHERE ud."ItemId" = item."Id" AND ud."UserId" = "#)
+                .push_bind(user.to_owned())
+                .push(tail);
+            return;
+        }
+    }
+    // The first value of the type by its clean text.
+    let value_type = match by {
+        ItemSortBy::Artist => Some(ItemValueType::Artist),
+        ItemSortBy::AlbumArtist => Some(ItemValueType::AlbumArtist),
+        ItemSortBy::Studio => Some(ItemValueType::Studios),
+        _ => None,
+    };
+    if let Some(value_type) = value_type {
+        qb.push(format_args!(
+            r#"(SELECT iv."CleanValue" FROM "ItemValuesMap" ivm
+                CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
+                WHERE ivm."ItemId" = item."Id" AND iv."Type" = {}
+                ORDER BY iv."CleanValue" LIMIT 1)"#,
+            i32::from(value_type)
+        ));
+        return;
+    }
+    qb.push(match by {
+        ItemSortBy::StartDate => start_date,
+        ItemSortBy::Random => ferrofin_db::sqlite_random::RANDOM_SQL_EXPR,
+        ItemSortBy::Runtime => r#"item."RunTimeTicks""#,
+        ItemSortBy::DateCreated => r#"item."DateCreated""#,
+        ItemSortBy::DateLastContentAdded => r#"item."DateLastMediaAdded""#,
+        // `PremiereDate ?? MinValue.AddYears(ProductionYear - 1)`.
+        ItemSortBy::PremiereDate => {
+            r#"COALESCE(item."PremiereDate",
+                CASE WHEN item."ProductionYear" IS NOT NULL
+                     THEN printf('%04d-01-01 00:00:00', item."ProductionYear") END)"#
+        }
+        ItemSortBy::Album => r#"item."Album""#,
+        ItemSortBy::CommunityRating => r#"item."CommunityRating""#,
+        ItemSortBy::CriticRating => r#"item."CriticRating""#,
+        ItemSortBy::ProductionYear => r#"item."ProductionYear""#,
+        ItemSortBy::VideoBitRate => r#"item."TotalBitrate""#,
+        ItemSortBy::ParentIndexNumber => r#"item."ParentIndexNumber""#,
+        ItemSortBy::IndexNumber => r#"item."IndexNumber""#,
+        ItemSortBy::IsFolder => r#"item."IsFolder""#,
+        ItemSortBy::OfficialRating => r#"item."InheritedParentalRatingValue""#,
+        ItemSortBy::SeriesSortName => r#"item."SeriesName""#,
+        ItemSortBy::Name => r#"item."CleanName""#,
+        // `AirTime`'s arm and `_ => e.SortName`.
+        _ => r#"item."SortName""#,
+    });
 }
 
 /// Pushes `LIMIT`/`OFFSET` for the requested page.
@@ -7296,7 +8584,7 @@ fn recording_status_name(status: RecordingStatus) -> String {
 }
 
 /// Parses a timestamp stored in the guide cache: the canonical storage format
-/// (`YYYY-MM-DD HH:MM:SS.fffffff`, UTC by convention — see
+/// (`yyyy-MM-dd HH:mm:ss.FFFFFFF`, UTC by convention — see
 /// [`ferrofin_db::store`]), falling back to RFC-3339 for rows written before the
 /// cache switched to the canonical format.
 fn parse_dt(s: &str) -> Option<DateTime<Utc>> {
@@ -7382,107 +8670,9 @@ fn day_pattern(days: &[DayOfWeek]) -> Option<ferrofin_model::live_tv::DayPattern
     }
 }
 
-/// The CLDR root collator the name segments compare through, built once.
-///
-/// `Collator::try_new` reads ICU4X's *baked* root collation data, so the only
-/// way it can fail is a build without that data — in which case the sort
-/// degrades to code-point order rather than taking the process down, and says
-/// so once.
-fn invariant_collator() -> Option<&'static icu_collator::CollatorBorrowed<'static>> {
-    static COLLATOR: std::sync::OnceLock<Option<icu_collator::CollatorBorrowed<'static>>> =
-        std::sync::OnceLock::new();
-    COLLATOR
-        .get_or_init(|| {
-            match icu_collator::Collator::try_new(
-                icu_collator::CollatorPreferences::default(),
-                icu_collator::options::CollatorOptions::default(),
-            ) {
-                Ok(collator) => Some(collator),
-                Err(error) => {
-                    tracing::error!(
-                        %error,
-                        "live tv: CLDR root collation data is unavailable; \
-                         name sorting falls back to code-point order"
-                    );
-                    None
-                }
-            }
-        })
-        .as_ref()
-}
-
-/// Compares two names the way every Jellyfin name sort does.
-///
-/// Port of `AlphanumericComparator.CompareValues` (v10.11.8
-/// Jellyfin.Extensions/AlphanumericComparator.cs): the strings are walked in
-/// alternating digit/non-digit runs, digit runs compare as numbers (leading
-/// zeros trimmed, then by length) and every run then compares as *text* under
-/// `StringComparison.InvariantCulture` — CLDR root collation, which is what
-/// [`invariant_collator`] supplies. Master replaced the whole class with
-/// `StringComparer.Create(CultureInfo.InvariantCulture, CompareOptions.NumericOrdering)`
-/// (MediaBrowser.Controller/Sorting/SortExtensions.cs:13, commit 098e8c6fed),
-/// so both trees demand invariant collation; only the run segmentation differs
-/// between them, and this keeps 10.11.8's, which is what the contract is pinned
-/// to (`"Show 007" > "Show 7"` via the trailing length tie-break).
-///
-/// Code-point order is NOT a stand-in for it even on plain ASCII: root
-/// collation orders by letter at the primary level and puts lowercase before
-/// uppercase at the tertiary level, so `"apple" < "Banana"` where
-/// `'B'(0x42) < 'a'(0x61)` says the opposite.
-fn alphanumeric_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    // The C# `len1`/`len2` are UTF-16 lengths, used for the empty checks and
-    // the trailing `len1 - len2` tie-break; a char count carries the same
-    // meaning here.
-    let (bytes_a, bytes_b) = (a.as_bytes(), b.as_bytes());
-    let by_length = || a.chars().count().cmp(&b.chars().count());
-    if bytes_a.is_empty() || bytes_b.is_empty() {
-        return by_length();
-    }
-    // Run boundaries are always char boundaries: `is_ascii_digit` is false for
-    // every byte of a multi-byte sequence, so a digit run can neither start nor
-    // end inside one.
-    let (mut pos_a, mut pos_b) = (0_usize, 0_usize);
-    loop {
-        let (start_a, start_b) = (pos_a, pos_b);
-        let is_num_a = bytes_a[pos_a].is_ascii_digit();
-        let is_num_b = bytes_b[pos_b].is_ascii_digit();
-        pos_a += 1;
-        pos_b += 1;
-        while pos_a < bytes_a.len() && bytes_a[pos_a].is_ascii_digit() == is_num_a {
-            pos_a += 1;
-        }
-        while pos_b < bytes_b.len() && bytes_b[pos_b].is_ascii_digit() == is_num_b {
-            pos_b += 1;
-        }
-        let mut span_a = &a[start_a..pos_a];
-        let mut span_b = &b[start_b..pos_b];
-        if is_num_a && is_num_b {
-            // "Trim leading zeros so we can compare the length of the strings
-            // to find the largest number" — and the C# keeps the TRIMMED spans
-            // for the text compare that follows.
-            span_a = span_a.trim_start_matches('0');
-            span_b = span_b.trim_start_matches('0');
-            match span_a.len().cmp(&span_b.len()) {
-                Ordering::Equal => {}
-                other => return other,
-            }
-        }
-        let ordering = match invariant_collator() {
-            Some(collator) => collator.compare(span_a, span_b),
-            None => span_a.cmp(span_b),
-        };
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-        if pos_a >= bytes_a.len() || pos_b >= bytes_b.len() {
-            return by_length();
-        }
-    }
-}
-
-/// Orders series timers the way `LiveTvManager.GetSeriesTimers` does (v10.11.8
-/// LiveTvManager.cs:919-934).
+/// Orders series timers the way `LiveTvManager.GetSeriesTimers` and
+/// `GetSeriesTimersInternal` do (v12.4 LiveTvManager.cs:927-937 and 889-899),
+/// comparing names with `SortExtensions`' invariant-culture numeric comparer.
 ///
 /// The `Priority` branch's ascending arm really is `OrderByDescending(Priority)`
 /// and its descending arm `OrderBy(Priority)` — upstream's inversion, ported
@@ -7497,7 +8687,14 @@ fn sort_series_timers(
         .sort_by
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("Priority"));
-    let name = |t: &SeriesTimerInfoDto| t.base.name.clone().unwrap_or_default();
+    let by_name = |a: &SeriesTimerInfoDto, b: &SeriesTimerInfoDto| {
+        let order = match (a.base.name.as_deref(), b.base.name.as_deref()) {
+            (Some(x), Some(y)) => invariant_numeric_cmp(x, y),
+            // `StringComparer.Compare` puts a null name before every string.
+            (x, y) => x.is_some().cmp(&y.is_some()),
+        };
+        if descending { order.reverse() } else { order }
+    };
     if by_priority {
         timers.sort_by(|a, b| {
             let priority = if descending {
@@ -7505,24 +8702,10 @@ fn sort_series_timers(
             } else {
                 b.base.priority.cmp(&a.base.priority)
             };
-            priority.then_with(|| {
-                let by_name = alphanumeric_compare(&name(a), &name(b));
-                if descending {
-                    by_name.reverse()
-                } else {
-                    by_name
-                }
-            })
+            priority.then_with(|| by_name(a, b))
         });
     } else {
-        timers.sort_by(|a, b| {
-            let by_name = alphanumeric_compare(&name(a), &name(b));
-            if descending {
-                by_name.reverse()
-            } else {
-                by_name
-            }
-        });
+        timers.sort_by(by_name);
     }
 }
 
@@ -7594,12 +8777,9 @@ fn update_existing_timer_with_new_metadata(existing: &mut TimerInfoDto, updated:
 /// string for exactly the rows a movie series-rule looks at. The fallback covers
 /// rows written before the column existed, which no refresh has rewritten yet.
 ///
-/// The one knowing gap: upstream's `else` arm takes the listings' own
-/// `program.ProgramId` when the guide supplies one
-/// (`<episode-num system="dd_progid">`); Ferrofin's XMLTV reader does not
-/// capture that element yet, so the MD5 arm always runs. A guide carrying
-/// dd_progid would group differently — porting it means reading the element in
-/// [`crate::xmltv`] and carrying it into `CategoryClasses::show_id`.
+/// A guide's own programme id (`<episode-num system="dd_progid">`) is the
+/// value when it carries one, as upstream's `else` arm takes it
+/// (`ProgramClass::show_id`, gl-763).
 fn program_show_id(program: &GuideProgramRow) -> String {
     if let Some(stored) = program.show_id.as_deref().filter(|s| !s.is_empty()) {
         return stored.to_owned();
@@ -7650,8 +8830,7 @@ fn derive_show_id(
 /// A UTC instant as .NET `DateTime.Ticks`: 100-nanosecond intervals since
 /// `0001-01-01T00:00:00`, which is what `ShowId`'s uniqueness suffix appends.
 pub(crate) fn dotnet_ticks(at: DateTime<Utc>) -> i64 {
-    /// Ticks between `0001-01-01` and the Unix epoch.
-    const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+    use ferrofin_util::ticks::UNIX_EPOCH_TICKS;
     UNIX_EPOCH_TICKS + at.timestamp_micros() * 10
 }
 
@@ -7735,13 +8914,128 @@ fn series_child_timer(
         },
         ..TimerInfoDto::default()
     };
-    if let Ok(program_id) = Uuid::parse_str(&program.id) {
-        timer.base.program_id = Some(program_id.simple().to_string());
-    }
     // `CopyProgramInfoToTimerInfo(parent, timer, …)` — name, overview, window,
     // channel and the listing's own programme id all come from the guide.
     copy_program_into_timer(program, &mut timer);
     timer
+}
+
+/// What [`FerrofinLiveTvManager::fill_images`] found for a timer card:
+/// `(item id, tag)` of its parent Thumb, Backdrop and Primary.
+#[derive(Debug, Default)]
+struct ParentArtwork {
+    thumb: Option<(Uuid, String)>,
+    backdrop: Option<(Uuid, String)>,
+    primary: Option<(Uuid, String)>,
+}
+
+impl ParentArtwork {
+    /// Writes the artwork onto a series timer, which `GetSeriesTimerInfoDto`
+    /// builds new, so a field nothing was found for is cleared.
+    fn onto_series_timer(self, timer: &mut SeriesTimerInfoDto) {
+        let n = |(id, tag): (Uuid, String)| (id.simple().to_string(), tag);
+        (timer.parent_thumb_item_id, timer.parent_thumb_image_tag) = self.thumb.map(n).unzip();
+        let (id, tag) = self.backdrop.map(n).unzip();
+        timer.base.parent_backdrop_item_id = id;
+        timer.base.parent_backdrop_image_tags = tag.map(|tag| vec![tag]);
+        (
+            timer.parent_primary_image_item_id,
+            timer.parent_primary_image_tag,
+        ) = self.primary.map(n).unzip();
+    }
+
+    /// Writes the artwork onto a programme's DTO, which keeps what it has
+    /// where nothing was found: `FillImages(BaseItemDto, …)` only assigns.
+    fn onto_item(self, dto: &mut BaseItemDto) {
+        if let Some((id, tag)) = self.thumb {
+            dto.parent_thumb_item_id = Some(id);
+            dto.parent_thumb_image_tag = Some(tag);
+        }
+        if let Some((id, tag)) = self.backdrop {
+            dto.parent_backdrop_item_id = Some(id);
+            dto.parent_backdrop_image_tags = Some(vec![tag]);
+        }
+        if let Some((id, tag)) = self.primary {
+            dto.parent_primary_image_item_id = Some(id);
+            dto.parent_primary_image_tag = Some(tag);
+        }
+    }
+}
+
+/// `GetItemList(new InternalItemsQuery { IncludeItemTypes = [kind], Name,
+/// ExternalSeriesId, ImageTypes = [image], Limit = 1 }).FirstOrDefault()`, with
+/// no user, as `FillImages` asks it.
+async fn first_with_image(
+    store: &LiveTvItemStore,
+    kind: BaseItemKind,
+    image: ImageType,
+    name: Option<&str>,
+    series_id: Option<&str>,
+) -> Result<Option<BaseItemEntity>, ServiceError> {
+    let query = InternalItemsQuery {
+        include_item_types: vec![kind],
+        name: name.map(str::to_owned),
+        external_series_id: series_id.map(str::to_owned),
+        image_types: vec![image],
+        limit: Some(1),
+        ..InternalItemsQuery::default()
+    };
+    Ok(store.items.get_item_list(&query).await?.into_iter().next())
+}
+
+/// The stored image rows of `item`.
+async fn item_images(
+    store: &LiveTvItemStore,
+    item: &BaseItemEntity,
+) -> Result<Vec<ItemImageInfo>, ServiceError> {
+    match Uuid::parse_str(&item.id) {
+        Ok(id) => store.items.get_image_infos(id).await,
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// `(item id, tag)` of `item`'s first `image_type` image among `images`
+/// (`GetImageInfo(type, 0)`), or `None` when it has none or the tag cannot be
+/// computed: upstream logs that and leaves the field unset.
+async fn image_tag(
+    processor: &dyn ImageProcessor,
+    item: &BaseItemEntity,
+    images: &[ItemImageInfo],
+    image_type: ImageType,
+) -> Option<(Uuid, String)> {
+    let id = Uuid::parse_str(&item.id).ok()?;
+    let image = images.iter().find(|image| image.image_type == image_type)?;
+    match processor
+        .get_image_cache_tag(item.path.as_deref(), image)
+        .await
+    {
+        Ok(tag) => tag.map(|tag| (id, tag)),
+        Err(error) => {
+            tracing::debug!(%error, item_id = %id, "live tv: could not tag a timer's series image");
+            None
+        }
+    }
+}
+
+/// The channels `rows` air on, for [`FerrofinLiveTvManager::channel_image_tags`].
+fn program_channel_ids<'a>(rows: impl Iterator<Item = &'a GuideProgramRow>) -> Vec<Uuid> {
+    rows.filter_map(|row| Uuid::parse_str(&row.channel_id).ok())
+        .collect()
+}
+
+/// `dto.ProgramId = GetInternalProgramId(info.ProgramId)`, which
+/// `GetTimerInfoDto` and `GetSeriesTimerInfoDto` run on every read: the item
+/// id derived from the listing id, so a stored id from an older derivation
+/// (the `İ` fold, gl-266) is not served. Without a listing id (an XMLTV airing
+/// without a start, which upstream never lists) the stored id stays.
+fn derive_program_id(timer: &mut ferrofin_model::live_tv::BaseTimerInfoDto) {
+    if let Some(external) = timer
+        .external_program_id
+        .as_deref()
+        .filter(|e| !e.is_empty())
+    {
+        timer.program_id = Some(internal_program_id(external).simple().to_string());
+    }
 }
 
 /// Copies what the guide knows about a programme onto the timer that records it.
@@ -7766,6 +9060,12 @@ fn copy_program_into_timer(program: &GuideProgramRow, timer: &mut TimerInfoDto) 
         .base
         .external_program_id
         .clone_from(&program.external_id);
+    // Upstream stores only the listing id and derives the item id from it on
+    // each read; the stored item id follows the row so it cannot go stale when
+    // that derivation changes (the `İ` fold, gl-266).
+    if let Ok(program_id) = Uuid::parse_str(&program.id) {
+        timer.base.program_id = Some(program_id.simple().to_string());
+    }
     timer.run_time_ticks =
         Some((timer.base.end_date - timer.base.start_date).num_milliseconds() * 10_000);
 }
@@ -7798,6 +9098,7 @@ fn apply_program_to_recording_info(program: &GuideProgramRow, info: &mut TimerRe
     info.is_live = program.is_live;
     info.is_repeat = program.is_repeat;
     info.is_premiere = program.is_premiere;
+    info.program_item_id = Uuid::parse_str(&program.id).ok();
     info.external_program_id.clone_from(&program.external_id);
     info.genres = program
         .genres
@@ -7811,14 +9112,9 @@ fn apply_program_to_recording_info(program: &GuideProgramRow, info: &mut TimerRe
 ///
 /// Port of `AddInfoToRecordingDto`'s `InProgress` branch: the padded window is
 /// what is being recorded, so it is the window the percentage is of.
-fn completion_percentage(
-    row: &crate::projection::RecordingRow,
-    parse: fn(&str) -> Option<DateTime<Utc>>,
-) -> Option<f64> {
-    let start =
-        parse(&row.start_date)? - chrono::Duration::seconds(i64::from(row.pre_padding_seconds));
-    let end = row.end_date.as_deref().and_then(parse)?
-        + chrono::Duration::seconds(i64::from(row.post_padding_seconds));
+fn completion_percentage(info: &TimerRecordingInfo) -> Option<f64> {
+    let start = info.start_date - chrono::Duration::seconds(i64::from(info.pre_padding_seconds));
+    let end = info.recording_end_date();
     let total = (end - start).num_milliseconds();
     if total <= 0 {
         return None;
@@ -7845,8 +9141,16 @@ fn live_tv_service_key() -> &'static str {
 #[cfg(test)]
 mod tests {
     mod channel_list;
+    mod channel_rekey;
     mod guide_mirror;
+    mod jellyfin_timers;
+    mod keep_up_to;
+    mod program_list;
+    mod programme_listing;
     mod recording_folders;
+    mod recording_images;
+    mod refresh_progress;
+    mod refresh_stop;
     mod schedules_direct;
 
     use std::collections::HashMap;
@@ -7856,8 +9160,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_LIVE_STREAM_BUFFER_MS, GuideProgramRow, LiveTvPaths, alphanumeric_compare,
-        day_pattern, duplicate_showings_to_cancel, live_tv_service_key, sort_series_timers,
+        DEFAULT_LIVE_STREAM_BUFFER_MS, GuideProgramRow, LiveTvPaths, day_pattern,
+        duplicate_showings_to_cancel, live_tv_service_key, sort_series_timers,
     };
     use ferrofin_model::live_tv::{
         BaseTimerInfoDto, RecordingStatus, SeriesTimerInfoDto, TimerInfoDto,
@@ -7901,12 +9205,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ferrofin_traits::dto::DtoService for FakeDto {
-        async fn get_primary_image_aspect_ratio(
-            &self,
-            _item_id: Uuid,
-        ) -> Result<Option<f64>, ServiceError> {
-            Ok(None)
-        }
         async fn get_base_item_dto(
             &self,
             item: &BaseItemEntity,
@@ -7954,8 +9252,7 @@ mod tests {
                     genres: options.contains_field(ItemFields::Genres).then(|| {
                         item.genres
                             .as_deref()
-                            .map(|g| g.split('|').map(str::to_owned).collect())
-                            .unwrap_or_default()
+                            .map_or_default(|g| g.split('|').map(str::to_owned).collect())
                     }),
                     overview: options
                         .contains_field(ItemFields::Overview)
@@ -7978,15 +9275,6 @@ mod tests {
                     ..BaseItemDto::default()
                 })
                 .collect())
-        }
-        async fn get_item_by_name_dto(
-            &self,
-            _item: &BaseItemEntity,
-            _options: &DtoOptions,
-            _tagged_item_ids: Option<&[Uuid]>,
-            _user: Option<&UserEntity>,
-        ) -> Result<BaseItemDto, ServiceError> {
-            unimplemented!("not a by-name path")
         }
     }
 
@@ -8485,13 +9773,10 @@ mod tests {
         assert_eq!(programs[0].id, retained[0].id);
     }
 
-    #[tokio::test]
-    async fn a_hdhomerun_tuner_refreshes_through_the_hdhomerun_host() {
-        // The dispatch bug this replaces: `refresh_guide` fed EVERY tuner's URL
-        // to the M3U parser, so an HDHomeRun's `discover.json` parsed as a
-        // playlist with no channels and no error at all.
-        let device = HashMap::from([
-            ("http://guide/xmltv.xml".to_owned(), dated(XMLTV)),
+    /// An HDHomeRun at `http://192.168.1.182`: its `discover.json` and a
+    /// lineup of 4.1 `WCMH-DT` (HD), 4.2 `MeTV` and a DRM channel 9.9.
+    fn hdhr_device() -> HashMap<String, String> {
+        HashMap::from([
             (
                 "http://192.168.1.182/discover.json".to_owned(),
                 r#"{"FriendlyName":"HDHomeRun PRIME","ModelNumber":"HDHR3-CC","DeviceID":"FFFFFFFF",
@@ -8511,16 +9796,27 @@ mod tests {
                      "URL":"http://192.168.1.111:5004/auto/v9.9"}]"#
                     .to_owned(),
             ),
-        ]);
-        let mgr = manager_with(FakeFetcher(device)).await;
-        let saved = mgr
-            .save_tuner_host(TunerHostInfo {
-                type_: Some("hdhomerun".to_owned()),
-                url: Some("http://192.168.1.182".to_owned()),
-                ..TunerHostInfo::default()
-            })
-            .await
-            .expect("save");
+        ])
+    }
+
+    /// The HDHomeRun [`hdhr_device`] as the dashboard saves it.
+    fn hdhr_tuner() -> TunerHostInfo {
+        TunerHostInfo {
+            type_: Some("hdhomerun".to_owned()),
+            url: Some("http://192.168.1.182".to_owned()),
+            ..TunerHostInfo::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hdhomerun_tuner_refreshes_through_the_hdhomerun_host() {
+        // The dispatch bug this replaces: `refresh_guide` fed EVERY tuner's URL
+        // to the M3U parser, so an HDHomeRun's `discover.json` parsed as a
+        // playlist with no channels and no error at all.
+        let mut sources = hdhr_device();
+        sources.insert("http://guide/xmltv.xml".to_owned(), dated(XMLTV));
+        let mgr = manager_with(FakeFetcher(sources)).await;
+        let saved = mgr.save_tuner_host(hdhr_tuner()).await.expect("save");
         // `IConfigurableTunerHost.Validate` ran and adopted the device id.
         assert_eq!(saved.device_id.as_deref(), Some("FFFFFFFF"));
 
@@ -8535,9 +9831,11 @@ mod tests {
                 as_xmltv(ListingsProviderInfo {
                     path: Some("http://guide/xmltv.xml".to_owned()),
                     channel_mappings: ["hdhr_4.1", legacy.as_str()]
-                        .map(|key| ferrofin_model::dto::NameValuePair {
-                            name: Some(key.to_owned()),
-                            value: Some("one.tv".to_owned()),
+                        .map(|key| {
+                            Some(ferrofin_model::dto::NameValuePair {
+                                name: Some(key.to_owned()),
+                                value: Some("one.tv".to_owned()),
+                            })
                         })
                         .to_vec(),
                     ..ListingsProviderInfo::default()
@@ -8560,14 +9858,21 @@ mod tests {
         // Read back through the repository, not inline SQL (the SQL-boundary
         // ratchet): `channel_rows` is the lineup in stored order, and
         // `channel_stream_source` is the per-channel tuner facts.
-        let rows = crate::guide_repository::channel_rows(&mgr.db, &LiveTvChannelQuery::default())
-            .await
-            .expect("channels");
+        let rows = crate::guide_repository::channel_rows(
+            &mgr.db,
+            &LiveTvChannelQuery::default(),
+            None,
+            false,
+        )
+        .await
+        .expect("channels");
         // The DRM row is dropped, and the identity is `hdhr_{GuideNumber}` —
         // NOT the M3U `m3u_{md5}{md5}` shape.
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "WCMH-DT");
         assert_eq!(rows[0].number.as_deref(), Some("4.1"));
+        // No `TunerChannelId`, so no guide key is stored for the match.
+        assert_eq!(rows[0].tvg_id, "");
         assert_eq!(rows[1].name, "MeTV");
         for (guide_number, is_hd) in [("4.1", Some(true)), ("4.2", Some(false))] {
             let external = format!("hdhr_{guide_number}");
@@ -8725,6 +10030,94 @@ mod tests {
         assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
         let listing_providers = mgr.get_listing_providers().await.expect("list");
         assert!(listing_providers.is_empty(), "{listing_providers:?}");
+    }
+
+    /// `XmlTvListingsProvider.GetXml` (v12.4 :63-161) rethrows what failed
+    /// when no copy is cached: a file or directory that is not there is
+    /// `FileNotFoundException` or `DirectoryNotFoundException`, a `404`
+    /// (`ExceptionMiddleware.GetStatusCode`), and an empty path
+    /// `ArgumentException`, a `400`. A directory (`UnauthorizedAccessException`)
+    /// and a missing `Path` (`NullReferenceException`) stay `500`s. The
+    /// lineups, the mapping options and a mapping save all read the guide's
+    /// channels through it; the save stores the pair first. The answer leaves
+    /// the path out, and a stale cached copy is still read. Stored directly: a
+    /// save refuses these paths (`Validate`), an adopted `livetv.xml` does not.
+    #[tokio::test]
+    async fn a_local_guide_that_is_gone_is_not_found_and_an_empty_path_is_invalid() {
+        let mgr = manager_with_fetcher(Arc::new(crate::fetch::ReqwestFetcher::new())).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |name: &str| Some(dir.path().join(name).to_str().expect("utf-8").to_owned());
+        let store = |path: Option<String>| {
+            let mgr = mgr.clone();
+            async move {
+                mgr.store_listing_provider(as_xmltv(ListingsProviderInfo {
+                    path,
+                    ..ListingsProviderInfo::default()
+                }))
+                .await
+                .expect("stored")
+                .id
+                .expect("id")
+            }
+        };
+        for (path, status) in [
+            (at("gone.xml"), 404),
+            (at("gone/guide.xml"), 404),
+            (Some(" ".to_owned()), 404),
+            (Some(String::new()), 400),
+            (None, 500),
+            (Some(dir.path().to_str().expect("utf-8").to_owned()), 500),
+        ] {
+            let id = store(path.clone()).await;
+            let errors = [
+                mgr.get_lineups(Some(&id), Some("xmltv"), None, None)
+                    .await
+                    .expect_err("lineups"),
+                mgr.get_channel_mapping_options(&id)
+                    .await
+                    .expect_err("options"),
+                mgr.set_channel_mapping(&id, "1", "2")
+                    .await
+                    .expect_err("mapping"),
+            ];
+            for err in errors {
+                let got = match err {
+                    ServiceError::NotFound(_) => 404,
+                    ServiceError::InvalidInput(_) => 400,
+                    ServiceError::BackendSource(_) => 500,
+                    _ => 0,
+                };
+                assert_eq!(got, status, "{path:?}: {err:?}");
+                // A user who is not an administrator may read Lineups.
+                if status == 404 {
+                    assert!(!err.to_string().contains("gone"), "{err}");
+                }
+            }
+            let stored = mgr.listing_provider_by_id(&id).await.expect("provider");
+            assert_eq!(
+                stored.channel_mappings.len(),
+                1,
+                "{path:?}: the pair is stored first"
+            );
+        }
+
+        // A stale copy is read in place of a file that is gone, as upstream's
+        // catch returns the cached file.
+        let id = store(at("gone.xml")).await;
+        let cache_file = mgr.xmltv.cache_file_for_test(&id);
+        std::fs::create_dir_all(cache_file.parent().expect("dir")).expect("cache dir");
+        std::fs::write(&cache_file, XMLTV).expect("cached copy");
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_file)
+            .expect("open")
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(2))
+            .expect("stale");
+        let lineups = mgr
+            .get_lineups(Some(&id), Some("xmltv"), None, None)
+            .await
+            .expect("the stale copy");
+        assert_eq!(lineups.len(), 1, "{lineups:?}");
     }
 
     /// `XmlTvListingsProvider.GetLanguage`: a guide is read in its provider's
@@ -8895,6 +10288,259 @@ mod tests {
         assert_ne!(added.id.as_deref(), Some(padded.as_str()));
         assert_ne!(added.id.as_deref(), Some(upper.as_str()));
         assert_eq!(mgr.get_tuner_hosts().await.expect("list").len(), 2);
+    }
+
+    /// A fresh configuration-row id whose first hex digit is `lead`, so a test
+    /// chooses how ids sort. Fresh, because the test managers share one XMLTV
+    /// cache directory, whose files are named by the provider's id.
+    fn id_led_by(lead: char) -> String {
+        format!("{lead}{}", &Uuid::new_v4().simple().to_string()[1..])
+    }
+
+    /// Two fresh ids for the rows added first and second: the first sorts
+    /// before the second when `first_sorts_first`, after it otherwise.
+    fn first_and_second(first_sorts_first: bool) -> (String, String) {
+        let (low, high) = (id_led_by('0'), id_led_by('f'));
+        if first_sorts_first {
+            (low, high)
+        } else {
+            (high, low)
+        }
+    }
+
+    /// Stores an M3U tuner on `url` under `id`, unvalidated, so a test chooses
+    /// how its id sorts against the order the tuners are added.
+    async fn store_tuner_as(mgr: &FerrofinLiveTvManager, id: &str, url: &str) {
+        let info = TunerHostInfo {
+            id: Some(id.to_owned()),
+            type_: Some("m3u".to_owned()),
+            url: Some(url.to_owned()),
+            ..TunerHostInfo::default()
+        };
+        let data = serde_json::to_string(&info).expect("json");
+        crate::guide_repository::store_tuner_host(&mgr.db, None, id, url, "m3u", &data)
+            .await
+            .expect("tuner");
+    }
+
+    /// Stores `info` as an XMLTV provider under `id`, unvalidated, as
+    /// [`store_tuner_as`] stores a tuner.
+    async fn store_provider_as(mgr: &FerrofinLiveTvManager, id: &str, info: ListingsProviderInfo) {
+        let info = as_xmltv(ListingsProviderInfo {
+            id: Some(id.to_owned()),
+            ..info
+        });
+        let path = info.path.clone().unwrap_or_default();
+        let data = serde_json::to_string(&info).expect("json");
+        crate::guide_repository::store_listing_provider(&mgr.db, None, id, "xmltv", &path, &data)
+            .await
+            .expect("provider");
+    }
+
+    /// Each stored channel's name, with its logo and its airings' titles.
+    async fn guide_by_channel(
+        mgr: &FerrofinLiveTvManager,
+    ) -> std::collections::BTreeMap<String, (Option<String>, Vec<String>)> {
+        let mut out: std::collections::BTreeMap<_, _> =
+            crate::guide_repository::test_support::channel_logos(&mgr.db)
+                .await
+                .expect("channels")
+                .into_iter()
+                .map(|(name, logo)| (name, (logo, Vec::new())))
+                .collect();
+        for programme in crate::guide_repository::test_support::program_rows(&mgr.db)
+            .await
+            .expect("programmes")
+        {
+            let id = Uuid::parse_str(&programme.channel_id).expect("guid");
+            let row = crate::guide_repository::channel_row(&mgr.db, id)
+                .await
+                .expect("read")
+                .expect("channel");
+            if let Some((_, titles)) = out.get_mut(&row.name) {
+                titles.push(programme.title);
+                titles.sort();
+            }
+        }
+        out
+    }
+
+    /// `ListingsManager.SaveListingProvider` and `TunerHostManager.SaveTunerHost`
+    /// append a new row (`[.. list, info]`) and replace a matched one in place
+    /// (`list[index] = info`), so both lists read back in the order the rows
+    /// were added whatever their ids, and a row saved again under another
+    /// spelling of its id keeps its place.
+    #[tokio::test]
+    async fn tuners_and_listing_providers_read_back_in_the_order_they_were_added() {
+        let ids = [id_led_by('f'), id_led_by('0'), id_led_by('8')];
+        let mut sources = HashMap::new();
+        for id in &ids {
+            sources.insert(format!("http://tuner/{id}.m3u"), M3U.to_owned());
+        }
+        let mgr = manager_with(FakeFetcher(sources)).await;
+        for id in &ids {
+            store_tuner_as(&mgr, id, &format!("http://tuner/{id}.m3u")).await;
+            store_provider_as(
+                &mgr,
+                id,
+                ListingsProviderInfo {
+                    path: Some(format!("http://guide/{id}.xml")),
+                    ..ListingsProviderInfo::default()
+                },
+            )
+            .await;
+        }
+
+        let first = ids[0].to_uppercase();
+        mgr.save_tuner_host(TunerHostInfo {
+            id: Some(first.clone()),
+            type_: Some("m3u".to_owned()),
+            url: Some(format!("http://tuner/{}.m3u", ids[0])),
+            ..TunerHostInfo::default()
+        })
+        .await
+        .expect("tuner saved again");
+        mgr.save_listing_provider(
+            as_xmltv(ListingsProviderInfo {
+                id: Some(first.clone()),
+                path: Some("http://guide/again.xml".to_owned()),
+                ..ListingsProviderInfo::default()
+            }),
+            false,
+            false,
+        )
+        .await
+        .expect("provider saved again");
+
+        let expected = [first.as_str(), ids[1].as_str(), ids[2].as_str()];
+        let tuners: Vec<_> = mgr
+            .get_tuner_hosts()
+            .await
+            .expect("tuners")
+            .into_iter()
+            .map(|t| t.id.unwrap_or_default())
+            .collect();
+        assert_eq!(tuners, expected);
+        let providers = mgr.get_listing_providers().await.expect("providers");
+        let provider_ids: Vec<_> = providers
+            .iter()
+            .map(|p| p.id.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(provider_ids, expected);
+        assert_eq!(providers[0].path.as_deref(), Some("http://guide/again.xml"));
+    }
+
+    /// `ListingsManager.GetProgramsAsync` takes a channel's airings from the
+    /// first provider, in the order they were added, with any for it in the
+    /// guide window; one that binds the channel with none falls through to the
+    /// next. `AddProviderMetadata` lets each later provider's logo replace an
+    /// earlier one's. Run with the ids both ways round, so no order of ids
+    /// passes by chance.
+    #[rstest::rstest]
+    #[case::first_added_sorts_first(true)]
+    #[case::first_added_sorts_last(false)]
+    #[tokio::test]
+    async fn a_channel_two_providers_bind_shows_the_first_one_with_airings(
+        #[case] first_sorts_first: bool,
+    ) {
+        let (first, second) = first_and_second(first_sorts_first);
+        let with_logo = |guide: String, url: &str| {
+            guide.replacen(
+                "<display-name>Channel One</display-name>",
+                &format!("<display-name>Channel One</display-name><icon src=\"{url}\"/>"),
+                1,
+            )
+        };
+        // The first binds both channels but has an airing on Channel One only.
+        let first_guide = with_logo(
+            guide_of(&[("one.tv", 60, 120, "First One", "News")]),
+            "http://img/first.png",
+        );
+        let second_guide = with_logo(
+            guide_of(&[
+                ("one.tv", 60, 120, "Second One", "News"),
+                ("two.tv", 60, 120, "Second Two", "News"),
+            ]),
+            "http://img/second.png",
+        );
+        let mut sources = HashMap::new();
+        sources.insert("http://tuner/playlist.m3u".to_owned(), M3U.to_owned());
+        sources.insert("http://guide/first.xml".to_owned(), first_guide);
+        sources.insert("http://guide/second.xml".to_owned(), second_guide);
+        let mgr = manager_with(FakeFetcher(sources)).await;
+        store_tuner_as(&mgr, &id_led_by('1'), "http://tuner/playlist.m3u").await;
+        for (id, path) in [
+            (&first, "http://guide/first.xml"),
+            (&second, "http://guide/second.xml"),
+        ] {
+            let info = ListingsProviderInfo {
+                path: Some(path.to_owned()),
+                ..ListingsProviderInfo::default()
+            };
+            store_provider_as(&mgr, id, info).await;
+        }
+
+        mgr.refresh_guide().await.expect("refresh");
+
+        let logo = Some("http://img/second.png".to_owned());
+        assert_eq!(
+            guide_by_channel(&mgr).await,
+            std::collections::BTreeMap::from([
+                (
+                    "Channel One".to_owned(),
+                    (logo, vec!["First One".to_owned()])
+                ),
+                (
+                    "Channel Two".to_owned(),
+                    (None, vec!["Second Two".to_owned()])
+                ),
+            ])
+        );
+    }
+
+    /// `BaseTunerHost.GetChannels`: a channel two tuners of one type list (the
+    /// same playlist twice) is the tuner added first's, so a provider enabled
+    /// for only the other one binds none of them. Ids both ways round, as
+    /// above.
+    #[rstest::rstest]
+    #[case::first_added_sorts_first(true)]
+    #[case::first_added_sorts_last(false)]
+    #[tokio::test]
+    async fn a_channel_two_tuners_list_is_the_first_tuners(#[case] first_sorts_first: bool) {
+        let (first, second) = first_and_second(first_sorts_first);
+        let mut sources = HashMap::new();
+        sources.insert("http://tuner/playlist.m3u".to_owned(), M3U.to_owned());
+        sources.insert("http://guide/xmltv.xml".to_owned(), relative_guide());
+        let mgr = manager_with(FakeFetcher(sources)).await;
+        for id in [&first, &second] {
+            store_tuner_as(&mgr, id, "http://tuner/playlist.m3u").await;
+        }
+        let only_second = ListingsProviderInfo {
+            path: Some("http://guide/xmltv.xml".to_owned()),
+            enable_all_tuners: false,
+            enabled_tuners: vec![Some(second.clone())],
+            ..ListingsProviderInfo::default()
+        };
+        store_provider_as(&mgr, &id_led_by('2'), only_second).await;
+
+        mgr.refresh_guide().await.expect("refresh");
+
+        let channels = crate::guide_repository::all_channel_ids(&mgr.db)
+            .await
+            .expect("channels");
+        assert_eq!(channels.len(), 2);
+        for id in channels {
+            let id = Uuid::parse_str(&id).expect("guid");
+            let (_, host) = crate::guide_repository::channel_stream_source(&mgr.db, id)
+                .await
+                .expect("read")
+                .expect("channel");
+            assert_eq!(host, first, "the channel is the first tuner's");
+        }
+        let programmes = crate::guide_repository::test_support::program_rows(&mgr.db)
+            .await
+            .expect("programmes");
+        assert!(programmes.is_empty(), "{programmes:?}");
     }
 
     /// A guide with a news airing, a movie, and a series episode (xmltv_ns
@@ -9170,12 +10816,11 @@ mod tests {
         assert_eq!(channels.items[0].channel_number.as_deref(), Some("1"));
 
         let chan_id = channels.items[0].id;
-        let stream = mgr
-            .get_channel_stream_url(chan_id)
+        let (stream, _tuner) = crate::guide_repository::channel_stream_source(&mgr.db, chan_id)
             .await
             .expect("stream")
-            .expect("url");
-        assert_eq!(stream, "http://tuner/one");
+            .expect("channel");
+        assert_eq!(stream.path, "http://tuner/one");
 
         // The guide programme binds to Channel One (tvg-id one.tv) only.
         let programs = mgr
@@ -9234,17 +10879,38 @@ mod tests {
             1,
             "airings stay with their channel"
         );
-        // Meanwhile the channel has no tuner to open: "Tuner not found.".
-        let err = mgr
-            .open_channel_stream(chan_id, None)
-            .await
-            .expect_err("no tuner to open");
-        assert!(matches!(err, ServiceError::NotFound(_)), "{err:?}");
-        let err = mgr
+        // Meanwhile no tuner offers the channel a source, so its sources are
+        // the item's own placeholder, to be opened
+        // (`LiveTvMediaSourceProvider.GetMediaSourcesInternal`'s
+        // `NotImplementedException` arm over `LiveTvChannel.GetMediaSources`)…
+        let key = chan_id.simple().to_string();
+        let sources = mgr
             .get_channel_media_sources(chan_id)
             .await
-            .expect_err("no tuner to ask");
-        assert!(matches!(err, ServiceError::NotFound(_)), "{err:?}");
+            .expect("the placeholder source");
+        assert_eq!(
+            sources,
+            vec![ferrofin_model::dto::MediaSourceInfo {
+                id: Some(key.clone()),
+                name: Some("Channel One".to_owned()),
+                is_infinite_stream: true,
+                requires_opening: true,
+                open_token: Some(format!("LiveTvChannel_{key}_{key}")),
+                buffer_ms: Some(1500),
+                ..ferrofin_model::dto::MediaSourceInfo::default()
+            }]
+        );
+        // …and opening it is what fails: "Tuner not found.".
+        for source_id in [None, Some(key.as_str())] {
+            let err = mgr
+                .open_channel_stream(chan_id, source_id)
+                .await
+                .expect_err("no tuner to open");
+            assert!(
+                matches!(&err, ServiceError::NotFound(m) if m == "Tuner not found."),
+                "{err:?}"
+            );
+        }
         mgr.refresh_guide().await.expect("refresh3");
         assert_eq!(
             mgr.get_channels(&LiveTvChannelQuery::default(), &DtoOptions::default())
@@ -9397,6 +11063,93 @@ mod tests {
             .await
             .expect("progs");
         assert_eq!(programs.total_record_count, 5000);
+    }
+
+    /// One channel and one airing more than [`ferrofin_db::BATCH_BIND_CHUNK`]:
+    /// the channel and programme upserts and the deletes by id each take more
+    /// than one statement, and the lineup keeps its playlist order across the
+    /// channel upsert's statements (gl-279).
+    #[tokio::test]
+    async fn guide_writes_and_deletes_cross_the_bind_chunk() {
+        use std::fmt::Write as _;
+        let count = ferrofin_db::BATCH_BIND_CHUNK + 1;
+        // Names descend down the playlist, so only `SortIndex` keeps its order.
+        let name = |c: usize| format!("Channel {:04}", count - c);
+        let day = guide_day(0);
+        let mut m3u = String::from("#EXTM3U\n");
+        let mut xmltv = String::from("<tv>");
+        for c in 0..count {
+            let _ = write!(
+                m3u,
+                "#EXTINF:-1 tvg-id=\"ch{c}.tv\" tvg-chno=\"{c}\",{}\nhttp://tuner/{c}\n",
+                name(c)
+            );
+            let _ = write!(
+                xmltv,
+                "<channel id=\"ch{c}.tv\"><display-name>{}</display-name></channel>\
+                 <programme start=\"{day}060000 +0000\" stop=\"{day}070000 +0000\" \
+                 channel=\"ch{c}.tv\"><title>Show {c}</title></programme>",
+                name(c)
+            );
+        }
+        xmltv.push_str("</tv>");
+        let mut sources = HashMap::new();
+        sources.insert("http://tuner/playlist.m3u".to_owned(), m3u);
+        sources.insert("http://guide/xmltv.xml".to_owned(), xmltv);
+        let mgr = manager_with(FakeFetcher(sources)).await;
+        let host = mgr
+            .save_tuner_host(TunerHostInfo {
+                type_: Some("m3u".to_owned()),
+                url: Some("http://tuner/playlist.m3u".to_owned()),
+                ..TunerHostInfo::default()
+            })
+            .await
+            .expect("tuner")
+            .id
+            .expect("tuner id");
+        mgr.save_listing_provider(
+            as_xmltv(ListingsProviderInfo {
+                path: Some("http://guide/xmltv.xml".to_owned()),
+                ..ListingsProviderInfo::default()
+            }),
+            false,
+            false,
+        )
+        .await
+        .expect("provider");
+        mgr.refresh_guide().await.expect("refresh");
+
+        let lineup = crate::guide_repository::tuner_lineup(&mgr.db, &host)
+            .await
+            .expect("lineup");
+        let names: Vec<String> = lineup.into_iter().map(|row| row.name).collect();
+        assert_eq!(names, Vec::from_fn(count, name));
+
+        let programs = crate::guide_repository::all_program_ids(&mgr.db)
+            .await
+            .expect("programmes");
+        assert_eq!(programs.len(), count);
+        let mut conn = mgr.db.writer().acquire().await.expect("connection");
+        crate::guide_repository::delete_programs_in(&mut conn, &programs)
+            .await
+            .expect("delete programmes");
+        drop(conn);
+        let left = crate::guide_repository::all_program_ids(&mgr.db)
+            .await
+            .expect("programmes left");
+        assert!(left.is_empty(), "{} programmes left", left.len());
+
+        let channels = crate::guide_repository::all_channel_ids(&mgr.db)
+            .await
+            .expect("channels");
+        assert_eq!(channels.len(), count);
+        crate::guide_repository::delete_channels(&mgr.db, &channels)
+            .await
+            .expect("delete channels");
+        let left = crate::guide_repository::all_channel_ids(&mgr.db)
+            .await
+            .expect("channels left");
+        assert!(left.is_empty(), "{} channels left", left.len());
     }
 
     /// Builds a two-channel guide whose airings sit at fixed offsets from *now*,
@@ -9679,6 +11432,54 @@ mod tests {
         );
     }
 
+    /// Each channel item's one ancestor is the Live TV view, as upstream's save
+    /// writes `GetAncestorIds()` (`ItemPersistenceService.cs:321-322,
+    /// 424-477`): the view is the channel's only parent and lies in no library.
+    /// Every refresh writes them, so a channel an earlier build stored without
+    /// them, and unchanged since, gets them; a stale ancestor goes.
+    #[tokio::test]
+    async fn a_guide_refresh_records_the_live_tv_view_as_each_channels_ancestor() {
+        use crate::guide_repository::test_support::channel_ancestors;
+        let lab = channel_item_lab().await;
+        let (mgr, persistence) = (&lab.mgr, &lab.persistence);
+        mgr.refresh_guide().await.expect("refresh");
+        let view = ferrofin_db::store::guid_to_db(lab.view);
+        let channels: Vec<String> = stored_channel_items(mgr)
+            .await
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(channels.len(), 2);
+        let want: Vec<(String, String)> = channels
+            .iter()
+            .map(|id| (id.clone(), view.clone()))
+            .collect();
+        assert_eq!(channel_ancestors(&mgr.db).await.expect("read"), want);
+
+        // One channel stored without its row, the other under a stale one.
+        let stale = Uuid::new_v4();
+        persistence
+            .save_items(&[BaseItemEntity {
+                id: ferrofin_db::store::guid_to_db(stale),
+                type_: "MediaBrowser.Controller.Entities.Folder".to_owned(),
+                is_folder: true,
+                ..BaseItemEntity::default()
+            }])
+            .await
+            .expect("stale parent");
+        let ids: Vec<Uuid> = channels
+            .iter()
+            .map(|id| Uuid::parse_str(id).expect("guid"))
+            .collect();
+        persistence.set_ancestors(ids[0], &[]).await.expect("clear");
+        persistence
+            .set_ancestors(ids[1], &[stale])
+            .await
+            .expect("stale");
+        mgr.refresh_guide().await.expect("second refresh");
+        assert_eq!(channel_ancestors(&mgr.db).await.expect("read"), want);
+    }
+
     /// `TunerHostManager.DeleteTunerHost` queues a guide refresh, and that
     /// refresh's `CleanDatabase` passes remove the host's channel and programme
     /// items, the last host's included: the refresh has no early return for an
@@ -9792,6 +11593,69 @@ mod tests {
             crate::projection::CHANNEL_TYPE_NAME,
             "the refresh still owns the item's type"
         );
+    }
+
+    /// Each channel item's `Data` holds what Jellyfin serialises for a
+    /// `LiveTvChannel` (`BaseItemMapper.cs:266-268`): `Number` and
+    /// `ChannelType` are kept nowhere else in a Jellyfin database, so a
+    /// returned Jellyfin reads a channel without them as unnumbered TV
+    /// (gl-1966). A row an earlier build stored with no `Data` gets it at the
+    /// next refresh, and a row Jellyfin wrote takes the lineup's number and
+    /// keeps its other keys.
+    #[tokio::test]
+    async fn a_guide_refresh_stores_each_channels_number_and_type_in_its_data() {
+        const LINEUP: &str = "#EXTM3U\n\
+            #EXTINF:-1 tvg-id=\"news.tv\" tvg-chno=\"101\",Test News\nhttp://tuner/news\n\
+            #EXTINF:-1 tvg-id=\"jazz.fm\" tvg-chno=\"102\" radio=\"true\",Test Jazz\nhttp://tuner/jazz\n";
+        let lab = item_lab(LINEUP, None).await;
+        let (mgr, persistence, items) = (&lab.mgr, &lab.persistence, &lab.items);
+        let by_name = || async {
+            let mut rows = HashMap::new();
+            for (id, ..) in stored_channel_items(mgr).await {
+                let row = channel_item(items, Uuid::parse_str(&id).expect("guid")).await;
+                rows.insert(row.name.clone().expect("name"), row);
+            }
+            rows
+        };
+        mgr.refresh_guide().await.expect("refresh");
+        let rows = by_name().await;
+        assert_eq!(
+            rows["Test News"].data.as_deref(),
+            Some(
+                r#"{"Number":"101","ChannelType":"TV","IsHD":false,"IsShortcut":false,"Width":0,"Height":0,"RemoteTrailers":[]}"#
+            )
+        );
+        assert_eq!(
+            rows["Test Jazz"].data.as_deref(),
+            Some(
+                r#"{"Number":"102","ChannelType":"Radio","IsHD":false,"IsShortcut":false,"Width":0,"Height":0,"RemoteTrailers":[]}"#
+            )
+        );
+
+        let mut earlier = rows["Test News"].clone();
+        earlier.data = None;
+        let mut jellyfin = rows["Test Jazz"].clone();
+        jellyfin.data = Some(
+            r#"{"Number":"99","ChannelType":"Radio","IsHD":false,"IsShortcut":false,"Width":0,"Height":0,"DateLastSaved":"2026-11-27T00:09:50.4414863Z","RemoteTrailers":[]}"#
+                .to_owned(),
+        );
+        persistence
+            .save_items(&[earlier, jellyfin])
+            .await
+            .expect("rows as stored before");
+        mgr.refresh_guide().await.expect("second refresh");
+        let rows = by_name().await;
+        assert_eq!(
+            rows["Test News"].data.as_deref(),
+            Some(
+                r#"{"Number":"101","ChannelType":"TV","IsHD":false,"IsShortcut":false,"Width":0,"Height":0,"RemoteTrailers":[]}"#
+            ),
+            "a row stored with no Data gets it at the next refresh"
+        );
+        let kept = ferrofin_db::item_data::parse_data(rows["Test Jazz"].data.as_deref());
+        assert_eq!(kept["Number"], "102", "the refresh owns the number");
+        assert_eq!(kept["ChannelType"], "Radio");
+        assert_eq!(kept["DateLastSaved"], "2026-11-27T00:09:50.4414863Z");
     }
 
     /// `CleanDatabase` runs on an empty-but-successful lineup too.
@@ -9947,8 +11811,24 @@ mod tests {
         row.custom_rating = Some("PG".to_owned());
         row.is_locked = true;
         persistence.save_items(&[row]).await.expect("editor write");
+        // A stale etag, so the refresh merges the listing onto the row rather
+        // than taking `GetProgram`'s fast path, which would leave it whole.
+        persistence
+            .save_provider_id(edited, "ProgramEtag", "xmltv-sha256-v1:STALE")
+            .await
+            .expect("stale etag");
 
         mgr.refresh_guide().await.expect("second refresh");
+        let etag = persistence
+            .provider_ids_for_items(&[edited])
+            .await
+            .expect("ids")
+            .remove(&edited)
+            .unwrap_or_default();
+        assert!(
+            etag.iter().all(|(_, value)| !value.ends_with("STALE")),
+            "the listing was merged: {etag:?}"
+        );
         let kept = channel_item(items, edited).await;
         assert_eq!(kept.custom_rating.as_deref(), Some("PG"));
         assert!(kept.is_locked);
@@ -9963,8 +11843,9 @@ mod tests {
     }
 
     /// Each airing's genres become its `ItemValues` links, written in the
-    /// batched form, and an airing whose stored list differs has its links
-    /// replaced by the listing's.
+    /// batched form. An edited list stays while the listing's XMLTV etag is the
+    /// stored one (`GetProgram`'s fast path, gl-763); once the listing is
+    /// processed again, its list replaces the stored one.
     #[tokio::test]
     async fn a_guide_refresh_links_each_airings_genres_and_replaces_a_changed_list() {
         let lab = program_item_lab().await;
@@ -9993,6 +11874,21 @@ mod tests {
             .expect("stale links");
 
         mgr.refresh_guide().await.expect("second refresh");
+        let links = crate::guide_repository::test_support::program_genre_links(&mgr.db)
+            .await
+            .expect("links");
+        assert_eq!(
+            links,
+            [(id.clone(), "Drama".to_owned())],
+            "the etag matched"
+        );
+
+        // A stored etag that no longer matches the listing's.
+        persistence
+            .save_provider_id(airing, "ProgramEtag", "xmltv-sha256-v1:STALE")
+            .await
+            .expect("stale etag");
+        mgr.refresh_guide().await.expect("third refresh");
         let links = crate::guide_repository::test_support::program_genre_links(&mgr.db)
             .await
             .expect("links");
@@ -10398,7 +12294,7 @@ mod tests {
             order_by: vec![(ItemSortBy::StartDate, SortOrder::Ascending)],
             ..InternalItemsQuery::default()
         };
-        let restrictions = mgr.program_restrictions(&query).await.expect("resolve");
+        let restrictions = mgr.user_restrictions(&query).await.expect("resolve");
         let restrictions = restrictions.expect("a restricted user");
         let count = |restrictions| {
             let mut qb = sqlx::QueryBuilder::new(super::PROGRAM_COUNT);
@@ -10450,6 +12346,11 @@ mod tests {
     #[derive(Default)]
     struct ArtServices {
         cached: std::sync::Mutex<Vec<String>>,
+        /// With a folder, a fetched URL is "downloaded" into it, named by its
+        /// last segment and holding the URL, and the cache answers that file.
+        downloads: Option<std::path::PathBuf>,
+        /// URLs the cache fails to download.
+        refused: Vec<String>,
     }
 
     #[async_trait::async_trait]
@@ -10487,7 +12388,15 @@ mod tests {
         }
         async fn cached_remote_image(&self, path: &str) -> Result<String, ServiceError> {
             self.cached.lock().expect("cache log").push(path.to_owned());
-            Ok(format!("/cache/{}", path.len()))
+            if self.refused.iter().any(|url| url == path) {
+                return Err(ServiceError::backend("refused"));
+            }
+            let Some(folder) = &self.downloads else {
+                return Ok(format!("/cache/{}", path.len()));
+            };
+            let file = folder.join(path.rsplit('/').next().unwrap_or(path));
+            std::fs::write(&file, path).map_err(|e| ServiceError::backend(e.to_string()))?;
+            Ok(file.display().to_string())
         }
         async fn save_image(
             &self,
@@ -10734,7 +12643,7 @@ mod tests {
         };
         let provider = |all: bool, tuners: &[&str]| ListingsProviderInfo {
             enable_all_tuners: all,
-            enabled_tuners: tuners.iter().map(|t| (*t).to_owned()).collect(),
+            enabled_tuners: tuners.iter().map(|t| Some((*t).to_owned())).collect(),
             ..ListingsProviderInfo::default()
         };
         let mut lineups = vec![(
@@ -10871,9 +12780,10 @@ mod tests {
 
     /// `LiveTvChannel.MediaType` — what the media-source manager's per-user
     /// `SupportsTranscoding`/`SupportsDirectStream` overwrite branches on
-    /// (`MediaSourceManager.GetPlaybackMediaSources`, v10.11.8
-    /// MediaSourceManager.cs:204-217). A channel is not a `BaseItems` row here,
-    /// so the Live TV manager is the only thing that can answer.
+    /// (`MediaSourceManager.GetPlaybackMediaSources`, v12.4
+    /// MediaSourceManager.cs:409-417). A channel or a DVR recording is not a
+    /// `BaseItems` row here, so the Live TV manager is the only thing that can
+    /// answer.
     #[tokio::test]
     async fn a_channel_reports_the_media_type_of_its_kind() {
         let mgr = manager_with_relative_guide().await;
@@ -10908,8 +12818,9 @@ mod tests {
             Some("Audio".to_owned()),
             "a radio channel is MediaType.Audio"
         );
-        // An id that is neither a channel nor a recording has no media type,
-        // and the caller must then leave the source as it was built.
+        // An id that is no channel has no media type, and the caller must
+        // then leave the source as it was built. A recording is a library
+        // item, with its own.
         assert_eq!(
             mgr.live_tv_media_type(Uuid::from_u128(0xfeed))
                 .await
@@ -11174,9 +13085,143 @@ mod tests {
                 transcode_dir: root.join("transcodes").into(),
                 data_dir: root.join("data"),
                 options_file: root.join("named").join("livetv.json"),
+                ..LiveTvPaths::default()
             });
         mgr.set_local_api_access(Arc::new(LoopbackApi));
         mgr
+    }
+
+    /// The completion path, including partial captures retained after the last
+    /// retry, runs the hook exactly once. Neither a failing hook nor a failed
+    /// spawn may turn a retained recording into another capture attempt.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case(true, false, false, false)]
+    #[case(true, true, false, false)]
+    #[case(true, false, true, false)]
+    #[case(false, false, false, false)]
+    #[case(true, true, false, true)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one recorder fixture, every completion outcome
+    #[allow(clippy::fn_params_excessive_bools)] // independent capture, spawn and retry cases
+    async fn recording_postprocess_follows_retained_completion(
+        #[case] recorded: bool,
+        #[case] capture_failed: bool,
+        #[case] spawn_failed: bool,
+        #[case] retry: bool,
+    ) {
+        let dir = tempfile::tempdir().expect("directory");
+        let mgr = manager_with_dvr(dir.path()).await;
+        let target = dir.path().join("recording with 'quotes'.ts");
+        let marker = dir.path().join("processed");
+        let script = dir.path().join("processor.sh");
+        std::fs::write(&target, b"retained capture").expect("capture");
+        std::fs::write(&script, "printf '%s' \"$1\" >> \"$2\"\nexit 37\n").expect("script");
+        let options = ferrofin_model::live_tv::LiveTvOptions {
+            recording_post_processor: Some(if spawn_failed {
+                dir.path().join("missing").display().to_string()
+            } else {
+                "/bin/sh".to_owned()
+            }),
+            recording_post_processor_arguments: Some(format!(
+                "{} \"{{path}}\" {}",
+                script.display(),
+                marker.display()
+            )),
+            ..ferrofin_model::live_tv::LiveTvOptions::default()
+        };
+        std::fs::create_dir_all(dir.path().join("named")).expect("named directory");
+        std::fs::write(
+            dir.path().join("named/livetv.json"),
+            serde_json::to_vec(&options).expect("options"),
+        )
+        .expect("write options");
+        let info = crate::dvr::TimerRecordingInfo {
+            id: "postprocess-test".to_owned(),
+            // A failed capture after its end is retained, rather than retried.
+            end_date: Utc::now() + chrono::Duration::seconds(if retry { 600 } else { -1 }),
+            ..crate::dvr::TimerRecordingInfo::default()
+        };
+        let timer = TimerInfoDto {
+            base: BaseTimerInfoDto {
+                id: Some(info.id.clone()),
+                ..BaseTimerInfoDto::default()
+            },
+            status: RecordingStatus::InProgress,
+            ..TimerInfoDto::default()
+        };
+        mgr.persist_timer(&timer).await.expect("timer");
+        let recording_id = Uuid::new_v4();
+        crate::dvr_repository::insert_recording(&mgr.db, recording_id, &info, &target, Utc::now())
+            .await
+            .expect("recording");
+        let outcome = if capture_failed {
+            Err(ServiceError::backend("capture failed".to_owned()))
+        } else {
+            Ok(())
+        };
+        mgr.settle_timer(timer, &info, Some(recording_id), &target, recorded, outcome)
+            .await
+            .expect("settled regardless of hook failure");
+        if retry {
+            mgr.disarm_timer(&info.id);
+            assert_eq!(
+                mgr.get_timer(&info.id)
+                    .await
+                    .expect("timer")
+                    .expect("retry")
+                    .status,
+                RecordingStatus::New
+            );
+            assert!(
+                crate::dvr_repository::recording_row(&mgr.db, recording_id)
+                    .await
+                    .expect("row")
+                    .is_none()
+            );
+            assert!(
+                !marker.exists(),
+                "a retried capture must not invoke the hook"
+            );
+        } else if recorded {
+            assert_eq!(
+                mgr.get_timer(&info.id)
+                    .await
+                    .expect("timer")
+                    .expect("retained")
+                    .status,
+                RecordingStatus::Completed
+            );
+            let row = crate::dvr_repository::recording_row(&mgr.db, recording_id)
+                .await
+                .expect("row")
+                .expect("retained");
+            assert_eq!(row.status, "Completed");
+            assert_eq!(
+                std::fs::read(&target).expect("capture retained"),
+                b"retained capture"
+            );
+            if spawn_failed {
+                assert!(!marker.exists());
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(&marker).expect("hook ran once"),
+                    target.to_string_lossy()
+                );
+            }
+        } else {
+            assert!(mgr.get_timer(&info.id).await.expect("timer").is_none());
+            assert!(
+                crate::dvr_repository::recording_row(&mgr.db, recording_id)
+                    .await
+                    .expect("row")
+                    .is_none()
+            );
+            assert!(
+                !marker.exists(),
+                "an empty capture must not invoke the hook"
+            );
+        }
     }
 
     /// A manager whose `LiveTvOptions` file holds `guide_days`, or none at all.
@@ -11206,6 +13251,7 @@ mod tests {
                 transcode_dir: root.join("transcodes").into(),
                 data_dir: root.join("data"),
                 options_file: named.join("livetv.json"),
+                ..LiveTvPaths::default()
             })
     }
 
@@ -11323,6 +13369,121 @@ mod tests {
         assert_eq!(bare.base.name, None);
         assert_eq!(bare.base.program_id, None);
         assert!(bare.base.server_id.is_some());
+    }
+
+    /// `GetNewTimerDefaults(programId)` reads the stored programme item
+    /// (`GetItemById`, v12.4 LiveTvManager.cs:1083-1110): the Name, Overview
+    /// and EndDate the metadata editor saved on it are the defaults' (gl-1690).
+    /// An airing whose item is not stored keeps its guide row's.
+    #[tokio::test]
+    async fn timer_defaults_take_the_stored_programme_item() {
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_model::entities::ImageType;
+        use ferrofin_traits::options::ItemImageInfo;
+        let lab = item_lab(M3U, Some(relative_guide())).await;
+        let art = Arc::new(ArtServices::default());
+        lab.mgr.set_images(art.clone(), art.clone());
+        lab.mgr.refresh_guide().await.expect("refresh");
+        let program = now_playing(&lab.mgr).await;
+        let program_id = Uuid::parse_str(&program.id).expect("guid");
+        // A library series named as the edit, whose Thumb `FillImages`
+        // finds by the defaults' name.
+        let series = Uuid::new_v4();
+        lab.persistence
+            .save_items(&[BaseItemEntity {
+                id: guid_to_db(series),
+                type_: "MediaBrowser.Controller.Entities.TV.Series".to_owned(),
+                name: Some("Edited Title".to_owned()),
+                clean_name: Some("edited title".to_owned()),
+                sort_name: Some("edited title".to_owned()),
+                is_folder: true,
+                ..BaseItemEntity::default()
+            }])
+            .await
+            .expect("series");
+        lab.persistence
+            .save_item_images(
+                series,
+                &[ItemImageInfo {
+                    path: "http://img/edited-thumb.png".to_owned(),
+                    image_type: ImageType::Thumb,
+                    ..ItemImageInfo::default()
+                }],
+            )
+            .await
+            .expect("thumb");
+        // Whole seconds: the stored column keeps microseconds.
+        let end = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + 3 * 3600, 0)
+            .expect("end");
+        let mut row = lab
+            .items
+            .retrieve_item(program_id)
+            .await
+            .expect("read")
+            .expect("stored");
+        row.name = Some("Edited Title".to_owned());
+        row.overview = Some("Edited overview.".to_owned());
+        row.end_date = Some(end);
+        lab.persistence
+            .save_items(std::slice::from_ref(&row))
+            .await
+            .expect("editor write");
+
+        let defaults = lab
+            .mgr
+            .get_new_timer_defaults(Some(program_id))
+            .await
+            .expect("defaults");
+        assert_eq!(defaults.base.name.as_deref(), Some("Edited Title"));
+        assert_eq!(defaults.base.overview.as_deref(), Some("Edited overview."));
+        assert_eq!(defaults.base.end_date, end);
+        assert_eq!(
+            defaults.base.start_date,
+            parse_dt(&program.start_date).expect("start"),
+            "the start is the airing's"
+        );
+        assert_eq!(
+            defaults.parent_thumb_item_id,
+            Some(series.simple().to_string()),
+            "FillImages looks the edited name up"
+        );
+
+        // `if (program.EndDate.HasValue)`: an item with no end keeps the
+        // standing default, not the guide row's; a cleared overview stays
+        // cleared (`info.Overview = program.Overview`).
+        row.end_date = None;
+        row.overview = None;
+        lab.persistence
+            .save_items(&[row])
+            .await
+            .expect("editor write");
+        let endless = lab
+            .mgr
+            .get_new_timer_defaults(Some(program_id))
+            .await
+            .expect("defaults");
+        let standing = lab
+            .mgr
+            .get_new_timer_defaults(None)
+            .await
+            .expect("defaults");
+        assert_eq!(endless.base.end_date, standing.base.end_date);
+        assert_eq!(endless.base.overview, None);
+
+        lab.persistence
+            .delete_items(&[program_id])
+            .await
+            .expect("delete");
+        let unstored = lab
+            .mgr
+            .get_new_timer_defaults(Some(program_id))
+            .await
+            .expect("defaults");
+        assert_eq!(unstored.base.name.as_deref(), Some("Now Playing"));
+        assert_eq!(
+            Some(unstored.base.end_date),
+            program.end_date.as_deref().and_then(parse_dt)
+        );
     }
 
     #[tokio::test]
@@ -11453,7 +13614,7 @@ mod tests {
             let path = dir.path().join(format!("{id}.ts"));
             mgr.active_recordings_lock().insert(
                 id.to_owned(),
-                crate::dvr::ActiveRecording::new(id.to_owned(), Uuid::new_v4(), path),
+                crate::dvr::ActiveRecording::new(id.to_owned(), path),
             );
         }
         mgr.cancel_recording("stopping");
@@ -11461,8 +13622,30 @@ mod tests {
         let expected = dir.path().join("recording.ts").display().to_string();
         assert_eq!(
             mgr.active_recording_paths().await.expect("paths"),
-            vec![expected]
+            vec![expected.clone()]
         );
+        // `Video.IsActiveRecording`, the one check every caller makes.
+        for (path, recording) in [
+            (expected, true),
+            (dir.path().join("stopping.ts").display().to_string(), false),
+            (dir.path().join("finished.ts").display().to_string(), false),
+            (dir.path().join("elsewhere.ts").display().to_string(), false),
+            (String::new(), false),
+        ] {
+            assert_eq!(
+                mgr.is_active_recording(&path).await.expect("lookup"),
+                recording,
+                "{path:?}"
+            );
+        }
+        // A failed lookup is the caller's to handle; a blank path is never
+        // looked up, as upstream returns null for it.
+        mgr.db.pool().close().await;
+        let recording = dir.path().join("recording.ts").display().to_string();
+        assert!(mgr.is_active_recording(&recording).await.is_err());
+        for blank in ["", "  "] {
+            assert!(!mgr.is_active_recording(blank).await.expect("no lookup"));
+        }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancelling_a_timer_mid_capture_releases_it_on_a_real_runtime() {
@@ -11521,20 +13704,10 @@ mod tests {
         // finishes the async database writes. Wait for that second phase too:
         // seeing no active path does not yet mean the recording row has settled.
         let settled = wait_for(|| async {
-            mgr.get_recordings_matching(
-                &ferrofin_model::live_tv::RecordingQuery {
-                    is_in_progress: Some(true),
-                    ..ferrofin_model::live_tv::RecordingQuery::default()
-                },
-                None,
-                &DtoOptions::default(),
-                None,
-            )
-            .await
-            .expect("recordings")
-            .items
-            .is_empty()
-            .then_some(())
+            recording_rows(&mgr, Some(true))
+                .await
+                .is_empty()
+                .then_some(())
         })
         .await;
         assert!(
@@ -11640,186 +13813,9 @@ mod tests {
             status(&timers, &timer_ids[1]),
             Some(RecordingStatus::InProgress)
         );
-        let recordings = mgr
-            .get_recordings_matching(
-                &ferrofin_model::live_tv::RecordingQuery::default(),
-                None,
-                &DtoOptions::default(),
-                None,
-            )
-            .await
-            .expect("recordings");
-        assert_eq!(recordings.items.len(), 1, "{:?}", recordings.items);
+        let recordings = recording_rows(&mgr, None).await;
+        assert_eq!(recordings.len(), 1, "{recordings:?}");
         let _ = tokio::fs::remove_file(path).await;
-    }
-
-    /// Keeps the recordings whose file is not under `/hidden`, and records the
-    /// path of each entity it is asked about.
-    #[derive(Default)]
-    struct HidesFolder(std::sync::Mutex<Vec<String>>);
-
-    #[async_trait::async_trait]
-    impl ferrofin_traits::stubs::RecordingVisibility for HidesFolder {
-        async fn is_visible(&self, recording: &BaseItemEntity) -> Result<bool, ServiceError> {
-            let path = recording.path.clone().unwrap_or_default();
-            let visible = !path.starts_with("/hidden/");
-            self.0.lock().expect("lock").push(path);
-            Ok(visible)
-        }
-    }
-
-    /// The listing filter runs over every row the query selects, each as the
-    /// entity the recording's own read resolves, before paging, so
-    /// `TotalRecordCount` counts only what it keeps.
-    #[tokio::test]
-    async fn recordings_are_filtered_before_paging() {
-        let mgr = manager_with(FakeFetcher(HashMap::new())).await;
-        let start = Utc::now();
-        let mut ids = HashMap::new();
-        for (minutes, path) in [
-            (5, "/hidden/e.ts"),
-            (4, "/open/d.ts"),
-            (3, "/hidden/c.ts"),
-            (2, "/open/b.ts"),
-            (1, "/hidden/a.ts"),
-        ] {
-            let id = Uuid::new_v4();
-            let timer = crate::dvr::TimerRecordingInfo {
-                id: format!("timer-{minutes}"),
-                name: path.to_owned(),
-                ..crate::dvr::TimerRecordingInfo::default()
-            };
-            crate::dvr_repository::insert_recording(
-                &mgr.db,
-                id,
-                &timer,
-                std::path::Path::new(path),
-                start + chrono::Duration::minutes(minutes),
-            )
-            .await
-            .expect("insert");
-            ids.insert(path, id);
-            assert_eq!(
-                mgr.get_recording_item(id)
-                    .await
-                    .expect("item")
-                    .expect("row")
-                    .path
-                    .as_deref(),
-                Some(path)
-            );
-        }
-        let filter = HidesFolder::default();
-        let page = mgr
-            .get_recordings_matching(
-                &ferrofin_model::live_tv::RecordingQuery {
-                    start_index: Some(1),
-                    limit: Some(1),
-                    ..ferrofin_model::live_tv::RecordingQuery::default()
-                },
-                None,
-                &DtoOptions::default(),
-                Some(&filter),
-            )
-            .await
-            .expect("recordings");
-        assert_eq!(page.total_record_count, 2, "the filtered total");
-        assert_eq!(page.start_index, 1);
-        let listed: Vec<Uuid> = page.items.iter().map(|dto| dto.id).collect();
-        assert_eq!(listed, vec![ids["/open/b.ts"]]);
-        assert_eq!(
-            *filter.0.lock().expect("lock"),
-            [
-                "/hidden/e.ts",
-                "/open/d.ts",
-                "/hidden/c.ts",
-                "/open/b.ts",
-                "/hidden/a.ts"
-            ],
-            "every row, once, newest first"
-        );
-
-        let everything = mgr
-            .get_recordings_matching(
-                &ferrofin_model::live_tv::RecordingQuery::default(),
-                None,
-                &DtoOptions::default(),
-                None,
-            )
-            .await
-            .expect("recordings");
-        assert_eq!(everything.total_record_count, 5, "no filter, every row");
-    }
-
-    /// Every row's file is checked before paging, so a recording whose file
-    /// has gone leaves `TotalRecordCount` and moves the pages after it, on
-    /// whichever page it would have been. One whose folder has gone too (an
-    /// unmounted share) and a capture still being written stay.
-    #[tokio::test]
-    async fn recordings_whose_file_has_gone_leave_every_page_and_the_count() {
-        let mgr = manager_with(FakeFetcher(HashMap::new())).await;
-        let dir = tempfile::tempdir().expect("temp dir");
-        let unmounted = dir.path().join("unmounted");
-        let done = Some(RecordingStatus::Completed);
-        let start = Utc::now();
-        let mut listed = Vec::new();
-        for n in 0..64_i64 {
-            let (folder, written, status) = match n % 4 {
-                0 => (dir.path(), true, done),
-                1 => (dir.path(), false, done),
-                2 => (unmounted.as_path(), false, done),
-                _ => (dir.path(), false, None),
-            };
-            let path = folder.join(format!("{n}.ts"));
-            if written {
-                std::fs::write(&path, b"recorded").expect("file");
-            }
-            let id = Uuid::new_v4();
-            let timer = crate::dvr::TimerRecordingInfo {
-                id: format!("timer-{n}"),
-                name: format!("recording {n}"),
-                ..crate::dvr::TimerRecordingInfo::default()
-            };
-            crate::dvr_repository::insert_recording(
-                &mgr.db,
-                id,
-                &timer,
-                &path,
-                start + chrono::Duration::minutes(n),
-            )
-            .await
-            .expect("insert");
-            if let Some(status) = status {
-                crate::dvr_repository::finish_recording(&mgr.db, id, status, path.to_str())
-                    .await
-                    .expect("finish");
-            }
-            if n % 4 != 1 {
-                listed.push(id);
-            }
-        }
-        listed.reverse(); // newest first
-
-        let list = async |start_index: Option<i32>, limit: Option<i32>| {
-            let page = mgr
-                .get_recordings_matching(
-                    &ferrofin_model::live_tv::RecordingQuery {
-                        start_index,
-                        limit,
-                        ..ferrofin_model::live_tv::RecordingQuery::default()
-                    },
-                    None,
-                    &DtoOptions::default(),
-                    None,
-                )
-                .await
-                .expect("recordings");
-            let ids: Vec<Uuid> = page.items.iter().map(|dto| dto.id).collect();
-            (page.total_record_count, ids)
-        };
-        assert_eq!(list(None, None).await, (48, listed.clone()));
-        assert_eq!(list(Some(5), Some(7)).await, (48, listed[5..12].to_vec()));
-        assert_eq!(list(Some(45), Some(10)).await, (48, listed[45..].to_vec()));
     }
 
     #[tokio::test]
@@ -11862,11 +13858,7 @@ mod tests {
         );
         // …and no ghost recording is left behind for it.
         assert!(
-            mgr.get_recordings()
-                .await
-                .expect("recordings")
-                .items
-                .is_empty(),
+            recording_rows(&mgr, None).await.is_empty(),
             "a failed attempt leaves no fileless recording"
         );
         mgr.cancel_timer(&timer_id).await.expect("cancel");
@@ -11960,9 +13952,16 @@ mod tests {
         .await
         .expect("a capture is in progress");
         let nfo = std::path::Path::new(&path).with_extension("nfo");
-        let body = wait_for(|| async { tokio::fs::read_to_string(&nfo).await.ok() })
-            .await
-            .expect("the recording's NFO");
+        // The recorder creates the NFO before writing it, as upstream's
+        // `FileMode.CreateNew` does, so wait for the whole document.
+        let body = wait_for(|| async {
+            tokio::fs::read_to_string(&nfo)
+                .await
+                .ok()
+                .filter(|body| body.ends_with("</movie>"))
+        })
+        .await
+        .expect("the recording's complete NFO");
         let after = chrono::Utc::now() + chrono::Duration::seconds(2);
         mgr.cancel_timer(&timer_id).await.expect("cancel");
 
@@ -12037,39 +14036,19 @@ mod tests {
             .await
             .expect("create");
 
-        // The capture registers itself before the first byte is written.
-        let recording = wait_for(|| async {
-            let recordings = mgr
-                .get_recordings_matching(
-                    &ferrofin_model::live_tv::RecordingQuery {
-                        is_in_progress: Some(true),
-                        ..ferrofin_model::live_tv::RecordingQuery::default()
-                    },
-                    None,
-                    &DtoOptions::default(),
-                    None,
-                )
+        // The capture registers itself before the first byte is written, and
+        // is an active recording once its timer says `InProgress`. It is keyed
+        // by the TIMER's id, which is what `/LiveTv/LiveRecordings/{id}/stream`
+        // takes.
+        let active_path = wait_for(|| async {
+            let path = mgr.get_active_recording_path(&timer_id).await.ok()??;
+            mgr.is_active_recording(&path)
                 .await
-                .expect("recordings");
-            recordings.items.into_iter().next()
+                .expect("lookup")
+                .then_some(path)
         })
         .await
         .expect("the timer must have started a recording");
-
-        assert_eq!(recording.name.as_deref(), Some("Now Playing"));
-        assert_eq!(recording.status.as_deref(), Some("InProgress"));
-        assert_eq!(recording.timer_id.as_deref(), Some(timer_id.as_str()));
-        assert!(
-            recording.completion_percentage.is_some_and(|p| p >= 0.0),
-            "an in-progress recording reports how far through it is"
-        );
-        // The capture is keyed by the TIMER's id, which is what
-        // `/LiveTv/LiveRecordings/{id}/stream` takes.
-        let active_path = mgr
-            .get_active_recording_path(&timer_id)
-            .await
-            .expect("path")
-            .expect("a capture is in progress");
         assert!(
             std::path::Path::new(&active_path)
                 .extension()
@@ -12081,9 +14060,36 @@ mod tests {
             "the recording must land under the data directory: {active_path}"
         );
 
+        // `AddInfoToRecordingDto`: the library item of that file carries the
+        // capture's timer, status and progress, and its channel.
+        let mut recording = BaseItemDto::default();
+        mgr.add_info_to_recording_dto(&active_path, &mut recording)
+            .await
+            .expect("recording info");
+        assert_eq!(recording.status.as_deref(), Some("InProgress"));
+        assert_eq!(recording.timer_id.as_deref(), Some(timer_id.as_str()));
+        assert!(recording.start_date.is_some() && recording.end_date.is_some());
+        assert!(
+            recording.completion_percentage.is_some_and(|p| p >= 0.0),
+            "an in-progress recording reports how far through it is"
+        );
+        assert!(recording.channel_name.is_some(), "{recording:?}");
+        // Any other file is left as it is.
+        let mut other = BaseItemDto::default();
+        mgr.add_info_to_recording_dto("/elsewhere/other.ts", &mut other)
+            .await
+            .expect("recording info");
+        assert_eq!(other.status, None);
+        assert_eq!(
+            mgr.get_recording_media_sources("/elsewhere/other.ts")
+                .await
+                .expect("sources"),
+            []
+        );
+
         // PlaybackInfo on the recording reaches it through the EncoderPath.
         let sources = mgr
-            .get_recording_media_sources(recording.id)
+            .get_recording_media_sources(&active_path)
             .await
             .expect("sources");
         assert_eq!(sources.len(), 1);
@@ -12095,8 +14101,12 @@ mod tests {
         assert!(sources[0].is_infinite_stream);
         assert!(!sources[0].supports_direct_play);
 
-        // Deleting the timer stops the capture and, with it, the tuner.
-        mgr.cancel_timer(&timer_id).await.expect("cancel");
+        // Deleting the recording stops the capture writing it and, with it,
+        // the tuner, and takes the file.
+        mgr.delete_recording_file(&active_path)
+            .await
+            .expect("delete the file");
+        assert!(!std::path::Path::new(&active_path).exists());
         let stopped = wait_for(|| async {
             mgr.get_active_recording_path(&timer_id)
                 .await
@@ -12105,20 +14115,18 @@ mod tests {
                 .then_some(())
         })
         .await;
-        assert!(
-            stopped.is_some(),
-            "cancelling the timer must stop the capture"
-        );
-
-        // …and deleting the recording removes both the row and the file.
-        mgr.delete_recording(recording.id).await.expect("delete");
-        assert!(
-            mgr.get_recording(recording.id)
-                .await
-                .expect("get")
-                .is_none(),
-            "the deleted recording must be gone"
-        );
+        assert!(stopped.is_some(), "the delete must stop the capture");
+        assert!(!mgr.is_active_recording(&active_path).await.expect("lookup"));
+        mgr.delete_recording_file(&active_path)
+            .await
+            .expect("a file already gone is no error");
+        // A file outside the recording folders is no recording's.
+        let elsewhere = dir.path().join("elsewhere.ts");
+        std::fs::write(&elsewhere, b"not recorded").expect("file");
+        mgr.delete_recording_file(&elsewhere.to_string_lossy())
+            .await
+            .expect("delete");
+        assert!(elsewhere.exists());
     }
 
     /// The timer a client creates from `Timers/Defaults` — the same JSON the
@@ -12126,6 +14134,23 @@ mod tests {
     fn timer_from_defaults(defaults: &SeriesTimerInfoDto) -> TimerInfoDto {
         let json = serde_json::to_string(defaults).expect("serialize");
         serde_json::from_str(&json).expect("a SeriesTimerInfoDto body binds as a TimerInfoDto")
+    }
+
+    /// The timers' records of their captures, those in progress or not as
+    /// `in_progress` asks (every one for `None`).
+    async fn recording_rows(
+        mgr: &FerrofinLiveTvManager,
+        in_progress: Option<bool>,
+    ) -> Vec<crate::projection::RecordingRow> {
+        crate::dvr_repository::recording_rows(
+            &mgr.db,
+            &ferrofin_model::live_tv::RecordingQuery {
+                is_in_progress: in_progress,
+                ..ferrofin_model::live_tv::RecordingQuery::default()
+            },
+        )
+        .await
+        .expect("recording rows")
     }
 
     /// Polls `f` until it yields a value, up to a few seconds.
@@ -12172,13 +14197,12 @@ mod tests {
                 limit: Some(100),
                 ..InternalItemsQuery::default()
             };
-            let mut qb = sqlx::QueryBuilder::new(super::PROGRAM_SELECT);
-            super::push_program_filters(&mut qb, &query, now, None);
-            super::push_program_order(&mut qb, &query.order_by);
-            super::push_program_paging(&mut qb, query.limit, 0);
-            let plan = crate::guide_repository::test_support::plan(&mgr.db, qb)
-                .await
-                .expect("plan");
+            let plan = crate::guide_repository::test_support::plan(
+                &mgr.db,
+                super::program_rows_query(&query, now, None),
+            )
+            .await
+            .expect("plan");
             plans.push((n, plan));
         }
         assert!(
@@ -12429,16 +14453,20 @@ mod tests {
         assert_eq!(all.start_index, 0);
     }
 
+    /// The sort reads the stored programme items, as upstream's does, so the
+    /// guide is refreshed with an item store.
     #[tokio::test]
     async fn program_query_sorts_filters_by_genre_and_by_name() {
-        let mgr = manager_with_relative_guide().await;
+        let lab = item_lab(M3U, Some(relative_guide())).await;
+        lab.mgr.refresh_guide().await.expect("refresh");
+        let mgr = &lab.mgr;
 
         let descending = InternalItemsQuery {
             order_by: vec![(ItemSortBy::StartDate, SortOrder::Descending)],
             ..InternalItemsQuery::default()
         };
         assert_eq!(
-            titles(&mgr, &descending).await,
+            titles(mgr, &descending).await,
             ["Later", "Two Now", "Now Playing", "Aired"]
         );
 
@@ -12447,7 +14475,7 @@ mod tests {
             ..InternalItemsQuery::default()
         };
         assert_eq!(
-            titles(&mgr, &by_title).await,
+            titles(mgr, &by_title).await,
             ["Aired", "Later", "Now Playing", "Two Now"]
         );
 
@@ -12456,14 +14484,14 @@ mod tests {
             genres: vec!["news".to_owned()],
             ..InternalItemsQuery::default()
         };
-        assert_eq!(titles(&mgr, &news).await, ["Aired", "Two Now"]);
+        assert_eq!(titles(mgr, &news).await, ["Aired", "Two Now"]);
 
         // The exact-name scope `librarySeriesId` sets.
         let named = InternalItemsQuery {
             name: Some("two now".to_owned()),
             ..InternalItemsQuery::default()
         };
-        assert_eq!(titles(&mgr, &named).await, ["Two Now"]);
+        assert_eq!(titles(mgr, &named).await, ["Two Now"]);
     }
 
     /// Name and genre filters compare clean values on both sides, as upstream
@@ -12979,6 +15007,99 @@ mod tests {
         );
     }
 
+    /// A timer whose stored programme id no longer names a row (the id an
+    /// older fold of the listing id derived, gl-266) is found by its listing id
+    /// and takes the row's id, so the guide links it again. Upstream stores
+    /// only the listing id and derives the item id on read, so it never goes
+    /// stale there.
+    #[tokio::test]
+    async fn a_guide_refresh_relinks_a_timer_by_its_listing_id() {
+        let mgr = manager_with_series_guide().await;
+        let airing = refresh_test_airing(&mgr).await;
+        let future = Utc::now() + chrono::Duration::hours(3);
+        let (id, mut dto) = refresh_test_timer(
+            &airing,
+            "re-keyed",
+            RecordingStatus::New,
+            Some(Uuid::new_v4().simple().to_string()),
+            future,
+        );
+        dto.base.external_program_id.clone_from(&airing.external_id);
+        mgr.persist_timer(&dto).await.expect("seed timer");
+
+        mgr.refresh_guide().await.expect("refresh");
+
+        let row_id = Uuid::parse_str(&airing.id).expect("guid");
+        assert_eq!(
+            timers_by_id(&mgr).await[&id].base.program_id,
+            Some(row_id.simple().to_string())
+        );
+        let programs = mgr
+            .get_programs(&InternalItemsQuery::default(), &DtoOptions::default())
+            .await
+            .expect("programs")
+            .items;
+        let programme = programs.iter().find(|p| p.id == row_id).expect("airing");
+        assert_eq!(programme.timer_id.as_deref(), Some(id.as_str()));
+    }
+
+    /// A timer's `ProgramId` is derived from its listing id on each read
+    /// (`GetTimerInfoDto`), before any guide refresh relinks the stored one.
+    #[tokio::test]
+    async fn a_timer_serves_the_programme_id_its_listing_id_derives() {
+        let mgr = manager_with_series_guide().await;
+        let airing = refresh_test_airing(&mgr).await;
+        let future = Utc::now() + chrono::Duration::hours(3);
+        let (id, mut dto) = refresh_test_timer(
+            &airing,
+            "re-keyed",
+            RecordingStatus::New,
+            Some(Uuid::new_v4().simple().to_string()),
+            future,
+        );
+        dto.base.external_program_id.clone_from(&airing.external_id);
+        mgr.persist_timer(&dto).await.expect("seed timer");
+
+        let served = mgr
+            .get_timers_matching(&ferrofin_model::live_tv::TimerQuery::default())
+            .await
+            .expect("timers")
+            .into_iter()
+            .find(|t| t.base.id.as_deref() == Some(id.as_str()))
+            .expect("listed");
+        let row_id = Uuid::parse_str(&airing.id).expect("guid");
+        assert_eq!(served.base.program_id, Some(row_id.simple().to_string()));
+        assert!(served.program_info.is_some(), "the guide row is found");
+    }
+
+    /// A series timer's `ProgramId` is derived from its listing id on each
+    /// read (`GetSeriesTimerInfoDto`), so one stored under an older
+    /// derivation's id (gl-266) is served with the current one.
+    #[tokio::test]
+    async fn a_series_timer_serves_the_programme_id_its_listing_id_derives() {
+        let mgr = manager_with_series_guide().await;
+        let airing = refresh_test_airing(&mgr).await;
+        let id = mgr
+            .create_series_timer(defaults_for(&mgr, &airing).await)
+            .await
+            .expect("series timer");
+        let mut stored = mgr
+            .stored_series_timer(&id)
+            .await
+            .expect("read")
+            .expect("row");
+        stored.dto.base.program_id = Some(Uuid::new_v4().simple().to_string());
+        mgr.persist_series_timer(&stored).await.expect("store");
+
+        let served = all_series_timers(&mgr)
+            .await
+            .into_iter()
+            .find(|t| t.base.id.as_deref() == Some(id.as_str()))
+            .expect("listed");
+        let row_id = Uuid::parse_str(&airing.id).expect("guid");
+        assert_eq!(served.base.program_id, Some(row_id.simple().to_string()));
+    }
+
     /// `RefreshTimers` calls `_timerManager.Update` for every live timer, not
     /// only one the guide changed, so a timer whose arm was lost is armed again
     /// by the next guide refresh even when its programme is as it was.
@@ -13062,11 +15183,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         mgr.active_recordings_lock().insert(
             recording.clone(),
-            crate::dvr::ActiveRecording::new(
-                recording.clone(),
-                Uuid::new_v4(),
-                dir.path().join("recording.ts"),
-            ),
+            crate::dvr::ActiveRecording::new(recording.clone(), dir.path().join("recording.ts")),
         );
 
         mgr.refresh_guide().await.expect("refresh");
@@ -13650,50 +15767,8 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    /// `AlphanumericComparator.CompareValues`, against the C# as the oracle.
-    ///
-    /// The digit-run arms are v10.11.8's (`Jellyfin.Extensions/AlphanumericComparator.cs`),
-    /// including the trailing `len1 - len2` tie-break master dropped when it
-    /// moved to `CompareOptions.NumericOrdering`; the text arm is the
-    /// `StringComparison.InvariantCulture` BOTH trees ask for.
-    #[test]
-    fn alphanumeric_compare_matches_the_upstream_comparator() {
-        // Numbers sort as numbers, not as text.
-        assert_eq!(
-            alphanumeric_compare("Show 2", "Show 10"),
-            std::cmp::Ordering::Less
-        );
-        // Leading zeros do not change the NUMBER, but upstream's final
-        // `return len1 - len2` still breaks the tie on the raw lengths.
-        assert_eq!(
-            alphanumeric_compare("Show 007", "Show 7"),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            alphanumeric_compare("Show", "Show 1"),
-            std::cmp::Ordering::Less
-        );
-        assert_eq!(alphanumeric_compare("", "a"), std::cmp::Ordering::Less);
-        // `StringComparison.InvariantCulture` is CLDR root collation, not
-        // code-point order: the primary level orders by letter, so a lowercase
-        // 'a' sorts before an uppercase 'B' even though 'B'(0x42) < 'a'(0x61).
-        assert_eq!(
-            alphanumeric_compare("apple parity", "Banana parity"),
-            std::cmp::Ordering::Less
-        );
-        assert_eq!(alphanumeric_compare("a", "B"), std::cmp::Ordering::Less);
-        // …and the tertiary level puts lowercase before uppercase within a
-        // letter, which code-point order has backwards.
-        assert_eq!(alphanumeric_compare("a", "A"), std::cmp::Ordering::Less);
-        // A multi-byte run is segmented on char boundaries, not byte ones.
-        assert_eq!(
-            alphanumeric_compare("Café 2", "Café 10"),
-            std::cmp::Ordering::Less
-        );
-    }
-
-    /// `GetDayPattern`, `AlphanumericComparator` and `GetSeriesTimers`' ordering,
-    /// against the C# as the oracle — including upstream's inverted priority arm.
+    /// `GetDayPattern` and `GetSeriesTimers`' ordering, against the C# as the
+    /// oracle — including upstream's inverted priority arm.
     #[test]
     fn day_pattern_and_series_timer_ordering_match_upstream() {
         use ferrofin_model::live_tv::{DayPattern, SeriesTimerQuery};
@@ -13780,6 +15855,55 @@ mod tests {
             names(&v),
             ["B", "C", "A"],
             "…and its descending arm is OrderBy(Priority).ThenByStringDescending(Name)"
+        );
+    }
+
+    /// v12.4's `SortExtensions` compares whole names under invariant-culture
+    /// numeric ordering (gl-510): leading zeros tie, so the stable sort keeps
+    /// their order either way, a later number outranks an earlier difference
+    /// of case, and a null name comes first.
+    #[test]
+    fn series_timer_names_sort_by_invariant_numeric_ordering() {
+        use ferrofin_model::live_tv::SeriesTimerQuery;
+        let timer = |name: &str| SeriesTimerInfoDto {
+            base: ferrofin_model::live_tv::BaseTimerInfoDto {
+                name: Some(name.to_owned()),
+                ..ferrofin_model::live_tv::BaseTimerInfoDto::default()
+            },
+            ..SeriesTimerInfoDto::default()
+        };
+        let names = |v: &[SeriesTimerInfoDto]| {
+            v.iter()
+                .map(|t| t.base.name.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        let mut v = vec![
+            timer("Show 007"),
+            timer("the Show 2"),
+            timer("Show 7"),
+            timer("The Show 1"),
+        ];
+        sort_series_timers(&mut v, &SeriesTimerQuery::default());
+        assert_eq!(
+            names(&v),
+            ["Show 007", "Show 7", "The Show 1", "the Show 2"]
+        );
+        sort_series_timers(
+            &mut v,
+            &SeriesTimerQuery {
+                sort_by: None,
+                sort_order: SortOrder::Descending,
+            },
+        );
+        assert_eq!(
+            names(&v),
+            ["the Show 2", "The Show 1", "Show 007", "Show 7"]
+        );
+        let mut v = vec![timer(""), SeriesTimerInfoDto::default()];
+        sort_series_timers(&mut v, &SeriesTimerQuery::default());
+        assert_eq!(
+            v[0].base.name, None,
+            "a null name sorts before an empty one"
         );
     }
 
@@ -14017,19 +16141,12 @@ mod tests {
             #EXTINF:-1 tvg-id=\"c\" tvg-chno=\"10001\",Ten One\nhttp://tuner/c\n\
             #EXTINF:-1 tvg-id=\"d\" tvg-chno=\"4.12\",Alpha\nhttp://tuner/d\n\
             #EXTINF:-1 tvg-id=\"e\" tvg-chno=\"4.11\",Zulu\nhttp://tuner/e\n";
-        let mut sources = HashMap::new();
-        sources.insert("http://tuner/playlist.m3u".to_owned(), m3u.to_owned());
-        let mgr = manager_with(FakeFetcher(sources)).await;
-        mgr.save_tuner_host(TunerHostInfo {
-            type_: Some("m3u".to_owned()),
-            url: Some("http://tuner/playlist.m3u".to_owned()),
-            ..TunerHostInfo::default()
-        })
-        .await
-        .expect("tuner");
-        mgr.refresh_guide().await.expect("refresh");
+        // The order is the stored channel items' `SortName` (gl-1681).
+        let lab = item_lab(m3u, None).await;
+        lab.mgr.refresh_guide().await.expect("refresh");
 
-        let names: Vec<String> = mgr
+        let names: Vec<String> = lab
+            .mgr
             .get_channels(&LiveTvChannelQuery::default(), &DtoOptions::default())
             .await
             .expect("channels")
@@ -14298,7 +16415,10 @@ mod tests {
             let mut rows: Vec<_> = xmltv_program_rows(airing, by_epg_channel, &classes).collect();
             write.upsert(&mut rows).await.expect("upsert");
             let changed = total_changes(&mut write.tx).await.expect("changes") - before;
-            write.finish(&[]).await.expect("finish");
+            write
+                .finish(&[], &mut std::collections::HashSet::new())
+                .await
+                .expect("finish");
             changed
         }
 
@@ -14380,14 +16500,11 @@ mod tests {
                 .split(',')
                 .map(|name| {
                     let name = name.trim();
-                    name.strip_prefix(prefix)
-                        .unwrap_or(name)
-                        .trim_matches('"')
-                        .to_owned()
+                    name.trim_prefix(prefix).trim_matches('"').to_owned()
                 })
                 .collect()
         };
-        assert_eq!(assigned.len(), 25, "{assigned:?}");
+        assert_eq!(assigned.len(), 30, "{assigned:?}");
         // Every other assignment copies its own column from the listing; the
         // one left over is `DateCreated`'s COALESCE.
         for name in &assigned {
@@ -14437,33 +16554,14 @@ mod tests {
     }
 
     /// The channel kind filters match upstream's split: `isMovie`/`isSeries`
-    /// hit the aggregated channel columns, `isKids` the aggregated "Kids"
-    /// tag, and `isNews`/`isSports` translate to channel tags the guide never
-    /// writes — `true` matches nothing.
+    /// read the channel item's aggregated columns, `isKids` its aggregated
+    /// "Kids" tag, and `isNews`/`isSports` its "News"/"Sports" tags, which
+    /// the guide never writes: without an editor's tag, `true` matches nothing.
     #[tokio::test]
     async fn channel_kind_filters_follow_the_guide_aggregation() {
-        let mut sources = HashMap::new();
-        sources.insert("http://tuner/playlist.m3u".to_owned(), M3U.to_owned());
-        sources.insert("http://guide/xmltv.xml".to_owned(), dated(CLASSIFIED_XMLTV));
-        let mgr = manager_with(FakeFetcher(sources)).await;
-        mgr.save_tuner_host(TunerHostInfo {
-            type_: Some("m3u".to_owned()),
-            url: Some("http://tuner/playlist.m3u".to_owned()),
-            ..TunerHostInfo::default()
-        })
-        .await
-        .expect("tuner");
-        mgr.save_listing_provider(
-            as_xmltv(ListingsProviderInfo {
-                path: Some("http://guide/xmltv.xml".to_owned()),
-                ..ListingsProviderInfo::default()
-            }),
-            false,
-            false,
-        )
-        .await
-        .expect("provider");
-        mgr.refresh_guide().await.expect("refresh");
+        let lab = item_lab(M3U, Some(dated(CLASSIFIED_XMLTV))).await;
+        lab.mgr.refresh_guide().await.expect("refresh");
+        let mgr = lab.mgr.clone();
 
         // Every classified programme airs on Channel One; Channel Two is bare.
         let names = |result: ferrofin_model::querying::QueryResult<BaseItemDto>| {
@@ -14521,8 +16619,8 @@ mod tests {
             ),
             ["Channel One"]
         );
-        // News/Sports are channel *tags* upstream never writes: true matches
-        // nothing, false everything — even though Channel One airs news.
+        // News/Sports are channel tags the guide never writes: true matches
+        // nothing, false everything, even though Channel One airs news.
         let found = names(
             with(LiveTvChannelQuery {
                 is_news: Some(true),
@@ -14625,21 +16723,17 @@ mod tests {
         );
     }
 
-    /// `LiveTvManager.GetPrograms`' `SeriesTimerId`: the series timer whose
-    /// internal id matches (ignoring case) scopes the guide to its `SeriesId`,
-    /// the listings series id its programme carried. An unknown timer, or one
-    /// with no series id, answers nothing ("Better to return nothing than
-    /// every program in the database"), and a blank value scopes nothing.
-    #[tokio::test]
-    async fn series_timer_id_scopes_the_guide_to_the_timers_series() {
+    /// Two channels' guide where "Recurring" and "Something Else" carry
+    /// episode numbers, so their listings have a series id, and "Movie Night"
+    /// carries none. "Recurring" airs twice on the first channel and once on
+    /// the second.
+    fn episode_guide() -> String {
         use std::fmt::Write as _;
         let now = Utc::now();
         let mut xml = String::from(
             "<tv><channel id=\"one.tv\"><display-name>Channel One</display-name></channel>\
              <channel id=\"two.tv\"><display-name>Channel Two</display-name></channel>",
         );
-        // "Recurring" carries episode numbers, so its listings have a series
-        // id; "Movie Night" carries none.
         for (channel, from, to, title, episode) in [
             ("one.tv", 60, 120, "Recurring", Some("0.0.")),
             ("one.tv", 1500, 1560, "Recurring", Some("0.1.")),
@@ -14659,7 +16753,17 @@ mod tests {
             );
         }
         xml.push_str("</tv>");
-        let mgr = manager_with_guide(xml).await;
+        xml
+    }
+
+    /// `LiveTvManager.GetPrograms`' `SeriesTimerId`: the series timer whose
+    /// internal id matches (ignoring case) scopes the guide to its `SeriesId`,
+    /// the listings series id its programme carried. An unknown timer, or one
+    /// with no series id, answers nothing ("Better to return nothing than
+    /// every program in the database"), and a blank value scopes nothing.
+    #[tokio::test]
+    async fn series_timer_id_scopes_the_guide_to_the_timers_series() {
+        let mgr = manager_with_guide(episode_guide()).await;
         let titles = |query: InternalItemsQuery| {
             let mgr = &mgr;
             async move {
@@ -14714,80 +16818,502 @@ mod tests {
         }
     }
 
-    /// `AddRecordingInfo`: a timer whose `ProgramId` matches the programme's
-    /// `ExternalId` links `TimerId`/`Status`/`SeriesTimerId`; a cancelled
-    /// timer stays invisible.
+    /// `AddRecordingInfo` links a programme to the timer that records it, made
+    /// the way a client makes one: the `Timers/Defaults` body posted back,
+    /// whose `ProgramId` is the programme's internal id (gl-1352), or a body
+    /// naming it by another spelling of that id. A series
+    /// timer's airings carry its `SeriesTimerId`; a cancelled timer keeps that
+    /// link but drops `TimerId`/`Status` (upstream's `!= Cancelled && != Error`
+    /// gate).
     #[tokio::test]
     async fn program_dtos_link_their_recording_timer() {
-        use ferrofin_model::live_tv::{BaseTimerInfoDto, RecordingStatus, TimerInfoDto};
-        let mgr = manager_with_relative_guide().await;
-
-        // The guide row's ExternalId is `{channelId}_{start:O}`; read it back
-        // from the stored rows rather than re-deriving it here.
-        let rows = mgr
-            .query_program_rows(&InternalItemsQuery::default(), chrono::Utc::now())
-            .await
-            .expect("rows");
-        let target = rows
-            .iter()
-            .find(|r| r.title == "Now Playing")
-            .expect("now playing row");
-        let external_id = target.external_id.clone().expect("external id");
-
+        let mgr = manager_with_series_guide().await;
+        let manual = airings_of(&mgr, "Something Else").await.remove(0);
+        let manual_id = Uuid::parse_str(&manual.id).expect("guid");
+        let defaults = defaults_for(&mgr, &manual).await;
+        assert_eq!(
+            defaults.base.program_id,
+            Some(manual_id.simple().to_string()),
+            "the body names the programme by its internal id"
+        );
         let timer_id = mgr
-            .create_timer(TimerInfoDto {
-                status: RecordingStatus::New,
-                series_timer_id: Some("st-9".to_owned()),
-                base: BaseTimerInfoDto {
-                    channel_id: Uuid::parse_str(&target.channel_id).expect("guid"),
-                    program_id: Some(external_id.clone()),
-                    // Far enough out that the scheduler leaves it alone: this
-                    // test is about the programme→timer link, not the capture.
-                    start_date: chrono::Utc::now() + chrono::Duration::hours(6),
-                    end_date: chrono::Utc::now() + chrono::Duration::hours(7),
-                    ..BaseTimerInfoDto::default()
-                },
-                ..TimerInfoDto::default()
-            })
+            .create_timer(timer_from_defaults(&defaults))
             .await
             .expect("timer");
 
+        // The fan-out schedules every future airing on this channel, and the
+        // sweep cancels the repeats of the first.
+        let (series, other_channel): (Vec<_>, Vec<_>) = airings_of(&mgr, "Recurring")
+            .await
+            .into_iter()
+            .filter(|r| parse_dt(&r.start_date).is_some_and(|s| s > Utc::now()))
+            .partition(|r| r.channel_id == manual.channel_id);
+        let st_id = mgr
+            .create_series_timer(defaults_for(&mgr, &series[0]).await)
+            .await
+            .expect("series timer");
+        let child_id = mgr
+            .get_timers()
+            .await
+            .expect("timers")
+            .into_iter()
+            .find(|t| t.status == RecordingStatus::New && t.series_timer_id.is_some())
+            .and_then(|t| t.base.id)
+            .expect("the first airing's timer");
+
+        // Any id that names the programme resolves to it, as upstream's
+        // `GetTimerInfo` resolves it: a hyphenated, upper-case id links, and a
+        // second body naming the programme by its listing id alone is the
+        // conflict `GetTimerByProgramId` finds.
+        let other = &other_channel[0];
+        let mut hyphenated = defaults_for(&mgr, other).await;
+        hyphenated.base.program_id = Some(
+            Uuid::parse_str(&other.id)
+                .expect("guid")
+                .hyphenated()
+                .to_string()
+                .to_uppercase(),
+        );
+        hyphenated.base.external_program_id = None;
+        let other_timer = mgr
+            .create_timer(timer_from_defaults(&hyphenated))
+            .await
+            .expect("hyphenated body");
+        let mut by_listing = defaults_for(&mgr, other).await;
+        by_listing.base.program_id = None;
+        assert!(
+            matches!(
+                mgr.create_timer(timer_from_defaults(&by_listing)).await,
+                Err(ServiceError::InvalidInput(_))
+            ),
+            "one timer per programme"
+        );
+
+        let links = |programs: &[BaseItemDto], row: &GuideProgramRow| {
+            let id = Uuid::parse_str(&row.id).expect("guid");
+            let p = programs.iter().find(|p| p.id == id).expect("programme");
+            (
+                p.timer_id.clone(),
+                p.status.clone(),
+                p.series_timer_id.clone(),
+            )
+        };
         let programs = mgr
             .get_programs(&InternalItemsQuery::default(), &DtoOptions::default())
             .await
-            .expect("programs");
-        let linked = programs
-            .items
-            .iter()
-            .find(|p| p.name.as_deref() == Some("Now Playing"))
-            .expect("linked");
-        assert_eq!(linked.timer_id.as_deref(), Some(timer_id.as_str()));
-        assert_eq!(linked.status.as_deref(), Some("New"));
-        assert_eq!(linked.series_timer_id.as_deref(), Some("st-9"));
-        let unlinked = programs
-            .items
-            .iter()
-            .find(|p| p.name.as_deref() == Some("Aired"))
-            .expect("unlinked");
-        assert_eq!(unlinked.timer_id, None);
-        assert_eq!(unlinked.status, None);
+            .expect("programs")
+            .items;
+        assert_eq!(
+            links(&programs, &manual),
+            (Some(timer_id.clone()), Some("New".to_owned()), None)
+        );
+        assert_eq!(
+            links(&programs, &series[0]),
+            (Some(child_id), Some("New".to_owned()), Some(st_id.clone()))
+        );
+        assert!(series.len() > 1, "the fixture has repeats");
+        for repeat in &series[1..] {
+            assert_eq!(links(&programs, repeat), (None, None, Some(st_id.clone())));
+        }
+        assert_eq!(
+            links(&programs, other),
+            (Some(other_timer), Some("New".to_owned()), None)
+        );
 
-        // A cancelled timer keeps its SeriesTimerId link but drops
-        // TimerId/Status (upstream's `!= Cancelled && != Error` gate).
-        // Through the real cancel path: `UpdateTimerAsync` only ever takes the
-        // four padding fields, so a client cannot set `Status` this way.
+        // A manual timer outside any series timer is deleted on cancel, so its
+        // programme links nothing.
         mgr.cancel_timer(&timer_id).await.expect("cancel");
         let programs = mgr
             .get_programs(&InternalItemsQuery::default(), &DtoOptions::default())
             .await
-            .expect("programs");
-        let after = programs
-            .items
+            .expect("programs")
+            .items;
+        assert_eq!(links(&programs, &manual), (None, None, None));
+    }
+
+    /// gl-1680: `AddRecordingInfo`'s fallback. A programme whose own timer
+    /// gives no `SeriesTimerId`, or that has no timer, takes the first series
+    /// timer by name whose `SeriesId` is its `ExternalSeriesId`: the airing on
+    /// the other channel, which the fan-out does not schedule, shows the
+    /// series timer through `/LiveTv/Programs` and through the `/Items` seam.
+    /// Another series, or a programme with no series id, gets none.
+    #[tokio::test]
+    async fn guide_airings_of_a_recorded_series_carry_its_series_timer() {
+        let mgr = manager_with_guide(episode_guide()).await;
+        let recurring = airings_of(&mgr, "Recurring").await;
+        let other = recurring
             .iter()
-            .find(|p| p.name.as_deref() == Some("Now Playing"))
-            .expect("after");
-        assert_eq!(after.timer_id, None);
-        assert_eq!(after.status, None);
+            .find(|r| r.channel_id != recurring[0].channel_id)
+            .expect("the airing on the other channel");
+        let other_id = Uuid::parse_str(&other.id).expect("guid");
+        let st_id = mgr
+            .create_series_timer(defaults_for(&mgr, &recurring[0]).await)
+            .await
+            .expect("series timer");
+
+        let links = || {
+            let mgr = &mgr;
+            async move {
+                let programs = mgr
+                    .get_programs(&InternalItemsQuery::default(), &DtoOptions::default())
+                    .await
+                    .expect("programs")
+                    .items;
+                let link = |title: &str, id: Option<Uuid>| {
+                    let p = programs
+                        .iter()
+                        .find(|p| {
+                            p.name.as_deref() == Some(title) && id.is_none_or(|id| p.id == id)
+                        })
+                        .expect("programme");
+                    (
+                        p.timer_id.clone(),
+                        p.status.clone(),
+                        p.series_timer_id.clone(),
+                    )
+                };
+                [
+                    link("Recurring", Some(other_id)),
+                    link("Something Else", None),
+                    link("Movie Night", None),
+                ]
+            }
+        };
+        assert_eq!(
+            links().await,
+            [
+                (None, None, Some(st_id.clone())),
+                (None, None, None),
+                (None, None, None)
+            ]
+        );
+        let mut dtos = vec![BaseItemDto {
+            id: other_id,
+            ..BaseItemDto::default()
+        }];
+        mgr.add_info_to_program_dto(&mut dtos, &DtoOptions::default(), None)
+            .await
+            .expect("the /Items seam");
+        assert_eq!(dtos[0].series_timer_id.as_deref(), Some(st_id.as_str()));
+
+        // Stored second, first by name.
+        let mut named = defaults_for(&mgr, &recurring[0]).await;
+        named.base.name = Some("A Recurring".to_owned());
+        let first_by_name = mgr.create_series_timer(named).await.expect("second");
+        assert_eq!(links().await[0], (None, None, Some(first_by_name.clone())));
+
+        // A timer's own series timer wins over the first by name.
+        let first_id = Uuid::parse_str(&recurring[0].id)
+            .expect("guid")
+            .simple()
+            .to_string();
+        for mut timer in mgr.get_timers().await.expect("timers") {
+            if timer
+                .base
+                .program_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&first_id))
+            {
+                timer.series_timer_id = Some(st_id.clone());
+                mgr.persist_timer(&timer).await.expect("store");
+            }
+        }
+        let programs = mgr
+            .get_programs(&InternalItemsQuery::default(), &DtoOptions::default())
+            .await
+            .expect("programs")
+            .items;
+        let first = programs
+            .iter()
+            .find(|p| p.id.simple().to_string() == first_id)
+            .expect("the first airing");
+        assert_eq!(first.series_timer_id.as_deref(), Some(st_id.as_str()));
+
+        // A manual timer carries no series timer, so the fallback still runs.
+        let timer_id = mgr
+            .create_timer(timer_from_defaults(&defaults_for(&mgr, other).await))
+            .await
+            .expect("manual timer");
+        assert_eq!(
+            links().await[0],
+            (Some(timer_id), Some("New".to_owned()), Some(first_by_name))
+        );
+    }
+
+    /// gl-1745: `get_timers_matching` builds each timer as `GetTimerInfoDto`
+    /// does, from the guide and the channel as they are now. A live timer's
+    /// programme carries the timer's id and status, a cancelled one's only its
+    /// series timer. A timer whose programme left the guide has no
+    /// `ProgramInfo`, one whose channel is gone no `ChannelName`, and an empty
+    /// series timer id is none. The run time is the window's, and the stored
+    /// row keeps none of what the read added.
+    #[tokio::test]
+    async fn timers_are_built_from_the_guide_and_the_channel_on_read() {
+        let mgr = manager_with_series_guide().await;
+        let future = airings_of(&mgr, "Recurring")
+            .await
+            .into_iter()
+            .find(|r| parse_dt(&r.start_date).is_some_and(|s| s > Utc::now()))
+            .expect("a future airing");
+        let st_id = mgr
+            .create_series_timer(defaults_for(&mgr, &future).await)
+            .await
+            .expect("series timer");
+        let ids: Vec<String> = mgr
+            .get_timers()
+            .await
+            .expect("timers")
+            .into_iter()
+            .filter_map(|t| t.base.id)
+            .collect();
+        let [live, cancelled, orphan, ..] = ids.as_slice() else {
+            panic!("the fan-out schedules three airings: {ids:?}");
+        };
+        mgr.cancel_timer(cancelled).await.expect("cancel");
+        let mut gone = mgr.get_timer(orphan).await.expect("read").expect("row");
+        gone.base.program_id = Some(Uuid::new_v4().simple().to_string());
+        gone.base.external_program_id = None;
+        gone.base.channel_id = Uuid::new_v4();
+        gone.series_timer_id = Some(String::new());
+        assert!(
+            gone.base.channel_name.is_some(),
+            "the stored name, copied at creation"
+        );
+        mgr.persist_timer(&gone).await.expect("store");
+
+        let listed = mgr
+            .get_timers_matching(&ferrofin_model::live_tv::TimerQuery::default())
+            .await
+            .expect("timers");
+        let find = |id: &str| {
+            listed
+                .iter()
+                .find(|t| t.base.id.as_deref() == Some(id))
+                .expect("listed")
+        };
+        let timer = find(live);
+        let info = timer.program_info.as_deref().expect("the programme");
+        assert_eq!(
+            (info.timer_id.as_deref(), info.status.as_deref()),
+            (Some(live.as_str()), Some("New"))
+        );
+        assert_eq!(info.series_timer_id.as_deref(), Some(st_id.as_str()));
+        let channel = crate::guide_repository::channel_row(&mgr.db, timer.base.channel_id)
+            .await
+            .expect("read")
+            .expect("the channel");
+        assert_eq!(
+            timer.base.channel_name.as_deref(),
+            Some(channel.name.as_str())
+        );
+        assert_eq!(
+            timer.run_time_ticks,
+            Some((timer.base.end_date - timer.base.start_date).num_milliseconds() * 10_000)
+        );
+
+        let info = find(cancelled)
+            .program_info
+            .as_deref()
+            .expect("the programme");
+        assert_eq!(
+            (info.timer_id.as_deref(), info.status.as_deref()),
+            (None, None)
+        );
+        assert_eq!(info.series_timer_id.as_deref(), Some(st_id.as_str()));
+
+        let timer = find(orphan);
+        assert!(timer.program_info.is_none());
+        assert!(timer.base.channel_name.is_none());
+        assert!(timer.series_timer_id.is_none());
+
+        let stored = mgr.get_timer(live).await.expect("read").expect("row");
+        assert!(
+            stored.program_info.is_none(),
+            "the read writes nothing back"
+        );
+    }
+
+    /// gl-853: `fill_images` over the real item repository, branch by branch.
+    /// A library series with only a Thumb gives its Thumb; the Primary and
+    /// the Backdrop then come from the airing of the listings series (the
+    /// series-timer overload looks for a series Primary first and finds
+    /// none), by its series id or, without one, by its name. A DTO with a
+    /// backdrop of its own keeps it. A blank name runs no lookup by name, so
+    /// only a series id finds anything. Once the series has a Primary, the
+    /// series-timer overload takes it, and with it no airing backdrop.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one fixture, every branch
+    async fn fill_images_finds_the_series_and_airing_artwork() {
+        use super::ParentArtwork;
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_model::data::BaseItemKind;
+        use ferrofin_model::entities::ImageType;
+        use ferrofin_traits::options::ItemImageInfo;
+        let xmltv = dated(
+            "<tv><channel id=\"one.tv\"><display-name>Channel One</display-name></channel>\
+             <programme start=\"20260725060000 +0000\" stop=\"20260725070000 +0000\" \
+             channel=\"one.tv\"><title>Show</title>\
+             <episode-num system=\"xmltv_ns\">0.1.</episode-num>\
+             <icon src=\"http://img/show.png\"/>\
+             <image type=\"backdrop\">http://img/back.jpg</image></programme></tv>",
+        );
+        let lab = item_lab(M3U, Some(xmltv)).await;
+        let art = Arc::new(ArtServices::default());
+        lab.mgr.set_images(art.clone(), art.clone());
+        lab.mgr.refresh_guide().await.expect("refresh");
+        let airing = lab
+            .items
+            .get_item_list(&InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::LiveTvProgram],
+                ..InternalItemsQuery::default()
+            })
+            .await
+            .expect("programmes")
+            .remove(0);
+        let airing_id = Uuid::parse_str(&airing.id).expect("guid");
+        let series_id = airing
+            .external_series_id
+            .clone()
+            .expect("an episode's series");
+        let show = Uuid::new_v4();
+        lab.persistence
+            .save_items(&[BaseItemEntity {
+                id: guid_to_db(show),
+                type_: "MediaBrowser.Controller.Entities.TV.Series".to_owned(),
+                name: Some("Show".to_owned()),
+                clean_name: Some("show".to_owned()),
+                sort_name: Some("show".to_owned()),
+                is_folder: true,
+                ..BaseItemEntity::default()
+            }])
+            .await
+            .expect("series");
+        let image = |path: &str, image_type| ItemImageInfo {
+            path: path.to_owned(),
+            image_type,
+            ..ItemImageInfo::default()
+        };
+        let thumb = image("http://img/thumb.png", ImageType::Thumb);
+        lab.persistence
+            .save_item_images(show, std::slice::from_ref(&thumb))
+            .await
+            .expect("thumb");
+
+        let ids = |art: &ParentArtwork| {
+            (
+                art.thumb.as_ref().map(|found| found.0),
+                art.backdrop.as_ref().map(|found| found.0),
+                art.primary.as_ref().map(|found| found.0),
+            )
+        };
+        let lookup = |name, series, series_primary, has_backdrop| {
+            lab.mgr
+                .fill_images(name, series, series_primary, has_backdrop)
+        };
+        let full = lookup(Some("Show"), Some(series_id.as_str()), true, false)
+            .await
+            .expect("art");
+        assert_eq!(ids(&full), (Some(show), Some(airing_id), Some(airing_id)));
+        assert_eq!(
+            full.thumb.as_ref().map(|found| found.1.as_str()),
+            Some("tag:http://img/thumb.png")
+        );
+        assert!(
+            full.primary
+                .as_ref()
+                .is_some_and(|found| found.1.starts_with("tag:http://img/show.png")),
+            "{full:?}"
+        );
+        assert!(
+            full.backdrop
+                .as_ref()
+                .is_some_and(|found| found.1.starts_with("tag:http://img/back.jpg")),
+            "{full:?}"
+        );
+        let by_name = lookup(Some("Show"), None, false, false).await.expect("art");
+        assert_eq!(
+            ids(&by_name),
+            (Some(show), Some(airing_id), Some(airing_id))
+        );
+        let kept = lookup(Some("Show"), Some(series_id.as_str()), false, true)
+            .await
+            .expect("art");
+        assert_eq!(ids(&kept), (Some(show), None, Some(airing_id)));
+        let blank = lookup(Some("  "), Some(series_id.as_str()), true, false)
+            .await
+            .expect("art");
+        assert_eq!(ids(&blank), (None, Some(airing_id), Some(airing_id)));
+        let nothing = lookup(Some(""), None, true, false).await.expect("art");
+        assert_eq!(ids(&nothing), (None, None, None));
+
+        lab.persistence
+            .save_item_images(
+                show,
+                &[thumb, image("http://img/poster.png", ImageType::Primary)],
+            )
+            .await
+            .expect("primary");
+        let series_primary = lookup(Some("Show"), Some(series_id.as_str()), true, false)
+            .await
+            .expect("art");
+        assert_eq!(ids(&series_primary), (Some(show), None, Some(show)));
+        let program_primary = lookup(Some("Show"), Some(series_id.as_str()), false, false)
+            .await
+            .expect("art");
+        assert_eq!(
+            ids(&program_primary),
+            (Some(show), Some(airing_id), Some(airing_id))
+        );
+    }
+
+    /// A series timer is built new, so what nothing was found for is cleared;
+    /// a programme's DTO keeps its own values where nothing was found.
+    #[test]
+    fn parent_artwork_clears_a_series_timer_and_assigns_onto_an_item() {
+        use super::ParentArtwork;
+        let id = Uuid::from_u128(7);
+        let mut timer = SeriesTimerInfoDto {
+            parent_thumb_item_id: Some("stale".to_owned()),
+            parent_primary_image_tag: Some("stale".to_owned()),
+            ..SeriesTimerInfoDto::default()
+        };
+        timer.base.parent_backdrop_image_tags = Some(vec!["stale".to_owned()]);
+        ParentArtwork {
+            thumb: Some((id, "t".to_owned())),
+            ..ParentArtwork::default()
+        }
+        .onto_series_timer(&mut timer);
+        assert_eq!(
+            (
+                timer.parent_thumb_item_id.as_deref(),
+                timer.parent_thumb_image_tag.as_deref()
+            ),
+            (Some("00000000000000000000000000000007"), Some("t"))
+        );
+        assert_eq!(timer.parent_primary_image_tag, None);
+        assert_eq!(timer.base.parent_backdrop_image_tags, None);
+
+        let mut item = BaseItemDto {
+            parent_backdrop_item_id: Some(id),
+            parent_backdrop_image_tags: Some(vec!["own".to_owned()]),
+            ..BaseItemDto::default()
+        };
+        ParentArtwork {
+            primary: Some((id, "p".to_owned())),
+            ..ParentArtwork::default()
+        }
+        .onto_item(&mut item);
+        assert_eq!(
+            item.parent_backdrop_image_tags,
+            Some(vec!["own".to_owned()])
+        );
+        assert_eq!(
+            (
+                item.parent_primary_image_item_id,
+                item.parent_primary_image_tag.as_deref()
+            ),
+            (Some(id), Some("p"))
+        );
     }
 
     /// gl-1256: a programme page parses only the timers it can link, the
@@ -15099,6 +17625,44 @@ mod tests {
         ));
     }
 
+    /// A null channel mapping (gl-1677) is left out of the options' `Mappings`
+    /// and matches nothing in a mapping save, which keeps it as stored.
+    #[tokio::test]
+    async fn a_null_channel_mapping_is_listed_nowhere_and_kept_by_a_save() {
+        use ferrofin_model::dto::NameValuePair;
+        let (mgr, _tuner_id, provider_id) = mapping_manager().await;
+        let mut provider = mgr
+            .listing_provider_by_id(&provider_id)
+            .await
+            .expect("provider");
+        provider.channel_mappings = vec![None, Some(NameValuePair::new("m3u_kept", "one.tv"))];
+        mgr.store_listing_provider(provider).await.expect("stored");
+
+        let opts = mgr
+            .get_channel_mapping_options(&provider_id)
+            .await
+            .expect("options");
+        assert_eq!(opts.mappings, [NameValuePair::new("m3u_kept", "one.tv")]);
+
+        let two = crate::mapping::m3u_channel_id("http://tuner/playlist.m3u", "http://tuner/two");
+        mgr.set_channel_mapping(&provider_id, &two, "one.tv")
+            .await
+            .expect("map");
+        let stored = mgr
+            .listing_provider_by_id(&provider_id)
+            .await
+            .expect("provider")
+            .channel_mappings;
+        assert_eq!(
+            stored,
+            [
+                None,
+                Some(NameValuePair::new("m3u_kept", "one.tv")),
+                Some(NameValuePair::new(&two, "one.tv")),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn set_channel_mapping_moves_the_listings_and_a_self_map_unmaps() {
         let (mgr, _tuner_id, provider_id) = mapping_manager().await;
@@ -15116,7 +17680,8 @@ mod tests {
         let row = mgr
             .set_channel_mapping(&provider_id, &two, "one.tv")
             .await
-            .expect("map");
+            .expect("map")
+            .expect("a lineup channel");
         // The response is the RESOLVED row, not an echo of the request.
         assert_eq!(row.id.as_deref(), Some(two.as_str()));
         assert_eq!(row.name.as_deref(), Some("2 Channel Two"));
@@ -15142,8 +17707,9 @@ mod tests {
             .channel_mappings
             .clone();
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].name.as_deref(), Some(two.as_str()));
-        assert_eq!(stored[0].value.as_deref(), Some("one.tv"));
+        let stored = stored[0].as_ref().expect("a mapping");
+        assert_eq!(stored.name.as_deref(), Some(two.as_str()));
+        assert_eq!(stored.value.as_deref(), Some("one.tv"));
 
         // Re-posting the SAME pair TOGGLES it off — `channelMappingExists`
         // suppresses the re-add after the unconditional removal
@@ -15192,16 +17758,225 @@ mod tests {
             1
         );
 
-        // A tuner channel that is not in the lineup cannot be mapped.
+        // A tuner channel that is not in the lineup has no row to answer
+        // with (the handler's 404), though its pair is stored as upstream's is.
         assert!(matches!(
             mgr.set_channel_mapping(&provider_id, "m3u_bogus", "one.tv")
                 .await,
-            Err(ServiceError::NotFound(_))
+            Ok(None)
         ));
+        assert!(
+            mgr.get_listing_providers().await.expect("p")[0]
+                .channel_mappings
+                .iter()
+                .flatten()
+                .any(|pair| pair.name.as_deref() == Some("m3u_bogus"))
+        );
         assert!(matches!(
             mgr.set_channel_mapping("nope", &two, "one.tv").await,
             Err(ServiceError::NotFound(_))
         ));
+    }
+
+    /// `ListingsManager.GetChannelsForListingsProvider` reads every tuner live
+    /// (`GetChannels(enableCache: false)`), not the lineup the last guide
+    /// refresh stored: a channel or a tuner added since then can be mapped at
+    /// once, a tuner that cannot be read is skipped, and a channel an earlier
+    /// tuner of the same type listed is not listed twice.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one lineup change, every rule of the live read
+    async fn channel_mapping_reads_each_tuner_live() {
+        let mut sources = HashMap::new();
+        sources.insert("http://tuner/playlist.m3u".to_owned(), M3U.to_owned());
+        sources.insert("http://guide/xmltv.xml".to_owned(), dated(XMLTV));
+        let fetcher = Arc::new(SwappableFetcher(std::sync::Mutex::new(sources)));
+        let mgr = manager_with_fetcher(Arc::clone(&fetcher) as Arc<dyn SourceFetcher>).await;
+        let save_tuner = |url: &str| TunerHostInfo {
+            type_: Some("m3u".to_owned()),
+            url: Some(url.to_owned()),
+            ..TunerHostInfo::default()
+        };
+        mgr.save_tuner_host(save_tuner("http://tuner/playlist.m3u"))
+            .await
+            .expect("tuner");
+        let provider_id = mgr
+            .save_listing_provider(
+                as_xmltv(ListingsProviderInfo {
+                    path: Some("http://guide/xmltv.xml".to_owned()),
+                    ..ListingsProviderInfo::default()
+                }),
+                false,
+                false,
+            )
+            .await
+            .expect("provider")
+            .id
+            .expect("provider id");
+        mgr.refresh_guide().await.expect("refresh");
+
+        // After the refresh: a third channel joins the playlist, a second
+        // tuner is added, another tuner carries the same playlist again, and
+        // one more cannot be read at all.
+        {
+            let mut sources = fetcher.0.lock().unwrap();
+            sources.insert(
+                "http://tuner/playlist.m3u".to_owned(),
+                format!(
+                    "{M3U}#EXTINF:-1 tvg-id=\"three.tv\" tvg-chno=\"3\",Channel Three\nhttp://tuner/three\n"
+                ),
+            );
+            sources.insert(
+                "http://tuner/other.m3u".to_owned(),
+                // The same entry twice: one playlist's own repeats both stay.
+                "#EXTM3U\n#EXTINF:-1 tvg-chno=\"9\",Channel Nine\nhttp://tuner/nine\n\
+                 #EXTINF:-1 tvg-chno=\"9\",Channel Nine\nhttp://tuner/nine\n"
+                    .to_owned(),
+            );
+            sources.insert("http://tuner/down.m3u".to_owned(), M3U.to_owned());
+        }
+        for url in [
+            "http://tuner/other.m3u",
+            "http://tuner/playlist.m3u",
+            "http://tuner/down.m3u",
+        ] {
+            mgr.save_tuner_host(save_tuner(url)).await.expect("tuner");
+        }
+        // Saving reads the playlist; it goes down afterwards.
+        fetcher.0.lock().unwrap().remove("http://tuner/down.m3u");
+
+        let opts = mgr
+            .get_channel_mapping_options(&provider_id)
+            .await
+            .expect("options");
+        // In the order the tuners were added: the first playlist, then the
+        // other one; the second tuner on the first playlist adds nothing.
+        let names: Vec<_> = opts
+            .tuner_channels
+            .iter()
+            .map(|c| c.name.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "1 Channel One",
+                "2 Channel Two",
+                "3 Channel Three",
+                "9 Channel Nine",
+                "9 Channel Nine"
+            ]
+        );
+
+        // `IsListingProviderEnabledForTuner` filters after the de-dup: a
+        // provider taking only the later of the two tuners on the same
+        // playlist gets none of its channels, which the earlier one listed.
+        let hosts = mgr.get_tuner_hosts().await.expect("hosts");
+        let tuner_id = |url: &str, nth: usize| {
+            hosts
+                .iter()
+                .filter(|h| h.url.as_deref() == Some(url))
+                .nth(nth)
+                .and_then(|h| h.id.clone())
+                .expect("tuner id")
+        };
+        for (enabled, expected) in [
+            (tuner_id("http://tuner/other.m3u", 0), 2),
+            (tuner_id("http://tuner/playlist.m3u", 1), 0),
+        ] {
+            let narrow = mgr
+                .save_listing_provider(
+                    as_xmltv(ListingsProviderInfo {
+                        path: Some("http://guide/xmltv.xml".to_owned()),
+                        enable_all_tuners: false,
+                        enabled_tuners: vec![Some(enabled)],
+                        ..ListingsProviderInfo::default()
+                    }),
+                    false,
+                    false,
+                )
+                .await
+                .expect("provider")
+                .id
+                .expect("provider id");
+            let opts = mgr
+                .get_channel_mapping_options(&narrow)
+                .await
+                .expect("options");
+            assert_eq!(opts.tuner_channels.len(), expected, "{opts:?}");
+        }
+
+        let three =
+            crate::mapping::m3u_channel_id("http://tuner/playlist.m3u", "http://tuner/three");
+        let row = mgr
+            .set_channel_mapping(&provider_id, &three, "one.tv")
+            .await
+            .expect("map the new channel")
+            .expect("a lineup channel");
+        assert_eq!(row.name.as_deref(), Some("3 Channel Three"));
+        assert_eq!(row.provider_channel_id.as_deref(), Some("one.tv"));
+    }
+
+    /// An HDHomeRun channel is mapped under the id its host mints,
+    /// `hdhr_{GuideNumber}` (v12.4 `HdHomerunHost.GetChannelId`), never the M3U
+    /// shape: the dialog lists it so, a mapping keyed on it (as Jellyfin saves
+    /// one) applies, and the guide's airing is bound and keyed under it
+    /// (`ListingsManager.GetProgramsAsync`'s `program.Id += "_" + channel.Id`).
+    #[tokio::test]
+    async fn hdhomerun_channels_map_under_their_hdhr_id() {
+        let mut sources = hdhr_device();
+        sources.insert("http://guide/xmltv.xml".to_owned(), dated(XMLTV));
+        let mgr = manager_with(FakeFetcher(sources)).await;
+        mgr.save_tuner_host(hdhr_tuner()).await.expect("tuner");
+        let provider_id = mgr
+            .save_listing_provider(
+                as_xmltv(ListingsProviderInfo {
+                    path: Some("http://guide/xmltv.xml".to_owned()),
+                    ..ListingsProviderInfo::default()
+                }),
+                false,
+                false,
+            )
+            .await
+            .expect("provider")
+            .id
+            .expect("provider id");
+        mgr.refresh_guide().await.expect("refresh");
+
+        let opts = mgr
+            .get_channel_mapping_options(&provider_id)
+            .await
+            .expect("options");
+        let ids: Vec<_> = opts
+            .tuner_channels
+            .iter()
+            .map(|c| (c.id.as_deref(), c.name.as_deref()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (Some("hdhr_4.1"), Some("4.1 WCMH-DT")),
+                (Some("hdhr_4.2"), Some("4.2 MeTV"))
+            ]
+        );
+
+        let row = mgr
+            .set_channel_mapping(&provider_id, "hdhr_4.2", "one.tv")
+            .await
+            .expect("map")
+            .expect("a lineup channel");
+        assert_eq!(row.id.as_deref(), Some("hdhr_4.2"));
+        assert_eq!(row.provider_channel_id.as_deref(), Some("one.tv"));
+
+        mgr.refresh_guide().await.expect("queued refresh");
+        let programs = crate::guide_repository::test_support::program_rows(&mgr.db)
+            .await
+            .expect("programmes");
+        assert_eq!(programs.len(), 1, "{programs:?}");
+        assert_eq!(
+            Uuid::parse_str(&programs[0].channel_id).expect("channel guid"),
+            super::internal_channel_id("hdhr_4.2")
+        );
+        let external = programs[0].external_id.as_deref().unwrap_or_default();
+        assert!(external.ends_with("_hdhr_4.2"), "{external}");
     }
 
     /// A [`SourceFetcher`] that counts its fetches and fails while no body is
@@ -15278,6 +18053,29 @@ mod tests {
             .await
             .expect("lineups after save");
         assert_eq!(fetcher.fetches(), 2);
+    }
+
+    /// `SetChannelMapping` saves the configuration without
+    /// `InvalidateListingsProviderCache`, so mapping a channel reads the cached
+    /// guide: no second download, and it works while the guide host is down.
+    #[tokio::test]
+    async fn a_channel_mapping_keeps_the_cached_guide() {
+        let fetcher = Arc::new(CountingFetcher::default());
+        *fetcher.body.lock().unwrap() = Some(XMLTV.to_owned());
+        let (mgr, provider) = cached_guide_manager(&fetcher).await;
+        let id = provider.id.expect("id");
+        mgr.get_channel_mapping_options(&id).await.expect("options");
+        assert_eq!(fetcher.fetches(), 1);
+
+        *fetcher.body.lock().unwrap() = None;
+        // No tuner lists the channel, so no row answers (the handler's 404),
+        // which comes only after the pair is stored and the guide's channels
+        // are read.
+        assert!(matches!(
+            mgr.set_channel_mapping(&id, "m3u_x", "one.tv").await,
+            Ok(None)
+        ));
+        assert_eq!(fetcher.fetches(), 1);
     }
 
     /// A failed download falls back to the previous document, and a remote
@@ -15473,10 +18271,15 @@ mod tests {
             .expect("ids");
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(
-            crate::guide_repository::channel_rows(&mgr.db, &LiveTvChannelQuery::default())
-                .await
-                .expect("channels")
-                .len(),
+            crate::guide_repository::channel_rows(
+                &mgr.db,
+                &LiveTvChannelQuery::default(),
+                None,
+                false
+            )
+            .await
+            .expect("channels")
+            .len(),
             2
         );
     }
@@ -15525,9 +18328,14 @@ mod tests {
         .await
         .expect("provider");
         mgr.refresh_guide().await.expect("refresh");
-        let before = crate::guide_repository::channel_rows(&mgr.db, &LiveTvChannelQuery::default())
-            .await
-            .expect("channels");
+        let before = crate::guide_repository::channel_rows(
+            &mgr.db,
+            &LiveTvChannelQuery::default(),
+            None,
+            false,
+        )
+        .await
+        .expect("channels");
         assert_eq!(before.len(), 2);
         let kept_id = before[0].id.clone();
         let found = crate::guide_repository::all_program_ids(&mgr.db)
@@ -15543,9 +18351,14 @@ mod tests {
         );
         mgr.refresh_guide().await.expect("refresh2");
 
-        let after = crate::guide_repository::channel_rows(&mgr.db, &LiveTvChannelQuery::default())
-            .await
-            .expect("channels2");
+        let after = crate::guide_repository::channel_rows(
+            &mgr.db,
+            &LiveTvChannelQuery::default(),
+            None,
+            false,
+        )
+        .await
+        .expect("channels2");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, kept_id, "the surviving channel keeps its id");
     }
@@ -15628,10 +18441,15 @@ mod tests {
         mgr.refresh_guide().await.expect("refresh2");
         assert_eq!(count().await, programs_after);
         assert_eq!(
-            crate::guide_repository::channel_rows(&mgr.db, &LiveTvChannelQuery::default())
-                .await
-                .expect("channels")
-                .len(),
+            crate::guide_repository::channel_rows(
+                &mgr.db,
+                &LiveTvChannelQuery::default(),
+                None,
+                false
+            )
+            .await
+            .expect("channels")
+            .len(),
             2,
             "the tuner lineup is untouched by the guide's state"
         );
@@ -16375,6 +19193,41 @@ mod tests {
         drop(guard);
     }
 
+    /// A fire, and the capture it runs, log in a `dvr_recording` root span
+    /// naming the timer and the trigger, even when the timer was armed inside
+    /// a request (LOGGING.md, rules 3 and 4).
+    #[tokio::test]
+    async fn a_fire_logs_in_a_root_span_naming_its_timer() {
+        use std::time::Duration;
+        let mgr = tokio::time::timeout(Duration::from_secs(60), manager_with_closed_pool())
+            .await
+            .expect("setup timed out");
+        let logs = CapturedLogs::default();
+        let guard = logs.install();
+        tracing::info_span!("request")
+            .in_scope(|| mgr.schedule_fire("spanned".to_owned(), Duration::ZERO));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while fires_of(&logs, "spanned") == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the timer never fired");
+        drop(guard);
+        let lines = logs.lines_at("DEBUG", "fired after its server stopped");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(r#" dvr_recording{timer_id=spanned trigger="schedule"}: "#),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("request"),
+            "not the request's child: {}",
+            lines[0]
+        );
+    }
+
     /// A scheduled read retry really fires through its task, once,
     /// `RETRY_INTERVAL_SECONDS` after the failed read.
     #[tokio::test]
@@ -16487,6 +19340,7 @@ mod tests {
             transcode_dir: dir.path().join("transcodes").into(),
             data_dir: dir.path().join("data"),
             options_file,
+            ..LiveTvPaths::default()
         };
         let mgr = manager_with(FakeFetcher(HashMap::new()))
             .await
@@ -16705,7 +19559,7 @@ mod tests {
 mod id_derivation_tests {
     use super::{
         LIVE_TV_INTERNAL_VERSION, LIVE_TV_SERVICE_NAME, internal_channel_id, internal_program_id,
-        new_item_id, to_lower_invariant,
+        new_item_id,
     };
     // The channel identity itself moved to the M3U tuner host with the rest of
     // that backend; these vectors pin it wherever it lives.
@@ -16780,39 +19634,91 @@ mod id_derivation_tests {
         );
     }
 
-    /// `ToLowerInvariant` is a simple, per-code-point fold. Rust's
-    /// `str::to_lowercase` is a full, context-sensitive one, and the two
-    /// disagree on exactly the inputs an XMLTV `channel` attribute can carry.
-    /// ASCII — every id this fixture produces — is identical either way, which
-    /// is why the pinned GUIDs above are unaffected and why nothing caught this.
+    /// An XMLTV channel id holding `İ` (U+0130), as a real Jellyfin 12.4
+    /// derived it: an M3U at `http://172.17.0.1:18555/channels.m3u` whose entry
+    /// streams `…/izmir.ts` with `tvg-id="İZMİR.tr"`, and an XMLTV guide whose
+    /// `İZMİR.tr` airings start at 08:00 and 09:00 UTC. The old fold (`İ` to
+    /// `i`) derived 84d7ebbc418ca6a73a741b9831759184 and
+    /// 4531772d4749686d95b84544ece75059.
     #[rstest::rstest]
-    // Final sigma: `str::to_lowercase` yields U+03C2, the simple mapping U+03C3.
-    #[case("\u{03A3}", "\u{03C3}")]
-    #[case("\u{039F}\u{0394}\u{039F}\u{03A3}", "\u{03BF}\u{03B4}\u{03BF}\u{03C3}")]
-    // A non-final sigma is unambiguous and both agree.
-    #[case("\u{03A3}A", "\u{03C3}a")]
-    // U+0130: the full mapping expands to two code points, the simple one does not.
-    #[case("\u{0130}", "i")]
-    // Turkish dotless i has no lowercase of its own; the invariant fold is identity.
-    #[case("\u{0131}", "\u{0131}")]
-    #[case("M3U_ABC", "m3u_abc")]
-    fn to_lower_invariant_is_the_simple_fold(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(to_lower_invariant(input), expected);
-        // The documented .NET guarantee: the fold never changes the code-point count.
+    #[case(
+        "2026-11-15T08:00:00.0000000+00:00",
+        "cd91c0d9a5782448ef5d760e21590af8"
+    )]
+    #[case(
+        "2026-11-15T09:00:00.0000000+00:00",
+        "603afaf7867503a89384d2abe748e531"
+    )]
+    fn dotted_capital_i_program_ids_match_jellyfin(
+        #[case] start: &str,
+        #[case] expected_guid: &str,
+    ) {
+        let channel_external = m3u_external_channel_id(
+            "http://172.17.0.1:18555/channels.m3u",
+            "http://172.17.0.1:18555/izmir.ts",
+        );
         assert_eq!(
-            to_lower_invariant(input).chars().count(),
-            input.chars().count()
+            internal_channel_id(&channel_external).simple().to_string(),
+            "73aea0de66a463690a9b2d18367cfce7"
+        );
+        let external = format!("\u{0130}ZM\u{0130}R.tr_{start}_{channel_external}");
+        assert_eq!(
+            internal_program_id(&external).simple().to_string(),
+            expected_guid
         );
     }
 
-    /// The negative control for the above: `str::to_lowercase` really does
-    /// derive a different programme GUID for a Greek channel id, so the helper
-    /// is load-bearing and not decoration.
+    /// `ToLowerInvariant` is .NET's simple, per-character invariant fold, not
+    /// Rust's full, context-sensitive `str::to_lowercase`; the two disagree on
+    /// exactly the inputs an XMLTV `channel` attribute (part of every XMLTV
+    /// programme id) can carry. The expected GUIDs are computed apart from this
+    /// code: MD5 over UTF-16LE in .NET `Guid` order, folded with the .NET 10
+    /// `ChangeCaseInvariant` table in `ferrofin-util`'s
+    /// `tests/data/dotnet-invariant-casing.tsv`; the same calculation gives the
+    /// Jellyfin-observed GUIDs pinned above.
+    #[rstest::rstest]
+    // `İ` (U+0130) stays `İ`: .NET special-cases it, where Unicode's simple
+    // lowercase is `i` (which derived 3938ea696b917ab7b52b467e7a2438e2 here).
+    #[case(
+        "\u{0130}ZM\u{0130}R.tr_2026-08-30T03:00:00.0000000+00:00_m3u_abc",
+        "995e221cf1d8d6eb6d9209e9dcf79eb5"
+    )]
+    // A final `Σ` folds to `σ`, never the `ς` of the full mapping.
+    #[case(
+        "\u{039F}\u{0394}\u{039F}\u{03A3}_2026-08-30T03:00:00.0000000+00:00_m3u_abc",
+        "8b12b5f618918db2fbaf9dc546af2ed2"
+    )]
+    // The dotless `ı` (U+0131) and the long `ſ` (U+017F) are lowercase already.
+    #[case("K\u{0131}z_m3u_abc", "084acbcd8a525b3ef55b8f2bbbe4de34")]
+    #[case("\u{017F}port_m3u_abc", "4349d6b95810bd5bdc6498420d48b895")]
+    // `ᾼ` (U+1FBC) folds to `ᾳ` (U+1FB3), one character for one.
+    #[case("\u{1FBC}_m3u_abc", "8777028513e38637660e66ce33968077")]
+    fn program_ids_fold_as_dotnet_to_lower_invariant(
+        #[case] external: &str,
+        #[case] expected_guid: &str,
+    ) {
+        assert_eq!(
+            internal_program_id(external).simple().to_string(),
+            expected_guid
+        );
+    }
+
+    /// Channel ids take the same fold: `İ` survives it.
+    #[test]
+    fn channel_ids_fold_as_dotnet_to_lower_invariant() {
+        assert_eq!(
+            internal_channel_id("hdhr_\u{0130}").simple().to_string(),
+            "175e795922731d45abd589f0ad4a31fa"
+        );
+    }
+
+    /// The negative control: `str::to_lowercase` really does derive a
+    /// different programme GUID for a Greek channel id, so the fold is
+    /// load-bearing and not decoration.
     #[test]
     fn a_final_sigma_channel_id_would_have_derived_a_different_guid() {
         let external = "\u{039F}\u{0394}\u{039F}\u{03A3}_2026-08-30T03:00:00.0000000+00:00_m3u_abc";
         let key = format!("{LIVE_TV_SERVICE_NAME}{external}{LIVE_TV_INTERNAL_VERSION}");
-        assert_ne!(to_lower_invariant(&key), key.to_lowercase());
         assert_ne!(
             internal_program_id(external),
             new_item_id(crate::projection::PROGRAM_TYPE_NAME, &key.to_lowercase()),
@@ -16896,15 +19802,40 @@ mod guide_window_tests {
         assert_eq!(kept, 169);
     }
 
-    /// A programme with no `start` cannot be placed, so it is not silently
-    /// dropped by the window.
+    /// `PopulateHeader` (gl-1646): a missing or unreadable time is
+    /// `DateTimeOffset.MinValue`, so an airing with no stop is dropped, and one
+    /// with no start whose stop falls in the window is kept.
     #[test]
-    fn undated_airings_survive_the_window() {
+    fn an_airing_needs_a_stop_in_the_window() {
         let base = Utc.with_ymd_and_hms(2026, 8, 30, 0, 0, 0).unwrap();
-        assert!(FerrofinLiveTvManager::in_guide_window(
+        let (start, end) = (base, base + Duration::days(7));
+        let no_stop = crate::xmltv::XmltvProgramme {
+            stop: None,
+            ..programme(1, 1)
+        };
+        assert!(!FerrofinLiveTvManager::in_guide_window(
+            &no_stop, start, end
+        ));
+        assert!(!FerrofinLiveTvManager::in_guide_window(
             &crate::xmltv::XmltvProgramme::default(),
-            base,
-            base + Duration::days(7)
+            start,
+            end
+        ));
+        let no_start = crate::xmltv::XmltvProgramme {
+            start: None,
+            ..programme(1, 1)
+        };
+        assert!(FerrofinLiveTvManager::in_guide_window(
+            &no_start, start, end
+        ));
+        let no_start_long_ago = crate::xmltv::XmltvProgramme {
+            start: None,
+            ..programme(-48, 1)
+        };
+        assert!(!FerrofinLiveTvManager::in_guide_window(
+            &no_start_long_ago,
+            start,
+            end
         ));
     }
 
@@ -16962,13 +19893,17 @@ mod category_class_tests {
     /// StringComparison.OrdinalIgnoreCase))` (v12.4 XmlTvListingsProvider.cs:278-281):
     /// each character through .NET's invariant simple uppercase mapping, so a
     /// mapping that changes length (`ß` → `SS`) or folds dotless `ı` onto `I`
-    /// does not apply, and blank categories are dropped first.
+    /// does not apply, the long `ſ` stays apart from `s` (ordinal casing keeps
+    /// it, where `ToUpperInvariant` maps it to `S`), and blank categories are
+    /// dropped first.
     #[rstest]
     #[case(&["football"], &["FOOTBALL"], true)]
     #[case(&["football"], &["Movie", "Football"], true)]
     #[case(&["éclair"], &["ÉCLAIR"], true)]
     #[case(&["FUSSBALL"], &["Fußball"], false)]
     #[case(&["kids"], &["Kıds"], false)]
+    #[case(&["sport"], &["\u{017F}port"], false)]
+    #[case(&["\u{1FBC}"], &["\u{1FB3}"], true)]
     #[case(&["football"], &["foot ball"], false)]
     #[case(&["football"], &["  "], false)]
     #[case(&["  "], &["  "], false)]
@@ -16978,9 +19913,10 @@ mod category_class_tests {
         #[case] categories: &[&str],
         #[case] expected: bool,
     ) {
-        let owned = |values: &[&str]| values.iter().map(|&v| v.to_owned()).collect();
+        let owned =
+            |values: &[&str]| -> Vec<String> { values.iter().map(|&v| v.to_owned()).collect() };
         let classes = CategoryClasses::from_provider(&ListingsProviderInfo {
-            sports_categories: Some(owned(list)),
+            sports_categories: Some(owned(list).into_iter().map(Some).collect()),
             ..ListingsProviderInfo::default()
         });
         let class = classes.classify(&crate::xmltv::XmltvProgramme {
@@ -16988,6 +19924,26 @@ mod category_class_tests {
             ..crate::xmltv::XmltvProgramme::default()
         });
         assert_eq!(class.is_sports, expected);
+    }
+
+    /// A null entry in a category list (gl-1677) matches no category, and
+    /// the list's other entries still do.
+    #[test]
+    fn a_null_category_entry_matches_nothing() {
+        let classes = CategoryClasses::from_provider(&ListingsProviderInfo {
+            sports_categories: Some(vec![None, Some("football".to_owned())]),
+            ..ListingsProviderInfo::default()
+        });
+        let classify = |categories: &[&str]| {
+            classes
+                .classify(&crate::xmltv::XmltvProgramme {
+                    categories: categories.iter().map(|&c| c.to_owned()).collect(),
+                    ..crate::xmltv::XmltvProgramme::default()
+                })
+                .is_sports
+        };
+        assert!(classify(&["Football"]));
+        assert!(!classify(&["news"]));
     }
 
     /// A provider without a list takes Jellyfin's default for it; each class

@@ -113,12 +113,14 @@ impl ScanTrigger {
     }
 
     /// The scan trigger of a scheduled-task run started by `trigger` (the
-    /// task registry's `api` / `schedule` / `startup`). Anything else — a
-    /// run with no recorded trigger — is the task's own schedule.
+    /// task registry's `api` / `schedule` / `startup`, or `library_change`
+    /// for a "Scan Media Library" run a library change queued, which is a
+    /// request over the API). Anything else — a run with no recorded
+    /// trigger — is the task's own schedule.
     #[must_use]
     pub fn from_task_trigger(trigger: &str) -> Self {
         match trigger {
-            "api" => Self::Api,
+            "api" | "library_change" => Self::Api,
             "startup" => Self::Startup,
             _ => Self::Schedule,
         }
@@ -163,7 +165,10 @@ pub enum ScanTarget {
     /// (`ProviderManager.RefreshSingleItem`, a non-folder's `RefreshItem`):
     /// a movie's, an episode's, a track's refresh, or an Identify of one. A
     /// file that is gone is never removed by it — upstream's item refresh
-    /// deletes nothing — and it runs no library-wide closing pass.
+    /// deletes no item — and it runs no library-wide closing pass. It finds
+    /// the item's extras in the folder it sits in again, as upstream's
+    /// `RefreshedOwnedItems` → `RefreshExtras` does, and removes the stored
+    /// ones whose files are gone.
     Items(Vec<String>),
     /// `ProviderManager.RefreshArtist`: the CHILDREN of `folders` — the
     /// artist folders the artist's credited albums sit under — and the
@@ -189,18 +194,6 @@ pub struct SearchResult {
     pub item_id: Uuid,
     /// The relevance score; higher is more relevant.
     pub score: f32,
-}
-
-/// A search hint (an item row) with the term that matched it.
-///
-/// Port of `MediaBrowser.Controller.Library.SearchHintInfo`; the domain
-/// `BaseItem Item` becomes a [`BaseItemEntity`] row.
-#[derive(Debug, Clone)]
-pub struct SearchHintInfo {
-    /// The matched item row.
-    pub item: BaseItemEntity,
-    /// The term that matched.
-    pub matched_term: String,
 }
 
 /// A recommendation category derived from a baseline item.
@@ -431,11 +424,33 @@ pub trait LibraryManager: Send + Sync {
         Ok(visible)
     }
 
+    /// [`Self::get_visible_item_ids`] over rows the caller already holds:
+    /// the standalone-visible ones, in input order, repeats kept. Concrete
+    /// managers check the rows given instead of reading them again by id.
+    async fn filter_visible_items_standalone(
+        &self,
+        mut items: Vec<BaseItemEntity>,
+        user: &UserEntity,
+    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        let ids: Vec<Uuid> = items
+            .iter()
+            .filter_map(|item| Uuid::parse_str(&item.id).ok())
+            .collect();
+        let visible: std::collections::HashSet<Uuid> = self
+            .get_visible_item_ids(&ids, user)
+            .await?
+            .into_iter()
+            .collect();
+        items.retain(|item| Uuid::parse_str(&item.id).is_ok_and(|id| visible.contains(&id)));
+        Ok(items)
+    }
+
     /// The ids of `ids` that pass the parental check for `user`, in input
-    /// order: C# `BaseItem.IsParentalAllowed(user, skipAllowedTagsCheck)`, the
-    /// rating, unrated and tag rules with no folder or library access check.
-    /// The DTO service filters a page's cast through it, as `AttachPeople`
-    /// does with `Person.IsVisible(user)`. The default applies the stricter
+    /// order: C# `BaseItem.IsParentalAllowed(user, skipAllowedTagsCheck: true)`,
+    /// the rating, unrated and blocked-tag rules with no allowed-tags, folder
+    /// or library access check. The DTO service filters a page's cast through
+    /// it, as `AttachPeople` does with `Person.IsVisible(user)`, which always
+    /// skips the allowed-tags check. The default applies the stricter
     /// standalone check ([`Self::get_visible_item_ids`]), so an
     /// implementation that does not override it never shows a person the user
     /// may not see.
@@ -443,7 +458,6 @@ pub trait LibraryManager: Send + Sync {
         &self,
         ids: &[Uuid],
         user: &UserEntity,
-        _skip_allowed_tags: bool,
     ) -> Result<Vec<Uuid>, ServiceError> {
         self.get_visible_item_ids(ids, user).await
     }
@@ -631,6 +645,52 @@ pub trait LibraryManager: Send + Sync {
         query: &InternalItemsQuery,
     ) -> Result<QueryResult<BaseItemEntity>, ServiceError>;
 
+    /// `UserView.GetItemsInternal` → `UserViewBuilder.GetUserItems`
+    /// (`UserView.cs:96-109`) for a browse whose parent is the user view
+    /// `view`: rewrites `query` as the view's builder runs it, and returns the
+    /// kind the browse reports as its parent ([`InternalItemsQuery::parent_type`])
+    /// and whether Folder's display policy applies
+    /// ([`InternalItemsQuery::apply_folder_display_options`]). The folder a
+    /// view shows is its `DisplayParentId`, else its `ParentId`. By `ViewType`:
+    ///
+    /// - a direct builder (`GetMovieMovies`, `GetTvSeries`, `GetBooks`, and
+    ///   the other builders that select items without Folder's policy) sets
+    ///   its own kinds, recursion, filters, order and limit, if it has any,
+    ///   and reports the view itself, with no Folder policy;
+    ///   `GetMovieCollections` clears the parent and reports none;
+    /// - a `movies` or `tvshows` view browsed recursively runs Folder's
+    ///   recursive query, with the view's default kinds when the request
+    ///   names none, and reports the kind of the folder it shows (the view's
+    ///   own when there is none), with Folder policy. Browsed without
+    ///   `recursive` it is left as asked and reports itself, with no Folder
+    ///   policy: [`Self::query_items`] then lists its sub-views
+    ///   (`GetMovieFolders`, `GetTvView`), as it lists a genres view's genre
+    ///   views;
+    /// - any other view reports the kind of the folder it shows, with Folder
+    ///   policy unless that folder is a channel or in one. A non-recursive
+    ///   browse, any browse of a Season, and any browse of a playlists folder
+    ///   with no user (which lists its own children) moves `query` onto that
+    ///   folder (`parent_id` and `parent_row`, clearing `user_root_children`);
+    ///   any other recursive one stays on the view.
+    ///   With no such folder, or one that is gone, the view is left as asked
+    ///   and reports itself, with no Folder policy.
+    ///
+    /// The caller has checked that the user may open `view`. `GET /Items`
+    /// runs this before the controller's own rewrites (the container re-root,
+    /// the playlists and library defaults), which read what it leaves.
+    ///
+    /// Managers must supply the builders; the default fails closed.
+    async fn apply_user_view_builder(
+        &self,
+        query: &mut InternalItemsQuery,
+        view: &BaseItemEntity,
+    ) -> Result<(Option<BaseItemKind>, bool), ServiceError> {
+        let _ = (query, view);
+        Err(ServiceError::backend(
+            "user view browsing is not configured",
+        ))
+    }
+
     /// Returns just the ids of the items matching the query.
     async fn get_item_ids(&self, query: &InternalItemsQuery) -> Result<Vec<Uuid>, ServiceError>;
 
@@ -661,13 +721,6 @@ pub trait LibraryManager: Send + Sync {
         collection_type: CollectionType,
     ) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
-    /// Persists (inserts or updates) the given item rows under a parent.
-    async fn create_items(
-        &self,
-        items: &[BaseItemEntity],
-        parent_id: Option<Uuid>,
-    ) -> Result<(), ServiceError>;
-
     /// Updates the given item rows under a parent.
     async fn update_items(
         &self,
@@ -679,10 +732,15 @@ pub trait LibraryManager: Send + Sync {
     /// `provider_ids`.
     ///
     /// The write behind C# `ItemUpdateController.UpdateItem`'s
-    /// `item.ProviderIds = request.ProviderIds` (v10.11.8
-    /// `Jellyfin.Api/Controllers/ItemUpdateController.cs:402-410`): an
-    /// **assignment**, so a key the request omits is removed, not merged. The
-    /// caller strips empty values first, exactly as the C# does.
+    /// `item.SetProviderIds(request.ProviderIds)` (v12.4
+    /// `Jellyfin.Api/Controllers/ItemUpdateController.cs:435-438`): an
+    /// **assignment**, so a key the request omits is removed, not merged. Each
+    /// pair goes through `TrySetProviderId`: trimmed, dropped when blank, when
+    /// its name holds `=` or when the id cannot belong to its provider, and a
+    /// known provider's name stored in its canonical spelling. The pairs are
+    /// taken in order, and of two spellings of one name (`OrdinalIgnoreCase`)
+    /// the later one's value is kept, so a caller passes them in the request's
+    /// document order.
     ///
     /// External ids live in their own table, not on [`BaseItemEntity`], so they
     /// cannot ride along with [`update_items`](Self::update_items) — hence a
@@ -761,7 +819,15 @@ pub trait LibraryManager: Send + Sync {
         Ok(())
     }
 
-    /// Deletes an item, honoring the given [`DeleteOptions`].
+    /// Deletes an item, honoring the given [`DeleteOptions`]. The core
+    /// implementation holds the item's refresh
+    /// ([`ProviderManager::lock_item_refresh`]) and then its metadata
+    /// ([`ProviderManager::lock_item_metadata`]) from before it reads the row
+    /// until the delete is done, so a refresh that loaded the row first
+    /// cannot save the deleted item back or write its images again.
+    ///
+    /// [`ProviderManager::lock_item_refresh`]: crate::providers::ProviderManager::lock_item_refresh
+    /// [`ProviderManager::lock_item_metadata`]: crate::providers::ProviderManager::lock_item_metadata
     async fn delete_item(&self, id: Uuid, options: &DeleteOptions) -> Result<(), ServiceError>;
 
     /// Merges several videos into one version group.
@@ -990,11 +1056,14 @@ pub trait LibraryManager: Send + Sync {
     /// upstream. `GetPerson` is the exception — a plain lookup on both trees
     /// (`LibraryManager.cs:958-968` on v10.11.8, `:1195-1205` on master) — so
     /// `Person` is not in the provisioned set. Use [`Self::find_named_item`]
-    /// where the lookup must not write.
+    /// (or [`Self::get_named_item_ids`] for many names) where the lookup must
+    /// not write.
     ///
     /// Matching is by cleaned name (Jellyfin's item-by-name id is derived from
     /// the name), delegating to [`Self::get_item_list`] filtered to `kind`; the
-    /// first match wins, mirroring C# `FirstOrDefault`.
+    /// first match wins, mirroring C# `FirstOrDefault`. The concrete manager
+    /// reads a `Person` by the id its name derives instead, as `GetPerson`
+    /// does, so spellings sharing a clean name are each their own person.
     async fn get_named_item(
         &self,
         kind: BaseItemKind,
@@ -1059,7 +1128,9 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// The default loops [`Self::get_named_item`]; the concrete manager overrides
     /// it with a single `CleanName IN (…)` query — resolving a whole page of
-    /// people/years in one round-trip instead of N.
+    /// by-name items in one round-trip instead of N — and a page of people with the
+    /// people repository's `GetPerson` reads by id
+    /// ([`PeopleRepository::find_person_item_ids`](crate::persistence::PeopleRepository::find_person_item_ids)).
     async fn get_named_items(
         &self,
         kind: BaseItemKind,
@@ -1072,26 +1143,33 @@ pub trait LibraryManager: Send + Sync {
         Ok(out)
     }
 
-    /// Id-only form of [`Self::get_named_items`]: resolves each of `names` to
-    /// the id of its by-name item row of `kind`, one slot per input name in
-    /// order (`None` where no row resolves).
+    /// Id-only batch form of [`Self::find_named_item`]: resolves each of
+    /// `names` to the id of its existing by-name item row of `kind`, one slot
+    /// per input name in order (`None` where no row resolves).
+    ///
+    /// It **never creates a row**: a name nothing matches stays `None`, where
+    /// [`Self::get_named_items`] materializes the kinds Jellyfin creates by
+    /// name. An implementation must keep it that way, because read paths rely
+    /// on it (the DTO prefetch, and the `GET` name filters that resolve names
+    /// to ids). For a row that exists it answers the id
+    /// [`Self::get_named_items`] would.
     ///
     /// The DTO prefetch resolves a whole page's cast through this and reads
-    /// nothing but the id, so the concrete manager overrides it with a
-    /// two-column projection rather than materializing a full item row per
-    /// credited name. The default delegates to [`Self::get_named_items`], so
-    /// every implementation gets it for free with identical results.
+    /// nothing but the id, so the concrete manager overrides it with one
+    /// two-column `CleanName IN (…)` query rather than a full item row per
+    /// name, and for a `Person` with the people repository's id-only
+    /// `GetPerson` reads. The default loops [`Self::find_named_item`].
     async fn get_named_item_ids(
         &self,
         kind: BaseItemKind,
         names: &[String],
     ) -> Result<Vec<Option<Uuid>>, ServiceError> {
-        Ok(self
-            .get_named_items(kind, names)
-            .await?
-            .into_iter()
-            .map(|row| row.and_then(|r| Uuid::parse_str(&r.id).ok()))
-            .collect())
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let row = self.find_named_item(kind, name).await?;
+            out.push(row.and_then(|r| Uuid::parse_str(&r.id).ok()));
+        }
+        Ok(out)
     }
 
     /// Gets the library's production years, resolved to their by-name `Year`
@@ -1104,17 +1182,20 @@ pub trait LibraryManager: Send + Sync {
     /// out-param of `Folder.GetRecursiveChildren(user, query, out totalCount)`,
     /// which counts the underlying *media* items (559 for a 3-year fixture).
     /// That is an upstream bug — a paging total unrelated to the page — and is
-    /// not ported; see `suite/parity/classifications.json`.
+    /// not ported.
     ///
     /// Port of `YearsController.GetYears`: Jellyfin walks the (localized) item
     /// tree, collects each item's distinct `ProductionYear`, and resolves each
     /// through `GetYear`, which creates the `Year` item when it does not exist
     /// yet. Here the distinct years come from [`Self::get_distinct_years`]
     /// over the same `query` and are resolved via [`Self::get_named_items`];
-    /// the concrete manager materializes a missing `Year` on that lookup, and
-    /// the library scan creates every scanned year up front, so each year
-    /// resolves. The default still drops a slot no implementation resolved
-    /// (a fake without the provisioner), mirroring `.Where(i => i is not null)`.
+    /// the concrete manager creates a missing `Year` on that lookup, so each
+    /// year resolves. Every distinct year is resolved before the paging, as
+    /// `GetAllItems` runs each through `GetYear` before `Skip`/`Take`, so one
+    /// call creates every year it counts. Only a `/Years` lookup creates one: a
+    /// library scan writes no `Year` row, as upstream's does not. The default still
+    /// drops a slot no implementation resolved (a fake without the
+    /// provisioner), mirroring `.Where(i => i is not null)`.
     async fn get_years(
         &self,
         query: &InternalItemsQuery,
@@ -1135,10 +1216,10 @@ pub trait LibraryManager: Send + Sync {
         // enumeration order in place; it does not produce a sorted list.
         // Reproducing it would mean reproducing Jellyfin's BaseItem tree walk,
         // which Ferrofin does not have (see "There is no domain-object
-        // hierarchy" in CLAUDE.md), so a deterministic ascending order is the
-        // chosen behaviour and the divergence is recorded on the `GET /Years`
-        // row of `suite/parity/classifications.json`. Every probe leg pins
-        // `sortBy=SortName`, where the two agree exactly, including under paging.
+        // hierarchy" in CLAUDE.md), so the order is a deterministic ascending
+        // one. With `sortBy=SortName` the two agree exactly, including under
+        // paging. TODO(parity, gl-970): open work item: order the years as
+        // `LibraryManager.Sort` orders `Year` items, for every `sortBy` key.
         years.sort_unstable();
         years.dedup();
         sort_years(&mut years, &query.order_by);
@@ -1146,28 +1227,21 @@ pub trait LibraryManager: Send + Sync {
         // is the number of distinct years, not the size of the page.
         let total = i32::try_from(years.len()).unwrap_or(i32::MAX);
         let start = usize::try_from(query.start_index.unwrap_or(0).max(0)).unwrap_or(0);
-        // Page the year list first, then resolve the slice in one query. Every
-        // year resolves (the scan materializes them and the lookup creates any
-        // straggler), so paging the names is paging the rows.
-        let paged: Vec<String> = match query.limit.filter(|l| *l >= 0) {
-            Some(limit) => years
-                .into_iter()
-                .skip(start)
-                .take(usize::try_from(limit).unwrap_or(usize::MAX))
-                .map(|y| y.to_string())
-                .collect(),
-            None => years
-                .into_iter()
-                .skip(start)
-                .map(|y| y.to_string())
-                .collect(),
-        };
-        let items: Vec<BaseItemEntity> = self
-            .get_named_items(BaseItemKind::Year, &paged)
+        // Resolve every year in one query, then page: `GetYear` creates the
+        // missing rows of the whole list before `Skip`/`Take` upstream.
+        let names: Vec<String> = years.iter().map(ToString::to_string).collect();
+        let page = self
+            .get_named_items(BaseItemKind::Year, &names)
             .await?
             .into_iter()
-            .flatten()
-            .collect();
+            .skip(start);
+        let items: Vec<BaseItemEntity> = match query.limit.filter(|l| *l >= 0) {
+            Some(limit) => page
+                .take(usize::try_from(limit).unwrap_or(usize::MAX))
+                .flatten()
+                .collect(),
+            None => page.flatten().collect(),
+        };
         Ok(QueryResult::new(query.start_index, Some(total), items))
     }
 
@@ -1239,27 +1313,18 @@ pub trait LibraryManager: Send + Sync {
         Ok(map)
     }
 
-    /// Queues a full library scan.
+    /// Queues the scan of every library a library change ends with
+    /// (`ILibraryManager.QueueLibraryScan`). The real manager runs it as a
+    /// run of the "Scan Media Library" task, queued behind a running one
+    /// (see [`run_requested_library_scans`](Self::run_requested_library_scans)).
     async fn queue_library_scan(&self) -> Result<(), ServiceError>;
 
-    /// Queues a full library scan, tagging the run's root span, its log lines
-    /// and its metrics with why it was triggered ([`ScanTrigger`]). Defaults
-    /// to the plain [`queue_library_scan`](Self::queue_library_scan) so
-    /// existing implementations need no change; the real manager overrides it
-    /// to record the `trigger`.
-    async fn queue_library_scan_with_trigger(
-        &self,
-        _trigger: ScanTrigger,
-    ) -> Result<(), ServiceError> {
-        self.queue_library_scan().await
-    }
-
-    /// Queues a scan restricted to one library. `library_id` is the library's
-    /// CollectionFolder id — what jellyfin-web's per-library "Scan Library"
-    /// button refreshes via `POST /Items/{id}/Refresh`. Defaults to the full
+    /// Queues a scan restricted to one library, for a library change that
+    /// touches that library alone (it was added or renamed). `library_id` is the
+    /// library's CollectionFolder id. Defaults to the full
     /// [`queue_library_scan`](Self::queue_library_scan) so existing
     /// implementations need no change; the real manager narrows the filesystem
-    /// walk to that library's folders.
+    /// walk to that library's folders and runs it as the full one runs.
     async fn queue_library_scan_scoped(&self, _library_id: Uuid) -> Result<(), ServiceError> {
         self.queue_library_scan().await
     }
@@ -1328,6 +1393,104 @@ pub trait LibraryManager: Send + Sync {
         ))
     }
 
+    /// Queues `item`'s refresh with `options` and returns without waiting:
+    /// `ProviderManager.QueueRefresh(item.Id, options, RefreshPriority.High)`,
+    /// then the queue's `RefreshItem` or `RefreshArtist`
+    /// (`ProviderManager.cs:1209-1290`). What the refresh covers:
+    ///
+    /// - a library (`CollectionFolder`) scans that library
+    ///   (`RefreshCollectionFolderChildren`), the root or the aggregate
+    ///   folder every library; the aggregate folder's also draws its own
+    ///   image and the root's, and refreshes its `PlaylistsFolder` child and
+    ///   every playlist in it;
+    /// - any other folder with a path validates its own subtree, the folder
+    ///   included (`ValidateChildren`), and a file item refreshes itself
+    ///   (`RefreshSingleItem`) through the scan of its own path — both
+    ///   through [`queue_refresh_scan`](Self::queue_refresh_scan), which
+    ///   plans an item whose path no library location covers outside every
+    ///   library, with default library options;
+    /// - a music artist validates the children of the artist folders above
+    ///   the albums credited to it, then refreshes itself (`RefreshArtist`);
+    /// - an item with no file and no physical children (a box set, a
+    ///   playlist, a view, a virtual season, a person, a genre, a studio, a
+    ///   channel, a file with no top parent) refreshes through the
+    ///   provider manager's queue at high priority.
+    ///
+    /// The default refuses: a manager without a scanner and a provider
+    /// manager cannot run the refresh, and a silent no-op would look like
+    /// one that ran.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] from a manager without them, or whatever
+    /// reading the artist's albums or queueing the refresh surfaces.
+    async fn queue_item_refresh(
+        &self,
+        item: &BaseItemEntity,
+        options: &MetadataRefreshOptions,
+    ) -> Result<(), ServiceError> {
+        let _ = (item, options);
+        Err(ServiceError::backend(
+            "queue_item_refresh needs a library scanner and a provider manager, which this library manager has none of",
+        ))
+    }
+
+    /// Runs `item`'s own metadata refresh with `options` and returns once it
+    /// has run: `item.RefreshMetadata(options, CancellationToken.None)`,
+    /// which a caller awaits rather than queues. An item with a path of its
+    /// own and a top parent refreshes through the scan of that path in the
+    /// scan queue's priority lane ([`run_refresh_scan`](Self::run_refresh_scan)),
+    /// outside every library when no location holds it; any
+    /// other item is queued through the provider manager at high priority,
+    /// and this returns once it is queued. A folder's children are not
+    /// validated. Returns `Ok(false)` when the refresh was stopped before it
+    /// finished (the server is shutting down).
+    ///
+    /// The default refuses, as [`queue_item_refresh`](Self::queue_item_refresh)'s does.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] from a manager without a scanner and a
+    /// provider manager, or the refresh failed.
+    async fn refresh_item_metadata(
+        &self,
+        item: &BaseItemEntity,
+        options: &MetadataRefreshOptions,
+    ) -> Result<bool, ServiceError> {
+        let _ = (item, options);
+        Err(ServiceError::backend(
+            "refresh_item_metadata needs a library scanner and a provider manager, which this library manager has none of",
+        ))
+    }
+
+    /// Runs Identify's refresh of `item` with `options` (which carry the
+    /// chosen search result) and returns once it has run:
+    /// `ProviderManager.RefreshFullItem`, `RefreshItem` without the queue.
+    /// The item and, for a folder, its subtree refresh as
+    /// [`queue_item_refresh`](Self::queue_item_refresh) says, through
+    /// [`run_refresh_scan`](Self::run_refresh_scan) in the scan queue's
+    /// priority lane; an artist known only by name refreshes only itself
+    /// there, through the scanner; an item with no file of its own through
+    /// [`ProviderManager::refresh_full_item`](crate::providers::ProviderManager::refresh_full_item).
+    /// Returns `Ok(false)` when the refresh was stopped before it finished.
+    ///
+    /// The default refuses, as [`queue_item_refresh`](Self::queue_item_refresh)'s does.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] from a manager without a scanner and a
+    /// provider manager, or the refresh failed.
+    async fn refresh_full_item(
+        &self,
+        item: &BaseItemEntity,
+        options: &MetadataRefreshOptions,
+    ) -> Result<bool, ServiceError> {
+        let _ = (item, options);
+        Err(ServiceError::backend(
+            "refresh_full_item needs a library scanner and a provider manager, which this library manager has none of",
+        ))
+    }
+
     /// Runs a full library scan and returns only when it has FINISHED.
     ///
     /// The scheduled-task entry point, and the one place the difference from
@@ -1364,6 +1527,44 @@ pub trait LibraryManager: Send + Sync {
         let _ = (trigger, progress);
         self.queue_library_scan().await.map(|()| true)
     }
+
+    /// Runs the scans library changes asked for
+    /// ([`queue_library_scan`](Self::queue_library_scan),
+    /// [`queue_library_scan_scoped`](Self::queue_library_scan_scoped)) that
+    /// no "Scan Media Library" run has started on, one after another, and
+    /// returns only when they have FINISHED: that task's run for a library
+    /// change, as upstream's `QueueLibraryScan` queues
+    /// `RefreshMediaLibraryTask`. An added or renamed library's scan keeps
+    /// its scope, that library alone, where upstream's task scans every
+    /// library. Each scan takes an equal share of `progress`. Nothing is left to scan when a
+    /// [`run_library_scan`](Self::run_library_scan) started after the changes.
+    ///
+    /// Returns as [`run_library_scan`](Self::run_library_scan) does.
+    /// Defaults to a scan of every library; the real manager overrides it.
+    ///
+    /// # Errors
+    ///
+    /// A scan failed (or panicked), so the task records `Failed`: the first
+    /// failure, once the other libraries' scans have run.
+    async fn run_requested_library_scans(
+        &self,
+        progress: Option<ScanProgressSink>,
+    ) -> Result<bool, ServiceError> {
+        self.run_library_scan(ScanTrigger::Api, progress).await
+    }
+
+    /// Resolves once no scan that was told to stop is still running: at once
+    /// unless the running scan was cancelled, otherwise when it has ended.
+    ///
+    /// For the "Scan Media Library" run. Its stop withdraws its wait
+    /// ([`run_library_scan`](Self::run_library_scan)), and the scan it leaves
+    /// ends at its next item: the run waits here for that, so it stays
+    /// `Cancelling` until its scan has ended, as upstream's does until
+    /// `ValidateMediaLibraryInternal` returns.
+    ///
+    /// A manager with no scanner runs no scan, so the default resolves at
+    /// once.
+    async fn stopped_scan_ended(&self) {}
 
     /// Whether a full library validation is running: upstream's
     /// `ILibraryManager.IsScanRunning`, which `ValidateMediaLibraryInternal`
@@ -1506,7 +1707,8 @@ pub enum AdminFlagOutcome {
 /// How [`UserManager::create_external_user`] sets up a user an outside
 /// authentication provider creates at their first sign-in: what upstream's
 /// LDAP plugin writes onto the new `User` before `UpdateUserAsync`
-/// (jellyfin-plugin-ldapauth v24, `LdapAuthenticationProviderPlugin.Authenticate`).
+/// (jellyfin-plugin-ldapauth v24, `LdapAuthenticationProviderPlugin.Authenticate`),
+/// and Ferrofin's own [`unusable_password`](Self::unusable_password).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExternalUserSetup {
     /// Saved as the user's `AuthenticationProviderId`, so their sign-ins go
@@ -1520,6 +1722,12 @@ pub struct ExternalUserSetup {
     /// upstream's `SetPreference` stores them; `None` keeps the new user's
     /// empty one.
     pub enabled_folders: Option<Vec<String>>,
+    /// Store the hash of a random secret no one keeps
+    /// ([`unusable_password`](ferrofin_common::cryptography::unusable_password))
+    /// as the user's password, in the default provider's format, so the user
+    /// never has an empty password, whatever provider they later belong to.
+    /// Single Sign-On sets it; LDAP, as upstream's plugin, does not.
+    pub unusable_password: bool,
 }
 
 /// The state of the server a policy save is checked against: the user's
@@ -1563,9 +1771,6 @@ pub fn policy_update_refusal(state: PolicyGuardState, policy: &UserPolicy) -> Op
 pub trait UserManager: Send + Sync {
     /// Gets all user rows.
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError>;
-
-    /// Gets the ids of all users.
-    async fn get_user_ids(&self) -> Result<Vec<Uuid>, ServiceError>;
 
     /// Ensures at least one user exists (first-run bootstrap).
     async fn initialize(&self) -> Result<(), ServiceError>;
@@ -1634,20 +1839,52 @@ pub trait UserManager: Send + Sync {
         Err(ServiceError::backend("Mesh signup approval is unavailable"))
     }
 
+    /// Creates the first-run administrator `name` and returns the new row, as
+    /// upstream's `InitializeAsync` creates its user (`UserManager.cs:745-772`):
+    /// `IsAdministrator`, `EnableContentDeletion` and
+    /// `EnableRemoteControlOfOtherUsers` are set on the new user before its one
+    /// save, and no policy is saved after it. [`Self::initialize`] creates the
+    /// same user under the host user's name.
+    ///
+    /// The default creates the user and then grants the three with
+    /// [`Self::update_policy`], so impls without a store of their own compile
+    /// unchanged; the concrete manager writes them with the user's other rows.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::InvalidInput`] for a name that is not valid or is
+    /// already taken, or whatever the save surfaces.
+    async fn create_first_admin(&self, name: &str) -> Result<UserEntity, ServiceError> {
+        let user = self.create_user(name).await?;
+        let user_id =
+            Uuid::parse_str(&user.id).map_err(|error| ServiceError::backend(error.to_string()))?;
+        let mut policy = self
+            .get_user_dto(&user, None)
+            .await?
+            .policy
+            .unwrap_or_default();
+        policy.is_administrator = true;
+        policy.enable_content_deletion = true;
+        policy.enable_remote_control_of_other_users = true;
+        self.update_policy(user_id, &policy).await?;
+        Ok(user)
+    }
+
     /// Creates a user `name` whose sign-ins belong to an outside
     /// authentication provider, set up as `setup` says, and returns the new
     /// row. Upstream's LDAP plugin calls `CreateUserAsync`, sets the provider
     /// ids and the folder access on the user, then saves it with
     /// `UpdateUserAsync`.
     ///
-    /// The concrete manager writes the row and `setup` in one transaction.
-    /// Created first and set up after, the account would for a moment be a
-    /// local one without a password, which the built-in provider signs in
-    /// with an empty password; upstream has that window. It also records the
-    /// "User … has been created" activity entry, as `CreateUserAsync` does.
-    /// The default creates the user and then saves `setup` with
-    /// [`Self::update_policy`], so impls without a store of their own compile
-    /// unchanged.
+    /// The concrete manager writes the row and `setup`, the unusable password
+    /// included, in one transaction. Created first and set up after, the
+    /// account would for a moment be a local one without a password, which
+    /// the built-in provider signs in with an empty password; upstream has
+    /// that window. It also records the "User … has been created" activity
+    /// entry, as `CreateUserAsync` does. The default creates the user, sets
+    /// the unusable password with [`Self::change_password`], and then saves
+    /// `setup` with [`Self::update_policy`], so impls without a store of
+    /// their own compile unchanged.
     ///
     /// # Errors
     ///
@@ -1661,6 +1898,11 @@ pub trait UserManager: Send + Sync {
         let user = self.create_user(name).await?;
         let user_id =
             Uuid::parse_str(&user.id).map_err(|error| ServiceError::backend(error.to_string()))?;
+        if setup.unusable_password {
+            // Still the default provider's user, which stores the hash.
+            self.change_password(user_id, &ferrofin_common::cryptography::unusable_password())
+                .await?;
+        }
         let mut policy = self
             .get_user_dto(&user, None)
             .await?
@@ -1688,10 +1930,15 @@ pub trait UserManager: Send + Sync {
     /// Deletes a user by id.
     async fn delete_user(&self, user_id: Uuid) -> Result<(), ServiceError>;
 
-    /// Resets a user's password to empty.
+    /// Resets a user's password to empty: [`Self::change_password`] with an
+    /// empty password.
     async fn reset_password(&self, user_id: Uuid) -> Result<(), ServiceError>;
 
     /// Changes a user's password.
+    ///
+    /// Once the password is saved the implementation writes the
+    /// "Password has been changed" activity entry, as C# `ChangePassword`
+    /// publishes `UserPasswordChangedEventArgs`, so callers write none.
     async fn change_password(&self, user_id: Uuid, new_password: &str) -> Result<(), ServiceError>;
 
     /// Authenticates a user by name/password, returning the row on success.
@@ -1707,6 +1954,34 @@ pub trait UserManager: Send + Sync {
         remote_endpoint: &str,
         is_user_session: bool,
     ) -> Result<Option<UserEntity>, ServiceError>;
+
+    /// Applies the account rules of a sign-in to `user`, whatever proved who
+    /// they are: the account is not disabled, a client outside the local
+    /// network (`remote_endpoint`) needs remote access, and the parental
+    /// schedule allows the sign-in now. These are the checks upstream's
+    /// `UserManager.AuthenticateUser` makes once a provider answered, in its
+    /// order.
+    ///
+    /// [`Self::authenticate_user`] applies them before it counts a wrong
+    /// password, so a disabled account is refused as disabled whatever
+    /// password was sent. A caller that signs a user in without
+    /// `authenticate_user` (the SSO flow) calls this itself before
+    /// `SessionManager::authenticate_direct`, which does not apply the rules:
+    /// Quick Connect signs in through it, and upstream's `AuthenticateDirect`
+    /// applies none. The concrete manager logs each refusal's `login failed`
+    /// warning with the rule's `reason`, so a caller need not log it again.
+    ///
+    /// No default body, so no implementation skips the rules unnoticed.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Forbidden`] with the message of the rule that refused,
+    /// or whatever the reads surface.
+    async fn ensure_sign_in_allowed(
+        &self,
+        user: &UserEntity,
+        remote_endpoint: &str,
+    ) -> Result<(), ServiceError>;
 
     /// Lists the available authentication providers.
     async fn get_authentication_providers(&self) -> Result<Vec<NameIdPair>, ServiceError>;
@@ -1766,8 +2041,8 @@ pub trait UserManager: Send + Sync {
     /// [`UserConfiguration`] and
     /// [`UserPolicy`] from the `Users` row plus
     /// its `Permissions`/`Preferences`/`AccessSchedules`. `server_id` is the
-    /// hosting application's system id; `remote_endpoint` is accepted for parity
-    /// (the profile-image cache tag it feeds is not yet ported).
+    /// hosting application's system id. Upstream's optional `remoteEndPoint`
+    /// argument is unused there, so it has no counterpart here.
     async fn get_user_dto(
         &self,
         user: &UserEntity,
@@ -1800,8 +2075,7 @@ pub trait UserManager: Send + Sync {
             .get_user_dto(user, None)
             .await?
             .configuration
-            .map(|c| c.latest_items_excludes)
-            .unwrap_or_default())
+            .map_or_default(|c| c.latest_items_excludes))
     }
 
     /// The cache tag of `user`'s profile image (C#
@@ -2013,6 +2287,10 @@ fn _assert_object_safe_user_manager(_: &dyn UserManager) {}
 #[async_trait]
 pub trait UserDataSaveListener: Send + Sync {
     /// Handles a successfully persisted write. Listener failures must not undo it.
+    ///
+    /// The user-data manager polls this once inline, as the event fires, and
+    /// runs whatever is left in a detached task, which can outlast the request:
+    /// decide on any live setting before the first await that can pend.
     async fn user_data_saved(
         &self,
         user_id: Uuid,
@@ -2441,16 +2719,19 @@ pub trait UserViewManager: Send + Sync {
     /// Gets the top-level views for a user.
     async fn get_user_views(&self, user_id: Uuid) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
-    /// Gets the top-level views including any the user hid from their home
-    /// screen. Used by profile settings so hidden views can be re-enabled.
-    /// Managers that do not implement hidden-view filtering can use the
-    /// ordinary view list for both requests.
-    async fn get_user_views_with_hidden(
+    /// Gets the top-level views `query` asks for: port of
+    /// `UserViewManager.GetUserViews(UserViewQuery)`. `include_hidden` keeps
+    /// the views the user hid from their home screen (profile settings use it
+    /// so hidden views can be re-enabled), `include_external_content` the
+    /// Live TV view, and `preset_views` lists a library of a named type as its
+    /// shadow view. Managers that implement none of them can use the ordinary
+    /// view list for every request.
+    async fn get_user_views_with_query(
         &self,
         user_id: Uuid,
-        include_hidden: bool,
+        query: &crate::options::UserViewQuery,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        let _ = include_hidden;
+        let _ = query;
         self.get_user_views(user_id).await
     }
 
@@ -2460,8 +2741,9 @@ pub trait UserViewManager: Send + Sync {
     /// [`get_user_root_children`](Self::get_user_root_children) instead.
     ///
     /// Port of `LibraryController.GetMediaFolders`, which returns
-    /// `GetUserRootFolder().Children` sorted by `SortName`, less the libraries
-    /// whose options disable them. Unlike
+    /// `GetUserRootFolder().Children` and the playlists folder sorted by
+    /// `SortName` in the request culture, less the libraries whose options
+    /// disable them. Unlike
     /// [`get_user_views`](Self::get_user_views) (the library collection folders
     /// only), this also includes the playlists folder
     /// ([`BaseItemKind`]`::PlaylistsFolder`, `ManualPlaylistsFolder` to
@@ -2562,6 +2844,13 @@ pub struct PinnedSourcePolicy {
 /// direct-provider internals are dropped for v1.
 #[async_trait]
 pub trait MediaSourceManager: Send + Sync {
+    /// A scoped resolver must keep its captured input even when a related job
+    /// or a tuner supplies a candidate source. Its static lookup reauthorizes
+    /// the original viewer and the current library on every read.
+    fn has_pinned_input(&self) -> bool {
+        false
+    }
+
     /// Fresh raw operation permissions for this pin's captured viewer, after
     /// validating the account, schedule and current/captured classification.
     /// No caller-selected user or cached policy may substitute for that viewer.
@@ -2744,7 +3033,8 @@ pub trait MediaSourceManager: Send + Sync {
         Ok(map)
     }
 
-    /// Gets the playback media sources for an item and user.
+    /// Gets the playback media sources for an item and user. A nil `user_id`
+    /// is no user, upstream's `null` `User`: nothing per-user is applied.
     async fn get_playback_media_sources(
         &self,
         item_id: Uuid,
@@ -2772,6 +3062,11 @@ pub trait MediaSourceManager: Send + Sync {
     }
 
     /// Gets the static (non-probed) media sources for an item.
+    ///
+    /// An item that cannot have any (one that is not a video, an audio item
+    /// or a Live TV channel: a folder, a by-name item, a photo, a book) is
+    /// [`ServiceError::InvalidInput`], as upstream's `GetStaticMediaSources`
+    /// throws `ArgumentException` for an item that is not `IHasMediaSources`.
     async fn get_static_media_sources(
         &self,
         item_id: Uuid,
@@ -2810,30 +3105,42 @@ pub trait MediaSourceManager: Send + Sync {
     /// Port of the selection in `StreamingHelpers.GetStreamingState`: an open
     /// live stream (`live_stream_id`) wins outright, since its source is the
     /// buffered copy of the tuner and the static sources would dial it again.
-    /// Otherwise the item's static sources (unsubstituted: the server reads
-    /// the file itself), taking the one `media_source_id` names, the first when
+    /// Otherwise the source of the transcode job the request's `PlaySessionId`
+    /// names (`job_source`, upstream's `GetTranscodingJob(PlaySessionId)
+    /// .MediaSource`), whatever `media_source_id` says. Otherwise the item's
+    /// playback sources for no user and unsubstituted, as the server reads the
+    /// file itself (`GetPlaybackMediaSources(item, null, false, false)`:
+    /// symlinks resolved, placeholders dropped, the queried version first, then
+    /// widest first), taking the one `media_source_id` names, the first when
     /// none is named, and the first when the named id is the item's own. An id
     /// naming no source is `NotFound`, a deliberate divergence: upstream fails
     /// the request by accident, `400` for an unknown GUID (a null-source
     /// `ArgumentNullException`) and `500` for a non-GUID (`Guid.Parse`).
-    ///
-    /// TODO: two upstream steps are not ported. Upstream picks from
-    /// `GetPlaybackMediaSources`, whose list has symlinked paths resolved and is
-    /// ordered by `SortMediaSources` (placeholders dropped, widest first after
-    /// the preferred version). It also first reuses the source of the
-    /// `PlaySessionId`'s running transcode job. Fix path: select from
-    /// [`Self::get_playback_media_sources`] once it can be called without a
-    /// user, and look the job up through the transcode manager.
     async fn get_stream_media_source(
         &self,
         item_id: Uuid,
         media_source_id: Option<&str>,
         live_stream_id: Option<&str>,
+        job_source: Option<&MediaSourceInfo>,
     ) -> Result<MediaSourceInfo, ServiceError> {
-        if let Some(live_stream_id) = live_stream_id.map(str::trim).filter(|id| !id.is_empty()) {
-            return self.get_live_stream(live_stream_id).await;
-        }
-        let sources = self.get_static_media_sources(item_id, false, None).await?;
+        let live = live_stream_id.map(str::trim).filter(|id| !id.is_empty());
+        let sources = if self.has_pinned_input() {
+            if live.is_some() {
+                return Err(ServiceError::Forbidden(
+                    "live input outside source scope".into(),
+                ));
+            }
+            self.get_static_media_sources(item_id, false, None).await?
+        } else {
+            if let Some(id) = live {
+                return self.get_live_stream(id).await;
+            }
+            if let Some(source) = job_source {
+                return Ok(source.clone());
+            }
+            self.get_playback_media_sources(item_id, Uuid::nil(), false, false)
+                .await?
+        };
         let chosen = match media_source_id.filter(|id| !id.is_empty()) {
             Some(id) => match sources.iter().position(|s| s.id_matches(id)) {
                 Some(i) => sources.into_iter().nth(i),
@@ -2845,6 +3152,21 @@ pub trait MediaSourceManager: Send + Sync {
             None => sources.into_iter().next(),
         };
         chosen.ok_or_else(|| ServiceError::NotFound(format!("no media source for item {item_id}")))
+    }
+
+    /// The container ffmpeg is told `source` holds: upstream's
+    /// `EncodingJobInfo.InputContainer`, copied from `MediaSourceInfo.Container`,
+    /// which upstream fills with the item's probed container
+    /// (`BaseItem.Container`), the path's extension only when none was stored
+    /// (`BaseItem.GetVersionInfo`). Ferrofin's sources report the extension,
+    /// so a transcode asks here. This default answers the source's own
+    /// container. Fix path: gl-1877; once a source reports the probed
+    /// container, every implementation answers the source's own.
+    async fn input_container(
+        &self,
+        source: &MediaSourceInfo,
+    ) -> Result<Option<String>, ServiceError> {
+        Ok(source.container.clone())
     }
 
     /// The media source a playback report names: the open live stream
@@ -2927,14 +3249,6 @@ pub trait MusicManager: Send + Sync {
         dto_options: &DtoOptions,
     ) -> Result<Vec<BaseItemEntity>, ServiceError>;
 
-    /// Builds an instant mix seeded by an artist item.
-    async fn get_instant_mix_from_artist(
-        &self,
-        artist_id: Uuid,
-        user_id: Option<Uuid>,
-        dto_options: &DtoOptions,
-    ) -> Result<Vec<BaseItemEntity>, ServiceError>;
-
     /// Builds an instant mix seeded by genre names.
     async fn get_instant_mix_from_genres(
         &self,
@@ -2971,16 +3285,6 @@ pub trait LibraryMonitor: Send + Sync {
     /// restart at a time, each reading the structure when it runs, so the
     /// watches end up matching the latest one.
     fn restart(&self);
-
-    /// Signals that a change at `path` is beginning (suppress self-triggering).
-    async fn report_file_system_change_beginning(&self, path: &str) -> Result<(), ServiceError>;
-
-    /// Signals that a change at `path` is complete, optionally refreshing it.
-    async fn report_file_system_change_complete(
-        &self,
-        path: &str,
-        refresh_path: bool,
-    ) -> Result<(), ServiceError>;
 
     /// Signals that `path` changed on disk, as the filesystem watcher saw it
     /// (a refresh it starts is labelled [`ScanTrigger::Watcher`]).
@@ -3032,6 +3336,22 @@ pub trait RecordingLibrary: Send + Sync {
     /// `RecordingsManager.TriggerRefresh(path)`: queues the refresh of the item
     /// nearest `path`, which also drops the item of a file that has gone.
     async fn refresh_path(&self, path: &str) -> Result<(), ServiceError>;
+
+    /// `ILibraryManager.FindByPath(path, isFolder)`: the id of the item at
+    /// exactly `path` (stored as it is, or in its `%AppDataPath%` form), a
+    /// folder or not as `is_folder` says, the newest `DateCreated` first.
+    async fn find_by_path(&self, path: &str, is_folder: bool)
+    -> Result<Option<Uuid>, ServiceError>;
+
+    /// The files below the folder `folder_id`, with their paths, newest
+    /// `DateCreated` first: what `RecordingsManager.EnforceKeepUpTo` asks of a
+    /// series folder (`GetItemList` with `Recursive`, `IsFolder = false` and
+    /// `IsVirtualItem = false`, then `IsFileProtocol`).
+    async fn files_under(&self, folder_id: Uuid) -> Result<Vec<(Uuid, String)>, ServiceError>;
+
+    /// `ILibraryManager.DeleteItem(item, new DeleteOptions { DeleteFileLocation
+    /// = true }, true)`: the item goes, with its files.
+    async fn delete_item(&self, id: Uuid) -> Result<(), ServiceError>;
 }
 
 fn _assert_object_safe_recording_library(_: &dyn RecordingLibrary) {}
@@ -3196,6 +3516,33 @@ pub trait VirtualFolderManager: Send + Sync {
         Ok(self.get_virtual_folders().await?.into())
     }
 
+    /// Every location the libraries list, read afresh, for deleting the folder
+    /// of a location no library lists any more (`AggregateFolder.ValidateChildren`);
+    /// `None` while that list cannot be known whole. A location left out of it
+    /// reads as removed and takes every item under it, so `None` covers no
+    /// library configured, a shortcut that did not resolve, and a library
+    /// listing no location without readable options that list none either.
+    /// A library created with no folder adds no location, as upstream's root
+    /// reads it. The same list, after the root's own path, is the root's
+    /// `PhysicalLocationsList`, so it comes in the order upstream's root
+    /// gathers it: each library and each of its shortcuts as its folder lists
+    /// them.
+    ///
+    /// The default lists the folders afresh through
+    /// [`get_virtual_folders`](Self::get_virtual_folders), each library's
+    /// locations sorted as that listing gives them, so not in upstream's
+    /// order, and answers `None` while any library lists no location, since
+    /// it cannot tell those cases apart.
+    async fn locations_for_removal(&self) -> Result<Option<Vec<String>>, ServiceError> {
+        let folders = self.get_virtual_folders().await?;
+        if folders.is_empty() || folders.iter().any(|f| f.locations.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(
+            folders.into_iter().flat_map(|f| f.locations).collect(),
+        ))
+    }
+
     /// Adds a virtual folder with the given name, optional collection type,
     /// media paths, and library options.
     ///
@@ -3305,7 +3652,9 @@ pub trait VirtualFolderManager: Send + Sync {
     /// (`CollectionFolder.UpdateLibraryOptions`): looks the library up by its
     /// item id, creates a shortcut for any newly-referenced media path, then
     /// persists the supplied [`LibraryOptions`] to `options.xml`. A library id
-    /// that resolves to no folder is a [`ServiceError::NotFound`].
+    /// that resolves to no folder is a [`ServiceError::NotFound`]; a new media
+    /// path that is empty or blank is a [`ServiceError::InvalidInput`], and
+    /// nothing is written.
     ///
     /// The lookup is by name here: at this filesystem seam the DB item-id of a
     /// collection folder is not modeled, so the caller resolves the id to the
@@ -3395,8 +3744,9 @@ pub trait RemoteSimilarItemsProvider: Send + Sync {
     fn supports(&self, item_kind: BaseItemKind) -> bool;
 
     /// How long the manager may reuse this provider's results from disk.
-    /// `None` disables caching for it.
-    fn cache_duration(&self) -> Option<std::time::Duration> {
+    /// `None` disables caching for it. Async because upstream's
+    /// `CacheDuration` reads the plugin's settings each time it is asked.
+    async fn cache_duration(&self) -> Option<std::time::Duration> {
         None
     }
 

@@ -1,7 +1,7 @@
 # Feature status
 
-**Parity: 65 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-14 compared against v12.2 and owed a re-check, 9 subsystem rows (as of 2026-11-03; the
+**Parity: 76 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
+13 compared against v12.2 and owed a re-check, 10 subsystem rows (as of 2026-11-11; the
 `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
@@ -54,8 +54,9 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   none of the media is deleted). Deep-verified for
   `movies` / `tvshows` / `music` / `homevideos` / `musicvideos` / `mixed` / untyped
   libraries; `books` is scanned too but is **not** deep-verified — see the entry below.
-  `boxsets` is the one library type not resolved off disk (its members are curated through
-  the collection API). A rescan reprocesses only what changed: see
+  A `boxsets` library resolves only its box sets: each `… [boxset]` folder in
+  `{data}/collections`, or each folder there holding a `collection.xml`, as Jellyfin's
+  `BoxSetResolver` does (their members are curated through the collection API). A rescan reprocesses only what changed: see
   [What a library scan does](#what-a-library-scan-does) below, and
   [`gates/verify/`](../gates/verify/README.md) to check it against any running server. Movie and
   episode probes download missing subtitles in the library's configured languages,
@@ -79,8 +80,9 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
     downloaded, keep working.
 - **Sessions & playback** — sessions, playstate reporting, remote control, capabilities, and
   the **WebSocket push** messages clients rely on (`UserDataChanged`, session updates, …).
-- **Playlists & collections** — create/edit/reorder/share, membership, stored in Jellyfin's
-  `Data`-JSON shape, the same source of truth Jellyfin itself reads.
+- **Playlists & collections** — create/edit/reorder/share and membership, in Jellyfin's
+  `LinkedChildren` table. A playlist's owner and shares live in Ferrofin's permission tables,
+  imported once from Jellyfin's `Data` JSON and written back to it on every change.
   - **Accepted divergence:** a playlist's items listing and a reorder leave out a member from a
     library the user was not given, where Jellyfin lists it and hides only what the member's
     rating or tags rule out. Library access is a boundary here. What is stored stays: adding
@@ -103,6 +105,11 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
     bracket (`scale=(iw*2):ih)`), which ffmpeg's expression parser rejects, so the
     transcode never starts. Ferrofin emits the balanced form, which Jellyfin's own image
     extraction has used since 12.3.
+  - **Accepted divergence (a fix, not a gap):** a video rotated by 90 degrees (a portrait
+    phone video) is sized at its displayed size. Jellyfin sizes it at its stored, landscape
+    size: asked for a bitrate at or above the source's with no size, it shrinks a
+    1080x1920 video to 606x1080, and its playlist `RESOLUTION` reads landscape (720x405
+    for a 720x1280 encode). Ferrofin keeps the 1080x1920 and reports the size it encodes.
 - **Hardware transcoding** — **NVENC, VAAPI and QSV**. Decode, scale, deinterlace, rotate,
   HDR→SDR tonemap and subtitle compositing all run on the GPU where the driver supports
   it, with the pipeline chosen from a runtime probe of the device rather than from
@@ -117,8 +124,9 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
     is passed exactly as Jellyfin passes it.
 - **Live TV** — M3U **and HDHomeRun** tuners + XMLTV **and Schedules Direct** guides,
   channels/programs, DB-backed DVR timers & recordings, with each recording folder a library of
-  its own, so a finished recording is scanned like any other media. A recording in progress is
-  listed by `/LiveTv/Recordings` and joins its library when it ends. The Schedules Direct provider is a
+  its own: a recording is the library item of its file, which `/LiveTv/Recordings` lists. A
+  recording in progress joins its library as it starts, playable while it grows, and is probed
+  when it ends. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
   program details and artwork, SD's error codes and daily limits); it is verified against
   Jellyfin's own JSON fixtures and a fake SD API, and **has not been run against a real
@@ -177,8 +185,8 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
 - **Photos & books** — a home-videos library resolves its images into `Photo` items with
   their EXIF read off the file (camera, exposure, GPS, orientation, date taken); a books
   library resolves `.epub`/`.cbz`/… into `Book` items with `ComicInfo`/`ComicBookInfo`/OPF
-  metadata and the cover extracted from the archive: a comic's from a ZIP, 7z or tar archive
-  whatever its extension (a RAR `.cbr` gets none yet).
+  metadata and the cover extracted from the archive: a comic's from a ZIP, 7z, tar or RAR
+  archive whatever its extension (RAR through an external `7z` or `bsdtar`).
 - **Item links & id fields** — the "Links" row (IMDb/TMDB/MusicBrainz/…) and the per-kind
   external-id fields the Identify dialog offers.
 - **Backup & restore.**
@@ -187,13 +195,19 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
 
 Wired and working, with a documented limitation or lighter verification:
 
+- **Adopting a Jellyfin database, and going back** — a 10.11.8 to 12.4 database adopted in place
+  ([adoption gate](../gates/adoption/README.md)); `ferrofin-server export-jellyfin` copies a
+  stopped data directory into one that Jellyfin 12.4's docker image starts on, checked on 22
+  synthetic libraries before every release ([round-trip gate](../gates/roundtrip/README.md)).
+  The export writes the docker layout only, for Jellyfin 12.4 only; its other limits, and
+  what is not tested, are in [Export to Jellyfin](INSTALL.md#export-to-jellyfin).
 - **Ferrofin settings page** — Ferrofin's own, with no Jellyfin counterpart, so checked in
   jellyfin-web only. Dashboard → Plugins → **Ferrofin Settings** → Settings, or the dashboard menu's
   Ferrofin Settings entry, lists every Ferrofin setting in nine tabs in a pane on the left, with a
   search across them, grouped by tab, and filters for changed settings and read-only ones. Each has
   a readable name with its key, variable, flag and default below, what sets it (`config.toml`,
-  environment variable or flag), and, for each one the page may not change, its value with a lock,
-  why and where it is changed instead. Secrets are shown to administrators, marked as secrets. The
+  the Networking page, environment variable or flag), and, for each one the page may not change,
+  its value with a lock, why and where it is changed instead. Secrets are shown to administrators, marked as secrets. The
   rest are edited there, each on one line with its default shown while unset: Save writes the
   changes of every tab to `config.toml`, a refused value shows the server's message next to it,
   Reset to default removes the key, and Restart now applies them, all but the few that need a full
@@ -213,6 +227,17 @@ Wired and working, with a documented limitation or lighter verification:
   divergences (off by default, an outage not counted toward lockout, the last administrator
   never demoted, timeouts, a blank reset refused, among others) are listed in
   [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#ldap-auth).
+- **Single Sign-On (OpenID Connect)** — Ferrofin's own internal plugin, compiled in and off
+  until an administrator enables it under Dashboard → Plugins ([`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md)).
+  Jellyfin has no counterpart, so there is nothing to compare against. A "Sign in with" button on
+  jellyfin-web's login page for each provider; accounts created at a first sign-in or linked by
+  hand, matched by issuer and subject; a required role, and role sync for the administrator flag,
+  libraries and Live TV; linking at `/sso/link`; profile pictures from the `picture` claim; native
+  apps signed in by approving their Quick Connect code at `/sso/quickconnect`. Proven against
+  Keycloak 26.7 by the `#[ignore]`d live test and from jellyfin-web 12.4. **Not tried yet: other
+  identity providers, a real native app approving its Quick Connect code (only the requests an app
+  makes), native apps' login screens, the Android app, and a private certificate authority.**
+  Nothing of the community SSO-Auth plugin is imported.
 - **`LiveTv/Programs` filter params** — a few query params (3 ops) are accepted but not yet
   honored as filters.
 - **Similar items** — the local weighted genre/tag/people scorer always runs; the remote
@@ -253,25 +278,90 @@ Wired and working, with a documented limitation or lighter verification:
     the ComicBookInfo JSON in a `.cbz`'s archive comment, and EPUB/OPF Dublin Core + Calibre
     fields, with the cover extracted from the archive. There is still no *remote* book
     provider — that is the third-party Bookshelf plugin.
-  - **`.cbr` / `.cb7`** are recognized and browsable, but yield no embedded metadata or
-    cover: those are RAR and 7z archives, and neither has a maintained pure-Rust reader
-    worth the dependency. `.cbz` and `.cbt` are fully read.
-- **Photo keywords** — the EXIF pass fills every field Jellyfin's does except `Genres` and
-  `Tags`, which upstream aggregates from XMP/IPTC keywords.
+  - A book's runtime is its pages × 10000 ticks, as Jellyfin 12's probe sets it, so reading
+    progress shows as a share of the pages: a comic counts its archive's entries other than
+    folders (ZIP, 7z or tar, read from the archive's directory only), a PDF its page tree's
+    count as PDFium reads it for Jellyfin: opened with the empty user password when it is
+    encrypted, its cross-reference table rebuilt from a scan of the file when the offsets are
+    wrong (not for a PDF over 128 MiB, which Jellyfin still scans), and its page tree walked when
+    `/Count` is implausible. A PDF with another user password is not counted, as in Jellyfin. It
+    is counted when the book is added, when its file changes and when its metadata is refreshed,
+    as Jellyfin does, and also on any scan while a `.cbz`, `.cb7`, `.cbt` or PDF still has one
+    second, so books added by an older release are counted by the next scan. An `.epub`
+    has one second, as upstream. A RAR `.cbr` is not counted yet, though its cover is read
+    (below); a new one has one second. **Accepted divergence:** `.mobi`, `.azw` and `.azw3` keep one second
+    where upstream gives them no runtime, because with none every stop marks the book played
+    and clears its position.
+  - **`.cbr` / `.cb7` / `.cbt`** yield no embedded metadata, as upstream reads the archive's
+    `ComicInfo.xml` and ComicBookInfo comment only from a `.cbz`; a sidecar still applies.
+    A comic's cover is read from what its content is, whatever its extension says: a ZIP, 7z
+    or tar archive in process, a RAR one through `7z` found on `PATH` (`bsdtar` when 7z is
+    absent or cannot decode RAR). The Docker image ships 7z with its RAR plugin; without a
+    tool, a RAR comic gets no cover and the server logs that once
+    ([`INSTALL.md`](INSTALL.md#rar-comics) for bare metal).
+- **Photo keywords** — a photo's comment (its `Overview`) is the first of its XMP packet's
+  (`dc:description`, else `exif:UserComment`), its IPTC caption's, its EXIF comment's, then a JPEG's
+  COM segment's or a PNG's `Description` or `Comment` text, as Jellyfin's is. Its other fields come
+  from the EXIF alone, where Jellyfin takes an XMP or IPTC value first, and `Genres` and `Tags` are
+  not set: Jellyfin empties a photo's genres and makes its XMP or IPTC keywords its tags. A photo
+  whose XMP packet, IPTC caption or PNG text chunk Jellyfin's tag library cannot read is left
+  alone there, its EXIF fields too; Ferrofin reads the rest of such a photo.
+- **Photo comment character sets** — **Accepted divergence:** a photo's EXIF comment
+  (its `Overview`) reads as Jellyfin reads it where Jellyfin's text is readable, and as the
+  text where it is not. Jellyfin 12.4 reads a comment under the `ASCII` or the all-zero code
+  as Latin-1, so UTF-8 `café` shows as `cafÃ©`, and one under `UNICODE` as UTF-8, so the
+  UTF-16 that ExifTool and Exiv2 write shows empty or cut to its first letter. Ferrofin reads
+  UTF-8 when the text is valid UTF-8, else Latin-1 as Jellyfin does; under `UNICODE` it reads
+  UTF-8 only when the text also holds no NUL, and UTF-16 in the EXIF block's byte order
+  otherwise, unless a byte-order mark says which. So UTF-8 padded with a NUL under `UNICODE`,
+  which Jellyfin reads, comes out garbled. The texts that name no character set follow the same
+  rule, UTF-8 when valid, else Latin-1: an IPTC caption, which Jellyfin reads as Latin-1, and a
+  JPEG COM segment or a PNG text chunk, which it reads as UTF-8 (a Latin-1 `é` shows as `�`).
+  A PNG `iTXt` comment reads as its text; Jellyfin's tag library keeps four NUL characters before
+  it, a bug not ported.
+- **Photo EXIF in WebP, AVIF and PNG** — **Accepted divergence:** Ferrofin reads the EXIF a
+  WebP, an AVIF or a PNG's `eXIf` chunk holds (date taken, title, caption, rating, camera,
+  GPS, exposure). Jellyfin 12.4 lists these formats as photos, but its tag library cannot
+  open a WebP or an AVIF, so it keeps none of those fields for them, and never reads a PNG's
+  `eXIf` chunk, so a PNG keeps only what its text chunks or XMP hold.
 - **Playlist files are read, never written** — a library scan makes a playlist of each
   `.m3u`/`.m3u8`/`.pls`/`.wpl`/`.zpl` file in a music or untyped library and of each folder
   named `… [playlist]` or holding a `playlist.xml` (members from the file, or from the
-  folder's `playlist.xml`), as Jellyfin's `PlaylistResolver` does. Of a folder's
-  `playlist.xml` only the members and the media type are read so far — its title, overview,
-  shares and lock are not — and Ferrofin does not write it back after a refresh, as Jellyfin
-  does where it saves XML metadata. Such a playlist belongs to nobody and is open to everyone,
-  so, as on Jellyfin, nobody may edit it and the file is never rewritten. Where Jellyfin 12.2
-  saves XML metadata into the library (a library whose metadata savers are unset), the
-  `<name>.xml` sidecar it writes beside a playlist file hides the file's entries and the
-  playlist stays empty; Ferrofin always reads the entries and never that sidecar.
-  `collection.xml` is still not read or written. A collection made in Ferrofin gets
-  Jellyfin's `{data}/collections/<name> [boxset]` folder (ones made before that stay
-  folderless), and its membership lives in the `LinkedChildren` table, as Jellyfin 12 keeps it.
+  folder's `playlist.xml`), as Jellyfin's `PlaylistResolver` does. A playlist file belongs to
+  nobody and is open to everyone, so, as on Jellyfin, nobody may edit it and the file is never
+  rewritten. Where Jellyfin 12.2 saves XML metadata into the library (a library whose metadata
+  savers are unset), the `<name>.xml` sidecar it writes beside a playlist file hides the
+  file's entries and the playlist stays empty; Ferrofin always reads the entries and neither
+  reads nor writes that sidecar.
+- **A playlist folder's `playlist.xml`** is read as Jellyfin reads it, when it changes or on a
+  full refresh: its title, overview, lock, locked fields, genres, studios, tags, dates and
+  ratings, its media type, its shares (who may see and edit the playlist) and, for a folder in
+  a media library, its members. Shares merge as Jellyfin merges them: a scan or refresh that
+  replaces takes the file's (an empty `<Shares />` removes every share), "Search for missing
+  metadata" adds the file's to the stored ones. Ferrofin writes the file as Jellyfin writes it,
+  with the owner, the members and the shares, on every change to the playlist and every
+  refresh that saves it: always for a playlist made in Ferrofin (`{data}/playlists`), and for a
+  playlist folder in a media library only when that library opts in, as for a box set below.
+  The first start of a version with this writes the file of every playlist in `{data}/playlists`
+  from the database, so a file Jellyfin wrote before the database was adopted cannot bring back
+  a share, name or lock changed in Ferrofin since.
+  A collection made in Ferrofin gets
+  Jellyfin's `{data}/collections/<name> [boxset]` folder (ones made before 1.4.0 get it, and the
+  id it derives, at the first boot of 1.5.2 or later), and its membership lives in the
+  `LinkedChildren` table, as Jellyfin 12 keeps it. A scan of the Collections library stores a box
+  set for each such folder that has none and removes the box sets whose folder is gone, as
+  Jellyfin's does; one the boot repair could not give a folder stays. A box set's
+  `collection.xml` is written into its folder as Jellyfin writes it (on every member added or
+  removed, every metadata edit and every refresh that downloads metadata), and read back when it
+  changes or on a full refresh: its title, overview, locks, display order, ratings, dates,
+  genres, studios, tags, people and provider ids. Its members are read only for a box set
+  outside the data directory, as on Jellyfin 12; in `{data}/collections` the `LinkedChildren`
+  table decides, so, as on Jellyfin 12, a box set stored again from its folder (after the
+  library was removed and made again) gets its title and metadata back but comes back empty.
+  The file is written into a box-set folder inside a media library only when that library opts
+  in: it lists its metadata savers and "Emby Xml" is among them, or, without such a list, it
+  saves metadata into its media folders ("Save artwork into media folders"). Otherwise a file
+  already there is left as it is; in a library without a saver list Jellyfin rewrites it.
 
 ## Not implemented (by design)
 
@@ -337,7 +427,12 @@ everything under it.
 - **Replace all metadata**: as **Search for missing metadata**, but the NFO's and the
   providers' values replace the item's unlocked values, and an unlocked field none of them
   supplies is cleared. When a provider failed and none answered (none could be reached,
-  say), nothing is cleared: the NFO's values still replace, and the rest stays.
+  say), nothing is cleared: the NFO's values still replace, and the rest stays. With
+  **Replace existing images** ticked, the item's artwork is removed first, so the refresh
+  supplies it afresh: the copies in Ferrofin's metadata folder, and the artwork beside the
+  item where Ferrofin saves it (beside a box set, playlist, genre, person or studio, and in
+  the media folder of a library that saves artwork into media folders, except a home-video
+  library with photos). A file beside the item that it does not list stays.
 
 Locks hold under all three choices. A field unticked under the metadata editor's **Enabled
 Fields** keeps its value. An item with **Lock this item to prevent future metadata
@@ -360,22 +455,28 @@ for the same delay, with or without real time monitoring. Notification bodies ca
 camelCase keys (`{"updates":[{"path":…}]}`); request bodies bind in any letter case, as Jellyfin's do.
 Either way, as Jellyfin's `FileRefresher` does, the scan starts at the nearest item already
 in the library and runs **Scan for new and updated files** on it. For a new episode in a
-season folder that is its season: the episode is added, the season (whose folder changed)
-is refreshed, the season's other episodes are checked but not probed or saved unless they
-changed too, and nothing else in the library is walked. For an episode in the series
+season folder that is its season: the episode is added, the season is checked and left as
+it was (a folder item stores no modification date, as in Jellyfin, so a change to its folder
+does not make it due for a refresh), the season's other episodes are checked but not probed
+or saved unless they changed too (a lone episode counts as changed once a second joins its
+folder, which changes its shared-folder flag, `IsInMixedFolder`), and nothing else in the
+library is walked. For an episode in the series
 folder itself (no season folders) it is the series. The series' **Date Episode Added** moves at once,
 where Jellyfin waits for the series' own next refresh. Measured with every Series, Season
 and Episode downloader off: a new episode appears about `LibraryMonitorDelay` seconds after
 its file lands (5.1 s with a 5 s delay), and the scan itself takes about 50 ms. Provider
-requests come on top: the new episode's first refresh asks every checked downloader, and
-the season's folder change asks the season providers.
+requests come on top: the new episode's first refresh asks every checked downloader
+(TheMovieDb's requests for an episode are under its season's path, `/tv/{id}/season/{n}`).
+The season's own providers are not asked because of the new episode.
 
 ### Accepted divergences (fixes, not gaps)
 
 - **An episode's season and episode numbers are read only from its path below the library
   folder.** Jellyfin reads the whole path, so a folder above the library named like
   `media-v12-2` or `disk1-2` puts an episode whose own name has no numbers (a bonus video,
-  say) into season 12 or 1. In Ferrofin that episode stays in the unnumbered season.
+  say) into season 12 or 1. In Ferrofin that episode stays in the unnumbered season, and a
+  video loose in a TV library's own folder whose name reads as no episode takes no numbers
+  from that folder's path.
 
 ### Known limits
 

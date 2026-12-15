@@ -19,15 +19,18 @@ chrono.workspace = true
 image = { workspace = true, default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 kamadak-exif.workspace = true
 webp.workspace = true
-jpeg-encoder.workspace = true
-jpeg-decoder.workspace = true
+turbojpeg.workspace = true
 blurhash.workspace = true
+fast_image_resize.workspace = true
+flate2.workspace = true
+quick-xml.workspace = true
 thiserror = { workspace = true, default-features = true }
 tracing.workspace = true
 uuid = { workspace = true, default-features = true, features = ["serde", "v4"] }
 tokio = { workspace = true, default-features = true, features = ["full", "rt", "sync"] }
 
 [dev-dependencies]
+jpeg-encoder.workspace = true
 rstest.workspace = true
 tempfile = { workspace = true, default-features = true }
 tokio = { workspace = true, default-features = true, features = ["full", "macros", "rt"] }

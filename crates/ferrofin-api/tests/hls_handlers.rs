@@ -15,11 +15,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
-use ferrofin_api::test_support::minimal_base_item;
+use ferrofin_api::test_support::{FixedAuth, minimal_base_item};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::entities_media::MediaAttachment;
 use ferrofin_model::querying::QueryResult;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::filesystem::OpenedFile;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_encoding::{
     AttachmentExtractor, ExtractedAttachment, HlsStreamManager, HlsStreamRequest, ServedFile,
@@ -39,7 +40,7 @@ struct Recorded {
     last: Mutex<Option<HlsStreamRequest>>,
     stopped: Mutex<Vec<(Option<String>, Option<String>)>>,
     stop_authority: Mutex<Vec<(uuid::Uuid, bool)>>,
-    resolved: Mutex<Vec<(String, bool)>>,
+    resolved: Mutex<Vec<(String, bool, Option<String>)>>,
     stream_bytes: std::sync::atomic::AtomicUsize,
     stream_completed: std::sync::atomic::AtomicUsize,
 }
@@ -52,6 +53,9 @@ struct FakeHls {
     rec: Arc<Recorded>,
     /// When set, every method fails with this error (drives the error paths).
     fail: Option<ServiceError>,
+    /// The transcode job [`HlsStreamManager::get_transcoding_job`] finds for
+    /// its play session.
+    running: Option<TranscodingJobHandle>,
 }
 
 impl FakeHls {
@@ -145,12 +149,13 @@ impl HlsStreamManager for FakeHls {
         &self,
         file_name: &str,
         require_m3u8: bool,
+        playlist_id: Option<&str>,
     ) -> Result<ServedFile, ServiceError> {
-        self.rec
-            .resolved
-            .lock()
-            .unwrap()
-            .push((file_name.to_owned(), require_m3u8));
+        self.rec.resolved.lock().unwrap().push((
+            file_name.to_owned(),
+            require_m3u8,
+            playlist_id.map(ToOwned::to_owned),
+        ));
         self.served(if require_m3u8 {
             "application/vnd.apple.mpegurl"
         } else {
@@ -193,6 +198,13 @@ impl HlsStreamManager for FakeHls {
         self.stop_encoding(request).await
     }
 
+    async fn stop_encoding_awaiting_deletion(
+        &self,
+        _request: &HlsStreamRequest,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("StopEncodingProcess does not await KillTranscodingJobs")
+    }
+
     async fn ping_transcoding_job(
         &self,
         play_session_id: &str,
@@ -208,13 +220,17 @@ impl HlsStreamManager for FakeHls {
     }
     async fn get_transcoding_job(
         &self,
-        _play_session_id: &str,
+        play_session_id: &str,
     ) -> Result<Option<TranscodingJobHandle>, ServiceError> {
-        Ok(None)
+        Ok(self.running.clone().filter(|job| {
+            job.play_session_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(play_session_id))
+        }))
     }
 }
 
-/// A fake [`AttachmentExtractor`] returning fixed bytes + MIME.
+/// A fake [`AttachmentExtractor`] returning a file of fixed bytes + MIME.
 struct FakeAttachments {
     mime: Option<String>,
     data: Vec<u8>,
@@ -238,7 +254,11 @@ impl AttachmentExtractor for FakeAttachments {
                 mime_type: self.mime.clone(),
                 delivery_url: None,
             },
-            data: self.data.clone(),
+            file: OpenedFile {
+                path: "font.ttf".to_owned(),
+                length: self.data.len() as u64,
+                reader: Box::new(std::io::Cursor::new(self.data.clone())),
+            },
         })
     }
 
@@ -252,16 +272,8 @@ impl AttachmentExtractor for FakeAttachments {
 }
 
 /// An [`AuthService`]/[`AuthorizationContext`] that authenticates any request.
-struct OkAuth;
-
-#[async_trait]
-impl AuthorizationContext for OkAuth {
-    async fn get_authorization_info(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(ok_auth_info())
-    }
+fn ok_auth() -> FixedAuth {
+    FixedAuth(ok_auth_info())
 }
 
 /// The authorization every request resolves to: authenticated, carrying the
@@ -279,16 +291,6 @@ fn ok_auth_info() -> AuthorizationInfo {
         })),
         is_authenticated: true,
         ..ferrofin_api::test_support::authenticated_user_info()
-    }
-}
-
-#[async_trait]
-impl AuthService for OkAuth {
-    async fn authenticate(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(ok_auth_info())
     }
 }
 
@@ -338,13 +340,6 @@ impl LibraryManager for ItemLibrary {
         _query: &InternalItemsQuery,
         _collection_type: ferrofin_model::data::CollectionType,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        unimplemented!("unused")
-    }
-    async fn create_items(
-        &self,
-        _items: &[BaseItemEntity],
-        _parent_id: Option<Uuid>,
-    ) -> Result<(), ServiceError> {
         unimplemented!("unused")
     }
     async fn update_items(
@@ -475,7 +470,8 @@ impl ferrofin_traits::library::MediaSourceManager for StaticSources {
         _allow_media_probe: bool,
         _enable_path_substitution: bool,
     ) -> Result<Vec<ferrofin_model::dto::MediaSourceInfo>, ServiceError> {
-        Ok(Vec::new())
+        // What the stream routes read: the static sources.
+        Ok(self.0.clone())
     }
     async fn get_static_media_sources(
         &self,
@@ -515,7 +511,7 @@ fn router_with(
 /// Like [`router_with`] but with a media-source manager that yields no static
 /// sources, so the direct-play stream routes fall through to transcode.
 fn router_no_static(hls: Arc<dyn HlsStreamManager>) -> axum::Router {
-    router_no_static_with_auth(hls, Arc::new(OkAuth))
+    router_no_static_with_auth(hls, Arc::new(ok_auth()))
 }
 
 fn router_no_static_with_auth(
@@ -599,8 +595,8 @@ fn build_state(
         Arc::new(t::FakeSimilarItems),
         Arc::new(t::FakeSearch),
         Arc::new(t::FakeDto),
-        Arc::new(OkAuth),
-        Arc::new(OkAuth),
+        Arc::new(ok_auth()),
+        Arc::new(ok_auth()),
         Arc::new(t::FakeQuickConnect),
         Arc::new(t::FakePlaylists),
         Arc::new(t::FakeCollections),
@@ -622,7 +618,7 @@ fn build_state(
 }
 
 /// An authorization context that rejects everything, so a route's auth gate is
-/// observable: with [`OkAuth`] every extractor succeeds and a missing gate looks
+/// observable: with [`ok_auth`] every extractor succeeds and a missing gate looks
 /// identical to a present one.
 struct DenyAuth;
 
@@ -680,30 +676,6 @@ impl AuthService for ApiKeyOrHeaderAuth {
     }
 }
 
-/// Resolves every request to this authorization.
-#[derive(Clone)]
-struct PolicyAuth(AuthorizationInfo);
-
-#[async_trait]
-impl AuthorizationContext for PolicyAuth {
-    async fn get_authorization_info(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(self.0.clone())
-    }
-}
-
-#[async_trait]
-impl AuthService for PolicyAuth {
-    async fn authenticate(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(self.0.clone())
-    }
-}
-
 /// Like [`build_state`] but with an auth service that rejects every request, so
 /// a route's auth gate becomes observable.
 fn router_denying_auth(hls: Arc<dyn HlsStreamManager>) -> axum::Router {
@@ -757,6 +729,7 @@ fn ok_hls(served_path: &str, rec: Arc<Recorded>) -> Arc<FakeHls> {
         served_path: served_path.to_owned(),
         rec,
         fail: None,
+        running: None,
     })
 }
 
@@ -835,37 +808,13 @@ fn starting_routes() -> [String; 5] {
 }
 
 /// An API key: authenticated, with no user behind it.
-struct UserlessApiKeyAuth;
-
-impl UserlessApiKeyAuth {
-    fn info() -> AuthorizationInfo {
-        AuthorizationInfo {
-            token: Some(ferrofin_model::secret::Secret::new("key")),
-            is_api_key: true,
-            is_authenticated: true,
-            ..AuthorizationInfo::default()
-        }
-    }
-}
-
-#[async_trait]
-impl AuthorizationContext for UserlessApiKeyAuth {
-    async fn get_authorization_info(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(Self::info())
-    }
-}
-
-#[async_trait]
-impl AuthService for UserlessApiKeyAuth {
-    async fn authenticate(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(Self::info())
-    }
+fn userless_api_key_auth() -> FixedAuth {
+    FixedAuth(AuthorizationInfo {
+        token: Some(ferrofin_model::secret::Secret::new("key")),
+        is_api_key: true,
+        is_authenticated: true,
+        ..AuthorizationInfo::default()
+    })
 }
 
 /// The transcode caps count the user the authorization names, through every
@@ -881,7 +830,7 @@ async fn a_transcode_is_the_authorizations_user_never_the_querys(#[case] api_key
     let hls = ok_hls(temp.path().to_str().unwrap(), rec.clone());
     let (router, expected) = if api_key {
         (
-            router_no_static_with_auth(hls, Arc::new(UserlessApiKeyAuth)),
+            router_no_static_with_auth(hls, Arc::new(userless_api_key_auth())),
             None,
         )
     } else {
@@ -899,18 +848,61 @@ async fn a_transcode_is_the_authorizations_user_never_the_querys(#[case] api_key
     }
 }
 
+/// Everything logged at `debug` and above while a test runs.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    /// Captures this thread's events until the guard drops.
+    fn install(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    /// The lines captured so far at `level`.
+    fn lines(&self, level: &str) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().expect("log").clone()).expect("utf-8");
+        log.lines()
+            .filter(|line| line.contains(&format!(" {level} ")))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 /// A refused transcode reaches the client as 503 with its wait, on every
-/// route that starts one, and a client can read why.
+/// route that starts one, and a client can read why. It is load shedding,
+/// logged at `debug` only, so a refused client's retries write no error
+/// lines (gl-904).
 #[tokio::test]
 async fn a_refused_transcode_answers_503_with_retry_after() {
+    let captured = Captured::default();
+    let _guard = captured.install();
     let hls = Arc::new(FakeHls {
         served_path: "/unused".to_owned(),
         rec: Arc::new(Recorded::default()),
         fail: Some(ServiceError::busy("at the limit", 10)),
+        running: None,
     });
     let router = router_no_static(hls);
-    for route in starting_routes() {
-        let response = router.clone().oneshot(authed("GET", &route)).await.unwrap();
+    let starting = starting_routes();
+    for route in &starting {
+        let response = router.clone().oneshot(authed("GET", route)).await.unwrap();
         assert_eq!(
             response.status(),
             StatusCode::SERVICE_UNAVAILABLE,
@@ -920,6 +912,15 @@ async fn a_refused_transcode_answers_503_with_retry_after() {
         let body = body_string(response).await;
         assert_eq!(body, r#"{"error":"at the limit"}"#, "{route}");
     }
+    for level in ["INFO", "WARN", "ERROR"] {
+        assert_eq!(captured.lines(level), Vec::<String>::new(), "{level}");
+    }
+    let shed = captured
+        .lines("DEBUG")
+        .iter()
+        .filter(|l| l.contains("request shed"))
+        .count();
+    assert_eq!(shed, starting.len(), "one debug line per refusal");
 }
 
 /// The audio HLS routes encode to `audioBitRate ?? maxStreamingBitrate`
@@ -1282,6 +1283,214 @@ async fn bad_segment_id_is_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// What ASP.NET's model state files against a parameter.
+#[derive(Debug, Clone, Copy)]
+enum Complaint {
+    /// The value fails `EncodingHelper.ContainerValidationRegexStr`.
+    Container,
+    /// The value fails `EncodingHelper.LevelValidationRegexStr`.
+    Level,
+    /// A `[Required]` value is blank.
+    Required,
+}
+
+impl Complaint {
+    /// The complaint, verbatim from Jellyfin 12.4.
+    fn message(self, name: &str) -> String {
+        match self {
+            Self::Container => format!(
+                r"The field {name} must match the regular expression '^[a-zA-Z0-9\-\._,|]{{0,40}}$'."
+            ),
+            Self::Level => format!(
+                r"The field {name} must match the regular expression '-?[0-9]+(?:\.[0-9]+)?'."
+            ),
+            Self::Required => format!("The {name} field is required."),
+        }
+    }
+}
+
+/// A router over a present item whose HLS seam records into `rec`.
+fn pattern_router(rec: &Arc<Recorded>) -> axum::Router {
+    router_with(
+        ok_hls("/nope", Arc::clone(rec)),
+        Arc::new(FakeAttachments {
+            mime: None,
+            data: vec![],
+        }),
+        Arc::new(ItemLibrary { present: true }),
+    )
+}
+
+/// The segment query every `hls1` request needs (`[Required]` upstream).
+const TICKS: &str = "runtimeTicks=1&actualSegmentLengthTicks=1";
+
+/// `DynamicHlsController` binds `segmentContainer`, `audioCodec`,
+/// `videoCodec` and `subtitleCodec` (and `container` on `live.m3u8` and the
+/// `hls1` routes' `{container}`) with `ContainerValidationRegexStr`, and
+/// `level` with `LevelValidationRegexStr`: a value failing its pattern is
+/// the model-state `400` naming every failing parameter, before the item is
+/// looked up or a playlist or segment is made. Each body is the one stock
+/// Jellyfin 12.4 answered, `traceId` aside.
+#[rstest]
+#[case::master_line_break(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&segmentContainer=ts%0A",
+    &[("segmentContainer", Complaint::Container)]
+)]
+#[case::master_any_key_case(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&SegmentContainer=%20mp4",
+    &[("segmentContainer", Complaint::Container)]
+)]
+#[case::master_every_codec(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&audioCodec=a%24b&videoCodec=b%24c&subtitleCodec=c%24d",
+    &[("audioCodec", Complaint::Container), ("videoCodec", Complaint::Container), ("subtitleCodec", Complaint::Container)]
+)]
+#[case::master_forty_one_characters(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&segmentContainer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    &[("segmentContainer", Complaint::Container)]
+)]
+#[case::master_first_value_binds(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&segmentContainer=a%24b&segmentContainer=ts",
+    &[("segmentContainer", Complaint::Container)]
+)]
+#[case::master_level(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&level=1e1",
+    &[("level", Complaint::Level)]
+)]
+#[case::variant(
+    "/Videos/{id}/main.m3u8?segmentContainer=a%24b",
+    &[("segmentContainer", Complaint::Container)]
+)]
+#[case::live_container(
+    "/Videos/{id}/live.m3u8?container=a%24b",
+    &[("container", Complaint::Container)]
+)]
+#[case::live_several(
+    "/Videos/{id}/live.m3u8?segmentContainer=a%24b&videoCodec=x%24y&level=abc",
+    &[("segmentContainer", Complaint::Container), ("videoCodec", Complaint::Container), ("level", Complaint::Level)]
+)]
+#[case::audio_master(
+    "/Audio/{id}/master.m3u8?mediaSourceId=src&segmentContainer=a%24b",
+    &[("segmentContainer", Complaint::Container)]
+)]
+#[case::audio_variant(
+    "/Audio/{id}/main.m3u8?audioCodec=a%24b",
+    &[("audioCodec", Complaint::Container)]
+)]
+#[case::video_segment_query(
+    "/Videos/{id}/hls1/main/0.ts?{ticks}&segmentContainer=a%24b",
+    &[("segmentContainer", Complaint::Container)]
+)]
+#[case::video_segment_route(
+    "/Videos/{id}/hls1/main/0.a%24b?{ticks}",
+    &[("container", Complaint::Container)]
+)]
+#[case::video_segment_route_and_query(
+    "/Videos/{id}/hls1/main/0.a%24b?{ticks}&segmentContainer=c%24d",
+    &[("container", Complaint::Container), ("segmentContainer", Complaint::Container)]
+)]
+#[case::video_segment_blank_route(
+    "/Videos/{id}/hls1/main/0.%20?{ticks}",
+    &[("container", Complaint::Required)]
+)]
+#[case::video_segment_blank_route_and_query(
+    "/Videos/{id}/hls1/main/0.%20?{ticks}&segmentContainer=a%24b",
+    &[("container", Complaint::Required), ("segmentContainer", Complaint::Container)]
+)]
+#[case::audio_segment(
+    "/Audio/{id}/hls1/main/0.aac?{ticks}&subtitleCodec=a%24b&level=4.1.2",
+    &[("subtitleCodec", Complaint::Container), ("level", Complaint::Level)]
+)]
+#[tokio::test]
+async fn hls_routes_refuse_a_value_failing_its_pattern(
+    #[case] uri: &str,
+    #[case] failures: &[(&str, Complaint)],
+) {
+    let uri = uri
+        .replace("{id}", &ITEM_ID.to_string())
+        .replace("{ticks}", TICKS);
+    let rec = Arc::new(Recorded::default());
+    let response = pattern_router(&rec)
+        .oneshot(authed("GET", &uri))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    let errors: serde_json::Map<String, serde_json::Value> = failures
+        .iter()
+        .map(|(name, complaint)| {
+            (
+                (*name).to_owned(),
+                serde_json::json!([complaint.message(name)]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body_string(response).await).unwrap(),
+        serde_json::json!({
+            "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+            "title": "One or more validation errors occurred.",
+            "status": 400,
+            "errors": errors,
+        }),
+        "{uri}"
+    );
+    assert!(rec.last.lock().unwrap().is_none(), "{uri} reached the seam");
+}
+
+/// What the pattern leaves alone, as Jellyfin 12.4 did: a `container` query on
+/// the routes that declare no such parameter, a blank value (the binder's
+/// `null`), a later repeat of a key, and values inside both patterns, on a
+/// stream route too.
+#[rstest]
+#[case::master_container("/Videos/{id}/master.m3u8?mediaSourceId=src&container=a%24b")]
+#[case::variant_container("/Videos/{id}/main.m3u8?container=a%24b")]
+#[case::audio_master_container("/Audio/{id}/master.m3u8?mediaSourceId=src&container=a%24b")]
+#[case::segment_container_query("/Videos/{id}/hls1/main/0.ts?{ticks}&container=a%24b")]
+#[case::blank("/Videos/{id}/master.m3u8?mediaSourceId=src&segmentContainer=%20")]
+#[case::later_repeat(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&segmentContainer=ts&segmentContainer=a%24b"
+)]
+#[case::forty_characters(
+    "/Videos/{id}/master.m3u8?mediaSourceId=src&segmentContainer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)]
+#[case::levels("/Videos/{id}/live.m3u8?level=4.1&videoCodec=h264,hevc&audioCodec=aac|mp3")]
+#[case::negative_level("/Audio/{id}/main.m3u8?level=-41&segmentContainer=mp4")]
+#[case::stream_level("/Videos/{id}/stream?level=41&videoCodec=h264,hevc&container=mkv")]
+#[tokio::test]
+async fn hls_routes_pass_values_the_pattern_allows(#[case] uri: &str) {
+    let uri = uri
+        .replace("{id}", &ITEM_ID.to_string())
+        .replace("{ticks}", TICKS);
+    let rec = Arc::new(Recorded::default());
+    let response = pattern_router(&rec)
+        .oneshot(authed("GET", &uri))
+        .await
+        .unwrap();
+    assert_ne!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    assert!(
+        rec.last.lock().unwrap().is_some(),
+        "{uri} never reached the seam"
+    );
+}
+
+/// A `HEAD` of the master playlist is refused the same way, and an
+/// unauthenticated request still gets its `401` first.
+#[tokio::test]
+async fn hls_pattern_failures_follow_authorization() {
+    let uri = format!("/Videos/{ITEM_ID}/master.m3u8?mediaSourceId=src&segmentContainer=a%24b");
+    let rec = Arc::new(Recorded::default());
+    let head = pattern_router(&rec)
+        .oneshot(authed("HEAD", &uri))
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::BAD_REQUEST);
+    let anonymous = router_denying_auth(ok_hls("/nope", Arc::clone(&rec)))
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert!(rec.last.lock().unwrap().is_none());
+}
+
 #[tokio::test]
 async fn legacy_video_segment_and_playlist_and_audio() {
     let tmp = TempFile::new();
@@ -1333,10 +1542,206 @@ async fn legacy_video_segment_and_playlist_and_audio() {
     assert_eq!(resp.status(), StatusCode::OK);
 
     let resolved = rec.resolved.lock().unwrap();
-    // The video segment reconstructs `<segmentId><ext>`; the playlist requires m3u8.
-    assert!(resolved.iter().any(|(n, m)| n == "9.ts" && !m));
-    assert!(resolved.iter().any(|(n, m)| n == "pl7.m3u8" && *m));
-    assert!(resolved.iter().any(|(n, m)| n == "seg2.mp3" && !m));
+    // The video segment reconstructs `<segmentId><ext>` and names its
+    // playlist; the playlist requires m3u8.
+    assert_eq!(
+        resolved.as_slice(),
+        [
+            ("9.ts".to_owned(), false, Some("pl7".to_owned())),
+            ("pl7.m3u8".to_owned(), true, None),
+            ("seg2.mp3".to_owned(), false, None),
+        ]
+    );
+}
+
+/// The legacy routes build the file name from the whole route value and the
+/// path's extension (`string.Concat(segmentId, Path.GetExtension(Request.Path))`),
+/// so a dotted id keeps its dots; the video segment splits
+/// `{segmentId}.{segmentContainer}` at its last `.` and names its playlist. An
+/// encoded slash stays `%2F`, as Kestrel leaves it, so the name stays one file
+/// of the transcode folder.
+#[rstest]
+#[case::video_segment("/Videos/{id}/hls/pl.7/a.b.ts", "a.b.ts", false, Some("pl.7"))]
+#[case::playlist("/Videos/{id}/hls/x.y/stream.m3u8", "x.y.m3u8", true, None)]
+#[case::audio_mp3("/Audio/{id}/hls/s.2/stream.mp3", "s.2.mp3", false, None)]
+#[case::audio_aac("/Audio/{id}/hls/s.2/stream.aac", "s.2.aac", false, None)]
+#[case::video_slash(
+    "/Videos/{id}/hls/a%2Fb/..%2F..%2Fx.ts",
+    "..%2F..%2Fx.ts",
+    false,
+    Some("a%2Fb")
+)]
+#[case::playlist_slash("/Videos/{id}/hls/..%2Fx/stream.m3u8", "..%2Fx.m3u8", true, None)]
+#[case::audio_slash("/Audio/{id}/hls/..%2Fx/stream.mp3", "..%2Fx.mp3", false, None)]
+#[tokio::test]
+async fn legacy_routes_bind_the_whole_route_value(
+    #[case] template: &str,
+    #[case] file_name: &str,
+    #[case] require_m3u8: bool,
+    #[case] playlist_id: Option<&str>,
+) {
+    let tmp = TempFile::new();
+    let rec = Arc::new(Recorded::default());
+    let router = router_with(
+        ok_hls(&tmp.path, rec.clone()),
+        Arc::new(FakeAttachments {
+            mime: None,
+            data: vec![],
+        }),
+        Arc::new(ItemLibrary { present: true }),
+    );
+    let uri = template.replace("{id}", &ITEM_ID.to_string());
+    let resp = router.oneshot(authed("GET", &uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    assert_eq!(
+        rec.resolved.lock().unwrap().as_slice(),
+        [(
+            file_name.to_owned(),
+            require_m3u8,
+            playlist_id.map(ToOwned::to_owned)
+        )],
+        "{uri}"
+    );
+}
+
+/// `{segmentId}.{segmentContainer}` is an ASP.NET complex segment: a last
+/// path segment without a `.`, or with nothing on one side of its last `.`,
+/// matches no route upstream, an empty 404, and looks nothing up. Route
+/// matching comes first, so a blank `{itemId}` or `{playlistId}` beside it is
+/// no 400.
+#[rstest]
+#[case::no_dot("{id}/hls/pl7/9")]
+#[case::no_segment_id("{id}/hls/pl7/.ts")]
+#[case::no_container("{id}/hls/pl7/9.")]
+#[case::blank_item_id("%20/hls/pl7/9")]
+#[case::blank_playlist_id("{id}/hls/%20/9")]
+#[tokio::test]
+async fn legacy_video_segment_without_a_container_is_no_route(#[case] tail: &str) {
+    let tmp = TempFile::new();
+    let rec = Arc::new(Recorded::default());
+    let router = router_with(
+        ok_hls(&tmp.path, rec.clone()),
+        Arc::new(FakeAttachments {
+            mime: None,
+            data: vec![],
+        }),
+        Arc::new(ItemLibrary { present: true }),
+    );
+    let uri = format!("/Videos/{}", tail.replace("{id}", &ITEM_ID.to_string()));
+    let resp = router.oneshot(authed("GET", &uri)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(body.is_empty(), "{uri}: {body:?}");
+    assert!(rec.resolved.lock().unwrap().is_empty(), "{uri}");
+}
+
+/// The served file's observer is the keep-alive `GetFileResult` ends in
+/// `Response.OnCompleted`: the legacy routes release it when the body is read
+/// to its end, and when the response is dropped unread (a client that hangs
+/// up), never before.
+#[rstest]
+#[case::video_segment("/Videos/{id}/hls/pl7/9.ts")]
+#[case::playlist("/Videos/{id}/hls/pl7/stream.m3u8")]
+#[case::audio_mp3("/Audio/{id}/hls/seg2/stream.mp3")]
+#[tokio::test]
+async fn legacy_serves_release_the_keep_alive_with_the_body(#[case] template: &str) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let tmp = TempFile::new();
+    let rec = Arc::new(Recorded::default());
+    let uri = template.replace("{id}", &ITEM_ID.to_string());
+    for read in [true, false] {
+        let router = router_with(
+            ok_hls(&tmp.path, rec.clone()),
+            Arc::new(FakeAttachments {
+                mime: None,
+                data: vec![],
+            }),
+            Arc::new(ItemLibrary { present: true }),
+        );
+        let completed = rec.stream_completed.load(SeqCst);
+        let resp = router.oneshot(authed("GET", &uri)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert_eq!(rec.stream_completed.load(SeqCst), completed, "{uri}");
+        if read {
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"SEGMENT-BYTES", "{uri}");
+        } else {
+            drop(resp);
+        }
+        assert_eq!(rec.stream_completed.load(SeqCst), completed + 1, "{uri}");
+    }
+}
+
+/// The legacy `HlsSegmentController` actions bind `{itemId}` as a
+/// `[FromRoute, Required] string` they never read: any value serves the file,
+/// and only a blank one is the binder's 400, before the file is looked up.
+#[rstest]
+#[case::video_segment("/Videos/{id}/hls/pl7/9.ts", "9.ts")]
+#[case::playlist("/Videos/{id}/hls/pl7/stream.m3u8", "pl7.m3u8")]
+#[case::audio_aac("/Audio/{id}/hls/seg2/stream.aac", "seg2.aac")]
+#[case::audio_mp3("/Audio/{id}/hls/seg2/stream.mp3", "seg2.mp3")]
+#[tokio::test]
+async fn legacy_routes_take_any_item_id_but_a_blank_one(
+    #[case] template: &str,
+    #[case] file_name: &str,
+) {
+    let tmp = TempFile::new();
+    for (item_id, served) in [
+        ("not-a-guid", true),
+        ("urn:uuid:{ITEM_ID}", true),
+        ("%28{ITEM_ID}%29", true),
+        ("%20", false),
+    ] {
+        let rec = Arc::new(Recorded::default());
+        let router = router_with(
+            ok_hls(&tmp.path, rec.clone()),
+            Arc::new(FakeAttachments {
+                mime: None,
+                data: vec![],
+            }),
+            Arc::new(ItemLibrary { present: true }),
+        );
+        let uri = template.replace("{id}", &item_id.replace("{ITEM_ID}", &ITEM_ID.to_string()));
+        let resp = router.oneshot(authed("GET", &uri)).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let resolved = rec.resolved.lock().unwrap().clone();
+        if served {
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(resolved.len(), 1, "{uri}");
+            assert_eq!(resolved[0].0, file_name, "{uri}");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("The itemId field is required."),
+                "{uri}: {body}"
+            );
+            assert!(resolved.is_empty(), "{uri}: {resolved:?}");
+        }
+    }
+}
+
+/// Authorization runs before model binding upstream, so the authenticated
+/// legacy playlist route answers a refused caller 401 even for a blank
+/// `{itemId}`, and looks nothing up.
+#[tokio::test]
+async fn legacy_playlist_checks_auth_before_the_blank_item_id() {
+    let tmp = TempFile::new();
+    let rec = Arc::new(Recorded::default());
+    let router = router_denying_auth(ok_hls(&tmp.path, rec.clone()));
+    let resp = router
+        .oneshot(authed("GET", "/Videos/%20/hls/pl7/stream.m3u8"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(rec.resolved.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1370,14 +1775,17 @@ async fn stop_encoding_returns_204_and_records() {
     );
 }
 
+/// The file streams in chunks, whole and in order, with `FileStreamResult`'s
+/// headers: its `Content-Length` and no `Accept-Ranges`.
 #[tokio::test]
-async fn attachment_serves_bytes_with_mime() {
+async fn attachment_streams_the_file_with_mime() {
+    let data: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
     let rec = Arc::new(Recorded::default());
     let router = router_with(
         ok_hls("/nope", rec),
         Arc::new(FakeAttachments {
             mime: Some("font/ttf".to_owned()),
-            data: b"FONTDATA".to_vec(),
+            data: data.clone(),
         }),
         Arc::new(ItemLibrary { present: true }),
     );
@@ -1390,7 +1798,71 @@ async fn attachment_serves_bytes_with_mime() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("content-type").unwrap(), "font/ttf");
-    assert_eq!(body_string(resp).await, "FONTDATA");
+    assert_eq!(resp.headers().get("content-length").unwrap(), "200000");
+    assert!(resp.headers().get("accept-ranges").is_none());
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), data.as_slice());
+}
+
+/// `{index}` binds as ASP.NET binds an `int` route value: its hex form is read
+/// (`bind_route_number`'s unit test pins the values), and a word is the
+/// binder's 400 (gl-1664).
+#[tokio::test]
+async fn attachment_binds_its_index_as_the_query_binder() {
+    let rec = Arc::new(Recorded::default());
+    let router = router_with(
+        ok_hls("/nope", rec),
+        Arc::new(FakeAttachments {
+            mime: Some("font/ttf".to_owned()),
+            data: b"FONT".to_vec(),
+        }),
+        Arc::new(ItemLibrary { present: true }),
+    );
+    let resp = router
+        .clone()
+        .oneshot(authed(
+            "GET",
+            &format!("/Videos/{ITEM_ID}/src1/Attachments/0x2"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = router
+        .oneshot(authed(
+            "GET",
+            &format!("/Videos/{ITEM_ID}/src1/Attachments/two"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A MIME type no header can carry is sent as a missing one is.
+#[tokio::test]
+async fn attachment_with_an_unusable_mime_is_octet_stream() {
+    let rec = Arc::new(Recorded::default());
+    let router = router_with(
+        ok_hls("/nope", rec),
+        Arc::new(FakeAttachments {
+            mime: Some("font/ttf\n".to_owned()),
+            data: b"X".to_vec(),
+        }),
+        Arc::new(ItemLibrary { present: true }),
+    );
+    let resp = router
+        .oneshot(authed(
+            "GET",
+            &format!("/Videos/{ITEM_ID}/src1/Attachments/0"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/octet-stream"
+    );
 }
 
 #[tokio::test]
@@ -1446,6 +1918,7 @@ async fn playlist_seam_error_maps_to_status() {
         served_path: "/nope".to_owned(),
         rec: Arc::new(Recorded::default()),
         fail: Some(ServiceError::NotFound("no runtime".to_owned())),
+        running: None,
     });
     let router = router_with(
         hls,
@@ -1735,6 +2208,74 @@ async fn invalid_subtitle_codecs_are_rejected_before_dispatch() {
     assert!(rec.last.lock().unwrap().is_none());
 }
 
+/// The stream routes bind the same parameters with the same patterns
+/// (`VideosController.GetVideoStream[ByContainer]`,
+/// `AudioController.GetAudioStream[ByContainer]`), `container` being the
+/// query's or the `stream.{container}` route's: the model-state `400` names
+/// every failing one before the item is looked up, whatever the caller, as
+/// stock Jellyfin 12.4 answered.
+#[rstest]
+#[case::level_and_codec(
+    "GET",
+    "/Videos/{id}/stream?level=abc&videoCodec=a%24b",
+    &[("level", Complaint::Level), ("videoCodec", Complaint::Container)]
+)]
+#[case::segment_container("GET", "/Videos/{id}/stream.mkv?segmentContainer=a%24b", &[("segmentContainer", Complaint::Container)])]
+#[case::static_container("GET", "/Videos/{id}/stream?static=true&container=a%24b", &[("container", Complaint::Container)])]
+#[case::route_container("GET", "/Videos/{id}/stream.a%24b", &[("container", Complaint::Container)])]
+#[case::audio_codec("GET", "/Audio/{id}/stream?audioCodec=a%24b&container=ts", &[("audioCodec", Complaint::Container)])]
+#[case::audio_subtitle_head("HEAD", "/Audio/{id}/stream.mp3?subtitleCodec=a%24b", &[("subtitleCodec", Complaint::Container)])]
+#[tokio::test]
+async fn stream_routes_refuse_a_value_failing_its_pattern(
+    #[case] method: &str,
+    #[case] uri: &str,
+    #[case] failures: &[(&str, Complaint)],
+) {
+    let uri = uri.replace("{id}", &ITEM_ID.to_string());
+    let rec = Arc::new(Recorded::default());
+    let app = router_no_static(ok_hls("/unused", Arc::clone(&rec)));
+    let response = app.oneshot(authed(method, &uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    if method == "GET" {
+        let errors: serde_json::Map<String, serde_json::Value> = failures
+            .iter()
+            .map(|(name, complaint)| {
+                (
+                    (*name).to_owned(),
+                    serde_json::json!([complaint.message(name)]),
+                )
+            })
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body_string(response).await).unwrap(),
+            serde_json::json!({
+                "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+                "title": "One or more validation errors occurred.",
+                "status": 400,
+                "errors": errors,
+            }),
+            "{uri}"
+        );
+    }
+    assert!(rec.last.lock().unwrap().is_none(), "{uri} reached the seam");
+}
+
+/// The stream actions are anonymous upstream, and an anonymous request with a
+/// value outside the pattern gets the same `400`.
+#[tokio::test]
+async fn an_anonymous_stream_request_gets_the_pattern_400() {
+    let rec = Arc::new(Recorded::default());
+    let app = router_no_static_with_auth(ok_hls("/unused", Arc::clone(&rec)), Arc::new(DenyAuth));
+    let request = Request::builder()
+        .uri(format!("/Videos/{ITEM_ID}/stream?container=a%24b"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(response).await.contains(r#""container":["#));
+    assert!(rec.last.lock().unwrap().is_none());
+}
+
 /// The subtitle codec list reaches the request whatever the key's case
 /// (`StreamInfo` writes `SubtitleCodec`; the binding ignores case).
 #[tokio::test]
@@ -1851,6 +2392,7 @@ async fn an_anonymous_transcode_of_a_missing_item_is_refused_alike() {
         served_path: "/unused".to_owned(),
         rec: Arc::clone(&rec),
         fail: Some(ServiceError::NotFound("no item".to_owned())),
+        running: None,
     });
     let app = router_no_static_with_auth(hls, Arc::new(DenyAuth));
     let path = format!("/Videos/{ITEM_ID}/stream.mp4");
@@ -1898,7 +2440,7 @@ async fn an_api_key_may_transcode() {
     let file = directory.path().join("output.mp4");
     std::fs::write(&file, b"progressive bytes").unwrap();
     let rec = Arc::new(Recorded::default());
-    let auth = PolicyAuth(AuthorizationInfo {
+    let auth = FixedAuth(AuthorizationInfo {
         is_authenticated: true,
         is_api_key: true,
         token: Some(ferrofin_model::secret::Secret::new("key")),
@@ -1952,7 +2494,7 @@ async fn a_token_does_not_override_the_account_policy(
     #[case] policy: ferrofin_model::users::UserPolicy,
     #[case] expected: StatusCode,
 ) {
-    let auth = PolicyAuth(AuthorizationInfo {
+    let auth = FixedAuth(AuthorizationInfo {
         user_policy: Some(Arc::new(policy)),
         ..ok_auth_info()
     });
@@ -1987,7 +2529,7 @@ async fn an_api_key_is_held_to_no_account() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("movie.mkv");
     std::fs::write(&file, b"bytes").unwrap();
-    let auth = PolicyAuth(AuthorizationInfo {
+    let auth = FixedAuth(AuthorizationInfo {
         is_api_key: true,
         user_policy: Some(Arc::new(ferrofin_model::users::UserPolicy {
             is_disabled: true,
@@ -2047,6 +2589,63 @@ async fn the_stream_route_literal_matches_in_any_case(
     }
 }
 
+/// `StreamingHelpers.GetStreamingState`: a static request whose
+/// `PlaySessionId` names a running transcode reads that job's source, whatever
+/// `mediaSourceId` names; another play session, or another user's job, leaves
+/// it reading the version it names.
+#[tokio::test]
+async fn a_static_stream_reads_the_source_of_its_play_sessions_running_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = |id: &str, bytes: &[u8]| {
+        let file = directory.path().join(format!("{id}.mkv"));
+        std::fs::write(&file, bytes).unwrap();
+        ferrofin_model::dto::MediaSourceInfo {
+            id: Some(id.to_owned()),
+            path: Some(file.to_string_lossy().into_owned()),
+            ..ferrofin_model::dto::MediaSourceInfo::default()
+        }
+    };
+    let named = source("named", b"named version");
+    let running = Arc::new(source("running", b"running version"));
+    let requester = ok_auth_info().user_id();
+    let app = |job_user: Uuid| {
+        let hls = Arc::new(FakeHls {
+            served_path: "/unused".to_owned(),
+            rec: Arc::new(Recorded::default()),
+            fail: None,
+            running: Some(TranscodingJobHandle {
+                play_session_id: Some("job-session".to_owned()),
+                path: "/transcodes/running.m3u8".to_owned(),
+                job_type: ferrofin_traits::media_encoding::TranscodingJobType::Hls,
+                device_id: None,
+                live_stream_id: None,
+                media_source: Some(Arc::clone(&running)),
+                user_id: Some(job_user),
+            }),
+        });
+        router_with_sources(hls, Arc::new(ok_auth()), vec![named.clone()])
+    };
+    for (job_user, session, expected) in [
+        (requester, "JOB-SESSION", &b"running version"[..]),
+        (requester, "another", &b"named version"[..]),
+        (
+            Uuid::from_u128(0x0BE7),
+            "job-session",
+            &b"named version"[..],
+        ),
+    ] {
+        let path = format!(
+            "/Videos/{ITEM_ID}/stream?static=true&mediaSourceId=named&PlaySessionId={session}"
+        );
+        let response = app(job_user).oneshot(authed("GET", &path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], expected, "{job_user} {path}");
+    }
+}
+
 /// A Blu-ray or DVD folder is never served as a file: a `static=true` video
 /// request for one goes to ffmpeg, so it needs a caller too. Its `HEAD` starts
 /// nothing and stays anonymous; audio has no such exception.
@@ -2080,7 +2679,7 @@ async fn a_static_request_for_a_disc_folder_needs_a_caller_to_transcode() {
     let rec = Arc::new(Recorded::default());
     let app = router_with_sources(
         ok_hls(file.to_str().unwrap(), Arc::clone(&rec)),
-        Arc::new(OkAuth),
+        Arc::new(ok_auth()),
         disc(),
     );
     let response = app.oneshot(authed("GET", &path)).await.unwrap();

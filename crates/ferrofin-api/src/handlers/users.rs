@@ -21,10 +21,10 @@
 //!
 //! Port notes:
 //! - `AuthenticateNewSession` returns an [`AuthenticationResult`] in C#; the
-//!   ported [`SessionManager::authenticate_new_session`] returns an
-//!   [`AuthenticationResultData`] (session DTO + minted access token), which the
-//!   handler assembles into the wire [`AuthenticationResult`] — the client gets a
-//!   real `AccessToken` to present on subsequent requests.
+//!   ported `SessionManager::authenticate_new_session` returns an
+//!   [`AuthenticationResultData`] (the authenticated user's DTO, the session DTO
+//!   and the minted access token), which the handler answers as the wire
+//!   [`AuthenticationResult`] with the session's `ServerId`.
 //! - The `[Authorize]` attributes are extractors: `Policy = RequiresElevation` is
 //!   [`RequireAdmin`], `Policy = IgnoreParentalControl` is
 //!   [`RequireAuthIgnoringSchedule`], and a plain `[Authorize]` is
@@ -37,7 +37,7 @@
 //!   `UserDto` it builds, and the authentication result takes it from the
 //!   session.
 //! - A refused login answers as upstream's `ExceptionMiddleware` does, with no
-//!   reason in the body ([`login_failure`]).
+//!   reason in the body (`login_failure`).
 
 use axum::extract::{Path, State};
 use axum::http::request::Parts;
@@ -165,7 +165,7 @@ struct GetUsersQuery {
 
 /// Reads the client identity (app/version/device) parsed by the auth-context
 /// middleware into this request's [`AuthorizationInfo`] extension.
-fn auth_info(parts: &Parts) -> AuthorizationInfo {
+pub(crate) fn auth_info(parts: &Parts) -> AuthorizationInfo {
     parts
         .extensions
         .get::<AuthorizationInfo>()
@@ -352,12 +352,17 @@ async fn authenticate(
             log_activity(
                 state,
                 ferrofin_traits::activity::ActivityLogCreate {
-                    name: format!("Failed login attempt from {username}"),
+                    name: state
+                        .localization
+                        .format_server_localized("FailedLoginAttemptWithUserName", &[&username]),
                     type_: "AuthenticationFailed".to_owned(),
                     severity: ferrofin_model::activity::LogLevel::Error,
-                    // `LabelIpAddressValue` = "IP address: {0}", filled from
-                    // `AuthenticationRequestEventArgs.RemoteEndPoint`.
-                    short_overview: Some(format!("IP address: {remote_ip}")),
+                    // Filled from `AuthenticationRequestEventArgs.RemoteEndPoint`.
+                    short_overview: Some(
+                        state
+                            .localization
+                            .format_server_localized("LabelIpAddressValue", &[&remote_ip]),
+                    ),
                     ..Default::default()
                 },
             )
@@ -371,7 +376,7 @@ async fn authenticate(
     // handler instead put it before the (spawned) SessionStarted row and showed
     // the dashboard's login pair backwards. The consumer lives beside the
     // SessionStarted one in the composition root.
-    Ok(Json(authentication_result(state, result).await).into_response())
+    Ok(Json(authentication_result(result)).into_response())
 }
 
 /// `POST /Users/AuthenticateWithQuickConnect` — finish a Quick Connect login.
@@ -398,7 +403,7 @@ async fn authenticate_with_quick_connect(
                 .into_response(),
         );
     };
-    let result = match state
+    let mut result = match state
         .quick_connect
         .get_authorized_request(secret.expose())
         .await
@@ -406,40 +411,46 @@ async fn authenticate_with_quick_connect(
         Ok(result) => result,
         Err(e) => return login_failure(e),
     };
-    Ok(Json(authentication_result(&state, result).await).into_response())
+    // Upstream answers the `User` it snapshotted when the code was authorized,
+    // up to 10 minutes stale; Ferrofin builds it now (Jellyfin bug not ported),
+    // and answers the snapshot, as upstream does, only when it cannot.
+    if let Some(user) = quick_connect_user(&state, result.session.user_id).await {
+        result.user = user;
+    }
+    Ok(Json(authentication_result(result)).into_response())
 }
 
-/// Assembles the [`AuthenticationResult`] wire body from an authenticated
-/// session and its minted access token.
-///
-/// The token is echoed back to the client as `AccessToken` so subsequent
-/// requests can authenticate.
-pub(crate) async fn authentication_result(
-    state: &AppState,
-    result: AuthenticationResultData,
-) -> AuthenticationResult {
+/// The Quick Connect exchange's `User`: the session's user as they are now,
+/// built as `GET /Users/Me` builds it. `None` for a user deleted since the
+/// code was authorized, or whose DTO cannot be read.
+async fn quick_connect_user(state: &AppState, user_id: Uuid) -> Option<UserDto> {
+    let built = match load_user(state, user_id).await {
+        Ok(entity) => state
+            .users
+            .get_user_dto(&entity, None)
+            .await
+            .map_err(ApiError::from),
+        Err(error) => Err(error),
+    };
+    match built {
+        Ok(user) => Some(user),
+        Err(ApiError::NotFound(_)) => None,
+        Err(error) => {
+            tracing::warn!(%user_id, %error, "quick connect answered the authorize-time user");
+            None
+        }
+    }
+}
+
+/// Assembles the [`AuthenticationResult`] wire body: the authenticated user,
+/// the session, the minted access token the client presents on later
+/// requests, and the session's `ServerId`.
+pub(crate) fn authentication_result(result: AuthenticationResultData) -> AuthenticationResult {
     let AuthenticationResultData {
+        user,
         session,
         access_token,
     } = result;
-    // Build the full User DTO exactly as `GET /Users/Me` does — real policy,
-    // configuration, and `ServerId`. jellyfin-web caches `result.User` from login
-    // and drives the whole UI off it: an all-false policy hides its libraries
-    // and dashboard, and a null `ServerId` throws `getApiClient(null)`. Fall
-    // back to a bare DTO only if the row somehow can't be reloaded post-auth:
-    // the token is minted by then, and upstream always answers with it, so the
-    // fallback carries the session's `ServerId` and `new UserDto()`'s policy
-    // (`new UserPolicy()`) rather than failing the sign-in.
-    let user = match load_user(state, session.user_id).await {
-        Ok(entity) => state.users.get_user_dto(&entity, None).await.ok(),
-        Err(_) => None,
-    }
-    .unwrap_or_else(|| UserDto {
-        id: session.user_id,
-        name: session.user_name.clone(),
-        server_id: session.server_id.clone(),
-        ..UserDto::default()
-    });
     let server_id = session.server_id.clone();
     AuthenticationResult {
         user: Some(user),
@@ -658,7 +669,9 @@ async fn delete_user(
     log_activity(
         &state,
         ferrofin_traits::activity::ActivityLogCreate {
-            name: format!("User {} has been deleted", user.username),
+            name: state
+                .localization
+                .format_server_localized("UserDeletedWithName", &[&user.username]),
             type_: "UserDeleted".to_owned(),
             user_id: None,
             ..Default::default()
@@ -698,22 +711,26 @@ async fn create_user_by_name(
 ) -> Result<Json<UserDto>, ApiError> {
     let new_user = state.users.create_user(&body.name).await?;
     let id = user_uuid(&new_user)?;
-    if let Some(password) = &body.password {
-        state.users.change_password(id, password.expose()).await?;
-    }
-    // Reload so the DTO reflects the password just set.
-    let reloaded = load_user(&state, id).await?;
-    // Port of `UserCreatedLogger`.
+    // Port of `UserCreatedLogger`, written before the password is set: C#
+    // `CreateUserAsync` publishes `UserCreatedEventArgs` before the action's
+    // `ChangePassword` writes "Password has been changed".
     log_activity(
         &state,
         ferrofin_traits::activity::ActivityLogCreate {
-            name: format!("User {} has been created", reloaded.username),
+            name: state
+                .localization
+                .format_server_localized("UserCreatedWithName", &[&new_user.username]),
             type_: "UserCreated".to_owned(),
             user_id: Some(id),
             ..Default::default()
         },
     )
     .await;
+    if let Some(password) = &body.password {
+        state.users.change_password(id, password.expose()).await?;
+    }
+    // Reload so the DTO reflects the password just set.
+    let reloaded = load_user(&state, id).await?;
     Ok(Json(state.users.get_user_dto(&reloaded, None).await?))
 }
 
@@ -912,9 +929,10 @@ async fn update_user_password(
     let user = load_user(&state, user_id).await?;
     assert_can_update_user(&state, &auth, &user).await?;
 
+    // The password change writes its own activity entry, as C#'s
+    // `ChangePassword` publishes `UserPasswordChangedEventArgs`.
     if body.reset_password {
         state.users.reset_password(user_id).await?;
-        log_password_changed(&state, user_id, &user.username).await;
         return Ok(StatusCode::NO_CONTENT);
     }
 
@@ -951,23 +969,7 @@ async fn update_user_password(
         .sessions
         .revoke_user_tokens(user_id, auth.token.as_ref().map_or("", Secret::expose))
         .await?;
-    log_password_changed(&state, user_id, &user.username).await;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Records the `UserPasswordChanged` activity entry (port of
-/// `UserPasswordChangedLogger`).
-async fn log_password_changed(state: &AppState, user_id: Uuid, username: &str) {
-    log_activity(
-        state,
-        ferrofin_traits::activity::ActivityLogCreate {
-            name: format!("Password has been changed for user {username}"),
-            type_: "UserPasswordChanged".to_owned(),
-            user_id: Some(user_id),
-            ..Default::default()
-        },
-    )
-    .await;
 }
 
 /// `POST /Users/ForgotPassword` — begin password recovery.

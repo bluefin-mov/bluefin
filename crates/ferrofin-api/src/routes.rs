@@ -3,10 +3,13 @@
 //!
 //! Two of Jellyfin's path conventions don't fit axum's `matchit` router, so the
 //! vendored path is normalized to an equivalent axum pattern before it is
-//! registered. The transform is captured in [`to_axum_path`] and reused by both
+//! registered. The transform is captured in `to_axum_path` and reused by both
 //! the router builder and the contract-superset test, so they can never drift.
 
-use axum::response::IntoResponse;
+use axum::extract::{FromRequestParts, RawPathParams, Request};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -16,9 +19,9 @@ use crate::error::ApiError;
 
 /// The shared handler for every contract route that has no ported handler yet.
 ///
-/// Returns `501 Not Implemented`. As First-Light and later waves port real
-/// handlers, their routes are registered over this stub; the rest keep returning
-/// `501` so a known route never surprises a client with a `404`.
+/// Returns `501 Not Implemented`, so a known route never surprises a client
+/// with a `404`. Every operation in today's contract has a real handler, so no
+/// route serves this; it covers a contract route added without one.
 ///
 pub async fn not_implemented() -> impl IntoResponse {
     ApiError::NotImplemented
@@ -105,7 +108,7 @@ fn canonical_name_map() -> BTreeMap<String, String> {
 
 /// The normalized axum route table derived from the vendored contract.
 ///
-/// Applies [`to_axum_path`] to every vendored path and de-duplicates the
+/// Applies `to_axum_path` to every vendored path and de-duplicates the
 /// resulting `(method, axum_path)` pairs. Two vendored paths can normalize to the
 /// same axum path (different methods on what becomes one pattern); the router
 /// registers each `(method, path)` once. Order is deterministic (sorted).
@@ -128,9 +131,11 @@ pub fn axum_routes() -> Vec<(&'static str, String)> {
 enum Seg {
     /// A literal segment, e.g. `Localization` — matched case-insensitively.
     Literal(String),
-    /// A single-segment parameter, e.g. `{itemId}` — matches any one segment.
+    /// A single-segment parameter, e.g. `{itemId}` — matches any one non-empty
+    /// segment.
     Param,
-    /// A catch-all parameter, e.g. `{*path}` — matches the remaining segments.
+    /// A catch-all parameter, e.g. `{*path}` — matches one or more remaining
+    /// segments.
     Wildcard,
 }
 
@@ -141,9 +146,10 @@ enum Seg {
 /// request is a binary search rather than a walk of the table. The search
 /// compares case-insensitively, so the path needs no lowercased copy.
 struct RouteIndex {
-    /// Every route, in registration order. Where two routes fit a path the
-    /// earlier one wins, which makes a literal outrank a parameter at the same
-    /// position: [`axum_routes`] sorts by path, and `{` sorts after every letter.
+    /// Every route, in table order. Where two routes fit a path the earlier
+    /// one wins, which makes a literal outrank a parameter at the same
+    /// position: [`registered_paths`] sorts by path, and `{` sorts after every
+    /// letter.
     routes: Vec<Vec<Seg>>,
     /// `(first literal lowercased, segment count, index into routes)`, sorted.
     keyed: Vec<(String, usize, usize)>,
@@ -153,7 +159,7 @@ struct RouteIndex {
 }
 
 impl RouteIndex {
-    /// Indexes `paths`, given in registration order; a repeat is dropped.
+    /// Indexes `paths`, given in table order; a repeat is dropped.
     fn new(paths: impl IntoIterator<Item = String>) -> Self {
         let mut seen = BTreeSet::new();
         let mut routes = Vec::new();
@@ -192,7 +198,7 @@ impl RouteIndex {
         }
     }
 
-    /// The first route in registration order that `path` fits.
+    /// The first route in table order that `path` fits.
     fn find(&self, path: &str) -> Option<&[Seg]> {
         let head = segments(path).next().unwrap_or_default();
         let count = segments(path).count();
@@ -213,21 +219,44 @@ impl RouteIndex {
     /// [`canonicalize_path`] over this table.
     fn canonicalize(&self, path: &str) -> Option<String> {
         let route = self.find(path)?;
-        if spells(path, canonical_segments(route, path)) {
+        // A catch-all's tail belongs to its handler and passes on byte for byte.
+        let (head, tail) = match route.split_last() {
+            Some((Seg::Wildcard, prefix)) => split_after(path, prefix.len()),
+            _ => (path, ""),
+        };
+        if spells(head, canonical_segments(route, head)) {
             return None;
         }
         let mut rebuilt = String::with_capacity(path.len());
-        for segment in canonical_segments(route, path) {
+        for segment in canonical_segments(route, head) {
             rebuilt.push('/');
             rebuilt.push_str(segment);
         }
+        rebuilt.push_str(tail);
         Some(rebuilt)
     }
 }
 
-/// The non-empty segments of `path`.
+/// `path` split after its first `count` segments, none of them empty.
+fn split_after(path: &str, count: usize) -> (&str, &str) {
+    let mut rest = path;
+    for _ in 0..count {
+        // `fits` left no empty segment before a catch-all, so one `/` leads each.
+        let segment = rest.strip_prefix('/').unwrap_or(rest);
+        rest = &segment[segment.find('/').unwrap_or(segment.len())..];
+    }
+    path.split_at(path.len() - rest.len())
+}
+
+/// The segments of `path` as ASP.NET's router reads them (`FastPathTokenizer`):
+/// each `/` after the leading one starts a segment, an empty one included,
+/// except that a single trailing `/` adds none.
 fn segments(path: &str) -> impl Iterator<Item = &str> {
-    path.split('/').filter(|s| !s.is_empty())
+    let rest = path.strip_prefix('/').unwrap_or(path);
+    (!rest.is_empty())
+        .then(|| rest.strip_suffix('/').unwrap_or(rest).split('/'))
+        .into_iter()
+        .flatten()
 }
 
 /// Orders `a` and `b` by their ASCII-lowercased bytes: `Equal` exactly when
@@ -238,14 +267,15 @@ fn case_insensitive_order(a: &str, b: &str) -> Ordering {
         .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
-/// Whether `path` fits `route`: every literal in any case, one segment per
-/// parameter, and any remainder for a catch-all.
+/// Whether `path` fits `route`: every literal in any case, one non-empty
+/// segment per parameter (ASP.NET's router matches none to an empty one), and
+/// a non-empty remainder for a catch-all (axum matches no empty one).
 fn fits(route: &[Seg], path: &str) -> bool {
     let mut incoming = segments(path);
     for seg in route {
         match (seg, incoming.next()) {
-            (Seg::Wildcard, _) => return true,
-            (Seg::Param, Some(_)) => {}
+            (Seg::Wildcard, Some(_)) => return true,
+            (Seg::Param, Some(segment)) if !segment.is_empty() => {}
             (Seg::Literal(literal), Some(segment)) if segment.eq_ignore_ascii_case(literal) => {}
             _ => return false,
         }
@@ -253,27 +283,19 @@ fn fits(route: &[Seg], path: &str) -> bool {
     incoming.next().is_none()
 }
 
-/// The segments of `path`, which fits `route`, with the route's literals in
-/// their registered case and everything else as sent.
+/// The segments of `path`, which fits `route` up to any catch-all (the caller
+/// passes on a catch-all's tail itself), with the route's literals in their
+/// registered case and parameter values as sent.
 fn canonical_segments<'a>(route: &'a [Seg], path: &'a str) -> impl Iterator<Item = &'a str> {
     let mut incoming = segments(path);
     let mut route = route.iter();
-    let mut in_catch_all = false;
-    std::iter::from_fn(move || {
-        if in_catch_all {
-            return incoming.next();
+    std::iter::from_fn(move || match route.next()? {
+        Seg::Literal(literal) => {
+            incoming.next();
+            Some(literal.as_str())
         }
-        match route.next()? {
-            Seg::Literal(literal) => {
-                incoming.next();
-                Some(literal.as_str())
-            }
-            Seg::Param => incoming.next(),
-            Seg::Wildcard => {
-                in_catch_all = true;
-                incoming.next()
-            }
-        }
+        Seg::Param => incoming.next(),
+        Seg::Wildcard => None,
     })
 }
 
@@ -297,8 +319,11 @@ fn spells<'a>(path: &str, spelled: impl Iterator<Item = &'a str>) -> bool {
 /// and clients (including jellyfin-web) call some paths in non-canonical case.
 ///
 /// Only literal segments are re-cased; parameter values (item ids, names, …) are
-/// preserved verbatim. Returns `Some(canonical)` when a differently-cased match is
-/// found, or `None` when the path is already canonical or matches no API route
+/// preserved verbatim, and so is a catch-all's tail, byte for byte. A path with
+/// an empty segment (`//`) before any catch-all fits no route, as in ASP.NET's
+/// router, so it is passed on as sent and finds none (gl-1675). Returns
+/// `Some(canonical)` when a differently-cased match is found, or `None` when
+/// the path is already canonical or matches no API route
 /// (so `/web/*` assets, health, and unknown paths pass through untouched — their
 /// case is significant).
 ///
@@ -307,21 +332,53 @@ fn spells<'a>(path: &str, spelled: impl Iterator<Item = &'a str>) -> bool {
 pub fn canonicalize_path(path: &str) -> Option<String> {
     static INDEX: OnceLock<RouteIndex> = OnceLock::new();
     INDEX
-        .get_or_init(|| {
-            RouteIndex::new(
-                axum_routes().into_iter().map(|(_, path)| path).chain(
-                    crate::handlers::PLUGIN_ROUTES
-                        .iter()
-                        .map(|(_, path, _)| (*path).to_owned()),
-                ),
-            )
-        })
+        .get_or_init(|| RouteIndex::new(registered_paths()))
         .canonicalize(path)
+}
+
+/// Answers `404` for a route value axum bound from an empty segment, as an
+/// unmatched path is answered. ASP.NET's router matches no endpoint to an
+/// empty segment, but axum's binds an empty value to a parameter followed by
+/// `/` (`/Sessions//Playing/Pause`). A catch-all never binds an empty value,
+/// so its tail stays its handler's, slashes and all (gl-1675).
+pub(crate) async fn refuse_empty_route_values(request: Request, next: Next) -> Response {
+    // Only a path holding `//` can bind one: the rest pass without a lookup.
+    if !request.uri().path().contains("//") {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    let bound_empty = RawPathParams::from_request_parts(&mut parts, &())
+        .await
+        .is_ok_and(|params| params.iter().any(|(_, value)| value.is_empty()));
+    if bound_empty {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(Request::from_parts(parts, body)).await
+}
+
+/// Every route path, sorted: the contract's, the ported plugins' own and
+/// the handlers' others. A case-variant spelling a handler also registers
+/// (`/web/configurationpage`) needs no entry: its contract spelling stands for it.
+fn registered_paths() -> BTreeSet<String> {
+    let plugin = crate::handlers::PLUGIN_ROUTES
+        .iter()
+        .map(|(_, path, _)| *path);
+    axum_routes()
+        .into_iter()
+        .map(|(_, path)| path)
+        .chain(
+            plugin
+                .chain(crate::handlers::UNLISTED_ROUTES.iter().copied())
+                .map(str::to_owned),
+        )
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RouteIndex, VENDORED_ROUTES, axum_routes, canonicalize_path, to_axum_path};
+    use super::{
+        RouteIndex, VENDORED_ROUTES, axum_routes, canonicalize_path, registered_paths, to_axum_path,
+    };
     use std::collections::BTreeMap;
 
     fn one(path: &str) -> String {
@@ -367,6 +424,87 @@ mod tests {
         );
     }
 
+    /// Routes a handler registers outside the contract, such as the obsolete
+    /// ones upstream leaves out of its OpenAPI document, are matched ignoring
+    /// case like every ASP.NET route.
+    #[test]
+    fn canonicalize_recases_routes_outside_the_contract() {
+        for (path, expected) in [
+            ("/users/AbC/items", "/Users/AbC/Items"),
+            ("/users/AbC/views", "/Users/AbC/Views"),
+            ("/USERS/AbC/ITEMS/LATEST", "/Users/AbC/Items/Latest"),
+            (
+                "/users/AbC/items/DeF/userdata",
+                "/Users/AbC/Items/DeF/UserData",
+            ),
+            ("/ferrofin/settings", "/Ferrofin/Settings"),
+            ("/Socket", "/socket"),
+            ("/EmbyWebSocket", "/embywebsocket"),
+            // A plugin's page tail is its own: case, slashes and all.
+            ("/plugins/AbC/WEB/Page.JS", "/Plugins/AbC/web/Page.JS"),
+            ("/plugins/AbC/web/Dir/", "/Plugins/AbC/web/Dir/"),
+            ("/plugins/AbC/web/a//B", "/Plugins/AbC/web/a//B"),
+            // Not the contract's `/Plugins/{pluginId}/{version}/Image`: axum prefers `web`.
+            ("/plugins/AbC/web/image", "/Plugins/AbC/web/image"),
+        ] {
+            assert_eq!(canonicalize_path(path).as_deref(), Some(expected), "{path}");
+        }
+        for path in ["/Plugins/AbC/web/Dir/", "/Plugins/AbC/web/a//B"] {
+            assert_eq!(canonicalize_path(path), None, "{path}");
+        }
+    }
+
+    /// Every path a handler registers is in the case-insensitive index:
+    /// `UNLISTED_ROUTES` names each one outside the contract and
+    /// `PLUGIN_ROUTES`, and each of its rows is registered.
+    #[test]
+    fn every_registered_path_is_matched_ignoring_case() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/handlers");
+        let mut files: Vec<std::path::PathBuf> = vec![format!("{dir}.rs").into()];
+        // A handler module's children (`handlers/sso/links.rs`) register routes too.
+        let mut dirs = vec![std::path::PathBuf::from(dir)];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("handlers dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        let mut registered = std::collections::BTreeSet::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file).expect("handler source");
+            for call in source.split(".route(").skip(1) {
+                let literal = call.trim_start().strip_prefix('"').unwrap_or_else(|| {
+                    panic!("{}: a route's path must be a literal", file.display())
+                });
+                registered.insert(literal.split('"').next().unwrap_or_default().to_owned());
+            }
+        }
+        // The registered spelling, with its parameter values as uppercased.
+        let expected = |path: &str| filled(path).replace("AbC-123", "ABC-123");
+        for path in &registered {
+            let found = canonicalize_path(&filled(path).to_ascii_uppercase());
+            // `/web/configurationpage` re-cases to its contract spelling.
+            assert!(
+                registered
+                    .iter()
+                    .any(|other| other.eq_ignore_ascii_case(path)
+                        && found.as_deref() == Some(expected(other).as_str())),
+                "{path} is registered but not matched ignoring case (got {found:?}): \
+                 add it to handlers::UNLISTED_ROUTES"
+            );
+        }
+        for path in crate::handlers::UNLISTED_ROUTES {
+            assert!(
+                registered.contains(*path),
+                "UNLISTED_ROUTES row {path} is not registered by a handler"
+            );
+        }
+    }
+
     #[test]
     fn canonicalize_preserves_parameter_values() {
         // The `{itemId}` value keeps its exact case; only the `Images` literal is recased.
@@ -374,6 +512,79 @@ mod tests {
             canonicalize_path("/items/AbC-123/images").as_deref(),
             Some("/Items/AbC-123/Images")
         );
+    }
+
+    /// An empty segment fits no route wherever it sits, as in ASP.NET's
+    /// router, whose tokenizer keeps it and matches no literal or parameter to
+    /// it. So the path is passed on as sent and finds none. A lone trailing `/`
+    /// is no segment, and a catch-all's tail is its handler's (gl-1675).
+    #[test]
+    fn an_empty_segment_fits_no_route() {
+        for path in [
+            "/System//Info/Public",
+            "//System/Info/Public",
+            "/system/info/public//",
+            "/Items//Similar",
+            "/Items//",
+            "/Users//Items",
+            "/plugins//web/Page.js",
+        ] {
+            assert_eq!(canonicalize_path(path), None, "{path}");
+        }
+        assert_eq!(
+            canonicalize_path("/system/info/public/").as_deref(),
+            Some("/System/Info/Public")
+        );
+        assert_eq!(
+            canonicalize_path("/plugins/AbC/web//Page.js").as_deref(),
+            Some("/Plugins/AbC/web//Page.js")
+        );
+    }
+
+    /// axum binds an empty value to a parameter followed by `/`; the route
+    /// layer answers that `404`, as ASP.NET's router does. A catch-all binds
+    /// none, so its tail is its handler's, slashes and all (gl-1675).
+    #[tokio::test]
+    async fn an_empty_route_value_is_not_found() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .route(
+                "/Sessions/{sessionId}/Playing/{command}",
+                axum::routing::post(|| async { "reached" }),
+            )
+            .route(
+                "/Plugins/{pluginId}/web/{*path}",
+                get(|| async { "reached" }),
+            )
+            .route_layer(axum::middleware::from_fn(super::refuse_empty_route_values));
+        // The layer wraps a route's method fallback too, so a method the route
+        // lacks is 404 at an empty segment, not 405, as in ASP.NET.
+        for (method, path, expected) in [
+            ("POST", "/Sessions/s1/Playing/Pause", StatusCode::OK),
+            ("POST", "/Sessions//Playing/Pause", StatusCode::NOT_FOUND),
+            (
+                "GET",
+                "/Sessions/s1/Playing/Pause",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            ("GET", "/Sessions//Playing/Pause", StatusCode::NOT_FOUND),
+            ("GET", "/Plugins/p/web/Page.js", StatusCode::OK),
+            ("GET", "/Plugins/p/web//Page.js", StatusCode::OK),
+            ("GET", "/Plugins/p/web/a//b", StatusCode::OK),
+            ("GET", "/Plugins//web/Page.js", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
     }
 
     #[test]
@@ -386,15 +597,24 @@ mod tests {
     /// What [`canonicalize_path`] answered when it walked the whole table, the
     /// first matching route winning: the oracle for the indexed lookup.
     fn table_walk(routes: &[Vec<String>], path: &str) -> Option<String> {
-        let incoming: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        // ASP.NET's segments: an empty one kept, a single trailing `/` none.
+        let rest = path.strip_prefix('/').unwrap_or(path);
+        let incoming: Vec<&str> = if rest.is_empty() {
+            Vec::new()
+        } else {
+            rest.strip_suffix('/').unwrap_or(rest).split('/').collect()
+        };
         for pattern in routes {
             if incoming.len() != pattern.len() {
                 continue;
             }
-            let literals_match = pattern
-                .iter()
-                .enumerate()
-                .all(|(i, seg)| seg.starts_with('{') || incoming[i].eq_ignore_ascii_case(seg));
+            let literals_match = pattern.iter().enumerate().all(|(i, seg)| {
+                if seg.starts_with('{') {
+                    !incoming[i].is_empty()
+                } else {
+                    incoming[i].eq_ignore_ascii_case(seg)
+                }
+            });
             if !literals_match {
                 continue;
             }
@@ -412,13 +632,11 @@ mod tests {
         None
     }
 
-    /// The router's patterns in registration order, split into segments.
+    /// The router's patterns in table order, split into segments.
     fn route_table() -> Vec<Vec<String>> {
-        let mut seen = std::collections::BTreeSet::new();
-        axum_routes()
+        registered_paths()
             .into_iter()
-            .filter(|(_, path)| seen.insert(path.clone()))
-            .map(|(_, path)| {
+            .map(|path| {
                 path.split('/')
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
@@ -549,7 +767,7 @@ mod tests {
         for (path, expected) in [
             ("/alpha/beta", Some("/Alpha/Beta")),
             ("/alpha/other/Tail", Some("/Alpha/other/Tail")),
-            ("/alpha", Some("/Alpha")),
+            ("/alpha", None),
             ("/Value/gamma", Some("/Value/Gamma")),
             ("/ZETA/", Some("/Zeta")),
             ("/Alpha/Tail", None),

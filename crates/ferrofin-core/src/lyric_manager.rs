@@ -10,7 +10,7 @@
 //! item's internal metadata folder (`{metadata}/library/{id2}/{idN}`)
 //! **always**; `TrySaveToFiles` then writes the first path that succeeds. That
 //! is why an upload works on a read-only media mount — the normal deployment —
-//! and it is what [`Self::save_lyric`] / [`Self::download_lyrics`] do here.
+//! and it is what `Self::save_lyric` / `Self::download_lyrics` do here.
 //! Reads and deletes go through the item's `Lyric` media streams, as
 //! `GetLyricsAsync` / `DeleteLyricsAsync` do: the scan's audio probe records
 //! them from the sidecars `LyricResolver` matches in both places, so a saved
@@ -67,12 +67,10 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{SelfWrite, SelfWriteGuard, VirtualFolderManager};
 use ferrofin_traits::persistence::{ItemRepository, MediaStreamQuery, MediaStreamRepository};
 use ferrofin_traits::stubs::{LyricManager, LyricProvider};
+use ferrofin_util::ticks::TICKS_PER_MS;
 
 use crate::item_type_lookup::kind_from_type_name;
 use crate::virtual_paths::VirtualPathExpander;
-
-/// The number of ffmpeg ticks (100 ns) per millisecond.
-const TICKS_PER_MS: i64 = 10_000;
 
 /// The lyric manager: reads/writes `.lrc`/`.elrc`/`.txt` sidecars for an item
 /// (media folder and/or internal metadata folder, see the module docs), and
@@ -2127,13 +2125,11 @@ mod tests {
             .parent()
             .expect("folder")
             .to_path_buf();
-        let mut written: Vec<String> = std::fs::read_dir(&folder)
-            .map(|entries| {
-                entries
-                    .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut written: Vec<String> = std::fs::read_dir(&folder).map_or_default(|entries| {
+            entries
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect()
+        });
         written.sort();
         let expected: Vec<String> = saved_as
             .map(|ext| format!("song.{ext}"))

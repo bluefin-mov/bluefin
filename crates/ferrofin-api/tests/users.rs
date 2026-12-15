@@ -18,7 +18,8 @@ use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{
     FakeAuthContext, FakeConfig, FakeDto, FakeLibrary, FakeMediaSources, FakeMusic, FakeProviders,
-    FakeSearch, FakeSimilarItems, FakeSystem, FakeUserData, FakeUserViews,
+    FakeSearch, FakeSimilarItems, FakeSystem, FakeUserData, FakeUserViews, FixedAuth,
+    fake_user_entity,
 };
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::security::DeviceEntity;
@@ -38,7 +39,7 @@ use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{LibraryManager, MediaSourceManager, UserManager, UserViewManager};
-use ferrofin_traits::net::{AuthService, AuthorizationContext, RequestContext};
+use ferrofin_traits::net::{AuthService, RequestContext};
 use ferrofin_traits::options::{
     AuthorizationInfo, DtoOptions, InternalItemsQuery, InternalPeopleQuery,
 };
@@ -56,57 +57,19 @@ const CORRUPT_ID: Uuid = Uuid::from_u128(0x0C0C);
 /// Builds a neutral [`UserEntity`] with the given id + name (no `Default`).
 fn user_entity(id: Uuid, username: &str, password: Option<&str>) -> UserEntity {
     UserEntity {
-        id: id.to_string(),
-        audio_language_preference: None,
-        authentication_provider_id: String::new(),
-        cast_receiver_id: None,
-        display_collections_view: false,
-        display_missing_episodes: false,
-        enable_auto_login: false,
-        enable_local_password: false,
-        enable_next_episode_auto_play: false,
-        enable_user_preference_access: false,
-        hide_played_in_latest: false,
-        internal_id: 0,
-        invalid_login_attempt_count: 0,
-        last_activity_date: None,
-        last_login_date: None,
-        login_attempts_before_lockout: None,
-        max_active_sessions: 0,
-        max_parental_rating_score: None,
-        max_parental_rating_sub_score: None,
-        must_update_password: false,
         password: password.map(ToOwned::to_owned),
-        password_reset_provider_id: String::new(),
-        play_default_audio_track: false,
-        remember_audio_selections: false,
-        remember_subtitle_selections: false,
-        remote_client_bitrate_limit: None,
-        row_version: 0,
-        subtitle_language_preference: None,
-        subtitle_mode: 0,
-        sync_play_access: 0,
-        username: username.to_owned(),
-        normalized_username: ferrofin_util::string_extensions::upper_invariant(username),
+        ..fake_user_entity(id, username)
     }
 }
 
 /// An [`AuthService`] authenticating as the admin user (so `RequireAuth` passes).
-struct AdminAuth;
-
-#[async_trait]
-impl AuthService for AdminAuth {
-    async fn authenticate(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(AuthorizationInfo {
-            user: Some(Arc::new(user_entity(ADMIN_ID, "admin", Some("hash")))),
-            token: Some("current-session".into()),
-            is_authenticated: true,
-            ..AuthorizationInfo::default()
-        })
-    }
+fn admin_auth() -> FixedAuth {
+    FixedAuth(AuthorizationInfo {
+        user: Some(Arc::new(user_entity(ADMIN_ID, "admin", Some("hash")))),
+        token: Some("current-session".into()),
+        is_authenticated: true,
+        ..AuthorizationInfo::default()
+    })
 }
 
 /// A [`UserManager`] backed by an in-memory table, recording password/policy
@@ -153,9 +116,6 @@ impl UserManager for MemUsers {
             .cloned()
             .chain(mem_users())
             .collect())
-    }
-    async fn get_user_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        Ok(vec![ADMIN_ID, BOB_ID])
     }
     async fn initialize(&self) -> Result<(), ServiceError> {
         Ok(())
@@ -247,6 +207,13 @@ impl UserManager for MemUsers {
         _is_user_session: bool,
     ) -> Result<Option<UserEntity>, ServiceError> {
         Ok(Some(user_entity(ADMIN_ID, "admin", Some("hash"))))
+    }
+    async fn ensure_sign_in_allowed(
+        &self,
+        _user: &UserEntity,
+        _remote_endpoint: &str,
+    ) -> Result<(), ServiceError> {
+        Ok(())
     }
     async fn get_authentication_providers(&self) -> Result<Vec<NameIdPair>, ServiceError> {
         Ok(Vec::new())
@@ -380,6 +347,7 @@ impl QuickConnect for OkQuickConnect {
         _secret: &str,
     ) -> Result<AuthenticationResultData, ServiceError> {
         Ok(AuthenticationResultData {
+            user: UserDto::default(),
             session: SessionInfoDto {
                 user_id: ADMIN_ID,
                 user_name: Some("admin".to_owned()),
@@ -407,13 +375,6 @@ impl SessionManager for NoopSessions {
         _remote_endpoint: &str,
         _user: Option<&UserEntity>,
     ) -> Result<SessionInfoDto, ServiceError> {
-        unimplemented!("fake")
-    }
-    async fn update_device_name(
-        &self,
-        _session_id: &str,
-        _reported_device_name: &str,
-    ) -> Result<(), ServiceError> {
         unimplemented!("fake")
     }
     async fn on_playback_start(&self, _info: &PlaybackStartInfo) -> Result<(), ServiceError> {
@@ -482,14 +443,6 @@ impl SessionManager for NoopSessions {
         // fake here (apps/ferrofin-server/tests/user_updated_push.rs).
         Ok(())
     }
-    async fn send_message_to_user_device_sessions(
-        &self,
-        _device_id: &str,
-        _message_type: SessionMessageType,
-        _data: &str,
-    ) -> Result<(), ServiceError> {
-        unimplemented!("fake")
-    }
     async fn send_restart_required_notification(&self) -> Result<(), ServiceError> {
         unimplemented!("fake")
     }
@@ -514,11 +467,14 @@ impl SessionManager for NoopSessions {
     ) -> Result<(), ServiceError> {
         unimplemented!("fake")
     }
+    /// Every sign-in is a wrong password.
     async fn authenticate_new_session(
         &self,
         _request: &AuthenticationRequest,
     ) -> Result<AuthenticationResultData, ServiceError> {
-        unimplemented!("fake")
+        Err(ServiceError::Unauthorized(
+            "Invalid username or password entered.".to_owned(),
+        ))
     }
     async fn authenticate_direct(
         &self,
@@ -603,7 +559,7 @@ fn state_with_activity(
     config: Arc<MemConfig>,
     activity: Arc<dyn ferrofin_traits::activity::ActivityManager>,
 ) -> AppState {
-    state_with_auth(users, config, activity, Arc::new(AdminAuth))
+    state_with_auth(users, config, activity, Arc::new(admin_auth()))
 }
 
 /// [`state_with_activity`] with a caller-supplied [`AuthService`], so a test can
@@ -637,11 +593,12 @@ fn state_with_sessions(
         auth,
         sessions,
         Arc::new(ferrofin_api::test_support::FakePlaylists),
+        Arc::new(ferrofin_api::test_support::FakeLocalization),
     )
 }
 
 /// [`state_with_sessions`] with a caller-supplied [`PlaylistManager`]
-/// (`ferrofin_traits::collections::PlaylistManager`).
+/// (`ferrofin_traits::collections::PlaylistManager`) and localizer.
 fn state_with_playlists(
     users: Arc<MemUsers>,
     config: Arc<MemConfig>,
@@ -649,6 +606,7 @@ fn state_with_playlists(
     auth: Arc<dyn AuthService>,
     sessions: Arc<dyn SessionManager>,
     playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager>,
+    localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
 ) -> AppState {
     AppState::new(
         Arc::new(FakeLibrary),
@@ -678,11 +636,27 @@ fn state_with_playlists(
         Arc::new(ferrofin_api::test_support::FakeDevices),
         Arc::new(ferrofin_api::test_support::FakeClientEventLogger),
         Arc::new(ferrofin_api::test_support::FakeApiKeys),
-        Arc::new(ferrofin_api::test_support::FakeLocalization),
+        localization,
         Arc::new(ferrofin_api::test_support::FakeDisplayPreferences),
         activity,
         Arc::new(ferrofin_api::test_support::FakeFileSystem),
         Arc::new(ferrofin_api::test_support::FakeTasks),
+    )
+}
+
+/// [`state_with_activity`] on a server whose UI culture is German
+/// ([`GermanServer`]).
+fn german_state_with_activity(
+    activity: Arc<dyn ferrofin_traits::activity::ActivityManager>,
+) -> AppState {
+    state_with_playlists(
+        Arc::new(MemUsers::default()),
+        Arc::new(MemConfig::new(true)),
+        activity,
+        Arc::new(admin_auth()),
+        Arc::new(NoopSessions::default()),
+        Arc::new(ferrofin_api::test_support::FakePlaylists),
+        Arc::new(GermanServer),
     )
 }
 
@@ -699,80 +673,30 @@ const USER_ID: Uuid = Uuid::from_u128(0x1234_5678);
 /// field is a neutral zero value ([`UserEntity`] has no `Default`).
 fn hsp_user_entity(id: Uuid, username: &str) -> UserEntity {
     UserEntity {
-        id: id.to_string(),
-        audio_language_preference: None,
-        authentication_provider_id: String::new(),
-        cast_receiver_id: None,
-        display_collections_view: false,
-        display_missing_episodes: false,
-        enable_auto_login: false,
-        enable_local_password: false,
-        enable_next_episode_auto_play: false,
-        enable_user_preference_access: false,
-        hide_played_in_latest: false,
-        internal_id: 0,
-        invalid_login_attempt_count: 0,
-        last_activity_date: None,
-        last_login_date: None,
-        login_attempts_before_lockout: None,
-        max_active_sessions: 0,
-        max_parental_rating_score: None,
-        max_parental_rating_sub_score: None,
-        must_update_password: false,
         password: Some("hashed".to_owned()),
-        password_reset_provider_id: String::new(),
-        play_default_audio_track: false,
-        remember_audio_selections: false,
-        remember_subtitle_selections: false,
-        remote_client_bitrate_limit: None,
-        row_version: 0,
-        subtitle_language_preference: None,
-        subtitle_mode: 0,
-        sync_play_access: 0,
-        username: username.to_owned(),
-        normalized_username: ferrofin_util::string_extensions::upper_invariant(username),
+        ..fake_user_entity(id, username)
     }
 }
 
 /// An [`AuthService`] that always authenticates as [`USER_ID`], so `RequireAuth`
 /// yields an authenticated context in the success-path tests.
-struct OkAuthService;
-
-#[async_trait]
-impl AuthService for OkAuthService {
-    async fn authenticate(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(AuthorizationInfo {
-            user: Some(Arc::new(hsp_user_entity(USER_ID, "alice"))),
-            is_authenticated: true,
-            ..AuthorizationInfo::default()
-        })
-    }
+fn ok_auth_service() -> FixedAuth {
+    FixedAuth::signed_in(hsp_user_entity(USER_ID, "alice"))
 }
 
-/// An [`AuthorizationContext`] that resolves the same authenticated user, so
+/// An `AuthorizationContext` that resolves the same authenticated user, so
 /// handlers reading the request extension (e.g. `AuthenticateByName`'s client
 /// identity) see a populated context.
-struct OkAuthContext;
-
-#[async_trait]
-impl AuthorizationContext for OkAuthContext {
-    async fn get_authorization_info(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(AuthorizationInfo {
-            user: Some(Arc::new(hsp_user_entity(USER_ID, "alice"))),
-            client: Some("Wolphin".to_owned()),
-            version: Some("1.0".to_owned()),
-            device_id: Some("dev-1".to_owned()),
-            device: Some("Test Device".to_owned()),
-            is_authenticated: true,
-            ..AuthorizationInfo::default()
-        })
-    }
+fn ok_auth_context() -> FixedAuth {
+    FixedAuth(AuthorizationInfo {
+        user: Some(Arc::new(hsp_user_entity(USER_ID, "alice"))),
+        client: Some("Wolphin".to_owned()),
+        version: Some("1.0".to_owned()),
+        device_id: Some("dev-1".to_owned()),
+        device: Some("Test Device".to_owned()),
+        is_authenticated: true,
+        ..AuthorizationInfo::default()
+    })
 }
 
 /// A [`UserManager`] whose `get_user_by_id` returns the fixed user (any other id
@@ -787,9 +711,6 @@ impl UserManager for OkUsers {
     }
     // Remaining methods are never reached by these tests.
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
-        unimplemented!()
-    }
-    async fn get_user_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
         unimplemented!()
     }
     async fn initialize(&self) -> Result<(), ServiceError> {
@@ -835,6 +756,13 @@ impl UserManager for OkUsers {
         _remote_endpoint: &str,
         _is_user_session: bool,
     ) -> Result<Option<UserEntity>, ServiceError> {
+        unimplemented!()
+    }
+    async fn ensure_sign_in_allowed(
+        &self,
+        _user: &UserEntity,
+        _remote_endpoint: &str,
+    ) -> Result<(), ServiceError> {
         unimplemented!()
     }
     async fn get_authentication_providers(
@@ -1009,13 +937,6 @@ impl LibraryManager for OkLibrary {
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         unimplemented!()
     }
-    async fn create_items(
-        &self,
-        _items: &[BaseItemEntity],
-        _parent_id: Option<Uuid>,
-    ) -> Result<(), ServiceError> {
-        unimplemented!()
-    }
     async fn update_items(
         &self,
         _items: &[BaseItemEntity],
@@ -1145,12 +1066,6 @@ fn entity_to_dto(item: &BaseItemEntity) -> BaseItemDto {
 
 #[async_trait]
 impl DtoService for OkDto {
-    async fn get_primary_image_aspect_ratio(
-        &self,
-        _item_id: Uuid,
-    ) -> Result<Option<f64>, ServiceError> {
-        unimplemented!()
-    }
     async fn get_base_item_dto(
         &self,
         item: &BaseItemEntity,
@@ -1169,15 +1084,6 @@ impl DtoService for OkDto {
         _skip_visibility_check: bool,
     ) -> Result<Vec<BaseItemDto>, ServiceError> {
         Ok(items.iter().map(entity_to_dto).collect())
-    }
-    async fn get_item_by_name_dto(
-        &self,
-        item: &BaseItemEntity,
-        _options: &DtoOptions,
-        _tagged_item_ids: Option<&[Uuid]>,
-        _user: Option<&UserEntity>,
-    ) -> Result<BaseItemDto, ServiceError> {
-        Ok(entity_to_dto(item))
     }
 }
 
@@ -1240,6 +1146,20 @@ impl MediaSourceManager for OkMediaSources {
     }
 }
 
+/// The administrator [`OkSessions`] signs in: the `User` its result carries.
+fn authenticated_user() -> UserDto {
+    UserDto {
+        id: USER_ID,
+        name: Some("alice".to_owned()),
+        server_id: Some("server-1".to_owned()),
+        policy: Some(UserPolicy {
+            is_administrator: true,
+            ..UserPolicy::default()
+        }),
+        ..UserDto::default()
+    }
+}
+
 /// A [`SessionManager`] whose `authenticate_new_session` returns a canned
 /// session for [`USER_ID`]; every other method is unused.
 ///
@@ -1263,6 +1183,7 @@ impl SessionManager for OkSessions {
             .expect("lock")
             .push(request.remote_endpoint.clone());
         Ok(AuthenticationResultData {
+            user: authenticated_user(),
             session: SessionInfoDto {
                 id: Some("session-1".to_owned()),
                 user_id: USER_ID,
@@ -1282,13 +1203,6 @@ impl SessionManager for OkSessions {
         _remote_endpoint: &str,
         _user: Option<&UserEntity>,
     ) -> Result<SessionInfoDto, ServiceError> {
-        unimplemented!()
-    }
-    async fn update_device_name(
-        &self,
-        _session_id: &str,
-        _reported_device_name: &str,
-    ) -> Result<(), ServiceError> {
         unimplemented!()
     }
     async fn on_playback_start(
@@ -1360,14 +1274,6 @@ impl SessionManager for OkSessions {
     ) -> Result<(), ServiceError> {
         // The delete handler pushes UserDeleted here best-effort.
         Ok(())
-    }
-    async fn send_message_to_user_device_sessions(
-        &self,
-        _device_id: &str,
-        _message_type: ferrofin_model::session::SessionMessageType,
-        _data: &str,
-    ) -> Result<(), ServiceError> {
-        unimplemented!()
     }
     async fn send_restart_required_notification(&self) -> Result<(), ServiceError> {
         unimplemented!()
@@ -1491,8 +1397,8 @@ fn ok_state_recording(
         Arc::new(FakeSimilarItems),
         Arc::new(FakeSearch),
         Arc::new(OkDto),
-        Arc::new(OkAuthContext),
-        Arc::new(OkAuthService),
+        Arc::new(ok_auth_context()),
+        Arc::new(ok_auth_service()),
         Arc::new(ferrofin_api::test_support::FakeQuickConnect),
         Arc::new(ferrofin_api::test_support::FakePlaylists),
         Arc::new(ferrofin_api::test_support::FakeCollections),
@@ -1606,18 +1512,15 @@ async fn delete_user_writes_a_user_deleted_activity_entry() {
     // user's id. Live Jellyfin 10.11.8 puts
     // `UserId: "00000000000000000000000000000000"` on this entry; tagging it
     // with the real id also leaked it into the `hasUserId=true` filter.
+    // The name is `UserDeletedWithName` in the server UI culture.
     let activity = Arc::new(ferrofin_api::test_support::RecordingActivity::default());
-    let router = create_router(state_with_activity(
-        Arc::new(MemUsers::default()),
-        Arc::new(MemConfig::new(true)),
-        activity.clone(),
-    ));
-    let response = router
+    let response = create_router(german_state_with_activity(activity.clone()))
         .oneshot(
             Request::builder()
                 .method("DELETE")
                 .uri(format!("/Users/{BOB_ID}"))
                 .header("X-Emby-Token", "t")
+                .header(header::ACCEPT_LANGUAGE, "fr-FR")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1627,11 +1530,95 @@ async fn delete_user_writes_a_user_deleted_activity_entry() {
     let entries = activity.entries.lock().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].type_, "UserDeleted");
-    assert_eq!(entries[0].name, "User bob has been deleted");
+    assert_eq!(entries[0].name, "Benutzer bob wurde gelöscht");
     assert_eq!(
         entries[0].user_id, None,
         "UserDeletedLogger passes Guid.Empty"
     );
+}
+
+/// Port of `AuthenticationFailedLogger`: a refused sign-in's entry is in the
+/// server UI culture (`FailedLoginAttemptWithUserName`, `LabelIpAddressValue`),
+/// whatever culture the request asks for.
+#[tokio::test]
+async fn a_failed_login_is_logged_in_the_server_culture() {
+    let activity = Arc::new(ferrofin_api::test_support::RecordingActivity::default());
+    let response = create_router(german_state_with_activity(activity.clone()))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/Users/AuthenticateByName")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_LANGUAGE, "fr-FR")
+                .body(Body::from(r#"{"Username":"bob","Pw":"wrong"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let entries = activity.entries.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].type_, "AuthenticationFailed");
+    assert_eq!(entries[0].name, "Anmeldung von bob fehlgeschlagen");
+    assert_eq!(
+        entries[0].short_overview.as_deref(),
+        Some("IP-Adresse: 127.0.0.1")
+    );
+}
+
+/// A server whose UI culture is German, with Jellyfin's `de.json` templates
+/// for the entries these tests check. A lookup in the request's culture
+/// panics: no entry is written in it.
+struct GermanServer;
+
+impl ferrofin_traits::localization::LocalizationManager for GermanServer {
+    fn get_cultures(&self) -> Vec<ferrofin_model::globalization::CultureDto> {
+        unimplemented!("fake")
+    }
+    fn get_countries(&self) -> Vec<ferrofin_model::globalization::CountryInfo> {
+        unimplemented!("fake")
+    }
+    fn get_parental_ratings(&self) -> Vec<ferrofin_model::entities_media::ParentalRating> {
+        unimplemented!("fake")
+    }
+    fn get_localization_options(&self) -> Vec<ferrofin_model::globalization::LocalizationOption> {
+        unimplemented!("fake")
+    }
+    /// What `AppState` snapshots at construction.
+    fn get_supported_ui_cultures(&self) -> Vec<String> {
+        vec!["en-US".to_owned()]
+    }
+    fn get_localized_string(&self, phrase: &str) -> String {
+        unreachable!("{phrase} looked up in the request's culture")
+    }
+    fn get_server_localized_string(&self, phrase: &str) -> String {
+        match phrase {
+            "FailedLoginAttemptWithUserName" => "Anmeldung von {0} fehlgeschlagen",
+            "LabelIpAddressValue" => "IP-Adresse: {0}",
+            "UserDeletedWithName" => "Benutzer {0} wurde gelöscht",
+            other => other,
+        }
+        .to_owned()
+    }
+    fn get_localized_string_for(&self, phrase: &str, _culture: &str) -> String {
+        phrase.to_owned()
+    }
+    fn find_language_info(
+        &self,
+        _language: &str,
+    ) -> Option<ferrofin_model::globalization::CultureDto> {
+        None
+    }
+    fn get_language_display_name(&self, _language: &str) -> Option<String> {
+        None
+    }
+    fn get_rating_score(
+        &self,
+        _rating: &str,
+        _country_code: Option<&str>,
+    ) -> Option<ferrofin_model::entities_media::ParentalRatingScore> {
+        None
+    }
 }
 
 /// An [`ActivityManager`](ferrofin_traits::activity::ActivityManager) whose
@@ -1723,13 +1710,6 @@ impl ferrofin_traits::collections::PlaylistManager for RecordingPlaylists {
     ) -> Result<ferrofin_traits::collections::PlaylistAccess, ServiceError> {
         unimplemented!("unused")
     }
-    async fn get_playlist_for_user(
-        &self,
-        _playlist_id: Uuid,
-        _user_id: Uuid,
-    ) -> Result<BaseItemEntity, ServiceError> {
-        unimplemented!("unused")
-    }
     async fn create_playlist(
         &self,
         _request: &ferrofin_model::playlists::PlaylistCreationRequest,
@@ -1742,14 +1722,14 @@ impl ferrofin_traits::collections::PlaylistManager for RecordingPlaylists {
     ) -> Result<(), ServiceError> {
         unimplemented!("unused")
     }
-    async fn get_playlists(&self, _user_id: Uuid) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        unimplemented!("unused")
-    }
     async fn get_playlist_items(
         &self,
         _playlist_id: Uuid,
         _user_id: Uuid,
-    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+    ) -> Result<ferrofin_traits::persistence::PlaylistMembers, ServiceError> {
+        unimplemented!("unused")
+    }
+    async fn get_playlist_item_ids(&self, _playlist_id: Uuid) -> Result<Vec<Uuid>, ServiceError> {
         unimplemented!("unused")
     }
     async fn add_user_to_shares(
@@ -1817,9 +1797,10 @@ fn recording_state(
         users,
         Arc::new(MemConfig::new(true)),
         activity,
-        Arc::new(AdminAuth),
+        Arc::new(admin_auth()),
         Arc::new(NoopSessions::default()),
         playlists,
+        Arc::new(ferrofin_api::test_support::FakeLocalization),
     )
 }
 
@@ -2045,7 +2026,7 @@ async fn a_nil_user_id_is_a_bad_request(
     let auth: Arc<dyn AuthService> = if api_key {
         Arc::new(ferrofin_api::test_support::ApiKeyAuthService)
     } else {
-        Arc::new(AdminAuth)
+        Arc::new(admin_auth())
     };
     let router = create_router(state_with_auth(
         users.clone(),
@@ -2427,17 +2408,17 @@ async fn authenticate_by_name_returns_authentication_result() {
     assert_eq!(json["AccessToken"], "canned-token");
 }
 
-/// A sign-in whose user cannot be reloaded afterwards (here: gone from the
-/// store) still answers with the minted token, and its bare `User` carries
-/// the session's `ServerId` and `new UserDto()`'s policy, `new UserPolicy()`,
-/// not an all-false one that tells the client the user may not play anything.
+/// A sign-in answers the `User` the session manager authenticated, as
+/// `AuthenticateNewSessionInternal` builds it from the user it holds. The
+/// handler never reloads the user, so one the store no longer has (here) is
+/// still answered as themselves, not as a bare DTO with another policy.
 #[tokio::test]
-async fn sign_in_fallback_user_carries_the_constructor_policy() {
+async fn sign_in_answers_the_user_it_authenticated() {
     let router = create_router(state_with_sessions(
         Arc::new(MemUsers::default()),
         Arc::new(MemConfig::new(true)),
         Arc::new(ferrofin_api::test_support::FakeActivity),
-        Arc::new(AdminAuth),
+        Arc::new(admin_auth()),
         Arc::new(OkSessions::default()),
     ));
     let response = router
@@ -2454,19 +2435,11 @@ async fn sign_in_fallback_user_carries_the_constructor_policy() {
     assert_eq!(response.status(), StatusCode::OK);
     let json = json_body(response).await;
     assert_eq!(json["AccessToken"], "canned-token");
-    assert_eq!(json["User"]["Name"], "alice");
-    assert_eq!(json["User"]["ServerId"], "server-1");
-    let policy = &json["User"]["Policy"];
-    // `UserPolicy.cs`'s constructor values.
-    assert_eq!(policy["EnableMediaPlayback"], true);
-    assert_eq!(policy["EnableAllFolders"], true);
-    assert_eq!(policy["IsHidden"], true);
-    assert_eq!(policy["IsAdministrator"], false);
-    assert_eq!(policy["LoginAttemptsBeforeLockout"], -1);
-    assert_eq!(policy["SyncPlayAccess"], "CreateAndJoinGroups");
-    // Every member: an empty body binds the constructor policy.
-    let constructor: UserPolicy = serde_json::from_str("{}").unwrap();
-    assert_eq!(*policy, serde_json::to_value(constructor).unwrap());
+    assert_eq!(json["User"]["Policy"]["IsAdministrator"], true);
+    assert_eq!(
+        json["User"],
+        serde_json::to_value(authenticated_user()).unwrap()
+    );
 }
 
 /// The obsolete `UserController.AuthenticateUser` (`POST /Users/{userId}/
@@ -2811,7 +2784,7 @@ async fn changing_password_preserves_the_requesting_session() {
         users,
         Arc::new(MemConfig::new(true)),
         Arc::new(ferrofin_api::test_support::FakeActivity),
-        Arc::new(AdminAuth),
+        Arc::new(admin_auth()),
         sessions.clone(),
     );
     let router = create_router(app);
@@ -2837,20 +2810,10 @@ async fn changing_password_preserves_the_requesting_session() {
 /// while an API key retains its upstream administrator role.
 #[tokio::test]
 async fn account_updates_respect_preferences_and_api_key_elevation() {
-    struct BobAuth;
-    #[async_trait]
-    impl AuthService for BobAuth {
-        async fn authenticate(
-            &self,
-            _: &RequestContext,
-        ) -> Result<AuthorizationInfo, ServiceError> {
-            Ok(AuthorizationInfo {
-                user: Some(Arc::new(user_entity(BOB_ID, "bob", None))),
-                is_authenticated: true,
-                ..Default::default()
-            })
-        }
+    fn bob_auth() -> FixedAuth {
+        FixedAuth::signed_in(user_entity(BOB_ID, "bob", None))
     }
+
     for (path, body) in [
         ("/Users", r#"{"Name":"new-name","Policy":null}"#),
         ("/Users/Password", r#"{"NewPw":"replacement"}"#),
@@ -2861,7 +2824,7 @@ async fn account_updates_respect_preferences_and_api_key_elevation() {
     ] {
         for (auth, expected) in [
             (
-                Arc::new(BobAuth) as Arc<dyn AuthService>,
+                Arc::new(bob_auth()) as Arc<dyn AuthService>,
                 StatusCode::FORBIDDEN,
             ),
             (

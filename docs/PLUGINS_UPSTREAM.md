@@ -22,6 +22,14 @@ Conventions:
 | Merge Versions | https://github.com/danieladov/jellyfin-plugin-mergeversions | `e6f58d6` | 12.0.0 | ported |
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
 
+Ferrofin's own extensions have no row, since they port nothing: Ferrofin Settings, and Single
+Sign-On, which is not the community SSO-Auth plugin (its own id and routes). Single Sign-On's
+routes in `handlers::PLUGIN_ROUTES` (`/sso/admin/oidc/providers`,
+`/sso/admin/oidc/providers/{provider}`, `/sso/oidc/{provider}/start`,
+`/sso/oidc/{provider}/callback`, `/sso/oidc/exchange`, `/sso/quickconnect`, `/sso/link`, `/sso/links`,
+`/sso/links/{provider}`, `/sso/oidc/{provider}/link` and `/sso/admin/links`) have no upstream to
+compare with.
+
 ## Per-plugin notes
 
 ### Intro Skipper
@@ -32,7 +40,9 @@ Conventions:
     `ChromaprintAnalyzer`, `TimeAdjustmentHelper`), `chapter_analyzer.rs`,
     `black_frame.rs` (`BlackFrameAnalyzer`, recaps), `credit_scenes.rs`
     (`CreditsBlackFrameAnalyzer` and `Analyzers/Credits`), `automatic.rs`
-    (`Entrypoint`), `config_hash.rs` (`ConfigHasher`), test data `testdata/`;
+    (`Entrypoint`), `config_hash.rs` (`ConfigHasher`), `editor.rs`
+    (`MediaSegmentEditorService`), `platform.rs` (`Helper/OperatingSystem`),
+    test data `testdata/`;
   - processes: `crates/ferrofin-extensions/src/ffmpeg.rs` (`FFmpegService`,
     `FFmpegOutputParser`), `fingerprint.rs` (Chromaprint);
   - paged library reads: `crates/ferrofin-extensions/src/library_pages.rs`
@@ -64,8 +74,12 @@ Conventions:
     published, as automatic rows with an empty hash (upstream's schema upgrade
     does the same): the first pass replaces each with what it detects, or
     deletes it. Hand edits made before `0037`, and the plugin's own records of
-    them on an adopted database, are therefore not kept; nor are the plugin's
-    settings (`IntroSkipper.xml`). `docs/UPGRADING.md` tells operators.
+    them on an adopted database, are therefore not kept. `docs/UPGRADING.md`
+    tells operators. The plugin's settings are imported: on a boot where it has
+    no `config.json` yet, an adopted Jellyfin's
+    `plugins/configurations/IntroSkipper.xml` comes across once
+    (`crates/ferrofin-core/src/plugin_config_adoption.rs`; the owner lifted D3
+    for the settings file on 2026-11-24, gl-1935).
   - **Hashes:** Ferrofin's analysis hashes carry an analyzer-set token
     (`config_hash::ANALYZERS`), bumped when an analyzer lands, so earlier
     results are analysed again with it.
@@ -75,7 +89,19 @@ Conventions:
   - **Upstream bugs not ported:** an anime preview is stored under the Preview
     hash (upstream's Credits hash lets the Preview pass delete it for good);
     Matroska `DURATION` tags parse at any fraction length (.NET's `TimeSpan`
-    stops at seven digits).
+    stops at seven digits); a changed file is analysed again (below).
+  - **Changed files:** when a library scan finds a video's file changed, it
+    prunes what was extracted from the old one, and the server's
+    `DeleteSegmentsAsync` asks each segment provider to `CleanupExtractedData`.
+    The plugin's `SegmentProvider` does not implement it, so upstream keeps the
+    old file's analysis and the next Media Segment Scan publishes its segments
+    again. Here the provider's cleanup deletes the item's detection caches and
+    its detected segments, and drops it from every season's analysed lists,
+    so the next pass analyses the new file. Segments a user entered stay
+    (owner decision 2026-11-14, gl-1696). An analysis of the episode's season
+    running at the time forgets it again once it has stored its results, or
+    the old file's analysis would stand (gl-1694). Nothing else runs the
+    cleanup, so an unchanged file is not analysed again.
   - **Failures:** a store write failure fails the season, retried next pass,
     in every analyzer (upstream's black-frame analyzers log it per episode and
     go on, the episode left analysed in memory); a failed keyframe
@@ -115,7 +141,11 @@ Conventions:
   it analyses: the ids it reads keep the whole snapshot's order, and a
   season's entries depend only on its series' items, so its seasons are
   queued exactly as the whole queue has them (given the series link every
-  scanned season and episode row carries).
+  scanned season and episode row carries). Clean Cache and Clear excluded,
+  which upstream gives the probed queue (`GetMediaItems(includeExcluded:
+  true)`), build it without `ProbeAudioDuration`'s ffprobe: they read only
+  its ids, exclusions and seasons, which the probe never changes, and the
+  credits windows it would move are never read.
 - **File checks** (implementation only, the behaviour is the same): upstream's
   `VerifyQueueAsync` checks every queued file with `File.Exists` on every pass.
   Here a season's files are checked only when the pass can act on its items:
@@ -127,6 +157,16 @@ Conventions:
 ### File Transformation
 - Ferrofin files: `crates/ferrofin-extensions/src/file_transformation.rs`,
   vendored assets `crates/ferrofin-extensions/assets/filetransformation/`.
+- Adoption (`f4f01c3`): on a boot where the plugin has no `config.json` yet, an adopted
+  Jellyfin's `plugins/configurations/Jellyfin.Plugin.FileTransformation.xml` is imported
+  once (`crates/ferrofin-core/src/plugin_config_adoption.rs`): `DebugLoggingState` and the
+  settings page's `Transformations`, each `PluginDefinedTransformation`'s members as text.
+- Ahead of the pin: the `/web` response for a transformed file (`transform_web_file` in
+  `apps/ferrofin-server/src/lib.rs`) follows `Infrastructure/FileTransformationMiddleware.cs`
+  @ `0900de8f1`: an `ETag` of the first 8 bytes of SHA-256 over the transformed bytes,
+  `Cache-Control: no-cache`, no `Last-Modified`, and an equal `If-None-Match` answered with
+  `304`. At `f4f01c3` the static-file middleware derived the `ETag` from the source's
+  modification time and the output's length, so a same-length change could be served stale.
 - Accepted divergences:
   - **A failing callback leaves the file as it was.** The plugin writes a callback's body over
     the file whatever its status (`TransformationHelper.ApplyTransformation`), so an error
@@ -137,6 +177,20 @@ Conventions:
     a callback's whole answer and applies every search/replace. Ferrofin reads no more than
     16 MiB of an answer, and skips a step that would grow the file past 16 MiB, because the
     pipeline runs on every anonymous `/web` request. jellyfin-web's bundles are a few MiB.
+  - **A matched file no step would change is served from disk.** The plugin's middleware runs
+    the pipeline for every file a registration matches, so on a default install
+    `main.jellyfin.bundle.js` goes through Intro Skipper's skip-button step, which changes
+    nothing while `UseFileTransformationPlugin` is off. Ferrofin asks each in-process step
+    (`FileTransformer::would_transform`) and, while none would change the file, lets the
+    static server send it: its own `ETag`, `Last-Modified`, `Range` and `text/javascript`, with
+    the pipeline's `Cache-Control: no-cache` kept, so a step that turns on reaches a browser
+    at its next load. The bytes are the same.
+  - **A registration body that does not bind is a `400`.** `FileTransformationController` has
+    no `[ApiController]`, so a body that is empty or not the payload's shape reaches the action
+    as `null`, `payload.Id` throws, and Jellyfin answers `500` "Error processing request."
+    (read from the plugin's source and Jellyfin's `ExceptionMiddleware`, not measured).
+    Ferrofin answers the `400` validation problem every other body route gives, with no
+    parameter entry, since no `[ApiController]` filter would have written one.
 
 ### Merge Versions
 - Ferrofin files: `crates/ferrofin-extensions/src/merge_versions.rs` (the whole
@@ -149,14 +203,17 @@ Conventions:
   `POST /Videos/MergeVersions` + `DELETE /Videos/{id}/AlternateSources`) stay
   in `crates/ferrofin-core/src/library_manager.rs` — those are core Jellyfin
   routes, not plugin surface.
+- Adoption (`e6f58d6`): on a boot where the plugin has no `config.json` yet, an adopted
+  Jellyfin's `plugins/configurations/Jellyfin.Plugin.MergeVersions.xml`
+  (`LocationsExcluded`) is imported once
+  (`crates/ferrofin-core/src/plugin_config_adoption.rs`).
 - Ported at 12.0 semantics (`e6f58d6`): provider-first episode merge key
   (Tvdb→Tmdb→Imdb → numbers → title, case-insensitive), transitive
   version-group expansion, existing-primary-preserving primary selection,
   `LocationsExcluded` config + inactive-library eligibility filters, the two
   24-hour dashboard tasks, and the vendored settings page. Routes and tasks
   self-gate on the plugin's enabled flag (disabled → routes 404, tasks no-op).
-- Divergence PENDING OWNER DECISION (D10 in
-  `brain/plans/PLAN_ITEM_FILE_DELETION.md`): the pinned plugin (`e6f58d6`,
+- Divergence PENDING OWNER DECISION: the pinned plugin (`e6f58d6`,
   `MergeVersionsManager.cs:211-233`) writes a merge as OWNED local versions —
   each alternate gets `OwnerId` = the primary and the primary's
   `LocalAlternateVersions` lists it, so the save writes `ChildType` 2 rows —
@@ -240,7 +297,7 @@ Conventions:
   `crates/ferrofin-providers/src/remote_images.rs`), the wire types
   `crates/ferrofin-model/src/ldap.rs`, and the thin HTTP handler
   `crates/ferrofin-api/src/handlers/ldap.rs`. The live directory test is
-  `crates/ferrofin-extensions/tests/ldap_directory.rs` (`FERROFIN_LDAP_TESTS=1`, OpenLDAP in
+  `crates/ferrofin-extensions/tests/ldap_directory.rs` (`#[ignore]`d, OpenLDAP in
   docker; CI does not run it), and `contrib/ldap-test-directory/` starts a seeded directory to
   try a running server against by hand.
 - Plugin, configuration and connection test (v24, `d11c86a`): `LdapPlugin` (GUID, name
@@ -313,8 +370,10 @@ Conventions:
   `AuthenticationProviderId` is LDAP-Auth's (ignoring case), and otherwise stays off. The file
   is only read. A missing file is silent; one that cannot be read or parsed, or a write that
   fails, is a warning, and the next boot tries again (`config.json` is written last, so its
-  presence means the import finished). `scripts/migrate-jellyfin.sh` copies this one file of
-  Jellyfin's `plugins/`.
+  presence means the import finished). `scripts/migrate-jellyfin.sh` copies this file of
+  Jellyfin's `plugins/`, and the settings of the metadata plugins Jellyfin builds in and of
+  Intro Skipper, Merge Versions, File Transformation and OpenSubtitles, which adoption
+  imports the same way, with no uid map (`crates/ferrofin-core/src/plugin_config_adoption.rs`).
 - Profile images (v24, `d11c86a`): the profile-image block of `Authenticate`,
   `LdapUtils.TryDetermineAttributeFormat`, `ProfileImageUpdater.SetProfileImage` and
   `LdapProfileImageSyncTask`. While `EnableLdapProfileImageSync` is on, `LocateLdapUser` also
@@ -601,8 +660,8 @@ Conventions:
     `LdapServer` is still that placeholder is imported with the server empty, and a warning
     names `LdapServer`: the plugin is on for its LDAP users but inactive until an
     administrator sets a server.
-  - **No `LdapUsers` in the configuration** (D12: one store of external identities, which the
-    OIDC sign-in planned next is to share, that links an identity to at most one user, writes
+  - **No `LdapUsers` in the configuration** (D12: one store of external identities, which
+    Single Sign-On's OIDC links share, that links an identity to at most one user, writes
     each link in a transaction so concurrent first sign-ins cannot lose one, and removes a
     user's links with the user): which LDAP uid belongs to which user lives in Ferrofin's
     external-identity table, so `GET /Plugins/{id}/Configuration` does not return it, and a

@@ -98,11 +98,13 @@ fn manager() -> Arc<dyn PluginManager> {
     Arc::new(EnabledStub)
 }
 
-/// Small settings so the containment tests run fast: 1 s deadline, 2 MiB
-/// memory cap (32 pages — the fixture's +96-page grow must be denied).
+/// Small settings so the containment tests run fast: 1 s deadline and the
+/// least grace (2 s), 2 MiB memory cap (32 pages — the fixture's +96-page
+/// grow must be denied).
 fn tight_settings() -> WasmSettings {
     WasmSettings {
         call_timeout_secs: 1,
+        call_grace_secs: 2,
         memory_limit_mb: 2,
         event_queue_capacity: 8,
         state_limit_mb: 8,
@@ -112,6 +114,7 @@ fn tight_settings() -> WasmSettings {
         subtitle_extract_mb: 10,
         private_http_allow: Vec::new(),
         reserved_ids: Vec::new(),
+        skipped_files: Vec::new(),
     }
 }
 
@@ -222,6 +225,132 @@ fn a_file_squatting_a_compiled_in_id_is_never_loaded() {
     assert!(host.scheduled_tasks(&manager()).is_empty());
     assert!(host.metadata_providers().is_empty());
     assert!(host.registered_plugins().is_empty());
+}
+
+/// A file an uninstall marked for deletion and the start could not delete is
+/// not loaded (`PluginStatus.Deleted`); the others in the directory are.
+#[test]
+fn a_file_marked_deleted_is_never_loaded() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "marked", FIXTURE_WAT);
+    write_fixture(
+        dir.path(),
+        "other",
+        &fixture_with_id("11111111-1111-1111-1111-111111111111"),
+    );
+    let settings = WasmSettings::default().with_skipped_files(vec![dir.path().join("marked.wasm")]);
+    let host = WasmPluginHost::load(dir.path(), &settings).unwrap();
+    let ids: Vec<String> = host
+        .plugins()
+        .iter()
+        .map(|p| p.descriptor.id.to_string())
+        .collect();
+    assert_eq!(ids, ["11111111-1111-1111-1111-111111111111"]);
+}
+
+/// A segment cache as `CachedMediaSegmentProvider` leaves it: its identity
+/// marker and one item's segments.
+fn write_segment_cache(dir: &std::path::Path, id: &str) -> PathBuf {
+    let cache = dir.join(format!("{id}.segments"));
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(cache.join("producer.json"), format!("\"{id}\"")).unwrap();
+    std::fs::write(cache.join(format!("{}.json", uuid::Uuid::new_v4())), b"[]").unwrap();
+    cache
+}
+
+/// An uninstall used to leave the plugin's segment cache behind, and the
+/// plugin installed again served it before analysing anything. A start
+/// with the plugin not installed removes the cache, and only it: a loaded
+/// plugin's cache and names the cache is never written under stay.
+#[test]
+fn a_start_removes_the_segment_caches_of_plugins_not_installed() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff";
+    let left_behind = write_segment_cache(dir.path(), id);
+    let other_names = [
+        "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC.segments",
+        "dddddddddddddddddddddddddddddddd.segments",
+        "notes.segments",
+    ];
+    for name in other_names {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let a_file = dir
+        .path()
+        .join("11111111-1111-1111-1111-111111111111.segments");
+    std::fs::write(&a_file, b"").unwrap();
+    // A link is never followed out of the directory, nor removed.
+    #[cfg(unix)]
+    let (link, outside) = {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.json"), b"[]").unwrap();
+        let link = dir
+            .path()
+            .join("33333333-3333-3333-3333-333333333333.segments");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        (link, outside)
+    };
+
+    // No plugin file at all: the start that builds no runtime sweeps too.
+    WasmPluginHost::load(dir.path(), &WasmSettings::default()).unwrap();
+    assert!(
+        !left_behind.exists(),
+        "the uninstalled plugin's cache is removed"
+    );
+    for name in other_names {
+        assert!(dir.path().join(name).exists(), "{name} is not a cache name");
+    }
+    assert!(a_file.exists(), "a file is never a cache");
+    #[cfg(unix)]
+    {
+        assert!(link.symlink_metadata().is_ok(), "the link stays");
+        assert!(outside.path().join("keep.json").exists());
+    }
+
+    // Installed again, it is no segment provider until it analyses.
+    write_fixture(dir.path(), "hello", FIXTURE_WAT);
+    let orphan = write_segment_cache(dir.path(), "22222222-2222-2222-2222-222222222222");
+    let host = WasmPluginHost::load(dir.path(), &WasmSettings::default()).unwrap();
+    assert!(host.media_segment_providers(&manager()).is_empty());
+    assert!(!orphan.exists(), "removed beside a loaded plugin too");
+
+    // A loaded plugin's own cache stays.
+    let own = write_segment_cache(dir.path(), id);
+    drop(host);
+    let host = WasmPluginHost::load(dir.path(), &WasmSettings::default()).unwrap();
+    assert!(own.exists());
+    assert_eq!(host.media_segment_providers(&manager()).len(), 1);
+}
+
+/// A plugin file that fails to load has an id nobody read, so its cache
+/// cannot be told from an orphan: that start removes none.
+#[test]
+fn a_plugin_file_that_fails_to_load_keeps_every_segment_cache() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("junk.wasm"), b"not wasm at all").unwrap();
+    write_fixture(dir.path(), "hello", FIXTURE_WAT);
+    let cache = write_segment_cache(dir.path(), "22222222-2222-2222-2222-222222222222");
+    let host = WasmPluginHost::load(dir.path(), &WasmSettings::default()).unwrap();
+    assert_eq!(host.plugins().len(), 1);
+    assert!(cache.exists());
+}
+
+/// A file refused after its id was read (here it squats a compiled-in id; an
+/// upgrade can also refuse its provider name) is still there: its cache stays.
+#[test]
+fn a_refused_plugin_file_keeps_its_segment_cache() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff";
+    write_fixture(dir.path(), "squatter", FIXTURE_WAT);
+    let cache = write_segment_cache(dir.path(), id);
+    let settings = WasmSettings::default().with_reserved_ids([id.parse().unwrap()]);
+    let host = WasmPluginHost::load(dir.path(), &settings).unwrap();
+    assert!(host.plugins().is_empty());
+    assert!(cache.exists());
 }
 
 /// Records the registrations a host makes into the `/web` pipeline.
@@ -482,6 +611,97 @@ async fn events_published_on_the_manager_reach_the_guest() {
     assert!(seen.contains('2'), "guest never saw both events");
 }
 
+/// The fixture with `on-event` also calling the real `get-config` import and
+/// keeping its answer. The extra `run-task` id `cfg` returns that answer as
+/// its error (empty until an event has run).
+fn config_reader_wat() -> String {
+    let prelude = r#"
+  (type $host-interface (instance
+    (type $get-config (func (result string)))
+    (export "get-config" (func (type $get-config)))
+  ))
+  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (alias export $host "get-config" (func $get-config))
+  (core module $mem
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 32768))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ret i32)
+      (local.set $ret (global.get $bump))
+      (global.set $bump (i32.add (global.get $bump) (local.get 3)))
+      (local.get $ret)))
+  (core instance $mem (instantiate $mem))
+  (core func $get-config (canon lower (func $get-config) (memory (core memory $mem "memory")) (realloc (core func $mem "realloc")) string-encoding=utf8))
+  (core instance $host-lowered (export "get-config" (func $get-config)))
+"#;
+    let imports = r#"(core module $m
+    (import "host" "get-config" (func $get-config (param i32)))"#;
+    // get-config's answer lands as (ptr, len) at 2240.
+    let on_event = "(global.set $events (i32.add (global.get $events) (i32.const 1)))
+      (call $get-config (i32.const 2240)))";
+    let tasks = r";; 'c'fg: err(the string on-event's get-config returned)
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
+        (then
+          (i32.store (i32.const 768) (i32.const 1))
+          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
+          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
+          (return (i32.const 768))))
+      ;; len-4 ids dispatch on the first byte";
+    FIXTURE_WAT
+        .replace(
+            "(memory (export \"memory\") 1)",
+            "(import \"mem\" \"memory\" (memory 1)) (export \"memory\" (memory 0))",
+        )
+        .replace("(core module $m", imports)
+        .replace(
+            "(global.set $events (i32.add (global.get $events) (i32.const 1))))",
+            on_event,
+        )
+        .replace(";; len-4 ids dispatch on the first byte", tasks)
+        .replace(
+            "(core instance $i (instantiate $m))",
+            "(core instance $i (instantiate $m (with \"mem\" (instance $mem)) (with \"host\" (instance $host-lowered))))",
+        )
+        .replace("(component", &format!("(component{prelude}"))
+}
+
+/// `get-config` inside `on-event` answers the plugin's saved configuration,
+/// not the `{}` the instance starts with or an earlier call's snapshot.
+#[tokio::test]
+async fn on_event_sees_the_saved_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "hello", &config_reader_wat());
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let saved: Arc<dyn PluginManager> = Arc::new(common::EnabledStub(br#"{"k":"v"}"#.to_vec()));
+    let events = ferrofin_core::FerrofinEventManager::new();
+    host.subscribe_events(&events, &saved);
+    events.publish("PlaybackStart", "{}").await.unwrap();
+
+    // Read back through the test seam, whose own snapshot is `{}`: the
+    // scheduled-task adapter would hand the guest the saved configuration
+    // itself and hide the bug.
+    let plugin = &host.plugins()[0];
+    let mut seen = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = plugin
+            .run_task_for_test("cfg".to_owned())
+            .await
+            .unwrap_err();
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen, r#"{"k":"v"}"#, "get-config inside on-event");
+}
+
 /// A plugin's `LibraryChanged` is each batch of library changes the notifier
 /// publishes in process (`ItemsChanged`). The client push never crosses the
 /// bus, so a `LibraryChanged` published there reaches no plugin.
@@ -710,6 +930,318 @@ fn a_descriptor_waiting_on_a_wasi_clock_cannot_hang_loading() {
     );
 }
 
+/// The fixture plus two real `ferrofin:plugin/host` imports. Extra
+/// `run-task` ids: `hold` reads a state key (`get-state`, a file read with no
+/// bound of its own) and succeeds; `xsub` extracts a subtitle track
+/// (`extract-subtitle-track`, a bounded host wait) and answers with its
+/// error, if any.
+fn host_caller_wat() -> String {
+    let prelude = r#"
+  (type $host-interface (instance
+    (type $get-state (func (param "key" string) (result (option (list u8)))))
+    (export "get-state" (func (type $get-state)))
+    (type $extract (func (param "item-id" string) (param "stream-index" u32) (result (result (list u8) (error string)))))
+    (export "extract-subtitle-track" (func (type $extract)))
+  ))
+  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (alias export $host "get-state" (func $get-state))
+  (alias export $host "extract-subtitle-track" (func $extract))
+  (core module $mem
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 32768))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ret i32)
+      (local.set $ret (global.get $bump))
+      (global.set $bump (i32.add (global.get $bump) (local.get 3)))
+      (local.get $ret)))
+  (core instance $mem (instantiate $mem))
+  (core func $get-state (canon lower (func $get-state) (memory (core memory $mem "memory")) (realloc (core func $mem "realloc")) string-encoding=utf8))
+  (core func $extract (canon lower (func $extract) (memory (core memory $mem "memory")) (realloc (core func $mem "realloc")) string-encoding=utf8))
+  (core instance $host-lowered (export "get-state" (func $get-state)) (export "extract" (func $extract)))
+"#;
+    let imports = r#"(core module $m
+    (import "host" "get-state" (func $get-state (param i32 i32 i32)))
+    (import "host" "extract" (func $extract (param i32 i32 i32 i32)))"#;
+    let tasks = r#";; 'h'old: read state key "k", then ok
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 104))
+        (then
+          (call $get-state (i32.const 2112) (i32.const 1) (i32.const 2176))
+          (i32.store (i32.const 768) (i32.const 0))
+          (i32.store (i32.const 772) (i32.const 0))
+          (i32.store (i32.const 776) (i32.const 0))
+          (return (i32.const 768))))
+      ;; 'x'sub: extract stream 0 of the canned movie; its result tag and
+      ;; error string become the task's
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 120))
+        (then
+          (call $extract (i32.const 2048) (i32.const 36) (i32.const 0) (i32.const 2176))
+          (i32.store (i32.const 768) (i32.load8_u (i32.const 2176)))
+          (i32.store (i32.const 772) (i32.load (i32.const 2180)))
+          (i32.store (i32.const 776) (i32.load (i32.const 2184)))
+          (return (i32.const 768))))
+      ;; len-4 ids dispatch on the first byte"#;
+    FIXTURE_WAT
+        .replace(
+            "(memory (export \"memory\") 1)",
+            "(import \"mem\" \"memory\" (memory 1)) (export \"memory\" (memory 0))
+    (data (i32.const 2048) \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01\")
+    (data (i32.const 2112) \"k\")",
+        )
+        .replace("(core module $m", imports)
+        .replace(";; len-4 ids dispatch on the first byte", tasks)
+        .replace(
+            "(core instance $i (instantiate $m))",
+            "(core instance $i (instantiate $m (with \"mem\" (instance $mem)) (with \"host\" (instance $host-lowered))))",
+        )
+        .replace("(component", &format!("(component{prelude}"))
+}
+
+/// Makes `path` a FIFO no one writes to: opening it to read blocks until a
+/// writer opens it, and reading it blocks while no bytes are written, a host
+/// wait with no bound of its own.
+#[cfg(unix)]
+fn fifo(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success(), "mkfifo {}", path.display());
+}
+
+/// The fixture's state file, where `get-state` reads.
+fn fixture_state_file(dir: &std::path::Path) -> PathBuf {
+    dir.join("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff.state.json")
+}
+
+/// gl-600: a host wait with a bound of its own (here the analysis permit,
+/// which nothing frees) is cut at the call's deadline. The guest's epoch
+/// deadline has passed by then, so the call fails as an overrun: one breaker
+/// failure, never a lost call, and the plugin stays healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_wait_cut_at_the_deadline_fails_the_call_as_an_overrun() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "caller", &host_caller_wat());
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &tight_settings())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(host.plugins().len(), 1, "the caller fixture must load");
+    host.set_runtime_collaborators(ferrofin_wasm::capabilities::Collaborators {
+        lyrics: Arc::new(common::StubLyrics::default()),
+        subtitles: Arc::new(common::StubSubtitles::default()),
+        collections: Arc::new(common::StubCollections::default()),
+        media_streams: Arc::new(common::StubStreams),
+        extractor: Arc::new(common::StubExtractor::default()),
+        // No analysis permit is ever free.
+        analysis: Arc::new(tokio::sync::Semaphore::new(0)),
+        users: Arc::new(common::StubUsers),
+        user_data: Arc::new(common::StubUserData),
+        tv: Arc::new(common::StubTv),
+        handle: tokio::runtime::Handle::current(),
+        library: Arc::new(common::OneMovieLibrary {
+            seen: std::sync::Mutex::new(None),
+        }),
+        media_segments: Arc::new(common::RecordingSegments::default()),
+        plugins: manager(),
+    });
+    let plugin = &host.plugins()[0];
+
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        plugin.run_task_for_test("xsub".to_owned()),
+    )
+    .await
+    .expect("the permit wait outlived the call deadline")
+    .unwrap_err();
+    // The guest is interrupted at its next check; only a late epoch ticker
+    // lets it return the host's error first.
+    assert!(
+        err.contains("wasm trap: interrupt") || err == ferrofin_wasm::capabilities::OUT_OF_TIME,
+        "{err}"
+    );
+    // Well before the 1 s deadline + 2 s grace that would lose the call.
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+    plugin.run_task_for_test("ok".to_owned()).await.unwrap();
+}
+
+/// gl-600: a call stuck in a host function with no bound of its own is lost
+/// at its deadline plus the grace: its caller and the call queued behind it
+/// fail, the plugin is disabled until restart, and its thread is abandoned.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_stuck_in_a_host_function_is_lost_and_disables_the_plugin() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "caller", &host_caller_wat());
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &tight_settings())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let plugin = Arc::clone(&host.plugins()[0]);
+    let state = fixture_state_file(dir.path());
+    fifo(&state);
+    let bound = std::time::Duration::from_secs(10);
+
+    let started = std::time::Instant::now();
+    let stuck = tokio::spawn({
+        let plugin = Arc::clone(&plugin);
+        async move { plugin.run_task_for_test("hold".to_owned()).await }
+    });
+    // The others start only once the stuck call holds the plugin's thread:
+    // opening the FIFO to write waits for its open to read. Its read then
+    // waits for bytes no one writes, as long as this end stays open, so it
+    // is kept to the end. A plain thread, not spawn_blocking: if the call
+    // never opens it, the test fails rather than wait on the pool's shutdown.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::OpenOptions::new().write(true).open(state));
+    });
+    let _writer = tokio::time::timeout(bound, rx)
+        .await
+        .expect("the stuck call never reached its host function")
+        .unwrap()
+        .unwrap();
+    // Queued behind the stuck call; it must not wait forever either.
+    let queued = tokio::spawn({
+        let plugin = Arc::clone(&plugin);
+        async move { plugin.run_task_for_test("ok".to_owned()).await }
+    });
+    // A web request takes a slot without waiting for room, then waits too.
+    let web = tokio::spawn({
+        let plugin = Arc::clone(&plugin);
+        async move {
+            plugin
+                .handle_request_for_test(ferrofin_wasm::bindings::types::PluginRequest {
+                    method: "GET".to_owned(),
+                    path: "/ping".to_owned(),
+                    query: String::new(),
+                    headers: vec![],
+                    body: None,
+                    user_id: None,
+                    is_admin: false,
+                    is_authenticated: false,
+                })
+                .await
+        }
+    });
+    let err = tokio::time::timeout(bound, stuck)
+        .await
+        .expect("the stuck call was never declared lost")
+        .unwrap()
+        .unwrap_err();
+    // 1 s deadline + 2 s grace, timed from when the call started running.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(3),
+        "lost before deadline + grace: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.contains("deadline plus the 2 s grace"),
+        "unexpected error: {err}"
+    );
+    let err = tokio::time::timeout(bound, queued)
+        .await
+        .expect("the queued call waited on the stuck thread")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("disabled until restart"), "{err}");
+    let err = tokio::time::timeout(bound, web)
+        .await
+        .expect("the web request waited on the stuck thread")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("disabled until restart"), "{err}");
+
+    // Disabled until restart: the next call fails at once.
+    let again = std::time::Instant::now();
+    let err = plugin.run_task_for_test("ok".to_owned()).await.unwrap_err();
+    assert!(err.contains("disabled until restart"), "{err}");
+    assert!(again.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// gl-600: the watch times a call from when it starts running, not from when
+/// it was queued: calls each well inside their budget, queued behind one
+/// another for longer than deadline plus grace, all succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_calls_are_timed_from_when_they_start_running() {
+    let dir = tempfile::tempdir().unwrap();
+    // `nap!` sleeps 900 ms on a WASI clock, inside a 2 s budget.
+    let wat = clock_sleeper_wat().replace("(i64.const 10000000)", "(i64.const 900000000)");
+    write_fixture(dir.path(), "napper", &wat);
+    let settings = WasmSettings {
+        call_timeout_secs: 2,
+        ..tight_settings()
+    };
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &settings)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let plugin = Arc::clone(&host.plugins()[0]);
+
+    // Six naps: the last is queued about 4.5 s, past the 4 s deadline + grace.
+    let mut naps = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let plugin = Arc::clone(&plugin);
+        naps.spawn(async move { plugin.run_task_for_test("nap!".to_owned()).await });
+    }
+    while let Some(outcome) = naps.join_next().await {
+        outcome.unwrap().unwrap();
+    }
+    plugin.run_task_for_test("ok".to_owned()).await.unwrap();
+}
+
+/// gl-600: boot loads each plugin under the watch, so a guest stuck in a
+/// host function while loading is skipped instead of holding up boot.
+#[cfg(unix)]
+#[test]
+fn a_plugin_stuck_in_a_host_function_while_loading_is_skipped() {
+    init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    let wat = host_caller_wat().replace(
+        "(func (export \"default-config\") (result i32)",
+        "(func (export \"default-config\") (result i32)
+      (call $get-state (i32.const 2112) (i32.const 1) (i32.const 2176))",
+    );
+    write_fixture(dir.path(), "caller", &wat);
+    fifo(&fixture_state_file(dir.path()));
+    // A plain thread, not spawn_blocking: if load hangs, the test must fail
+    // rather than wait on the blocking pool's shutdown forever.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = dir.path().to_path_buf();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let _ = tx.send(WasmPluginHost::load(&path, &tight_settings()));
+    });
+    let host = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("boot waited on a plugin stuck in a host function")
+        .unwrap();
+    assert!(
+        host.plugins().is_empty(),
+        "the stuck plugin must be skipped"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(3),
+        "skipped before deadline + grace: {:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
     let dir = tempfile::tempdir().unwrap();
@@ -771,6 +1303,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
 fn settings_resolve_applies_defaults_and_ignores_zero() {
     let s = WasmSettings::resolve(None, None, None, None);
     assert_eq!(s.call_timeout_secs, 30);
+    assert_eq!(s.call_grace_secs, 10);
     assert_eq!(s.memory_limit_mb, 128);
     assert_eq!(s.event_queue_capacity, 256);
 
@@ -975,12 +1508,10 @@ async fn a_full_plugin_queue_turns_a_web_request_away_at_once() {
     };
     tokio::time::sleep(SETTLE).await;
     // ...while four task runs fill the whole queue behind it.
-    let queued: Vec<_> = (0..4)
-        .map(|_| {
-            let plugin = Arc::clone(&plugin);
-            tokio::spawn(async move { plugin.run_task_for_test("ok".to_owned()).await })
-        })
-        .collect();
+    let queued: Vec<_> = Vec::from_fn(4, |_| {
+        let plugin = Arc::clone(&plugin);
+        tokio::spawn(async move { plugin.run_task_for_test("ok".to_owned()).await })
+    });
     tokio::time::sleep(SETTLE).await;
 
     // A web request finds no room and is answered at once, not parked.

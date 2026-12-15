@@ -17,7 +17,7 @@ use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{
     FakeAppHost, FakeConfig, FakeDto, FakeMediaSources, FakeMusic, FakeProviders, FakeSearch,
-    FakeSimilarItems, FakeSystem, FakeUserViews,
+    FakeSimilarItems, FakeSystem, FakeUserViews, fake_user_entity,
 };
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::security::DeviceEntity;
@@ -57,38 +57,8 @@ const SESSION_ID: &str = "session-current";
 /// Builds a minimal [`UserEntity`] with the given id/name; neutral zero fields.
 fn user_entity(id: Uuid, username: &str) -> UserEntity {
     UserEntity {
-        id: id.to_string(),
-        audio_language_preference: None,
-        authentication_provider_id: String::new(),
-        cast_receiver_id: None,
-        display_collections_view: false,
-        display_missing_episodes: false,
-        enable_auto_login: false,
-        enable_local_password: false,
-        enable_next_episode_auto_play: false,
-        enable_user_preference_access: false,
-        hide_played_in_latest: false,
-        internal_id: 0,
-        invalid_login_attempt_count: 0,
-        last_activity_date: None,
-        last_login_date: None,
-        login_attempts_before_lockout: None,
-        max_active_sessions: 0,
-        max_parental_rating_score: None,
-        max_parental_rating_sub_score: None,
-        must_update_password: false,
         password: Some("hashed".to_owned()),
-        password_reset_provider_id: String::new(),
-        play_default_audio_track: false,
-        remember_audio_selections: false,
-        remember_subtitle_selections: false,
-        remote_client_bitrate_limit: None,
-        row_version: 0,
-        subtitle_language_preference: None,
-        subtitle_mode: 0,
-        sync_play_access: 0,
-        username: username.to_owned(),
-        normalized_username: username.to_uppercase(),
+        ..fake_user_entity(id, username)
     }
 }
 
@@ -214,9 +184,6 @@ impl UserManager for OkUsers {
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
         unimplemented!()
     }
-    async fn get_user_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        unimplemented!()
-    }
     async fn initialize(&self) -> Result<(), ServiceError> {
         unimplemented!()
     }
@@ -251,6 +218,13 @@ impl UserManager for OkUsers {
         _remote_endpoint: &str,
         _is_user_session: bool,
     ) -> Result<Option<UserEntity>, ServiceError> {
+        unimplemented!()
+    }
+    async fn ensure_sign_in_allowed(
+        &self,
+        _user: &UserEntity,
+        _remote_endpoint: &str,
+    ) -> Result<(), ServiceError> {
         unimplemented!()
     }
     async fn update_configuration(
@@ -315,13 +289,6 @@ impl LibraryManager for OkLibrary {
         _q: &InternalItemsQuery,
         _c: ferrofin_model::data::CollectionType,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        unimplemented!()
-    }
-    async fn create_items(
-        &self,
-        _i: &[BaseItemEntity],
-        _p: Option<Uuid>,
-    ) -> Result<(), ServiceError> {
         unimplemented!()
     }
     async fn update_items(
@@ -677,9 +644,6 @@ impl SessionManager for RecordingSessions {
         self.calls.lock().unwrap().logged_out = Some(access_token.to_owned());
         Ok(())
     }
-    async fn update_device_name(&self, _s: &str, _n: &str) -> Result<(), ServiceError> {
-        unimplemented!()
-    }
     async fn report_session_ended(&self, _s: &str) -> Result<(), ServiceError> {
         unimplemented!()
     }
@@ -699,14 +663,6 @@ impl SessionManager for RecordingSessions {
         // The user-data manager's batched `UserDataChanged` goes out here;
         // delivery is covered by the ferrofin-core session-manager tests.
         Ok(())
-    }
-    async fn send_message_to_user_device_sessions(
-        &self,
-        _d: &str,
-        _m: SessionMessageType,
-        _p: &str,
-    ) -> Result<(), ServiceError> {
-        unimplemented!()
     }
     async fn send_restart_required_notification(&self) -> Result<(), ServiceError> {
         unimplemented!()
@@ -832,6 +788,16 @@ struct RecordingHls {
     stops: Mutex<Vec<(Option<String>, Option<String>)>>,
     /// The play sessions a transcoding job runs for.
     jobs: Mutex<Vec<String>>,
+    /// Every `stop_encoding_awaiting_deletion` call, which then records in
+    /// [`Self::stops`] too.
+    awaited_stops: std::sync::atomic::AtomicUsize,
+    /// When set, `stop_encoding` waits for [`Self::release`], as a kill still
+    /// waiting out its partial-file deletion.
+    hold: std::sync::atomic::AtomicBool,
+    /// Signalled when a held `stop_encoding` starts waiting.
+    reached: tokio::sync::Notify,
+    /// Lets a held `stop_encoding` finish.
+    release: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -861,7 +827,12 @@ impl HlsStreamManager for RecordingHls {
     ) -> Result<ServedFile, ServiceError> {
         unimplemented!()
     }
-    async fn resolve_transcode_file(&self, _f: &str, _m: bool) -> Result<ServedFile, ServiceError> {
+    async fn resolve_transcode_file(
+        &self,
+        _f: &str,
+        _m: bool,
+        _p: Option<&str>,
+    ) -> Result<ServedFile, ServiceError> {
         unimplemented!()
     }
     async fn transcode_stream(
@@ -872,11 +843,23 @@ impl HlsStreamManager for RecordingHls {
         unimplemented!()
     }
     async fn stop_encoding(&self, request: &HlsStreamRequest) -> Result<(), ServiceError> {
+        if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
         self.stops
             .lock()
             .unwrap()
             .push((request.device_id.clone(), request.play_session_id.clone()));
         Ok(())
+    }
+    async fn stop_encoding_awaiting_deletion(
+        &self,
+        request: &HlsStreamRequest,
+    ) -> Result<(), ServiceError> {
+        self.awaited_stops
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.stop_encoding(request).await
     }
     async fn ping_transcoding_job(
         &self,
@@ -905,6 +888,8 @@ impl HlsStreamManager for RecordingHls {
                 job_type: TranscodingJobType::Hls,
                 device_id: None,
                 live_stream_id: None,
+                media_source: None,
+                user_id: None,
             }))
     }
 }
@@ -1036,6 +1021,8 @@ fn recording() -> (Arc<RecordingSessions>, Arc<RecordingUserData>) {
 /// A canned [`SyncPlayManager`]: group ops return a fixed group, playback
 /// requests succeed. Enough to drive the `/SyncPlay/*` handler wiring.
 const GROUP_ID: Uuid = Uuid::from_u128(0xABCD);
+/// A group [`FakeSyncPlay`] does not have, or the caller may not see.
+const MISSING_GROUP_ID: Uuid = Uuid::from_u128(0xDEAD);
 
 #[derive(Default)]
 struct FakeSyncPlay {
@@ -1080,6 +1067,9 @@ impl SyncPlayManager for FakeSyncPlay {
         _s: &SyncPlaySession,
         group_id: Uuid,
     ) -> Result<GroupInfoDto, ServiceError> {
+        if group_id == MISSING_GROUP_ID {
+            return Err(ServiceError::not_found("sync-play group"));
+        }
         Ok(GroupInfoDto {
             group_id,
             ..Default::default()
@@ -1181,6 +1171,28 @@ async fn sync_play_list_get_and_playback_ops() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// `SyncPlayGetGroup` answers a group that does not exist, or one the caller
+/// may not see, with a parameterless `NotFound()`: ASP.NET's `ProblemDetails`.
+#[tokio::test]
+async fn sync_play_get_group_answers_a_missing_group_with_problem_details() {
+    let (status, body) = send(
+        sync_state(),
+        "GET",
+        &format!("/SyncPlay/{MISSING_GROUP_ID}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({
+            "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+            "title": "Not Found",
+            "status": 404
+        })
+    );
+}
+
 #[tokio::test]
 async fn sync_play_returns_501_when_manager_unwired() {
     // The route is registered, but with no SyncPlay manager composed in the
@@ -1199,7 +1211,8 @@ async fn sync_play_returns_501_when_manager_unwired() {
 // ── SyncPlay access policy (C# `SyncPlayAccessHandler`) ────────────────────
 
 /// Authenticates as [`USER_ID`] with a chosen stored `SyncPlayAccess` value, so
-/// the policy table can be driven from a test.
+/// the policy table can be driven from a test, or, for [`ANONYMOUS`],
+/// authenticates no one.
 struct PolicyAuth {
     access: i32,
     admin: bool,
@@ -1208,6 +1221,9 @@ struct PolicyAuth {
 
 impl PolicyAuth {
     fn info(&self) -> AuthorizationInfo {
+        if self.access == ANONYMOUS {
+            return AuthorizationInfo::default();
+        }
         let mut user = user_entity(USER_ID, "alice");
         user.sync_play_access = self.access;
         AuthorizationInfo {
@@ -1361,6 +1377,8 @@ fn policy_state_as(
 const CREATE_AND_JOIN: i32 = 0;
 const JOIN_ONLY: i32 = 1;
 const NO_SYNC_PLAY: i32 = 2;
+/// Not a stored value: [`PolicyAuth`] then authenticates no one.
+const ANONYMOUS: i32 = -1;
 
 #[tokio::test]
 async fn sync_play_new_requires_create_access() {
@@ -1464,6 +1482,45 @@ async fn sync_play_join_and_list_require_join_access() {
             );
         }
     }
+}
+
+/// `[HttpGet("{id:guid}")]` is a route constraint: an id that is not a GUID
+/// matches no route, so it is a 404 with no body before authentication or any
+/// policy runs, for a caller the SyncPlay policy refuses and for no caller at
+/// all. Every `Guid.TryParse` spelling matches (`parse_dotnet_guid`'s tests);
+/// the B format, percent-encoded, stands for them here.
+#[tokio::test]
+async fn sync_play_get_group_with_an_id_that_is_not_a_guid_matches_no_route() {
+    for access in [NO_SYNC_PLAY, ANONYMOUS] {
+        let (state, _) = policy_state(access, false);
+        let (status, body) = send(state, "GET", "/SyncPlay/not-a-guid", Body::empty()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "access {access}");
+        assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
+    }
+
+    let (state, _) = policy_state(ANONYMOUS, false);
+    let (status, _) = send(
+        state,
+        "GET",
+        &format!("/SyncPlay/{GROUP_ID}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a GUID matches, then authenticates"
+    );
+
+    let (state, _) = policy_state(NO_SYNC_PLAY, false);
+    let (status, _) = send(
+        state,
+        "GET",
+        "/SyncPlay/%7B00000000-0000-0000-0000-000000000001%7D",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a B-format GUID matches");
 }
 
 #[tokio::test]
@@ -2116,6 +2173,70 @@ async fn post_capabilities_parses_csv() {
     assert_eq!(caps.playable_media_types.len(), 2);
 }
 
+/// `PlayableMediaTypes` and `SupportedCommands` carry
+/// `JsonCommaDelimitedCollectionConverterFactory` (v12.4
+/// ClientCapabilitiesDto.cs:18-25): a string is split on `,`, each piece
+/// converted as `Enum.Parse(…, ignoreCase: true)` does and dropped when it does
+/// not parse; `null` is MVC's implicit `[Required]` 400, and an array stays
+/// strict. Each case was measured on a live Jellyfin 12.4.
+#[tokio::test]
+async fn post_full_capabilities_binds_comma_delimited_lists() {
+    use ferrofin_model::data::MediaType;
+    use ferrofin_model::session::GeneralCommandType;
+    let uri = "/Sessions/Capabilities/Full?id=sess-x";
+    let cases = [
+        (
+            r#"{"PlayableMediaTypes":"Audio, video,Bogus,","SupportedCommands":"MoveUp,,TotallyNotAValidCommand, movedown"}"#,
+            vec![MediaType::Audio, MediaType::Video],
+            vec![GeneralCommandType::MoveUp, GeneralCommandType::MoveDown],
+        ),
+        (
+            r#"{"PlayableMediaTypes":"","SupportedCommands":["MoveUp"]}"#,
+            vec![],
+            vec![GeneralCommandType::MoveUp],
+        ),
+    ];
+    for (body, media_types, commands) in cases {
+        let (sessions, user_data) = recording();
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            uri,
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (_, caps) = sessions
+            .calls
+            .lock()
+            .unwrap()
+            .capabilities
+            .clone()
+            .expect("caps");
+        assert_eq!(caps.playable_media_types, media_types, "{body}");
+        assert_eq!(caps.supported_commands, commands, "{body}");
+    }
+    for body in [
+        r#"{"PlayableMediaTypes":null}"#,
+        r#"{"SupportedCommands":null}"#,
+        r#"{"SupportedCommands":["Bogus"]}"#,
+    ] {
+        let (sessions, user_data) = recording();
+        let (status, _) = send(
+            state(sessions.clone(), user_data),
+            "POST",
+            uri,
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            sessions.calls.lock().unwrap().capabilities.is_none(),
+            "{body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn report_viewing_uses_current_session_when_absent() {
     let (sessions, user_data) = recording();
@@ -2278,7 +2399,51 @@ async fn stopped_with_session_kills_transcode_and_records() {
         hls.stops.lock().unwrap().as_slice(),
         &[(Some("dev-1".to_owned()), Some("abc".to_owned()))]
     );
+    // Awaited with its partial-file deletion, as PlaystateController awaits
+    // KillTranscodingJobs.
+    assert_eq!(
+        hls.awaited_stops.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
     assert!(hls.pings.lock().unwrap().is_empty());
+}
+
+/// The stop report's kill waits out the partial-file deletion. A client that
+/// hangs up meanwhile does not cut off the stop: upstream's action finishes
+/// whatever the client does, and so does the user-data save here.
+#[tokio::test]
+async fn a_stop_the_client_hangs_up_on_still_records() {
+    let (sessions, user_data) = recording();
+    let hls = Arc::new(RecordingHls::default());
+    hls.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let info = PlaybackStopInfo {
+        item_id: ITEM_ID,
+        play_session_id: Some("abc".to_owned()),
+        ..PlaybackStopInfo::default()
+    };
+    let mut request = tokio::spawn(send(
+        state_with_hls(sessions.clone(), user_data, hls.clone()),
+        "POST",
+        "/Sessions/Playing/Stopped",
+        Body::from(serde_json::to_vec(&info).unwrap()),
+    ));
+    tokio::select! {
+        () = hls.reached.notified() => {}
+        done = &mut request => panic!("the request ended before its kill: {done:?}"),
+    }
+    // The client hangs up while the kill waits.
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(sessions.calls.lock().unwrap().stops, 0);
+
+    hls.release.notify_one();
+    for _ in 0..100 {
+        if sessions.calls.lock().unwrap().stops == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(sessions.calls.lock().unwrap().stops, 1);
 }
 
 /// `PlaystateController.ReportPlaybackStopped` and `OnPlaybackStopped` kill

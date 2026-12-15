@@ -244,10 +244,12 @@ fn every_editable_setting_saves_what_a_hand_written_line_holds() {
                 json!(sample(spec).parse::<i64>().expect("a number"))
             }
             (_, SettingKind::CountOrAuto) => json!(2),
-            (_, SettingKind::Text | SettingKind::Secret) => json!("sample"),
+            // As `sample`, unquoted.
+            (_, SettingKind::Text | SettingKind::Secret | SettingKind::Choice) => {
+                json!(sample(spec).trim_matches('"'))
+            }
             (_, SettingKind::Url) => json!("http://sample.invalid"),
             (_, SettingKind::NumberList) => json!([0.5, 1.0]),
-            (_, SettingKind::Choice) => json!(sample(spec).trim_matches('"')),
             (_, SettingKind::Path | SettingKind::PathList) => {
                 panic!("{}: no editable row holds paths", spec.key)
             }
@@ -618,6 +620,46 @@ fn a_transcode_cap_outside_its_range_is_refused() {
     }
 }
 
+/// gl-734: the ffmpeg input-analysis settings take ffmpeg's syntax inside
+/// their ranges, and blank for the default; saving refuses what the loader
+/// would ignore or clamp.
+#[test]
+fn an_ffmpeg_input_analysis_value_is_checked_on_save() {
+    let data = DataDir::new(&[]);
+    let env = FakeEnv::new();
+    for (key, value, why) in [
+        ("ffmpeg_analyze_duration", "601M", "is outside 1M to 600M"),
+        ("ffmpeg_probe_size", "999K", "is outside 1M to 4G"),
+        ("ffmpeg_probe_size", "1GB", "is not an ffmpeg value"),
+    ] {
+        let err = saved(&data, &env, &[(key, json!(value))]).expect_err("refused");
+        let message = refused(err);
+        assert!(message.contains(key) && message.contains(why), "{message}");
+    }
+    saved(
+        &data,
+        &env,
+        &[
+            ("ffmpeg_analyze_duration", json!("8M")),
+            ("ffmpeg_probe_size", json!("32Mi")),
+        ],
+    )
+    .expect("saved");
+    let file = contents(&data);
+    assert!(
+        file.contains("ffmpeg_analyze_duration = \"8M\"")
+            && file.contains("ffmpeg_probe_size = \"32Mi\""),
+        "{file}"
+    );
+    // The page sends an emptied field as blank: saved, and loaded as the default.
+    saved(&data, &env, &[("ffmpeg_probe_size", json!(""))]).expect("blank saved");
+    assert!(
+        contents(&data).contains("ffmpeg_probe_size = \"\""),
+        "{}",
+        contents(&data)
+    );
+}
+
 /// B1: a value outside a setting's range is refused naming the range, and the
 /// file is untouched. That includes `0` on the rows where the loader reads it
 /// as the default: Reset is how a value goes back to its default.
@@ -631,6 +673,7 @@ fn a_value_outside_a_settings_range_is_refused_naming_it() {
         ("quick_connect_pending_per_ip", json!(0), "from 1 to 1000"),
         ("metrics_sample_interval", json!(0), "from 1 to 300"),
         ("wasm_call_timeout_secs", json!(0), "from 1 to 600"),
+        ("wasm_call_grace_secs", json!(1), "from 2 to 600"),
         ("wasm_memory_limit_mb", json!(0), "from 16 to 4096"),
         ("wasm_event_queue_capacity", json!(0), "from 16 to 65536"),
         ("max_plugin_download_mb", json!(0), "from 8 to 1024"),
@@ -639,6 +682,11 @@ fn a_value_outside_a_settings_range_is_refused_naming_it() {
         ("scan_progress_every", json!(100_001), "from 0 to 100000"),
         (
             "scan_directory_cache_records",
+            json!(999),
+            "from 1000 to 10000000",
+        ),
+        (
+            "book_archive_max_entries",
             json!(999),
             "from 1000 to 10000000",
         ),
@@ -727,19 +775,14 @@ fn a_read_only_file_is_a_conflict_naming_it() {
 fn a_directory_that_takes_no_file_is_a_conflict_naming_it() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    /// Gives the directory back, so the test's clean-up can remove it.
-    struct Restore<'a>(&'a Path);
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
-        }
-    }
-
     let data = DataDir::new(&["log_level = \"debug\"".to_owned()]);
     let before = contents(&data);
     let path = data.config_file();
     let running = load(data.cli(), &FakeEnv::new());
-    let _restore = Restore(data.path());
+    // Gives the directory back, so the test's clean-up can remove it.
+    let _restore = std::mem::DropGuard::new(data.path(), |dir| {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+    });
     std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o555)).expect("chmod");
     if crate::settings::directory_accepts_a_file(&path) {
         // Root ignores the mode; nothing here can refuse it.

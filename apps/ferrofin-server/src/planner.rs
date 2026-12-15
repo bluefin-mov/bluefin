@@ -5,14 +5,14 @@
 //! resolution, the [`EncodingJobInfo`] state, and the full ffmpeg HLS command
 //! line). It is Jellyfin's `StreamingHelpers.GetStreamingState` +
 //! `EncodingHelper.GetCommandLineArguments`, deliberately left behind the
-//! [`StreamStatePlanner`] seam so the [`HlsStreamManagerImpl`] orchestration above
+//! [`StreamStatePlanner`] seam so the `HlsStreamManagerImpl` orchestration above
 //! it stays testable.
 //!
 //! It lives in the composition-root binary (`ferrofin-server`) because it is the
 //! one place that may depend on **both** `ferrofin-core`'s
-//! [`MediaSourceManager`](ferrofin_traits::library::MediaSourceManager) **and**
+//! [`MediaSourceManager`] **and**
 //! `ferrofin-mediaencoding`'s [`EncodingHelper`] arg builder — the seam
-//! ([`HlsStreamManagerImpl`]) lives in `ferrofin-hls`, which must not depend on
+//! (`HlsStreamManagerImpl`) lives in `ferrofin-hls`, which must not depend on
 //! `ferrofin-core` (`RULES_CODE_REUSE`), so the concrete planner is injected from
 //! above through the trait.
 //!
@@ -37,6 +37,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ferrofin_core::FerrofinServerApplicationPaths;
 use ferrofin_hls::{PlaylistKind, StreamStatePlanner, TranscodePlan};
+use ferrofin_mediaencoding::disc;
+use ferrofin_mediaencoding::encoder::media_encoder::InputAnalysis;
 use ferrofin_mediaencoding::encoder::{FfmpegVersion, split_args};
 use ferrofin_mediaencoding::encoding_helper::helper::{
     shift_audio_codecs_if_needed, shift_video_codecs_if_needed, should_encode_subtitle,
@@ -55,9 +57,11 @@ use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::MediaSourceManager;
 use ferrofin_traits::media_encoding::{
-    AttachmentExtractor, HlsStreamRequest, MediaEncoder, SubtitleEncoder, TranscodingJobType,
+    AttachmentExtractor, HlsStreamRequest, MediaEncoder, SubtitleEncoder, TranscodeManager,
+    TranscodingJobType,
 };
-use ferrofin_traits::system::PathManager;
+use ferrofin_traits::system::{PathManager, ServerApplicationPaths};
+use ferrofin_util::ticks::TICKS_PER_SECOND;
 
 use crate::encoding_options::EncodingOptionsReader;
 
@@ -130,14 +134,10 @@ const DEFAULT_ENCODER_PRESET: EncoderPreset = EncoderPreset::veryfast;
 /// `DynamicHlsController.DefaultEventEncoderPreset = EncoderPreset.superfast`.
 const DEFAULT_EVENT_ENCODER_PRESET: EncoderPreset = EncoderPreset::superfast;
 
-/// The number of ffmpeg ticks per second (100 ns units). Port of
-/// `TimeSpan.TicksPerSecond`.
-const TICKS_PER_SECOND: i64 = 10_000_000;
-
 /// How far past an HLS remux segment's start the input seek goes: upstream's
 /// 0.5 s (`GetFastSeekCommandLineParameter`), so ffmpeg lands on the
 /// keyframe the segment starts at rather than the one before it.
-const HLS_REMUX_SEEK_OFFSET_TICKS: i64 = 5_000_000;
+const HLS_REMUX_SEEK_OFFSET_TICKS: i64 = TICKS_PER_SECOND / 2;
 
 /// The number of milliseconds per second.
 const MS_PER_SECOND: i32 = 1000;
@@ -164,16 +164,12 @@ pub struct FerrofinStreamStatePlanner {
     /// extracted/external file (cached across requests), so the `subtitles`
     /// filter doesn't re-demux the whole media file on every ffmpeg (re)start.
     subtitles: Arc<dyn SubtitleEncoder>,
-    /// Whether the discovered ffmpeg reports the `tonemapx` filter
-    /// (jellyfin-ffmpeg builds only). Selects the fast single-pass software
-    /// HDR→SDR tonemap over the vanilla zscale chain; probed once at startup.
-    supports_tonemapx: bool,
     /// Resolves the VAAPI device's driver and Vulkan interop on first use.
     ///
-    /// Built here rather than injected because everything it needs — the
-    /// ffmpeg path and the boot capabilities — is already held, and it is
-    /// pure cache in front of a probe.
-    vaapi_prober: crate::vaapi_probe::VaapiProber,
+    /// The composition root shares one with the trickplay extractor
+    /// ([`Self::with_vaapi_prober`]), so a render node is probed once; `new`
+    /// builds its own from the ffmpeg path and boot capabilities it holds.
+    vaapi_prober: Arc<crate::vaapi_probe::VaapiProber>,
     /// Resolves item/series/library display names for a starting job (see
     /// `display_names`) so transcode logs name what they play.
     /// Optional: `None` (the composition unit test) leaves the names empty —
@@ -186,6 +182,12 @@ pub struct FerrofinStreamStatePlanner {
     /// that may need them, and names the folder the `subtitles` filter reads
     /// them from. `None` (unit tests that do not burn in) skips both.
     attachments: Option<(Arc<dyn AttachmentExtractor>, Arc<dyn PathManager>)>,
+    /// The `-analyzeduration` / `-probesize` the media file and an external
+    /// subtitle read with; Jellyfin's defaults unless configured.
+    input_analysis: InputAnalysis,
+    /// The running transcode jobs, whose source a request naming one's play
+    /// session reads. `None` (unit tests) looks up no job.
+    jobs: Option<Arc<dyn TranscodeManager>>,
 }
 
 impl FerrofinStreamStatePlanner {
@@ -199,8 +201,6 @@ impl FerrofinStreamStatePlanner {
     /// * `config` — the server configuration (persisted encoding options).
     /// * `paths` — the application paths (the transcode cache root).
     /// * `subtitles` — resolves a burned text subtitle to its cached file.
-    /// * `supports_tonemapx` — whether the discovered ffmpeg has `tonemapx`
-    ///   (from the startup `-filters` probe).
     #[must_use]
     pub fn new(
         media_sources: Arc<dyn MediaSourceManager>,
@@ -209,13 +209,12 @@ impl FerrofinStreamStatePlanner {
         config: Arc<dyn ServerConfigurationManager>,
         paths: Arc<FerrofinServerApplicationPaths>,
         subtitles: Arc<dyn SubtitleEncoder>,
-        supports_tonemapx: bool,
     ) -> Self {
         Self {
-            vaapi_prober: crate::vaapi_probe::VaapiProber::new(
+            vaapi_prober: Arc::new(crate::vaapi_probe::VaapiProber::new(
                 std::path::PathBuf::from(encoder.encoder_path()),
                 encoding_helper.capabilities().clone(),
-            ),
+            )),
             media_sources,
             encoder,
             encoding_helper,
@@ -223,11 +222,29 @@ impl FerrofinStreamStatePlanner {
             encoding_reader: EncodingOptionsReader::new("transcode planner"),
             paths,
             subtitles,
-            supports_tonemapx,
             library: None,
             virtual_folders: None,
             attachments: None,
+            input_analysis: InputAnalysis::default(),
+            jobs: None,
         }
+    }
+
+    /// Wires the running transcode jobs, so a request naming a job's play
+    /// session reads that job's source (`StreamingHelpers.GetStreamingState`).
+    #[must_use]
+    pub fn with_jobs(mut self, jobs: Arc<dyn TranscodeManager>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Sets the configured `FFmpeg:analyzeduration` / `FFmpeg:probesize`
+    /// (`ffmpeg_analyze_duration`, `ffmpeg_probe_size`). The composition root
+    /// calls this.
+    #[must_use]
+    pub fn with_input_analysis(mut self, input_analysis: InputAnalysis) -> Self {
+        self.input_analysis = input_analysis;
+        self
     }
 
     /// Wires attachment extraction, so a burned-in text subtitle finds the
@@ -252,6 +269,14 @@ impl FerrofinStreamStatePlanner {
         library: Arc<dyn ferrofin_traits::library::LibraryManager>,
     ) -> Self {
         self.library = Some(library);
+        self
+    }
+
+    /// Uses `prober` for the VAAPI device, the one the trickplay extractor
+    /// shares, instead of the planner's own.
+    #[must_use]
+    pub fn with_vaapi_prober(mut self, prober: Arc<crate::vaapi_probe::VaapiProber>) -> Self {
+        self.vaapi_prober = prober;
         self
     }
 
@@ -295,16 +320,27 @@ impl FerrofinStreamStatePlanner {
 
     /// Resolves the [`MediaSourceInfo`] for `request` through
     /// [`MediaSourceManager::get_stream_media_source`], the selection the
-    /// direct-play routes share.
+    /// direct-play routes share, with the source of the job running for the
+    /// request's play session.
     async fn resolve_media_source(
         &self,
         request: &HlsStreamRequest,
     ) -> Result<MediaSourceInfo, ServiceError> {
+        let session = ferrofin_traits::media_encoding::stream_job_session(
+            request.play_session_id.as_deref(),
+            request.live_stream_id.as_deref(),
+        );
+        let job = match (&self.jobs, session) {
+            (Some(jobs), Some(id)) => jobs.get_transcoding_job_by_session(id).await?,
+            _ => None,
+        };
         self.media_sources
             .get_stream_media_source(
                 request.item_id,
                 request.media_source_id.as_deref(),
                 request.live_stream_id.as_deref(),
+                job.as_ref()
+                    .and_then(|job| job.media_source_for(request.user_id)),
             )
             .await
     }
@@ -643,18 +679,13 @@ fn progressive_container(
         .ok_or_else(|| ServiceError::backend("failed to find a progressive output container"))
 }
 
-/// The file extension for `segment_container` (`ts` → `ts`, `mp4` → `mp4`).
-///
-/// Port of `GetSegmentFileExtension`: the extension is the container name
-/// (`"." + container`), so fMP4 segments are `.mp4` — matching the playlist
-/// generator's `#EXT-X-MAP`/segment URIs and the served-file resolver. (An
-/// earlier `.m4s` here disagreed with both, so fMP4 segments 404'd.)
-fn segment_file_extension(segment_container: &str) -> &'static str {
-    if segment_container.eq_ignore_ascii_case("mp4") {
-        "mp4"
-    } else {
-        "ts"
-    }
+/// The extension, without its dot, of the segments ffmpeg writes for
+/// `segment_container`: the shared
+/// [`segment_file_extension`](ferrofin_mediaencoding::encoding_helper::helper::segment_file_extension),
+/// which the stream and transcode managers read too.
+fn segment_extension_without_dot(segment_container: &str) -> &'static str {
+    ferrofin_mediaencoding::encoding_helper::helper::segment_file_extension(segment_container)
+        .trim_start_matches('.')
 }
 
 /// Whether `codec` is HEVC (H.265), which needs the `hvc1` codec tag + fMP4 to
@@ -680,7 +711,8 @@ fn dolby_vision_hevc_codec_tag(stream: Option<&MediaStream>) -> &'static str {
 ///
 /// Port of the `hls_segment_type` selection: `mp4` → `fmp4`, else `mpegts`.
 fn hls_segment_type(segment_container: &str) -> &'static str {
-    if segment_container.eq_ignore_ascii_case("mp4") {
+    if ferrofin_mediaencoding::encoding_helper::helper::is_mp4_segment_container(segment_container)
+    {
         "fmp4"
     } else {
         "mpegts"
@@ -742,6 +774,9 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
     ) -> Result<TranscodePlan, ServiceError> {
         // ---- (1) RESOLVE MEDIA SOURCE (GetStreamingState) -------------------
         let media_source = self.resolve_media_source(request).await?;
+        // `AttachMediaSourceInfo`'s `InputContainer`: the probed container;
+        // the source's own is the file's extension (gl-1861).
+        let input_container = self.media_sources.input_container(&media_source).await?;
         // `StreamingHelpers.GetStreamingState`, live branch: "cap the max
         // bitrate when it is too high. This is usually due to ffmpeg is unable
         // to probe the source liveTV streams' bitrate." A client asking for its
@@ -797,7 +832,15 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         let subtitle_index = request
             .subtitle_stream_index
             .or_else(|| query_param_i32(&request.query_string, "SubtitleStreamIndex"));
-        let subtitle_stream = subtitle_stream(&media_source.media_streams, subtitle_index);
+        // `AttachMediaSourceInfo` selects a subtitle in its video-request
+        // branch alone: an audio request's index selects nothing. Its method is
+        // still read, for the master playlist's subtitle group (upstream's
+        // audio master throws on `VideoRequest!` there instead).
+        let subtitle_stream = if is_audio {
+            None
+        } else {
+            subtitle_stream(&media_source.media_streams, subtitle_index)
+        };
         let requested_subtitle_method = request
             .subtitle_method
             .as_deref()
@@ -827,20 +870,19 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         // `StreamingHelpers.GetStreamingState`: a non-blank `subtitleCodec`
         // becomes `SupportedSubtitleCodecs`, split on commas with empty entries
         // dropped (`Split(',', RemoveEmptyEntries)`, which trims nothing). The
-        // ordinary stream routes validate it (`validate_stream_request`), and
+        // stream and HLS routes validate it (`stream_pattern_failures`), and
         // the embed arguments check it again before writing it.
         let supported_subtitle_codecs: Vec<String> = request
             .subtitle_codec
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .map(|value| {
+            .map_or_default(|value| {
                 value
                     .split(',')
                     .filter(|codec| !codec.is_empty())
                     .map(str::to_owned)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         let progressive = kind == PlaylistKind::Progressive;
         let options = self.encoding_options().await;
@@ -993,6 +1035,9 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
             // live MPEG-TS usually probes with no bitrate, so leaving it unset
             // software-transcodes every channel that could have been copied.
             live_stream_id: request.live_stream_id.clone(),
+            // As sent, never the resolved source: the ffmpeg log name carries
+            // it (`state.Request.MediaSourceId`), empty when none was sent.
+            media_source_id: request.media_source_id.clone(),
             // Only the video HLS actions bind `alwaysBurnInSubtitleWhenTranscoding`
             // upstream; the audio HLS actions pin it false and the progressive
             // stream actions never read it.
@@ -1025,17 +1070,15 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
             output_audio_bitrate: None,
             output_audio_channels: None,
             output_container: Some(state_output_container),
-            output_video_sync: None,
             output_file_path: String::new(),
-            input_container: media_source.container.clone(),
+            input_container,
             is_input_video,
             subtitle_delivery_method,
             trimmed_subtitle_path: None,
             transcode_reasons: request
                 .transcode_reasons
                 .as_deref()
-                .map(parse_transcode_reasons)
-                .unwrap_or_default(),
+                .map_or_default(parse_transcode_reasons),
             run_time_ticks: media_source.run_time_ticks,
             transcoding_type: if progressive {
                 TranscodingJobType::Progressive
@@ -1200,7 +1243,7 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
             segment_path(
                 &playlist_path,
                 segment_id.unwrap_or(0),
-                segment_file_extension(&segment_container),
+                segment_extension_without_dot(&segment_container),
             )
         };
 
@@ -1226,12 +1269,21 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
             let req = &mut probe_state.base_request;
             if req.max_width.is_none() && req.max_height.is_none() && requested_not_reducing {
                 // Not reducing bitrate and no explicit bound: pin to the source
-                // dimensions rather than downscaling.
+                // dimensions rather than downscaling. The software chain, and a
+                // vendor chain that transposes, bound the frame already rotated,
+                // so a 90-degree rotation pins the transposed size (as
+                // `output_dimensions` reports it). Upstream pins the stored size,
+                // and its `GetSwScaleFilter` then shrinks a portrait phone video
+                // to fit the landscape box (1080x1920 to 606x1080): a Jellyfin
+                // bug, deliberately not ported.
                 if let Some(video) = probe_state.video_stream.as_ref()
                     && (video.width.is_some() || video.height.is_some())
                 {
-                    req.max_width = video.width;
-                    req.max_height = video.height;
+                    (req.max_width, req.max_height) = if video.rotation.unwrap_or(0).abs() == 90 {
+                        (video.height, video.width)
+                    } else {
+                        (video.width, video.height)
+                    };
                 }
             } else {
                 let output_codec = output_video_codec.as_deref().unwrap_or(DEFAULT_VIDEO_CODEC);
@@ -1270,18 +1322,24 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         // segment or a progressive stream; a playlist build and a HEAD request
         // start none). The condition is upstream's, which reads the method and
         // the always-burn-in flag, not whether the video is copied.
-        // TODO(gl-480): upstream extracts a DVD or Blu-ray rip's attachments
-        // from its `{cache}/concat/{id}.concat` input; the planner builds no
-        // concat input yet, so a rip's attachments are read from its path.
+        // A DVD or Blu-ray rip's attachments come from its concat input, as
+        // its transcode does.
         let starts_ffmpeg = !request.is_head_request && (progressive || segment_id.is_some());
+        let concat_path = self.concat_input(&state.media_source);
+        if starts_ffmpeg && let Some(path) = &concat_path {
+            disc::ensure_concat_config(self.encoder.as_ref(), &state.media_source, path).await?;
+        }
         if starts_ffmpeg
             && (state.subtitle_delivery_method == SubtitleDeliveryMethod::Encode
                 || state.base_request.always_burn_in_subtitle_when_transcoding)
             && let Some(sub) = state.subtitle_stream.as_ref()
             && let Some((extractor, _)) = &self.attachments
         {
+            let input = concat_path
+                .as_ref()
+                .map_or_else(|| media_path.clone(), |p| p.to_string_lossy().into_owned());
             extractor
-                .extract_all_attachments(&media_path, &state.media_source)
+                .extract_all_attachments(&input, &state.media_source)
                 .await?;
             if let Some(mks) = sub
                 .path
@@ -1425,6 +1483,12 @@ fn is_mks(path: &str) -> bool {
 }
 
 impl FerrofinStreamStatePlanner {
+    /// A DVD or Blu-ray rip's ffmpeg input, `{cache}/concat/{id}.concat`
+    /// (`EncodingHelper.GetInputArgument`); `None` for any other source.
+    fn concat_input(&self, source: &MediaSourceInfo) -> Option<PathBuf> {
+        disc::is_disc_rip(source).then(|| disc::concat_file_path(&self.paths.cache_path(), source))
+    }
+
     /// The character set an external text subtitle is read in, or `None`.
     ///
     /// `GetTextSubtitlesFilter` asks the subtitle encoder for an external
@@ -1754,14 +1818,63 @@ impl FerrofinStreamStatePlanner {
         let burn_text = burns_text_subtitle(state);
         let burn_sub = burn_graphical || burn_text;
 
-        // The software re-encode's video filters, in `GetSwVidFilterChain`'s
-        // order: the HDR `setparams` (upstream also tags SDR frames; this list
-        // does only for tonemapx), the deinterlacer, the bounded downscale
-        // (tonemap/burn-in then run on fewer pixels), then the HDR→SDR tonemap
-        // chain — or a bare 8-bit down-convert for 10-bit SDR sources (libx264
-        // would otherwise emit High10, undecodable in browser MSE). This is the
-        // software path only — a job the hardware matrix claimed builds its
-        // whole graph above.
+        // Everything the filter chains read about the job, for the software
+        // chain below and the vendor chains alike. The hardware graph sets its
+        // subtitle where it is assembled; the software burn-in branches add
+        // theirs to the main list.
+        let video_stream = state.video_stream.as_ref();
+        let chain_input = hw::sw_chain::ChainInput {
+            caps,
+            options,
+            video_encoder: &video_encoder,
+            video_decoder: &video_decoder,
+            video_width: video_stream.and_then(|v| v.width),
+            video_height: video_stream.and_then(|v| v.height),
+            requested,
+            three_d_format: state.media_source.video3d_format,
+            rotation: video_stream.and_then(|v| v.rotation),
+            color_transfer: video_stream.and_then(|v| v.color_transfer.as_deref()),
+            reference_frame_rate: video_stream.and_then(MediaStream::reference_frame_rate),
+            real_frame_rate: video_stream.and_then(|v| v.real_frame_rate),
+            // Zero, NOT the seek position — see `text_subtitle_filter`.
+            // Upstream can start `alphasrc` at the seek because its HLS
+            // copies timestamps, so its decoded frames keep absolute PTS.
+            // Ferrofin seeks per segment without `-copyts`, so decoded
+            // frames restart at ~0 (verified: `-ss 3` gives pts_time 0,
+            // and 3 only with `-copyts`). Starting the generated source at
+            // the seek would put it in a time range the video never
+            // reaches, and nothing would be drawn at all.
+            start_time_ticks: 0,
+            deinterlace: state.is_deinterlace_available(),
+            // Computed, not assumed: the vendor chain falls back to the
+            // software chain on a build without the vendor's tonemap
+            // filter, and that fallback is the only tonemap an HDR source
+            // gets there.
+            do_sw_tonemap: hw::tonemap::is_sw_tonemap_available(caps, video_stream),
+            do_hw_tonemap: hw::input_args::is_hw_tonemap_available(&decode_ctx, &video_decoder),
+            // Read by the VAAPI chain only, which prefers Intel's VPP
+            // tonemap and falls back to the OpenCL one.
+            vulkan_tonemap_available: hw::tonemap::is_vulkan_hw_tonemap_available(
+                options,
+                video_stream,
+            ),
+            vpp_tonemap_available: hw::tonemap::is_intel_vpp_tonemap_available(
+                caps,
+                options,
+                video_stream,
+            ),
+            source_codec: video_stream.and_then(|v| v.codec.as_deref()),
+            requires_dovi_reshaping: hw::tonemap::requires_dovi_reshaping(video_stream),
+            is_hevc_rext: hw::decoder::is_video_stream_hevc_rext(video_stream),
+            subtitle: hw::sw_chain::SubtitleOverlay::None,
+        };
+
+        // The software re-encode's video filters: `GetSwVidFilterChain`'s main
+        // list, which `GetVideoProcessingFilterParam` builds for every
+        // accelerator without a vendor chain here (none, and the AMF,
+        // VideoToolbox, RKMPP and V4L2M2M jobs that transcode in software).
+        // The burn-in branches below add the subtitle; a job the hardware
+        // matrix claimed builds its whole graph there instead.
         let sw_deinterlace = !copying_video && !hw_filters && state.is_deinterlace_available();
         // `GetVideoProcessingFilterParam`'s frame-rate cap on the software
         // chain, placed by [`with_frame_rate_cap`] where each graph below is
@@ -1773,60 +1886,32 @@ impl FerrofinStreamStatePlanner {
             .flatten()
             .map(|rate| format!("fps={}", f64::from(rate)));
         let sw_filters: Vec<String> = if !copying_video && !hw_filters {
-            let mut filters = Vec::new();
-            let tonemap =
-                ferrofin_mediaencoding::encoding_helper::helper::requires_software_tonemap(
-                    state.video_stream.as_ref(),
+            // Ferrofin's own addition: on an ffmpeg without `tonemapx`, where
+            // upstream leaves an HDR source untonemapped (only `format=`), the
+            // vanilla zscale/hable chain tonemaps it in tonemapx's place.
+            let zscale_tonemap = !caps.supports_filter("tonemapx")
+                && ferrofin_mediaencoding::encoding_helper::helper::requires_software_tonemap(
+                    video_stream,
                 );
-            // The fast tonemapx path tags the input frames' HDR colour metadata
-            // ahead of the downscale (upstream's filter order), so untagged
-            // streams still tonemap correctly.
-            if tonemap && self.supports_tonemapx {
-                filters.push(
-                    ferrofin_mediaencoding::encoding_helper::helper::input_hdr_setparams(
-                        state
-                            .video_stream
-                            .as_ref()
-                            .and_then(|s| s.color_transfer.as_deref()),
-                    )
-                    .to_owned(),
-                );
-            }
-            // `GetSwDeinterlaceFilter` whenever `IsDeinterlaceAvailable`: an
-            // interlaced source is deinterlaced before anything resizes it.
-            if sw_deinterlace {
-                filters.push(hw::filters::sw_deinterlace_filter(
-                    options,
-                    state
-                        .video_stream
-                        .as_ref()
-                        .and_then(MediaStream::reference_frame_rate),
-                ));
-            }
-            if let Some(scale) = ferrofin_mediaencoding::encoding_helper::helper::scale_filter(
-                state.video_stream.as_ref(),
-                state.base_request.max_width,
-                state.base_request.max_height,
-            ) {
-                filters.push(scale);
-            }
-            if tonemap {
-                // jellyfin-ffmpeg's single-pass SIMD `tonemapx` when available;
-                // else the vanilla zscale/hable chain (~3× slower per frame).
-                filters.push(
-                    if self.supports_tonemapx {
-                        ferrofin_mediaencoding::encoding_helper::helper::SOFTWARE_TONEMAPX_FILTER
-                    } else {
+            let mut chain = hw::sw_chain::sw_vid_filter_chain(&hw::sw_chain::ChainInput {
+                // No device arguments on this path: the frames are decoded in
+                // software, whatever decoder the accelerator would choose.
+                video_decoder: "",
+                do_sw_tonemap: chain_input.do_sw_tonemap || zscale_tonemap,
+                ..chain_input
+            });
+            if zscale_tonemap {
+                for filter in &mut chain.main {
+                    if filter.starts_with("tonemapx=") {
                         ferrofin_mediaencoding::encoding_helper::helper::SOFTWARE_TONEMAP_FILTER
+                            .clone_into(filter);
                     }
-                    .to_owned(),
-                );
-            } else if ferrofin_mediaencoding::encoding_helper::helper::requires_8bit_downconvert(
-                state.video_stream.as_ref(),
-            ) {
-                filters.push("format=yuv420p".to_owned());
+                }
             }
-            filters
+            // `RemoveAll(string.IsNullOrEmpty)`: the scale is empty when the
+            // client asked for no size.
+            chain.main.retain(|filter| !filter.is_empty());
+            chain.main
         } else {
             Vec::new()
         };
@@ -1868,11 +1953,17 @@ impl FerrofinStreamStatePlanner {
             // 20 s, TS segments (PTS carry the TS muxer's 1.4 s start offset):
             // first video / audio PTS 16.40 / 16.39 s with the flag, 16.40 /
             // 19.38 s without (the audio a whole 3 s after the video).
+            //
+            // An audio-only job has no video to align with (its video
+            // "encoder" is `copy` only because there is no video stream), so
+            // its re-encoded audio keeps the accurate seek: untrimmed, it
+            // starts where the demuxer landed, up to an Ogg page or a
+            // Matroska cluster before the target (gl-1778).
             let wtv = state
                 .input_container
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case("wtv"));
-            if copying_video && !progressive && !wtv {
+            if copying_video && state.video_stream.is_some() && !progressive && !wtv {
                 args.push("-noaccurate_seek".to_owned());
             }
         }
@@ -1901,17 +1992,12 @@ impl FerrofinStreamStatePlanner {
         );
         // `GetInputModifier`'s `GetFfmpegAnalyzeDurationArg` (the source's own
         // `AnalyzeDurationMs`, the 3 s a Live TV source carries, else the
-        // `FFmpeg:analyzeduration` default) and `GetFfmpegProbesizeArg`;
+        // configured `FFmpeg:analyzeduration`) and `GetFfmpegProbesizeArg`;
         // GetInputArgument then yields the full `-i file:"…"` fragment.
-        push_split(&mut args, "-analyzeduration");
-        args.push(
-            ferrofin_mediaencoding::encoder::media_encoder::analyze_duration_value(
-                state.media_source.analyze_duration_ms,
-                ferrofin_mediaencoding::encoder::media_encoder::DEFAULT_ANALYZE_DURATION,
-            ),
+        args.extend(
+            self.input_analysis
+                .input_args(state.media_source.analyze_duration_ms),
         );
-        push_split(&mut args, "-probesize");
-        args.push(ferrofin_mediaencoding::encoder::media_encoder::DEFAULT_PROBE_SIZE.to_owned());
         // `GetUserAgentParam`, then `GetRefererParam`: the headers a remote
         // source (a tuner, a playlist channel) requires, as the probe sends
         // them. Each value is one argv element, never parsed as options.
@@ -1922,7 +2008,8 @@ impl FerrofinStreamStatePlanner {
             }
         }
         // `GetInputModifier`: timestamp sync, then pacing, then the options
-        // the live-TV source settings drive (ignore DTS, stream looping).
+        // the source drives (RTSP transport, `-fflags`, the input format,
+        // stream looping).
         args.extend(
             ferrofin_mediaencoding::transcoding::segment_cleaner::input_sync_arguments(
                 state,
@@ -1937,24 +2024,33 @@ impl FerrofinStreamStatePlanner {
             ),
         );
         args.extend(
-            ferrofin_mediaencoding::transcoding::segment_cleaner::input_source_arguments(state),
+            ferrofin_mediaencoding::transcoding::segment_cleaner::input_source_arguments(
+                state, options,
+            ),
         );
-        push_split(&mut args, "-i");
-        let mut input_source = state.media_source.clone();
-        input_source.protocol =
-            ferrofin_mediaencoding::transcoding::throttler::effective_input_protocol(state);
-        let input = self.encoder.get_input_argument(media_path, &input_source);
-        // `get_input_argument` shell-quotes the path (`file:"…"`, inner `\` and
-        // `"` escaped) for the string-command probe path. The segment transcoder
-        // spawns ffmpeg via argv (no shell), so those quotes would become part of
-        // the filename and ffmpeg would fail to open it (exit 254) for any path
-        // containing a space. Unquote it back into a single argv token. `quote`
-        // always balances, and the fallback is one token, which can never add an
-        // option.
-        args.extend(split_args(&input).unwrap_or_else(|error| {
-            tracing::debug!(%error, "input argument does not split; passing it as one");
-            vec![input]
-        }));
+        if let Some(concat) = self.concat_input(&state.media_source) {
+            // `GetInputArgument`'s disc-rip branch: the primary playlist's
+            // files through the concat demuxer, each path one argv element.
+            args.extend(["-f", "concat", "-safe", "0", "-i"].map(str::to_owned));
+            args.push(concat.to_string_lossy().into_owned());
+        } else {
+            push_split(&mut args, "-i");
+            let mut input_source = state.media_source.clone();
+            input_source.protocol =
+                ferrofin_mediaencoding::transcoding::throttler::effective_input_protocol(state);
+            let input = self.encoder.get_input_argument(media_path, &input_source);
+            // `get_input_argument` shell-quotes the path (`file:"…"`, inner `\`
+            // and `"` escaped) for the string-command probe path. The segment
+            // transcoder spawns ffmpeg via argv (no shell), so those quotes
+            // would become part of the filename and ffmpeg would fail to open it
+            // (exit 254) for any path containing a space. Unquote it back into a
+            // single argv token. `quote` always balances, and the fallback is
+            // one token, which can never add an option.
+            args.extend(split_args(&input).unwrap_or_else(|error| {
+                tracing::debug!(%error, "input argument does not split; passing it as one");
+                vec![input]
+            }));
+        }
         // The rest of `GetInputArgument`: an external subtitle the job embeds
         // or overlays, then an external audio track, as the inputs the maps
         // and the overlay pads below number 1 and 2, each on the media
@@ -1964,8 +2060,16 @@ impl FerrofinStreamStatePlanner {
                 state,
                 fast_seek.as_deref(),
                 caps.ffmpeg_version(),
+                &self.input_analysis,
             ),
         );
+        // `GetInputArgument`'s last rule: behind a hardware decoder, no software
+        // scaler auto-inserted when the source's resolution changes. A job the
+        // scope gate keeps in software decodes in software, whatever decoder
+        // the accelerator would pick.
+        if hw_ported && !video_decoder.is_empty() {
+            args.push("-noautoscale".to_owned());
+        }
 
         // ---- hardware video filters ------------------------------------------
         // The ported vendor chain owns the whole graph on the hardware path —
@@ -1979,29 +2083,26 @@ impl FerrofinStreamStatePlanner {
         if hw_filters {
             let seek_offset = segment_seek_ticks.map(round_to_whole_seconds);
             let sub_stream = state.subtitle_stream.as_ref().filter(|_| burn_sub);
-            let (plain, alpha_sub2video) = sub_stream
-                .filter(|_| burn_text)
-                .map(|sub| {
-                    (
-                        Self::text_subtitle_filter(
-                            state,
-                            sub,
-                            media_path,
-                            burned_text,
-                            false,
-                            seek_offset,
-                        ),
-                        Self::text_subtitle_filter(
-                            state,
-                            sub,
-                            media_path,
-                            burned_text,
-                            true,
-                            seek_offset,
-                        ),
-                    )
-                })
-                .unwrap_or_default();
+            let (plain, alpha_sub2video) = sub_stream.filter(|_| burn_text).map_or_default(|sub| {
+                (
+                    Self::text_subtitle_filter(
+                        state,
+                        sub,
+                        media_path,
+                        burned_text,
+                        false,
+                        seek_offset,
+                    ),
+                    Self::text_subtitle_filter(
+                        state,
+                        sub,
+                        media_path,
+                        burned_text,
+                        true,
+                        seek_offset,
+                    ),
+                )
+            });
             let subtitle = if burn_text {
                 hw::sw_chain::SubtitleOverlay::Text {
                     plain: &plain,
@@ -2020,52 +2121,9 @@ impl FerrofinStreamStatePlanner {
             } else {
                 hw::sw_chain::SubtitleOverlay::None
             };
-            let video_stream = state.video_stream.as_ref();
             let chain_input = hw::sw_chain::ChainInput {
-                caps,
-                options,
-                video_encoder: &video_encoder,
-                video_decoder: &video_decoder,
-                video_width: video_stream.and_then(|v| v.width),
-                video_height: video_stream.and_then(|v| v.height),
-                requested,
-                three_d_format: state.media_source.video3d_format,
-                rotation: video_stream.and_then(|v| v.rotation),
-                color_transfer: video_stream.and_then(|v| v.color_transfer.as_deref()),
-                reference_frame_rate: video_stream.and_then(MediaStream::reference_frame_rate),
-                real_frame_rate: video_stream.and_then(|v| v.real_frame_rate),
-                // Zero, NOT the seek position — see `text_subtitle_filter`.
-                // Upstream can start `alphasrc` at the seek because its HLS
-                // copies timestamps, so its decoded frames keep absolute PTS.
-                // Ferrofin seeks per segment without `-copyts`, so decoded
-                // frames restart at ~0 (verified: `-ss 3` gives pts_time 0,
-                // and 3 only with `-copyts`). Starting the generated source at
-                // the seek would put it in a time range the video never
-                // reaches, and nothing would be drawn at all.
-                start_time_ticks: 0,
-                deinterlace: state.is_deinterlace_available(),
-                // Computed, not assumed: the vendor chain falls back to the
-                // software chain on a build without the vendor's tonemap
-                // filter, and that fallback is the only tonemap an HDR source
-                // gets there — the planner's own software tonemap block is
-                // skipped for a job the matrix claimed.
-                do_sw_tonemap: hw::tonemap::is_sw_tonemap_available(caps, video_stream),
-                do_hw_tonemap: hw::input_args::is_hw_tonemap_available(&decode_ctx, &video_decoder),
-                // Read by the VAAPI chain only, which prefers Intel's VPP
-                // tonemap and falls back to the OpenCL one.
-                vulkan_tonemap_available: hw::tonemap::is_vulkan_hw_tonemap_available(
-                    options,
-                    video_stream,
-                ),
-                vpp_tonemap_available: hw::tonemap::is_intel_vpp_tonemap_available(
-                    caps,
-                    options,
-                    video_stream,
-                ),
-                source_codec: video_stream.and_then(|v| v.codec.as_deref()),
-                requires_dovi_reshaping: hw::tonemap::requires_dovi_reshaping(video_stream),
-                is_hevc_rext: hw::decoder::is_video_stream_hevc_rext(video_stream),
                 subtitle,
+                ..chain_input
             };
             let pads = stream_pads(&state.media_source, sub_stream, video_stream);
             // Upstream dispatches `GetVideoProcessingFilterParam` on the
@@ -2124,7 +2182,11 @@ impl FerrofinStreamStatePlanner {
         };
         let output_is_hevc = output_codec.is_some_and(is_hevc);
         let output_is_av1 = output_codec.is_some_and(|c| c.eq_ignore_ascii_case("av1"));
-        if (output_is_hevc || output_is_av1) && segment_container.eq_ignore_ascii_case("mp4") {
+        if (output_is_hevc || output_is_av1)
+            && ferrofin_mediaencoding::encoding_helper::helper::is_mp4_segment_container(
+                segment_container,
+            )
+        {
             let video_is_dovi = hw::tonemap::is_dovi(state.video_stream.as_ref());
             let actual_codec = state.actual_output_video_codec();
             let client_supports_dovi = actual_codec
@@ -2184,7 +2246,7 @@ impl FerrofinStreamStatePlanner {
                 &hw::quality::hardware_quality_preamble(&decode_ctx, options, &video_encoder),
             );
             // The probed capabilities, not the helper's boot ones: only the
-            // probe knows whether the VAAPI driver is iHD.
+            // probe knows whether the VAAPI driver is iHD or i965.
             push_split(
                 &mut args,
                 &self.encoding_helper.video_quality_param_with(
@@ -2249,7 +2311,7 @@ impl FerrofinStreamStatePlanner {
         // re-encode alike). Keyed on the NORMALISED container, as upstream's
         // `outputExtension.TrimStart('.')` is — an unknown container falls back
         // to mpegts there and must here too.
-        if is_event_playlist && segment_file_extension(segment_container) == "ts" {
+        if is_event_playlist && segment_extension_without_dot(segment_container) == "ts" {
             push_split(&mut args, "-flags -global_header");
         }
 
@@ -2515,7 +2577,7 @@ impl FerrofinStreamStatePlanner {
         let stem = playlist_path
             .file_stem()
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        let ext = segment_file_extension(segment_container);
+        let ext = segment_extension_without_dot(segment_container);
         // `GetCommandLineArguments`' `-avoid_negative_ts disabled`, kept
         // without its `-copyts` (see `-output_ts_offset` below). A job from the
         // start begins below zero (B-frame reorder delay, AAC priming), and
@@ -2547,7 +2609,9 @@ impl FerrofinStreamStatePlanner {
         // the .m3u8 output dir, so a bare `{stem}-1.mp4` lands beside the media
         // segments where the init-segment route serves it. Port of
         // `DynamicHlsController`'s `-hls_fmp4_init_filename`.
-        if segment_container.eq_ignore_ascii_case("mp4") {
+        if ferrofin_mediaencoding::encoding_helper::helper::is_mp4_segment_container(
+            segment_container,
+        ) {
             push_split(&mut args, "-hls_fmp4_init_filename");
             args.push(format!("{stem}-1.{ext}"));
             // fMP4 with video (`DynamicHlsController.cs:1610-1617`, PR 17501):
@@ -2820,13 +2884,16 @@ fn output_id(request: &HlsStreamRequest, segment_container: &str, is_audio: bool
     format!("{:016x}", hasher.finish())
 }
 
-/// The request's `SegmentContainer`, `ts` when absent or empty.
+/// The request's `SegmentContainer` without surrounding whitespace, `ts` when
+/// absent or blank. Every later use (the arguments, the output id, the
+/// playlist, the files waited for) reads this one value.
 fn requested_segment_container(request: &HlsStreamRequest) -> String {
     request
         .segment_container
-        .clone()
+        .as_deref()
+        .map(str::trim)
         .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| DEFAULT_SEGMENT_CONTAINER.to_owned())
+        .map_or_else(|| DEFAULT_SEGMENT_CONTAINER.to_owned(), str::to_owned)
 }
 
 /// The on-disk path of segment `index` for `playlist` (`GetSegmentPath`).
@@ -2841,7 +2908,6 @@ fn segment_path(playlist: &std::path::Path, index: i32, extension: &str) -> Path
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrofin_traits::system::ServerApplicationPaths as _;
 
     use ferrofin_mediaencoding::encoding_helper::downmix;
     use ferrofin_model::configuration::HlsAudioSeekStrategy;
@@ -2946,6 +3012,17 @@ mod tests {
         async fn close_live_stream(&self, _id: &str) -> Result<(), ServiceError> {
             Ok(())
         }
+        /// The fake probe: `/media/clip.ogv` holds Ogg; any other source is
+        /// read as its own container.
+        async fn input_container(
+            &self,
+            source: &MediaSourceInfo,
+        ) -> Result<Option<String>, ServiceError> {
+            Ok(match source.path.as_deref() {
+                Some("/media/clip.ogv") => Some("ogg".to_owned()),
+                _ => source.container.clone(),
+            })
+        }
     }
 
     // The ffmpeg path the planner hands its VAAPI prober. Tests that need a
@@ -2982,7 +3059,11 @@ mod tests {
             &self,
             _request: &ferrofin_traits::media_encoding::MediaInfoRequest,
         ) -> Result<MediaSourceInfo, ServiceError> {
-            Ok(MediaSourceInfo::default())
+            // A minute per file, for a disc rip's concat durations.
+            Ok(MediaSourceInfo {
+                run_time_ticks: Some(60 * TICKS_PER_SECOND),
+                ..MediaSourceInfo::default()
+            })
         }
         async fn extract_audio_image(
             &self,
@@ -3063,6 +3144,13 @@ mod tests {
         }
     }
 
+    /// A joined argument line without the temporary directory its paths sit
+    /// in. A gate run puts that directory under the checkout, so a check for
+    /// a filter or flag word would also match the checkout's name.
+    fn without_temp_dir(args: &str) -> String {
+        args.replace(&*std::env::temp_dir().to_string_lossy(), "")
+    }
+
     fn planner(sources: Vec<MediaSourceInfo>) -> FerrofinStreamStatePlanner {
         planner_full(sources, false, &[])
     }
@@ -3133,9 +3221,9 @@ mod tests {
     ) -> FerrofinStreamStatePlanner {
         planner_over_caps(
             media_sources,
-            supports_tonemapx,
             FfmpegCapabilities::builder()
                 .encoders(encoders.iter().copied())
+                .filters(supports_tonemapx.then_some("tonemapx"))
                 .build(),
             options,
         )
@@ -3145,7 +3233,6 @@ mod tests {
     /// the hardware path depends on more than the encoder list.
     fn planner_over_caps(
         media_sources: Arc<dyn MediaSourceManager>,
-        supports_tonemapx: bool,
         caps: FfmpegCapabilities,
         options: EncodingOptions,
     ) -> FerrofinStreamStatePlanner {
@@ -3164,15 +3251,7 @@ mod tests {
         // The disabled stub always errors, exercising the `si=` burn fallback.
         let subtitles: Arc<dyn SubtitleEncoder> =
             Arc::new(ferrofin_traits::stubs::DisabledSubtitleEncoder);
-        FerrofinStreamStatePlanner::new(
-            media_sources,
-            encoder,
-            helper,
-            config,
-            paths,
-            subtitles,
-            supports_tonemapx,
-        )
+        FerrofinStreamStatePlanner::new(media_sources, encoder, helper, config, paths, subtitles)
     }
 
     /// A fake [`ServerConfigurationManager`] exposing only the application paths.
@@ -3246,6 +3325,8 @@ mod tests {
     #[case(Some("mp4"), false, PlaylistKind::Vod)]
     #[case(Some("mp4"), false, PlaylistKind::Event)]
     #[case(Some("ts"), true, PlaylistKind::Vod)]
+    #[case(Some(" mp4 "), false, PlaylistKind::Vod)]
+    #[case(Some("   "), true, PlaylistKind::Event)]
     #[tokio::test]
     async fn hls_output_names_the_planned_playlist(
         #[case] container: Option<&str>,
@@ -3262,6 +3343,54 @@ mod tests {
         let (playlist_path, segment_container) = p.hls_output(&req, is_audio).await.unwrap();
         assert_eq!(playlist_path, plan.playlist_path);
         assert_eq!(segment_container, plan.segment_container);
+    }
+
+    /// The planner, the stream manager and the transcode manager read one
+    /// segment-container rule: a padded or upper-case `mp4` still has ffmpeg
+    /// write the fMP4 `.mp4` segments the other two wait for, under the
+    /// container they are handed.
+    #[rstest]
+    #[case(" mp4")]
+    #[case("MP4 ")]
+    #[tokio::test]
+    async fn a_padded_mp4_segment_container_is_fmp4_throughout(#[case] container: &str) {
+        let p = planner(vec![source(
+            "abc",
+            vec![video_stream("h264"), audio_stream("aac")],
+        )]);
+        let mut req = request("abc");
+        req.segment_container = Some(container.to_owned());
+        let plan = p
+            .plan(&req, false, Some(0), PlaylistKind::Vod)
+            .await
+            .unwrap();
+        let after = |flag: &str| {
+            plan.arguments
+                .windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+        };
+        assert_eq!(
+            after("-hls_segment_type").as_deref(),
+            Some("fmp4"),
+            "{:?}",
+            plan.arguments
+        );
+        assert!(
+            after("-hls_segment_filename").is_some_and(|name| {
+                std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext == "mp4")
+            }),
+            "{:?}",
+            plan.arguments
+        );
+        assert_eq!(plan.segment_container, container.trim());
+        assert_eq!(
+            plan.state.segment_container.as_deref(),
+            Some(container.trim()),
+            "the transcode manager polls for the files this names"
+        );
     }
 
     /// A starting transcode's log label names the library from the snapshot
@@ -3303,8 +3432,7 @@ mod tests {
             root.join("cache"),
             root.join("web"),
         ));
-        let file =
-            PathBuf::from(paths.user_configuration_directory_path()).join("named/encoding.json");
+        let file = PathBuf::from(paths.configuration_directory_path()).join("encoding.json");
         planner.config = Arc::new(
             ferrofin_core::FerrofinServerConfigurationManager::load(Arc::clone(&paths))
                 .await
@@ -3671,7 +3799,7 @@ mod tests {
         assert!(args.contains("-c:a libmp3lame"), "{args}");
         assert!(args.contains("-b:a 128000"), "{args}");
         // `GetProgressiveAudioFullCommandLine` keeps the source's tags.
-        assert!(!args.contains("-map_metadata"), "{args}");
+        assert!(!without_temp_dir(&args).contains("-map_metadata"), "{args}");
 
         // The audio HLS segments of the same request encode to the same cap.
         let hls = p.plan(&req, true, None, PlaylistKind::Vod).await.unwrap();
@@ -3713,6 +3841,31 @@ mod tests {
             let args = plan.arguments.join(" ");
             assert!(
                 args.contains(&format!("-analyzeduration {analyze} -probesize 1G")),
+                "{id}: {args}"
+            );
+        }
+    }
+
+    /// A configured `FFmpeg:analyzeduration` / `FFmpeg:probesize`
+    /// (`ffmpeg_analyze_duration`, `ffmpeg_probe_size`) replaces the defaults
+    /// on the media file's input; a source's own analyze duration still wins.
+    #[tokio::test]
+    async fn the_configured_input_analysis_reaches_the_media_files_input() {
+        let mut live = source("live", vec![video_stream("h264"), audio_stream("aac")]);
+        live.analyze_duration_ms = Some(3000);
+        let file = source("file", vec![video_stream("h264"), audio_stream("aac")]);
+        let p = planner(vec![live, file]).with_input_analysis(InputAnalysis {
+            analyze_duration: "8M".parse().unwrap(),
+            probe_size: "32M".parse().unwrap(),
+        });
+        for (id, analyze) in [("live", "3000000"), ("file", "8M")] {
+            let plan = p
+                .plan(&request(id), false, Some(0), PlaylistKind::Vod)
+                .await
+                .unwrap();
+            let args = plan.arguments.join(" ");
+            assert!(
+                args.contains(&format!("-analyzeduration {analyze} -probesize 32M -")),
                 "{id}: {args}"
             );
         }
@@ -4025,6 +4178,50 @@ mod tests {
         assert_eq!(plan.state.audio_stream.as_ref().map(|a| a.index), Some(0));
     }
 
+    /// `AttachMediaSourceInfo`: only a video request reads `SubtitleStreamIndex`,
+    /// so an audio job neither maps an embedded subtitle into its audio-only
+    /// output (ffmpeg refused to start) nor reads a sidecar as another input.
+    #[rstest::rstest]
+    #[case::embedded_progressive(false, PlaylistKind::Progressive, "Embed")]
+    #[case::embedded_hls(false, PlaylistKind::Vod, "Embed")]
+    #[case::external_progressive(true, PlaylistKind::Progressive, "Embed")]
+    #[case::external_hls(true, PlaylistKind::Vod, "Embed")]
+    #[case::hls_delivery(false, PlaylistKind::Vod, "Hls")]
+    #[tokio::test]
+    async fn an_audio_request_ignores_the_requested_subtitle(
+        #[case] external: bool,
+        #[case] kind: PlaylistKind,
+        #[case] method: &str,
+    ) {
+        let subtitle = if external {
+            sidecar("srt", 2, "/media/song.en.srt")
+        } else {
+            subtitle_stream("subrip", 2)
+        };
+        let p = planner(vec![source("abc", vec![audio_stream("flac"), subtitle])]);
+        let mut req = request("abc");
+        req.output_container = Some("mp3".to_owned());
+        req.audio_codec = Some("mp3".to_owned());
+        req.subtitle_stream_index = Some(2);
+        req.subtitle_method = Some(method.to_owned());
+        let plan = p.plan(&req, true, None, kind).await.unwrap();
+        // The master playlist's subtitle group still reads the requested method.
+        assert_eq!(
+            Some(plan.state.subtitle_delivery_method),
+            parse_subtitle_method(method)
+        );
+        let args = &plan.arguments;
+        assert_eq!(args.iter().filter(|a| *a == "-i").count(), 1, "{args:?}");
+        let maps: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-map")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(maps, ["0:0", "-0:s"], "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("-codec:s")), "{args:?}");
+        assert!(plan.state.subtitle_stream.is_none());
+    }
+
     #[tokio::test]
     async fn a_different_audio_track_is_a_different_job() {
         let req = request("abc");
@@ -4191,7 +4388,10 @@ mod tests {
             args.windows(2).any(|w| w[0] == "-ac" && w[1] == channels),
             "{args:?}"
         );
-        assert!(!args.iter().any(|arg| arg.contains("pan=")), "{args:?}");
+        assert!(
+            !without_temp_dir(&args.join(" ")).contains("pan="),
+            "{args:?}"
+        );
     }
 
     /// Upstream `GetProgressiveVideoAudioArguments_StereoDownmix_UsesFilterInsteadOfChannelCount`.
@@ -4200,7 +4400,7 @@ mod tests {
         let args = progressive_downmix_arguments(false, 6, 2, 2.0).await;
         assert!(!args.iter().any(|arg| arg == "-ac"), "{args:?}");
         assert!(
-            args.iter().any(|arg| arg.contains("pan=stereo")),
+            without_temp_dir(&args.join(" ")).contains("pan=stereo"),
             "{args:?}"
         );
     }
@@ -4300,6 +4500,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plan.media_path, "/media/movie.mkv");
+    }
+
+    #[tokio::test]
+    async fn plan_reads_the_source_of_the_job_running_for_its_play_session() {
+        use ferrofin_traits::media_encoding::TranscodeManager as _;
+        // `StreamingHelpers.GetStreamingState`: with no LiveStreamId, the job
+        // `GetTranscodingJob(PlaySessionId)` finds (ignoring case) supplies the
+        // source, whatever mediaSourceId names. An open live stream still wins;
+        // a blank or another play session, another user's job and a job ended
+        // since resolve the item's sources.
+        let jobs = Arc::new(ferrofin_mediaencoding::TranscodeManagerImpl::new(
+            ferrofin_mediaencoding::NoopSessionReporter,
+        ));
+        let owner = Uuid::from_u128(0x0A);
+        let running = MediaSourceInfo {
+            path: Some("/media/running.mkv".to_owned()),
+            ..source("other", vec![video_stream("h264"), audio_stream("aac")])
+        };
+        jobs.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
+            play_session_id: Some("job-session".to_owned()),
+            path: "/transcodes/running.m3u8".to_owned(),
+            job_type: TranscodingJobType::Hls,
+            device_id: Some("dev".to_owned()),
+            live_stream_id: None,
+            media_source: Some(Arc::new(running)),
+            user_id: Some(owner),
+        });
+        let p = planner_with_live_stream(
+            vec![source(
+                "abc",
+                vec![video_stream("h264"), audio_stream("aac")],
+            )],
+            "open",
+            live_source("open"),
+        )
+        .with_jobs(Arc::clone(&jobs) as Arc<dyn TranscodeManager>);
+        let plan_for = |session: &str, user: Uuid, live_stream_id: Option<&str>| {
+            let mut req = request("abc");
+            req.play_session_id = Some(session.to_owned());
+            req.user_id = Some(user);
+            req.live_stream_id = live_stream_id.map(str::to_owned);
+            let p = &p;
+            async move {
+                p.plan(&req, false, None, PlaylistKind::Vod)
+                    .await
+                    .unwrap()
+                    .media_path
+            }
+        };
+
+        assert_eq!(
+            plan_for("JOB-SESSION", owner, None).await,
+            "/media/running.mkv"
+        );
+        assert_eq!(
+            plan_for("job-session", owner, Some("open")).await,
+            "/transcodes/tuner-buffer.ts"
+        );
+        assert_eq!(plan_for("  ", owner, None).await, "/media/movie.mkv");
+        assert_eq!(plan_for("sess", owner, None).await, "/media/movie.mkv");
+        let stranger = Uuid::from_u128(0x0B);
+        assert_eq!(
+            plan_for("job-session", stranger, None).await,
+            "/media/movie.mkv"
+        );
+        jobs.kill_transcoding_jobs("dev", Some("job-session"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_for("job-session", owner, None).await,
+            "/media/movie.mkv"
+        );
     }
 
     #[tokio::test]
@@ -4541,7 +4813,10 @@ mod tests {
             .unwrap();
         let args = plan.arguments.join(" ");
         assert!(
-            args.contains("-vf subtitles=f='/media/movie.mkv':si=0"),
+            args.contains(
+                "-vf setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+                 format=yuv420p,subtitles=f='/media/movie.mkv':si=0"
+            ),
             "expected embedded si= burn filter, got: {args}"
         );
         assert!(!args.contains("-c:v copy"), "must not stream-copy: {args}");
@@ -4573,7 +4848,10 @@ mod tests {
                 args.contains("subtitles=f='/media/movie.mkv':si=0"),
                 "{codec}: {args}"
             );
-            assert!(!args.contains("overlay"), "{codec}: {args}");
+            assert!(
+                !without_temp_dir(&args).contains("overlay"),
+                "{codec}: {args}"
+            );
             assert!(!args.contains("-map [v]"), "{codec}: {args}");
             assert_eq!(args.matches(" -vf ").count(), 1, "{codec}: {args}");
         }
@@ -4609,7 +4887,10 @@ mod tests {
             .expect("-vf present");
         // 3 segments * 3 s = 9 s shift.
         assert!(
-            vf.starts_with("setpts=PTS+9/TB,subtitles=") && vf.contains(",setpts=PTS-9/TB"),
+            vf.starts_with(
+                "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+                 format=yuv420p,setpts=PTS+9/TB,subtitles="
+            ) && vf.ends_with(",setpts=PTS-9/TB"),
             "expected setpts sandwich, got: {vf}"
         );
     }
@@ -4845,6 +5126,83 @@ mod tests {
             0
         );
         assert_eq!(*attachments.inputs.lock().unwrap(), ["/media/movie.mkv"]);
+    }
+
+    /// A DVD or Blu-ray rip is read through `{cache}/concat/{id}.concat`, as
+    /// `EncodingHelper.GetInputArgument` reads it: written once its first
+    /// ffmpeg starts (a playlist build starts none), one `file`/`duration`
+    /// pair per file of the primary playlist (`disc` tests the playlists),
+    /// and the attachments before a burn-in come from it too
+    /// (`TranscodeManager.StartFfMpeg`).
+    #[tokio::test]
+    async fn a_disc_rip_is_read_through_its_concat_file() {
+        let rip = tempfile::tempdir().unwrap();
+        let video_ts = rip.path().join("VIDEO_TS");
+        std::fs::create_dir_all(&video_ts).unwrap();
+        // The menus are left out of the playlist.
+        for vob in ["VIDEO_TS.VOB", "VTS_01_0.VOB", "VTS_01_1.VOB"] {
+            std::fs::write(video_ts.join(vob), b"").unwrap();
+        }
+        let mut dvd = source(
+            GUID_SOURCE,
+            vec![
+                video_stream("mpeg2video"),
+                audio_stream("ac3"),
+                subtitle_stream("ass", 2),
+            ],
+        );
+        dvd.path = Some(rip.path().to_string_lossy().into_owned());
+        dvd.video_type = Some(ferrofin_model::entities::VideoType::Dvd);
+        let attachments = Arc::new(FakeAttachments::default());
+        let mut p = planner(vec![dvd]);
+        p.subtitles = Arc::new(fake_subtitles(None, ""));
+        let p = with_fake_attachments(p, Arc::clone(&attachments));
+        let concat = std::path::Path::new(&p.paths.cache_path())
+            .join("concat")
+            .join(format!("{GUID_SOURCE}.concat"));
+
+        p.plan(&burn_request(2), false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(!concat.exists(), "a playlist build starts no ffmpeg");
+
+        let plan = p
+            .plan(&burn_request(2), false, Some(0), PlaylistKind::Vod)
+            .await
+            .unwrap();
+        let concat_arg = concat.to_string_lossy().into_owned();
+        let input = plan.arguments.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(
+            plan.arguments[input..input + 6],
+            ["-f", "concat", "-safe", "0", "-i", concat_arg.as_str()]
+        );
+        assert_eq!(*attachments.inputs.lock().unwrap(), [concat_arg]);
+        assert_eq!(
+            std::fs::read_to_string(&concat).unwrap(),
+            format!(
+                "file '{}'\nduration 60\n",
+                video_ts.join("VTS_01_1.VOB").display()
+            )
+        );
+
+        // Written once: a later segment reads the file as it is.
+        std::fs::write(&concat, "kept").unwrap();
+        p.plan(&burn_request(2), false, Some(1), PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&concat).unwrap(), "kept");
+
+        // A rip with nothing to play fails its first ffmpeg start.
+        std::fs::remove_file(&concat).unwrap();
+        std::fs::remove_file(video_ts.join("VTS_01_1.VOB")).unwrap();
+        let Err(err) = p
+            .plan(&burn_request(2), false, Some(0), PlaylistKind::Vod)
+            .await
+        else {
+            panic!("a rip with no playable file planned");
+        };
+        assert!(err.to_string().contains("no playable files"), "{err}");
+        assert!(!concat.exists());
     }
 
     /// The hardware chains build both `subtitles` spellings from the same
@@ -5350,10 +5708,9 @@ mod tests {
         req.video_codec = Some("h264".to_owned());
         req.subtitle_stream_index = Some(2);
         req.subtitle_method = Some("Encode".to_owned());
-        let plan = p
-            .plan(&req, false, Some(0), PlaylistKind::Vod)
-            .await
-            .unwrap();
+        // A playlist build: the source is no real rip, so a started ffmpeg
+        // would fail to read its playlist for the concat file.
+        let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
         let args = plan.arguments.join(" ");
         assert!(args.contains("overlay"), "burned in: {args}");
         assert!(args.contains("[0:3]"), "the ffmpeg index, 2 + 1: {args}");
@@ -5430,6 +5787,8 @@ mod tests {
             .into_iter()
             .chain(timing.iter().copied())
             .chain(["-i", "file:/media/movie.en.sup"])
+            // `GetInputArgument` ends behind the hardware decoder's inputs.
+            .chain(hardware.then_some("-noautoscale"))
             .collect();
         assert_eq!(inputs_after_the_media(args), expected, "{args:?}");
         let joined = args.join(" ");
@@ -5515,7 +5874,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             capabilities.build(),
             EncodingOptions::default(),
         );
@@ -5602,7 +5960,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             capabilities.build(),
             EncodingOptions::default(),
         );
@@ -5718,7 +6075,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             capabilities.build(),
             EncodingOptions::default(),
         );
@@ -5968,14 +6324,21 @@ mod tests {
     }
 
     /// A sidecar the encoder cannot cut (unreadable, unparsable) is read as it
-    /// is, seeked, with the output trim the ffmpeg has, as before gl-1199.
+    /// is, seeked, with the output trim the ffmpeg has, as before gl-1199; and
+    /// with the configured `FFmpeg:analyzeduration` / `FFmpeg:probesize`
+    /// (gl-734).
     #[tokio::test]
     async fn a_sidecar_that_cannot_be_cut_is_read_as_it_is() {
         let subtitles = Arc::new(CuttingSubtitles {
             format: None,
             starts: std::sync::Mutex::new(Vec::new()),
         });
-        let p = cutting_planner(Some((4, 4)), Arc::clone(&subtitles));
+        let p = cutting_planner(Some((4, 4)), Arc::clone(&subtitles)).with_input_analysis(
+            InputAnalysis {
+                analyze_duration: "8M".parse().unwrap(),
+                probe_size: "32M".parse().unwrap(),
+            },
+        );
 
         let plan = p
             .plan(
@@ -5994,9 +6357,9 @@ mod tests {
             inputs_after_the_media(args),
             [
                 "-analyzeduration",
-                "200M",
+                "8M",
                 "-probesize",
-                "1G",
+                "32M",
                 "-ss",
                 "90000000",
                 "-i",
@@ -6297,7 +6660,6 @@ mod tests {
                 sources: vec![source("abc", streams)],
                 live_streams: HashMap::new(),
             }),
-            false,
             capabilities.build(),
             EncodingOptions::default(),
         );
@@ -6560,7 +6922,8 @@ mod tests {
     }
 
     /// The live-TV tuner settings reach the transcode's input options in
-    /// `GetInputModifier`'s order: timestamp sync, pacing, `-fflags +igndts`,
+    /// `GetInputModifier`'s order: timestamp sync, pacing, one `-fflags`
+    /// (ignore DTS, ignore the index, and generate PTS for the copied video),
     /// then the looping reconnect options — all ahead of `-i`, none after.
     #[tokio::test]
     async fn tuner_input_settings_become_ordered_input_options() {
@@ -6569,6 +6932,7 @@ mod tests {
         let mut src = source("abc", vec![video_stream("h264"), audio_stream("aac")]);
         src.read_at_native_framerate = true;
         src.ignore_dts = true;
+        src.ignore_index = true;
         src.requires_looping = true;
         let capabilities = FfmpegCapabilities::builder()
             .ffmpeg_version(FfmpegVersion::new(5, 0))
@@ -6578,7 +6942,6 @@ mod tests {
                 sources: vec![src],
                 live_streams: HashMap::new(),
             }),
-            false,
             capabilities,
             EncodingOptions::default(),
         );
@@ -6586,6 +6949,8 @@ mod tests {
             .plan(&request("abc"), false, Some(0), PlaylistKind::Vod)
             .await
             .unwrap();
+        // The copied video is what adds `+genpts`.
+        assert!(plan.is_remuxing_video);
         let input = plan
             .arguments
             .iter()
@@ -6593,12 +6958,12 @@ mod tests {
             .unwrap();
         let before = plan.arguments[..input].join(" ");
         // Version 5.0 has neither `-fps_mode` nor the read-rate catch-up.
-        let expected = "-async 1 -vsync -1 -re -fflags +igndts -stream_loop -1 \
+        let expected = "-async 1 -vsync -1 -re -fflags +igndts+ignidx+genpts -stream_loop -1 \
             -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_delay_max 2";
         assert!(before.contains(expected), "{before}");
-        let after = plan.arguments[input + 1..].join(" ");
+        let after = without_temp_dir(&plan.arguments[input + 1..].join(" "));
         assert!(
-            !after.contains("igndts") && !after.contains("stream_loop"),
+            !after.contains("fflags") && !after.contains("stream_loop"),
             "{after}"
         );
     }
@@ -6644,7 +7009,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             capabilities.build(),
             EncodingOptions::default(),
         );
@@ -6684,7 +7048,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             FfmpegCapabilities::builder()
                 .ffmpeg_version(FfmpegVersion::new(6, 1))
                 .build(),
@@ -6746,7 +7109,6 @@ mod tests {
                     sources: vec![src],
                     live_streams: HashMap::new(),
                 }),
-                false,
                 capabilities.build(),
                 EncodingOptions {
                     enable_segment_deletion: enabled,
@@ -6966,6 +7328,39 @@ mod tests {
         }
     }
 
+    /// `-hls_flags temp_file` on every HLS job: TS and fMP4, audio and video,
+    /// VOD and event, from the start and seeked. The serve path takes a
+    /// segment file's existence as its completeness, which only the rename
+    /// makes true (gl-759).
+    #[tokio::test]
+    async fn every_hls_job_writes_its_segments_through_temp_file() {
+        let p = planner(vec![source(
+            "abc",
+            vec![video_stream("h264"), audio_stream("aac")],
+        )]);
+        for container in ["ts", "mp4"] {
+            for (is_audio, kind) in [
+                (false, PlaylistKind::Vod),
+                (false, PlaylistKind::Event),
+                (true, PlaylistKind::Vod),
+            ] {
+                for segment in [0_i32, 3] {
+                    let mut req = at_segment(request("abc"), segment.into());
+                    req.segment_container = Some(container.to_owned());
+                    let args = p
+                        .plan(&req, is_audio, Some(segment), kind)
+                        .await
+                        .unwrap()
+                        .arguments;
+                    assert!(
+                        args.windows(2).any(|w| w == ["-hls_flags", "temp_file"]),
+                        "{container} {is_audio} {kind:?} {segment}: {args:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn plan_builds_hls_muxer_args() {
         let src = source("abc", vec![video_stream("h264"), audio_stream("aac")]);
@@ -7039,6 +7434,31 @@ mod tests {
             "seek segment must set -output_ts_offset to its playlist time: {:?}",
             plan.arguments
         );
+    }
+
+    /// gl-835: the job keeps the `MediaSourceId` the request sent, which the
+    /// ffmpeg log's name carries, and none when the request named none, even
+    /// though the job reads the item's first source then.
+    #[tokio::test]
+    async fn the_job_keeps_the_media_source_id_the_request_sent() {
+        let p = planner(vec![source(
+            "abc",
+            vec![video_stream("h264"), audio_stream("aac")],
+        )]);
+        // "ABC" names the source "abc" too: the job keeps the spelling sent.
+        for sent in [Some("ABC"), None] {
+            let req = HlsStreamRequest {
+                media_source_id: sent.map(str::to_owned),
+                video_codec: Some("h264".to_owned()),
+                ..request("abc")
+            };
+            let plan = p
+                .plan(&req, false, Some(0), PlaylistKind::Vod)
+                .await
+                .unwrap();
+            assert_eq!(plan.state.media_source.id.as_deref(), Some("abc"));
+            assert_eq!(plan.state.base_request.media_source_id.as_deref(), sent);
+        }
     }
 
     #[tokio::test]
@@ -7197,7 +7617,10 @@ mod tests {
                 .map(|i| args[i + 1].as_str())
                 .expect("-vf present");
             assert!(
-                vf.starts_with("setpts=PTS+5395/TB,") && vf.ends_with(",setpts=PTS-5395/TB"),
+                vf.starts_with(
+                    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+                     format=yuv420p,setpts=PTS+5395/TB,"
+                ) && vf.ends_with(",setpts=PTS-5395/TB"),
                 "{vf}"
             );
         }
@@ -7226,7 +7649,6 @@ mod tests {
                 sources: vec![src],
                 live_streams: HashMap::new(),
             }),
-            false,
             FfmpegCapabilities::builder()
                 .ffmpeg_version(FfmpegVersion::new(5, 0))
                 .build(),
@@ -7420,6 +7842,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_seeked_audio_only_job_keeps_accurate_seek() {
+        // An audio request has no video stream, so its video "encoder" is
+        // `copy`, yet there is no keyframe to align with: the re-encoded audio
+        // must be trimmed to the target, or it starts where the demuxer
+        // landed, up to an Ogg page or a Matroska cluster early (gl-1778).
+        let p = planner(vec![source("abc", vec![audio_stream("opus")])]);
+        let mut req = request("abc");
+        req.segment_container = Some("mp4".to_owned());
+        req.audio_codec = Some("aac".to_owned());
+        let plan = p
+            .plan(&at_segment(req, 2), true, Some(2), PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(
+            plan.arguments.windows(2).any(|w| w == ["-c:a", "aac"]),
+            "{:?}",
+            plan.arguments
+        );
+        // It seeks to the segment start, with no remux half second.
+        assert!(
+            plan.arguments.windows(2).any(|w| w == ["-ss", "60000000"]),
+            "{:?}",
+            plan.arguments
+        );
+        assert!(
+            !plan.arguments.iter().any(|a| a == "-noaccurate_seek"),
+            "audio-only seek keeps accurate seek: {:?}",
+            plan.arguments
+        );
+    }
+
+    #[tokio::test]
     async fn plan_omits_start_number_for_the_playlist_build() {
         // The variant-playlist build passes segment_id=None; there is no seek, so
         // no -start_number (segments number from 0 as usual).
@@ -7454,10 +7908,12 @@ mod tests {
 
     #[test]
     fn segment_helpers_map_containers() {
-        assert_eq!(segment_file_extension("ts"), "ts");
-        assert_eq!(segment_file_extension("mp4"), "mp4");
+        assert_eq!(segment_extension_without_dot("ts"), "ts");
+        assert_eq!(segment_extension_without_dot("mp4"), "mp4");
         assert_eq!(hls_segment_type("ts"), "mpegts");
         assert_eq!(hls_segment_type("mp4"), "fmp4");
+        assert_eq!(hls_segment_type("MP4"), "fmp4");
+        assert_eq!(hls_segment_type("webm"), "mpegts");
     }
 
     /// Gives `video` the metadata of an out-of-spec Dolby Vision stream on a
@@ -7512,7 +7968,10 @@ mod tests {
             "segment-boundary keyframes expected: {args}"
         );
         assert!(
-            args.contains("scale=1920:1080"),
+            args.contains(
+                "scale=trunc(min(max(iw\\,ih*a)\\,min(1920\\,1080*a))/2)*2:\
+                 trunc(min(max(iw/a\\,ih)\\,min(1920/a\\,1080))/2)*2"
+            ),
             "bounded downscale expected: {args}"
         );
         assert!(
@@ -7526,7 +7985,7 @@ mod tests {
         // Exactly once: `video_quality_param` already carries the bitrate pair,
         // and a second `video_bitrate_param` push used to duplicate it.
         assert_eq!(
-            args.matches("-maxrate").count(),
+            without_temp_dir(&args).matches("-maxrate").count(),
             1,
             "bitrate cap emitted exactly once: {args}"
         );
@@ -7548,7 +8007,6 @@ mod tests {
         req.max_width = Some(1920);
         req.max_height = Some(1080);
         let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
-        let args = plan.arguments.join(" ");
         let vf = plan
             .arguments
             .iter()
@@ -7558,16 +8016,69 @@ mod tests {
         assert_eq!(
             vf,
             "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,\
-             scale=1920:1080,\
+             scale=trunc(min(max(iw\\,ih*a)\\,min(1920\\,1080*a))/2)*2:\
+             trunc(min(max(iw/a\\,ih)\\,min(1920/a\\,1080))/2)*2,\
              tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p",
         );
+        let args = without_temp_dir(&plan.arguments.join(" "));
         assert!(!args.contains("zscale"), "no zscale fallback: {args}");
+    }
+
+    /// A software HDR transcode tonemaps with the Dashboard's settings, as
+    /// upstream's `GetSwVidFilterChain` does, on the default install (no
+    /// accelerator) and on an accelerator Ferrofin transcodes in software.
+    #[rstest]
+    #[case::no_accelerator(HardwareAccelerationType::none)]
+    #[case::unsupported_accelerator(HardwareAccelerationType::amf)]
+    #[tokio::test]
+    async fn a_software_hdr_transcode_reads_the_tonemapping_settings(
+        #[case] accelerator: HardwareAccelerationType,
+    ) {
+        let options = EncodingOptions {
+            hardware_acceleration_type: accelerator,
+            tonemapping_algorithm: ferrofin_model::entities::TonemappingAlgorithm::hable,
+            tonemapping_desat: 0.5,
+            tonemapping_peak: 400.0,
+            tonemapping_param: 0.3,
+            tonemapping_range: ferrofin_model::entities::TonemappingRange::tv,
+            ..EncodingOptions::default()
+        };
+        let p = planner_over_caps(
+            Arc::new(FakeMediaSources {
+                sources: vec![source(
+                    "abc",
+                    vec![hdr_4k_video_stream("hevc"), audio_stream("aac")],
+                )],
+                live_streams: HashMap::new(),
+            }),
+            FfmpegCapabilities::builder().filters(["tonemapx"]).build(),
+            options,
+        );
+        let mut req = request("abc");
+        req.video_codec = Some("h264".to_owned());
+        let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
+        let vf = plan
+            .arguments
+            .iter()
+            .position(|a| a == "-vf")
+            .map(|i| plan.arguments[i + 1].as_str());
+        assert_eq!(
+            vf,
+            Some(
+                "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,\
+                 tonemapx=tonemap=hable:desat=0.5:peak=400:t=bt709:m=bt709:p=bt709:\
+                 format=yuv420p:param=0.3:range=tv"
+            ),
+        );
     }
 
     #[tokio::test]
     async fn plan_without_caps_keeps_source_resolution_but_still_tonemaps() {
         // No negotiated caps: no scale filter and no -maxrate, but an HDR
-        // source re-encoded to (SDR) h264 still needs the tonemap chain.
+        // source re-encoded to (SDR) h264 still needs the tonemap chain. This
+        // ffmpeg has no `tonemapx`, so the zscale chain takes its place, behind
+        // the same HDR `setparams` tag: zscale reads the transfer it linearizes
+        // from the frames, and the SDR tag would make it read BT.709.
         let src = source(
             "abc",
             vec![hdr_4k_video_stream("hevc"), audio_stream("aac")],
@@ -7577,16 +8088,23 @@ mod tests {
         req.video_codec = Some("h264".to_owned());
         let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
         let args = plan.arguments.join(" ");
-        // (`zscale=` from the tonemap chain is expected; a downscale would
-        // prefix the chain as `-vf scale=…`.)
-        assert!(
-            !args.contains("-vf scale="),
-            "no downscale without caps: {args}"
+        let vf = plan
+            .arguments
+            .iter()
+            .position(|a| a == "-vf")
+            .map(|i| plan.arguments[i + 1].as_str())
+            .expect("-vf expected");
+        assert_eq!(
+            vf,
+            format!(
+                "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,{}",
+                ferrofin_mediaencoding::encoding_helper::helper::SOFTWARE_TONEMAP_FILTER
+            ),
+            "no downscale without caps, and the zscale tonemap"
         );
-        assert!(!args.contains("-maxrate"), "no bitrate cap: {args}");
         assert!(
-            args.contains("tonemap=tonemap=hable"),
-            "tonemap still applies: {args}"
+            !without_temp_dir(&args).contains("-maxrate"),
+            "no bitrate cap: {args}"
         );
     }
 
@@ -7603,12 +8121,18 @@ mod tests {
         let mut req = request("abc");
         req.video_codec = Some("h264".to_owned());
         let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
-        let args = plan.arguments.join(" ");
-        assert!(
-            args.contains("-vf format=yuv420p"),
-            "8-bit down-convert: {args}"
+        // The filter argument alone: the whole line holds the transcode paths,
+        // and a checkout named after a tone-mapping change puts "tonemap" there.
+        let vf = plan
+            .arguments
+            .iter()
+            .position(|a| a == "-vf")
+            .map(|i| plan.arguments[i + 1].as_str())
+            .expect("-vf expected");
+        assert_eq!(
+            vf, "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=yuv420p",
+            "SDR tag and 8-bit down-convert, no tonemap"
         );
-        assert!(!args.contains("tonemap"), "SDR source: no tonemap: {args}");
     }
 
     #[tokio::test]
@@ -7654,10 +8178,38 @@ mod tests {
         let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
         let args = plan.arguments.join(" ");
         assert!(
-            args.contains("scale=1920:1080"),
+            args.contains("scale=trunc(min(max(iw\\,ih*a)\\,1920)/2)*2:trunc(ow/a/2)*2"),
             "bitrate-driven downscale expected: {args}"
         );
         assert!(args.contains("-maxrate 8000000"), "cap expected: {args}");
+    }
+
+    /// A bitrate at or above the source's, with no size asked for, pins the
+    /// bounds to the source, transposed for a 90-degree rotation: ffmpeg
+    /// scales the rotated frame, and the stored landscape size would shrink a
+    /// portrait video to fit it.
+    #[rstest]
+    #[case::landscape(None, (Some(1920), Some(1080)))]
+    #[case::rotated(Some(90), (Some(1080), Some(1920)))]
+    #[case::rotated_the_other_way(Some(-90), (Some(1080), Some(1920)))]
+    #[case::upside_down(Some(180), (Some(1920), Some(1080)))]
+    #[tokio::test]
+    async fn a_bitrate_above_the_sources_pins_the_displayed_size(
+        #[case] rotation: Option<i32>,
+        #[case] bounds: (Option<i32>, Option<i32>),
+    ) {
+        let mut video = video_stream("hevc");
+        video.width = Some(1920);
+        video.height = Some(1080);
+        video.bit_rate = Some(8_000_000);
+        video.rotation = rotation;
+        let p = planner(vec![source("abc", vec![video, audio_stream("aac")])]);
+        let mut req = request("abc");
+        req.video_codec = Some("h264".to_owned());
+        req.video_bitrate = Some(20_000_000);
+        let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
+        let request = &plan.state.base_request;
+        assert_eq!((request.max_width, request.max_height), bounds);
     }
 
     /// An 8-bit 1080p H.264 source. The pixel format is load-bearing: NVDEC is
@@ -7694,7 +8246,6 @@ mod tests {
                 sources,
                 live_streams: HashMap::new(),
             }),
-            false,
             nvenc_caps_full(),
             EncodingOptions {
                 enable_hardware_encoding: true,
@@ -7737,7 +8288,7 @@ mod tests {
         // The CUDA scaler, not the software one.
         assert!(args.contains("-vf setparams="), "{args}");
         assert!(args.contains("scale_cuda=format=yuv420p"), "{args}");
-        assert!(!args.contains("hwdownload"), "{args}");
+        assert!(!without_temp_dir(&args).contains("hwdownload"), "{args}");
         // NVENC's own preset ladder: p4 for `medium`, not an x264 name.
         assert!(args.contains("-preset p4"), "{args}");
         // The generic bitrate shape — targeted, not merely capped.
@@ -7746,8 +8297,8 @@ mod tests {
             "{args}"
         );
         // Gone with the bolt-on: the fixed constant-quality target and `-crf`.
-        assert!(!args.contains("-cq"), "{args}");
-        assert!(!args.contains("-crf"), "{args}");
+        assert!(!without_temp_dir(&args).contains("-cq"), "{args}");
+        assert!(!without_temp_dir(&args).contains("-crf"), "{args}");
         // NVENC's forced keyframes cut segments once they are IDR frames, and
         // need no frame rate: this source has none.
         assert!(
@@ -7755,6 +8306,177 @@ mod tests {
             "{args}"
         );
         assert!(!args.contains("-g:v:0"), "{args}");
+    }
+
+    /// Where `-noautoscale` sits in `arguments`: once, after the last input
+    /// (`GetInputArgument` ends with it) and ahead of the first map. `None`
+    /// when it is absent.
+    fn noautoscale_position(arguments: &[String]) -> Option<usize> {
+        let at = arguments.iter().position(|a| a == "-noautoscale")?;
+        assert_eq!(
+            arguments.iter().filter(|a| *a == "-noautoscale").count(),
+            1,
+            "{arguments:?}"
+        );
+        let last_input = arguments.iter().rposition(|a| a == "-i").unwrap();
+        let first_map = arguments.iter().position(|a| a == "-map").unwrap();
+        // Past the last input's path, not only its `-i`.
+        assert!(last_input + 1 < at && at < first_map, "{arguments:?}");
+        Some(at)
+    }
+
+    /// `GetInputArgument`'s last rule: a job behind a hardware decoder passes
+    /// `-noautoscale`, for NVENC, VAAPI and QSV alike (and a hardware decode
+    /// feeding a software encoder, `nvenc_falls_back_when_ffmpeg_lacks_the_encoder`).
+    #[tokio::test]
+    async fn a_hardware_decoder_disables_the_auto_inserted_scaler() {
+        let mut req = request("abc");
+        req.video_codec = Some("h264".to_owned());
+        req.allow_video_stream_copy = false;
+        let sources = || {
+            vec![source(
+                "abc",
+                vec![nvdec_decodable_video_stream(), audio_stream("aac")],
+            )]
+        };
+
+        let nvenc = nvenc_planner(sources())
+            .plan(&req, false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(nvenc.arguments.join(" ").contains("-hwaccel cuda"));
+        assert!(noautoscale_position(&nvenc.arguments).is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        stub_vaapi_ffmpeg(dir.path(), "Intel iHD driver");
+        let vaapi = planner_over_caps(
+            Arc::new(FakeMediaSources {
+                sources: sources(),
+                live_streams: HashMap::new(),
+            }),
+            vaapi_caps(),
+            vaapi_options(),
+        )
+        .plan(&req, false, None, PlaylistKind::Vod)
+        .await
+        .unwrap();
+        assert!(vaapi.arguments.join(" ").contains("-hwaccel vaapi"));
+        assert!(noautoscale_position(&vaapi.arguments).is_some());
+
+        let qsv = qsv_plan(
+            ferrofin_mediaencoding::encoding_helper::hw::Platform::Linux,
+            false,
+        )
+        .await;
+        assert!(qsv.contains("-hwaccel"), "{qsv}");
+        assert!(qsv.contains(" -noautoscale -map "), "{qsv}");
+    }
+
+    /// No hardware decoder, no `-noautoscale`: a software server, and an
+    /// NVENC server copying the video (`GetHardwareVideoDecoder` names no
+    /// decoder for a copy).
+    #[tokio::test]
+    async fn a_software_decode_keeps_the_auto_inserted_scaler() {
+        let sources = || {
+            vec![source(
+                "abc",
+                vec![nvdec_decodable_video_stream(), audio_stream("aac")],
+            )]
+        };
+        let mut transcode = request("abc");
+        transcode.video_codec = Some("h264".to_owned());
+        transcode.allow_video_stream_copy = false;
+        let software = planner(sources())
+            .plan(&transcode, false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(software.arguments.join(" ").contains("-c:v libx264"));
+        assert_eq!(noautoscale_position(&software.arguments), None);
+
+        let mut copy = request("abc");
+        copy.video_codec = Some("h264".to_owned());
+        let remux = nvenc_planner(sources())
+            .plan(&copy, false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(remux.is_remuxing_video);
+        assert_eq!(noautoscale_position(&remux.arguments), None);
+    }
+
+    /// `GetInputModifier` names the media file's demuxer once any accelerator
+    /// is configured, whether the job decodes, encodes or copies on the card,
+    /// right ahead of its `-i`; a software server leaves it to the probe.
+    #[tokio::test]
+    async fn a_hardware_server_names_the_input_format() {
+        let sources = || {
+            vec![source(
+                "abc",
+                vec![nvdec_decodable_video_stream(), audio_stream("aac")],
+            )]
+        };
+        let ahead_of_the_input = |arguments: &[String]| {
+            let input = arguments.iter().position(|a| a == "-i").unwrap();
+            arguments[..input + 2].join(" ")
+        };
+        let mut transcode = request("abc");
+        transcode.video_codec = Some("h264".to_owned());
+        transcode.allow_video_stream_copy = false;
+        let hardware = nvenc_planner(sources())
+            .plan(&transcode, false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(
+            ahead_of_the_input(&hardware.arguments)
+                .ends_with(" -f matroska -i file:/media/movie.mkv"),
+            "{:?}",
+            hardware.arguments
+        );
+
+        let mut copy = request("abc");
+        copy.video_codec = Some("h264".to_owned());
+        let remux = nvenc_planner(sources())
+            .plan(&copy, false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(
+            ahead_of_the_input(&remux.arguments)
+                .ends_with(" -fflags +genpts -f matroska -i file:/media/movie.mkv"),
+            "{:?}",
+            remux.arguments
+        );
+
+        let software = planner(sources())
+            .plan(&transcode, false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        assert!(
+            !ahead_of_the_input(&software.arguments).contains("-f "),
+            "{:?}",
+            software.arguments
+        );
+    }
+
+    /// The input format names the container the probe found
+    /// (`InputContainer = mediaSource.Container`, the probed one upstream),
+    /// not the file's extension: an `.ogv` file is read as Ogg, where `-f ogv`
+    /// names no demuxer and ffmpeg refuses the input (gl-1861).
+    #[tokio::test]
+    async fn a_hardware_job_names_the_probed_input_format() {
+        let mut ogv = source(
+            "abc",
+            vec![nvdec_decodable_video_stream(), audio_stream("aac")],
+        );
+        ogv.path = Some("/media/clip.ogv".to_owned());
+        ogv.container = Some("ogv".to_owned());
+        let mut transcode = request("abc");
+        transcode.video_codec = Some("h264".to_owned());
+        transcode.allow_video_stream_copy = false;
+        let plan = nvenc_planner(vec![ogv])
+            .plan(&transcode, false, None, PlaylistKind::Vod)
+            .await
+            .unwrap();
+        let args = plan.arguments.join(" ");
+        assert!(args.contains(" -f ogg -i file:/media/clip.ogv"), "{args}");
     }
 
     /// This machine's actual ffmpeg n9.0.1: the CUDA filters are present but
@@ -7791,7 +8513,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             stock,
             EncodingOptions {
                 enable_hardware_encoding: true,
@@ -7810,9 +8531,12 @@ mod tests {
         assert!(args.contains("-c:v h264_nvenc -preset p4"), "{args}");
         // ...but nothing is asked of a device that cannot do the filtering:
         // no device graph, no hardware decode, no CUDA filter.
-        assert!(!args.contains("-init_hw_device"), "{args}");
-        assert!(!args.contains("-hwaccel"), "{args}");
-        assert!(!args.contains("_cuda"), "{args}");
+        assert!(
+            !without_temp_dir(&args).contains("-init_hw_device"),
+            "{args}"
+        );
+        assert!(!without_temp_dir(&args).contains("-hwaccel"), "{args}");
+        assert!(!without_temp_dir(&args).contains("_cuda"), "{args}");
         assert!(args.contains("-vf setparams="), "{args}");
         assert!(args.contains("format=yuv420p"), "{args}");
     }
@@ -7841,7 +8565,10 @@ mod tests {
         assert!(args.contains("-map [v]"), "{args}");
         assert!(args.contains("[0:2]scale,"), "{args}");
         assert!(
-            args.contains("[sub];[0:0][sub]overlay=eof_action=pass:repeatlast=0[v]"),
+            args.contains(
+                "[sub];[0:0]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+                 format=yuv420p[main];[main][sub]overlay=eof_action=pass:repeatlast=0[v]"
+            ),
             "{args}"
         );
         // ...and no negative map, because this graph's output IS labelled.
@@ -7882,20 +8609,26 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsupported_accelerator_keeps_the_software_transcode() {
+        use ferrofin_mediaencoding::encoding_helper::hw::Platform;
         // The accelerators Ferrofin does not support. Naming a vendor encoder
         // without its chain gives no preset, no rate control, no scaler and a
         // silently dropped subtitle — strictly worse than the software
         // transcode these servers get instead. Unsupported by decision, not by
         // omission: without the hardware to verify them on, an unverified
         // hardware pipeline is how you ship silent green frames.
-        for accel in [
-            HardwareAccelerationType::amf,
-            HardwareAccelerationType::videotoolbox,
-            HardwareAccelerationType::rkmpp,
-            HardwareAccelerationType::v4l2m2m,
+        //
+        // AMF on Windows would also pick a d3d11va decoder for the source; with
+        // no device arguments the frames still decode in software, so the
+        // software chain ends in `yuv420p`, never a hardware decoder's `nv12`.
+        for (accel, platform) in [
+            (HardwareAccelerationType::amf, Platform::Linux),
+            (HardwareAccelerationType::amf, Platform::Windows),
+            (HardwareAccelerationType::videotoolbox, Platform::Linux),
+            (HardwareAccelerationType::rkmpp, Platform::Linux),
+            (HardwareAccelerationType::v4l2m2m, Platform::Linux),
         ] {
             let caps = FfmpegCapabilities::builder()
-                .platform(ferrofin_mediaencoding::encoding_helper::hw::Platform::Linux)
+                .platform(platform)
                 .encoders([
                     "libx264",
                     "h264_vaapi",
@@ -7918,7 +8651,6 @@ mod tests {
                     )],
                     live_streams: HashMap::new(),
                 }),
-                false,
                 caps,
                 EncodingOptions {
                     enable_hardware_encoding: true,
@@ -7935,9 +8667,25 @@ mod tests {
             assert!(args.contains("-c:v libx264"), "{accel:?}: {args}");
             // The bound the client asked for still reaches the scaler...
             assert!(args.contains("scale="), "{accel:?}: {args}");
+            assert!(
+                args.contains(",format=yuv420p ") && !args.contains("nv12"),
+                "{accel:?} {platform:?}: {args}"
+            );
             // ...and no half-wired device pipeline is emitted.
-            assert!(!args.contains("-init_hw_device"), "{accel:?}: {args}");
-            assert!(!args.contains("-hwaccel"), "{accel:?}: {args}");
+            assert!(
+                !without_temp_dir(&args).contains("-init_hw_device"),
+                "{accel:?}: {args}"
+            );
+            assert!(
+                !without_temp_dir(&args).contains("-hwaccel"),
+                "{accel:?}: {args}"
+            );
+            // Decoded in software, so ffmpeg may still scale a changed size.
+            assert_eq!(
+                noautoscale_position(&plan.arguments),
+                None,
+                "{accel:?}: {args}"
+            );
         }
     }
 
@@ -8007,7 +8755,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             caps,
             EncodingOptions {
                 allow_av1_encoding: allow_av1,
@@ -8060,7 +8807,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             vaapi_caps(),
             EncodingOptions {
                 encoder_preset: EncoderPreset::slow,
@@ -8075,6 +8821,45 @@ mod tests {
 
         assert!(args.contains("-c:v h264_vaapi"), "{args}");
         assert!(args.contains(" -compression_level 3"), "{args}");
+    }
+
+    /// `GetVideoBitrateParam`'s VAAPI arm keys on `IsVaapiDeviceInteli965`,
+    /// which only the per-job probe learns: VBR, but CBR on an i965 device.
+    #[tokio::test]
+    async fn a_probed_vaapi_driver_picks_the_rate_control_mode() {
+        for (driver, rc_mode) in [
+            ("Intel iHD driver", "VBR"),
+            ("Intel i965 driver", "CBR"),
+            ("Mesa Gallium driver 24.0.0 for AMD Radeon", "VBR"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            stub_vaapi_ffmpeg(dir.path(), driver);
+            let p = planner_over_caps(
+                Arc::new(FakeMediaSources {
+                    sources: vec![source(
+                        "abc",
+                        vec![nvdec_decodable_video_stream(), audio_stream("aac")],
+                    )],
+                    live_streams: HashMap::new(),
+                }),
+                vaapi_caps(),
+                vaapi_options(),
+            );
+            let mut req = request("abc");
+            req.video_codec = Some("h264".to_owned());
+            req.allow_video_stream_copy = false;
+            req.video_bitrate = Some(3_000_000);
+            let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
+            let args = plan.arguments.join(" ");
+
+            assert!(args.contains("-c:v h264_vaapi"), "{driver}: {args}");
+            assert!(
+                args.contains(&format!(
+                    " -rc_mode {rc_mode} -b:v 3000000 -maxrate 3000000 -bufsize 6000000"
+                )),
+                "{driver}: {args}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8093,7 +8878,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             vaapi_caps(),
             vaapi_options(),
         );
@@ -8133,7 +8917,6 @@ mod tests {
                 sources: vec![source("abc", vec![video, audio_stream("aac")])],
                 live_streams: HashMap::new(),
             }),
-            false,
             vaapi_caps(),
             EncodingOptions {
                 enable_tonemapping: true,
@@ -8168,7 +8951,6 @@ mod tests {
                 )],
                 live_streams: HashMap::new(),
             }),
-            false,
             vaapi_caps(),
             vaapi_options(),
         );
@@ -8178,7 +8960,7 @@ mod tests {
         let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
         let args = plan.arguments.join(" ");
         assert!(!args.contains("driver=iHD"), "{args}");
-        assert!(!args.contains("-low_power"), "{args}");
+        assert!(!without_temp_dir(&args).contains("-low_power"), "{args}");
         // ...but the VAAPI pipeline itself still runs.
         assert!(args.contains("-c:v h264_vaapi"), "{args}");
         assert!(args.contains("scale_vaapi="), "{args}");
@@ -8207,7 +8989,6 @@ mod tests {
                     )],
                     live_streams: HashMap::new(),
                 }),
-                false,
                 vaapi_caps(),
                 EncodingOptions {
                     allow_hevc_encoding: true,
@@ -8263,7 +9044,6 @@ mod tests {
                 sources: vec![source("abc", vec![video, audio_stream("aac")])],
                 live_streams: HashMap::new(),
             }),
-            false,
             qsv_caps(platform),
             EncodingOptions {
                 enable_hardware_encoding: true,
@@ -8361,7 +9141,6 @@ mod tests {
                     sources: vec![source("abc", vec![video, audio_stream("aac")])],
                     live_streams: HashMap::new(),
                 }),
-                false,
                 FfmpegCapabilities::builder()
                     .encoders(["libx264", "libsvtav1"])
                     .build(),
@@ -8407,7 +9186,10 @@ mod tests {
 
         // Without the tonemap there is nothing to work around.
         let plain = qsv_plan(Platform::Linux, false).await;
-        assert!(!plain.contains("-async_depth"), "{plain}");
+        assert!(
+            !without_temp_dir(&plain).contains("-async_depth"),
+            "{plain}"
+        );
     }
 
     #[tokio::test]
@@ -8426,7 +9208,7 @@ mod tests {
             "{args}"
         );
         // No VAAPI anywhere on this platform.
-        assert!(!args.contains("vaapi"), "{args}");
+        assert!(!without_temp_dir(&args).contains("vaapi"), "{args}");
     }
 
     #[tokio::test]
@@ -8474,7 +9256,6 @@ mod tests {
                     sources: vec![source("abc", vec![video.clone(), audio_stream("aac")])],
                     live_streams: HashMap::new(),
                 }),
-                false,
                 FfmpegCapabilities::builder()
                     .bsf_option(BsfOption::DoviRpuStrip, supports_strip)
                     .build(),
@@ -8509,7 +9290,6 @@ mod tests {
                 sources: vec![source("abc", vec![both, audio_stream("aac")])],
                 live_streams: HashMap::new(),
             }),
-            false,
             FfmpegCapabilities::builder()
                 .bsf_option(BsfOption::HevcMetadataRemoveHdr10Plus, true)
                 .build(),
@@ -8576,7 +9356,6 @@ mod tests {
                 sources: vec![source("abc", vec![dovi_p8_1(codec), audio_stream("aac")])],
                 live_streams: HashMap::new(),
             }),
-            false,
             FfmpegCapabilities::builder()
                 .bsf_option(BsfOption::HevcMetadataRemoveDovi, strip)
                 .bsf_option(BsfOption::Av1MetadataRemoveDovi, strip)
@@ -8663,8 +9442,14 @@ mod tests {
                 args.contains("-bsf:v hevc_mp4toannexb "),
                 "{ranges}: {args}"
             );
-            assert!(!args.contains("remove_dovi"), "{ranges}: {args}");
-            assert!(!args.contains("dovi_rpu"), "{ranges}: {args}");
+            assert!(
+                !without_temp_dir(&args).contains("remove_dovi"),
+                "{ranges}: {args}"
+            );
+            assert!(
+                !without_temp_dir(&args).contains("dovi_rpu"),
+                "{ranges}: {args}"
+            );
             assert!(!plan.is_dovi_removed, "{ranges}");
         }
         // The fMP4 Dolby Vision branch follows upstream's `DOVI` check.
@@ -8723,7 +9508,7 @@ mod tests {
             "{args}"
         );
         // ...and NOT with the premultiplied option, which is text-only.
-        assert!(!args.contains("alpha_format"), "{args}");
+        assert!(!without_temp_dir(&args).contains("alpha_format"), "{args}");
     }
 
     /// The hardware chains' subtitle pad is the ffmpeg index too: a Blu-ray
@@ -8812,7 +9597,7 @@ mod tests {
 
         // Segment 0 needs no shift at all.
         let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
-        assert!(!plan.arguments.join(" ").contains("setpts"));
+        assert!(!without_temp_dir(&plan.arguments.join(" ")).contains("setpts"));
     }
 
     /// A 1080i H.264 source at `rate` fps, re-encoded under `options` with a
@@ -8855,31 +9640,32 @@ mod tests {
     /// in software, as upstream's `GetSwVidFilterChain` does whenever
     /// `IsDeinterlaceAvailable`: `yadif` or `bwdif` per "Deinterlacing
     /// method", at field rate (`=1`) with "Double the frame rate when
-    /// deinterlacing" on and a source of 30 fps or less, ahead of the scale.
+    /// deinterlacing" on and a source of 30 fps or less, behind the SDR
+    /// `setparams` tag and ahead of the scale.
     #[rstest]
     #[case::yadif(
         ferrofin_model::entities::DeinterlaceMethod::yadif,
         false,
         25.0,
-        "-vf yadif=0:-1:0,scale="
+        "colorspace=bt709,yadif=0:-1:0,scale="
     )]
     #[case::bwdif(
         ferrofin_model::entities::DeinterlaceMethod::bwdif,
         false,
         25.0,
-        "-vf bwdif=0:-1:0,scale="
+        "colorspace=bt709,bwdif=0:-1:0,scale="
     )]
     #[case::double_rate(
         ferrofin_model::entities::DeinterlaceMethod::yadif,
         true,
         25.0,
-        "-vf yadif=1:-1:0,scale="
+        "colorspace=bt709,yadif=1:-1:0,scale="
     )]
     #[case::double_rate_above_30_fps(
         ferrofin_model::entities::DeinterlaceMethod::yadif,
         true,
         59.94,
-        "-vf yadif=0:-1:0,scale="
+        "colorspace=bt709,yadif=0:-1:0,scale="
     )]
     #[tokio::test]
     async fn an_interlaced_source_deinterlaces_in_software(
@@ -8900,7 +9686,8 @@ mod tests {
     /// A progressive source is not deinterlaced.
     #[tokio::test]
     async fn a_progressive_source_is_not_deinterlaced_in_software() {
-        let args = software_args(false, 25.0, EncodingOptions::default(), None).await;
+        let args =
+            without_temp_dir(&software_args(false, 25.0, EncodingOptions::default(), None).await);
         assert!(!args.contains("yadif") && !args.contains("bwdif"), "{args}");
     }
 
@@ -8910,9 +9697,26 @@ mod tests {
     /// chain filters only the frames kept. The rate prints as upstream's: the
     /// request's `float` widened to the `double?` `GetFramerateParam` returns.
     #[rstest]
-    #[case::interlaced(true, 24.0, "-vf yadif=0:-1:0,scale=1280:720,fps=24 ")]
-    #[case::progressive(false, 24.0, "-vf fps=24,scale=1280:720 ")]
-    #[case::fractional(false, 23.976, "-vf fps=23.97599983215332,scale=1280:720 ")]
+    #[case::interlaced(
+        true,
+        24.0,
+        concat!(
+            "-vf setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,",
+            "yadif=0:-1:0,",
+            r"scale=trunc(min(max(iw\,ih*a)\,1280)/2)*2:trunc(ow/a/2)*2,",
+            "format=yuv420p,fps=24 ",
+        )
+    )]
+    #[case::progressive(
+        false,
+        24.0,
+        concat!(
+            "-vf fps=24,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,",
+            r"scale=trunc(min(max(iw\,ih*a)\,1280)/2)*2:trunc(ow/a/2)*2,",
+            "format=yuv420p ",
+        )
+    )]
+    #[case::fractional(false, 23.976, "-vf fps=23.97599983215332,setparams=")]
     #[tokio::test]
     async fn a_frame_rate_cap_joins_the_software_chain(
         #[case] interlaced: bool,
@@ -9094,8 +9898,11 @@ mod tests {
             .unwrap_or_else(|| panic!("no {flag}: {arguments:?}"));
         if flag == "-vf" {
             assert!(
-                graph.starts_with("yadif=0:-1:0,scale=1280:720,subtitles=")
-                    && graph.ends_with(",fps=24"),
+                graph.starts_with(
+                    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+                     yadif=0:-1:0,scale=trunc(min(max(iw\\,ih*a)\\,1280)/2)*2:trunc(ow/a/2)*2,\
+                     format=yuv420p,subtitles="
+                ) && graph.ends_with(",fps=24"),
                 "{graph}"
             );
         } else {
@@ -9103,7 +9910,9 @@ mod tests {
                 graph,
                 "[0:2]scale,scale=-1:720:fast_bilinear,crop,pad=max(1280\\,iw):max(720\\,ih):\
                  (ow-iw)/2:(oh-ih)/2:black@0,crop=1280:720[sub];\
-                 [0:0]yadif=0:-1:0,scale=1280:720,fps=24[main];\
+                 [0:0]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+                 yadif=0:-1:0,scale=trunc(min(max(iw\\,ih*a)\\,1280)/2)*2:trunc(ow/a/2)*2,\
+                 format=yuv420p,fps=24[main];\
                  [main][sub]overlay=eof_action=pass:repeatlast=0[v]"
             );
         }
@@ -9159,7 +9968,6 @@ mod tests {
                 sources: vec![source("abc", vec![video, audio_stream("aac")])],
                 live_streams: HashMap::new(),
             }),
-            false,
             nvenc_caps_full(),
             EncodingOptions {
                 enable_hardware_encoding: true,
@@ -9231,7 +10039,7 @@ mod tests {
              [main][sub]overlay_cuda=eof_action=pass:repeatlast=0:\
              alpha_format=premultiplied"
         );
-        assert!(!args.contains("hwdownload"), "{args}");
+        assert!(!without_temp_dir(&args).contains("hwdownload"), "{args}");
         // The old bolt-on emitted a separate `-vf` here; the two cannot coexist.
         assert!(!args.contains("-vf "), "{args}");
     }
@@ -9263,7 +10071,6 @@ mod tests {
                 sources: vec![src],
                 live_streams: HashMap::new(),
             }),
-            false,
             caps,
             EncodingOptions {
                 enable_hardware_encoding: true,
@@ -9284,6 +10091,8 @@ mod tests {
         // filter ... and auto_scale_0".
         assert!(args.contains("-hwaccel cuda"), "{args}");
         assert!(args.contains("hwdownload,format=yuv420p"), "{args}");
+        // `GetInputArgument` reads the decoder alone, not the encoder.
+        assert!(noautoscale_position(&plan.arguments).is_some(), "{args}");
     }
 
     /// The parity fixture (320x240 8-bit h264 @ ~6 Mbps container bitrate, mono
@@ -9344,7 +10153,7 @@ mod tests {
         assert_eq!(plan.state.output_audio_bitrate, Some(128_000));
         let args = plan.arguments.join(" ");
         assert!(
-            !args.contains("-maxrate"),
+            !without_temp_dir(&args).contains("-maxrate"),
             "copy has no bitrate args: {args}"
         );
         assert!(!args.contains("-b:a"), "copy has no audio bitrate: {args}");
@@ -9551,8 +10360,11 @@ mod tests {
             .unwrap();
         let args = plan.arguments.join(" ");
         assert!(args.contains("-hls_playlist_type vod"), "{args}");
-        assert!(!args.contains("-hls_base_url"), "{args}");
-        assert!(!args.contains("-global_header"), "{args}");
+        assert!(!without_temp_dir(&args).contains("-hls_base_url"), "{args}");
+        assert!(
+            !without_temp_dir(&args).contains("-global_header"),
+            "{args}"
+        );
         assert!(args.contains("-preset veryfast"), "{args}");
 
         // fMP4 event segments keep the global header (the flag is mpegts-only).
@@ -9564,7 +10376,10 @@ mod tests {
             .unwrap();
         let args = plan.arguments.join(" ");
         assert!(args.contains("-hls_playlist_type event"), "{args}");
-        assert!(!args.contains("-global_header"), "{args}");
+        assert!(
+            !without_temp_dir(&args).contains("-global_header"),
+            "{args}"
+        );
     }
 
     /// No selected subtitle: the delivery method is the DTO default

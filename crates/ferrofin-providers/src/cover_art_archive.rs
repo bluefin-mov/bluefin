@@ -159,7 +159,7 @@ impl CoverArtArchiveClient {
         Self {
             http: GuardedHttp::new(
                 Arc::new((|_: IpAddr| false) as fn(IpAddr) -> bool),
-                false,
+                None,
                 &FETCH,
             ),
             test_origin: Some(url),
@@ -335,6 +335,7 @@ fn candidates(key: &Lookup, index: Index) -> Option<Vec<TmdbImage>> {
         (id > 0).then(|| TmdbImage {
             image_type: ImageType::Primary,
             url: format!("{ORIGIN}/release/{release}/{id}-1200.jpg"),
+            thumbnail_url: None,
             width: None,
             height: None,
             community_rating: None,

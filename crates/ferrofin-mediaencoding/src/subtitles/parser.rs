@@ -15,6 +15,7 @@ use ferrofin_model::media_info::{SubtitleTrackEvent, SubtitleTrackInfo};
 
 use super::model::Subtitle;
 use super::{srt, ssa, vtt};
+use crate::error::MediaEncodingError;
 
 /// Parses subtitle streams keyed by file extension.
 ///
@@ -28,9 +29,10 @@ pub trait SubtitleParser: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns an error message when the extension is unsupported or no cue
-    /// could be parsed (C# throws `ArgumentException` in both cases).
-    fn parse(&self, data: &[u8], file_extension: &str) -> Result<Subtitle, String>;
+    /// [`MediaEncodingError::InvalidInput`] when the extension is unsupported
+    /// or no cue could be parsed (C# throws `ArgumentException` in both cases),
+    /// and [`MediaEncodingError::Process`] when a format's load throws.
+    fn parse(&self, data: &[u8], file_extension: &str) -> Result<Subtitle, MediaEncodingError>;
 
     /// Whether `file_extension` is supported by this parser.
     ///
@@ -41,7 +43,7 @@ pub trait SubtitleParser: Send + Sync {
 /// The extension-keyed SubtitleEdit-style parser used by the encoder.
 ///
 /// Port of `SubtitleEditParser`. Stateless — the C# per-instance
-/// reflection cache is replaced by the static [`Self::formats_for`] table.
+/// reflection cache is replaced by the static `Self::formats_for` table.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SubtitleEditParser;
 
@@ -93,13 +95,14 @@ impl Format {
         }
     }
 
-    /// `LoadSubtitle` into `subtitle`, returning its `ErrorCount`.
-    fn load(self, subtitle: &mut Subtitle, lines: &[String]) -> Result<i32, String> {
+    /// `LoadSubtitle` into `subtitle`, returning its `ErrorCount` and its
+    /// `Errors` (empty for WebVTT, which keeps none).
+    fn load(self, subtitle: &mut Subtitle, lines: &[String]) -> Result<(i32, String), String> {
         match self {
             Self::SubRip => Ok(srt::load(subtitle, lines)),
             Self::Ssa => Ok(ssa::load_ssa(subtitle, lines)),
             Self::Ass => Ok(ssa::load_ass(subtitle, lines)),
-            Self::WebVtt => vtt::load(subtitle, lines),
+            Self::WebVtt => vtt::load(subtitle, lines).map(|errors| (errors, String::new())),
         }
     }
 }
@@ -111,7 +114,7 @@ impl Format {
 /// `ReadLine` loop.
 fn read_all_lines(data: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(data);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = text.trim_prefix('\u{feff}');
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
     if lines.last().is_some_and(String::is_empty) {
@@ -128,9 +131,9 @@ impl SubtitleParser for SubtitleEditParser {
     /// only the last). Each format loads into its own here; the first clean
     /// load wins, and when none is clean the first format's cues stand, which
     /// is what upstream returns for an extension with one format.
-    fn parse(&self, data: &[u8], file_extension: &str) -> Result<Subtitle, String> {
+    fn parse(&self, data: &[u8], file_extension: &str) -> Result<Subtitle, MediaEncodingError> {
         let formats = Self::formats_for(file_extension)
-            .ok_or_else(|| format!("Unsupported file extension: {file_extension}"))?;
+            .ok_or_else(|| unsupported_extension(file_extension))?;
 
         let lines = read_all_lines(data);
         let mut first: Option<Subtitle> = None;
@@ -142,18 +145,21 @@ impl SubtitleParser for SubtitleEditParser {
                 "trying a subtitle format parser"
             );
             let mut subtitle = Subtitle::new();
-            let errors = format.load(&mut subtitle, &lines)?;
+            let (errors, messages) = format.load(&mut subtitle, &lines)?;
             if errors == 0 {
                 clean = Some(subtitle);
                 break;
             }
-            // Upstream logs this at error, with libse's messages. Debug here:
-            // it repeats on every request for the same file, so its volume
-            // follows the request rate (LOGGING.md, "Levels mean things").
+            // Upstream logs this at error. Debug here: it repeats on every
+            // request for the same file, so its volume follows the request rate
+            // (LOGGING.md, "Levels mean things"). The messages, as `TryGetErrors`
+            // gives them, only when there are any; they quote the file, so `?`.
+            let messages = (!messages.trim().is_empty()).then(|| tracing::field::debug(&messages));
             tracing::debug!(
                 errors,
                 file_extension,
                 parser = format.name(),
+                messages,
                 "errors encountered while parsing a subtitle"
             );
             first.get_or_insert(subtitle);
@@ -161,7 +167,9 @@ impl SubtitleParser for SubtitleEditParser {
         let subtitle = clean.or(first).unwrap_or_default();
 
         if subtitle.paragraphs.is_empty() {
-            return Err(format!("Unsupported format: {file_extension}"));
+            return Err(MediaEncodingError::InvalidInput(format!(
+                "Unsupported format: {file_extension}"
+            )));
         }
 
         Ok(subtitle)
@@ -170,6 +178,11 @@ impl SubtitleParser for SubtitleEditParser {
     fn supports_file_extension(&self, file_extension: &str) -> bool {
         Self::formats_for(file_extension).is_some()
     }
+}
+
+/// `Parse`'s `ArgumentException` for an extension it has no format for.
+pub(crate) fn unsupported_extension(file_extension: &str) -> MediaEncodingError {
+    MediaEncodingError::InvalidInput(format!("Unsupported file extension: {file_extension}"))
 }
 
 /// Projects a parsed [`Subtitle`] onto the wire [`SubtitleTrackInfo`] DTO.

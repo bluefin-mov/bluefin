@@ -59,13 +59,12 @@ async fn sports_route_exists() {
     retire(wired).await;
 }
 
-#[path = "../src/base_url.rs"]
-mod base_url;
 use axum::http::{HeaderMap, header};
 use ferrofin_db::entities::display_preferences::{
     DisplayPreferencesEntity, HomeSectionEntity, ItemDisplayPreferencesEntity,
 };
 use ferrofin_db::store::guid_to_db;
+use ferrofin_server::base_url;
 use ferrofin_traits::error::ServiceError;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -509,41 +508,6 @@ async fn database_cas_restart_corruption_and_rollback() {
     retire(restarted).await;
 }
 
-// Production case middleware copied for the included base_url module tests.
-async fn canonicalize_path_case(
-    mut request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    // Path: re-case to the registered route where recognized (asset/unknown paths
-    // return `None` and keep their significant case). Query keys are left as
-    // sent: `ferrofin_api::extract::Query` binds them to each handler's members
-    // ignoring case, as ASP.NET does. Preserve the original query for
-    // authentication, streaming URLs and plugin forwarding.
-    // Jellyfin's `/health` is an ASP.NET route too, so its case is not
-    // significant either, unlike Ferrofin's own `/health/live` and `/health/ready`.
-    let path = request.uri().path();
-    let canonical = if path.eq_ignore_ascii_case("/health") || path.eq_ignore_ascii_case("/health/")
-    {
-        Some(path.to_ascii_lowercase())
-    } else {
-        ferrofin_api::routes::canonicalize_path(path)
-    };
-    if let Some(new_path) = canonical
-        && new_path != path
-    {
-        let target = match request.uri().query() {
-            Some(q) => format!("{new_path}?{q}"),
-            None => new_path,
-        };
-        // Origin-form request URI (path + query, no scheme/authority), so
-        // rebuilding it from the parts is lossless.
-        if let Ok(uri) = target.parse() {
-            *request.uri_mut() = uri;
-        }
-    }
-    next.run(request).await
-}
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Guide creation and revocation are one composed scenario.
 async fn guide_uses_actual_viewer_visibility_and_truthful_states() {
@@ -714,15 +678,6 @@ impl ferrofin_traits::configuration::DisplayPreferencesManager for WriteGate {
     ) -> Result<ItemDisplayPreferencesEntity, ServiceError> {
         self.inner
             .get_item_display_preferences(user_id, item_id, client)
-            .await
-    }
-    async fn list_item_display_preferences(
-        &self,
-        user_id: Uuid,
-        client: &str,
-    ) -> Result<Vec<ItemDisplayPreferencesEntity>, ServiceError> {
-        self.inner
-            .list_item_display_preferences(user_id, client)
             .await
     }
     async fn list_custom_item_display_preferences(

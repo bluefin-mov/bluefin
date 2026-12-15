@@ -67,7 +67,7 @@ pub(crate) async fn prepare(
         || source.requires_opening
         || !std::path::Path::new(path).is_absolute()
         || crate::shortcut::is_strm(path)
-        || crate::shortcut::path_protocol(path) != MediaProtocol::File
+        || ferrofin_model::media_info::path_protocol(path) != MediaProtocol::File
         || !matches!(
             captured.source.media_type.as_deref(),
             Some("Audio" | "Video")

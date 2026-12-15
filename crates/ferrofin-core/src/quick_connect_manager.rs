@@ -7,16 +7,17 @@
 //! This unit-8 impl keeps the two C# `ConcurrentDictionary`s (pending requests
 //! keyed by code, authorized sessions keyed by secret) behind a [`Mutex`], gates
 //! everything on the injected
-//! [`ServerConfigurationManager`](ferrofin_traits::configuration::ServerConfigurationManager)'s
+//! [`ServerConfigurationManager`]'s
 //! `quick_connect_available` flag, and delegates the actual session creation to
-//! the injected [`SessionManager`](ferrofin_traits::session::SessionManager)'s
+//! the injected [`SessionManager`]'s
 //! `authenticate_direct` (as the C# manager delegates to `AuthenticateDirect`).
 //!
 //! The trait's [`QuickConnect::get_authorized_request`] returns the
 //! [`AuthenticationResultData`] minted at authorization (the C#
-//! `AuthenticationResult`, whose `User`/`ServerId` the API layer adds).
+//! `AuthenticationResult`; the API layer rebuilds its `User` at the exchange
+//! and adds `ServerId`).
 //!
-//! Expiry uses the same [`REQUEST_TIMEOUT_MINUTES`] window as C# (`Timeout = 10`);
+//! Expiry uses the same `REQUEST_TIMEOUT_MINUTES` window as C# (`Timeout = 10`);
 //! stale requests and secrets are swept lazily on each state-changing call.
 //!
 //! Two accepted divergences harden the anonymous `POST /QuickConnect/Initiate`.
@@ -137,10 +138,15 @@ impl std::fmt::Debug for FerrofinQuickConnect {
 impl FerrofinQuickConnect {
     /// Enables durable managed pairing using the canonical auth database.
     #[must_use]
-    pub fn with_managed_pairing(mut self, db: ferrofin_db::Database) -> Self {
+    pub fn with_managed_pairing(
+        mut self,
+        db: ferrofin_db::Database,
+        users: Arc<dyn ferrofin_traits::library::UserManager>,
+    ) -> Self {
         self.managed = Some(crate::managed_pairing::DurablePairing::new(
             db,
             self.session_manager.clone(),
+            users,
         ));
         self
     }
@@ -198,8 +204,7 @@ impl FerrofinQuickConnect {
     }
 
     /// A pseudo-random `CODE_LENGTH`-digit numeric code, derived from a v4 UUID's
-    /// entropy (the C# version fills random bytes; a fresh UUID is an equally
-    /// good CSPRNG source here and avoids adding a `rand` dependency).
+    /// 122 random bits (the C# version scales 4 random bytes into the same range).
     fn generate_code() -> String {
         let n = u128::from_be_bytes(*Uuid::new_v4().as_bytes());
         let min = 10u128.pow(CODE_LENGTH - 1);
@@ -207,15 +212,15 @@ impl FerrofinQuickConnect {
         value.to_string()
     }
 
-    /// A hex-encoded `SECRET_BYTES`-byte opaque secret.
+    /// `SECRET_BYTES` CSPRNG bytes as uppercase hex (C# `GenerateSecureRandom`:
+    /// `RandomNumberGenerator.Fill`, then `Convert.ToHexString`).
     fn generate_secret() -> String {
         use std::fmt::Write as _;
+        let mut bytes = [0u8; SECRET_BYTES];
+        rand::fill(&mut bytes[..]);
         let mut out = String::with_capacity(SECRET_BYTES * 2);
-        // Two UUIDs supply 32 bytes of entropy.
-        for uuid in [Uuid::new_v4(), Uuid::new_v4()] {
-            for byte in uuid.as_bytes() {
-                let _ = write!(out, "{byte:02X}");
-            }
+        for byte in bytes {
+            let _ = write!(out, "{byte:02X}");
         }
         out
     }
@@ -422,7 +427,10 @@ mod tests {
     async fn managed_proof_identity_refusal_and_durable_cleanup() {
         use ferrofin_traits::managed_pairing::PairingProof;
         let db = crate::test_support::test_db().await;
-        let mgr = manager(true).with_managed_pairing(db.clone());
+        let mgr = manager(true).with_managed_pairing(
+            db.clone(),
+            Arc::new(crate::user_manager::FerrofinUserManager::new(db.clone())),
+        );
         let managed = mgr.managed_pairing().unwrap();
         let challenge = managed.initiate(&auth_info()).await.unwrap();
         assert!(
@@ -459,7 +467,10 @@ mod tests {
             managed.status(&challenge.proof).await.unwrap().state,
             "cancelled"
         );
-        let restarted = manager(true).with_managed_pairing(db);
+        let restarted = manager(true).with_managed_pairing(
+            db.clone(),
+            Arc::new(crate::user_manager::FerrofinUserManager::new(db)),
+        );
         let managed = restarted.managed_pairing().unwrap();
         assert_eq!(
             managed.cancel(&challenge.proof).await.unwrap().state,
@@ -498,7 +509,9 @@ mod tests {
 
     use ferrofin_model::quick_connect::QuickConnectResult;
 
-    use super::{DEFAULT_PENDING_PER_IP, FerrofinQuickConnect, PendingRequest, draw_free_code};
+    use super::{
+        DEFAULT_PENDING_PER_IP, FerrofinQuickConnect, PendingRequest, SECRET_BYTES, draw_free_code,
+    };
 
     struct FixedConfig {
         enabled: bool,
@@ -560,6 +573,7 @@ mod tests {
                 release.notified().await;
             }
             Ok(AuthenticationResultData {
+                user: ferrofin_model::dto::UserDto::default(),
                 session: SessionInfoDto {
                     user_id: request.user_id.unwrap_or_default(),
                     device_id: request.device_id.clone(),
@@ -583,13 +597,6 @@ mod tests {
             _remote_endpoint: &str,
             _user: Option<&ferrofin_db::entities::users::UserEntity>,
         ) -> Result<SessionInfoDto, ServiceError> {
-            unimplemented!()
-        }
-        async fn update_device_name(
-            &self,
-            _session_id: &str,
-            _reported_device_name: &str,
-        ) -> Result<(), ServiceError> {
             unimplemented!()
         }
         async fn on_playback_start(&self, _info: &PlaybackStartInfo) -> Result<(), ServiceError> {
@@ -650,14 +657,6 @@ mod tests {
         async fn send_message_to_user_sessions(
             &self,
             _user_ids: &[Uuid],
-            _message_type: SessionMessageType,
-            _data: &str,
-        ) -> Result<(), ServiceError> {
-            unimplemented!()
-        }
-        async fn send_message_to_user_device_sessions(
-            &self,
-            _device_id: &str,
             _message_type: SessionMessageType,
             _data: &str,
         ) -> Result<(), ServiceError> {
@@ -1003,6 +1002,30 @@ mod tests {
             mgr.check_request_status(secret).await.expect("exact").code,
             request.code
         );
+    }
+
+    /// A secret is 64 uppercase hex characters (upstream's `Convert.ToHexString`),
+    /// with none of a v4 UUID's fixed digits: the version at 12 and 44, the
+    /// variant at 16 and 48.
+    #[test]
+    fn secrets_are_uppercase_hex_with_no_fixed_uuid_digits() {
+        let secrets: Vec<String> = Vec::from_fn(256, |_| FerrofinQuickConnect::generate_secret());
+        for secret in &secrets {
+            assert_eq!(secret.len(), SECRET_BYTES * 2);
+            assert!(
+                secret
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')),
+                "not uppercase hex"
+            );
+        }
+        let fixed = |i: usize, digits: &str| secrets.iter().all(|s| digits.contains(&s[i..=i]));
+        for i in [12, 44] {
+            assert!(!fixed(i, "4"), "char {i} is always the UUID version");
+        }
+        for i in [16, 48] {
+            assert!(!fixed(i, "89AB"), "char {i} is always a UUID variant");
+        }
     }
 
     fn auth_from(ip: &str) -> AuthorizationInfo {

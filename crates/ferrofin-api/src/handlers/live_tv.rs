@@ -1,7 +1,7 @@
 //! `LiveTvController` — Ferrofin's M3U-tuner + XMLTV-guide Live TV.
 //!
 //! The read/query surface (info, channels, programs, recommended) is served from
-//! the real [`LiveTvManager`] when the composition root has wired it; until then
+//! the real `LiveTvManager` when the composition root has wired it; until then
 //! (or when nothing is configured) it returns the honest empty/disabled state so
 //! the web UI still works. The configuration surface — add/delete a tuner host or
 //! listing provider — and the single-resource `{id}` lookups are backed by the
@@ -9,22 +9,22 @@
 //! populate immediately.
 //!
 //! The DVR surface (recordings, timers, series timers) is backed by the manager
-//! too: timers and series timers persist and list/get/update/cancel, and
-//! recordings list/get/delete. The recording *capture* engine (a scheduler that
-//! records a channel to disk when a timer fires) is a further increment.
+//! too: timers and series timers persist and list/get/update/cancel. When a
+//! timer fires, the DVR (`ferrofin-livetv`) records the channel to a file under
+//! the recording folders, each a library; a recording is the library item of
+//! its file, which the recordings routes list, read and delete.
 //!
 //! The three program queries (`GET`/`POST /LiveTv/Programs` and
 //! `/LiveTv/Programs/Recommended`) bind the contract's whole filter set — channel
 //! ids, the start/end date window, the airing/kind flags, genres, paging and
 //! sort — and carry it into the `InternalItemsQuery` the manager seam takes; see
-//! [`query_programs`]. Three divergences are deliberate and documented at their
+//! `query_programs`. Three divergences are deliberate and documented at their
 //! handlers: `GET /LiveTv/Channels` cannot page (its seam method takes no
 //! query), `Programs/Recommended` does not apply upstream's per-user
 //! recommendation *score* re-ordering (it needs channel user-data the seam does
 //! not expose), and `librarySeriesId` reads the series as the request's user,
 //! else the signed-in caller.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -37,27 +37,30 @@ use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_model::data::{BaseItemKind, MediaType};
 use ferrofin_model::dto::{BaseItemDto, NameIdPair, SortOrder};
 use ferrofin_model::entities::ImageType;
-use ferrofin_model::entities_media::{VirtualFolderInfo, libraries_holding};
 use ferrofin_model::live_tv::{
     ChannelMappingOptionsDto, GuideInfo, ItemSortBy, ListingsProviderInfo, LiveTvInfo,
-    SeriesTimerInfoDto, TimerInfoDto, TunerChannelMapping, TunerHostInfo,
+    SeriesTimerInfoDto, TimerInfoDto, TunerHostInfo,
 };
 use ferrofin_model::querying::{ItemFields, QueryResult};
-use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
+use ferrofin_traits::options::{DeleteOptions, DtoOptions, InternalItemsQuery};
 
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::stubs::{LiveTvChannelQuery, RecordingVisibility};
+use ferrofin_traits::stubs::LiveTvChannelQuery;
 
 use crate::auth::{RequireAdmin, RequireLiveTvAccess, RequireLiveTvManagement};
 use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::extract::{
+    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    blank_complaint, route_container_complaint, validation_failure,
+};
 use crate::handlers::items::{require_visible_item, resolve_user_opt};
 use crate::handlers::query_parse::{
-    de_comma_delimited, de_comma_delimited_guids, de_pipe_delimited, parse_csv_enums_lenient,
-    parse_csv_uuids, parse_pipe_strings,
+    get_order_by, parse_csv_enums_lenient, parse_csv_uuids, parse_order_by, parse_pipe_strings,
 };
+use crate::handlers::streaming::stream_route_container;
 use crate::state::AppState;
 
 /// `GET /LiveTv/Info` — top-level Live TV status.
@@ -346,10 +349,7 @@ impl ProgramsQuery {
             is_sports: self.is_sports,
             start_index: self.start_index,
             limit: self.limit,
-            order_by: pair_order_by(
-                parse_csv_enums_lenient(self.sort_by.as_deref()),
-                &parse_csv_enums_lenient(self.sort_order.as_deref()),
-            ),
+            order_by: parse_order_by(self.sort_by.as_deref(), self.sort_order.as_deref()),
             genres: parse_pipe_strings(self.genres.as_deref()),
             genre_ids: parse_csv_uuids(self.genre_ids.as_deref())?,
             series_timer_id: self.series_timer_id,
@@ -388,14 +388,14 @@ fn guide_search_term(value: Option<&str>) -> Result<Option<String>, ApiError> {
 /// `Genres`), so each also accepts the delimited-**string** spelling —
 /// `{"SortBy":"StartDate"}` as well as `{"SortBy":["StartDate"]}` — with
 /// unconvertible entries dropped rather than rejected. See
-/// [`de_comma_delimited`].
+/// [`ferrofin_model::json::delimited`].
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 #[allow(clippy::struct_excessive_bools)] // one field per contract property
 #[cfg_attr(test, derive(serde::Serialize))]
 struct GetProgramsDto {
     /// The channels to return guide information for.
-    #[serde(deserialize_with = "de_comma_delimited_guids")]
+    #[serde(deserialize_with = "ferrofin_model::json::guid::comma_delimited::option::deserialize")]
     channel_ids: Option<Vec<Uuid>>,
     /// The target user. Unlike the query-string form this does *not* fall back
     /// to the authenticated caller (upstream reads the body id only).
@@ -441,17 +441,17 @@ struct GetProgramsDto {
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     limit: Option<i32>,
     /// The sort columns.
-    #[serde(deserialize_with = "de_comma_delimited")]
+    #[serde(deserialize_with = "ferrofin_model::json::delimited::comma_option")]
     sort_by: Option<Vec<ItemSortBy>>,
     /// The sort orders, paired positionally with `SortBy`.
-    #[serde(deserialize_with = "de_comma_delimited")]
+    #[serde(deserialize_with = "ferrofin_model::json::delimited::comma_option")]
     sort_order: Option<Vec<SortOrder>>,
     /// The genre names to return guide information for. Upstream decorates
     /// this one — and only this one — with the *pipe* converter factory.
-    #[serde(deserialize_with = "de_pipe_delimited")]
+    #[serde(deserialize_with = "ferrofin_model::json::delimited::pipe_option")]
     genres: Option<Vec<String>>,
     /// The genre ids to return guide information for.
-    #[serde(deserialize_with = "de_comma_delimited_guids")]
+    #[serde(deserialize_with = "ferrofin_model::json::guid::comma_delimited::option::deserialize")]
     genre_ids: Option<Vec<Uuid>>,
     /// Whether image information is included.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -460,7 +460,7 @@ struct GetProgramsDto {
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     image_type_limit: Option<i32>,
     /// The image types to include.
-    #[serde(deserialize_with = "de_comma_delimited")]
+    #[serde(deserialize_with = "ferrofin_model::json::delimited::comma_option")]
     enable_image_types: Option<Vec<ImageType>>,
     /// Whether user data is included.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -471,10 +471,17 @@ struct GetProgramsDto {
     #[serde(with = "ferrofin_model::json::guid::option")]
     library_series_id: Option<Uuid>,
     /// Additional DTO fields.
-    #[serde(deserialize_with = "de_comma_delimited")]
+    #[serde(deserialize_with = "ferrofin_model::json::delimited::comma_option")]
     fields: Option<Vec<ItemFields>>,
-    /// Whether the total record count is computed (schema default `true`).
-    #[serde(deserialize_with = "ferrofin_model::json::value::nullable")]
+    /// Whether the total record count is computed. C#'s non-nullable
+    /// `bool EnableTotalRecordCount = true`: absent is `true`, and `null` fails
+    /// the bind (`400`).
+    // The test-only `Serialize` feeds `contract_numbers::check_model`, which
+    // binds the serialized default again: a `null` there would now fail.
+    #[serde(
+        deserialize_with = "ferrofin_model::json::value::non_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     enable_total_record_count: Option<bool>,
 }
 
@@ -498,7 +505,7 @@ impl GetProgramsDto {
             is_sports: self.is_sports,
             start_index: self.start_index,
             limit: self.limit,
-            order_by: pair_order_by(
+            order_by: get_order_by(
                 self.sort_by.unwrap_or_default(),
                 &self.sort_order.unwrap_or_default(),
             ),
@@ -647,26 +654,6 @@ struct ProgramFilters {
     enable_total_record_count: bool,
 }
 
-/// Pairs sort columns with sort orders.
-///
-/// Mirrors `RequestHelpers.GetOrderBy`: each column takes the order at its own
-/// index, and columns beyond the supplied orders are padded with the **first**
-/// requested order (ascending when none was supplied).
-fn pair_order_by(columns: Vec<ItemSortBy>, orders: &[SortOrder]) -> Vec<(ItemSortBy, SortOrder)> {
-    columns
-        .into_iter()
-        .enumerate()
-        .map(|(i, column)| {
-            let order = orders
-                .get(i)
-                .or_else(|| orders.first())
-                .copied()
-                .unwrap_or(SortOrder::Ascending);
-            (column, order)
-        })
-        .collect()
-}
-
 /// Builds the [`DtoOptions`] for a program query.
 ///
 /// Mirrors C# `new DtoOptions { Fields = fields }.AddAdditionalDtoOptions(...)`:
@@ -757,6 +744,14 @@ async fn get_recommended_programs(
     ))
 }
 
+/// `{programId}`, the `[FromRoute, Required] string` of `GetProgram`: a blank
+/// one is the binder's `400`, before the GUID parse below.
+struct ProgramId;
+
+impl RouteParameter for ProgramId {
+    const NAME: &'static str = "programId";
+}
+
 /// `GET /LiveTv/Programs/{programId}` — a single programme.
 ///
 /// Port of `LiveTvController.GetProgram`: `new DtoOptions()` means every field,
@@ -765,6 +760,7 @@ async fn get_recommended_programs(
 async fn get_program(
     State(state): State<AppState>,
     RequireLiveTvAccess(auth): RequireLiveTvAccess,
+    _: RequiredRouteString<ProgramId>,
     Path(DotnetGuid(program_id)): Path<DotnetGuid>,
     Query(query): Query<UserIdQuery>,
 ) -> Result<Json<BaseItemDto>, ApiError> {
@@ -884,7 +880,7 @@ async fn add_tuner_host(
 ) -> Result<Json<TunerHostInfo>, ApiError> {
     let m = live_tv(&state)?;
     let saved = m.save_tuner_host(info).await?;
-    queue_guide_refresh(m);
+    queue_guide_refresh(&state).await;
     Ok(Json(saved))
 }
 
@@ -903,7 +899,7 @@ async fn delete_tuner_host(
 ) -> Result<axum::http::StatusCode, ApiError> {
     let m = live_tv(&state)?;
     m.delete_tuner_host(&q.id).await?;
-    queue_guide_refresh(m);
+    queue_guide_refresh(&state).await;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -943,7 +939,7 @@ async fn add_listing_provider(
     let saved = m
         .save_listing_provider(info, query.validate_login, query.validate_listings)
         .await?;
-    queue_guide_refresh(m);
+    queue_guide_refresh(&state).await;
     Ok(Json(saved))
 }
 
@@ -961,8 +957,15 @@ async fn delete_listing_provider(
     // `RefreshGuideScheduledTask`, whose `CleanDatabase` pass is what actually
     // drains the listings the removed provider supplied — queued, so the DELETE
     // answers 204 before the guide has drained, on both servers.
-    queue_guide_refresh(m);
+    queue_guide_refresh(&state).await;
     Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// `{tunerId}`, the `[FromRoute, Required] string` of `ResetTuner`.
+struct TunerId;
+
+impl RouteParameter for TunerId {
+    const NAME: &'static str = "tunerId";
 }
 
 /// `POST /LiveTv/Tuners/{tunerId}/Reset` — reset a tuner.
@@ -972,37 +975,37 @@ async fn delete_listing_provider(
 async fn reset_tuner(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path(tuner_id): Path<String>,
+    RequiredRouteString(tuner_id, _): RequiredRouteString<TunerId>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     live_tv(&state)?.reset_tuner(&tuner_id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// Queues a guide refresh and returns immediately.
+/// The key of the "Refresh Guide" task (`RefreshGuideScheduledTask.Key`).
+const REFRESH_GUIDE_TASK_KEY: &str = "RefreshGuide";
+
+/// Queues the "Refresh Guide" task and returns.
 ///
 /// Port of `_taskManager.CancelIfRunningAndQueue<RefreshGuideScheduledTask>()`,
-/// which every Live TV configuration write ends with: upstream the rebuild is
-/// the scheduled task's work, never the request's, so `POST /LiveTv/TunerHosts`
-/// and friends answer as soon as the configuration is saved. Awaiting the
-/// rebuild inline instead would hold an admin request open across a third-party
-/// M3U/XMLTV fetch, and (behind the manager's guide lock) hold every other Live
-/// TV configuration write behind it.
+/// which every Live TV configuration write ends with: a running refresh is
+/// asked to stop, and one new run starts when it has ended (at once, when the
+/// task is idle). So the run that ends last started after the last write, and
+/// reads the configuration that write stored. The rebuild is the task's work,
+/// never the request's: the dashboard shows it Running with its progress and
+/// can stop it, and the request does not wait on a tuner or a guide source.
 ///
-/// Upstream CANCELS an in-flight refresh and starts over. Here the new pass
-/// supersedes the older one: the older pass stops asking Schedules Direct for
-/// stations and does not write, and the write halves are serialized by the
-/// manager's guide lock. The end state is the same — the last pass rewrites the
-/// guide from the current configuration — and the fetch half runs outside that
-/// lock, so a wedged source cannot stall the queue indefinitely. A superseded
-/// pass that is mid-fetch on a slow tuner or XMLTV source still finishes that
-/// fetch before it notices.
-fn queue_guide_refresh(manager: &std::sync::Arc<dyn ferrofin_traits::stubs::LiveTvManager>) {
-    let manager = std::sync::Arc::clone(manager);
-    tokio::spawn(async move {
-        if let Err(error) = manager.refresh_guide().await {
-            tracing::warn!(%error, "live tv: queued guide refresh failed");
-        }
-    });
+/// Upstream's call cannot fail. A registry that refuses here (it is shutting
+/// down, or a run-now request took the task in the same instant) is logged,
+/// and the write, which is stored, still answers.
+async fn queue_guide_refresh(state: &AppState) {
+    let task_id = ferrofin_traits::tasks::task_id_for_key(REFRESH_GUIDE_TASK_KEY);
+    if let Err(error) = state.tasks.cancel_if_running_and_queue(&task_id).await {
+        tracing::warn!(
+            task = REFRESH_GUIDE_TASK_KEY,
+            %error,
+            "live tv: could not queue the guide refresh"
+        );
+    }
 }
 
 /// Returns the wired Live TV manager, or `501` when Live TV is not configured in
@@ -1037,7 +1040,9 @@ struct RecordingsQuery {
     start_index: Option<i32>,
     /// The maximum number of records to return.
     limit: Option<i32>,
-    /// Restrict to one recording status.
+    /// Restrict to one recording status: bound, so a value that is no status
+    /// is a `400`, and ignored, as upstream's `GetEmbyRecordingsAsync` does.
+    #[allow(dead_code)]
     #[serde(
         default,
         deserialize_with = "crate::handlers::query_parse::nullable_enum"
@@ -1075,16 +1080,20 @@ struct RecordingsQuery {
 
 /// `GET /LiveTv/Recordings` — DVR recordings.
 ///
-/// Port of `LiveTvController.GetRecordings`: the query selects, the DTO
-/// projection runs through the same service every other item uses, and each
-/// recording carries its timer link, status and (while it is being captured)
-/// how far through it is.
+/// Port of `LiveTvController.GetRecordings` → `LiveTvManager.GetRecordingsAsync`
+/// and `GetEmbyRecordingsAsync`: the library's non-virtual video files under
+/// the recording folders the user may see ([`recording_folder_items`]),
+/// queried as that user (`InternalItemsQuery(user)`), newest `DateCreated`
+/// first. `isMovie` and `isSeries` take or leave the Movie and Episode kinds,
+/// `isSports` and `isKids` (true only) ask for their genres, and
+/// `isInProgress=true` keeps the files a capture is still writing, every one
+/// of them on a page that counts them. The DTOs go through the list path's
+/// `RemoveFields` strip and `IsVisible`. Upstream binds `channelId`, `status`,
+/// `seriesTimerId`, `isNews` and `isLibraryItem` and ignores them, and so does
+/// this.
 ///
-/// With a user, only the recordings `GET /LiveTv/Recordings/{recordingId}`
-/// lets that user open are listed, and paging and `TotalRecordCount` run over
-/// those: upstream lists library items with `InternalItemsQuery(user)` under
-/// the recording folders the user may see. With no user (an API key naming
-/// none), every recording is listed, as the by-id route passes it.
+/// With no user (an API key naming none), the files under every recording
+/// folder are listed: see the row's divergence.
 async fn get_recordings(
     State(state): State<AppState>,
     RequireLiveTvAccess(auth): RequireLiveTvAccess,
@@ -1094,101 +1103,88 @@ async fn get_recordings(
         return Ok(Json(QueryResult::default()));
     };
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
-    let options = program_dto_options(
+    let mut options = program_dto_options(
         parse_csv_enums_lenient(query.fields.as_deref()),
         query.enable_images,
         query.image_type_limit,
         parse_csv_enums_lenient(query.enable_image_types.as_deref()),
         query.enable_user_data,
     );
-    let recording_query = ferrofin_model::live_tv::RecordingQuery {
-        channel_id: query.channel_id,
-        user_id: user
-            .as_ref()
-            .and_then(|u| Uuid::parse_str(&u.id).ok())
-            .unwrap_or_else(Uuid::nil),
-        start_index: query.start_index,
-        limit: query.limit,
-        status: query.status,
-        is_in_progress: query.is_in_progress,
-        series_timer_id: query.series_timer_id,
-        is_movie: query.is_movie,
-        is_series: query.is_series,
-        is_kids: query.is_kids,
-        is_sports: query.is_sports,
-        is_news: query.is_news,
-        is_library_item: query.is_library_item,
-        ..ferrofin_model::live_tv::RecordingQuery::default()
-    };
-    let visibility = match user.as_deref() {
-        Some(user) => Some(ListedRecordingVisibility {
-            state: &state,
-            user,
-            folders: state.virtual_folders.library_folders().await?,
-            answers: std::sync::Mutex::default(),
-        }),
-        None => None,
-    };
-    Ok(Json(
-        manager
-            .get_recordings_matching(
-                &recording_query,
-                user.as_deref(),
-                &options,
-                visibility
-                    .as_ref()
-                    .map(|visibility| visibility as &dyn RecordingVisibility),
-            )
-            .await?,
-    ))
-}
-
-/// [`recording_visible`] over a listing, with the virtual folders read once
-/// and each answer kept per channel and set of libraries holding the file.
-///
-/// Nothing else of a DVR entity reaches the rule: it has no parent, owner,
-/// rating or tags, it is always a `Video`, its channel is taken out before
-/// the standalone check, and its id (a new v4 uuid) names no `BaseItems` row.
-struct ListedRecordingVisibility<'a> {
-    state: &'a AppState,
-    user: &'a UserEntity,
-    folders: Arc<[VirtualFolderInfo]>,
-    answers: std::sync::Mutex<HashMap<RecordingVisibilityKey, bool>>,
-}
-
-/// What a DVR entity's visibility depends on besides the user: the channel it
-/// was captured from and the libraries holding its file.
-type RecordingVisibilityKey = (Option<Uuid>, Vec<Uuid>);
-
-#[async_trait::async_trait]
-impl RecordingVisibility for ListedRecordingVisibility<'_> {
-    async fn is_visible(&self, recording: &BaseItemEntity) -> Result<bool, ServiceError> {
-        let channel = recording
-            .channel_id
-            .as_deref()
-            .and_then(|id| Uuid::parse_str(id).ok());
-        let holders = recording
-            .path
-            .as_deref()
-            .map(|path| holding_libraries(&self.folders, path))
-            .unwrap_or_default();
-        let key = (channel, holders);
-        if let Some(&known) = self
-            .answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-        {
-            return Ok(known);
-        }
-        let visible =
-            recording_visible_given(self.state, recording.clone(), &key.1, self.user).await?;
-        self.answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, visible);
-        Ok(visible)
+    // `LiveTvManager.RemoveFields`, as the channel and programme lists strip.
+    options.fields.retain(|field| {
+        !matches!(
+            field,
+            ItemFields::CanDelete
+                | ItemFields::CanDownload
+                | ItemFields::DisplayPreferencesId
+                | ItemFields::Etag
+        )
+    });
+    let empty = || Json(QueryResult::new(query.start_index, Some(0), Vec::new()));
+    let folders: Vec<Uuid> = recording_folder_items(&state, manager.as_ref(), user.as_deref())
+        .await?
+        .iter()
+        .filter_map(|folder| Uuid::parse_str(&folder.id).ok())
+        .collect();
+    if folders.is_empty() {
+        return Ok(empty());
     }
+    let kind = |wanted: Option<bool>, kind: BaseItemKind| match wanted {
+        Some(true) => (Some(kind), None),
+        Some(false) => (None, Some(kind)),
+        None => (None, None),
+    };
+    let (movie_in, movie_out) = kind(query.is_movie, BaseItemKind::Movie);
+    let (episode_in, episode_out) = kind(query.is_series, BaseItemKind::Episode);
+    let mut genres = Vec::new();
+    if query.is_sports == Some(true) {
+        genres.push("Sports".to_owned());
+    }
+    if query.is_kids == Some(true) {
+        genres.extend(["Kids", "Children", "Family"].map(str::to_owned));
+    }
+    let in_progress = query.is_in_progress == Some(true);
+    if in_progress && !options.fields.contains(&ItemFields::Tags) {
+        options.fields.push(ItemFields::Tags);
+    }
+    let mut internal = InternalItemsQuery {
+        media_types: vec![MediaType::Video],
+        recursive: true,
+        ancestor_ids: folders,
+        is_folder: Some(false),
+        is_virtual_item: Some(false),
+        // `isInProgress=true` reads every file, to keep the ones in progress.
+        limit: if in_progress { None } else { query.limit },
+        start_index: query.start_index,
+        order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
+        enable_total_record_count: query.enable_total_record_count.unwrap_or(true),
+        include_item_types: [movie_in, episode_in].into_iter().flatten().collect(),
+        exclude_item_types: [movie_out, episode_out].into_iter().flatten().collect(),
+        genres,
+        dto_options: Arc::new(options.clone()),
+        ..InternalItemsQuery::default()
+    };
+    if let Some(user) = &user {
+        internal.set_user(Arc::clone(user));
+    }
+    let mut result = state.library.query_items(&internal).await?;
+    if in_progress {
+        // `!Video.IsCompleteMedia`: the files a capture is writing.
+        let active = manager.active_recording_paths().await?;
+        result
+            .items
+            .retain(|item| item.path.as_ref().is_some_and(|path| active.contains(path)));
+        result.total_record_count = i32::try_from(result.items.len()).unwrap_or(i32::MAX);
+    }
+    let dtos = state
+        .dto
+        .get_base_item_dtos(&result.items, &options, user.as_deref(), None, false)
+        .await?;
+    Ok(Json(QueryResult::new(
+        query.start_index,
+        Some(result.total_record_count),
+        dtos,
+    )))
 }
 
 /// The lone `userId` query parameter shared by the recording routes that take
@@ -1206,6 +1202,10 @@ struct LiveTvUserQuery {
 
 /// `GET /LiveTv/Recordings/{recordingId}` — a single recording (`404` if absent).
 ///
+/// Port of `LiveTvController.GetRecording`: a recording is its library item,
+/// so this answers any item the user may open (`GetItemById(id, user)`; the
+/// nil id is the user root folder), with every field (`new DtoOptions()`).
+///
 /// `userId` only attaches user data upstream, but it still runs through
 /// `RequestHelpers.GetUserId` (v10.11.8 `LiveTvController.cs:435`) BEFORE the
 /// lookup, so naming another user as a non-administrator is a `403` there and
@@ -1217,153 +1217,81 @@ async fn get_recording(
     Query(query): Query<LiveTvUserQuery>,
 ) -> Result<Json<BaseItemDto>, ApiError> {
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
-    require_visible_recording(&state, recording_id, user.as_deref()).await?;
-    live_tv(&state)?
-        .get_recording(recording_id)
-        .await?
-        .map(Json)
-        .ok_or_else(|| ApiError::NotFound("recording".into()))
-}
-
-/// DVR recordings have an entity even before the scanner inserts BaseItems.
-/// Prefer a scanned row so its inherited metadata and library membership apply.
-async fn require_visible_recording(
-    state: &AppState,
-    id: Uuid,
-    user: Option<&UserEntity>,
-) -> Result<(), ApiError> {
-    let manager = live_tv(state)?;
-    let item = match state.library.get_item_by_id(id).await? {
-        Some(item) => item,
-        None => manager
-            .get_recording_item(id)
+    let item = if recording_id.is_nil() {
+        state.library.get_user_root_folder().await?
+    } else {
+        state
+            .library
+            .get_item_by_id_for_user(recording_id, user.as_deref())
             .await?
-            .ok_or_else(|| ApiError::NotFound("recording".into()))?,
-    };
-    if let Some(user) = user
-        && !recording_visible(state, item, user).await?
-    {
-        return Err(ApiError::NotFound("recording".into()));
     }
-    Ok(())
-}
-
-/// Whether `user` may see a recording: `IsVisibleStandalone` over its entity,
-/// the libraries holding its file, then the channel it was captured from.
-///
-/// The check cannot see the last two by itself. An entity with no row has no
-/// parent to reach a library through, so its file's folder is matched here. And
-/// a recording's `ChannelId` names a tuner channel, as on a programme, where the
-/// check reads a plugin channel's: that answer would end it, and a channel gone
-/// from the lineup, which leaves no row while its recordings stay, would read as
-/// a corrupt reference.
-pub(crate) async fn recording_visible(
-    state: &AppState,
-    recording: BaseItemEntity,
-    user: &UserEntity,
-) -> Result<bool, ApiError> {
-    let holders = match recording.path.as_deref() {
-        Some(path) => holding_libraries(&state.virtual_folders.library_folders().await?, path),
-        None => Vec::new(),
-    };
-    Ok(recording_visible_given(state, recording, &holders, user).await?)
-}
-
-/// [`recording_visible`], with `holders` the libraries holding the
-/// recording's file.
-async fn recording_visible_given(
-    state: &AppState,
-    mut recording: BaseItemEntity,
-    holders: &[Uuid],
-    user: &UserEntity,
-) -> Result<bool, ServiceError> {
-    let channel = recording
-        .channel_id
-        .take()
-        .and_then(|id| Uuid::parse_str(&id).ok());
-    if !state
-        .library
-        .is_item_visible_standalone(&recording, user)
-        .await?
-    {
-        return Ok(false);
-    }
-    if !libraries_allow(state, holders, user).await? {
-        return Ok(false);
-    }
-    let Some(channel) = channel else {
-        return Ok(true);
-    };
-    match state.library.get_item_by_id(channel).await? {
-        Some(channel) => state.library.is_item_visible(&channel, user).await,
-        None => Ok(true),
-    }
-}
-
-/// The libraries among `folders` whose locations hold the file at `path`,
-/// sorted and once each. A location holds a path as upstream's
-/// `GetCollectionFolders` compares them (`OrdinalIgnoreCase`), the rule every
-/// other library lookup here shares.
-fn holding_libraries(folders: &[VirtualFolderInfo], path: &str) -> Vec<Uuid> {
-    let mut holders: Vec<Uuid> = libraries_holding(folders, path)
-        .into_iter()
-        .filter_map(|folder| Uuid::parse_str(folder.item_id.as_deref()?).ok())
-        .collect();
-    holders.sort_unstable();
-    holders.dedup();
-    holders
-}
-
-/// Whether the libraries `holders` holding a file leave it to `user`: none
-/// does, or the user may open one that does. A recording folder is a library
-/// of its own, which a restricted user may not have been granted.
-async fn libraries_allow(
-    state: &AppState,
-    holders: &[Uuid],
-    user: &UserEntity,
-) -> Result<bool, ServiceError> {
-    if holders.is_empty() {
-        return Ok(true);
-    }
-    for &holder in holders {
-        if let Some(library) = state.library.get_item_by_id(holder).await?
-            && state.library.is_item_visible(&library, user).await?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    .ok_or_else(|| ApiError::NotFound("recording".into()))?;
+    Ok(Json(
+        state
+            .dto
+            .get_base_item_dto(
+                &item,
+                &DtoOptions::with_all_fields(true),
+                user.as_deref(),
+                None,
+            )
+            .await?,
+    ))
 }
 
 /// `DELETE /LiveTv/Recordings/{recordingId}` — delete a recording + its file.
+///
+/// Port of `LiveTvController.DeleteRecording`: the item the caller may open
+/// (`GetItemById(id, user)`, else `404`; the nil id is its `ArgumentException`,
+/// a `400`) is deleted from the library (`DeleteFileLocation = false`). A
+/// recording's file goes first, after a capture still writing it is stopped:
+/// see the row's divergence.
 async fn delete_recording(
     State(state): State<AppState>,
     RequireLiveTvManagement(auth): RequireLiveTvManagement,
     Path(DotnetGuid(recording_id)): Path<DotnetGuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    require_visible_recording(&state, recording_id, auth.user.as_deref()).await?;
-    live_tv(&state)?.delete_recording(recording_id).await?;
+    if recording_id.is_nil() {
+        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+    }
+    let item = state
+        .library
+        .get_item_by_id_for_user(recording_id, auth.user.as_deref())
+        .await?
+        .ok_or_else(|| ApiError::NotFound("recording".into()))?;
+    let path = item
+        .path
+        .as_deref()
+        .filter(|path| !path.is_empty() && !item.is_folder);
+    let live_tv = live_tv(&state)?;
+    if let Some(path) = path {
+        live_tv.delete_recording_file(path).await?;
+    }
+    state
+        .library
+        .delete_item(recording_id, &DeleteOptions::default())
+        .await?;
+    // The delete has happened, so a failure here does not undo that answer.
+    if let Some(path) = path
+        && let Err(error) = live_tv.forget_recordings(path).await
+    {
+        tracing::warn!(item_id = %recording_id, %error, "could not forget a deleted recording's file");
+    }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// `GET /LiveTv/Recordings/Folders` — the libraries recordings go to.
-///
-/// Port of `LiveTvController.GetRecordingFolders` and
-/// `LiveTvManager.GetRecordingFoldersAsync`: each recording folder's location
-/// (`FindByPath`), kept when the user may see a library holding it, at or
-/// above that location (`IsVisibleStandalone`), becomes every such library
-/// (`GetCollectionFolders`), once each, by `SortName`.
-async fn get_recording_folders(
-    State(state): State<AppState>,
-    RequireLiveTvAccess(auth): RequireLiveTvAccess,
-    Query(query): Query<LiveTvUserQuery>,
-) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    let user = resolve_user_opt(&state, &auth, query.user_id).await?;
-    let (Some(m), Some(user)) = (state.live_tv.as_ref(), user) else {
-        return Ok(Json(QueryResult::default()));
-    };
+/// `LiveTvManager.GetRecordingFoldersAsync(user)`: each recording folder's
+/// location (`FindByPath`), kept when the user may see a library holding it,
+/// at or above that location (`IsVisibleStandalone`), becomes every such
+/// library (`GetCollectionFolders`), once each, by `SortName`. With no user,
+/// every library holding a location.
+async fn recording_folder_items(
+    state: &AppState,
+    manager: &dyn ferrofin_traits::stubs::LiveTvManager,
+    user: Option<&UserEntity>,
+) -> Result<Vec<BaseItemEntity>, ApiError> {
     let mut locations: Vec<String> = Vec::new();
-    for location in m
+    for location in manager
         .get_recording_folders()
         .await?
         .into_iter()
@@ -1391,13 +1319,11 @@ async fn get_recording_folders(
                 holders.push(item);
             }
         }
-        let mut visible = false;
-        for item in &holders {
-            visible = visible
-                || state
-                    .library
-                    .is_item_visible_standalone(item, &user)
-                    .await?;
+        let mut visible = user.is_none() && !holders.is_empty();
+        if let Some(user) = user {
+            for item in &holders {
+                visible = visible || state.library.is_item_visible_standalone(item, user).await?;
+            }
         }
         if visible {
             folders.extend(holders);
@@ -1406,6 +1332,26 @@ async fn get_recording_folders(
     let mut seen = std::collections::HashSet::new();
     folders.retain(|folder| seen.insert(folder.id.clone()));
     folders.sort_by(|a, b| a.sort_name.cmp(&b.sort_name));
+    Ok(folders)
+}
+
+/// `GET /LiveTv/Recordings/Folders` — the libraries recordings go to.
+///
+/// Port of `LiveTvController.GetRecordingFolders` and
+/// `LiveTvManager.GetRecordingFoldersAsync`: each recording folder's location
+/// (`FindByPath`), kept when the user may see a library holding it, at or
+/// above that location (`IsVisibleStandalone`), becomes every such library
+/// (`GetCollectionFolders`), once each, by `SortName`.
+async fn get_recording_folders(
+    State(state): State<AppState>,
+    RequireLiveTvAccess(auth): RequireLiveTvAccess,
+    Query(query): Query<LiveTvUserQuery>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let user = resolve_user_opt(&state, &auth, query.user_id).await?;
+    let (Some(m), Some(user)) = (state.live_tv.as_ref(), user) else {
+        return Ok(Json(QueryResult::default()));
+    };
+    let folders = recording_folder_items(&state, m.as_ref(), Some(&user)).await?;
     let items = state
         .dto
         .get_base_item_dtos(&folders, &DtoOptions::default(), Some(&user), None, false)
@@ -1454,10 +1400,17 @@ async fn get_schedules_direct_countries(
         .into_response())
 }
 
+/// `{recordingId}`, the `[FromRoute, Required] string` of `GetLiveRecordingFile`.
+struct RecordingId;
+
+impl RouteParameter for RecordingId {
+    const NAME: &'static str = "recordingId";
+}
+
 /// `GET /LiveTv/LiveRecordings/{recordingId}/stream` — a recording in flight.
 ///
 /// Port of `LiveTvController.GetLiveRecordingFile`: the id is the FIRING
-/// TIMER's, not the recording row's (upstream's `ActiveRecordingInfo.Id` is
+/// TIMER's, not the recording item's (upstream's `ActiveRecordingInfo.Id` is
 /// `timer.Id`), and the growing file is served progressively so a client — or
 /// the server's own ffmpeg, transcoding it — can watch a programme while it is
 /// still being captured.
@@ -1470,7 +1423,7 @@ async fn get_schedules_direct_countries(
 /// recording readable without a token.
 async fn get_live_recording_stream(
     State(state): State<AppState>,
-    Path(recording_id): Path<String>,
+    RequiredRouteString(recording_id, _): RequiredRouteString<RecordingId>,
 ) -> Result<Response, ApiError> {
     let Some(live_tv) = state.live_tv.as_ref() else {
         return Err(ApiError::NotFound("recording".into()));
@@ -1616,18 +1569,6 @@ pub(crate) fn progressive_response(
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-/// The container extension of a `stream.{container}` route segment, validated
-/// the way upstream's `[RegularExpression(ContainerValidationRegexStr)]` does.
-fn route_container(segment: &str) -> Option<&str> {
-    let container = segment.rsplit_once('.').map_or(segment, |(_, ext)| ext);
-    // `^[a-zA-Z0-9\-\._,|]{0,40}$` — empty is allowed, as it is upstream.
-    let valid = container.len() <= 40
-        && container
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b',' | b'|'));
-    valid.then_some(container)
-}
-
 /// `GET /LiveTv/LiveStreamFiles/{streamId}/stream.{container}` — the buffered
 /// live-stream file.
 ///
@@ -1641,13 +1582,24 @@ fn route_container(segment: &str) -> Option<&str> {
 /// the server's own ffmpeg reads this URL without a token. It exposes only a
 /// live stream a caller already opened, and the unique id is an unguessable
 /// per-open GUID.
+///
+/// Its `[FromRoute, Required] string streamId` and its `container`
+/// ([`route_container_complaint`]) are bound first, and every failure is named
+/// in one `400`; a segment without the `stream.` literal is no match for the
+/// route, a `404`.
 async fn get_live_stream_file(
     State(state): State<AppState>,
-    Path((stream_id, container)): Path<(String, String)>,
+    Path((stream_id, segment)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let Some(container) = route_container(&container) else {
-        return Err(ApiError::NotFound("live stream file".into()));
-    };
+    let container = stream_route_container(&segment)
+        .ok_or_else(|| ApiError::NotFound("live stream file".into()))?;
+    if let Some(rejection) = validation_failure(
+        blank_complaint("streamId", &stream_id)
+            .into_iter()
+            .chain(route_container_complaint(container)),
+    ) {
+        return Ok(rejection);
+    }
     live_stream_buffer(&state, &stream_id, &format!("file.{container}")).await
 }
 
@@ -1676,20 +1628,54 @@ pub(crate) async fn live_stream_buffer(
 /// The `POST /LiveTv/ChannelMappings` request body.
 ///
 /// Port of `SetChannelMappingDto`: a tuner channel mapped to a listings-provider
-/// channel, for the given listings provider.
+/// channel, for the given listings provider. Each member is a `[Required]`
+/// string defaulting to `string.Empty`, so one left out or sent `null` binds as
+/// `""` and is refused by [`Self::validation`].
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 #[allow(clippy::struct_field_names)] // mirrors the vendored `SetChannelMappingDto`
 struct SetChannelMappingDto {
     /// The listings provider id the mapping belongs to.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "ferrofin_model::json::value::null_as_default"
+    )]
     provider_id: String,
     /// The tuner channel id being mapped.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "ferrofin_model::json::value::null_as_default"
+    )]
     tuner_channel_id: String,
     /// The provider channel id it maps to.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "ferrofin_model::json::value::null_as_default"
+    )]
     provider_channel_id: String,
+}
+
+impl SetChannelMappingDto {
+    /// ASP.NET's model validation of the three `[Required]` members, before the
+    /// action runs: one `400` naming each that is empty or blank
+    /// (`IsNullOrWhiteSpace`), so nothing is stored.
+    fn validation(&self) -> Option<ProblemDetails> {
+        ProblemDetails::members_validation(
+            [
+                ("ProviderId", &self.provider_id),
+                ("TunerChannelId", &self.tuner_channel_id),
+                ("ProviderChannelId", &self.provider_channel_id),
+            ]
+            .into_iter()
+            .filter(|(_, value)| value.trim().is_empty())
+            .map(|(member, _)| {
+                (
+                    member.to_owned(),
+                    format!("The {member} field is required."),
+                )
+            }),
+        )
+    }
 }
 
 /// `POST /LiveTv/ChannelMappings` — map a tuner channel to a provider channel.
@@ -1697,14 +1683,19 @@ struct SetChannelMappingDto {
 /// Port of `LiveTvController.SetChannelMapping` → `ListingsManager.SetChannelMapping`:
 /// stores the `tunerChannelId -> providerChannelId` pair on the listings
 /// provider, QUEUES the guide refresh that rebuilds the listings through it, and
-/// returns that tuner channel's
-/// recomputed [`TunerChannelMapping`]. `404` when the provider id or the tuner
-/// channel id names nothing.
+/// returns that tuner channel's recomputed
+/// [`TunerChannelMapping`](ferrofin_model::live_tv::TunerChannelMapping).
+/// `400` when an id is missing or blank, `404` when the provider id or the
+/// tuner channel id names nothing, or, after the pair is stored, when a local
+/// XMLTV guide file is not there and no copy is cached.
 async fn set_channel_mapping(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     JsonBody(dto): JsonBody<SetChannelMappingDto>,
-) -> Result<Json<TunerChannelMapping>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(problem) = dto.validation() {
+        return Ok(problem.into_response());
+    }
     let m = live_tv(&state)?;
     let mapping = m
         .set_channel_mapping(
@@ -1714,9 +1705,14 @@ async fn set_channel_mapping(
         )
         .await?;
     // The stored pair only MOVES listings once the guide is rebuilt through it,
-    // and upstream leaves that to the queued task (ListingsManager.cs:251-262).
-    queue_guide_refresh(m);
-    Ok(Json(mapping))
+    // and upstream leaves that to the queued task (ListingsManager.cs:272),
+    // queued before its `.First(...)` throws for a tuner channel not in the
+    // lineup (a 500 there, the 404 here).
+    queue_guide_refresh(&state).await;
+    let mapping = mapping.ok_or_else(|| {
+        ServiceError::not_found(format!("tuner channel {}", dto.tuner_channel_id))
+    })?;
+    Ok(Json(mapping).into_response())
 }
 
 /// `GET /LiveTv/Recordings/Series` — series recordings (deprecated; empty).
@@ -1766,17 +1762,49 @@ async fn get_timers(
     )))
 }
 
-/// `GET /LiveTv/Timers/{timerId}` — a single timer (`404` if absent).
+/// `{timerId}`, the `[FromRoute, Required] string` of the timer and series
+/// timer actions (`GetTimer`, `UpdateTimer`, `CancelTimer` and their
+/// `SeriesTimer` siblings).
+struct TimerId;
+
+impl RouteParameter for TimerId {
+    const NAME: &'static str = "timerId";
+}
+
+/// Port of `LiveTvManager.GetTimer`: the first timer `GetTimers` lists (so
+/// never a `Completed` one) whose id equals `timer_id` ignoring case.
+async fn find_timer(
+    manager: &dyn ferrofin_traits::stubs::LiveTvManager,
+    timer_id: &str,
+) -> Result<Option<TimerInfoDto>, ApiError> {
+    let query = ferrofin_model::live_tv::TimerQuery {
+        id: Some(timer_id.to_owned()),
+        ..ferrofin_model::live_tv::TimerQuery::default()
+    };
+    Ok(manager
+        .get_timers_matching(&query)
+        .await?
+        .into_iter()
+        .find(|timer| {
+            timer
+                .base
+                .id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(timer_id))
+        }))
+}
+
+/// `GET /LiveTv/Timers/{timerId}` — a single timer, or `200` with `null` for
+/// an id [`find_timer`] does not find: upstream returns `GetTimer`'s answer
+/// unchecked.
 async fn get_timer(
     State(state): State<AppState>,
     RequireLiveTvAccess(_auth): RequireLiveTvAccess,
-    Path(timer_id): Path<String>,
-) -> Result<Json<TimerInfoDto>, ApiError> {
-    live_tv(&state)?
-        .get_timer(&timer_id)
-        .await?
-        .map(Json)
-        .ok_or_else(|| ApiError::NotFound("timer".into()))
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
+) -> Result<Json<Option<TimerInfoDto>>, ApiError> {
+    Ok(Json(
+        find_timer(live_tv(&state)?.as_ref(), &timer_id).await?,
+    ))
 }
 
 /// `POST /LiveTv/Timers` — create a recording timer.
@@ -1798,10 +1826,11 @@ async fn create_timer(
 }
 
 /// Pushes a timer lifecycle message (`TimerCreated` / `TimerCancelled` /
-/// `SeriesTimerCreated` / `SeriesTimerCancelled`) to every signed-in session,
-/// carrying the C# `TimerEventInfo` shape (`Id` + optional `ProgramId`) — the
-/// push Jellyfin's `RecordingNotifier` sends so clients refresh their
-/// recording views. Best-effort: delivery must not fail the request.
+/// `SeriesTimerCreated` / `SeriesTimerCancelled`) to the sessions of the users
+/// holding `EnableLiveTvAccess`, carrying the C# `TimerEventInfo` shape (`Id` +
+/// optional `ProgramId`) — the push Jellyfin's `RecordingNotifier.SendMessage`
+/// sends so clients refresh their recording views. Best-effort: delivery must
+/// not fail the request.
 async fn notify_timer_event(
     state: &AppState,
     message_type: ferrofin_model::session::SessionMessageType,
@@ -1812,17 +1841,25 @@ async fn notify_timer_event(
     if let Some(program_id) = program_id {
         data["ProgramId"] = serde_json::Value::String(program_id.to_owned());
     }
-    let _ = state
+    if let Err(error) = state
         .sessions
-        .send_message_to_all_sessions(message_type, &data.to_string())
-        .await;
+        .send_message_to_sessions_with_permission(
+            ferrofin_db::enums::PermissionKind::EnableLiveTvAccess,
+            message_type,
+            &data.to_string(),
+        )
+        .await
+    {
+        // `RecordingNotifier.SendMessage` logs the failure and carries on.
+        tracing::debug!(%error, "live tv: could not push a timer event");
+    }
 }
 
 /// `POST /LiveTv/Timers/{timerId}` — update a recording timer.
 async fn update_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
-    Path(timer_id): Path<String>,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
     JsonBody(timer): JsonBody<TimerInfoDto>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     live_tv(&state)?.update_timer(&timer_id, timer).await?;
@@ -1830,19 +1867,32 @@ async fn update_timer(
 }
 
 /// `DELETE /LiveTv/Timers/{timerId}` — cancel a recording timer.
+///
+/// Port of `LiveTvManager.CancelTimer`: an id [`find_timer`] does not find is
+/// a `404`, and `TimerCancelled` goes out only when the cancel changed the
+/// timer's status (`CancelTimerInternal`'s `statusChanging`).
 async fn cancel_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
-    Path(timer_id): Path<String>,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    live_tv(&state)?.cancel_timer(&timer_id).await?;
-    notify_timer_event(
-        &state,
-        ferrofin_model::session::SessionMessageType::TimerCancelled,
-        &timer_id,
-        None,
-    )
-    .await;
+    let manager = live_tv(&state)?;
+    let Some(timer) = find_timer(manager.as_ref(), &timer_id).await? else {
+        return Err(ApiError::NotFound(format!(
+            "Timer with Id {timer_id} not found"
+        )));
+    };
+    let id = timer.base.id.as_deref().unwrap_or(&timer_id);
+    manager.cancel_timer(id).await?;
+    if timer.status != ferrofin_model::live_tv::RecordingStatus::Cancelled {
+        notify_timer_event(
+            &state,
+            ferrofin_model::session::SessionMessageType::TimerCancelled,
+            id,
+            None,
+        )
+        .await;
+    }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1852,10 +1902,13 @@ async fn cancel_timer(
 struct TimerDefaultsQuery {
     /// The programme the new timer would record.
     ///
-    /// The contract declares this a plain string, and clients really do send
-    /// `?programId=` empty — binding it as a `Uuid` would turn that into a
-    /// `400` instead of the standing defaults.
-    program_id: Option<String>,
+    /// Upstream binds a `string?`, which reads an empty or blank value as null
+    /// (clients really do send `?programId=`), and hands anything else to
+    /// `new Guid(programId)`: the D, N, B, P and X spellings, trimmed.
+    /// [`empty_as_none_uuid`](crate::handlers::query_parse::empty_as_none_uuid)
+    /// binds the same set.
+    #[serde(deserialize_with = "crate::handlers::query_parse::empty_as_none_uuid")]
+    program_id: Option<Uuid>,
 }
 
 /// `GET /LiveTv/Timers/Defaults` — the values a new timer starts from.
@@ -1864,23 +1917,23 @@ struct TimerDefaultsQuery {
 /// from the Live TV configuration, every day, keep until deleted), plus the
 /// named programme's own name, channel, window and ids — which is what the
 /// client posts straight back to create the timer.
+///
+/// A `programId` that does not parse is the binder's `400`, where upstream's
+/// `new Guid` throws a `FormatException` (a `500`); the nil GUID is
+/// `GetItemById`'s `ArgumentException`, a `400`. An id naming no programme
+/// answers the standing defaults, where upstream dereferences the null
+/// programme (a `500`).
 async fn get_default_timer(
     State(state): State<AppState>,
     RequireLiveTvAccess(_auth): RequireLiveTvAccess,
     Query(query): Query<TimerDefaultsQuery>,
 ) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
+    if query.program_id.is_some_and(|id| id.is_nil()) {
+        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+    }
     match state.live_tv.as_ref() {
         Some(manager) => Ok(Json(
-            manager
-                .get_new_timer_defaults(
-                    query
-                        .program_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .and_then(|id| Uuid::parse_str(id).ok()),
-                )
-                .await?,
+            manager.get_new_timer_defaults(query.program_id).await?,
         )),
         // No Live TV configured: the padding-free standing defaults.
         None => Ok(Json(ferrofin_traits::stubs::new_timer_defaults(0, 0))),
@@ -1925,14 +1978,25 @@ async fn get_series_timers(
 }
 
 /// `GET /LiveTv/SeriesTimers/{timerId}` — a single series timer (`404` if absent).
+///
+/// Port of `LiveTvManager.GetSeriesTimer`: the first series timer
+/// `GetSeriesTimers` lists whose id equals `timer_id` ignoring case.
 async fn get_series_timer(
     State(state): State<AppState>,
     RequireLiveTvAccess(_auth): RequireLiveTvAccess,
-    Path(timer_id): Path<String>,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
 ) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
     live_tv(&state)?
-        .get_series_timer(&timer_id)
+        .get_series_timers(&ferrofin_model::live_tv::SeriesTimerQuery::default())
         .await?
+        .into_iter()
+        .find(|timer| {
+            timer
+                .base
+                .id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&timer_id))
+        })
         .map(Json)
         .ok_or_else(|| ApiError::NotFound("series timer".into()))
 }
@@ -1959,7 +2023,7 @@ async fn create_series_timer(
 async fn update_series_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
-    Path(timer_id): Path<String>,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
     JsonBody(timer): JsonBody<SeriesTimerInfoDto>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     live_tv(&state)?
@@ -1972,7 +2036,7 @@ async fn update_series_timer(
 async fn cancel_series_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
-    Path(timer_id): Path<String>,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     live_tv(&state)?.cancel_series_timer(&timer_id).await?;
     notify_timer_event(
@@ -2000,7 +2064,8 @@ struct ChannelMappingOptionsQuery {
 /// Port of `LiveTvController.GetChannelMappingOptions` →
 /// `ListingsManager.GetChannelMappingOptions`. `404` when `providerId` is
 /// absent or names no configured provider (upstream's unguarded `.First(...)`
-/// throws there, which the middleware turns into a 500).
+/// throws there, which the middleware turns into a 500), or when a local XMLTV
+/// guide file is not there and no copy is cached (`FileNotFoundException`).
 async fn get_channel_mapping_options(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
@@ -2043,7 +2108,8 @@ struct LineupsQuery {
 ///
 /// Port of `LiveTvController.GetLineups` → `ListingsManager.GetLineups`. `404`
 /// when the provider cannot be resolved, which is what the C#
-/// `ResourceNotFoundException` maps to.
+/// `ResourceNotFoundException` maps to, or when a local XMLTV guide file is not
+/// there and no copy is cached (`FileNotFoundException`).
 ///
 /// `[Authorize(Policy = Policies.LiveTvAccess)]` upstream
 /// (`LiveTvController.cs:1075` @ v10.11.8), and [`RequireLiveTvAccess`] is the
@@ -2242,6 +2308,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::fake_state;
+    use ferrofin_model::live_tv::TunerChannelMapping;
 
     /// A `RequireAuth` for an authenticated (default) caller.
     fn auth() -> RequireLiveTvAccess {
@@ -2257,64 +2324,16 @@ mod tests {
         RequireAdmin(AuthorizationInfo::default())
     }
 
-    /// A listing runs the recording rule once per channel and set of libraries
-    /// holding the file, not once per recording: nothing else of a DVR entity
-    /// reaches the rule.
+    /// The recordings list takes the libraries' locations from the snapshot
+    /// (`library_folders`), not from the full listing, which re-reads every
+    /// library from disk on each call.
     #[tokio::test]
-    async fn a_listing_asks_once_per_channel_and_holding_libraries() {
-        let library = Arc::new(crate::test_support::CountingRefusals::default());
-        let state = crate::test_support::authed_state_with_library_and_monitor(
-            library.clone(),
-            Arc::new(ferrofin_traits::stubs::NoopLibraryMonitor),
-        );
-        let folder = |location: &str| VirtualFolderInfo {
-            locations: vec![location.to_owned()],
-            item_id: Some(Uuid::new_v4().simple().to_string()),
-            ..VirtualFolderInfo::default()
-        };
-        let user = crate::test_support::sample_user();
-        let listing = ListedRecordingVisibility {
-            state: &state,
-            user: &user,
-            folders: vec![folder("/rec"), folder("/movies"), folder("/rec/show")].into(),
-            answers: std::sync::Mutex::default(),
-        };
-        let (one, other) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
-        for (channel, path) in [
-            (&one, "/rec/a.ts"),
-            (&one, "/rec/b.ts"),
-            (&other, "/rec/c.ts"),
-            (&one, "/movies/d.ts"),
-            (&one, "/rec/show/e.ts"),
-            (&one, "/elsewhere/f.ts"),
-            (&one, "/elsewhere/g.ts"),
-            (&one, "/rec/show/h.ts"),
-        ] {
-            let recording = BaseItemEntity {
-                channel_id: Some(channel.clone()),
-                path: Some(path.to_owned()),
-                ..crate::test_support::minimal_base_item(
-                    Uuid::new_v4(),
-                    path,
-                    "MediaBrowser.Controller.Entities.Video",
-                )
-            };
-            assert!(!listing.is_visible(&recording).await.unwrap(), "{path}");
-        }
-        // One rec, other rec, movies, rec + rec/show, and no library.
-        assert_eq!(library.0.load(std::sync::atomic::Ordering::SeqCst), 5);
-    }
-
-    /// The recordings list and the by-id rule take the libraries' locations
-    /// from the snapshot (`library_folders`), not from the full listing, which
-    /// re-reads every library from disk on each call.
-    #[tokio::test]
-    async fn recording_visibility_reads_the_library_snapshot() {
+    async fn the_recordings_list_reads_the_library_snapshot() {
         let folders = Arc::new(crate::test_support::FakeVirtualFolders::seeded(vec![
-            VirtualFolderInfo {
+            ferrofin_model::entities_media::VirtualFolderInfo {
                 locations: vec!["/rec".to_owned()],
                 item_id: Some(Uuid::new_v4().simple().to_string()),
-                ..VirtualFolderInfo::default()
+                ..ferrofin_model::entities_media::VirtualFolderInfo::default()
             },
         ]));
         let state = crate::test_support::authed_state_with_library_and_monitor(
@@ -2336,42 +2355,7 @@ mod tests {
         .await
         .expect("recordings");
         assert!(listed.0.items.is_empty(), "{:?}", listed.0.items);
-        let recording = BaseItemEntity {
-            path: Some("/rec/a.ts".to_owned()),
-            ..crate::test_support::minimal_base_item(
-                Uuid::new_v4(),
-                "/rec/a.ts",
-                "MediaBrowser.Controller.Entities.Video",
-            )
-        };
-        recording_visible(&state, recording, &user)
-            .await
-            .expect("recording rule");
         assert_eq!(folders.listings(), 0, "a full listing was asked for");
-    }
-
-    /// A library holds a recording's file whichever case either is spelled
-    /// in, and a separator ends the location: upstream's `GetCollectionFolders`
-    /// comparison (`OrdinalIgnoreCase`).
-    #[test]
-    fn holding_libraries_ignore_case_and_stop_at_a_separator() {
-        let (tv, shows) = (Uuid::new_v4(), Uuid::new_v4());
-        let folder = |location: &str, id: Uuid| VirtualFolderInfo {
-            locations: vec![location.to_owned()],
-            item_id: Some(id.simple().to_string()),
-            ..VirtualFolderInfo::default()
-        };
-        let folders = [folder("/Media/TV/", tv), folder("/media/tv/shows", shows)];
-        let mut both = vec![tv, shows];
-        both.sort_unstable();
-        for (path, expected) in [
-            ("/media/tv/recordings/a.ts", vec![tv]),
-            ("/MEDIA/TV/Shows/b.ts", both),
-            ("/media/tvshows/c.ts", vec![]),
-            ("/elsewhere/d.ts", vec![]),
-        ] {
-            assert_eq!(holding_libraries(&folders, path), expected, "{path}");
-        }
     }
 
     #[tokio::test]
@@ -2627,7 +2611,7 @@ mod tests {
     async fn default_listing_provider_seeds_categories() {
         let p = get_default_listing_provider(auth()).await.0;
         assert!(p.enable_all_tuners);
-        assert_eq!(p.movie_categories.unwrap(), ["movie"]);
+        assert_eq!(p.movie_categories.unwrap(), [Some("movie".to_owned())]);
         assert!(p.news_categories.is_some());
     }
 
@@ -2696,20 +2680,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(file.status(), axum::http::StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn the_route_container_is_the_validated_extension() {
-        assert_eq!(route_container("stream.ts"), Some("ts"));
-        assert_eq!(route_container("stream.mp4"), Some("mp4"));
-        // No dot: the whole segment is the container, as upstream's route would
-        // have bound it.
-        assert_eq!(route_container("ts"), Some("ts"));
-        // Upstream's regex is `{0,40}`, so an empty container is legal (and
-        // simply has no known MIME type).
-        assert_eq!(route_container("stream."), Some(""));
-        assert_eq!(route_container("stream.a/b"), None);
-        assert_eq!(route_container(&format!("stream.{}", "x".repeat(41))), None);
     }
 
     /// The first chunk a progressive body yields. Only the first: the body is
@@ -2830,6 +2800,7 @@ mod tests {
             is_live_stream: true,
             is_infinite_stream: false,
             user_agent: None,
+            container: None,
         };
 
         let response = serve_static_source(
@@ -2865,9 +2836,12 @@ mod tests {
         let state = fake_state();
         // The recording stream is anonymous upstream, so it reports only
         // "no such recording" — never 501, whatever is wired.
-        let rec = get_live_recording_stream(State(state.clone()), Path(Uuid::nil().to_string()))
-            .await
-            .unwrap_err();
+        let rec = get_live_recording_stream(
+            State(state.clone()),
+            RequiredRouteString(Uuid::nil().to_string(), std::marker::PhantomData),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(rec.status(), axum::http::StatusCode::NOT_FOUND);
         let map = set_channel_mapping(
             State(state),
@@ -2893,7 +2867,6 @@ mod tests {
     #[derive(Default)]
     struct FakeLiveTv {
         providers: std::sync::Mutex<Vec<ListingsProviderInfo>>,
-        recording_path: Option<String>,
         /// The one open live stream, keyed by its unique id.
         live_stream: Option<(String, ferrofin_traits::stubs::LiveStreamFile)>,
         programs_query: std::sync::Mutex<Option<InternalItemsQuery>>,
@@ -2910,15 +2883,9 @@ mod tests {
         /// assertion target for the pass-through, so the handler is proven to
         /// forward the DTO rather than reinterpret it.
         mapping_args: std::sync::Mutex<Option<(String, String, String)>>,
-        /// How many guide refreshes the handlers queued.
-        refreshes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        /// Fired as a queued refresh starts, so a test can wait for the
-        /// spawned task rather than sleep for it.
-        refresh_started: std::sync::Arc<tokio::sync::Notify>,
-        /// When set, a queued refresh NEVER returns — the shape of a wedged
-        /// M3U/XMLTV source. A handler that awaited the refresh instead of
-        /// queuing it could not answer at all.
-        hang_refresh: bool,
+        /// How many guide refreshes the handlers ran themselves: none, the
+        /// refresh is the task's work.
+        refreshes: std::sync::atomic::AtomicUsize,
         /// The tuner-host types the manager reports, so a test can prove the
         /// handler *projects the manager's list* rather than a literal.
         tuner_host_types: Vec<NameIdPair>,
@@ -2926,6 +2893,8 @@ mod tests {
         discovery_duration_ms: std::sync::Mutex<Option<u64>>,
         /// The `newDevicesOnly` flag the handler forwarded.
         discovery_new_only: std::sync::Mutex<Option<bool>>,
+        /// The programme ids `get_new_timer_defaults` was asked for.
+        timer_defaults_asked: std::sync::Mutex<Vec<Option<Uuid>>>,
     }
 
     #[async_trait::async_trait]
@@ -2967,12 +2936,6 @@ mod tests {
             let mut g = self.providers.lock().unwrap();
             *g = vec![info.clone()];
             Ok(info)
-        }
-        async fn get_recording_path(
-            &self,
-            _id: Uuid,
-        ) -> Result<Option<String>, ferrofin_traits::error::ServiceError> {
-            Ok(self.recording_path.clone())
         }
         async fn get_live_stream_file(
             &self,
@@ -3019,7 +2982,7 @@ mod tests {
             provider_id: &str,
             tuner_channel_id: &str,
             provider_channel_id: &str,
-        ) -> Result<TunerChannelMapping, ferrofin_traits::error::ServiceError> {
+        ) -> Result<Option<TunerChannelMapping>, ferrofin_traits::error::ServiceError> {
             if self
                 .providers
                 .lock()
@@ -3034,12 +2997,13 @@ mod tests {
                 tuner_channel_id.to_owned(),
                 provider_channel_id.to_owned(),
             ));
-            Ok(TunerChannelMapping {
+            // `gone`: stored, but no lineup channel has that id.
+            Ok((tuner_channel_id != "gone").then(|| TunerChannelMapping {
                 name: Some(format!("10 {tuner_channel_id}")),
                 provider_channel_name: Some("HBO East".into()),
                 provider_channel_id: Some(provider_channel_id.to_owned()),
                 id: Some(tuner_channel_id.to_owned()),
-            })
+            }))
         }
         async fn get_schedules_direct_countries(
             &self,
@@ -3060,9 +3024,9 @@ mod tests {
         }
         async fn save_tuner_host(
             &self,
-            _info: TunerHostInfo,
+            info: TunerHostInfo,
         ) -> Result<TunerHostInfo, ferrofin_traits::error::ServiceError> {
-            unimplemented!()
+            Ok(info)
         }
         fn tuner_host_types(&self) -> Vec<NameIdPair> {
             self.tuner_host_types.clone()
@@ -3086,7 +3050,7 @@ mod tests {
             &self,
             _id: &str,
         ) -> Result<(), ferrofin_traits::error::ServiceError> {
-            unimplemented!()
+            Ok(())
         }
         async fn get_channels(
             &self,
@@ -3128,17 +3092,7 @@ mod tests {
         async fn refresh_guide(&self) -> Result<(), ferrofin_traits::error::ServiceError> {
             self.refreshes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.refresh_started.notify_one();
-            if self.hang_refresh {
-                std::future::pending::<()>().await;
-            }
             Ok(())
-        }
-        async fn get_channel_stream_url(
-            &self,
-            _id: Uuid,
-        ) -> Result<Option<String>, ferrofin_traits::error::ServiceError> {
-            unimplemented!()
         }
         async fn get_timers(
             &self,
@@ -3201,22 +3155,12 @@ mod tests {
         ) -> Result<(), ferrofin_traits::error::ServiceError> {
             unimplemented!()
         }
-        async fn get_recordings(
+        async fn get_new_timer_defaults(
             &self,
-        ) -> Result<QueryResult<BaseItemDto>, ferrofin_traits::error::ServiceError> {
-            Ok(QueryResult::default())
-        }
-        async fn get_recording(
-            &self,
-            _id: Uuid,
-        ) -> Result<Option<BaseItemDto>, ferrofin_traits::error::ServiceError> {
-            unimplemented!()
-        }
-        async fn delete_recording(
-            &self,
-            _id: Uuid,
-        ) -> Result<(), ferrofin_traits::error::ServiceError> {
-            unimplemented!()
+            program_id: Option<Uuid>,
+        ) -> Result<SeriesTimerInfoDto, ferrofin_traits::error::ServiceError> {
+            self.timer_defaults_asked.lock().unwrap().push(program_id);
+            Ok(ferrofin_traits::stubs::new_timer_defaults(0, 0))
         }
     }
 
@@ -3234,8 +3178,8 @@ mod tests {
     #[tokio::test]
     async fn set_channel_mapping_forwards_the_dto_and_returns_the_resolved_row() {
         let fake = fake_with_provider();
-        let state = fake_state().with_live_tv(fake.clone());
-        let mapping = set_channel_mapping(
+        let (state, _) = state_recording_tasks(fake.clone());
+        let response = set_channel_mapping(
             State(state),
             admin_auth(),
             JsonBody(SetChannelMappingDto {
@@ -3245,8 +3189,12 @@ mod tests {
             }),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let mapping: TunerChannelMapping = serde_json::from_slice(&body).expect("json");
         // The three ids reach the manager as sent — the upsert semantics
         // themselves are `ListingsManager.SetChannelMapping`'s, tested in
         // `ferrofin-livetv`.
@@ -3263,83 +3211,124 @@ mod tests {
         assert_eq!(mapping.provider_channel_name.as_deref(), Some("HBO East"));
     }
 
-    #[tokio::test]
-    async fn a_config_write_queues_the_guide_refresh_and_never_awaits_it() {
-        // Upstream every Live TV configuration write ends with
-        // `CancelIfRunningAndQueue<RefreshGuideScheduledTask>()` and returns —
-        // the rebuild is the task's work. This fake's refresh never finishes, so
-        // a handler that awaited it could not answer at all.
-        let fake = std::sync::Arc::new(FakeLiveTv {
-            hang_refresh: true,
-            ..FakeLiveTv::default()
-        });
-        let state = fake_state().with_live_tv(fake.clone());
-        let saved = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            add_listing_provider(
-                State(state),
-                admin_auth(),
-                Query(AddListingProviderQuery::default()),
-                JsonBody(ListingsProviderInfo {
-                    id: Some("prov1".to_owned()),
-                    ..ListingsProviderInfo::default()
-                }),
-            ),
+    /// An administrator's state over `fake`, and the task manager recording
+    /// what the handlers ask of it.
+    fn state_recording_tasks(
+        fake: std::sync::Arc<FakeLiveTv>,
+    ) -> (AppState, Arc<crate::test_support::RecordingTasks>) {
+        let tasks = Arc::new(crate::test_support::RecordingTasks::default());
+        let state = crate::test_support::elevated_state_with_library_monitor_and_tasks(
+            Arc::new(crate::test_support::FakeLibrary),
+            Arc::new(ferrofin_traits::stubs::NoopLibraryMonitor),
+            tasks.clone(),
         )
-        .await
-        .expect("the handler must not block on the guide refresh")
-        .expect("save")
-        .0;
-        assert_eq!(saved.id.as_deref(), Some("prov1"));
-        // …and it really was QUEUED, not skipped: the spawned refresh started.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fake.refresh_started.notified(),
-        )
-        .await
-        .expect("the write must queue a guide refresh");
-        assert_eq!(
-            fake.refreshes.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "exactly one refresh per configuration write"
-        );
+        .with_live_tv(fake);
+        (state, tasks)
     }
 
-    /// `TunerHostManager.DeleteTunerHost` queues the guide refresh whose
-    /// `CleanDatabase` removes the host's channel and programme items, and the
-    /// DELETE answers `204` without waiting for it.
+    /// Sends `method uri` through the router, with `body` as JSON if given.
+    async fn send(
+        state: AppState,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+    ) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            request = request.header(axum::http::header::CONTENT_TYPE, "application/json");
+        }
+        let body = body.map_or_else(Body::empty, |json| Body::from(json.to_owned()));
+        crate::create_router(state)
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Every Live TV configuration write ends with
+    /// `CancelIfRunningAndQueue<RefreshGuideScheduledTask>()` upstream
+    /// (`TunerHostManager.SaveTunerHost` and `DeleteTunerHost`,
+    /// `ListingsManager.SaveListingProvider`, `DeleteListingsProvider` and
+    /// `SetChannelMapping`): the refresh is a run of the "Refresh Guide" task,
+    /// which the dashboard shows and can stop. The route asks the registry for
+    /// it and never refreshes the guide itself.
+    #[rstest::rstest]
+    #[case::save_tuner(
+        "POST",
+        "/LiveTv/TunerHosts",
+        Some(r#"{"Type":"m3u","Url":"http://tuner.invalid/a.m3u"}"#),
+        200
+    )]
+    #[case::delete_tuner("DELETE", "/LiveTv/TunerHosts?id=tuner1", None, 204)]
+    #[case::save_provider(
+        "POST",
+        "/LiveTv/ListingProviders",
+        Some(r#"{"Id":"prov1","Type":"xmltv","Path":"/guide.xml"}"#),
+        200
+    )]
+    #[case::delete_provider("DELETE", "/LiveTv/ListingProviders?id=prov1", None, 204)]
+    #[case::map_channel(
+        "POST",
+        "/LiveTv/ChannelMappings",
+        Some(r#"{"ProviderId":"prov1","TunerChannelId":"10","ProviderChannelId":"HBO"}"#),
+        200
+    )]
+    // A tuner channel no lineup has: upstream stores the pair and queues the
+    // task, and only then throws from `.First(...)` (a 500, the 404 here).
+    #[case::map_unknown_channel(
+        "POST",
+        "/LiveTv/ChannelMappings",
+        Some(r#"{"ProviderId":"prov1","TunerChannelId":"gone","ProviderChannelId":"HBO"}"#),
+        404
+    )]
     #[tokio::test]
-    async fn deleting_a_tuner_host_queues_the_guide_refresh() {
-        let fake = std::sync::Arc::new(FakeLiveTv {
-            hang_refresh: true,
-            ..FakeLiveTv::default()
-        });
-        let state = fake_state().with_live_tv(fake.clone());
-        let status = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            delete_tuner_host(
-                State(state),
-                admin_auth(),
-                Query(IdQuery {
-                    id: "tuner1".to_owned(),
-                }),
-            ),
-        )
-        .await
-        .expect("the handler must not block on the guide refresh")
-        .expect("delete");
-        assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fake.refresh_started.notified(),
-        )
-        .await
-        .expect("the delete must queue a guide refresh");
+    async fn a_configuration_write_queues_the_refresh_guide_task(
+        #[case] method: &str,
+        #[case] uri: &str,
+        #[case] body: Option<&str>,
+        #[case] status: u16,
+    ) {
+        let fake = fake_with_provider();
+        let (state, tasks) = state_recording_tasks(fake.clone());
+        assert_eq!(send(state, method, uri, body).await.as_u16(), status);
+        // By its wire id, which is what the registry finds a task by
+        // (`POST /ScheduledTasks/Running/{taskId}` carries the same).
         assert_eq!(
-            fake.refreshes.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "exactly one refresh per delete"
+            *tasks.requeued.lock().unwrap(),
+            [ferrofin_traits::tasks::task_id_for_key("RefreshGuide")]
         );
+        // In one call: a start after a cancel would be refused while the
+        // cancelled run is still stopping.
+        assert!(tasks.cancelled.lock().unwrap().is_empty());
+        assert!(tasks.started.lock().unwrap().is_empty());
+        // The rebuild is the task's work, not the request's.
+        assert_eq!(fake.refreshes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An unknown provider stores nothing, so it queues nothing: upstream's
+    /// `.First(...)` throws before it saves.
+    #[tokio::test]
+    async fn a_mapping_for_an_unknown_provider_queues_no_guide_refresh() {
+        let (state, tasks) = state_recording_tasks(fake_with_provider());
+        let body = r#"{"ProviderId":"missing","TunerChannelId":"1","ProviderChannelId":"2"}"#;
+        let status = send(state, "POST", "/LiveTv/ChannelMappings", Some(body)).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert!(tasks.requeued.lock().unwrap().is_empty());
+    }
+
+    /// The write is stored by the time its refresh is queued, so a registry
+    /// that refuses the run (it is shutting down) does not fail the request.
+    #[tokio::test]
+    async fn a_write_answers_when_the_guide_refresh_cannot_be_queued() {
+        let (state, tasks) = state_recording_tasks(fake_with_provider());
+        tasks
+            .refuse_queue
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let status = send(state, "DELETE", "/LiveTv/TunerHosts?id=tuner1", None).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
+        assert_eq!(tasks.requeued.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3390,22 +3379,32 @@ mod tests {
         assert_eq!(err.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
+    /// `SetChannelMappingDto`'s three `[Required]` members: one left out, sent
+    /// `null` or blank is a `400` naming each, before anything is stored.
     #[tokio::test]
-    async fn set_channel_mapping_unknown_provider_is_404() {
-        let fake = std::sync::Arc::new(FakeLiveTv::default());
-        let state = fake_state().with_live_tv(fake);
-        let err = set_channel_mapping(
-            State(state),
-            admin_auth(),
-            JsonBody(SetChannelMappingDto {
-                provider_id: "missing".into(),
-                tuner_channel_id: "1".into(),
-                provider_channel_id: "2".into(),
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::NOT_FOUND);
+    async fn set_channel_mapping_requires_the_three_ids() {
+        let fake = fake_with_provider();
+        let state = fake_state().with_live_tv(fake.clone());
+        let dto: SetChannelMappingDto =
+            serde_json::from_str(r#"{"TunerChannelId":" ","ProviderChannelId":null}"#)
+                .expect("binds");
+        let response = set_channel_mapping(State(state), admin_auth(), JsonBody(dto))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            problem["errors"],
+            serde_json::json!({
+                "ProviderChannelId": ["The ProviderChannelId field is required."],
+                "ProviderId": ["The ProviderId field is required."],
+                "TunerChannelId": ["The TunerChannelId field is required."],
+            })
+        );
+        assert_eq!(*fake.mapping_args.lock().unwrap(), None);
     }
 
     // ---- program queries carry the contract's filters --------------------
@@ -3630,6 +3629,56 @@ mod tests {
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 
+    /// `GetProgramsDto.EnableTotalRecordCount` is C#'s non-nullable
+    /// `bool EnableTotalRecordCount = true`, bound by the body's JSON options
+    /// with no `bool` converter: absent counts, `false` turns the count off,
+    /// and `null`, `""` or a quoted `"true"` fails the bind with a 400 naming
+    /// the member, which never reaches the guide.
+    #[rstest::rstest]
+    #[case::absent(r"{}", Some(true))]
+    #[case::true_(r#"{"EnableTotalRecordCount":true}"#, Some(true))]
+    #[case::false_(r#"{"EnableTotalRecordCount":false}"#, Some(false))]
+    #[case::null(r#"{"EnableTotalRecordCount":null}"#, None)]
+    #[case::empty(r#"{"EnableTotalRecordCount":""}"#, None)]
+    #[case::quoted(r#"{"EnableTotalRecordCount":"true"}"#, None)]
+    #[tokio::test]
+    async fn post_programs_binds_enable_total_record_count_as_a_bool(
+        #[case] body: &'static str,
+        #[case] counted: Option<bool>,
+    ) {
+        use tower::ServiceExt;
+
+        let fake = std::sync::Arc::new(FakeLiveTv::default());
+        let state = crate::test_support::elevated_fake_state().with_live_tv(fake.clone());
+        let response = crate::create_router(state)
+            .oneshot(
+                axum::http::Request::post("/LiveTv/Programs")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&text);
+        let asked = fake.programs_query.lock().unwrap().clone();
+        if counted.is_some() {
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}: {text}");
+        } else {
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+            assert!(text.contains("$.EnableTotalRecordCount"), "{body}: {text}");
+        }
+        // A refused body never reaches the guide.
+        assert_eq!(
+            asked.map(|query| query.enable_total_record_count),
+            counted,
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn post_programs_body_filters_are_honoured() {
         let channel = Uuid::from_u128(33);
@@ -3839,10 +3888,112 @@ mod tests {
         // recording is a library item behind the authenticated item routes, and
         // serving it from this anonymous route would make every recording
         // readable without a token.
-        let err = get_live_recording_stream(State(state), Path(Uuid::new_v4().to_string()))
-            .await
-            .unwrap_err();
+        let err = get_live_recording_stream(
+            State(state),
+            RequiredRouteString(Uuid::new_v4().to_string(), std::marker::PhantomData),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    const PROGRAM: Uuid = Uuid::from_u128(0x9c4e_63f1_031b_4f25_988b_4f7d_78a8_b53e);
+
+    /// `GetDefaultTimer` hands a non-empty `programId` to `new Guid(programId)`
+    /// (`LibraryManagerExtensions.GetItemById`), which takes the D, N, B, P and
+    /// X spellings, trimmed. The binder reads an empty or blank value as null:
+    /// the standing defaults. A value that does not parse is a 400 (upstream's
+    /// `FormatException` is a 500), and so is the nil GUID (`GetItemById`'s
+    /// "Guid can't be empty").
+    #[rstest::rstest]
+    #[case::absent(None, Ok(None))]
+    #[case::empty(Some(""), Ok(None))]
+    #[case::blank(Some("  "), Ok(None))]
+    #[case::d(Some("9c4e63f1-031b-4f25-988b-4f7d78a8b53e"), Ok(Some(PROGRAM)))]
+    #[case::n(Some("9c4e63f1031b4f25988b4f7d78a8b53e"), Ok(Some(PROGRAM)))]
+    #[case::b(Some("{9c4e63f1-031b-4f25-988b-4f7d78a8b53e}"), Ok(Some(PROGRAM)))]
+    #[case::p(Some("(9c4e63f1-031b-4f25-988b-4f7d78a8b53e)"), Ok(Some(PROGRAM)))]
+    #[case::x(
+        Some("{0x9c4e63f1,0x031b,0x4f25,{0x98,0x8b,0x4f,0x7d,0x78,0xa8,0xb5,0x3e}}"),
+        Ok(Some(PROGRAM))
+    )]
+    #[case::padded(Some(" 9c4e63f1-031b-4f25-988b-4f7d78a8b53e "), Ok(Some(PROGRAM)))]
+    #[case::urn(
+        Some("urn:uuid:9c4e63f1-031b-4f25-988b-4f7d78a8b53e"),
+        Err("Failed to deserialize query string: programId: ")
+    )]
+    #[case::garbage(
+        Some("not-a-guid"),
+        Err("Failed to deserialize query string: programId: ")
+    )]
+    #[case::nil(
+        Some("00000000-0000-0000-0000-000000000000"),
+        Err("Guid can't be empty")
+    )]
+    #[tokio::test]
+    async fn timer_defaults_bind_the_program_id_like_new_guid(
+        #[case] program_id: Option<&str>,
+        #[case] expected: Result<Option<Uuid>, &str>,
+    ) {
+        let fake = std::sync::Arc::new(FakeLiveTv::default());
+        let state = crate::test_support::elevated_fake_state().with_live_tv(fake.clone());
+        let uri = timer_defaults_uri(program_id);
+        let (status, body) = get_timer_defaults(state, &uri).await;
+        let asked = fake.timer_defaults_asked.lock().unwrap().clone();
+        match expected {
+            Ok(forwarded) => {
+                assert_eq!(status, axum::http::StatusCode::OK, "{uri}: {body}");
+                assert_eq!(asked, vec![forwarded], "{uri}");
+            }
+            Err(message) => {
+                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{uri}: {body}");
+                assert!(body.contains(message), "{uri}: {body}");
+                assert!(asked.is_empty(), "{uri} reached the manager: {asked:?}");
+            }
+        }
+    }
+
+    /// With no Live TV configured, a nil `programId` is still `GetItemById`'s
+    /// 400, not the padding-free defaults.
+    #[tokio::test]
+    async fn a_nil_program_id_is_a_400_without_live_tv() {
+        let uri = timer_defaults_uri(Some("00000000-0000-0000-0000-000000000000"));
+        let (status, body) =
+            get_timer_defaults(crate::test_support::elevated_fake_state(), &uri).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Guid can't be empty"), "{body}");
+    }
+
+    /// `/LiveTv/Timers/Defaults`, with `programId` percent-encoded when given.
+    fn timer_defaults_uri(program_id: Option<&str>) -> String {
+        let mut uri = "/LiveTv/Timers/Defaults".to_owned();
+        if let Some(value) = program_id {
+            uri.push_str("?programId=");
+            uri.extend(percent_encoding::utf8_percent_encode(
+                value,
+                percent_encoding::NON_ALPHANUMERIC,
+            ));
+        }
+        uri
+    }
+
+    /// GETs `uri` through the router over `state`: the status and the body.
+    async fn get_timer_defaults(state: AppState, uri: &str) -> (axum::http::StatusCode, String) {
+        use tower::ServiceExt;
+
+        let response = crate::create_router(state)
+            .oneshot(
+                axum::http::Request::get(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
     }
 }
 

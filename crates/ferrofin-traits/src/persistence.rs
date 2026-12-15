@@ -34,6 +34,7 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
 use ferrofin_model::entities::{ImageType, MediaStreamType, MetadataField};
 use ferrofin_model::querying::{QueryFiltersLegacy, QueryResult};
+use ferrofin_util::change_watch::Watch;
 use uuid::Uuid;
 
 use crate::error::ServiceError;
@@ -141,6 +142,12 @@ pub struct NextUpEpisodeUserData {
     /// (C# `GetMostRecentlyPlayedVersion`), `None` when no version carries a
     /// date.
     pub last_played_date: Option<chrono::DateTime<chrono::Utc>>,
+    /// The version that date is on, when it is an alternate version (it has a
+    /// `PrimaryVersionId`): `GetMostRecentlyPlayedVersion`'s played version,
+    /// the episode itself winning a tie. `None` when no version carries a
+    /// date or the one played last is the primary, the cases in which
+    /// `GetPreferredVersion` keeps the pick.
+    pub played_version: Option<Uuid>,
 }
 
 /// An episode a next-up batch names: what `DetermineNextEpisode` reads of it,
@@ -217,15 +224,72 @@ pub struct PlaylistAccessColumns {
     pub share_can_edit: Option<i64>,
 }
 
-/// A playlist's member rows in link order, plus the caller's access columns.
+/// A playlist's entries, each distinct member row held once.
+///
+/// A playlist may name one item any number of times, and any signed-in user
+/// can grow one, so a row per entry would let the repeats set a read's memory.
+/// Upstream's `Folder.ResolveLinkedChildren` likewise resolves each distinct id
+/// once and shares the item between the entries naming it.
+#[derive(Debug, Clone, Default)]
+pub struct PlaylistMembers {
+    /// Each distinct member row once, in the order it first appears.
+    pub items: Vec<BaseItemEntity>,
+    /// The entries in playlist (link) order, each an index into
+    /// [`items`](Self::items). An index past `items` names no row.
+    pub entries: Vec<usize>,
+}
+
+impl PlaylistMembers {
+    /// One row per entry, in link order, repeats kept.
+    ///
+    /// Entries naming each row at most once, in row order (any playlist of
+    /// distinct members, paged or filtered), keep their rows in place. Otherwise
+    /// a row moves into its last entry and is cloned for the earlier ones. A row
+    /// no entry names is dropped.
+    #[must_use]
+    pub fn into_entry_rows(self) -> Vec<BaseItemEntity> {
+        let mut items = self.items;
+        if self.entries.windows(2).all(|pair| pair[0] < pair[1]) {
+            let mut kept = self.entries.iter().peekable();
+            let mut position = 0;
+            items.retain(|_| {
+                let keep = kept.next_if_eq(&&position).is_some();
+                position += 1;
+                keep
+            });
+            return items;
+        }
+        let mut uses = vec![0_usize; items.len()];
+        for &index in &self.entries {
+            if let Some(count) = uses.get_mut(index) {
+                *count += 1;
+            }
+        }
+        let mut rows = Vec::with_capacity(self.entries.len());
+        for &index in &self.entries {
+            let (Some(count), Some(item)) = (uses.get_mut(index), items.get_mut(index)) else {
+                continue;
+            };
+            *count -= 1;
+            rows.push(if *count == 0 {
+                std::mem::take(item)
+            } else {
+                item.clone()
+            });
+        }
+        rows
+    }
+}
+
+/// A playlist's members, plus the caller's access columns.
 ///
 /// `access` is `None` exactly when the playlist has no member rows — the join
 /// then cannot tell "empty playlist" from "missing/invisible playlist", so the
 /// caller resolves access separately.
 #[derive(Debug, Clone)]
 pub struct PlaylistItemsWithAccess {
-    /// The member item rows, in playlist (link) order.
-    pub items: Vec<BaseItemEntity>,
+    /// The member rows, each distinct one once, and the entries in link order.
+    pub members: PlaylistMembers,
     /// The access columns repeated on every member row (`None` if there are none).
     pub access: Option<PlaylistAccessColumns>,
 }
@@ -235,6 +299,10 @@ pub struct PlaylistItemsWithAccess {
 /// Port of `IItemRepository`. Generic C# helpers (`GetGenres`/`GetStudios`/…)
 /// collapse to concrete methods returning [`ItemWithCounts`]; the domain
 /// `BaseItem` return type becomes [`BaseItemEntity`].
+///
+/// A row whose stored `Type` names no item kind (a removed plugin's item, say)
+/// reads as absent from every method returning rows, as upstream's
+/// `DeserializeBaseItem` returns null for it; ids and counts still include it.
 #[async_trait]
 pub trait ItemRepository: Send + Sync {
     /// Capture a consistent database source generation and its owned input.
@@ -373,7 +441,11 @@ pub trait ItemRepository: Send + Sync {
         item_id: Uuid,
     ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError>;
 
-    /// Runs a query and returns a page of item rows plus the total count.
+    /// Runs a query and returns a page of item rows plus the total count. Its
+    /// own query is `BaseItemRepository.GetItems`, so with
+    /// [`InternalItemsQuery::enable_total_record_count`] off the total is the
+    /// page's own length; the folders view it answers first totals every row,
+    /// as upstream's `SortAndPage` does.
     async fn get_items(
         &self,
         filter: &InternalItemsQuery,
@@ -409,7 +481,8 @@ pub trait ItemRepository: Send + Sync {
 
     /// Returns `(Id, CleanName)` for every row matching the query, in the same
     /// order — and under the same predicates, ordering and paging — as
-    /// [`Self::get_item_list`].
+    /// [`Self::get_item_list`]. Like the ids-only reads, the concrete projection
+    /// keeps a row of an unknown stored `Type`, which `get_item_list` skips.
     ///
     /// The by-name resolvers ([`crate::library::LibraryManager::get_named_item_ids`])
     /// join a page's names against `CleanName` and then read nothing but the id,
@@ -617,9 +690,14 @@ pub trait ItemRepository: Send + Sync {
     /// when `GetImageInfo` returns `null`); so is a slot against itself, whose
     /// file copy onto itself would throw upstream.
     ///
+    /// The files are the rows' paths expanded (`%MetadataPath%`,
+    /// `%AppDataPath%`), as upstream's `info.Path` is.
+    ///
     /// Returns whether the two files were swapped — the only case in which
     /// upstream reaches its repository save. A missing slot, or a non-local
-    /// (remote) path on either side, is "nothing to do".
+    /// (remote) path on either side, is "nothing to do", and so is a Live TV
+    /// item's file outside the internal metadata directory
+    /// ([`live_tv_image_is_internal`](crate::options::live_tv_image_is_internal)).
     ///
     /// # Errors
     ///
@@ -742,7 +820,12 @@ pub trait ItemRepository: Send + Sync {
         Ok(self.get_query_filters_legacy(filter).await?.tags)
     }
 
-    /// Reports whether all children of `id` are played for the given user.
+    /// Reports whether everything under `id` is played for the given user, as
+    /// v12.4 `GetIsPlayed` (`Folder.IsPlayed`): with `recursive`, every
+    /// non-folder, non-virtual descendant through the `AncestorIds` closure
+    /// and `LinkedChildren`; without, every direct child. An item counts as
+    /// played when any version of its version group is; nothing is
+    /// access-filtered.
     async fn get_is_played(
         &self,
         user: &UserEntity,
@@ -750,9 +833,10 @@ pub trait ItemRepository: Send + Sync {
         recursive: bool,
     ) -> Result<bool, ServiceError>;
 
-    /// Reads a playlist's linked members of `child_type` in link order, each
-    /// joined with the caller's playlist-access columns, in a **single**
-    /// statement (`GET /Playlists/{id}/Items`).
+    /// Reads a playlist's linked members of `child_type` with the caller's
+    /// playlist-access columns, in a **single** statement
+    /// (`GET /Playlists/{id}/Items`): each distinct member row once, and the
+    /// entries in link order as indexes into them.
     ///
     /// One round-trip is load-bearing: the previous shape took one reader-pool
     /// connection for the access check, another for the child-id list, and
@@ -975,11 +1059,13 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
-    /// Writes what a library scan read of the playlists it resolved off disk
-    /// (`PlaylistResolver`): each one's ownership row — owned by nobody,
-    /// open to everyone, as the resolver creates it — when it has none, and
-    /// the members its local reader found, when it ran
-    /// ([`ScannedPlaylist::members`]).
+    /// Writes what a refresh read of playlists' local files: each one's
+    /// ownership row when it has none — owned by nobody and open to
+    /// everyone, as `PlaylistResolver` creates a playlist the library scan
+    /// resolved — and
+    /// the members and shares its local reader found, when it ran
+    /// ([`ScannedPlaylist::members`], [`ScannedPlaylist::shares`]), with the
+    /// `Data` copy of the shares.
     ///
     /// The default is a no-op (for stub/fake services).
     ///
@@ -992,6 +1078,46 @@ pub trait ItemPersistenceService: Send + Sync {
     ) -> Result<(), ServiceError> {
         let _ = playlists;
         Ok(())
+    }
+
+    /// `playlist`'s owner and shares from its permission rows, the source of
+    /// truth once it has a `FerrofinPlaylists` row; `None` without one, when
+    /// its `Data` is the only record.
+    ///
+    /// The default is `None` (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn playlist_ownership(
+        &self,
+        playlist: Uuid,
+    ) -> Result<Option<PlaylistOwnership>, ServiceError> {
+        let _ = playlist;
+        Ok(None)
+    }
+
+    /// Joins the members a box set's `collection.xml` names to its links, as
+    /// `BoxSetMetadataService.MergeData` merges a box set outside the data
+    /// directory and the save writes them: the file's entries first, in file
+    /// order, each resolved as a playlist entry is ([`PlaylistMember`]: its
+    /// path, else its id) and dropped when it names no stored item, then the
+    /// links already stored that the file does not name, each child once, as
+    /// manual links. Returns whether the links changed.
+    ///
+    /// The default is a no-op (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure; nothing is written
+    /// then.
+    async fn merge_box_set_members(
+        &self,
+        box_set: Uuid,
+        members: &[PlaylistMember],
+    ) -> Result<bool, ServiceError> {
+        let _ = (box_set, members);
+        Ok(false)
     }
 
     /// Copies each owner video's metadata onto the videos it owns, as a save
@@ -1046,6 +1172,9 @@ pub trait ItemPersistenceService: Send + Sync {
     /// - Otherwise each takes only the owner's year and premiere date
     ///   (`InheritDatesFromOwner`), which an owner often learns after its
     ///   extras were created.
+    /// - An extra the refresh lists as [`titled`](OwnerExtrasRefresh::titled)
+    ///   takes nothing: its saved row is the owner's title metadata with its
+    ///   own readers' values merged on.
     ///
     /// Each written row's parental score follows the ratings it was given,
     /// and its genre and studio links follow its genres and studios. Only a
@@ -1145,6 +1274,15 @@ pub trait ItemPersistenceService: Send + Sync {
     /// `CollectionFolder` row before parenting scanned children to it).
     async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError>;
 
+    /// The stored `Path` of the item row with this id, its virtual-path tokens
+    /// expanded: `None` when there is no such row, `Some(None)` when the row
+    /// has no path. One read, for a caller
+    /// that needs both answers (the user root's provisioning). The default
+    /// asks [`item_exists`](Self::item_exists) and knows no path.
+    async fn item_path(&self, id: Uuid) -> Result<Option<Option<String>>, ServiceError> {
+        Ok(self.item_exists(id).await?.then_some(None))
+    }
+
     /// Get-or-create the by-name item row for `(kind, name)`, returning its id.
     ///
     /// The write half of C# `LibraryManager.CreateItemByName<T>`
@@ -1203,16 +1341,36 @@ pub trait ItemPersistenceService: Send + Sync {
     async fn set_ancestors(&self, item_id: Uuid, ancestor_ids: &[Uuid])
     -> Result<(), ServiceError>;
 
-    /// Persists the image info attached to an item.
-    async fn save_images(&self, item: &BaseItemEntity) -> Result<(), ServiceError>;
+    /// Makes each item's `AncestorIds` rows its stored `ParentId` chain up to
+    /// the root: adds the missing rows and removes the rest, skipping a parent
+    /// with no row. The ancestor half of upstream's save
+    /// (`ItemPersistenceService.UpdateOrInsertItems`), which writes
+    /// `GetAncestorIds()`: the parents alone for an item outside every
+    /// library. Only for such items: an item inside a library also descends
+    /// from its `CollectionFolder`, a row this removes; write those with
+    /// [`set_ancestors`](Self::set_ancestors).
+    ///
+    /// The default is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn set_parent_ancestors(&self, item_ids: &[Uuid]) -> Result<(), ServiceError> {
+        let _ = item_ids;
+        Ok(())
+    }
 
     /// Replaces the item's stored image rows (`BaseItemImageInfos`) with
     /// `images` — the write path the library scan uses to persist discovered
-    /// artwork (posters/backdrops/…) so the image routes can serve it.
+    /// artwork (posters/backdrops/…) so the image routes can serve it. Port of
+    /// `ItemPersistenceService.SaveImagesAsync`, which takes the images from
+    /// the domain item instead.
     ///
     /// The default is a no-op (for stub/fake services). The real service keeps
     /// identical rows, updates changed image metadata, inserts new images and
-    /// deletes only images absent from the supplied set.
+    /// deletes only images absent from the supplied set. A stored row is
+    /// matched by its path expanded (`%MetadataPath%`, as every read hands it
+    /// out), and an adopted row so matched keeps its stored form.
     ///
     /// # Errors
     ///
@@ -1294,7 +1452,7 @@ pub trait ItemPersistenceService: Send + Sync {
     /// What the library scan's change detection compares a rescan of each of
     /// `item_ids` against, besides its `BaseItems` row: its image rows, its
     /// ancestor closure, the external subtitle/audio files its stored
-    /// streams came from, and its locked metadata fields (which the scan's
+    /// streams came from, its embedded pictures, and its locked metadata fields (which the scan's
     /// merge must honour). Read one window of the plan at a time.
     ///
     /// `Ok(None)` means the service cannot answer (the default, for
@@ -1554,9 +1712,10 @@ pub trait ItemPersistenceService: Send + Sync {
     /// Takes a deleted version out of its primary's lists — what
     /// `LibraryManager.DeleteItem` does before deleting an alternate version
     /// (`LibraryManager.cs:539-552`): the primary's `LinkedAlternateVersion`
-    /// row for it goes, and so does `version_path` from the primary's `Data`
-    /// `LocalAlternateVersions` (compared ignoring case). The default
-    /// (stub/fake services) writes nothing.
+    /// row for it goes, the primary's other version rows are numbered from 0
+    /// again, as its save writes them, and `version_path` goes from the
+    /// primary's `Data` `LocalAlternateVersions` (compared ignoring case). The
+    /// default (stub/fake services) writes nothing.
     ///
     /// # Errors
     ///
@@ -1715,10 +1874,9 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(false)
     }
 
-    /// Announces `ItemAdded` for a row created outside
-    /// [`crate::library::LibraryManager::create_items`] (which announces its
-    /// own), as `LibraryManager.CreateItem` raises it for every new item.
-    /// Returns whether the row exists.
+    /// Announces `ItemAdded` for a row created outside the library scan
+    /// (which announces its own), as `LibraryManager.CreateItem` raises it for
+    /// every new item. Returns whether the row exists.
     ///
     /// The default announces nothing (for stub/fake services).
     ///
@@ -1843,20 +2001,66 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(0)
     }
 
-    /// Clears `item_id`'s `DateLastRefreshed`, so the next scan takes it as
-    /// never refreshed: its refresh failed after the row was saved, and the
-    /// saved row no longer shows what is left to do. Nothing else on the row
-    /// moves. Returns whether there is such a row.
+    /// Sets `item_id`'s `DateLastRefreshed` to `at`, and nothing else on the
+    /// row. `None` clears it, so the next scan takes the item as never
+    /// refreshed: the scan saves an item's row before what hangs off it, and
+    /// the row carries no stamp until those writes are done, so a refresh
+    /// cut short there is redone. Returns whether there is such a row.
     ///
-    /// The default clears nothing and answers `false` (for stub/fake
+    /// The default writes nothing and answers `false` (for stub/fake
     /// services).
     ///
     /// # Errors
     ///
     /// [`ServiceError::Backend`] on a storage failure.
-    async fn clear_date_last_refreshed(&self, item_id: Uuid) -> Result<bool, ServiceError> {
-        let _ = item_id;
+    async fn set_date_last_refreshed(
+        &self,
+        item_id: Uuid,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<bool, ServiceError> {
+        let _ = (item_id, at);
         Ok(false)
+    }
+
+    /// Records that `item_id`'s children-derived metadata is owed: a scan's
+    /// walk is about to save the album for a change of its own, and the
+    /// music pass after it derives the album's tags from its tracks. A scan
+    /// stopped before that pass leaves the record, so the next one derives
+    /// them. Recording an item twice keeps one record, and an item with no
+    /// row is not recorded.
+    ///
+    /// The default records nothing (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn record_pending_child_metadata(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let _ = item_id;
+        Ok(())
+    }
+
+    /// The items [`record_pending_child_metadata`](Self::record_pending_child_metadata)
+    /// recorded and no music pass has cleared since.
+    ///
+    /// The default knows of none (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn pending_child_metadata_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    /// Clears `item_id`'s record: its children-derived metadata is derived.
+    ///
+    /// The default writes nothing (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn clear_pending_child_metadata(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let _ = item_id;
+        Ok(())
     }
 
     /// `item_id`'s stored `PresentationUniqueKey`, read as that one column so
@@ -1980,10 +2184,11 @@ pub trait ItemPersistenceService: Send + Sync {
         self.set_item_image(item_id, image).await
     }
 
-    /// Deletes one item image of `image_type`, returning the on-disk path of
-    /// the removed rows so the caller can delete the files
-    /// (`ImageController.DeleteItemImage`). Deletes one slot in insertion order;
-    /// an omitted index selects zero and an invalid index removes nothing.
+    /// Removes `item_id`'s `image_type` image whose path is `path` (as
+    /// [`ItemRepository::get_image_infos`] reads it, expanded), the first in
+    /// insertion order: `RemoveImage` in `BaseItem.DeleteImageAsync`, which
+    /// removes the image its caller read and deleted the file of, wherever it
+    /// sits by then. A path no row names removes nothing.
     ///
     /// The default removes nothing.
     ///
@@ -1994,10 +2199,10 @@ pub trait ItemPersistenceService: Send + Sync {
         &self,
         item_id: Uuid,
         image_type: ferrofin_model::entities::ImageType,
-        index: Option<i32>,
-    ) -> Result<Vec<String>, ServiceError> {
-        let _ = (item_id, image_type, index);
-        Ok(Vec::new())
+        path: &str,
+    ) -> Result<(), ServiceError> {
+        let _ = (item_id, image_type, path);
+        Ok(())
     }
 
     /// The external ids already recorded for each of `item_ids`, keyed by item.
@@ -2058,6 +2263,24 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
+    /// [`Self::replace_provider_ids`] for many items in one write: each item's
+    /// external-id set becomes the one given with it.
+    ///
+    /// The default replaces them one item at a time.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn replace_provider_ids_for_items(
+        &self,
+        items: &[(Uuid, Vec<(String, String)>)],
+    ) -> Result<(), ServiceError> {
+        for (item_id, ids) in items {
+            self.replace_provider_ids(*item_id, ids).await?;
+        }
+        Ok(())
+    }
+
     /// Restores retained history using the item's persisted user-data keys.
     /// Existing destination state wins for each user and leaves that user's
     /// snapshot available for other destinations. Restored rows have no
@@ -2087,7 +2310,16 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(None)
     }
 
-    /// Recomputes and persists inherited values across the item tree.
+    /// Port of `UpdateInheritedValues`, which a library validation runs once
+    /// its post-scan tasks are done (`RunPostScanTasks`): deletes every
+    /// `ItemValuesMap` row whose value is of type `InheritedTags` (6), keeping
+    /// the `ItemValues` rows. Ferrofin writes none, and nothing reads them
+    /// (the tag filters read `Tags`); an adopted database may still hold the
+    /// ones Jellyfin saved since its last scan.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
     async fn update_inherited_values(&self) -> Result<(), ServiceError>;
 }
 
@@ -2169,20 +2401,6 @@ pub trait ItemCountService: Send + Sync {
         }
         Ok(out)
     }
-
-    /// Counts played descendants of `ancestor_id`.
-    async fn get_played_count(
-        &self,
-        filter: &InternalItemsQuery,
-        ancestor_id: Uuid,
-    ) -> Result<i32, ServiceError>;
-
-    /// Counts all descendants of `ancestor_id`.
-    async fn get_total_count(
-        &self,
-        filter: &InternalItemsQuery,
-        ancestor_id: Uuid,
-    ) -> Result<i32, ServiceError>;
 
     /// Gets both played and total descendant counts of `ancestor_id`.
     async fn get_played_and_total_count(
@@ -2325,6 +2543,25 @@ pub trait MediaStreamRepository: Send + Sync {
         Ok(map)
     }
 
+    /// Stores in item `item_id`'s `Data` the `HasSubtitles` its stream rows
+    /// hold now: whether one is a subtitle, as `FFProbeVideoInfo.cs:270` sets
+    /// it over the streams the probe saves. Only `Data` keeps it, which a
+    /// returned Jellyfin reads. The rows are read and the flag written in one
+    /// statement, so it agrees with the rows whatever wrote them before. A
+    /// `NULL` or empty `Data` becomes an object holding the flag, and a blob
+    /// without the key gains it. Writes nothing when the flag already agrees,
+    /// when `Data` is not a JSON object, or when there is no such row.
+    ///
+    /// The default (a stub/fake repository) writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn sync_has_subtitles(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let _ = item_id;
+        Ok(())
+    }
+
     /// The subset of `item_ids` with at least one subtitle stream row.
     ///
     /// Backs the DTO builder's per-page `HasSubtitles` (C# stores the flag on
@@ -2433,7 +2670,8 @@ fn _assert_object_safe_media_attachment_repository(_: &dyn MediaAttachmentReposi
 /// [`ItemPersistenceService::scan_stored_links`] reads them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoredItemLinks {
-    /// The item's `BaseItemImageInfos` rows, in type-then-row order.
+    /// The item's `BaseItemImageInfos` rows, in type-then-row order, their
+    /// paths expanded as every image read expands them.
     pub images: Vec<ItemImageInfo>,
     /// The item's `AncestorIds` closure.
     pub ancestors: Vec<Uuid>,
@@ -2442,6 +2680,10 @@ pub struct StoredItemLinks {
     pub external_subtitles: Vec<String>,
     /// The paths of its external audio streams, upstream's `Video.AudioFiles`.
     pub external_audio: Vec<String>,
+    /// Its embedded pictures (`EmbeddedImage` stream rows, with their index
+    /// and comment): what `AudioImageProvider` reads (`GetMediaStreams`) when
+    /// the scan does not probe the file again.
+    pub embedded_images: Vec<MediaStreamInfoEntity>,
     /// Its locked metadata fields (`BaseItemMetadataFields`), which the scan's
     /// merge never overwrites.
     pub locked_fields: Vec<MetadataField>,
@@ -2474,11 +2716,17 @@ pub struct OwnerExtrasRefresh {
     /// extra is owned by the version it is named after).
     pub owner: Uuid,
     /// The extras of `owner` the refresh found, when it looked for all of
-    /// them (`FindExtras`, run by a library scan); `None` when it did not.
+    /// them (`FindExtras`, run by a library scan and by the owner's own
+    /// refresh); `None` when it did not.
     pub found: Option<Vec<Uuid>>,
     /// Whether the refresh created, re-owned or renamed one of them, or
     /// ran in full (`FullRefresh` or "Replace all metadata").
     pub changed: bool,
+    /// The extras of `owner` the refresh already saved from its title
+    /// metadata, copied onto each before its own readers merged on
+    /// (`RefreshMetadataForOwnedItem` copies, then refreshes the extra), so
+    /// the copy leaves them as they are.
+    pub titled: Vec<Uuid>,
 }
 
 /// One stored season with no folder of its own
@@ -2556,10 +2804,27 @@ pub struct ScannedPlaylist {
     /// (`PlaylistItemsProvider`), which count only when one of them names a
     /// stored item; a `playlist.xml`'s count whatever they name.
     pub from_file: bool,
-    /// Whether `members` replace the stored ones, or come first with the
-    /// stored ones not among them appended (`PlaylistMetadataService.
+    /// Whether `members` and `shares` replace the stored ones, or come first
+    /// with the stored ones not among them appended (`PlaylistMetadataService.
     /// MergeData` with `replaceData` false).
     pub replace: bool,
+    /// The shares its `playlist.xml` names, in file order — `None` when no
+    /// `playlist.xml` was read, which leaves the stored shares alone. Merged
+    /// as `PlaylistMetadataService.MergeData` merges them: they replace the
+    /// stored ones when `replace` is set or none is stored (an empty list
+    /// removes every share), else they come first and the stored shares of
+    /// the other users follow.
+    pub shares: Option<Vec<ferrofin_model::entities_media::PlaylistUserPermissions>>,
+}
+
+/// A playlist's owner and shares as its permission rows hold them
+/// ([`ItemPersistenceService::playlist_ownership`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaylistOwnership {
+    /// The owner; `None` when the row names none.
+    pub owner: Option<Uuid>,
+    /// Every share row, in share order.
+    pub shares: Vec<ferrofin_model::entities_media::PlaylistUserPermissions>,
 }
 
 /// One entry a playlist's local reader returned — the C# `LinkedChild`: an
@@ -2699,7 +2964,8 @@ pub struct StoredImageMetadata {
     pub item_id: Uuid,
     /// The row's image type.
     pub image_type: ImageType,
-    /// The image file's path — the identity of the artwork on disk.
+    /// The image file's path — the identity of the artwork on disk —
+    /// expanded as every image read expands it.
     pub path: String,
     /// The stored pixel width (`0` when never probed).
     pub width: i32,
@@ -2779,8 +3045,26 @@ pub trait PeopleRepository: Send + Sync {
     /// This is the read-only identity half of Jellyfin's GetPerson: it uses
     /// Person.GetPath and the configured item-id mode, never a credit-row id
     /// or a generic matching-name row. Callers must verify the derived item
-    /// exists and is a Person. An unwired identity yields missing slots.
+    /// exists and is a Person. An unwired identity yields missing slots. The
+    /// person reads use [`Self::find_person_item_ids`], which reads the rows.
     async fn get_person_item_ids(
+        &self,
+        names: &[String],
+    ) -> Result<Vec<Option<Uuid>>, ServiceError> {
+        Ok(vec![None; names.len()])
+    }
+
+    /// The stored `Person` item each name (trimmed) reads, in input order:
+    /// Jellyfin's `LibraryManager.GetPerson`, the item at the id the name
+    /// derives when it is a `Person`, so spellings sharing a clean name are
+    /// each their own person. It reads the rows, where
+    /// [`Self::get_person_item_ids`] (the NFO saver's) only derives the current
+    /// id: an item the write path keeps under the older derivation is the
+    /// name's too. With no item at either id, the name reads an item whose own
+    /// name derives the same id and shares its clean name (the same person,
+    /// in a database whose stored ids are not the derived ones). `None` where
+    /// there is none, or the name is blank.
+    async fn find_person_item_ids(
         &self,
         names: &[String],
     ) -> Result<Vec<Option<Uuid>>, ServiceError> {
@@ -2811,13 +3095,6 @@ pub trait PeopleRepository: Send + Sync {
         &self,
         filter: &InternalPeopleQuery,
     ) -> Result<Vec<String>, ServiceError>;
-
-    /// Batch-fetches the distinct people names per item, filtered by type.
-    async fn get_people_names_by_items(
-        &self,
-        item_ids: &[Uuid],
-        person_types: &[String],
-    ) -> Result<HashMap<Uuid, Vec<String>>, ServiceError>;
 }
 
 fn _assert_object_safe_people_repository(_: &dyn PeopleRepository) {}
@@ -2843,6 +3120,28 @@ pub trait KeyframeRepository: Send + Sync {
 
     /// Deletes an item's keyframe data.
     async fn delete_keyframe_data(&self, item_id: Uuid) -> Result<(), ServiceError>;
+
+    /// Starts watching the item's keyframe data for
+    /// [`Self::delete_keyframe_data`], before an extraction runs, for
+    /// [`Self::save_extracted_keyframe_data`]. The default watches nothing; an
+    /// implementation whose deletion can land during an extraction overrides
+    /// both.
+    async fn watch_keyframe_data(&self, item_id: Uuid) -> Watch<Uuid> {
+        Watch::detached(item_id)
+    }
+
+    /// Saves an extraction's keyframes unless the item's keyframe data was
+    /// deleted since `watch` began: a changed file's prune, which the old
+    /// file's keyframes would undo. Whether they were saved. The default always
+    /// saves.
+    async fn save_extracted_keyframe_data(
+        &self,
+        watch: Watch<Uuid>,
+        data: &KeyframeDataEntity,
+    ) -> Result<bool, ServiceError> {
+        self.save_keyframe_data(*watch.key(), data).await?;
+        Ok(true)
+    }
 }
 
 fn _assert_object_safe_keyframe_repository(_: &dyn KeyframeRepository) {}
@@ -2917,11 +3216,22 @@ pub trait NextUpService: Send + Sync {
 
     /// Reads the full rows of the given episodes, keyed by id: the picks of
     /// the requested page, specials included, once the batch has decided and
-    /// ordered them. An id with no row has no entry.
+    /// ordered them (a pick [`Self::get_preferred_versions`] swapped, as that
+    /// version). An id with no row has no entry.
     async fn get_next_up_episode_rows(
         &self,
         ids: &[Uuid],
     ) -> Result<HashMap<Uuid, BaseItemEntity>, ServiceError>;
+
+    /// Port of `TVSeriesManager.GetPreferredVersion`, for the picks of the
+    /// requested page whose last watched episode was played as an alternate
+    /// version: each `(pick, last watched episode, its played version)` is
+    /// answered, in order, with the version of the pick whose media source
+    /// has that version's source name, or `None` to keep the pick.
+    async fn get_preferred_versions(
+        &self,
+        picks: &[(Uuid, Uuid, Uuid)],
+    ) -> Result<Vec<Option<Uuid>>, ServiceError>;
 }
 
 fn _assert_object_safe_next_up_service(_: &dyn NextUpService) {}
@@ -2945,8 +3255,40 @@ fn _assert_object_safe_item_type_lookup(_: &dyn ItemTypeLookup) {}
 mod tests {
     use super::{
         MediaAttachmentQuery, MediaStreamQuery, NextUpEpisodeBatchResult, NextUpEpisodeUserData,
-        PlayedAndTotal,
+        PlayedAndTotal, PlaylistMembers,
     };
+    use ferrofin_db::entities::base_items::BaseItemEntity;
+
+    #[test]
+    fn entry_rows_repeat_a_shared_row_in_link_order() {
+        let row = |id: &str| BaseItemEntity {
+            id: id.to_owned(),
+            ..BaseItemEntity::default()
+        };
+        let members = PlaylistMembers {
+            items: vec![row("a"), row("b"), row("unused")],
+            entries: vec![1, 0, 1, 1, 9],
+        };
+        let ids: Vec<String> = members
+            .into_entry_rows()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        // An index past the rows names no row and is skipped.
+        assert_eq!(ids, ["b", "a", "b", "b"]);
+
+        // Each row at most once, in row order: the rows stay where they are.
+        let members = PlaylistMembers {
+            items: vec![row("a"), row("b"), row("c")],
+            entries: vec![0, 2, 9],
+        };
+        let ids: Vec<String> = members
+            .into_entry_rows()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, ["a", "c"]);
+    }
 
     #[test]
     fn played_and_total_defaults_to_zero() {
@@ -2975,5 +3317,6 @@ mod tests {
         assert!(!ud.played);
         assert_eq!(ud.playback_position_ticks, 0);
         assert!(ud.last_played_date.is_none());
+        assert!(ud.played_version.is_none());
     }
 }

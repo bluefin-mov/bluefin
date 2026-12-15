@@ -22,6 +22,13 @@
 //! - Episode ordering: TVDB has multiple orderings (`official` = aired, `dvd`,
 //!   `absolute`, …). The episode lookup takes a `season_type`, defaulting to
 //!   `official`; season 0 is specials.
+//! - Credits: an episode's and a series' `characters` map as the plugin's two
+//!   loops do, and each answer goes through `PeopleHelper.AddPerson`
+//!   ([`crate::episode::tvdb_people`]). One divergence is kept: the plugin's
+//!   `MapActorsToResult` types every series credit `Actor`, a series'
+//!   director, writer and guest star included, which is wrong data; Ferrofin
+//!   keeps TVDB's type for those three, as the TMDb series provider types its
+//!   crew.
 
 use crate::rate_limit::CountedBody as _;
 use crate::rate_limit::{LimitedRequest as _, RateLimiter};
@@ -81,6 +88,34 @@ pub fn season_lookup_order(display_order: &str) -> &str {
     }
 }
 
+/// `ProviderIdsExtensions.GetTvdbId` over a season's or an episode's ids
+/// (`Convert.ToInt32(item.GetProviderId("Tvdb"))`): its own `Tvdb` id, 0
+/// when it has none. Since plugin `v24` (`228f7b3`) its season and episode
+/// providers, metadata and images, look the item up by this id when it is
+/// not 0, and through its series only when it is 0. A blank value, which
+/// Jellyfin never stores (`SetProviderId` removes it), reads as none.
+///
+/// `None` when the id is one `Convert.ToInt32` cannot read (not a 32-bit
+/// integer): each of those providers reads it before anything else and
+/// throws, which upstream counts as the provider's failure, so this counts
+/// one ([`note_request_failure`](crate::rate_limit::note_request_failure)).
+#[must_use]
+pub fn own_tvdb_id(ids: &[(String, String)]) -> Option<i64> {
+    let Some(value) = ids
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("Tvdb"))
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return Some(0);
+    };
+    let id = value.parse::<i32>().ok().map(i64::from);
+    if id.is_none() {
+        crate::rate_limit::note_request_failure();
+    }
+    id
+}
+
 /// `TvdbClientManager.GetEpisodeTvdbId`'s season-number lookup for one
 /// episode: the TVDB ordering to ask, the season and the episode number. A
 /// season-less episode is in season 1; absolute order is always season 1
@@ -137,11 +172,13 @@ struct TvdbSeasonRef {
 pub struct TvdbPerson {
     /// The actor/crew member's name.
     pub name: String,
-    /// The Jellyfin person type (`Actor`, `Director`, `Writer`, `GuestStar`).
+    /// The Jellyfin person type (`Actor`, `Director`, `Writer`, `GuestStar`,
+    /// or `Unknown` for an episode credit of any other type).
     pub person_type: String,
     /// The character/role name, if any.
     pub role: Option<String>,
-    /// The profile image URL, if any.
+    /// The profile image URL, if any (a series credit's only: an episode's
+    /// is `None`).
     pub image_url: Option<String>,
 }
 
@@ -366,8 +403,7 @@ pub fn three_letter_language_names(
                     .any(|n| language.eq_ignore_ascii_case(n))
                 || language.eq_ignore_ascii_case(&c.two_letter_iso_language_name)
         })
-        .map(|c| c.three_letter_iso_language_names.clone())
-        .unwrap_or_default()
+        .map_or_default(|c| c.three_letter_iso_language_names.clone())
 }
 
 /// `TvdbSdkExtensions.IsMatch` (`:103-127`): whether a TVDB translation's
@@ -476,12 +512,53 @@ struct CharacterWire {
 #[derive(Debug, Deserialize)]
 struct ArtworkWire {
     image: Option<String>,
+    /// The preview `CreateRemoteImageInfo` returns as `ThumbnailUrl`.
+    thumbnail: Option<String>,
     #[serde(rename = "type")]
     type_: Option<i64>,
     language: Option<String>,
-    score: Option<f64>,
     width: Option<i32>,
     height: Option<i32>,
+    score: Option<f64>,
+}
+
+impl ArtworkWire {
+    /// A series' artwork as v1.5.1 built it: [`Self::into_image`], but with
+    /// TheTVDB's score as `CommunityRating` (so the "choose image" list puts a
+    /// language's best-scored artwork first) and a missing dimension left
+    /// unknown, which passes a minimum width, as Jellyfin core's
+    /// `ItemImageProvider` treats a null width as unknown. Accepted divergence (owner
+    /// decision, 2026-11-19) from the plugin's `CreateRemoteImageInfo`, which
+    /// sets no rating and reads a missing dimension as 0. Seasons keep the
+    /// plugin's conversion.
+    fn into_series_image(self, image_type: ImageType) -> Option<TmdbImage> {
+        let (score, width, height) = (self.score, self.width, self.height);
+        self.into_image(image_type).map(|image| TmdbImage {
+            community_rating: score,
+            width,
+            height,
+            ..image
+        })
+    }
+
+    /// `TvdbSdkExtensions.CreateRemoteImageInfo` (jellyfin-plugin-tvdb
+    /// `5c4592f`, `:225-243`): no `CommunityRating` (TheTVDB's score is ignored
+    /// here; series artwork takes it, see [`Self::into_series_image`]), and
+    /// `Convert.ToInt32` reads a missing dimension as 0. An empty or
+    /// `"null"` language is none, as the plugin's language lookup leaves it.
+    /// `None` when the artwork has no image.
+    fn into_image(self, image_type: ImageType) -> Option<TmdbImage> {
+        Some(TmdbImage {
+            image_type,
+            url: self.image?,
+            thumbnail_url: self.thumbnail,
+            width: Some(self.width.unwrap_or(0)),
+            height: Some(self.height.unwrap_or(0)),
+            language: self.language.filter(|l| !l.is_empty() && l != "null"),
+            community_rating: None,
+            vote_count: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -746,7 +823,7 @@ impl TvdbClient {
             api_key
         };
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             limiter: RateLimiter::new("tvdb"),
             api_key: SecretString::from(key.to_owned()),
             pin: (!pin.is_empty()).then(|| pin.to_owned()),
@@ -1036,7 +1113,7 @@ impl TvdbClient {
             aired: wire.aired,
             production_year,
             image_url: wire.image,
-            people: map_characters(wire.characters),
+            people: map_characters(wire.characters, true),
         })
     }
 
@@ -1156,41 +1233,61 @@ impl TvdbClient {
         seasons
     }
 
-    /// `TvdbSeasonImageProvider`: the selected ordering's artwork, falling
-    /// back to the official season only when the selected season has no art.
+    /// `TvdbSeasonImageProvider.GetSeasonArtworks` (plugin `v24`,
+    /// `228f7b3`): the artwork of the season's own `Tvdb` id (`own_id`, 0 for
+    /// none), else of season `number` of series `series_id` in the selected
+    /// ordering; when that season has no art, the official season's, whose
+    /// id is read from the series only then, and not asked twice.
     pub async fn season_images(
         &self,
-        series_id: i64,
+        own_id: i64,
+        series_id: Option<i64>,
         season_type: &str,
         number: i32,
     ) -> Vec<TmdbImage> {
+        let Some(types) = self.image_types().await else {
+            return Vec::new();
+        };
+        let first = match (own_id, series_id) {
+            (0, Some(series)) => self.season_id(series, season_type, number).await,
+            (0, None) => None,
+            (own, _) => Some(own),
+        };
+        if let Some(images) = match first {
+            Some(id) => self.season_artwork(id, &types).await,
+            None => None,
+        } {
+            return images;
+        }
+        let official = match series_id {
+            Some(series)
+                if own_id != 0 || !season_type.eq_ignore_ascii_case(DEFAULT_SEASON_TYPE) =>
+            {
+                self.season_id(series, DEFAULT_SEASON_TYPE, number).await
+            }
+            _ => None,
+        };
+        match official.filter(|id| Some(*id) != first) {
+            Some(id) => self.season_artwork(id, &types).await.unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Season `id`'s artwork of the season types TheTVDB's `/artwork/types`
+    /// lists; `None` when the request failed or the season has no artwork,
+    /// which [`season_images`](Self::season_images) falls back from.
+    async fn season_artwork(&self, id: i64, types: &[ArtworkTypeWire]) -> Option<Vec<TmdbImage>> {
         #[derive(Deserialize)]
         struct SeasonArtwork {
             artwork: Option<Vec<ArtworkWire>>,
         }
-        let Some(types) = self.image_types().await else {
-            return Vec::new();
-        };
-        let orders = if season_type.eq_ignore_ascii_case(DEFAULT_SEASON_TYPE) {
-            vec![DEFAULT_SEASON_TYPE]
-        } else {
-            vec![season_type, DEFAULT_SEASON_TYPE]
-        };
-        for order in orders {
-            let Some(id) = self.season_id(series_id, order, number).await else {
-                continue;
-            };
-            let Some(wire) = self
-                .get::<SeasonArtwork>(&format!("/seasons/{id}/extended"), &[])
-                .await
-            else {
-                continue;
-            };
-            let artwork = wire.artwork.unwrap_or_default();
-            if artwork.is_empty() {
-                continue;
-            }
-            return artwork
+        let artwork = self
+            .get::<SeasonArtwork>(&format!("/seasons/{id}/extended"), &[])
+            .await?
+            .artwork
+            .filter(|artwork| !artwork.is_empty())?;
+        Some(
+            artwork
                 .into_iter()
                 .filter_map(|art| {
                     let kind = types.iter().find(|kind| {
@@ -1209,19 +1306,10 @@ impl TvdbClient {
                         "clearart" => ImageType::Art,
                         _ => return None,
                     };
-                    Some(TmdbImage {
-                        image_type,
-                        url: art.image?,
-                        width: Some(art.width.unwrap_or(0)),
-                        height: Some(art.height.unwrap_or(0)),
-                        language: art.language,
-                        community_rating: None,
-                        vote_count: None,
-                    })
+                    art.into_image(image_type)
                 })
-                .collect();
-        }
-        Vec::new()
+                .collect(),
+        )
     }
 
     async fn image_types(&self) -> Option<Vec<ArtworkTypeWire>> {
@@ -1278,11 +1366,6 @@ impl TvdbClient {
             birthplace: wire.birthplace,
         })
     }
-
-    /// Downloads an image by absolute URL, returning its bytes.
-    pub async fn download(&self, url: &str) -> Option<Vec<u8>> {
-        crate::image_download::download_bytes(url).await
-    }
 }
 
 /// `TvdbUtils.GetComparableName`: lower-cased (NFC), `", the"` and `"the "`
@@ -1330,26 +1413,45 @@ fn artwork_image_type(type_id: Option<i64>) -> Option<ImageType> {
     }
 }
 
-/// Maps the `characters` array to [`TvdbPerson`]s (empty name skipped). The
-/// `peopleType` names align with Jellyfin's person kinds; default to `Actor`.
-fn map_characters(characters: Option<Vec<CharacterWire>>) -> Vec<TvdbPerson> {
+/// Maps the `characters` array to [`TvdbPerson`]s (empty name skipped), the
+/// `peopleType` matched case-insensitively against the four the plugin names.
+///
+/// An episode's (`TvdbEpisodeProvider.MapEpisodeToResult`): any other type is
+/// `Unknown`, only an actor or a guest star keeps the character as its role,
+/// and no person image is kept. A series' keeps every role and image, and any
+/// other type is `Actor`, as `TvdbSeriesProvider.MapActorsToResult` types
+/// every series credit; Ferrofin keeps a director, writer or guest star as
+/// such (see the module's port notes).
+fn map_characters(characters: Option<Vec<CharacterWire>>, episode: bool) -> Vec<TvdbPerson> {
     characters
         .unwrap_or_default()
         .into_iter()
         .filter_map(|c| {
             let name = c.person_name.filter(|n| !n.trim().is_empty())?;
-            let person_type = match c.people_type.as_deref() {
-                Some("Director") => "Director",
-                Some("Writer") => "Writer",
-                Some("Guest Star" | "Guest") => "GuestStar",
-                _ => "Actor",
-            }
-            .to_owned();
+            let named = c.people_type.as_deref().and_then(|tvdb| {
+                [
+                    ("Actor", "Actor"),
+                    ("Director", "Director"),
+                    ("Writer", "Writer"),
+                    ("Guest Star", "GuestStar"),
+                ]
+                .into_iter()
+                .find_map(|(wire, kind)| wire.eq_ignore_ascii_case(tvdb).then_some(kind))
+            });
+            let role = c.name.filter(|r| !r.is_empty());
+            let (person_type, role, image_url) = if episode {
+                let kind = named.unwrap_or("Unknown");
+                let plays = matches!(kind, "Actor" | "GuestStar");
+                (kind, role.filter(|_| plays), None)
+            } else {
+                let image = c.person_img_url.filter(|u| !u.is_empty());
+                (named.unwrap_or("Actor"), role, image)
+            };
             Some(TvdbPerson {
                 name,
-                person_type,
-                role: c.name.filter(|r| !r.is_empty()),
-                image_url: c.person_img_url.filter(|u| !u.is_empty()),
+                person_type: person_type.to_owned(),
+                role,
+                image_url,
             })
         })
         .collect()
@@ -1415,16 +1517,7 @@ fn map_series(tvdb_id: i64, wire: SeriesExtendedWire, country_code: &str) -> Tvd
         .into_iter()
         .filter_map(|a| {
             let image_type = artwork_image_type(a.type_)?;
-            let url = a.image?;
-            Some(TmdbImage {
-                image_type,
-                url,
-                language: a.language.filter(|l| !l.is_empty() && l != "null"),
-                community_rating: a.score,
-                width: a.width,
-                height: a.height,
-                vote_count: None,
-            })
+            a.into_series_image(image_type)
         })
         .collect();
 
@@ -1447,11 +1540,7 @@ fn map_series(tvdb_id: i64, wire: SeriesExtendedWire, country_code: &str) -> Tvd
         studios,
         runtime_minutes: wire.average_runtime,
         status: wire.status.and_then(|s| s.name),
-        air_days: wire
-            .airs_days
-            .as_ref()
-            .map(AirsDaysWire::days)
-            .unwrap_or_default(),
+        air_days: wire.airs_days.as_ref().map_or_default(AirsDaysWire::days),
         air_time: wire.airs_time.filter(|t| !t.is_empty()),
         slug: wire.slug,
         collection_ids: official_collection_ids(wire.lists),
@@ -1459,7 +1548,7 @@ fn map_series(tvdb_id: i64, wire: SeriesExtendedWire, country_code: &str) -> Tvd
         tmdb_id: find_remote("TheMovieDB.com")
             .map(|id| id.split('-').next().unwrap_or_default().to_owned()),
         zap2it_id: find_remote("Zap2It"),
-        people: map_characters(wire.characters),
+        people: map_characters(wire.characters, false),
         images,
     }
 }
@@ -1632,8 +1721,9 @@ mod tests {
                 { "personName": "David Benioff", "peopleType": "Writer" }
               ],
               "artworks": [
-                { "image": "/poster.jpg", "type": 2, "language": "eng", "score": 9.0, "width": 680, "height": 1000 },
-                { "image": "/bg.jpg", "type": 3, "language": null, "score": 5.0 },
+                { "image": "/poster.jpg", "thumbnail": "/poster_t.jpg", "type": 2, "language": "eng", "score": 9.0, "width": 680, "height": 1000 },
+                { "image": "/bg.jpg", "type": 3, "language": "null", "score": 5.0 },
+                { "image": "/banner.jpg", "type": 1, "language": "eng", "width": 758 },
                 { "image": "/unknown.jpg", "type": 999 }
               ]
             }"#,
@@ -1698,13 +1788,91 @@ mod tests {
         assert_eq!(d.people[0].person_type, "Actor");
         assert_eq!(d.people[0].role.as_deref(), Some("Daenerys"));
         assert_eq!(d.people[1].person_type, "Writer");
-        // Poster→Primary, background→Backdrop; the unknown type is dropped;
-        // the "null" language becomes None.
-        assert_eq!(d.images.len(), 2);
+        // Poster→Primary, background→Backdrop, banner→Banner; the unknown
+        // type is dropped; the "null" language becomes None.
+        assert_eq!(d.images.len(), 3);
+        assert_eq!(d.images[2].image_type, ImageType::Banner);
         assert_eq!(d.images[0].image_type, ImageType::Primary);
         assert_eq!(d.images[0].language.as_deref(), Some("eng"));
         assert_eq!(d.images[1].image_type, ImageType::Backdrop);
         assert_eq!(d.images[1].language, None);
+        // The artwork's thumbnail is its preview (`CreateRemoteImageInfo`).
+        assert_eq!(d.images[0].thumbnail_url.as_deref(), Some("/poster_t.jpg"));
+        assert_eq!(d.images[1].thumbnail_url, None);
+        // Series artwork keeps TheTVDB's score as its rating and a missing
+        // dimension unknown (accepted divergence from `CreateRemoteImageInfo`).
+        assert_eq!(d.images[0].community_rating, Some(9.0));
+        assert_eq!(d.images[1].community_rating, Some(5.0));
+        assert_eq!(
+            (d.images[0].width, d.images[0].height),
+            (Some(680), Some(1000))
+        );
+        assert_eq!((d.images[1].width, d.images[1].height), (None, None));
+        // No score is no rating; each dimension is kept or left unknown alone.
+        assert_eq!(d.images[2].community_rating, None);
+        assert_eq!((d.images[2].width, d.images[2].height), (Some(758), None));
+    }
+
+    /// An episode's credits as `MapEpisodeToResult` maps them
+    /// (`TvdbEpisodeProvider.cs:272-306`): the four types it names matched
+    /// case-insensitively, a role only for an actor or a guest star, any other
+    /// type unknown, and no person image. A series' credits keep TVDB's type
+    /// (`Actor` for any other), their role and their image.
+    #[test]
+    fn characters_map_per_record_as_the_plugin_does() {
+        let characters = || -> Option<Vec<CharacterWire>> {
+            serde_json::from_str(
+                r#"[
+                  {"personName":"Ann","name":"Hero","personImgURL":"/a.jpg","peopleType":"actor"},
+                  {"personName":"Bo","name":"Bo","peopleType":"DIRECTOR"},
+                  {"personName":"Cy","name":"Cy","peopleType":"Writer"},
+                  {"personName":"Di","name":"Villain","peopleType":"guest star"},
+                  {"personName":"Ed","name":"Himself","peopleType":"Host"},
+                  {"personName":"Fay","name":"Fay","peopleType":"Guest"},
+                  {"personName":"Gus","name":"Extra"}
+                ]"#,
+            )
+            .ok()
+        };
+        let rows =
+            |people: Vec<TvdbPerson>| -> Vec<(String, String, Option<String>, Option<String>)> {
+                people
+                    .into_iter()
+                    .map(|p| (p.name, p.person_type, p.role, p.image_url))
+                    .collect()
+            };
+        let row = |name: &str, kind: &str, role: Option<&str>, image: Option<&str>| {
+            (
+                name.to_owned(),
+                kind.to_owned(),
+                role.map(str::to_owned),
+                image.map(str::to_owned),
+            )
+        };
+        assert_eq!(
+            rows(map_characters(characters(), true)),
+            [
+                row("Ann", "Actor", Some("Hero"), None),
+                row("Bo", "Director", None, None),
+                row("Cy", "Writer", None, None),
+                row("Di", "GuestStar", Some("Villain"), None),
+                row("Ed", "Unknown", None, None),
+                row("Fay", "Unknown", None, None),
+                row("Gus", "Unknown", None, None),
+            ]
+        );
+        assert_eq!(
+            rows(map_characters(characters(), false)),
+            [
+                row("Ann", "Actor", Some("Hero"), Some("/a.jpg")),
+                row("Bo", "Director", Some("Bo"), None),
+                row("Cy", "Writer", Some("Cy"), None),
+                row("Di", "GuestStar", Some("Villain"), None),
+                row("Ed", "Actor", Some("Himself"), None),
+                row("Fay", "Actor", Some("Fay"), None),
+                row("Gus", "Actor", Some("Extra"), None),
+            ]
+        );
     }
 
     #[test]
@@ -1878,7 +2046,6 @@ mod tests {
                 "/people/",
                 r#"{"data":{"biography":"An actress.","birthDate":"1986-10-23","birthPlace":"London"}}"#.to_owned(),
             ),
-            ("/img.jpg", "GIF89aIMAGEBYTES".to_owned()),
         ])
         .await;
         let c = TvdbClient::new().with_base_url(&server.base_url);
@@ -1906,12 +2073,6 @@ mod tests {
         let person = c.person_details(1).await.expect("person");
         assert_eq!(person.biography.as_deref(), Some("An actress."));
         assert_eq!(person.birthplace.as_deref(), Some("London"));
-
-        let bytes = c
-            .download(&format!("{}/img.jpg", server.base_url))
-            .await
-            .expect("download");
-        assert_eq!(bytes, b"GIF89aIMAGEBYTES");
     }
 
     #[tokio::test]
@@ -2112,6 +2273,36 @@ mod tests {
         );
     }
 
+    /// A season's own id that is also the official season's: when it has no
+    /// art, the official fallback is the same season and is not asked again.
+    #[tokio::test]
+    async fn an_own_season_without_art_is_not_asked_again_as_the_official_one() {
+        let server = crate::mock_http::MockServer::start(vec![
+            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
+            (
+                "/artwork/types",
+                r#"{"data":[{"id":71,"name":"Poster","recordType":"season"}]}"#.to_owned(),
+            ),
+            (
+                "/series/5/extended",
+                r#"{"data":{"seasons":[{"id":52,"number":1,"type":{"type":"official"}}]}}"#
+                    .to_owned(),
+            ),
+            (
+                "/seasons/52/extended",
+                r#"{"data":{"artwork":[]}}"#.to_owned(),
+            ),
+        ])
+        .await;
+        let client = TvdbClient::new().with_base_url(&server.base_url);
+        let images = client.season_images(52, Some(5), "official", 1).await;
+        assert!(images.is_empty(), "{images:?}");
+        let targets = server.targets();
+        let asked = |path: &str| targets.iter().filter(|t| t.starts_with(path)).count();
+        assert_eq!(asked("/seasons/52/extended"), 1, "{targets:?}");
+        assert_eq!(asked("/series/5/extended"), 1, "{targets:?}");
+    }
+
     #[rstest::rstest]
     #[case::missing_order("missing", "[]", 1)]
     #[case::empty_order("dvd", "[]", 1)]
@@ -2127,18 +2318,22 @@ mod tests {
             ("/artwork/types", r#"{"data":[{"id":71,"name":"Poster","recordType":"season"},{"id":72,"name":"Poster","recordType":"series"}]}"#.to_owned()),
             ("/series/5/extended", r#"{"data":{"seasons":[{"id":51,"number":1,"type":{"type":"dvd"}},{"id":52,"number":1,"type":{"type":"official"}}]}}"#.to_owned()),
             ("/seasons/51/extended", format!(r#"{{"data":{{"artwork":{alternate}}}}}"#)),
-            ("/seasons/52/extended", r#"{"data":{"artwork":[{"type":71,"image":"poster.jpg","language":"fre","width":800},{"type":72,"image":"wrong.jpg"}]}}"#.to_owned()),
+            ("/seasons/52/extended", r#"{"data":{"artwork":[{"type":71,"image":"poster.jpg","thumbnail":"poster_t.jpg","language":"fre","width":800,"score":7},{"type":72,"image":"wrong.jpg"}]}}"#.to_owned()),
         ]).await;
         let client = TvdbClient::new().with_base_url(&server.base_url);
-        let images = client.season_images(5, order, 1).await;
+        let images = client.season_images(0, Some(5), order, 1).await;
         assert_eq!(images.len(), count);
         if count > 0 {
             assert_eq!(images[0].image_type, ImageType::Primary);
             assert_eq!(images[0].url, "poster.jpg");
+            // Seasons keep the plugin's `CreateRemoteImageInfo`: no rating, a
+            // missing dimension 0 (series artwork differs, see `map_series`).
             assert_eq!((images[0].width, images[0].height), (Some(800), Some(0)));
+            assert_eq!(images[0].community_rating, None);
+            assert_eq!(images[0].thumbnail_url.as_deref(), Some("poster_t.jpg"));
         }
         assert!(client.artwork_types.lock().unwrap().is_some());
-        let season_images = client.season_images(5, "official", 99).await;
+        let season_images = client.season_images(0, Some(5), "official", 99).await;
         assert!(season_images.is_empty(), "{season_images:?}");
     }
 }

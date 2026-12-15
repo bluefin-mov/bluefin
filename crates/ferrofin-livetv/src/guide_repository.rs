@@ -10,9 +10,33 @@ use sqlx::Row as _;
 use uuid::Uuid;
 
 use ferrofin_traits::error::{ServiceError, db_err};
+use ferrofin_traits::options::InternalItemsQuery;
+use ferrofin_traits::persistence::ParentalRestrictions;
 use ferrofin_traits::stubs::LiveTvChannelQuery;
 
-use crate::projection::{ChannelRow, ChannelUserData, ProgramRow};
+use crate::projection::{ChannelRow, ChannelUserData, ChannelUserDataRow, ProgramRow};
+
+/// A user's parental restrictions for a guide read: the item layer's
+/// predicate and the query its user's preferences were loaded onto.
+pub(crate) type UserRestrictions<'a> =
+    Option<&'a (&'a dyn ParentalRestrictions, InternalItemsQuery)>;
+
+/// Pushes the user's maximum rating, blocked unrated kinds and inherited
+/// tags, as `TranslateQuery` applies them to the programme or channel items
+/// upstream lists: an `EXISTS` over the `BaseItems` row whose id is
+/// `id_column`, a trusted column expression (never a value). A guide row whose
+/// item is not stored yet is not shown to such a user.
+pub(crate) fn push_item_restrictions(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    id_column: &str,
+    (filter, user): &(&dyn ParentalRestrictions, InternalItemsQuery),
+) {
+    qb.push(format_args!(
+        r#"EXISTS (SELECT 1 FROM "BaseItems" bi WHERE bi."Id" = {id_column}"#
+    ));
+    filter.push_restrictions(qb, user, "bi");
+    qb.push(")");
+}
 
 /// The columns a guide list read returns, joined to the owning channel for
 /// `ChannelName`. Held apart from the filters so the `WHERE`/`ORDER`/`LIMIT`
@@ -22,51 +46,172 @@ pub(crate) const PROGRAM_SELECT: &str = r#"SELECT p."Id",p."ChannelId",p."StartD
                       p."IsRepeat",p."IsPremiere",p."IsMovie",p."IsSeries",p."IsNews",p."IsKids",
                       p."IsSports",p."IsLive",p."ExternalId",p."ExternalSeriesId",
                       p."SeasonNumber",p."EpisodeNumber",p."DateCreated",p."ShowId",
+                      p."Etag",p."Audio",p."IsHD",p."OriginalAirDate",p."SeriesZap2It",
                       c."Name" AS "ChannelName",c."Number" AS "ChannelNumber",
                       c."ChannelType" AS "ChannelMediaKind"
                FROM "FerrofinLiveTvPrograms" p
                JOIN "FerrofinLiveTvChannels" c ON c."Id" = p."ChannelId""#;
-/// Every channel in the lineup, in stored (`SortIndex`) order.
+/// The lineup channels the kind filters of `query` keep, in stored
+/// (`SortIndex`) order.
 ///
-/// Each kind `query` filters on (`IsMovie`, `IsSeries`, `IsKids`) is derived
-/// from the guide the way `GuideManager.RefreshChannels` aggregates it onto
-/// upstream channel items (`isMovie |= program.IsMovie; ...`, plus the "Kids"
-/// tag). The kinds it does not filter on read as `false`: only the channel
-/// kind filters read them, and each one costs a pass over the airings.
+/// Upstream's `GetInternalChannels` lists the stored channel items, so its
+/// kind filters read what the guide refresh stored on them
+/// (`save_channel_aggregates`; `TranslateQuery`, v12.4
+/// Jellyfin.Server.Implementations/Item/BaseItemRepository.TranslateQuery.cs:206-258,665-677):
+/// `IsMovie` and `IsSeries` the item's columns, `IsKids`, `IsNews` and
+/// `IsSports` its "Kids", "News" and "Sports" tags: any of the tags asked for,
+/// none of those asked against. The "Kids" tag stays once
+/// added, so a channel whose kids airing left the guide still matches.
+///
+/// With `stored_items_only`, a lineup channel is listed only once its item is
+/// stored, as upstream lists only the items (a guide refresh writes the lineup
+/// before the items). The guide refresh's own mirror reads the whole lineup.
+///
+/// `restrictions` are the user's parental restrictions, which keep only the
+/// channels whose item that user may list.
 ///
 /// # Errors
 ///
 /// Fails when the database read fails.
-pub async fn channel_rows(
+pub(crate) async fn channel_rows(
     db: &Database,
     query: &LiveTvChannelQuery,
+    restrictions: UserRestrictions<'_>,
+    stored_items_only: bool,
 ) -> Result<Vec<ChannelRow>, ServiceError> {
-    channel_rows_query(query)
+    channel_rows_query(query, restrictions, stored_items_only, ChannelOrder::Lineup)
         .build_query_as()
         .fetch_all(db.pool())
         .await
         .map_err(db_err)
 }
 
-/// [`channel_rows`]' statement, shared with its plan pin.
-fn channel_rows_query(query: &LiveTvChannelQuery) -> sqlx::QueryBuilder<sqlx::Sqlite> {
+/// [`channel_rows`] in the order `GetInternalChannels` asks of the item
+/// repository (v12.4 LiveTvManager.cs:113-154): `query`'s keys in its order,
+/// led by `(IsFavoriteOrLiked, Descending)` when it sorts favourites first for
+/// a user, then `(SortName, Ascending)`, which upstream appends whatever was
+/// asked for, as it checks the new query's still empty order. `ApplyOrder`
+/// applies them over each channel's stored item
+/// ([`crate::manager::push_apply_order`]), the user-data keys over `user`'s
+/// rows (the stored user id) (gl-1681).
+///
+/// # Errors
+///
+/// Fails when the database read fails.
+pub(crate) async fn listed_channel_rows(
+    db: &Database,
+    query: &LiveTvChannelQuery,
+    restrictions: UserRestrictions<'_>,
+    stored_items_only: bool,
+    user: Option<&str>,
+) -> Result<Vec<ChannelRow>, ServiceError> {
+    channel_rows_query(
+        query,
+        restrictions,
+        stored_items_only,
+        ChannelOrder::Listing { user },
+    )
+    .build_query_as()
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)
+}
+
+/// How [`channel_rows_query`] orders the lineup.
+#[derive(Clone, Copy)]
+pub(crate) enum ChannelOrder<'a> {
+    /// The lineup's stored order, for the guide refresh's own reads.
+    Lineup,
+    /// [`listed_channel_rows`]' order, over the channel items, with the
+    /// user-data keys over `user`'s rows.
+    Listing {
+        /// The requesting user's stored id.
+        user: Option<&'a str>,
+    },
+}
+
+/// [`channel_rows`]' and [`listed_channel_rows`]' statement, shared with its
+/// plan pin.
+fn channel_rows_query(
+    query: &LiveTvChannelQuery,
+    restrictions: UserRestrictions<'_>,
+    stored_items_only: bool,
+    order: ChannelOrder<'_>,
+) -> sqlx::QueryBuilder<sqlx::Sqlite> {
     let mut qb = sqlx::QueryBuilder::new(
-        r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated","ImageUrl""#,
+        r#"SELECT "FerrofinLiveTvChannels"."Id","FerrofinLiveTvChannels"."TvgId",
+                  "FerrofinLiveTvChannels"."ExternalId","FerrofinLiveTvChannels"."Name",
+                  "FerrofinLiveTvChannels"."Number","FerrofinLiveTvChannels"."ChannelType",
+                  "FerrofinLiveTvChannels"."DateCreated","FerrofinLiveTvChannels"."ImageUrl"
+           FROM "FerrofinLiveTvChannels""#,
     );
-    // A kind left out reads as `false` (`ChannelRow`'s `#[sqlx(default)]`).
-    for (filter, kind) in [
-        (query.is_movie, "IsMovie"),
-        (query.is_series, "IsSeries"),
-        (query.is_kids, "IsKids"),
-    ] {
-        if filter.is_some() {
+    // The listing orders on each channel's item. Listing only stored items,
+    // the join is that check too, and `CROSS JOIN` keeps the channel table
+    // the outer loop. Without an item store, which only tests run, every item
+    // column is NULL and the order is SQLite's scan order.
+    let listing = matches!(order, ChannelOrder::Listing { .. });
+    if listing {
+        qb.push(if stored_items_only {
+            r#" CROSS JOIN "BaseItems" item ON item."Id" = "FerrofinLiveTvChannels"."Id""#
+        } else {
+            r#" LEFT JOIN "BaseItems" item ON item."Id" = "FerrofinLiveTvChannels"."Id""#
+        });
+    }
+    let mut joiner = " WHERE ";
+    // The restrictions' `EXISTS` over the item lists only stored items too.
+    if let Some(restrictions) = restrictions {
+        qb.push(std::mem::replace(&mut joiner, " AND "));
+        push_item_restrictions(&mut qb, r#""FerrofinLiveTvChannels"."Id""#, restrictions);
+    } else if stored_items_only && !listing {
+        qb.push(std::mem::replace(&mut joiner, " AND "));
+        qb.push(
+            r#"EXISTS (SELECT 1 FROM "BaseItems" bi WHERE bi."Id" = "FerrofinLiveTvChannels"."Id")"#,
+        );
+    }
+    for (filter, column) in [(query.is_movie, "IsMovie"), (query.is_series, "IsSeries")] {
+        if let Some(want) = filter {
+            qb.push(std::mem::replace(&mut joiner, " AND "));
             qb.push(format_args!(
-                r#",EXISTS(SELECT 1 FROM "FerrofinLiveTvPrograms" p
-                     WHERE p."ChannelId" = "FerrofinLiveTvChannels"."Id" AND p."{kind}" = 1) AS "{kind}""#
-            ));
+                r#"COALESCE((SELECT bi."{column}" FROM "BaseItems" bi
+                     WHERE bi."Id" = "FerrofinLiveTvChannels"."Id"), 0) = "#
+            ))
+            .push_bind(want);
         }
     }
-    qb.push(r#" FROM "FerrofinLiveTvChannels""#);
+    // Upstream gathers the kinds asked for as one tag list and the kinds asked
+    // against as one excluded list: a channel matches when it carries any of
+    // the first and none of the second.
+    let kinds = [
+        (query.is_kids, "Kids"),
+        (query.is_news, "News"),
+        (query.is_sports, "Sports"),
+    ];
+    for want in [true, false] {
+        let tags: Vec<String> = kinds
+            .iter()
+            .filter(|(filter, _)| *filter == Some(want))
+            .map(|(_, tag)| ferrofin_util::string_extensions::get_clean_value(tag))
+            .collect();
+        if tags.is_empty() {
+            continue;
+        }
+        qb.push(std::mem::replace(&mut joiner, " AND "));
+        if !want {
+            qb.push("NOT ");
+        }
+        qb.push(
+            r#"EXISTS (SELECT 1 FROM "ItemValuesMap" m
+               JOIN "ItemValues" v ON v."ItemValueId" = m."ItemValueId"
+               WHERE m."ItemId" = "FerrofinLiveTvChannels"."Id" AND v."Type" = "#,
+        )
+        .push_bind(i32::from(ferrofin_db::enums::ItemValueType::Tags))
+        .push(r#" AND v."CleanValue" IN ("#);
+        let mut separated = qb.separated(", ");
+        for tag in tags {
+            separated.push_bind(tag);
+        }
+        qb.push("))");
+    }
     if let Some(term) = query
         .search_term
         .as_deref()
@@ -74,29 +219,49 @@ fn channel_rows_query(query: &LiveTvChannelQuery) -> sqlx::QueryBuilder<sqlx::Sq
         .filter(|term| !term.is_empty())
     {
         let clean = ferrofin_util::string_extensions::get_clean_value(term);
-        qb.push(r#" WHERE ("Number" = "#).push_bind(term.to_owned());
+        qb.push(joiner)
+            .push(r#"("FerrofinLiveTvChannels"."Number" = "#)
+            .push_bind(term.to_owned());
         if !clean.is_empty() {
-            qb.push(r#" OR instr(ferrofin_clean_value("Name"), "#)
+            qb.push(r#" OR instr(ferrofin_clean_value("FerrofinLiveTvChannels"."Name"), "#)
                 .push_bind(clean)
                 .push(") > 0");
         }
         qb.push(")");
     }
-    qb.push(r#" ORDER BY "SortIndex", "Name""#);
+    match order {
+        ChannelOrder::Lineup => {
+            qb.push(
+                r#" ORDER BY "FerrofinLiveTvChannels"."SortIndex", "FerrofinLiveTvChannels"."Name""#,
+            );
+        }
+        ChannelOrder::Listing { user } => {
+            use ferrofin_model::dto::SortOrder;
+            use ferrofin_model::live_tv::ItemSortBy;
+
+            let direction = query.sort_order.unwrap_or(SortOrder::Ascending);
+            let mut keys: Vec<(ItemSortBy, SortOrder)> =
+                query.sort_by.iter().map(|by| (*by, direction)).collect();
+            // With no user upstream reads the missing user's id and fails;
+            // here favourite sorting then sorts nothing.
+            if query.enable_favorite_sorting && user.is_some() {
+                keys.insert(0, (ItemSortBy::IsFavoriteOrLiked, SortOrder::Descending));
+            }
+            keys.push((ItemSortBy::SortName, SortOrder::Ascending));
+            crate::manager::push_apply_order(&mut qb, &keys, user, r#"item."StartDate""#);
+        }
+    }
     qb
 }
 
-/// One channel by id, or `None` when unknown. The aggregated kind flags are
-/// not derived here — nothing on the single-channel path reads them (they are
-/// `[JsonIgnore]` upstream, filter-only).
+/// One channel by id, or `None` when unknown.
 ///
 /// # Errors
 ///
 /// Fails when the database read fails.
 pub async fn channel_row(db: &Database, id: Uuid) -> Result<Option<ChannelRow>, ServiceError> {
     sqlx::query_as(
-        r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated",
-                  0 AS "IsMovie", 0 AS "IsSeries", 0 AS "IsKids"
+        r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated"
            FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#,
     )
     .bind(guid_to_db(id))
@@ -126,8 +291,7 @@ pub async fn channel_rows_by_ids(
     // this lookup to run.
     for chunk in ferrofin_db::padded_in_chunks(ids) {
         let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
-            r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated",
-                  0 AS "IsMovie", 0 AS "IsSeries", 0 AS "IsKids"
+            r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated"
            FROM "FerrofinLiveTvChannels" WHERE "Id" IN ("#,
         );
         let mut separated = qb.separated(", ");
@@ -218,10 +382,9 @@ pub async fn program_rows_by_ids(
     Ok(out)
 }
 
-/// The user's channel user-data rows, keyed by the stored channel id:
-/// `(IsFavorite, Rating)`. Backs the favourite/like filters and
-/// favourite-first sorting, which upstream pushes into the item repository's
-/// SQL.
+/// The user's channel user-data rows, keyed by the stored channel id. Backs
+/// the favourite and like filters, which upstream pushes into the item
+/// repository's SQL.
 ///
 /// # Errors
 ///
@@ -245,17 +408,17 @@ pub async fn channel_user_data(
         .map(|r| {
             (
                 r.get::<String, _>("ItemId"),
-                (
-                    r.get::<bool, _>("IsFavorite"),
-                    r.get::<Option<f64>, _>("Rating"),
-                ),
+                ChannelUserDataRow {
+                    is_favorite: r.get("IsFavorite"),
+                    rating: r.get("Rating"),
+                },
             )
         })
         .collect())
 }
 
-/// One channel of a tuner host's stored lineup, as the channel-mapping and
-/// guide-binding paths need it.
+/// One channel of a tuner host's stored lineup, as the guide-binding path
+/// needs it.
 ///
 /// The stored [`id`](Self::id) is Ferrofin's internal channel key;
 /// [`external_id`](Self::external_id) is the `ChannelInfo.Id` the owning
@@ -265,6 +428,8 @@ pub async fn channel_user_data(
 /// HDHomeRun channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunerLineupRow {
+    /// URL used by earlier channel mapping identifiers.
+    pub stream_url: String,
     /// The stored channel id (Ferrofin's internal key).
     pub id: String,
     /// The playlist's `tvg-id` — `ChannelInfo.TunerChannelId`.
@@ -273,8 +438,6 @@ pub struct TunerLineupRow {
     pub name: String,
     /// The channel number, or empty when the playlist carried none.
     pub number: String,
-    /// The stream URL the channel plays from.
-    pub stream_url: String,
     /// The tuner host's `ChannelInfo.Id` for this channel.
     pub external_id: String,
 }
@@ -322,10 +485,9 @@ pub async fn channel_recommendation_data(
 
 /// One tuner host's stored lineup, in playlist order.
 ///
-/// Backs the port of `ListingsManager.GetChannelsForListingsProvider`, which
-/// upstream re-parses the tuner's M3U on every call; Ferrofin already caches
-/// the parse in this table, so the same `ChannelInfo` fields are read back
-/// from it.
+/// Backs the guide refresh's channel binding, which reads it right after the
+/// refresh stored the lineup it fetched. The channel-mapping dialog reads each
+/// tuner live instead, as upstream's `GetChannelsForListingsProvider` does.
 ///
 /// # Errors
 ///
@@ -349,8 +511,8 @@ pub async fn tuner_lineup(
             tvg_id: r.get("TvgId"),
             name: r.get("Name"),
             number: r.get::<Option<String>, _>("Number").unwrap_or_default(),
-            stream_url: r.get("StreamUrl"),
             external_id: r.get("ExternalId"),
+            stream_url: r.get("StreamUrl"),
         })
         .collect())
 }
@@ -399,7 +561,8 @@ pub async fn all_program_ids(db: &Database) -> Result<Vec<String>, ServiceError>
 /// Deletes the programmes whose ids are listed.
 ///
 /// The second half of the [`all_program_ids`] pair: `CleanDatabase` deletes the
-/// stale rows one item at a time upstream; here they go in bind-limit chunks.
+/// stale rows one item at a time upstream; here they go in
+/// [`ferrofin_db::BATCH_BIND_CHUNK`]-sized chunks.
 ///
 /// # Errors
 ///
@@ -408,9 +571,10 @@ pub async fn delete_programs(db: &Database, ids: &[String]) -> Result<(), Servic
     delete_by_id(db, "FerrofinLiveTvPrograms", ids).await
 }
 
-/// The programme items among `ids` that have a tag in `ItemValues`, which the
-/// blocked and allowed tag rules read. An airing stored before the guide
-/// indexed its tags has none, so the guide refresh writes them once.
+/// The items among `ids` that have a tag in `ItemValues`, which the blocked
+/// and allowed tag rules read: the guide refresh asks it of its programmes and
+/// of its channels. An item stored before the guide indexed its tags has none,
+/// so the refresh writes them once.
 ///
 /// # Errors
 ///
@@ -469,7 +633,7 @@ pub(crate) async fn delete_programs_in(
     conn: &mut sqlx::SqliteConnection,
     ids: &[String],
 ) -> Result<(), ServiceError> {
-    for chunk in ids.chunks(IDS_PER_DELETE) {
+    for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
         delete_by_id_statement("FerrofinLiveTvPrograms", chunk)
             .build()
             .execute(&mut *conn)
@@ -479,7 +643,7 @@ pub(crate) async fn delete_programs_in(
     Ok(())
 }
 
-/// Deletes rows of `table` by id, in bind-limit chunks.
+/// Deletes rows of `table` by id, in [`ferrofin_db::BATCH_BIND_CHUNK`]-sized chunks.
 ///
 /// `table` is one of two crate-private literals, never caller input.
 async fn delete_by_id(
@@ -487,7 +651,7 @@ async fn delete_by_id(
     table: &'static str,
     ids: &[String],
 ) -> Result<(), ServiceError> {
-    for chunk in ids.chunks(IDS_PER_DELETE) {
+    for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
         delete_by_id_statement(table, chunk)
             .build()
             .execute(db.writer())
@@ -496,10 +660,6 @@ async fn delete_by_id(
     }
     Ok(())
 }
-
-/// How many ids one delete-by-id statement binds, under SQLite's
-/// 999-parameter limit.
-const IDS_PER_DELETE: usize = 500;
 
 /// The statement deleting the rows of `table` whose ids are `ids`.
 fn delete_by_id_statement(table: &'static str, ids: &[String]) -> sqlx::QueryBuilder<sqlx::Sqlite> {
@@ -721,7 +881,7 @@ pub async fn channel_stream_source(
 #[cfg(test)]
 #[allow(clippy::missing_errors_doc)] // test seeding helpers; every error is "the write failed"
 pub mod test_support {
-    use super::{Database, PROGRAM_SELECT, ProgramRow, db_err};
+    use super::{ChannelUserDataRow, Database, PROGRAM_SELECT, ProgramRow, db_err};
     use ferrofin_traits::error::ServiceError;
 
     /// From now on, counts each programme row written to `BaseItems` (an
@@ -783,13 +943,26 @@ pub mod test_support {
         plan(db, super::channel_program_rows_query(channel_id)).await
     }
 
-    /// The `EXPLAIN QUERY PLAN` details of [`super::channel_rows`]' statement
-    /// for `query`, in plan order.
-    pub async fn channel_rows_plan(
+    /// The `EXPLAIN QUERY PLAN` details of [`super::listed_channel_rows`]'
+    /// statement for `query`, `restrictions`, `stored_items_only` and `user`,
+    /// in plan order.
+    pub(crate) async fn channel_rows_plan(
         db: &Database,
         query: &super::LiveTvChannelQuery,
+        restrictions: super::UserRestrictions<'_>,
+        stored_items_only: bool,
+        user: Option<&str>,
     ) -> Result<Vec<String>, ServiceError> {
-        plan(db, super::channel_rows_query(query)).await
+        plan(
+            db,
+            super::channel_rows_query(
+                query,
+                restrictions,
+                stored_items_only,
+                super::ChannelOrder::Listing { user },
+            ),
+        )
+        .await
     }
 
     /// The `EXPLAIN QUERY PLAN` details of `qb`'s statement, in plan order.
@@ -862,6 +1035,20 @@ pub mod test_support {
         .map_err(db_err)
     }
 
+    /// Every channel item's `AncestorIds` rows as `(ItemId, ParentItemId)`,
+    /// ordered.
+    pub async fn channel_ancestors(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {
+        sqlx::query_as(
+            r#"SELECT a."ItemId", a."ParentItemId" FROM "AncestorIds" a
+               JOIN "BaseItems" bi ON bi."Id" = a."ItemId"
+               WHERE bi."Type" = ?1 ORDER BY 1, 2"#,
+        )
+        .bind(crate::projection::CHANNEL_TYPE_NAME)
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)
+    }
+
     /// The stored `BaseItems` programme-item rows as
     /// `(Id, ParentId, TopParentId, PresentationUniqueKey)`, id-ordered — what
     /// the guide refresh's `BaseItems` mirror wrote.
@@ -882,6 +1069,25 @@ pub mod test_support {
         .map_err(db_err)
     }
 
+    /// Every channel's `(Name, ImageUrl)`, name-ordered.
+    pub async fn channel_logos(
+        db: &Database,
+    ) -> Result<Vec<(String, Option<String>)>, ServiceError> {
+        sqlx::query_as(r#"SELECT "Name", "ImageUrl" FROM "FerrofinLiveTvChannels" ORDER BY "Name""#)
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    /// Every stored image row as `(Path, DateModified)`, the date as its stored
+    /// text, path-ordered.
+    pub async fn image_rows(db: &Database) -> Result<Vec<(String, Option<String>)>, ServiceError> {
+        sqlx::query_as(r#"SELECT "Path", "DateModified" FROM "BaseItemImageInfos" ORDER BY "Path""#)
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)
+    }
+
     /// Every programme item's genre links as `(Id, genre)`, ordered — the
     /// `ItemValues` the guide refresh's mirror wrote for its airings.
     pub async fn program_genre_links(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {
@@ -896,6 +1102,35 @@ pub mod test_support {
         .fetch_all(db.pool())
         .await
         .map_err(db_err)
+    }
+
+    /// Inserts `user_id`'s user data on the item `item_id_db` under the item's
+    /// own key, as a channel's is stored: `row`'s favourite and rating, and
+    /// `play_count` plays, the last at `last_played`, `played` or not.
+    pub async fn seed_user_data(
+        db: &Database,
+        item_id_db: &str,
+        user_id: &str,
+        row: &ChannelUserDataRow,
+        (play_count, played, last_played): (i32, bool, Option<&str>),
+    ) -> Result<(), ServiceError> {
+        sqlx::query(
+            r#"INSERT INTO "UserData"
+               ("ItemId","UserId","CustomDataKey","IsFavorite","Rating","PlayCount",
+                "PlaybackPositionTicks","Played","LastPlayedDate")
+               VALUES (?1, ?2, lower(?1), ?3, ?4, ?5, 0, ?6, ?7)"#,
+        )
+        .bind(item_id_db)
+        .bind(user_id)
+        .bind(row.is_favorite)
+        .bind(row.rating)
+        .bind(play_count)
+        .bind(played)
+        .bind(last_played)
+        .execute(db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     /// Marks an item favourite for a user, the way the playstate path stores it.

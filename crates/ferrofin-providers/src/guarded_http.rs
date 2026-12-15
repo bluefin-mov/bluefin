@@ -11,19 +11,22 @@
 //!
 //! Upstream follows redirects anywhere with a default `HttpClient`, both for
 //! images and in the OpenSubtitles plugin; the guard is an accepted
-//! divergence (owner decisions 2026-10-31 and 2026-11-03).
+//! divergence (owner decisions 2026-10-31 and 2026-11-03). Like that client,
+//! a fetch never follows a redirect from https to http, and its clients have
+//! the provider defaults ([`crate::http_client`]).
 
 use crate::destination::{self, DestinationPolicy, DestinationRefused, PublicOnlyResolver};
 use crate::rate_limit::{LimitedRequest as _, RateLimiter, RequestError, request_limits};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// Most redirects one fetch follows: reqwest's default policy
-/// (`redirect::Policy::default()`), which downloads went by until they followed
-/// redirects themselves, to vet each hop.
-pub(crate) const MAX_REDIRECTS: usize = 10;
+/// Why a URL, or a redirect, whose scheme is not http or https is not sent.
+const OTHER_SCHEME: &str = "a URL with a scheme other than http or https";
+
+/// The gate of each origin [`limiter_for`] was asked for.
+static LIMITERS: OnceLock<Mutex<HashMap<String, RateLimiter>>> = OnceLock::new();
 
 /// Image/CDN quotas are independent of metadata API quotas. Share a gate by
 /// origin across download callers, never one gate across unrelated hosts.
@@ -34,10 +37,7 @@ pub(crate) const MAX_REDIRECTS: usize = 10;
 /// every caller of one origin shares its pacing and cooldowns whatever it is
 /// counted as (METRICS.md rule 6).
 pub(crate) fn limiter_for(url: &str, label: &'static str) -> RateLimiter {
-    static LIMITERS: OnceLock<Mutex<HashMap<String, RateLimiter>>> = OnceLock::new();
-    let origin = reqwest::Url::parse(url)
-        .map(|url| url.origin().ascii_serialization())
-        .unwrap_or_default();
+    let origin = reqwest::Url::parse(url).map_or_default(|url| url.origin().ascii_serialization());
     LIMITERS
         .get_or_init(Mutex::default)
         .lock()
@@ -126,7 +126,12 @@ impl FetchKind {
     /// logged at `debug`, since a library can hold any number.
     fn unsent(&self, reason: &'static str) -> SendError {
         crate::rate_limit::note_request_failure();
-        tracing::debug!(reason, "{} not downloaded", self.noun);
+        tracing::debug!(
+            item_id = crate::rate_limit::request_item(),
+            reason,
+            "{} not downloaded",
+            self.noun
+        );
         SendError::Failed(reason)
     }
 }
@@ -140,9 +145,12 @@ pub(crate) enum SendError {
     /// The request through the origin's limiter failed: a transport failure
     /// or a cooldown.
     Request(RequestError),
-    /// No request could be made: a URL that does not parse, a redirect to
-    /// another scheme or past [`MAX_REDIRECTS`], a name a proxy would resolve
-    /// that the server cannot, or a client that could not be built.
+    /// No request could be made: a URL that does not parse or whose scheme
+    /// is not http or https, a redirect to another scheme, from https to
+    /// http or past
+    /// [`MAX_REDIRECTS`](ferrofin_util::http_client::MAX_REDIRECTS), a name
+    /// a proxy would resolve that the server cannot, or a client that could
+    /// not be built.
     Failed(&'static str),
 }
 
@@ -164,101 +172,45 @@ pub(crate) struct GuardedHttp {
     /// fails, rather than going out unguarded.
     vetted: Option<reqwest::Client>,
     /// Set when the environment configures a proxy
-    /// ([`destination::environment_proxy`]): the client that goes through it.
-    /// The proxy resolves names itself, out of the resolver's sight, so a name
-    /// is checked on the server's own answer before each request and pinned
-    /// to it ([`VettedAddresses`]) for the hosts the proxy settings exclude.
-    /// One client serves every request, so its connections are reused
-    /// (gl-1270).
+    /// ([`destination::environment_proxies`]): the client that goes through
+    /// it. The proxy resolves names itself, out of the resolver's sight, so a
+    /// name is checked on the server's own answer before each request; a host
+    /// it reaches directly (one `NO_PROXY` lists, or of a scheme no proxy
+    /// variable covers) is vetted again when its resolver
+    /// ([`PublicOnlyResolver::except_proxies`]) connects to it. One client
+    /// serves every request, so its connections are reused (gl-1270).
     proxied: Option<reqwest::Client>,
-    /// The proxied client's resolver.
-    pinned: Arc<VettedAddresses>,
     policy: Arc<dyn DestinationPolicy>,
     kind: &'static FetchKind,
 }
 
-/// The proxied client's resolver: a name resolves to the addresses
-/// [`GuardedHttp::client_for`] last vetted for it, which is where a host the
-/// proxy settings exclude is reached. A name never vetted, which is the
-/// proxy's own, gets the system's answer unchecked, since a proxy may well be
-/// private. A client per request with `resolve_to_addrs` did the same, but
-/// loaded the root certificates and connected afresh each time.
-///
-/// An entry is replaced by the next request to its host and never removed:
-/// a connection the pool finishes after its request has ended must still
-/// find it. So the map holds one entry per host fetched through the proxy.
-#[derive(Default)]
-struct VettedAddresses(Mutex<HashMap<String, Vec<SocketAddr>>>);
-
-impl VettedAddresses {
-    /// Sends `host` to `addresses`, just vetted for it, from now on. The port
-    /// is dropped: each connection takes its own URL's port. (Hosts compare
-    /// in lower case on both sides, so that a miss never falls through to the
-    /// unchecked lookup.)
-    fn pin(&self, host: &str, addresses: &[SocketAddr]) {
-        let addresses = addresses
-            .iter()
-            .map(|address| {
-                // `set_port`, not a new address: an IPv6 zone stays.
-                let mut address = *address;
-                address.set_port(0);
-                address
-            })
-            .collect();
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(host.to_ascii_lowercase(), addresses);
-    }
-}
-
-impl reqwest::dns::Resolve for VettedAddresses {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let pinned = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&name.as_str().to_ascii_lowercase())
-            .cloned();
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addresses = match pinned {
-                Some(addresses) => addresses,
-                None => destination::lookup(&host, 0).await.map_err(|failed| {
-                    Box::new(failed) as Box<dyn std::error::Error + Send + Sync>
-                })?,
-            };
-            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
 impl GuardedHttp {
     /// Clients refusing what `policy` refuses, through the environment's
-    /// proxy when `proxy`.
+    /// proxy when `proxy_hosts` is set: the proxies' hosts.
     pub(crate) fn new(
         policy: Arc<dyn DestinationPolicy>,
-        proxy: bool,
+        proxy_hosts: Option<Vec<String>>,
         kind: &'static FetchKind,
     ) -> Self {
-        let vetted = reqwest::Client::builder()
+        let vetted = crate::http_client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(PublicOnlyResolver::new(Arc::clone(&policy))))
             .build()
             .ok();
-        let pinned = Arc::new(VettedAddresses::default());
-        let proxied = proxy.then(|| {
-            reqwest::Client::builder()
+        let proxied = proxy_hosts.and_then(|proxy_hosts| {
+            crate::http_client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .dns_resolver(Arc::clone(&pinned))
+                .dns_resolver(Arc::new(PublicOnlyResolver::except_proxies(
+                    Arc::clone(&policy),
+                    proxy_hosts,
+                )))
                 .build()
                 .ok()
         });
         Self {
             vetted,
-            proxied: proxied.flatten(),
-            pinned,
+            proxied,
             policy,
             kind,
         }
@@ -272,13 +224,14 @@ impl GuardedHttp {
     ) -> Self {
         Self::new(
             policy,
-            destination::environment_proxy(|name| std::env::var_os(name)),
+            destination::environment_proxies(|name| std::env::var_os(name)),
             kind,
         )
     }
 
     /// GETs `url` through its origin's limiter, following redirects up to
-    /// [`MAX_REDIRECTS`] and vetting the destination of each.
+    /// [`MAX_REDIRECTS`](ferrofin_util::http_client::MAX_REDIRECTS) and
+    /// vetting the destination of each.
     pub(crate) async fn send(&self, url: &str) -> Result<Fetched, SendError> {
         self.send_checked(url, |_| true).await
     }
@@ -290,10 +243,15 @@ impl GuardedHttp {
         url: &str,
         allows: impl Fn(&reqwest::Url) -> bool + Send + Sync,
     ) -> Result<Fetched, SendError> {
-        let limiter = limiter_for(url, self.kind.label);
         let mut current =
             reqwest::Url::parse(url).map_err(|_| SendError::Failed("a URL that does not parse"))?;
-        let mut redirects = 0;
+        // Before the limiter: a gate is only ever picked for an http or https URL.
+        if !matches!(current.scheme(), "http" | "https") {
+            return Err(self.kind.unsent(OTHER_SCHEME));
+        }
+        let limiter = limiter_for(url, self.kind.label);
+        // Every URL asked for so far, as reqwest's redirect policy sees them.
+        let mut previous = vec![current.clone()];
         loop {
             if !allows(&current) {
                 return Err(self.kind.unsent("a URL outside this provider's policy"));
@@ -316,13 +274,14 @@ impl GuardedHttp {
                 }
                 return Ok(Fetched {
                     response,
-                    redirected: redirects > 0,
+                    redirected: previous.len() > 1,
                 });
             };
-            if redirects == MAX_REDIRECTS {
-                return Err(self.kind.unsent("too many redirects"));
+            // The provider client's rule: past MAX_REDIRECTS, or https to http.
+            if let Some(reason) = ferrofin_util::http_client::redirect_refusal(&previous, &next) {
+                return Err(self.kind.unsent(reason));
             }
-            redirects += 1;
+            previous.push(next.clone());
             current = next;
         }
     }
@@ -332,7 +291,7 @@ impl GuardedHttp {
     async fn client_for(&self, url: &reqwest::Url) -> Result<reqwest::Client, SendError> {
         let kind = self.kind;
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(kind.unsent("a URL with a scheme other than http or https"));
+            return Err(kind.unsent(OTHER_SCHEME));
         }
         let host = url
             .host_str()
@@ -357,13 +316,13 @@ impl GuardedHttp {
         // failure, unless a proxy would resolve it.
         let port = url.port_or_known_default().unwrap_or_default();
         let lookup = destination::resolve_vetted(self.policy.as_ref(), host, port);
-        let vetted = match tokio::time::timeout(request_limits().timeout, lookup).await {
-            Ok(Ok(addresses)) => Some(addresses),
+        let resolved = match tokio::time::timeout(request_limits().timeout, lookup).await {
+            Ok(Ok(_)) => true,
             Ok(Err(DestinationRefused::Private { host, address })) => {
                 kind.refused(&host, address);
                 return Err(SendError::Refused);
             }
-            Ok(Err(_)) | Err(_) => None,
+            Ok(Err(_)) | Err(_) => false,
         };
         let Some(proxied) = &self.proxied else {
             return self
@@ -371,13 +330,12 @@ impl GuardedHttp {
                 .clone()
                 .ok_or_else(|| kind.unsent("the HTTP client could not be built"));
         };
-        // Through the proxy, or straight to the vetted addresses for a host
-        // the proxy settings exclude.
-        let Some(addresses) = vetted else {
+        // Through the proxy, or straight to the host if the proxy settings
+        // do not cover it, where the proxied client's resolver vets it again.
+        if !resolved {
             kind.unresolvable_behind_a_proxy(host);
             return Err(kind.unsent("a host the server cannot resolve, behind a proxy"));
-        };
-        self.pinned.pin(host, &addresses);
+        }
         Ok(proxied.clone())
     }
 }
@@ -387,7 +345,7 @@ impl GuardedHttp {
     /// Clients that refuse nothing, for a test serving on loopback.
     pub(crate) fn open(kind: &'static FetchKind) -> Self {
         let nothing: fn(IpAddr) -> bool = |_| false;
-        Self::new(Arc::new(nothing), false, kind)
+        Self::new(Arc::new(nothing), None, kind)
     }
 }
 
@@ -425,19 +383,45 @@ mod tests {
         assert_eq!(subtitle.metric_label(), "opensubtitles");
     }
 
+    /// A URL whose scheme is not http or https is refused before a limiter
+    /// is picked for it: no gate is made for the origin it names.
+    #[tokio::test]
+    async fn a_url_of_another_scheme_is_refused_before_a_limiter_is_picked() {
+        let http = super::GuardedHttp::open(&KIND);
+        for (url, origin) in [
+            ("ftp://unpicked.example/a.png", "ftp://unpicked.example"),
+            (
+                "blob:https://unpicked.example/a.png",
+                "https://unpicked.example",
+            ),
+        ] {
+            let Err(error) = http.send(url).await else {
+                panic!("{url} was sent");
+            };
+            assert!(
+                matches!(error, super::SendError::Failed(super::OTHER_SCHEME)),
+                "{url}: {error:?}"
+            );
+            let limiters = super::LIMITERS
+                .get_or_init(std::sync::Mutex::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!limiters.contains_key(origin), "{url} picked a limiter");
+        }
+    }
+
     /// gl-1270: with a proxy configured, the requests to a named host go
     /// through one client, so the second reuses the first's connection
     /// instead of building a client and connecting again. (No proxy is set
-    /// in the test's environment, so the client reaches the host directly, at
-    /// the addresses vetted for it.)
+    /// in the test's environment, so the client reaches the host directly,
+    /// as one the proxy settings do not cover, and its resolver vets it.)
     #[tokio::test]
     async fn behind_a_proxy_requests_to_a_named_host_share_a_connection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
+        // Held on `::1` too, which `localhost` tries first (gl-1387).
+        let (listener, _ipv6) = crate::mock_http::loopback_listener().await;
         let port = listener.local_addr().expect("address").port();
         let connections = std::sync::Arc::new(AtomicUsize::new(0));
         let server = tokio::spawn({
@@ -464,7 +448,7 @@ mod tests {
             }
         });
         let nothing: fn(std::net::IpAddr) -> bool = |_| false;
-        let http = super::GuardedHttp::new(std::sync::Arc::new(nothing), true, &KIND);
+        let http = super::GuardedHttp::new(std::sync::Arc::new(nothing), Some(Vec::new()), &KIND);
         for _ in 0..2 {
             let fetched = http
                 .send(&format!("http://localhost:{port}/a.png"))
@@ -474,63 +458,40 @@ mod tests {
         }
         server.abort();
         assert_eq!(connections.load(Ordering::SeqCst), 1);
-        // It went to the addresses vetted for the name, pinned without a port.
-        let pins = http.pinned.0.lock().expect("pins");
-        let vetted = pins.get("localhost").expect("a pin for the name");
-        assert!(
-            vetted
-                .iter()
-                .all(|address| address.ip().is_loopback() && address.port() == 0),
-            "{vetted:?}"
-        );
     }
 
-    /// The proxied client's resolver answers a vetted name with the addresses
-    /// vetted for it, without their port, so that a request to another port
-    /// of the host still takes its own; any other name, the proxy's, with the
-    /// system's answer.
+    /// gl-1795: the proxied client vets every name it resolves itself (a
+    /// host it reaches directly), so no per-host pin has to outlive the
+    /// request: a name the policy refuses is refused at connect, and nothing
+    /// reaches the server behind it. (No proxy is set in the test's
+    /// environment, so the client reaches `localhost` directly.)
     #[tokio::test]
-    async fn the_proxied_resolver_answers_a_vetted_name_with_its_vetted_addresses() {
-        use reqwest::dns::Resolve as _;
-        let pinned = super::VettedAddresses::default();
-        pinned.pin(
-            "Images.Example",
-            &["203.0.113.7:8080".parse().expect("address")],
-        );
-        let vetted: Vec<std::net::SocketAddr> = pinned
-            .resolve("images.example".parse().expect("name"))
-            .await
-            .expect("pinned")
-            .collect();
-        assert_eq!(vetted, ["203.0.113.7:0".parse().expect("address")]);
-        let mut proxy = pinned
-            .resolve("localhost".parse().expect("name"))
-            .await
-            .expect("the system's answer");
-        assert!(proxy.all(|address| address.ip().is_loopback()));
-    }
-
-    /// The proxied client reaches a named host at the addresses last pinned
-    /// for it, whatever the system would answer (this name it cannot), and on
-    /// the URL's port, not the pin's.
-    #[tokio::test]
-    async fn the_proxied_client_connects_to_the_addresses_last_pinned_for_a_name() {
+    async fn the_proxied_client_vets_a_name_it_connects_to() {
         use crate::mock_http::MockServer;
         let server = MockServer::start_raw(vec![MockServer::raw_ok("", b"ok")]).await;
         let port = server.base_url.rsplit(':').next().expect("port");
-        let url = format!("http://pinned.invalid:{port}/a.png");
-        let nothing: fn(std::net::IpAddr) -> bool = |_| false;
-        let http = super::GuardedHttp::new(std::sync::Arc::new(nothing), true, &KIND);
+        let loopback: fn(std::net::IpAddr) -> bool = |address| address.is_loopback();
+        let http = super::GuardedHttp::new(std::sync::Arc::new(loopback), Some(Vec::new()), &KIND);
         let proxied = http.proxied.clone().expect("a proxied client");
 
-        // The server listens on 127.0.0.1 only.
-        http.pinned
-            .pin("pinned.invalid", &["127.0.0.2:9".parse().expect("address")]);
-        assert!(proxied.get(&url).send().await.is_err(), "nothing there");
-        http.pinned
-            .pin("pinned.invalid", &["127.0.0.1:9".parse().expect("address")]);
-        let response = proxied.get(&url).send().await.expect("the new pin");
-        assert_eq!(response.text().await.expect("body"), "ok");
-        assert_eq!(server.requests(), 1);
+        let error = proxied
+            .get(format!("http://localhost:{port}/a.png"))
+            .send()
+            .await
+            .expect_err("a loopback name is refused");
+        let refused = std::iter::successors(
+            Some(&error as &(dyn std::error::Error + 'static)),
+            |cause| cause.source(),
+        )
+        .find_map(|cause| cause.downcast_ref::<crate::destination::DestinationRefused>());
+        assert!(
+            matches!(
+                refused,
+                Some(crate::destination::DestinationRefused::Private { host, .. })
+                    if host == "localhost"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.requests(), 0);
     }
 }

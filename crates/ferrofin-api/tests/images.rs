@@ -21,7 +21,7 @@ use ferrofin_api::test_support::{
     FakeDevices, FakeDisplayPreferences, FakeFileSystem, FakeLocalization, FakeLyrics,
     FakeMediaSegments, FakeMediaSources, FakeMusic, FakePlaylists, FakeQuickConnect, FakeSearch,
     FakeSessions, FakeSimilarItems, FakeSubtitles, FakeSystem, FakeTasks, FakeTrickplay,
-    FakeTvSeries, FakeUserData, FakeUserViews,
+    FakeTvSeries, FakeUserData, FakeUserViews, fake_user_entity,
 };
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
@@ -70,38 +70,8 @@ impl Drop for TempImage {
 /// Builds a minimal [`UserEntity`]; every non-id field is a neutral zero value.
 fn user_entity(id: Uuid, username: &str) -> UserEntity {
     UserEntity {
-        id: id.to_string(),
-        audio_language_preference: None,
-        authentication_provider_id: String::new(),
-        cast_receiver_id: None,
-        display_collections_view: false,
-        display_missing_episodes: false,
-        enable_auto_login: false,
-        enable_local_password: false,
-        enable_next_episode_auto_play: false,
-        enable_user_preference_access: false,
-        hide_played_in_latest: false,
-        internal_id: 0,
-        invalid_login_attempt_count: 0,
-        last_activity_date: None,
-        last_login_date: None,
-        login_attempts_before_lockout: None,
-        max_active_sessions: 0,
-        max_parental_rating_score: None,
-        max_parental_rating_sub_score: None,
-        must_update_password: false,
         password: Some("hashed".to_owned()),
-        password_reset_provider_id: String::new(),
-        play_default_audio_track: false,
-        remember_audio_selections: false,
-        remember_subtitle_selections: false,
-        remote_client_bitrate_limit: None,
-        row_version: 0,
-        subtitle_language_preference: None,
-        subtitle_mode: 0,
-        sync_play_access: 0,
-        username: username.to_owned(),
-        normalized_username: username.to_uppercase(),
+        ..fake_user_entity(id, username)
     }
 }
 
@@ -430,13 +400,6 @@ impl LibraryManager for StubLibrary {
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         unimplemented!()
     }
-    async fn create_items(
-        &self,
-        _i: &[BaseItemEntity],
-        _p: Option<Uuid>,
-    ) -> Result<(), ServiceError> {
-        unimplemented!()
-    }
     async fn update_items(
         &self,
         _i: &[BaseItemEntity],
@@ -589,9 +552,6 @@ impl UserManager for StubUsers {
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
         unimplemented!()
     }
-    async fn get_user_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
-        unimplemented!()
-    }
     async fn initialize(&self) -> Result<(), ServiceError> {
         unimplemented!()
     }
@@ -626,6 +586,13 @@ impl UserManager for StubUsers {
         _remote_endpoint: &str,
         _is_user_session: bool,
     ) -> Result<Option<UserEntity>, ServiceError> {
+        unimplemented!()
+    }
+    async fn ensure_sign_in_allowed(
+        &self,
+        _user: &UserEntity,
+        _remote_endpoint: &str,
+    ) -> Result<(), ServiceError> {
         unimplemented!()
     }
     async fn get_authentication_providers(
@@ -675,6 +642,9 @@ struct StubProviders {
     /// asked for. `None` → no copy can be made.
     remote_copy: Option<String>,
     remote_asked: Arc<Mutex<Vec<String>>>,
+    /// What TheMovieDb's client configuration answers; `Err` → TMDb did not
+    /// answer.
+    tmdb_images: Mutex<Result<Option<ferrofin_model::dto::ConfigImageTypes>, &'static str>>,
 }
 
 #[async_trait]
@@ -738,9 +708,15 @@ impl ProviderManager for StubProviders {
     async fn delete_image(
         &self,
         item_id: Uuid,
-        _image_type: ImageType,
+        image_type: ImageType,
         image_index: Option<i32>,
     ) -> Result<(), ServiceError> {
+        // A Logo's file cannot be deleted; an Art's folder is gone.
+        match image_type {
+            ImageType::Logo => return Err(ServiceError::backend("permission denied")),
+            ImageType::Art => return Err(ServiceError::not_found("image folder not found")),
+            _ => {}
+        }
         self.deleted
             .lock()
             .expect("lock")
@@ -802,6 +778,15 @@ impl ProviderManager for StubProviders {
     }
     async fn get_refresh_queue(&self) -> Result<Vec<Uuid>, ServiceError> {
         unimplemented!()
+    }
+    async fn tmdb_image_configuration(
+        &self,
+    ) -> Result<Option<ferrofin_model::dto::ConfigImageTypes>, ServiceError> {
+        self.tmdb_images
+            .lock()
+            .expect("lock")
+            .clone()
+            .map_err(ServiceError::backend)
     }
 }
 
@@ -925,6 +910,15 @@ fn stubs(image_path: String, profile_path: String) -> Stubs {
             updates: Arc::new(Mutex::new(Vec::new())),
             remote_copy: None,
             remote_asked: Arc::new(Mutex::new(Vec::new())),
+            tmdb_images: Mutex::new(Ok(Some(ferrofin_model::dto::ConfigImageTypes {
+                secure_base_url: Some("https://image.tmdb.org/t/p/".to_owned()),
+                poster_sizes: Some(vec![
+                    "w92".to_owned(),
+                    "w2000".to_owned(),
+                    "original".to_owned(),
+                ]),
+                ..ferrofin_model::dto::ConfigImageTypes::default()
+            }))),
         }),
         elevated: false,
         restricted: false,
@@ -1442,6 +1436,37 @@ async fn item_image_by_index_serves_the_file() {
     assert_eq!(body, b"IDX0");
 }
 
+/// `{imageIndex}` binds as ASP.NET binds an `int` route value, with the rules
+/// of its query binder: trimmed, and the `0x`, `#` and `&h` hex forms read
+/// (gl-1664; measured on Jellyfin 12.4: each of these is a 200). A value no
+/// form reads is the binder's 400.
+#[rstest::rstest]
+#[case::hex("0x0", StatusCode::OK)]
+#[case::hash("%230", StatusCode::OK)]
+#[case::basic_hex("%26h0", StatusCode::OK)]
+#[case::padded("%20%200", StatusCode::OK)]
+#[case::plus("%2B0", StatusCode::OK)]
+#[case::word("first", StatusCode::BAD_REQUEST)]
+#[tokio::test]
+async fn item_image_by_index_binds_its_index_as_the_query_binder(
+    #[case] index: &str,
+    #[case] expected: StatusCode,
+) {
+    let img = TempImage::new(b"IDX0");
+    let s = stubs(img.path(), String::new());
+    let (status, body) = send(
+        &s,
+        "GET",
+        &format!("/Items/{ITEM_ID}/Images/Primary/{index}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+    if expected == StatusCode::OK {
+        assert_eq!(body, b"IDX0");
+    }
+}
+
 // A chapter thumbnail is not an item image row — it lives on the chapter
 // itself, so serving one has to resolve through the chapter seam (upstream
 // `BaseItem.GetImageInfo(ImageType.Chapter, index)`). Without this the player's
@@ -1610,6 +1635,7 @@ async fn remote_image_backdrop_is_served_from_its_local_copy() {
             updates: Arc::new(Mutex::new(Vec::new())),
             remote_copy: Some(copy.path()),
             remote_asked: Arc::clone(&asked),
+            tmdb_images: Mutex::new(Err("TheMovieDb did not answer")),
         }),
         ..stubs(img.path(), String::new())
     };
@@ -1650,6 +1676,7 @@ async fn a_live_tv_items_local_row_is_not_served_outside_the_metadata_directory(
             updates: Arc::new(Mutex::new(Vec::new())),
             remote_copy: Some(copy.path()),
             remote_asked: Arc::new(Mutex::new(Vec::new())),
+            tmdb_images: Mutex::new(Err("TheMovieDb did not answer")),
         }),
         ..stubs(img.path(), String::new())
     };
@@ -1727,6 +1754,18 @@ async fn by_name_genre_image_serves_the_file() {
     let (status, body) = send(&s, "GET", "/Genres/Drama/Images/Primary", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, b"GENREIMG");
+}
+
+/// The by-name kinds' `{imageIndex}` binds as the item's does (gl-1664).
+#[tokio::test]
+async fn by_name_image_by_index_binds_its_index_as_the_query_binder() {
+    let img = TempImage::new(b"GENREIMG");
+    let s = stubs(img.path(), String::new());
+    let (status, body) = send(&s, "GET", "/Genres/Drama/Images/Primary/0x0", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"GENREIMG");
+    let (status, _) = send(&s, "GET", "/Genres/Drama/Images/Primary/zero", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1938,6 +1977,87 @@ async fn delete_item_image_with_a_malformed_index_is_400() {
     assert!(s.providers.deleted.lock().expect("lock").is_empty());
 }
 
+/// gl-1119: `DeleteItemImage` declares one query member, `imageIndex`, so a
+/// malformed size, quality or overlay value is never read, and a missing item
+/// is then the `404`. Measured on 12.4.
+#[rstest::rstest]
+#[case::max_width(ITEM_ID, "maxWidth=x", StatusCode::NO_CONTENT, Some(0))]
+#[case::quality(ITEM_ID, "quality=x", StatusCode::NO_CONTENT, Some(0))]
+#[case::percent_played(ITEM_ID, "percentPlayed=x", StatusCode::NO_CONTENT, Some(0))]
+#[case::unplayed_count(ITEM_ID, "unplayedCount=x", StatusCode::NO_CONTENT, Some(0))]
+#[case::blank_image_index(ITEM_ID, "imageIndex=", StatusCode::NO_CONTENT, Some(0))]
+#[case::hex_image_index(ITEM_ID, "imageIndex=0x1", StatusCode::NO_CONTENT, Some(1))]
+#[case::missing_item(MISSING_ID, "maxWidth=x", StatusCode::NOT_FOUND, None)]
+#[tokio::test]
+async fn delete_item_image_binds_only_its_image_index(
+    #[case] item: Uuid,
+    #[case] query: &str,
+    #[case] expected: StatusCode,
+    #[case] deleted_index: Option<i32>,
+) {
+    let s = elevated_stubs(String::new(), String::new());
+    let uri = format!("/Items/{item}/Images/Primary?{query}");
+    let (status, _) = send(&s, "DELETE", &uri, None).await;
+    assert_eq!(status, expected, "{uri}");
+    let deleted = s.providers.deleted.lock().expect("lock").clone();
+    let expected_deleted: Vec<_> = deleted_index.map(|i| (ITEM_ID, i)).into_iter().collect();
+    assert_eq!(deleted, expected_deleted, "{uri}");
+}
+
+/// gl-1663: `DeleteImageAsync` throws for a file it cannot delete (`500`) or
+/// whose folder is gone (`DirectoryNotFoundException`, `404`), and
+/// `ExceptionMiddleware` answers the throw with its status and text/plain
+/// "Error processing request.", on both routes.
+#[rstest::rstest]
+#[case::unwritable("Logo", StatusCode::INTERNAL_SERVER_ERROR)]
+#[case::folder_gone("Art", StatusCode::NOT_FOUND)]
+#[tokio::test]
+async fn a_failed_item_image_delete_is_answered_as_a_throw(
+    #[case] image_type: &str,
+    #[case] expected: StatusCode,
+) {
+    let s = elevated_stubs(String::new(), String::new());
+    for uri in [
+        format!("/Items/{ITEM_ID}/Images/{image_type}"),
+        format!("/Items/{ITEM_ID}/Images/{image_type}/0"),
+    ] {
+        let (status, body) = send(&s, "DELETE", &uri, None).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (expected, &b"Error processing request."[..]),
+            "{uri}"
+        );
+    }
+}
+
+/// `DeleteItemImageByIndex` binds the route's `imageIndex` as a route int is
+/// bound: trimmed, and in the `0x`, `#` and `&h` hex forms; anything else is the
+/// binder's `400`, before the item is read.
+#[rstest::rstest]
+#[case::hex(ITEM_ID, "0x1", StatusCode::NO_CONTENT, Some(1))]
+#[case::hash(ITEM_ID, "%231", StatusCode::NO_CONTENT, Some(1))]
+#[case::padded(ITEM_ID, "%201", StatusCode::NO_CONTENT, Some(1))]
+#[case::malformed(ITEM_ID, "x", StatusCode::BAD_REQUEST, None)]
+#[case::malformed_missing_item(MISSING_ID, "x", StatusCode::BAD_REQUEST, None)]
+#[tokio::test]
+async fn delete_item_image_by_index_binds_its_route_index(
+    #[case] item: Uuid,
+    #[case] index: &str,
+    #[case] expected: StatusCode,
+    #[case] deleted_index: Option<i32>,
+) {
+    let s = elevated_stubs(String::new(), String::new());
+    let uri = format!("/Items/{item}/Images/Backdrop/{index}");
+    let (status, _) = send(&s, "DELETE", &uri, None).await;
+    assert_eq!(status, expected, "{uri}");
+    let expected_deleted: Vec<_> = deleted_index.map(|i| (ITEM_ID, i)).into_iter().collect();
+    assert_eq!(
+        *s.providers.deleted.lock().expect("lock"),
+        expected_deleted,
+        "{uri}"
+    );
+}
+
 #[tokio::test]
 async fn delete_item_image_missing_item_is_404() {
     let s = elevated_stubs(String::new(), String::new());
@@ -2020,8 +2140,11 @@ async fn update_item_image_index_missing_item_is_404() {
 
 // ---- TMDb client configuration ------------------------------------------------
 
+/// `TmdbController.TmdbClientConfiguration`: the images of the client
+/// configuration the provider manager's TMDb client fetched, as TMDb answered
+/// them (here a poster size no fixed list had).
 #[tokio::test]
-async fn tmdb_client_configuration_returns_image_config() {
+async fn tmdb_client_configuration_returns_tmdbs_image_config() {
     let s = stubs(String::new(), String::new());
     let (status, body) = send(&s, "GET", "/Tmdb/ClientConfiguration", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -2031,13 +2154,33 @@ async fn tmdb_client_configuration_returns_image_config() {
         config.secure_base_url.as_deref(),
         Some("https://image.tmdb.org/t/p/")
     );
-    assert!(
-        config
-            .poster_sizes
-            .as_deref()
-            .expect("poster sizes")
-            .contains(&"original".to_owned())
+    assert_eq!(
+        config.poster_sizes.as_deref(),
+        Some(["w92".to_owned(), "w2000".to_owned(), "original".to_owned()].as_slice())
     );
+}
+
+/// A configuration without images is a null result: `204`, as ASP.NET
+/// answers one.
+#[tokio::test]
+async fn tmdb_client_configuration_without_images_is_no_content() {
+    let s = stubs(String::new(), String::new());
+    *s.providers.tmdb_images.lock().expect("lock") = Ok(None);
+    let (status, body) = send(&s, "GET", "/Tmdb/ClientConfiguration", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(&body[..], b"", "no body");
+}
+
+/// TMDb answering no configuration fails the request as upstream's
+/// `GetConfigAsync` throw does through `ExceptionMiddleware` (`500`, the plain
+/// text body the settings page shows): no fixed sizes stand in for TMDb's.
+#[tokio::test]
+async fn tmdb_client_configuration_fails_when_tmdb_does_not_answer() {
+    let s = stubs(String::new(), String::new());
+    *s.providers.tmdb_images.lock().expect("lock") = Err("TheMovieDb did not answer");
+    let (status, body) = send(&s, "GET", "/Tmdb/ClientConfiguration", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(&body[..], b"Error processing request.");
 }
 
 // ---- user image upload --------------------------------------------------------
@@ -2964,10 +3107,103 @@ async fn the_positional_route_reads_its_query_string_transforms() {
         (options.fill_width, options.fill_height, options.blur),
         (Some(50), Some(20), Some(2))
     );
-    // The route's segments win: 100 wide, no height limit (`0`), JPEG.
-    assert_eq!((options.max_width, options.max_height), (Some(100), None));
+    // The route's segments win: 100 wide, a height of `0` as given, JPEG.
+    assert_eq!(
+        (options.max_width, options.max_height),
+        (Some(100), Some(0))
+    );
     assert_eq!(
         options.supported_output_formats,
         [ferrofin_model::drawing::ImageFormat::Jpg]
     );
+}
+
+/// gl-1212: `GetItemImage2` passes its route's sizes and tag on as given. A
+/// `0` size reaches the processor, where `HasDefaultOptions` counts it, so
+/// the image is re-encoded; a tag of `0` is a tag, with the year-long
+/// caching, its `ETag` and its `304`. Measured on 12.4.
+#[tokio::test]
+async fn the_positional_route_passes_a_zero_size_and_tag_on() {
+    let img = TempImage::new(b"IMAGEBYTES");
+    let processor = Arc::new(RecordingProcessor::default());
+    let mut s = stubs(img.path(), String::new());
+    s.processor = Some(processor.clone());
+    let uri = format!("/Items/{ITEM_ID}/Images/Primary/0/0/jpg/0/0/0/0");
+
+    let (status, headers, _) = send_with_headers(&s, &uri, &[]).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(headers["etag"], "\"0\"");
+    let options = processor
+        .asked
+        .lock()
+        .expect("asked lock")
+        .first()
+        .cloned()
+        .expect("the image was processed");
+    assert_eq!((options.max_width, options.max_height), (Some(0), Some(0)));
+    let (status, _, body) = send_with_headers(&s, &uri, &[("If-None-Match", "\"0\"")]).await;
+    assert_eq!((status, body.len()), (StatusCode::NOT_MODIFIED, 0));
+
+    // A negative size is passed on too (`HasDefaultOptions` counts it as well).
+    let uri = format!("/Items/{ITEM_ID}/Images/Primary/0/tag/jpg/-5/-5/0/0");
+    let (status, _, _) = send_with_headers(&s, &uri, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let options = processor
+        .asked
+        .lock()
+        .expect("asked lock")
+        .last()
+        .cloned()
+        .expect("the image was processed");
+    assert_eq!(
+        (options.max_width, options.max_height),
+        (Some(-5), Some(-5))
+    );
+}
+
+/// gl-1212: `GetItemImage2` takes `imageIndex`, `tag`, `format`, `maxWidth`,
+/// `maxHeight`, `percentPlayed` and `unplayedCount` from the route alone, so a
+/// malformed one in the query is never read, while the query members it
+/// declares are bound. Its route numbers bind as the query binder binds a
+/// number: hex, `#`, a sign and surrounding spaces. Measured on 12.4.
+#[rstest::rstest]
+#[case::query_max_width("0/tag/jpg/100/100/0/0?maxWidth=x", StatusCode::OK)]
+#[case::query_max_height("0/tag/jpg/100/100/0/0?maxHeight=x", StatusCode::OK)]
+#[case::query_percent_played("0/tag/jpg/100/100/0/0?percentPlayed=x", StatusCode::OK)]
+#[case::query_unplayed_count("0/tag/jpg/100/100/0/0?unplayedCount=x", StatusCode::OK)]
+#[case::query_image_index("0/tag/jpg/100/100/0/0?imageIndex=x", StatusCode::OK)]
+#[case::query_format("0/tag/jpg/100/100/0/0?format=x", StatusCode::OK)]
+#[case::query_width("0/tag/jpg/100/100/0/0?width=x", StatusCode::BAD_REQUEST)]
+#[case::query_quality("0/tag/jpg/100/100/0/0?quality=x", StatusCode::BAD_REQUEST)]
+#[case::query_fill_height("0/tag/jpg/100/100/0/0?fillHeight=x", StatusCode::BAD_REQUEST)]
+#[case::query_blur("0/tag/jpg/100/100/0/0?blur=x", StatusCode::BAD_REQUEST)]
+#[case::hex_image_index("0x0/tag/jpg/100/100/0/0", StatusCode::OK)]
+#[case::hash_max_width("0/tag/jpg/%2364/100/0/0", StatusCode::OK)]
+#[case::padded_unplayed_count("0/tag/jpg/100/100/0/%20%200", StatusCode::OK)]
+#[case::signed_max_height("0/tag/jpg/100/%2B100/0/0", StatusCode::OK)]
+#[case::malformed_image_index("x/tag/jpg/100/100/0/0", StatusCode::BAD_REQUEST)]
+#[case::malformed_max_width("0/tag/jpg/x/100/0/0", StatusCode::BAD_REQUEST)]
+#[case::malformed_percent_played("0/tag/jpg/100/100/x/0", StatusCode::BAD_REQUEST)]
+#[case::hex_percent_played("0/tag/jpg/100/100/0x0/0", StatusCode::BAD_REQUEST)]
+#[case::inf_percent_played("0/tag/jpg/100/100/inf/0", StatusCode::BAD_REQUEST)]
+#[case::thousands_percent_played("0/tag/jpg/100/100/1%2C000/0", StatusCode::OK)]
+#[case::blank_tag("0/%20/jpg/100/100/0/0", StatusCode::BAD_REQUEST)]
+#[case::padded_tag("0/%20tag%20/jpg/100/100/0/0", StatusCode::OK)]
+#[tokio::test]
+async fn the_positional_route_binds_what_its_action_declares(
+    #[case] tail: &str,
+    #[case] expected: StatusCode,
+) {
+    let img = TempImage::new(b"POSTER");
+    let s = stubs(img.path(), String::new());
+    for method in ["GET", "HEAD"] {
+        let uri = format!("/Items/{ITEM_ID}/Images/Primary/{tail}");
+        let (status, _) = send(&s, method, &uri, None).await;
+        assert_eq!(status, expected, "{method} {uri}");
+    }
 }

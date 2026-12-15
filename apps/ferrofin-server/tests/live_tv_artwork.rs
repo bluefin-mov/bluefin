@@ -5,8 +5,9 @@
 //! channel or programme row that is not a URL, stored before that rule, is
 //! served only from the internal metadata directory, where the metadata editor
 //! and an adopted Jellyfin database keep theirs. The same goes for what else a
-//! stored row reaches: the file a delete removes, the file a missing size is
-//! read from, and the file a collage draws.
+//! stored row reaches: the file a delete removes, the files a reorder
+//! exchanges, the file a missing size is read from, and the file a collage
+//! draws.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,9 @@ use ferrofin_traits::providers::MetadataRefreshOptions;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
+
+#[path = "support/guide_refresh.rs"]
+mod guide_refresh;
 
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASSWORD: &str = "live-tv-artwork-admin-pw";
@@ -43,8 +47,6 @@ const THUMB: i32 = 5;
 const PRIMARY: i32 = 0;
 /// `BaseItemImageInfos.ImageType` of a Backdrop image.
 const BACKDROP: i32 = 2;
-/// How long a lineup may take to appear after its tuner is saved.
-const LINEUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A booted server and an admin session.
 struct Fixture {
@@ -106,8 +108,8 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    /// Configures the playlist `m3u` and the guide `xmltv` and refreshes the
-    /// guide, through the routes the dashboard uses and the task's own call.
+    /// Configures the playlist `m3u` and the guide `xmltv` through the routes
+    /// the dashboard uses, and waits for the guide refresh they queue.
     async fn refresh_guide(&self, m3u: &str, xmltv: &str) {
         let playlist = self.temp.path().join("playlist.m3u");
         let guide = self.temp.path().join("guide.xml");
@@ -121,6 +123,7 @@ impl Fixture {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
+        let since = chrono::Utc::now();
         let (status, body) = self
             .admin(
                 "POST",
@@ -133,22 +136,10 @@ impl Fixture {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
-        // Each save queued a refresh, and a later refresh supersedes an earlier
-        // one's write. Once a lineup is listed they have all started, so the
-        // refresh below is the newest and has finished when it returns.
-        let deadline = std::time::Instant::now() + LINEUP_DEADLINE;
-        while self.listed("/LiveTv/Channels").await.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "no lineup appeared");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        self.wired
-            .state
-            .live_tv
-            .as_ref()
-            .expect("live tv is wired")
-            .refresh_guide()
-            .await
-            .expect("guide refresh");
+        // Each save queued the "Refresh Guide" task, and the second stopped the
+        // first's run: the guide is whole once the run that started after it has
+        // completed.
+        guide_refresh::guide_refreshed_since(self.wired.state.tasks.as_ref(), since).await;
     }
 
     async fn admin(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Bytes) {
@@ -186,6 +177,14 @@ impl Fixture {
     async fn delete_image(&self, item: &str, image: &str) {
         let uri = format!("/Items/{item}/Images/{image}");
         let (status, body) = self.admin("DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}: {body:?}");
+    }
+
+    /// Asserts the reorder of the item's first two Backdrops answers `204`, as
+    /// every outcome here does.
+    async fn reorder_backdrops(&self, item: &str) {
+        let uri = format!("/Items/{item}/Images/Backdrop/0/Index?newIndex=1");
+        let (status, body) = self.admin("POST", &uri, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{uri}: {body:?}");
     }
 
@@ -647,6 +646,114 @@ async fn a_delete_removes_a_stored_rows_file_only_from_the_metadata_directory() 
         .await;
     fixture.delete_image(&playlist, "Primary").await;
     assert!(!owned.exists(), "an adopted row's file stays on disk");
+}
+
+/// A reorder exchanges the files of a stored row only when both are in the
+/// internal metadata directory, and otherwise writes nothing, as upstream does
+/// for a URL row. Every other item keeps upstream's exchange, of expanded paths.
+#[tokio::test]
+async fn a_reorder_exchanges_stored_rows_files_only_in_the_metadata_directory() {
+    let fixture = fixture().await;
+    let (channel, show) = fixture.channel_and_programme().await;
+    let metadata = fixture.metadata();
+    let first = metadata.join("livetv").join("adopted").join("a.png");
+    let second = first.with_file_name("b.png");
+    std::fs::create_dir_all(first.parent().expect("parent")).expect("dir");
+    let beside = metadata.parent().expect("parent").join("art.png");
+    let linked = first.with_file_name("linked.png");
+    std::os::unix::fs::symlink(&beside, &linked).expect("symlink");
+    let resolves_beside = metadata
+        .join("livetv")
+        .join("..")
+        .join("..")
+        .join("art.png");
+    let write = |a: &[u8], b: &[u8]| {
+        std::fs::write(&first, a).expect("art");
+        std::fs::write(&beside, b).expect("art");
+    };
+    let contents = || {
+        (
+            std::fs::read_to_string(&first).expect("art"),
+            std::fs::read_to_string(&beside).expect("art"),
+        )
+    };
+
+    for item in [&channel, &show] {
+        for outside in [&beside, &resolves_beside, &linked] {
+            let (inside, outside) = (first.to_string_lossy(), outside.to_string_lossy());
+            for rows in [[&inside, &outside], [&outside, &inside]] {
+                write(b"inside", b"outside");
+                fixture
+                    .set_rows(item, &[(BACKDROP, rows[0]), (BACKDROP, rows[1])])
+                    .await;
+                fixture.reorder_backdrops(item).await;
+                assert_eq!(
+                    contents(),
+                    ("inside".to_owned(), "outside".to_owned()),
+                    "{rows:?}"
+                );
+            }
+        }
+
+        // Both in the metadata directory, one stored as an adopted database
+        // stores it: exchanged.
+        std::fs::write(&first, b"first").expect("art");
+        std::fs::write(&second, b"second").expect("art");
+        fixture
+            .set_rows(
+                item,
+                &[
+                    (BACKDROP, &first.to_string_lossy()),
+                    (BACKDROP, "%MetadataPath%/livetv/adopted/b.png"),
+                ],
+            )
+            .await;
+        fixture.reorder_backdrops(item).await;
+        assert_eq!(std::fs::read(&first).expect("art"), b"second");
+        assert_eq!(std::fs::read(&second).expect("art"), b"first");
+
+        // One file under two spellings has nothing to exchange.
+        fixture
+            .set_rows(
+                item,
+                &[
+                    (BACKDROP, &first.to_string_lossy()),
+                    (BACKDROP, "%MetadataPath%/livetv/adopted/a.png"),
+                ],
+            )
+            .await;
+        fixture.reorder_backdrops(item).await;
+        assert_eq!(std::fs::read(&first).expect("art"), b"second");
+    }
+
+    let playlist = fixture.playlist_of(&channel).await;
+    write(b"inside", b"outside");
+    let (inside, outside) = (first.to_string_lossy(), beside.to_string_lossy());
+    fixture
+        .set_rows(&playlist, &[(BACKDROP, &inside), (BACKDROP, &outside)])
+        .await;
+    fixture.reorder_backdrops(&playlist).await;
+    assert_eq!(
+        contents(),
+        ("outside".to_owned(), "inside".to_owned()),
+        "another item's files are exchanged as upstream"
+    );
+
+    // Upstream's paths are expanded, so adopted rows exchange too.
+    std::fs::write(&first, b"first").expect("art");
+    std::fs::write(&second, b"second").expect("art");
+    fixture
+        .set_rows(
+            &playlist,
+            &[
+                (BACKDROP, "%MetadataPath%/livetv/adopted/a.png"),
+                (BACKDROP, "%MetadataPath%/livetv/adopted/b.png"),
+            ],
+        )
+        .await;
+    fixture.reorder_backdrops(&playlist).await;
+    assert_eq!(std::fs::read(&first).expect("art"), b"second");
+    assert_eq!(std::fs::read(&second).expect("art"), b"first");
 }
 
 /// A row with no stored size reports its file's ratio only from the internal
