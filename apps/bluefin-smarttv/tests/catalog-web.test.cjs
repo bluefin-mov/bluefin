@@ -63,7 +63,7 @@ async function setup(reply,options={}){
 const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});
 test('smart TV primary navigation has the six requested categories with separate utilities',()=>{
  const nav=html.match(/<nav id="nav"[\s\S]*?<\/nav>/)[0];
- assert.deepEqual([...nav.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map(match=>match[1]),['Home','Sports','TV Shows','Movies','Live TV','Music']);
+ assert.deepEqual([...nav.matchAll(/<button[^>]*><svg[^>]*>.*?<\/svg>([^<]*)<\/button>/g)].map(match=>match[1]),['Home','Sports','TV Shows','Movies','Live TV','Music']);
  assert.match(html,/id="utilities"/);assert.match(html,/data-view="collections"/);
 });
 test('smart TV refined search queries every server page and counts duplicate source rows',async()=>{
@@ -1103,4 +1103,17 @@ test('public TV search retains seeded matches after provider failure and restore
  await t.content.querySelectorAll('button').find(button=>button.textContent==='Libraries & sources').onclick();
  assert.equal(t.content.querySelectorAll('button').some(button=>button.textContent==='Libraries & sources'),false);
  t.events.pagehide();
+});
+
+test('TV Sing follows offsets, boundaries and backward seeks on the playback clock',()=>{
+ const {lyricLines,lyricFrame}=require('../web/account-client.js');
+ const line={Text:'🎵 Sing',Start:10000000,Cues:[{Position:3,EndPosition:7,Start:15000000,End:20000000}]};
+ const words=lyricLines({Metadata:{Offset:-5000000},Lyrics:[line,{Text:'Next',Start:30000000}]});
+ assert.equal(lyricFrame(words,.4).index,-1);
+ assert.equal(lyricFrame(words,3).index,1);
+ assert.equal(lyricFrame(words,1).cue.from,3);
+ assert.equal(lyricFrame(words,1.5).cue,undefined);
+ line.Cues[0].Position=1;
+ assert.deepEqual(lyricLines({Lyrics:[line]})[0].cues,[]);
+ assert.throws(()=>lyricLines({Lyrics:[{Text:'X'.repeat(8193)}]}));
 });

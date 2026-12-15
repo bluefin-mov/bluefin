@@ -13,6 +13,12 @@ free titles without an account. Use the source controls to choose which
 collections appear. On Apple TV, select a playable Home card to play or
 resume it. Hold Select and choose **Details** for the full description.
 
+**Choose Apple TV navigation.** The top bar is the default. Go to
+**Library → Settings → Appearance** and select **Use sidebar** on the
+Navigation row. To switch back, open **More (…) → Settings → Appearance**
+and select **Use top bar**.
+Bluefin remembers this choice on that Apple TV.
+
 **Find something.** Search across the sources you have enabled. On Apple,
 open **Advanced search** to narrow by year, type or library. A channel can
 still play when its schedule is unavailable. For a game, the available

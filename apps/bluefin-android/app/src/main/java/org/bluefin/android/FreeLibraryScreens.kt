@@ -128,8 +128,11 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
         val feature = if (spotlight) available.asSequence().flatMap { it.second.asSequence() }
             .firstOrNull { it.playsVideoOnSelection && it.artwork != null } else null
         if (feature != null) key(feature.key) {
-            FreeLibraryCard(feature, access, ::current, play, details = { selected = feature },
-                modifier = Modifier.fillMaxWidth()) { FeaturedFilm(feature, television) }
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                FeaturedFilm(feature, television || maxWidth > 480.dp, play = {
+                    if (current() && access.permits(feature)) play(FreeLibraryPlayback(feature, access))
+                }, details = { selected = feature })
+            }
         }
         if (query.isNotEmpty()) Text("Free libraries", style = MaterialTheme.typography.titleLarge)
         if (!access.masterEnabled) Text("Free libraries are turned off.")
@@ -204,27 +207,50 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
     ), content = content)
 }
 
-@Composable private fun FeaturedFilm(item: FreeLibraryItem, wide: Boolean) {
-    val ink = Color(0xFF061727)
-    Box(Modifier.fillMaxWidth().heightIn(min = if (wide) 222.dp else 252.dp).background(ink)) {
-        Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
-            FreeLibraryArtworkView(item, Modifier.fillMaxWidth(if (wide) .66f else 1f).fillMaxHeight())
-            val fade = if (wide) Brush.horizontalGradient(0f to ink, .34f to ink, .73f to Color.Transparent)
-                else Brush.verticalGradient(0f to Color.Transparent, .68f to ink.copy(alpha = .92f), 1f to ink)
-            Box(Modifier.fillMaxSize().background(fade))
-        }
-        Column(Modifier.align(if (wide) Alignment.CenterStart else Alignment.BottomStart)
-            .fillMaxWidth(if (wide) .54f else 1f).padding(if (wide) 30.dp else 20.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(item.title, color = Color(0xFFCCD0D3), fontWeight = FontWeight.Bold,
+@Composable private fun FeaturedFilm(item: FreeLibraryItem, wide: Boolean, play: () -> Unit, details: () -> Unit) {
+    val subtitle = listOfNotNull(item.creator.takeIf(String::isNotBlank),
+        item.durationSeconds?.takeIf { it >= 60 }?.let { "${(it / 60).toInt()} min" }).joinToString("  ·  ")
+    HomeFeature(item.title, subtitle, wide, false, play, details) { FreeLibraryArtworkView(item, it) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable internal fun HomeFeature(title: String, subtitle: String, wide: Boolean, resume: Boolean,
+    play: () -> Unit, details: () -> Unit, artwork: @Composable (Modifier) -> Unit) {
+    val ink = MaterialTheme.colorScheme.surface
+    val copy: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(title, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.ExtraBold,
                 style = if (wide) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineMedium,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val subtitle = listOfNotNull(item.creator.takeIf(String::isNotBlank),
-                item.durationSeconds?.takeIf { it >= 60 }?.let { "${(it / 60).toInt()} min" }).joinToString("  ·  ")
-            if (subtitle.isNotEmpty()) Text(subtitle, color = Color(0xFFCCD0D3).copy(alpha = .86f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(6.dp))
-            Text("▶   Play", Modifier.background(Color(0xFFCCD0D3), RoundedCornerShape(50)).padding(horizontal = 26.dp, vertical = 10.dp),
-                color = ink, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (subtitle.isNotEmpty()) Text(subtitle, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .86f),
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val actions: @Composable () -> Unit = {
+                Button(onClick = play) { Text(if (resume) "▶  Resume" else "▶  Play", fontWeight = FontWeight.Bold) }
+                FilledTonalButton(onClick = details, colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .12f),
+                    contentColor = MaterialTheme.colorScheme.onSurface)) { Text("ⓘ  Details") }
+            }
+            if (wide) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { actions() }
+            else FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) { actions() }
+        }
+    }
+    if (wide) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 222.dp).background(ink)) {
+            Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                artwork(Modifier.fillMaxWidth(.58f).fillMaxHeight())
+                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
+                    0f to ink, .42f to ink, .71f to ink.copy(alpha = 0f))))
+            }
+            copy(Modifier.align(Alignment.CenterStart).fillMaxWidth(.46f).padding(10.dp))
+        }
+    } else {
+        Column(Modifier.fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(14.dp))) {
+                artwork(Modifier.fillMaxSize())
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                    .60f to ink.copy(alpha = 0f), 1f to ink)))
+            }
+            copy(Modifier.fillMaxWidth().padding(horizontal = 4.dp))
         }
     }
 }
@@ -251,7 +277,7 @@ private val bundledCatalogs = setOf("blender", "incompetech", "dvids", "ccmixter
             else -> null
         }
         if (icon != null) Icon(painterResource(destinationIcon(icon)), null, Modifier.fillMaxSize(.34f), tint = Color(0xFFCCD0D3))
-        else Text(item.title.take(1), style = MaterialTheme.typography.headlineLarge, color = Color(0xFFCCD0D3))
+        else Text(item.title.take(1), style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onSurface)
     }
 }
 

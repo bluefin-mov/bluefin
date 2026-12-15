@@ -168,6 +168,7 @@ struct OpenReader {
 type Completion = (u64, u64, Result<Reply>);
 
 pub struct Libraries {
+    covers: crate::public_live_directory_view::programmes::Guide,
     owner: u64,
     generation: u64,
     initialized: bool,
@@ -196,6 +197,7 @@ impl Default for Libraries {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            covers: Default::default(),
             owner: 1,
             generation: 0,
             initialized: false,
@@ -315,6 +317,7 @@ impl Libraries {
     pub(crate) fn refresh(&mut self, preferences: &Preferences) -> Result<()> {
         self.sources.clear();
         self.descriptors.clear();
+        self.covers = Default::default();
         self.seeds.clear();
         let response =
             local(&json!({"operation":"freeLibrarySources","country":preferences.country}))?
@@ -659,10 +662,7 @@ impl Libraries {
                 ui.heading("Public library results");
             }
         } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Free libraries");
-                ui.small("Independent films, music and books from their publishers");
-            });
+            ui.heading("Free libraries");
         }
         if !preferences.enabled {
             ui.label("Free libraries are off. Change Libraries & sources to restore them.");
@@ -709,6 +709,38 @@ impl Libraries {
             self.search_results(ui, preferences);
             return;
         }
+        self.covers.refresh(ui.ctx());
+        let feature = (scope == "all")
+            .then(|| {
+                self.sources
+                    .iter()
+                    .filter(|s| self.enabled(preferences, s))
+                    .filter_map(|s| self.seeds.get(text(s, "id")))
+                    .flatten()
+                    .find(|item| {
+                        video_on_selection(item)
+                            && self.allowed(preferences, item)
+                            && !text(&item["artwork"], "url").is_empty()
+                    })
+                    .cloned()
+            })
+            .flatten();
+        if let Some(item) = &feature {
+            let texture = self.covers.cover(ui.ctx(), text(&item["artwork"], "url"));
+            let (play, details) = crate::ui::feature_card(
+                ui,
+                text(item, "title"),
+                text(item, "creator"),
+                texture.as_ref(),
+                Some("Play"),
+            );
+            if play {
+                self.activate(ui.ctx(), preferences, item.clone());
+            }
+            if details {
+                self.select_details(item.clone());
+            }
+        }
         for source in self.sources.clone() {
             let id = text(&source, "id").to_owned();
             if !preferences
@@ -727,17 +759,18 @@ impl Libraries {
             {
                 continue;
             }
-            ui.add_space(14.0);
-            ui.heading(text(&source, "title"));
-            ui.label(text(&source, "description"));
             if !self.enabled(preferences, &source) {
-                ui.label(text(&source["eligibility"], "reason"));
                 continue;
             }
-            if ui
-                .button(format!("Browse {}", text(&source, "title")))
-                .clicked()
-            {
+            ui.add_space(18.0);
+            let browse = ui
+                .horizontal_wrapped(|ui| {
+                    ui.heading(text(&source, "title"));
+                    ui.add(egui::Button::new("Browse all").corner_radius(18))
+                        .clicked()
+                })
+                .inner;
+            if browse {
                 self.history.clear();
                 self.open(
                     &ui.ctx().clone(),
@@ -751,22 +784,93 @@ impl Libraries {
                 );
                 return;
             }
-            for item in self.seeds.get(&id).cloned().unwrap_or_default() {
-                if !matches_section(scope, text(&item, "kind")) || !self.allowed(preferences, &item)
-                {
-                    continue;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(text(&item, "title")).clicked() {
-                        self.activate(&ui.ctx().clone(), preferences, item.clone());
+            let items = self.seeds.get(&id).cloned().unwrap_or_default();
+            ui.push_id(("free-shelf", &id), |ui| {
+                ui.horizontal_top(|ui| {
+                    for item in items {
+                        if Some(&item) == feature.as_ref()
+                            || !matches_section(scope, text(&item, "kind"))
+                            || !self.allowed(preferences, &item)
+                        {
+                            continue;
+                        }
+                        let video = video_on_selection(&item);
+                        let width = if video { 216.0 } else { 150.0 };
+                        if ui.available_width() < width {
+                            break;
+                        }
+                        let title = text(&item, "title");
+                        let card = ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                let size = egui::vec2(width, if video { 122.0 } else { width });
+                                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                                if ui.is_rect_visible(rect) {
+                                    if let Some(tex) =
+                                        self.covers.cover(ui.ctx(), text(&item["artwork"], "url"))
+                                    {
+                                        crate::ui::paint_art(ui, &tex, rect);
+                                    } else {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            12.0,
+                                            ui.visuals().selection.bg_fill,
+                                        );
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            title.chars().next().unwrap_or(' '),
+                                            egui::FontId::proportional(44.0),
+                                            ui.visuals().selection.stroke.color,
+                                        );
+                                    }
+                                }
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(title).strong())
+                                        .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text(&item, "creator")).small(),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        let response = ui.interact(
+                            card.response.rect,
+                            card.response.id.with("open"),
+                            egui::Sense::click(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title)
+                        });
+                        if response.hovered() || response.has_focus() {
+                            ui.painter().rect_stroke(
+                                response.rect,
+                                10.0,
+                                (2.0, ui.visuals().text_color()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if response.gained_focus() {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
+                            self.activate(ui.ctx(), preferences, item.clone());
+                        }
+                        if response.secondary_clicked()
+                            || response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::I))
+                        {
+                            self.select_details(item.clone());
+                        }
+                        response
+                            .on_hover_text(format!("{title} · Right-click or press I for details"));
                     }
-                    if ui.button("Details").clicked() {
-                        self.select_details(item.clone());
-                    }
-                    ui.small(text(&item, "creator"));
-                    ui.small(text(&item["license"], "label"));
                 });
-            }
+            });
         }
     }
     fn search_request(&self) -> BrowseRequest {

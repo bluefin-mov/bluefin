@@ -789,16 +789,14 @@ struct TVHomeView: View {
         GeometryReader { viewport in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: BluefinTVLayout.sectionSpacing) {
-                    if store.home.resume.isEmpty && store.home.featured == nil {
-                        BluefinTVBrandHeading()
-                    }
                     if store.preview {
                         Label("Sample library", systemImage: "sparkles")
                             .font(.callout).foregroundStyle(.secondary)
                             .padding(.horizontal, BluefinTVLayout.contentInset)
                     }
                     if let featured = store.home.resume.first ?? store.home.featured {
-                        TVFeaturedItem(item: featured, height: min(460, max(320, viewport.size.height * 0.46)))
+                        FeaturedItem(item: featured, viewport: viewport.size)
+                            .padding(.horizontal, BluefinTVLayout.contentInset)
                     }
                     if (store.loading || (!store.initialHomeLoaded && !store.preview)) && store.home.latest.isEmpty && store.home.resume.isEmpty && store.home.nextUp.isEmpty {
                         ProgressView("Loading your library").padding(.horizontal, BluefinTVLayout.contentInset)
@@ -817,46 +815,6 @@ struct TVHomeView: View {
             }
         }
         .background(BluefinBackground())
-    }
-}
-
-private struct TVFeaturedItem: View {
-    @EnvironmentObject private var store: LibraryStore
-    let item: MediaItem
-    let height: CGFloat
-
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            Artwork(item: item, backdrop: true, thumbnailWidth: 1440, showsFallbackSymbol: false)
-            LinearGradient(colors: [BluefinStyle.deepNavy.opacity(0.97), BluefinStyle.deepNavy.opacity(0.50), .clear],
-                           startPoint: .bottomLeading, endPoint: .topTrailing)
-            VStack(alignment: .leading, spacing: 14) {
-                if item.resumeTicks > 0 {
-                    Label("Continue watching", systemImage: "play.circle.fill")
-                        .font(.callout.weight(.medium)).foregroundStyle(BluefinStyle.moonSilver)
-                }
-                Text(item.displayTitle).font(.largeTitle.weight(.bold)).lineLimit(2)
-                if !item.displaySubtitle.isEmpty { Text(item.displaySubtitle).font(.callout).foregroundStyle(BluefinStyle.moonSilver.opacity(0.8)) }
-                if let overview = item.Overview, !overview.isEmpty {
-                    Text(overview).font(.body).foregroundStyle(BluefinStyle.moonSilver.opacity(0.9)).lineLimit(2).frame(maxWidth: 780, alignment: .leading)
-                }
-                HStack(spacing: 20) {
-                    if !item.isContainer {
-                        Button { Task { await store.play(item) } } label: {
-                            Label(item.resumeTicks > 0 ? "Resume" : "Play", systemImage: "play.fill")
-                        }.bluefinActionStyle(primary: true).disabled(store.startingPlayback)
-                    }
-                    MediaNavigationLink(destination: .detail(item)) {
-                        Text(item.Type == "Series" ? "Episodes" : "Details")
-                    }.bluefinActionStyle()
-                }
-                .environment(\.colorScheme, .dark)
-                .focusSection()
-            }
-            .frame(maxWidth: 920, alignment: .leading)
-            .foregroundStyle(BluefinStyle.moonSilver).padding(40)
-        }.frame(height: height).clipShape(RoundedRectangle(cornerRadius: 28))
-            .padding(.horizontal, BluefinTVLayout.contentInset)
     }
 }
 

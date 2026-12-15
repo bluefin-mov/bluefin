@@ -17,7 +17,9 @@ import UIKit
     init() {
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
         let initialStore: LibraryStore
-        if #available(iOS 17, *), LibraryNavigationUITestFixture.requested {
+        if let port = GuideNavigationFixture.port {
+            initialStore = GuideNavigationFixture.makeStore(port: port)
+        } else if #available(iOS 17, *), LibraryNavigationUITestFixture.requested {
             initialStore = LibraryNavigationUITestFixture.makeStore()
         } else {
             initialStore = LibraryStore()
@@ -38,8 +40,17 @@ import UIKit
                 Color.clear.task { await BluefinDeviceLinks.shared.reportPublicIdentityIfRequested() }
             } else {
                 #if DEBUG && os(iOS) && targetEnvironment(simulator)
-                if #available(iOS 17, *), LibraryNavigationUITestFixture.requested {
+                if GuideNavigationFixture.port != nil {
+                    BluefinNavigation { LiveGuideView() }.environmentObject(store)
+                } else if #available(iOS 17, *), LibraryNavigationUITestFixture.requested {
                     LibraryNavigationUITestFixture(store: store)
+                } else {
+                    normalEntry
+                }
+                #elseif DEBUG && os(tvOS) && targetEnvironment(simulator)
+                if let suite = ProcessInfo.processInfo.environment["BLUEFIN_TV_TEST_SUITE"],
+                   let id = UUID(uuidString: suite), let defaults = UserDefaults(suiteName: "BluefinUITests." + id.uuidString) {
+                    normalEntry.defaultAppStorage(defaults)
                 } else {
                     normalEntry
                 }
@@ -1785,6 +1796,17 @@ private struct LibraryFeedback: ViewModifier {
     }
 }
 
+#if os(tvOS)
+enum TVNavigationLayout: String, CaseIterable {
+    static let preference = "bluefin.tv.navigation"
+    case topBar, sidebar
+
+    var title: String { self == .topBar ? "Top bar" : "Sidebar" }
+    var alternate: Self { self == .topBar ? .sidebar : .topBar }
+    var switchTitle: String { self == .topBar ? "Use sidebar" : "Use top bar" }
+}
+#endif
+
 struct LibraryTabs: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dynamicTypeSize) private var textSize
@@ -1796,6 +1818,7 @@ struct LibraryTabs: View {
     @State private var searchScope = UnifiedSearchScope.all
     @FocusState private var focusedSidebarCategory: Int?
     #if os(tvOS)
+    @AppStorage(TVNavigationLayout.preference) private var televisionLayout = TVNavigationLayout.topBar
     @State private var topShelfItem: MediaItem?
     @State private var topShelfRequest: URL?
     @State private var previousTab = BluefinCategory.home.rawValue
@@ -2003,7 +2026,7 @@ struct LibraryTabs: View {
         })
     }
 
-    @ViewBuilder private var televisionTabs: some View {
+    @ViewBuilder private var televisionTopBar: some View {
         if #available(tvOS 18, *) {
             TabView(selection: televisionSelection) {
                 ForEach(televisionCategories) { category in
@@ -2034,6 +2057,83 @@ struct LibraryTabs: View {
                 .accessibilityIdentifier("category-\(category.rawValue)")
         } else {
             Color.clear.accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private var televisionTabs: some View {
+        switch televisionLayout {
+        case .topBar: televisionTopBar
+        case .sidebar: televisionSidebar
+        }
+    }
+
+    private var televisionSidebar: some View {
+        GeometryReader { viewport in
+            HStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Button { utility = .connect } label: {
+                            HStack(spacing: 10) {
+                                BluefinMark().frame(width: 54, height: 54)
+                                Text("Bluefin").font(.system(.title3, design: .rounded).bold())
+                            }
+                        }
+                        .accessibilityLabel("Bluefin Connect")
+                        .accessibilityIdentifier("sidebar-bluefin-connect")
+                        .padding(.bottom, 16)
+                        ForEach(BluefinCategory.allCases) { category in
+                            let selected = selectedTab == category.rawValue
+                            Button { select(category.rawValue) } label: {
+                                BluefinSidebarRow(title: category.title, symbol: category.symbol, selected: selected)
+                            }
+                            .focused($focusedSidebarCategory, equals: category.rawValue)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityIdentifier("sidebar-category-\(category.rawValue)")
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 20).padding(.vertical, 24)
+                }
+                .frame(width: min(380, max(280, viewport.size.width * 0.22)))
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(BluefinStyle.decorativeLine).frame(width: 1)
+                }
+                .focusSection()
+                .accessibilityIdentifier("navigationSidebar")
+                VStack(spacing: 12) {
+                    ZStack(alignment: .trailing) {
+                        if selectedTab == BluefinCategory.home.rawValue {
+                            Text("Home").font(.headline).frame(maxWidth: .infinity)
+                        }
+                        HStack(spacing: 18) {
+                            Button { selectedTab = Self.searchTab } label: {
+                                Image(systemName: "magnifyingglass").frame(width: 58, height: 58)
+                            }.accessibilityLabel("Search")
+                            Button { selectedTab = Self.libraryTab } label: {
+                                Image(systemName: "ellipsis.circle").frame(width: 58, height: 58)
+                            }.accessibilityLabel("More")
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 14).padding(.vertical, 4)
+                        .background(.thinMaterial, in: Capsule())
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, BluefinTVLayout.contentInset)
+                    .focusSection()
+                    Group {
+                        if selectedTab == Self.searchTab { televisionSearch }
+                        else if selectedTab == Self.libraryTab { televisionLibrary }
+                        else if let category = BluefinCategory(rawValue: selectedTab) {
+                            categoryNavigation(category)
+                                .accessibilityIdentifier("category-\(category.rawValue)")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .focusSection()
+                }
+            }
+            .foregroundStyle(BluefinStyle.text)
+            .background(BluefinStyle.background)
         }
     }
 
@@ -2073,7 +2173,7 @@ struct LibraryTabs: View {
                         }
                         .bluefinActionStyle()
                         .accessibilityIdentifier("connect")
-                        MediaNavigationLink(destination: .account) {
+                        Button { utility = .account } label: {
                             televisionLibraryLabel("Settings", symbol: "gearshape")
                         }
                         .bluefinActionStyle()
@@ -2406,16 +2506,13 @@ private struct BluefinSidebarRow: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: symbol).frame(width: 28)
-            Text(title).lineLimit(1)
-                #if os(tvOS)
-                .fixedSize(horizontal: true, vertical: false)
-                #endif
+            Text(title).lineLimit(1).minimumScaleFactor(0.82)
             Spacer(minLength: 0)
         }
         .font(.callout.weight(selected ? .semibold : .medium))
-        .frame(minHeight: 48, alignment: .leading)
-        #if !os(tvOS)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        #if os(tvOS)
+        .padding(.vertical, 14).padding(.horizontal, 8)
         #endif
         .padding(.horizontal, 12)
         .foregroundStyle(selected || focused ? BluefinStyle.onPrimary : BluefinStyle.text)
@@ -3390,6 +3487,7 @@ struct SettingsView: View {
     @Environment(\.bluefinConnect) private var connect
     @AppStorage("bluefin.appearance") private var appearance = 0
     #if os(tvOS)
+    @AppStorage(TVNavigationLayout.preference) private var televisionLayout = TVNavigationLayout.topBar
     @AppStorage(TopShelfSnapshot.preference) private var showTopShelf = true
     #endif
     @EnvironmentObject private var store: LibraryStore
@@ -3415,6 +3513,21 @@ struct SettingsView: View {
             }
             if store.session != nil && !store.preview { HomeHistorySettings() }
             Section("Appearance") {
+                #if os(tvOS)
+                Button { televisionLayout = televisionLayout.alternate } label: {
+                    HStack(spacing: 20) {
+                        Label("Navigation", systemImage: televisionLayout == .topBar ? "menubar.rectangle" : "sidebar.left")
+                        Text(televisionLayout.title).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(televisionLayout.switchTitle)
+                        Image(systemName: "arrow.left.arrow.right")
+                    }
+                }
+                .accessibilityLabel("Navigation")
+                .accessibilityValue(televisionLayout.title)
+                .accessibilityHint(televisionLayout.switchTitle)
+                .accessibilityIdentifier("tvNavigationLayout")
+                #endif
                 Picker("Appearance", selection: $appearance) {
                     Text("System").tag(0)
                     Text("Light").tag(1)

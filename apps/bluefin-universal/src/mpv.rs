@@ -170,6 +170,7 @@ pub struct Snapshot {
     pub display_size: [usize; 2],
     pub audio_rate: usize,
     pub audio_channels: usize,
+    pub sing_unavailable: bool,
     pub codec: String,
     pub hwdec: String,
     pub source_transfer: String,
@@ -224,6 +225,7 @@ pub enum Command {
     Pause(bool),
     Seek(f64),
     Volume(f64),
+    ReduceCenter(f64),
     Stop,
 }
 pub struct Decoder {
@@ -479,6 +481,7 @@ impl Decoder {
                 let _ = ready_tx.send(Ok(()));
             }
             let mut initial_seek = Some(position);
+            let mut reducing_center = false;
             while !end.load(Ordering::Acquire) {
                 for command in rx.try_iter() {
                     let result = match command {
@@ -489,6 +492,29 @@ impl Decoder {
                             .command(handle, &["seek", &s.max(0.0).to_string(), "absolute+exact"]),
                         Command::Volume(v) => {
                             api.option(handle, "volume", &v.clamp(0.0, 100.0).to_string())
+                        }
+                        Command::ReduceCenter(amount) => {
+                            // A missing libavfilter must not terminate the song. Remove only
+                            // Bluefin's own named filter, preserving any other audio processing.
+                            if reducing_center {
+                                reducing_center = api
+                                    .command(handle, &["af", "remove", "@bluefin-sing"])
+                                    .is_err();
+                            }
+                            let stereo =
+                                api.number(handle, "audio-params/channel-count") == Some(2.0);
+                            if amount > 0.0 && stereo && !reducing_center {
+                                let cross = amount.clamp(0.0, 1.0) * 0.5;
+                                let keep = 1.0 - cross;
+                                let filter = format!(
+                                    "@bluefin-sing:lavfi=[pan=stereo|c0={keep:.5}*c0-{cross:.5}*c1|c1={keep:.5}*c1-{cross:.5}*c0]"
+                                );
+                                reducing_center =
+                                    api.command(handle, &["af", "add", &filter]).is_ok();
+                            }
+                            shared.lock().unwrap().sing_unavailable =
+                                reducing_center != (amount > 0.0);
+                            Ok(())
                         }
                         Command::Stop => {
                             end.store(true, Ordering::Release);

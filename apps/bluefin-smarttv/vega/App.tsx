@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {AppState, BackHandler, FlatList, Pressable, Image, Linking, ScrollView, Text, TextInput, useColorScheme, useWindowDimensions, View} from 'react-native';
 import {VideoPlayer, KeplerVideoSurfaceView} from '@amazon-devices/react-native-w3cmedia';
 import {useComponentInstance, AsyncStorage} from '@amazon-devices/react-native-kepler';
+import tvAccount from './account-client.cjs';
 import {Session, categories, searchScopes, searchLanes, mergeSearchPage} from './session.mjs';
 import {createAdaptive as hlsPlayer, createPublicAdaptive, createPublicLibraryAdaptive} from './HlsPlayer';
 import publicChannels from './public-live.json';
@@ -49,6 +50,8 @@ export function App({deviceId}: Props) {
   const [base,setBase] = useState(''), [username,setUsername] = useState(''), [password,setPassword] = useState('');
   const [signed,setSigned] = useState(false), [items,setItems] = useState<Item[]>([]), [term,setTerm] = useState('');
   const [status,setStatus] = useState(''), [playing,setPlaying] = useState(false);
+  const [song,setSong]=useState<{id:string;offset:number}|null>(null);
+  const [sing,setSing]=useState(false),[lyrics,setLyrics]=useState<any[]|null>(null);
   const [deviceConnect, setDeviceConnect] = useState(false);
   const peerOutput = useRef('');
   const peerInitialization = useRef<Promise<unknown> | undefined>(undefined);
@@ -96,7 +99,7 @@ export function App({deviceId}: Props) {
     const a = adaptive.current; adaptive.current = null;
     // Start capability revocation before potentially slow native destruction.
     const release = s?.stop();
-    setPlaying(false);
+    setPlaying(false);setSing(false);setSong(null);setLyrics(null);
     const retirement = Promise.allSettled([release,(async () => {
       if (peer) await initialization?.catch(() => {});
       try { p?.pause(); await bounded(Promise.resolve(a?.destroy())); }
@@ -250,7 +253,7 @@ export function App({deviceId}: Props) {
       const url = await session.current!.acquire(item.Id.replace(/-/g,''),kind,startTicks,tracks);
       if (own !== epoch.current || !active.current) { await session.current!.stop(); return; }
       setPlaying(true);setPlayerExpanded(true); running.current = true;
-      if (kind === 'audio') { p.src = url; await bounded(p.play()); }
+      if (kind === 'audio') { setSong({id:item.Id,offset:startTicks/1e7});p.src = url; await bounded(p.play()); }
       else { const a = hlsPlayer(p,() => {void stop();setStatus('HLS playback failed.');}); adaptive.current = a; await bounded(a.load(url)); await bounded(p.play()); }
       if (own !== epoch.current) return;
       setStatus(item.Name);
@@ -449,13 +452,16 @@ export function App({deviceId}: Props) {
   function control(label: string, action: () => Promise<unknown>, first = false, catalogue=false) {
     return <Pressable key={label} accessible accessibilityRole="button" accessibilityLabel={label} hasTVPreferredFocus={first}
       onFocus={() => setFocused(label)} onPress={() => catalogue?browseAction(action):run(action)}
-      style={{padding:16,margin:6,borderWidth:3,borderColor:focused === label ? palette.accent : palette.line,backgroundColor:focused === label ? palette.hover : palette.panel}}>
-      <Text style={{color:palette.text,fontSize:22}}>{label}</Text></Pressable>;
+      style={{paddingHorizontal:18,paddingVertical:13,margin:6,borderRadius:60,borderWidth:3,
+        borderColor:focused===label?palette.text:'transparent',backgroundColor:focused===label||first?palette.accent:palette.panel}}>
+      <Text style={{color:focused===label||first?'#061727':palette.text,fontWeight:'600',fontSize:22}}>{label}</Text></Pressable>;
   }
   function card(item:Item) {
     const progress=item.RunTimeTicks?Math.min(1,(item.UserData?.PlaybackPositionTicks||0)/item.RunTimeTicks):0;
     return <View key={item.Id} style={{width:210}}><Pressable accessible accessibilityRole="button" accessibilityLabel={item.Name}
       onFocus={()=>setFocused(item.Id)} onPress={()=>run(()=>openItem(item,true))}
+      onLongPress={libraryItemOnSelection(item)?()=>run(()=>openItem(item)):undefined}
+      accessibilityHint={libraryItemOnSelection(item)?'Hold for details':undefined}
       style={{width:190,height:['MusicAlbum','MusicArtist','Audio'].includes(item.Type)?190:['Movie','Series','Season'].includes(item.Type)?285:150,margin:10,backgroundColor:palette.panel,borderRadius:14,overflow:'hidden',
        borderWidth:3,borderColor:focused===item.Id?palette.accent:palette.line}}>
       <AccountArtwork client={session.current} item={item}/>
@@ -464,7 +470,6 @@ export function App({deviceId}: Props) {
         {progress>0&&<View style={{height:4,backgroundColor:'#CCD0D3',marginTop:8}}><View style={{height:4,width:(progress*100+'%') as any,backgroundColor:'#8289A5'}}/></View>}
       </View>
     </Pressable>
-    {libraryItemOnSelection(item)&&control('Details for '+item.Name,()=>openItem(item),false,true)}
     </View>;
   }
   function cards(values:Item[]){return <View style={{flexDirection:'row',flexWrap:'wrap'}}>{values.map(card)}</View>;}
@@ -481,6 +486,16 @@ export function App({deviceId}: Props) {
     </View>;
   }
   function seek(delta: number) { if(publicKind.current==='live')return Promise.resolve();const p = video.current; if (p && Number.isFinite(p.duration)) p.currentTime = Math.max(0,Math.min(p.duration,p.currentTime+delta)); return Promise.resolve(); }
+  useEffect(()=>{
+    if(!sing||!song||!playerExpanded)return;
+    const controller=new AbortController(),account=session.current;
+    setLyrics(null);
+    void account?.account.lyrics(song.id,controller.signal).then((value:any[])=>{
+      if(!controller.signal.aborted&&session.current===account)setLyrics(value);
+    }).catch(()=>{if(!controller.signal.aborted)setLyrics([]);});
+    return()=>controller.abort();
+  },[song,sing,playerExpanded]);
+  const lyric=tvAccount.lyricFrame(lyrics||[],clock.position+(song?.offset||0));
   const renderedPlayer = video.current;
   return <View style={{flex:1,backgroundColor:palette.background,padding:television?30:16}}>
     {!deviceConnect && <View style={{flexDirection:'row',justifyContent:'space-between',alignItems:'center'}}>
@@ -516,10 +531,12 @@ export function App({deviceId}: Props) {
       </>}
       {!!connected&&connected.kind==='pairing'&&control('Continue saved connection',async()=>{const client=accountClient();await applyAccount(await client.proceed(),client);})}
       {control('Cancel saved connection',cancelAccount,false,true)}
-    </ScrollView> : utility==='connectedDevice'?<ConnectedLibraryDeviceView palette={palette} onBack={()=>setUtility('account')}/>:utility==='public'?<View style={{flex:1}}>{control('Back to your connected library',async()=>{setUtility(null);},false,true)}{publicView()}</View>:<ScrollView>
-      <View style={{flexDirection:'row',flexWrap:'wrap'}}>
-        {categories.map((name:string)=>control(name,()=>chooseCategory(name),name===category,true))}
-      </View>
+    </ScrollView> : utility==='connectedDevice'?<ConnectedLibraryDeviceView palette={palette} onBack={()=>setUtility('account')}/>:utility==='public'?<View style={{flex:1}}>{control('Back to your connected library',async()=>{setUtility(null);},false,true)}{publicView()}</View>:<View style={{flex:1,flexDirection:television?'row':'column'}}>
+      <ScrollView horizontal={!television} style={television?{width:Math.min(320,dimensions.width*.22),flexGrow:0,
+        borderRightWidth:1,borderColor:palette.accent}:{flexGrow:0,maxHeight:85}}>
+        {categories.map((name:string)=>control(name,()=>chooseCategory(name),!utility&&name===category,true))}
+      </ScrollView>
+      <ScrollView style={{flex:1,paddingHorizontal:television?24:0}}>
       <View style={{flexDirection:'row',flexWrap:'wrap'}}>
         {control('Search',openSearch,false,true)}{control('Collections',openCollections,false,true)}
         {control('Free libraries & public Sports',async()=>{setPublicSection('Home');setUtility('public');},false,true)}
@@ -569,11 +586,13 @@ export function App({deviceId}: Props) {
         </>}
       </View>:utility==='collections'?<View><Text style={{color:palette.text,fontSize:28}}>Collections</Text>{cards(items)}{categoryPage&&categoryPage.next<categoryPage.total&&control('More titles',moreCategory,false,true)}</View>:<>
         {category==='Home'?<View>
-          {featured&&<View style={{height:380,borderRadius:20,overflow:'hidden',backgroundColor:palette.panel,marginVertical:20}}>
-            <AccountArtwork client={session.current} item={featured} backdrop/>
-            <View style={{position:'absolute',bottom:0,left:0,right:0,padding:24,backgroundColor:'#061727cc'}}>
-              <Text style={{color:'#CCD0D3',fontSize:18}}>FEATURED</Text><Text style={{color:'#CCD0D3',fontSize:40}}>{featured.Name}</Text>
-              <View style={{flexDirection:'row',flexWrap:'wrap'}}>
+          {featured&&<View style={{flexDirection:television?'row-reverse':'column',alignItems:'center',marginVertical:20}}>
+            <View style={{width:television?'57%':'100%',aspectRatio:16/9,overflow:'hidden'}}>
+              <AccountArtwork client={session.current} item={featured} backdrop/>
+            </View>
+            <View style={{width:television?'43%':'100%',padding:14}}>
+              <Text numberOfLines={3} style={{color:palette.text,fontSize:television?46:32,fontWeight:'800'}}>{featured.Name}</Text>
+              <View style={{alignItems:'flex-start'}}>
                 {['Movie','Episode','Audio'].includes(featured.Type)&&control(featured.UserData?.PlaybackPositionTicks?'Resume':'Play',()=>play(featured,featured.UserData?.PlaybackPositionTicks||0))}
                 {control('Details',()=>openItem(featured),false,true)}
               </View>
@@ -582,7 +601,6 @@ export function App({deviceId}: Props) {
           {shelves.map((shelf,index)=><View key={shelf.title+index}><Text style={{color:palette.text,fontSize:28,marginTop:20}}>{shelf.title}</Text><ScrollView horizontal>{shelf.items.map(card)}</ScrollView></View>)}
           {!shelves.length&&<Text style={{color:palette.muted}}>Open Collections to browse the titles available to your account.</Text>}
         </View>:<View>
-          <Text style={{color:palette.text,fontSize:28}}>{category}</Text>
           {category==='Live TV'&&freeTV()}
           {category==='Sports'&&control('Explore all sports and leagues', async()=>{setPublicSection('Sports');setUtility('public');},false,true)}
           {category==='Sports'&&sports.map((game,index)=><View key={index} style={{padding:20,marginVertical:10,backgroundColor:palette.panel,borderRadius:14}}>
@@ -593,12 +611,23 @@ export function App({deviceId}: Props) {
           {cards(items)}{categoryPage&&categoryPage.next<categoryPage.total&&control('More titles',moreCategory,false,true)}
         </View>}
       </>}
-    </ScrollView>}
+    </ScrollView></View>}
 
     {playing && !playerExpanded && !deviceConnect && control('Now Playing',async()=>{setPlayerExpanded(true);})}
     {playing && renderedPlayer ? <View accessibilityViewIsModal={playerExpanded} style={playerExpanded?{position:'absolute',top:0,bottom:0,left:0,right:0,zIndex:10,backgroundColor:palette.background,padding:television?24:12}:{position:'absolute',width:1,height:1,opacity:0}}>
       <View style={{flexDirection:'row',justifyContent:'space-between'}}>{control('Done',async()=>setPlayerExpanded(false))}<Text style={{color:palette.text,fontSize:26}}>Now Playing</Text>{control('Stop',stop)}</View>
       <View style={{flex:1}}><KeplerVideoSurfaceView style={{flex:1}} onSurfaceViewCreated={handle=>renderedPlayer.setSurfaceHandle(handle)} onSurfaceViewDestroyed={handle=>renderedPlayer.clearSurfaceHandle(handle)}/>
+        {song&&sing&&<ScrollView style={{position:'absolute',top:0,bottom:0,left:0,right:0,backgroundColor:palette.background,padding:28}}>
+          {!lyrics?<Text style={{color:palette.text}}>Finding lyrics…</Text>:!lyrics.length?
+            <Text style={{color:palette.text}}>No lyrics available for this track.</Text>:
+            lyrics.map((line,index)=>{
+              if(lyric.index>=0&&(index<lyric.index-1||index>lyric.index+3))return null;
+              const current=index===lyric.index,cue=current&&lyric.cue;
+              return <Text key={index} style={{color:palette.text,opacity:current?1:.7,fontWeight:current?'700':'500',fontSize:34,marginBottom:14}}>
+                {cue?<>{line.text.slice(0,cue.from)}<Text style={{backgroundColor:palette.accent,color:'#061727'}}>{line.text.slice(cue.from,cue.to)}</Text>{line.text.slice(cue.to)}</>:line.text}
+              </Text>;
+            })}
+        </ScrollView>}
         {publicNow&&['audio','audiobook'].includes(publicNow.item.kind)&&<View style={{position:'absolute',top:0,bottom:0,left:0,right:0,backgroundColor:palette.background,alignItems:'center',justifyContent:'center'}}>
           {publicNow.item.artwork?.url&&<Image source={{uri:publicNow.item.artwork.url}} resizeMode="contain" style={{width:'70%',height:'65%'}}/>}
           <Text style={{color:palette.text,fontSize:30,textAlign:'center'}}>{publicNow.item.title}</Text><Text style={{color:palette.muted,fontSize:22}}>{publicNow.item.creator}</Text>
@@ -607,6 +636,7 @@ export function App({deviceId}: Props) {
       {publicNow&&<><Text style={{color:palette.text,fontSize:25}}>{publicNow.item.title}</Text><Text style={{color:palette.muted,fontSize:17}}>{publicNow.item.attribution}</Text></>}
       {publicKind.current!=='live'&&<Text accessibilityLabel="Playback elapsed time" style={{color:palette.muted,fontSize:20}}>{Math.floor(clock.position/60)}:{String(Math.floor(clock.position%60)).padStart(2,'0')} / {Math.floor(clock.duration/60)}:{String(Math.floor(clock.duration%60)).padStart(2,'0')}</Text>}
       <View style={{flexDirection:'row',flexWrap:'wrap'}}>
+        {song&&control(sing?'Close Sing':'Sing',async()=>setSing(!sing))}
         {publicNow&&control('Previous chapter',()=>publicStep(-1))}
         {control('Play / pause',async()=>{const p=video.current;if(p){if(p.paused)await p.play();else p.pause();}})}
         {publicKind.current!=='live'&&<>{control('Back 10 seconds',()=>seek(-10))}{control('Forward 30 seconds',()=>seek(30))}</>}

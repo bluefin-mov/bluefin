@@ -924,7 +924,7 @@ private fun MeshRequestQr(state: MeshConnectionUi, attempt: String, television: 
         finally { encoded?.fill(0) }
     }
     PasskeyQrImage(bitmap, error, dark, television, title = "Connect this device",
-        description = "Scan this Bluefin request to approve this device")
+        description = "Scan this Bluefin request to approve this device", connect = true)
 }
 
 @Composable

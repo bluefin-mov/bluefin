@@ -1076,6 +1076,15 @@ class MeshInputPolicyTest {
         assertEquals("tv-attempt", state.view?.attemptId)
     }
 
+    @Test fun connectionImagesKeepUniformCellWidthsOnSmallPhonesAndTvs() {
+        val source = (101 + 8) * 8
+        assertEquals(218, connectQrSide(source, 288))
+        assertEquals(436, connectQrSide(source, 520))
+        assertEquals(654, connectQrSide(source, 678))
+        assertEquals(190, connectQrSide(source, 190))
+        assertEquals(288, connectQrSide(512, 288))
+    }
+
     @Test fun approvedQrBytesAreOnlyDecodedAfterPngAndAllocationBounds() {
         assertTrue(meshQrBoundsAllowed(1024 * 1024, "image/png", 2048, 2048))
         assertFalse(meshQrBoundsAllowed(1024 * 1024 + 1, "image/png", 2048, 2048))

@@ -31,6 +31,8 @@ pub enum Command {
     Pause(bool),
     Seek(f64),
     Volume(f64),
+    #[cfg(not(target_arch = "wasm32"))]
+    ReduceCenter(String, f64),
     Stop,
     /// Per-command receipt; a previous cleanup flag cannot acknowledge this stop.
     StopReceipt(mpsc::Sender<Result<()>>),
@@ -275,6 +277,7 @@ impl Backend {
                 "pause" => Command::Pause(value != 0.0),
                 "seek" => Command::Seek(value),
                 "volume" => Command::Volume(value),
+                "reduce-center" => Command::ReduceCenter(value),
                 _ => return Err("Invalid player command".into()),
             });
             Ok(())
@@ -397,6 +400,16 @@ async fn run(
                             state.lock().unwrap().message = e;
                         }
                         a.elapsed = 50;
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Command::ReduceCenter(owner, amount) => {
+                    if let Some(a) = &active
+                        && a.plan.play_session == owner
+                        && a.plan.item.kind == "Audio"
+                        && amount.is_finite()
+                    {
+                        let _ = a.backend.control("reduce-center", amount.clamp(0.0, 1.0));
                     }
                 }
                 Command::Volume(value) => {

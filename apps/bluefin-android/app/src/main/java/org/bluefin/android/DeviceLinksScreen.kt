@@ -335,14 +335,22 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
 
     val view = state.view
     val invite = view?.invitation?.takeIf { it.expiresAtUnixMs > now }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-        .semantics { contentDescription = "Bluefin standalone Connect" },
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(invite?.handle) { if (invite != null) scroll.scrollTo(0) }
+    val code: @Composable () -> Unit = {
+        if (invite != null) key(invite.handle) { DeviceLinkQr(core, invite, television) }
+    }
+    val controls: @Composable ColumnScope.(Boolean) -> Unit = { inlineCode ->
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Bluefin Connect", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
             TextButton(onClick = done) { Text("Done") }
         }
-        Text("Scan the QR code or enter the eight characters shown on your other device.")
+        if (invite == null) {
+            Text("Scan a QR code or enter the eight characters from your other device.")
+        } else {
+            if (inlineCode) code()
+            Text("Scan this code with your other device to connect.")
+        }
         if (libraryProgress.message.isNotEmpty()) Text(libraryProgress.message)
         libraryProgress.shortCode?.takeIf { invite == null }?.let {
             Text("Library approval code", style = MaterialTheme.typography.labelLarge)
@@ -365,7 +373,6 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                         .setPrimaryClip(ClipData.newPlainText("Bluefin connection code", short))
                 }) { Text("Copy connection code") }
             }
-            key(invite.handle) { DeviceLinkQr(core, invite, television) }
             Text("You can leave this screen. Bluefin resumes when the devices are available.")
             OutlinedButton(onClick = { scope.launch { state.closeCode() } }, enabled = !state.busy) { Text("Cancel one-time code") }
         } else {
@@ -440,6 +447,19 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         OutlinedButton(onClick = account, enabled = !state.busy && !importing) { Text("Connect a library account") }
         Spacer(Modifier.height(24.dp))
     }
+    // Keep all four quiet margins in view even on 720p televisions. Only the
+    // instructions scroll in landscape, including when new notices arrive.
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val split = invite != null && maxWidth >= 600.dp && maxWidth > maxHeight && maxHeight >= 312.dp
+        val side = minOf(maxWidth * .48f, maxHeight - 72.dp, 520.dp)
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+            Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scroll)
+                .semantics { contentDescription = "Bluefin standalone Connect" },
+                verticalArrangement = Arrangement.spacedBy(12.dp)) { controls(!split) }
+            if (split) Column(Modifier.width(side).align(Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally) { code() }
+        }
+    }
     peerToForget?.let { peer ->
         AlertDialog(onDismissRequest = { peerToForget = null },
             title = { Text("Remove this saved device?") },
@@ -471,7 +491,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         finally { bytes?.fill(0) }
     }
     PasskeyQrImage(bitmap, problem, dark, television, title = "Connect devices",
-        description = "Scan this one-use Bluefin device connection QR code")
+        description = "Scan this one-use Bluefin device connection QR code", connect = true)
 }
 
 

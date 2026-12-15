@@ -781,6 +781,8 @@
       grantURL(result.releaseUrl,true);const path=grantURL(result.mediaUrl,false);
       if(captured!==accountClient.session||own!==playbackGeneration||document.hidden){await request(result.releaseUrl,'DELETE').catch(function(){});throw Error('Playback was cancelled.');}
       await accountClient.media(path,kind);lease=result;current=item;
+      node('sing').hidden=kind!=='audio';
+      singOffset=kind==='audio'?(start||0)/1e7:0;
       accountMedia ||= window.BluefinTVAccountMedia.create({engine:window.BluefinTVDeviceEngine.load,account:accountClient,element:node('video'),
         ended:function(){guard(stop);},failed:function(error){guard(stop);showError(error);}});
       node('playingTitle').textContent=item.Name||'Now playing';node('now').hidden=false;document.body.classList.add('playing');
@@ -789,7 +791,7 @@
     }).catch(function(error){return stop().then(function(){throw error;});}).finally(function(){busy=false;});
   }
   function report(path,keepalive){if(!lease||!current||!token)return Promise.resolve();var position=output().position();return request(path,'POST',{ItemId:current.Id,PlaySessionId:lease.playSessionId,PositionTicks:Math.round(position.position*10000000),IsPaused:!!position.paused,CanSeek:position.duration>0,PlayMethod:'Transcode'},keepalive).catch(function(){/* Reporting never elevates playback rights or retries account writes. */});}
-  function stop(){playbackGeneration++;var peerRetirement=Promise.all([peerAudio?peerAudio.stop():Promise.resolve(),accountMedia?accountMedia.stop():Promise.resolve()]);peerPlaying=false;if(publicSurface)publicSurface.client.cancel();publicPlaying=false;publicSelection=null;publicQueue=[];publicQueueIndex=0;publicParent=null;publicDirectory=null;node('next').disabled=false;node('previous').disabled=false;node('upNext').disabled=true;resetPlaybackControls();var previous=lease;var stopped=report('/Sessions/Playing/Stopped',true);lease=null;current=null;platform.stop();document.getElementById('now').hidden=true;document.body.classList.remove('playing');document.getElementById('tracklist').textContent='';if(playbackOpener && document.body.contains(playbackOpener))playbackOpener.focus();playbackOpener=null;if(previous)message('Playback stopped.');if(previous){grantURL(previous.releaseUrl,true);return Promise.all([peerRetirement,stopped,request(previous.releaseUrl,'DELETE',undefined,true).catch(function(){})]);}return peerRetirement;}
+  function stop(){closeSing();node("sing").hidden=true;playbackGeneration++;var peerRetirement=Promise.all([peerAudio?peerAudio.stop():Promise.resolve(),accountMedia?accountMedia.stop():Promise.resolve()]);peerPlaying=false;if(publicSurface)publicSurface.client.cancel();publicPlaying=false;publicSelection=null;publicQueue=[];publicQueueIndex=0;publicParent=null;publicDirectory=null;node('next').disabled=false;node('previous').disabled=false;node('upNext').disabled=true;resetPlaybackControls();var previous=lease;var stopped=report('/Sessions/Playing/Stopped',true);lease=null;current=null;platform.stop();document.getElementById('now').hidden=true;document.body.classList.remove('playing');document.getElementById('tracklist').textContent='';if(playbackOpener && document.body.contains(playbackOpener))playbackOpener.focus();playbackOpener=null;if(previous)message('Playback stopped.');if(previous){grantURL(previous.releaseUrl,true);return Promise.all([peerRetirement,stopped,request(previous.releaseUrl,'DELETE',undefined,true).catch(function(){})]);}return peerRetirement;}
   function handoffPublic(url,verify){
     var account=token;
     if(verify&&!verify())return Promise.reject(Object.assign(Error('This public selection changed.'),{name:'AbortError'}));
@@ -810,7 +812,51 @@
     if(end<items.length)host.appendChild(button('Later chapters',function(){showPublicQueue(end);}));
     host.appendChild(button('Back to player',closeTracks));showPlaybackControls();focusFirst(host);
   }
-  function tracks(){var host=document.getElementById('tracklist');host.textContent='';var nativeTracks=output().tracks();nativeTracks.forEach(function(track){host.appendChild(button(track.type+' · '+track.label,function(){output().selectTrack(track);host.textContent='';document.getElementById('tracks').focus();}));});
+  var singView=null,singOffset=0;
+  function closeSing(){
+    if(!singView)return;
+    singView.controller.abort();clearInterval(singView.timer);singView=null;
+    node('tracklist').classList.remove('sing-lines');node('tracklist').textContent='';
+  }
+  async function showSing(){
+    if(singView){closeSing();showPlaybackControls();return;}
+    if(!lease||current?.Type!=='Audio'||publicPlaying)return;
+    const view=singView={controller:new AbortController()},host=node('tracklist');
+    host.classList.add('sing-lines');host.textContent='';
+    const lyrics=el('div','Finding lyrics…');
+    host.appendChild(lyrics);host.appendChild(button('Close Sing',()=>{closeSing();node('sing').focus();showPlaybackControls();}));
+    focusFirst(host);
+    let lines;
+    try{lines=await accountClient.lyrics(current.Id,view.controller.signal);}
+    catch(_){lines=[];}
+    if(singView!==view||document.hidden)return;
+    if(!lines.length){lyrics.textContent='No lyrics available for this track.';return;}
+    if(!lines.some(line=>line.start!==null)){
+      lyrics.textContent='';for(const line of lines)lyrics.appendChild(el('p',line.text));return;
+    }
+    let painted='';
+    function update(){
+      if(singView!==view)return;
+      const frame=window.BluefinTVAccount.lyricFrame(lines,singOffset+output().position().position);
+      const key=frame.index+'|'+frame.cue?.from;
+      if(painted===key)return;
+      painted=key;lyrics.textContent='';
+      const first=Math.max(0,frame.index-1);
+      lines.slice(first,first+4).forEach((line,i)=>{
+        const active=first+i===frame.index,cue=active&&frame.cue;
+        const row=el('p',cue?'':line.text,active?'current-lyric':'');
+        if(cue){
+          row.appendChild(el('span',line.text.slice(0,cue.from)));
+          row.appendChild(el('mark',line.text.slice(cue.from,cue.to)));
+          row.appendChild(el('span',line.text.slice(cue.to)));
+        }
+        lyrics.appendChild(row);
+      });
+    }
+    update();view.timer=setInterval(update,90);
+  }
+  node('sing').onclick=function(){guard(showSing);};
+  function tracks(){closeSing();var host=document.getElementById('tracklist');host.textContent='';var nativeTracks=output().tracks();nativeTracks.forEach(function(track){host.appendChild(button(track.type+' · '+track.label,function(){output().selectTrack(track);host.textContent='';document.getElementById('tracks').focus();}));});
     // The safe server output may have a single transcoded track. Original item
     // stream indexes re-negotiate a new grant instead of mutating its fixed URL.
     (current&&current.MediaStreams||[]).filter(function(s){return s.Type==='Audio'||s.Type==='Subtitle';}).slice(0,32).forEach(function(track){host.appendChild(button('Source '+track.Type+' · '+(track.DisplayTitle||track.Language||track.Index),function(){var item=current,position=output().position().position;return play(item,Math.round(position*10000000),{audio:track.Type==='Audio'?track.Index:null,subtitle:track.Type==='Subtitle'?track.Index:null});}));});
@@ -819,6 +865,7 @@
     focusFirst(host);
   }
   function closeTracks() {
+    closeSing();
     node('tracklist').textContent = '';
     node('tracks').focus();
     showPlaybackControls();

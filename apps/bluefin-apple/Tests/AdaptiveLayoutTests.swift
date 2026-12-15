@@ -421,17 +421,36 @@ import SwiftUI
         // Measure the production text without the row's fixed height or clipping.
         // The former 100-point row cannot hold both two-line labels at TV text sizes.
         for width in [CGFloat(220), 300, 420] {
-            for reduceMotion in [false, true] {
+            for weight in [LegibilityWeight.regular, .bold] {
                 let host = UIHostingController(rootView:
                     TVGuideProgramText(
                         title: "A very long programme title that wraps onto a second line",
                         subtitle: "An episode name that also needs its second line")
-                        .environment(\.accessibilityReduceMotion, reduceMotion)
-                        .environment(\.accessibilityReduceTransparency, true))
+                        .environment(\.legibilityWeight, weight))
                 let fitting = host.sizeThatFits(in: CGSize(width: width - 16, height: 2000))
                 XCTAssertLessThanOrEqual(fitting.width, width - 16 + 0.5)
                 XCTAssertLessThanOrEqual(fitting.height, TVGuideProgramText.rowHeight - 16,
                     "Title, episode and padding must fit before the native focus effect")
+            }
+        }
+    }
+
+    func testTVNavigationDefaultsToTopBarAndSupportsBothLayouts() throws {
+        guard #available(tvOS 16.0, *) else { throw XCTSkip("Hosting size measurement requires tvOS 16") }
+        let suite = "BluefinTest-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = LibraryStore(loadSession: { nil })
+        XCTAssertNil(defaults.string(forKey: TVNavigationLayout.preference))
+        for layout in TVNavigationLayout.allCases {
+            if layout != .topBar { defaults.set(layout.rawValue, forKey: TVNavigationLayout.preference) }
+            let host = UIHostingController(rootView: LibraryTabs().environmentObject(store).defaultAppStorage(defaults))
+            for width in [CGFloat(1280), 1920] {
+                let size = CGSize(width: width, height: width * 9 / 16)
+                let fitting = host.sizeThatFits(in: size)
+                XCTAssertGreaterThan(fitting.width, 0)
+                XCTAssertLessThanOrEqual(fitting.width, size.width + 0.5)
+                XCTAssertLessThanOrEqual(fitting.height, size.height + 0.5)
             }
         }
     }

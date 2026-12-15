@@ -102,9 +102,14 @@ internal fun validateAccountCall(operation: String, fields: JSONObject) {
     require(operation !in setOf("login", "androidSignOut", "meshNativeCreate", "meshNativeRequestAccess", "meshNativeApprovalStatus", "meshNativeInspect", "meshNativeStep", "meshNativeCallback", "meshNativeSession", "meshNativePasskeyOptions", "meshNativeCredential",
         "meshSessionAdmit", "meshSessionOwner",
         "meshRevoke", "meshLocalSignOut", "meshIdentityCreate", "meshBegin", "meshDeviceEnroll", "meshDeviceEnrollResolve", "meshDeviceEnrollRejectionValidate", "meshApprovalReturnPrepare", "meshApprovalReturnListen", "meshApprovalReturnStatus", "meshApprovalReturnPersisted", "meshApprovalReturnCancel", "meshApprovalReturnDeliver", "meshFinishPrepare", "meshFinish", "meshStatus", "meshRequestIdCreate")) { "Use the account connection or sign-out action" }
+    if (fields.has("requestId")) {
+        require(operation in setOf("prepareKaraoke", "karaokePreparationStatus", "cancelKaraokePreparation"))
+        val id = fields.get("requestId") as? String ?: throw IllegalArgumentException("Invalid preparation id")
+        require(java.util.UUID.fromString(id).toString() == id && id != java.util.UUID(0, 0).toString())
+    }
     // UI fields cannot replace captured authentication or supply restoration debt.
     require(fields.keys().asSequence().none { it in setOf("token", "userId", "deviceId", "server", "cleanupResources", "cleanupServerRevoked",
-        "mesh", "meshSessionId", "meshOwner", "deviceSeed", "serverAddress", "sessionId", "apiOrigin", "requestId", "relayAllowlist", "allowLocalHttp") }) { "Captured account fields cannot be replaced" }
+        "mesh", "meshSessionId", "meshOwner", "deviceSeed", "serverAddress", "sessionId", "apiOrigin", "relayAllowlist", "allowLocalHttp") }) { "Captured account fields cannot be replaced" }
 }
 
 /** Production state transitions remain serialized. Pure local music readers observe the published account. */

@@ -399,7 +399,10 @@ targets:
     type: bundle.ui-testing
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [UITests]
+    sources:
+      - UITests
+      - Tests/NativePlaybackFixtures.swift
+      - Tests/NativePlaybackHTTP.swift
     dependencies:
       - target: Bluefin
     settings:
@@ -411,6 +414,19 @@ targets:
         SUPPORTS_MACCATALYST: NO
         TARGETED_DEVICE_FAMILY: "1,2"
         TEST_TARGET_NAME: Bluefin
+  BluefinTVUITests:
+    type: bundle.ui-testing
+    platform: tvOS
+    sources: [TVUITests]
+    dependencies:
+      - target: BluefinTV
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.tvuitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ""
+        OTHER_LDFLAGS: ""
+        TEST_TARGET_NAME: BluefinTV
   BluefinTVTests:
     type: bundle.unit-test
     platform: tvOS
@@ -434,7 +450,7 @@ schemes:
       targets:
         BluefinTV: all
     test:
-      targets: [BluefinTVTests]
+      targets: [BluefinTVTests, BluefinTVUITests]
   BluefinMac:
     build:
       targets:

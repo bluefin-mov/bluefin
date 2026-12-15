@@ -188,6 +188,13 @@ impl Guide {
         }
         ctx.request_repaint_after(Duration::from_secs(30));
     }
+    pub(crate) fn cover(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+        if !url.is_empty() && !cfg!(test) {
+            self.request_logo(ctx, url);
+        }
+        self.logos.get(url).cloned().flatten()
+    }
+
     fn request_logo(&mut self, ctx: &egui::Context, url: &str) {
         if self.logos.contains_key(url) || self.loading.contains(url) || self.loading.len() >= 3 {
             return;

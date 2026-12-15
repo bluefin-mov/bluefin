@@ -41,6 +41,10 @@ sub init()
     m.pendingSignIn = invalid
     m.serverTitle = "Sign in"
     m.video = m.top.findNode("video")
+    m.singClock = m.top.findNode("singClock")
+    m.singClock.ObserveField("fire", "followSing")
+    m.singLines = invalid
+    m.singOffset = 0
     m.audio = m.top.findNode("audio")
     m.progress = m.top.findNode("progress")
     m.list.ObserveField("itemSelected", "selected")
@@ -469,6 +473,18 @@ sub activate(action as Object)
         if target < 0 then target = 0
         if m.player.duration > 0 and target > m.player.duration then target = m.player.duration
         m.player.seek = target
+    else if action.kind = "sing"
+        if m.lease <> invalid and m.player = m.audio and m.current <> invalid
+            id = m.current.Id.Replace("-", "")
+            if CreateObject("roRegex", "^[a-f0-9]{32}$", "i").IsMatch(id)
+                m.status.text = "Finding lyrics…"
+                api("singLyrics", "/Audio/" + id + "/Lyrics", "GET", invalid)
+            end if
+        end if
+    else if action.kind = "singLine"
+        if action.position <> invalid and m.player = m.audio and m.lease <> invalid
+            if action.position >= 0 then m.audio.seek = action.position
+        end if
     else if action.kind = "tracks"
         showTracks()
     else if action.kind = "track"
@@ -581,6 +597,21 @@ sub response()
     result = m.task.result
     m.task.UnobserveField("result")
     m.task = invalid
+    if m.requestKind = "singLyrics"
+        if m.lease = invalid or m.player <> m.audio or m.requestContext.playbackGeneration <> m.playbackGeneration or m.requestContext.accountGeneration <> m.accountGeneration
+            drainRequests()
+            return
+        end if
+        if result.ok
+            displaySing(result.data)
+            drainRequests()
+            return
+        else if result.status <> 401
+            m.status.text = "No lyrics available for this track."
+            drainRequests()
+            return
+        end if
+    end if
     if catalogRequest(m.requestKind)
         if m.requestContext.accountGeneration <> m.accountGeneration or m.requestContext.viewGeneration <> m.viewGeneration
             drainRequests()
@@ -1094,6 +1125,10 @@ sub beginPlay(item as Object, selection as Dynamic)
         return
     end if
     m.current = item
+    m.singOffset = 0
+    if selection <> invalid
+        if selection.startTicks <> invalid then m.singOffset = selection.startTicks / 10000000.0
+    end if
     options = {kind:kind, maxBitrate:bitrate, startTicks:0}
     if selection <> invalid
         if selection.startTicks <> invalid then options.startTicks = selection.startTicks
@@ -1114,7 +1149,74 @@ sub showNativeVideo()
     m.video.visible = true
     m.video.SetFocus(true)
 end sub
+function singSeconds(ticks as Dynamic) as Dynamic
+    kind = LCase(Type(ticks))
+    if kind = "integer" or kind = "roint" or kind = "longinteger" or kind = "rolonginteger" or kind = "double" or kind = "rodouble" or kind = "float" or kind = "rofloat"
+        if Abs(ticks) <= 9007199254740991# then return ticks / 10000000.0
+    end if
+    return invalid
+end function
+sub displaySing(data as Dynamic)
+    m.status.text = "No lyrics available for this track."
+    if Type(data) <> "roAssociativeArray" then return
+    if Type(data.Lyrics) <> "roArray" then return
+    if data.Lyrics.Count() = 0 or data.Lyrics.Count() > 4096 then return
+    offset = 0
+    if Type(data.Metadata) = "roAssociativeArray"
+        if data.Metadata.Offset <> invalid
+            offset = singSeconds(data.Metadata.Offset)
+            if offset = invalid then return
+        end if
+    end if
+    labels = []
+    actions = []
+    total = 0
+    for each line in data.Lyrics
+        if Type(line) <> "roAssociativeArray" then return
+        if Type(line.Text) <> "roString" and Type(line.Text) <> "String" then return
+        total += Len(line.Text)
+        if Len(line.Text) > 8192 or total > 262144 then return
+        position = singSeconds(line.Start)
+        if position <> invalid then position += offset - m.singOffset
+        actions.Push({kind:"singLine", position:position})
+        labels.Push(line.Text)
+    end for
+    rows("Sing", labels, actions)
+    m.singLines = actions
+    m.singIndex = -1
+    m.singClock.control = "start"
+    m.status.text = "Select a timed line to jump to it. Back returns to playback."
+    followSing()
+end sub
+sub followSing()
+    if m.singLines = invalid or m.lease = invalid or m.player <> m.audio then return
+    now = m.audio.position
+    if now = invalid then return
+    latest = invalid
+    index = -1
+    for i = 0 to m.singLines.Count() - 1
+        at = m.singLines[i].position
+        if at <> invalid
+            if at <= now
+                if latest = invalid
+                    latest = at
+                    index = i
+                else if at >= latest
+                    latest = at
+                    index = i
+                end if
+            end if
+        end if
+    end for
+    if index <> m.singIndex and index >= 0 then m.list.jumpToItem = index
+    m.singIndex = index
+end sub
+sub closeSing()
+    m.singClock.control = "stop"
+    m.singLines = invalid
+end sub
 sub playbackControls()
+    closeSing()
     if m.publicActive <> invalid
         if m.publicActive.audio
             publicAudioControls()
@@ -1124,7 +1226,7 @@ sub playbackControls()
     if m.player = m.video
         showNativeVideo()
     else
-        rows("Now playing: " + m.current.Name, ["Pause / resume", "Back 10 seconds", "Forward 30 seconds", "Tracks", "Next queued song", "Stop"], [{kind:"pause"},{kind:"seek",delta:-10},{kind:"seek",delta:30},{kind:"tracks"},{kind:"next"},{kind:"stop"}])
+        rows("Now playing: " + m.current.Name, ["Pause / resume", "Sing", "Back 10 seconds", "Forward 30 seconds", "Tracks", "Next queued song", "Stop"], [{kind:"pause"},{kind:"sing"},{kind:"seek",delta:-10},{kind:"seek",delta:30},{kind:"tracks"},{kind:"next"},{kind:"stop"}])
     end if
 end sub
 sub showTracks()
@@ -1152,6 +1254,7 @@ sub reportProgress()
     if m.lease <> invalid and m.task = invalid then api("report", "/Sessions/Playing/Progress", "POST", playbackReport())
 end sub
 sub stopPlayer()
+    closeSing()
     m.playbackGeneration = m.playbackGeneration + 1
     publicStopPlayback()
     m.pendingPublic = invalid
@@ -1208,7 +1311,7 @@ function onKeyEvent(key as String, press as Boolean) as Boolean
             if m.publicActive.audio then publicPlayerVisible = Left(m.title.text,13) = "Now playing: " or m.title.text = "Playing next"
         end if
         if m.lease <> invalid or publicPlayerVisible
-            if m.title.text = "Source tracks"
+            if m.title.text = "Source tracks" or m.singLines <> invalid
                 playbackControls()
             else
                 leavePlayer()
