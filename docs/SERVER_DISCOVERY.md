@@ -4,7 +4,7 @@ Ferrofin answers Jellyfin clients' IPv4 discovery requests on UDP **7359**, retu
 its server ID, name and advertised HTTP(S) URL. Discovery is enabled by default.
 The persisted network configuration's `AutoDiscovery` setting applies at server
 startup; restart the server after changing it. The configuration is stored at
-`{config}/users/named/network.json` and exposed through
+`{config}/network.json` and exposed through
 `GET/POST /System/Configuration/network`. This is Jellyfin server discovery,
 separate from DLNA/SSDP and tuner discovery.
 
@@ -14,11 +14,12 @@ firewall. A reverse proxy can provide the advertised HTTP URL, but ordinary HTTP
 proxying does not forward UDP discovery. Across routed networks or where broadcasts
 are blocked, connect the Jellyfin client manually using the server URL.
 
-When using `FERROFIN_BASE_URL` (for example `/jellyfin`), Ferrofin advertises and
-serves the API/web client under that prefix. The bootstrap `base_url` setting in
-`config.toml` is equivalent. A change to `config.toml` applies at the next restart, the
-dashboard's included; a change to the variable needs a restart of the process. The
-named network document's `BaseUrl` does not control the mount. Configure reverse
+With a base URL (for example `/jellyfin`), Ferrofin advertises and serves the API/web
+client under that prefix. It comes from `FERROFIN_BASE_URL` when that is set, else from
+**Base URL** on Dashboard → Networking, else from the bootstrap `base_url` setting in
+`config.toml`. A change on the Networking page or in `config.toml` applies at the next
+restart, the dashboard's included (a Networking page change also shows the restart as
+pending); a change to the variable needs a restart of the process. Configure reverse
 proxies to preserve the prefix. Requests missing it redirect to the web client. Ferrofin's deployment
 probes `/health/live` and `/health/ready` remain available at the root as well as
 under the prefix.
@@ -52,7 +53,8 @@ Do not add `-p` mappings with host networking. This example requires Linux host
 networking; it does not establish broadcast support through a desktop VM.
 
 `:latest` follows final releases only. Pin `vX.Y.Z` for a long-running install, because
-adoption and migrations are one-way.
+Ferrofin's own database migrations are one-way: an older release may not open a database a
+newer one migrated.
 
 A container with its own LAN-attached interface (for example, an appropriately
 configured macvlan network) can also receive broadcasts. Ensure the advertised URL

@@ -1,10 +1,12 @@
 //! End-to-end test against the REAL example guest (`examples/wasm-hello`),
 //! built from source at test time — no committed `.wasm` (artifact policy).
 //!
-//! Gated behind `FERROFIN_WASM_GUEST_TESTS=1` (the `FERROFIN_FFMPEG_TESTS`
-//! pattern) because the guest build needs the wasm32-wasip2 target and a few
-//! minutes of cold compile. CI always sets it; locally it skips with a
-//! message unless opted in.
+//! Gated behind `FERROFIN_WASM_GUEST_TESTS=1` because the guest build needs
+//! the wasm32-wasip2 target and a few minutes of cold compile. CI always sets
+//! it; locally it returns early with a message unless opted in, and the
+//! harness counts that as a pass. It keeps the variable instead of
+//! `#[ignore]`, unlike the other opt-in suites, because CI must run it in its
+//! ordinary test pass, which runs no ignored tests.
 //!
 //! This test also produces the **measured RSS-per-plugin** number that
 //! validates (or corrects) the `FERROFIN_WASM_MEMORY_LIMIT_MB=128` default —
@@ -50,16 +52,29 @@ fn build_guest() -> Option<PathBuf> {
         // toolchain pin would otherwise leak in and miss the wasm target.
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("CARGO")
+        // TMPDIR is this test run's scratch directory. A compiler-cache daemon
+        // this build starts (sccache) would keep it after the run, and a deep
+        // one overflows sccache's startup socket path (SUN_LEN).
+        .env_remove("TMPDIR")
         .output()
         .expect("spawn cargo for the guest build");
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let channel = std::fs::read_to_string(guest_dir.join("rust-toolchain.toml"))
+            .expect("read the guest's rust-toolchain.toml")
+            .lines()
+            .find_map(|l| Some(l.strip_prefix("channel = ")?.split('"').nth(1)?.to_owned()))
+            .expect("the guest's rust-toolchain.toml names a channel");
         // Only a genuinely-missing target/toolchain is an environment gap
         // worth a skip; every other failure (network, compile error in the
-        // guest, WIT drift) is a real failure and must fail loudly.
+        // guest, WIT drift) is a real failure and must fail loudly. rustup
+        // names the toolchain `'<channel>-<host triple>'`, older releases
+        // `'<channel>'`.
         let missing_toolchain = stderr.contains("may not be installed")
             || stderr.contains("rustup target add wasm32-wasip2")
-            || stderr.contains("toolchain '1.99.1' is not installed");
+            || stderr.lines().any(|l| {
+                l.contains(&format!("toolchain '{channel}")) && l.contains("is not installed")
+            });
         assert!(
             missing_toolchain,
             "guest build FAILED (not a toolchain gap — this is a real error):\n{stderr}"
@@ -175,6 +190,26 @@ async fn real_guest_loads_runs_and_reports_rss() {
         .publish(ferrofin_core::library_changed_notifier::ITEMS_CHANGED, "{}")
         .await
         .unwrap();
+
+    // `on-event` must see the saved configuration. Checked before any task
+    // runs: another call would leave its own snapshot in the instance.
+    let state_file = dir
+        .path()
+        .join(format!("{}.state.json", plugin.descriptor.id));
+    let mut event_config = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Some(value) =
+            ferrofin_wasm::capabilities::get_state(Some(&state_file), "event-config")
+        {
+            event_config = String::from_utf8_lossy(&value).into_owned();
+            break;
+        }
+    }
+    assert!(
+        event_config.contains("Integration says hi"),
+        "on-event saw config {event_config:?}"
+    );
 
     let tasks = host.scheduled_tasks(&manager);
     let progress = ferrofin_core::TaskProgress::default();

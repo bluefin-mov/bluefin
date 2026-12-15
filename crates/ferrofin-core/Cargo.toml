@@ -10,11 +10,13 @@ description = "Core manager implementations for Ferrofin (port of Emby/Jellyfin.
 workspace = true
 
 [dependencies]
-ferrofin-util = { workspace = true, features = ["tokio"] }
+ferrofin-util = { workspace = true, features = ["tokio", "reqwest"] }
 ferrofin-traits.workspace = true
 ferrofin-model.workspace = true
 ferrofin-db.workspace = true
 ferrofin-common.workspace = true
+# `USER_AGENT`, the product header of the plugin repository requests.
+ferrofin-health.workspace = true
 ferrofin-naming.workspace = true
 ferrofin-providers.workspace = true
 ferrofin-keyframes.workspace = true
@@ -27,10 +29,11 @@ tokio = { workspace = true, default-features = true, features = ["full"] }
 notify.workspace = true
 sqlx.workspace = true
 serde = { workspace = true, default-features = true, features = ["derive"] }
-serde_json = { workspace = true, default-features = true }
+serde_json = { workspace = true, default-features = true, features = ["raw_value"] }
 quick-xml.workspace = true
 thiserror = { workspace = true, default-features = true }
 uuid = { workspace = true, default-features = true, features = ["serde", "v4"] }
+rand.workspace = true
 chrono.workspace = true
 # Root linguistic comparison for UserViewBuilder literal name filters.
 icu_collator.workspace = true
@@ -47,9 +50,22 @@ sha2 = { workspace = true, default-features = true }
 ferrofin-drawing.workspace = true
 # Embedded lyrics (SYLT, file order) for the scan's lyric pick.
 lofty.workspace = true
+# Backup archives (`time` stamps entries with now); also the comic-archive
+# fixtures of the book runtime tests.
+zip = { workspace = true, features = ["time"] }
+# The storage probe's link targets without Windows' `\\?\` prefix.
+dunce.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, default-features = true }
+
+# The drive letters, their types and sizes (`mount_table`), and the process's
+# error mode around them.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+] }
 
 [dev-dependencies]
 # Paused-clock debounce tests (tokio::time::pause / start_paused).

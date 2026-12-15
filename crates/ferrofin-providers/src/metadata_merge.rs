@@ -35,9 +35,11 @@
 use std::collections::{HashMap, HashSet};
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
+use ferrofin_db::item_data::{LEGACY_COLLECTION_NAME, TMDB_COLLECTION_NAME};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::MetadataField;
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
+use ferrofin_util::string_extensions::{equals_ordinal_ignore_case, zero_padded};
 use serde_json::{Map, Value};
 
 /// A `Data` column value's JSON object; `NULL`, empty and malformed payloads
@@ -49,20 +51,26 @@ fn parse_data(data: Option<&str>) -> Map<String, Value> {
     }
 }
 
+/// `MetadataLanguageUtils.GetLanguageSubtag`: the language subtag of a
+/// language tag, lowercased (`es` for `es-ES`).
+#[must_use]
+pub fn language_subtag(language: &str) -> String {
+    language
+        .split_once('-')
+        .map_or(language, |(subtag, _)| subtag)
+        .to_lowercase()
+}
+
 /// `MetadataLanguageUtils.MatchesPreferredLanguage`: whether an answer in
 /// `result` counts as being in the `preferred` language — either one is
 /// unknown ("a provider that doesn't report a language cannot be judged,
 /// assume it honored the request"), or both share a language subtag.
 #[must_use]
 pub fn matches_preferred_language(result: Option<&str>, preferred: &str) -> bool {
-    let subtag = |language: &str| {
-        language
-            .split_once('-')
-            .map_or(language, |(subtag, _)| subtag)
-            .to_lowercase()
-    };
     match result.filter(|result| !result.is_empty()) {
-        Some(result) if !preferred.is_empty() => subtag(result) == subtag(preferred),
+        Some(result) if !preferred.is_empty() => {
+            language_subtag(result) == language_subtag(preferred)
+        }
         _ => true,
     }
 }
@@ -357,6 +365,32 @@ pub fn update_from_members(
     }
 }
 
+/// Whether [`update_from_members`] (and the rating `UpdateOfficialRating`
+/// takes from the members) changed a value upstream reports as
+/// `MetadataEdit`: the premiere date or year, the genres or studios (as
+/// sets, ignoring case: `Order().SequenceEqual(…, OrdinalIgnoreCase)`), or
+/// the rating (ignoring case, unset as empty: `UpdateRatingToItems`). The
+/// runtime is `MetadataImport`, so it is not compared.
+#[must_use]
+pub fn members_edited(before: &BaseItemEntity, after: &BaseItemEntity) -> bool {
+    let sorted = |value: Option<&str>| {
+        let mut values: Vec<String> = list(value)
+            .into_iter()
+            .map(ferrofin_util::string_extensions::ordinal_ignore_case_key)
+            .collect();
+        values.sort_unstable();
+        values
+    };
+    before.premiere_date != after.premiere_date
+        || before.production_year != after.production_year
+        || !ferrofin_util::string_extensions::equals_ordinal_ignore_case(
+            before.official_rating.as_deref().unwrap_or(""),
+            after.official_rating.as_deref().unwrap_or(""),
+        )
+        || sorted(before.genres.as_deref()) != sorted(after.genres.as_deref())
+        || sorted(before.studios.as_deref()) != sorted(after.studios.as_deref())
+}
+
 /// `UpdatePremiereDate` (`MetadataService.cs:543-579`): the earliest member
 /// premiere date and its year; with none, or when the earliest is .NET's
 /// `DateTime.MinValue` (an unset date older rows store), the smallest member
@@ -428,7 +462,7 @@ fn members_union<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Option<St
     let mut seen = HashSet::new();
     let values: Vec<&str> = values
         .flat_map(list)
-        .filter(|v| seen.insert(ferrofin_util::string_extensions::upper_invariant(v)))
+        .filter(|v| seen.insert(ferrofin_util::string_extensions::ordinal_ignore_case_key(v)))
         .collect();
     (!values.is_empty()).then(|| values.join("|"))
 }
@@ -481,8 +515,8 @@ pub fn derived_sort_name(entity: &BaseItemEntity, title: &str) -> String {
 /// (a dead Next button and no autoplay).
 #[must_use]
 pub fn episode_sort_name(parent_index: Option<i64>, index: Option<i64>, name: &str) -> String {
-    let season = parent_index.map_or_else(String::new, |n| format!("{n:03} - "));
-    let episode = index.map_or_else(String::new, |n| format!("{n:04} - "));
+    let season = parent_index.map_or_else(String::new, |n| format!("{} - ", zero_padded(n, 3)));
+    let episode = index.map_or_else(String::new, |n| format!("{} - ", zero_padded(n, 4)));
     format!("{season}{episode}{name}")
 }
 
@@ -491,7 +525,7 @@ pub fn episode_sort_name(parent_index: Option<i64>, index: Option<i64>, name: &s
 /// no number, without the article-stripping, lower-casing name pipeline.
 #[must_use]
 pub fn season_sort_name(index: Option<i64>, name: &str) -> String {
-    index.map_or_else(|| name.to_owned(), |n| format!("{n:04}"))
+    index.map_or_else(|| name.to_owned(), |n| zero_padded(n, 4))
 }
 
 /// Port of C# `Audio.CreateSortName` (v10.11.8
@@ -506,8 +540,8 @@ pub fn season_sort_name(index: Option<i64>, name: &str) -> String {
 /// that contains one.
 #[must_use]
 pub fn audio_sort_name(parent_index: Option<i64>, index: Option<i64>, name: &str) -> String {
-    let disc = parent_index.map_or_else(String::new, |n| format!("{n:04} - "));
-    let track = index.map_or_else(String::new, |n| format!("{n:04} - "));
+    let disc = parent_index.map_or_else(String::new, |n| format!("{} - ", zero_padded(n, 4)));
+    let track = index.map_or_else(String::new, |n| format!("{} - ", zero_padded(n, 4)));
     format!("{disc}{track}{name}")
 }
 
@@ -551,7 +585,7 @@ fn union(target: Option<&str>, source: Option<&str>) -> Option<String> {
     let values: Vec<&str> = list(target)
         .into_iter()
         .chain(list(source))
-        .filter(|v| seen.insert(ferrofin_util::string_extensions::upper_invariant(v)))
+        .filter(|v| seen.insert(ferrofin_util::string_extensions::ordinal_ignore_case_key(v)))
         .collect();
     (!values.is_empty()).then(|| values.join("|"))
 }
@@ -598,6 +632,50 @@ fn has_album_artist(kind: Option<BaseItemKind>) -> bool {
                 | BaseItemKind::MusicVideo
         )
     )
+}
+
+/// `BaseItem.SupportsPeople` and its overrides: every video, audio and
+/// audiobook, book, series, season, box set and music album. A refresh saves
+/// credits only for these (`SaveItemAsync`, `MetadataService.cs:320`), and
+/// `LibraryManager.GetPeople(BaseItem)` reads none for any other kind. This
+/// crate's copy of `ferrofin_core::kinds::supports_people`, which it cannot
+/// reach.
+pub(crate) fn supports_people(kind: Option<BaseItemKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            BaseItemKind::Video
+                | BaseItemKind::Movie
+                | BaseItemKind::Episode
+                | BaseItemKind::MusicVideo
+                | BaseItemKind::Trailer
+                | BaseItemKind::Audio
+                | BaseItemKind::AudioBook
+                | BaseItemKind::Book
+                | BaseItemKind::Series
+                | BaseItemKind::Season
+                | BaseItemKind::BoxSet
+                | BaseItemKind::MusicAlbum
+        )
+    )
+}
+
+/// `LibraryManager.GetPeople(BaseItem)`, which the NFO and XML savers write
+/// from: the stored credits of `row`, none for a kind without people
+/// (`LibraryManager.cs:3655-3668`), whatever an earlier build stored for it.
+pub(crate) async fn stored_people(
+    people: &dyn ferrofin_traits::persistence::PeopleRepository,
+    item_id: uuid::Uuid,
+    row: &BaseItemEntity,
+) -> Result<Vec<PeopleEntity>, ferrofin_traits::error::ServiceError> {
+    if !supports_people(BaseItemKind::from_stored_type_name(&row.type_)) {
+        return Ok(Vec::new());
+    }
+    Ok(people
+        .get_people_batch(&[item_id])
+        .await?
+        .remove(&item_id)
+        .unwrap_or_default())
 }
 
 /// `MergeBaseItemData` over the row's columns and its `Data` blob.
@@ -839,11 +917,24 @@ const DATA_RULES: &[(&str, DataRule)] = &[
     ("AirsAfterSeasonNumber", DataRule::Plain),
     ("AirsBeforeEpisodeNumber", DataRule::Plain),
     ("IndexNumberEnd", DataRule::Plain),
-    // `MovieMetadataService.MergeData`.
-    ("CollectionName", DataRule::Plain),
+    // `MovieMetadataService.MergeData` (`CollectionName`, the `[JsonIgnore]`
+    // property over it; [`fold_legacy_collection_name`]).
+    (TMDB_COLLECTION_NAME, DataRule::Plain),
     // `TrailerMetadataService.MergeData`.
     ("TrailerTypes", DataRule::Plain),
 ];
+
+/// Moves the collection name an earlier Ferrofin release stored under
+/// `CollectionName` to Jellyfin's `TmdbCollectionName`, over a value there
+/// (the later one, [`ferrofin_db::item_data::read_collection_name`]), so the
+/// merge sees one property and a row it writes keeps Jellyfin's key alone.
+fn fold_legacy_collection_name(data: &mut Map<String, Value>) {
+    if let Some(name) = data.remove(LEGACY_COLLECTION_NAME)
+        && name.as_str().is_some_and(|name| !name.is_empty())
+    {
+        data.insert(TMDB_COLLECTION_NAME.to_owned(), name);
+    }
+}
 
 /// Whether a blob value is "empty" for the fill rules: absent, `null`, `""`
 /// or `[]`.
@@ -875,8 +966,10 @@ fn union_trailers(target: &Value, source: Option<&Value>) -> Value {
 /// (byte for byte) when no key changes, so an unchanged row is not
 /// reserialized.
 fn merge_data_blob(source: Option<&str>, target: Option<&str>, replace: bool) -> Option<String> {
-    let src = parse_data(source);
+    let mut src = parse_data(source);
+    fold_legacy_collection_name(&mut src);
     let mut out = parse_data(target);
+    fold_legacy_collection_name(&mut out);
     let before = out.clone();
     for (key, rule) in DATA_RULES {
         let incoming = src.get(*key);
@@ -987,7 +1080,7 @@ fn remove_invalid_provider_ids(people: &[PeopleEntity]) -> Vec<PeopleEntity> {
 /// The name key `MergePeople` groups by: diacritics removed, compared
 /// ordinal-ignore-case.
 fn person_key(name: &str) -> String {
-    ferrofin_util::string_extensions::upper_invariant(
+    ferrofin_util::string_extensions::ordinal_ignore_case_key(
         &ferrofin_util::string_extensions::remove_diacritics(name),
     )
 }
@@ -1104,7 +1197,10 @@ pub fn merge_provider_ids(
         if !is_valid_provider_id(key, value) {
             continue;
         }
-        match out.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        match out
+            .iter_mut()
+            .find(|(k, _)| equals_ordinal_ignore_case(k, key))
+        {
             Some(existing) => {
                 if replace || !is_valid_provider_id(&existing.0, &existing.1) {
                     existing.1.clone_from(value);
@@ -1123,8 +1219,8 @@ pub fn merge_provider_ids(
 /// be read back from the database), is dropped; name and value are trimmed;
 /// an id that cannot belong to its provider ([`is_valid_provider_id`]) is
 /// dropped; a known provider's name takes its canonical spelling
-/// (`MetadataProvider`); a later pair for the same name (ignoring case)
-/// replaces an earlier one.
+/// (`MetadataProvider`); a later pair for the same name replaces an earlier
+/// one's value. Names compare as the `OrdinalIgnoreCase` dictionaries do.
 #[must_use]
 pub fn set_provider_ids<'a>(
     ids: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -1141,9 +1237,12 @@ pub fn set_provider_ids<'a>(
         let name = ferrofin_model::entities_media::MetadataProvider::all()
             .iter()
             .map(|p| p.as_name())
-            .find(|known| known.eq_ignore_ascii_case(name))
+            .find(|known| equals_ordinal_ignore_case(known, name))
             .unwrap_or(name);
-        match out.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        match out
+            .iter_mut()
+            .find(|(k, _)| equals_ordinal_ignore_case(k, name))
+        {
             Some(existing) => value.clone_into(&mut existing.1),
             None => out.push((name.to_owned(), value.to_owned())),
         }
@@ -1160,7 +1259,7 @@ pub fn is_valid_provider_id(name: &str, value: &str) -> bool {
     if name.trim().is_empty() || value.trim().is_empty() {
         return false;
     }
-    let is = |known: &str| name.eq_ignore_ascii_case(known);
+    let is = |known: &str| equals_ordinal_ignore_case(name, known);
     if is("Imdb") {
         is_imdb_id(value)
     } else if is("Tmdb") || is("TmdbCollection") || is("AudioDbArtist") || is("AudioDbAlbum") {
@@ -1312,7 +1411,7 @@ fn guid_x(text: &[char]) -> Option<uuid::Uuid> {
 /// digits (none reads as zero). `None` for any other character, or for more
 /// than eight significant digits (its `overflow`).
 fn guid_hex(s: &[char]) -> Option<u32> {
-    let s = s.strip_prefix(&['+']).unwrap_or(s);
+    let s = s.trim_prefix(&['+']);
     let s = match s {
         ['0', 'x' | 'X', rest @ ..] => rest,
         _ => s,

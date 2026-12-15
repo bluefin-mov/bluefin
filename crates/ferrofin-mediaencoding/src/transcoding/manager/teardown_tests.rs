@@ -47,7 +47,6 @@ fn state(output: &Path, session: &str, device: &str) -> EncodingJobInfo {
         output_audio_bitrate: None,
         output_audio_channels: None,
         output_container: None,
-        output_video_sync: None,
         output_file_path: output.to_string_lossy().into_owned(),
         input_container: None,
         is_input_video: true,

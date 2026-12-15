@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub struct DurablePairing {
     db: Database,
     sessions: Arc<dyn SessionManager>,
+    users: Arc<dyn ferrofin_traits::library::UserManager>,
     admission: tokio::sync::Mutex<()>,
     operations: tokio::sync::Semaphore,
     rate: std::sync::Mutex<(std::time::Instant, u32)>,
@@ -45,10 +46,15 @@ fn busy() -> ServiceError {
 impl DurablePairing {
     /// Uses the same database and session manager as ordinary authentication.
     #[must_use]
-    pub fn new(db: Database, sessions: Arc<dyn SessionManager>) -> Self {
+    pub fn new(
+        db: Database,
+        sessions: Arc<dyn SessionManager>,
+        users: Arc<dyn ferrofin_traits::library::UserManager>,
+    ) -> Self {
         Self {
             db,
             sessions,
+            users,
             admission: tokio::sync::Mutex::new(()),
             operations: tokio::sync::Semaphore::new(16),
             rate: std::sync::Mutex::new((std::time::Instant::now(), 0)),
@@ -223,7 +229,14 @@ impl ManagedPairing for DurablePairing {
                 &row.get::<String, _>("RemoteIp"),
             )
             .await?;
+        let account = self
+            .users
+            .get_user_by_id(session.user_id)
+            .await?
+            .ok_or_else(|| ServiceError::unauthorized("pairing account unavailable"))?;
+        let user = self.users.get_user_dto(&account, None).await?;
         Ok(AuthenticationResultData {
+            user,
             session,
             access_token: token,
         })

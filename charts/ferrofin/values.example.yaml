@@ -177,6 +177,10 @@ ferrofin:
     # MaxCachedRecords) or after this many idle seconds (default 300).
     # FERROFIN_SCAN_DIRECTORY_CACHE_RECORDS: "100000"
     # FERROFIN_SCAN_DIRECTORY_CACHE_IDLE_SECS: "300"
+    # A comic book's runtime is its page count, read from its archive's directory;
+    # an archive with more entries than this is not counted (1000-10000000,
+    # default 100000).
+    # FERROFIN_BOOK_ARCHIVE_MAX_ENTRIES: "100000"
     # Seconds a resolved access token, and a user's permissions with the libraries'
     # rows and options and whether a Live TV tuner exists, are served from memory
     # (5-300, default 30 each). Changes made through the server apply at once; these
@@ -208,8 +212,8 @@ ferrofin:
     # smaller value holds the database writer for shorter stretches; "1" writes
     # each item's links on their own, as Jellyfin's per-item saves do.
     # FERROFIN_ITEM_VALUES_WRITE_CHUNK: "500"
-    # How many videos generate trickplay images at once, each one's widths in
-    # turn (default: auto, up to the image-encoding limit, one per CPU). Each
+    # How many videos generate trickplay images at once, each with all of its
+    # widths (default: auto, up to the image-encoding limit, one per CPU). Each
     # generation is an ffmpeg process, and with hardware acceleration holds GPU
     # memory; "1" matches Jellyfin.
     # FERROFIN_TRICKPLAY_CONCURRENCY: "1"
@@ -217,6 +221,13 @@ ferrofin:
     # thumbnails and embedded pictures: keyframes only, no 24-frame sampling
     # (default "false", Jellyfin's FFmpeg:imgExtractPerfTradeoff).
     # FERROFIN_FFMPEG_IMG_EXTRACT_PERF_TRADEOFF: "true"
+    # How long and how much of an input ffmpeg analyses to find its streams,
+    # before every probe and transcode (defaults "200M" microseconds and "1G"
+    # bytes, Jellyfin's FFmpeg:analyzeduration and FFmpeg:probesize; 1M-600M
+    # and 1M-4G). Lower values start remote (.strm) sources sooner and can
+    # miss late streams.
+    # FERROFIN_FFMPEG_ANALYZE_DURATION: "8M"
+    # FERROFIN_FFMPEG_PROBE_SIZE: "32M"
     # How long TheTVDB lookups (episode ids, a series' season list) are reused,
     # in whole hours (default 1, the TVDB plugin's CacheDurationInHours).
     # FERROFIN_TVDB_CACHE_HOURS: "1"
@@ -236,8 +247,10 @@ ferrofin:
     # FERROFIN_IMAGE_DECODE_MAX_MEMORY_MB: "512"
     # FERROFIN_IMAGE_RESIZE_BUDGET_MB: "2048"
 
-    # The largest remote image downloaded, and how long a URL that gave no image
-    # (a channel logo that is gone, say) is left alone before it is tried again.
+    # The largest remote image downloaded (and the largest metadata provider
+    # answer, and the largest subtitle read from a URL), and how long a URL
+    # that gave no image (a channel logo that is gone, say) is left alone
+    # before it is tried again.
     # FERROFIN_IMAGE_DOWNLOAD_MAX_MB: "64"
     # FERROFIN_IMAGE_NEGATIVE_CACHE_TTL_SECS: "3600"
     # Image downloads refuse private/LAN addresses, a Live TV tuner's host
@@ -262,6 +275,7 @@ ferrofin:
     # plugin uses a few MiB (the memory limit is a ceiling, never a
     # reservation). Zero = unset.
     # FERROFIN_WASM_CALL_TIMEOUT_SECS: "30"     # per-call deadline for a plugin
+    # FERROFIN_WASM_CALL_GRACE_SECS: "10"       # wait past it before a stuck plugin is disabled
     # FERROFIN_WASM_MEMORY_LIMIT_MB: "128"      # per-plugin memory cap
     # FERROFIN_WASM_EVENT_QUEUE_CAPACITY: "256" # per-plugin event queue depth
     # FERROFIN_MAX_PLUGIN_DOWNLOAD_MB: "128"    # repository-install artifact size cap

@@ -23,12 +23,12 @@
 //!
 //! - [`auth_context_layer`] — a middleware that builds a transport-agnostic
 //!   [`RequestContext`] from the request's credential headers + query, asks
-//!   [`AuthorizationContext`] to parse it into an [`AuthorizationInfo`], and
+//!   `AuthorizationContext` to parse it into an [`AuthorizationInfo`], and
 //!   stashes that as a request extension. It never rejects: an anonymous request
 //!   still gets a (default) [`AuthorizationInfo`], matching the C# behaviour
 //!   where `[Authorize]` — not the context builder — enforces auth.
 //! - [`RequireAuth`] — a `FromRequestParts` extractor for handlers behind
-//!   `[Authorize]`. It runs [`AuthService::authenticate`], yielding the
+//!   `[Authorize]`. It runs `AuthService::authenticate`, yielding the
 //!   authenticated [`AuthorizationInfo`] or a `401`.
 
 use axum::extract::{FromRequestParts, State};
@@ -60,8 +60,8 @@ static CREDENTIAL_HEADERS: [HeaderName; 4] = [
 /// parameter, and the caller's address.
 ///
 /// This runs on every request, images and segments included, so it copies only
-/// what the parser reads. A repeated header keeps its order and a non-UTF-8
-/// value is dropped, as in [`request_context`].
+/// what the parser reads. A repeated header keeps its order, and a value is
+/// read by [`header_text`]: one that is not UTF-8 is dropped.
 pub(crate) fn auth_request_context(
     headers: &HeaderMap,
     query: Option<&str>,
@@ -72,10 +72,7 @@ pub(crate) fn auth_request_context(
     let mut copied = Vec::new();
     for name in &CREDENTIAL_HEADERS {
         copied.extend(headers.get_all(name).iter().filter_map(|value| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.as_str().to_owned(), v.to_owned()))
+            header_text(value).map(|v| (name.as_str().to_owned(), v.to_owned()))
         }));
     }
     RequestContext {
@@ -86,17 +83,27 @@ pub(crate) fn auth_request_context(
     }
 }
 
+/// A header value as Kestrel reads it: ASCII, else UTF-8 (a device name
+/// such as `Salle de séjour`), where [`HeaderValue::to_str`] takes visible ASCII
+/// only. The server edge refuses a value that is neither, as Kestrel does, so
+/// `None` is only for a router served without it.
+///
+/// [`HeaderValue::to_str`]: axum::http::HeaderValue::to_str
+pub(crate) fn header_text(value: &axum::http::HeaderValue) -> Option<&str> {
+    std::str::from_utf8(value.as_bytes()).ok()
+}
+
 /// Builds a [`RequestContext`] from an axum request's headers and query string,
 /// for what reads more of the request than authentication does: the `Host` a
 /// system address is built from.
 ///
-/// Copies every header as a `(name, value)` pair (dropping non-UTF-8 values,
-/// which Jellyfin's ASCII header grammar never uses) and carries the raw query
-/// string.
+/// Copies every header as a `(name, value)` pair, read by [`header_text`] (a
+/// value that is not UTF-8 is dropped), and carries the raw query string.
 ///
-/// The scheme is left unresolved (`None`, read as `http`). A context that
-/// builds addresses comes from `handlers::system::context_from_parts`, which
-/// resolves it.
+/// The scheme is left unresolved (`None`, read as `http`), and the `Host` is
+/// the request's own. A context that builds addresses comes from
+/// `handlers::system::context_from_parts`, which resolves the scheme and puts
+/// a known proxy's `X-Forwarded-Host` in place of the `Host`.
 pub(crate) fn request_context(
     headers: &HeaderMap,
     query: Option<&str>,
@@ -106,10 +113,7 @@ pub(crate) fn request_context(
     // otherwise regrow this vector several times for every request that arrives.
     let mut copied = Vec::with_capacity(headers.len());
     copied.extend(headers.iter().filter_map(|(name, value)| {
-        value
-            .to_str()
-            .ok()
-            .map(|v| (name.as_str().to_owned(), v.to_owned()))
+        header_text(value).map(|v| (name.as_str().to_owned(), v.to_owned()))
     }));
     RequestContext {
         headers: copied,
@@ -393,7 +397,7 @@ pub async fn is_administrator_identity(
 /// rendered and the server ignored — an account with it cleared could still
 /// browse the whole guide.
 ///
-/// The policy itself is [`require_user_permission`], which both Live TV
+/// The policy itself is `require_user_permission`, which both Live TV
 /// extractors share; this one names `EnableLiveTvAccess` as the permission the
 /// non-administrator arm demands. `EnableLiveTvAccess` defaults to `true`
 /// (`UserEntityExtensions.cs:187`), which is why a stock account sees no change.
@@ -422,7 +426,7 @@ impl FromRequestParts<AppState> for RequireLiveTvAccess {
 /// timer — and the rest under [`RequireAdmin`], which refused the
 /// non-administrator the dashboard had explicitly granted recording rights.
 ///
-/// The policy itself is [`require_user_permission`]; this one names
+/// The policy itself is `require_user_permission`; this one names
 /// `EnableLiveTvManagement`, which defaults to `false`
 /// (`UserEntityExtensions.cs:188`).
 #[derive(Debug, Clone)]
@@ -728,7 +732,7 @@ impl FromRequestParts<AppState> for FirstTimeSetupOrElevated {
 /// derives from `DefaultAuthorizationRequirement`. Here they come from
 /// [`RequireAuth`], which this extractor runs before the permission check.
 ///
-/// The policy itself is [`require_user_permission`].
+/// The policy itself is `require_user_permission`.
 #[derive(Debug, Clone)]
 pub struct RequireLyricManagement(pub AuthorizationInfo);
 
@@ -749,7 +753,7 @@ impl FromRequestParts<AppState> for RequireLyricManagement {
 /// which every `CollectionController` action declares.
 ///
 /// Port of `new UserPermissionRequirement(PermissionKind.EnableCollectionManagement)`;
-/// the policy itself is [`require_user_permission`], whose administrator arm
+/// the policy itself is `require_user_permission`, whose administrator arm
 /// is why an administrator with `EnableCollectionManagement = 0` may create
 /// a collection on a real 10.11.8.
 #[derive(Debug, Clone)]
@@ -770,8 +774,8 @@ impl FromRequestParts<AppState> for RequireCollectionManagement {
 
 #[cfg(test)]
 mod tests {
-    use super::request_context;
-    use axum::http::HeaderMap;
+    use super::{auth_request_context, request_context};
+    use axum::http::{HeaderMap, header};
 
     #[test]
     fn access_schedule_preserves_fractional_second_boundaries() {
@@ -822,5 +826,24 @@ mod tests {
         let ctx = request_context(&headers, None, None);
         assert!(ctx.header("x-bytes").is_none());
         assert_eq!(ctx.query_string, None);
+    }
+
+    /// A UTF-8 value outside ASCII is read, as Kestrel reads it: a client
+    /// whose device name has an accent or a curly apostrophe signs in on
+    /// Jellyfin 12.4 under that name.
+    #[test]
+    fn context_builders_keep_a_utf8_value() {
+        let value = r#"MediaBrowser Client="probe", Device="Salle de séjour’s TV", DeviceId="d1", Version="1""#;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
+        for ctx in [
+            auth_request_context(&headers, None, None),
+            request_context(&headers, None, None),
+        ] {
+            assert_eq!(ctx.header("authorization"), Some(value));
+        }
     }
 }

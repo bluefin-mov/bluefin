@@ -13,7 +13,6 @@ use ferrofin_model::entities_media::VirtualFolderInfo;
 use ferrofin_model::live_tv::LiveTvOptions;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::RecordingLibrary;
-use ferrofin_traits::options::DtoOptions;
 use ferrofin_traits::stubs::LiveTvManager;
 use uuid::Uuid;
 
@@ -22,8 +21,10 @@ use crate::manager::{FerrofinLiveTvManager, LiveTvPaths};
 
 /// The library, in memory.
 #[derive(Default)]
-struct FakeLibrary {
+pub(super) struct FakeLibrary {
     folders: Mutex<Vec<VirtualFolderInfo>>,
+    /// The items, in the order they were created.
+    items: Mutex<Vec<FakeItem>>,
     /// `add_virtual_folder` fails while set.
     refuse_adds: AtomicBool,
     /// Calls of `add_virtual_folder`, successful or not.
@@ -32,12 +33,22 @@ struct FakeLibrary {
     scans: AtomicUsize,
     /// The paths refreshed, in order.
     refreshed: Mutex<Vec<String>>,
+    /// A post-processing fixture must replace the file before its refresh.
+    expect_processed: AtomicBool,
     /// When set, `add_virtual_folder` waits here before it adds anything.
     add_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
+/// One library item.
+struct FakeItem {
+    id: Uuid,
+    path: String,
+    parent: Option<Uuid>,
+    is_folder: bool,
+}
+
 impl FakeLibrary {
-    fn with(folders: Vec<VirtualFolderInfo>) -> Arc<Self> {
+    pub(super) fn with(folders: Vec<VirtualFolderInfo>) -> Arc<Self> {
         Arc::new(Self {
             folders: Mutex::new(folders),
             ..Self::default()
@@ -56,6 +67,28 @@ impl FakeLibrary {
 
     fn refreshed(&self) -> Vec<String> {
         self.refreshed.lock().unwrap().clone()
+    }
+
+    /// Adds the item at `path` below `parent`, created after every other.
+    pub(super) fn add_item(&self, path: &Path, parent: Option<Uuid>, is_folder: bool) -> Uuid {
+        let id = Uuid::new_v4();
+        self.items.lock().unwrap().push(FakeItem {
+            id,
+            path: path.display().to_string(),
+            parent,
+            is_folder,
+        });
+        id
+    }
+
+    /// The paths of every item.
+    pub(super) fn item_paths(&self) -> Vec<String> {
+        self.items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|item| item.path.clone())
+            .collect()
     }
 }
 
@@ -126,7 +159,55 @@ impl RecordingLibrary for FakeLibrary {
     }
 
     async fn refresh_path(&self, path: &str) -> Result<(), ServiceError> {
+        if self.expect_processed.load(Ordering::SeqCst) {
+            assert_eq!(std::fs::read(path).expect("processed file"), b"processed");
+        }
         self.refreshed.lock().unwrap().push(path.to_owned());
+        Ok(())
+    }
+
+    async fn find_by_path(
+        &self,
+        path: &str,
+        is_folder: bool,
+    ) -> Result<Option<Uuid>, ServiceError> {
+        Ok(self
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|item| item.path == path && item.is_folder == is_folder)
+            .map(|item| item.id))
+    }
+
+    async fn files_under(&self, folder_id: Uuid) -> Result<Vec<(Uuid, String)>, ServiceError> {
+        let items = self.items.lock().unwrap();
+        let parent_of = |id: Uuid| items.iter().find(|item| item.id == id)?.parent;
+        let below = |item: &FakeItem| {
+            let mut parent = item.parent;
+            while let Some(id) = parent {
+                if id == folder_id {
+                    return true;
+                }
+                parent = parent_of(id);
+            }
+            false
+        };
+        Ok(items
+            .iter()
+            .rev()
+            .filter(|item| !item.is_folder && below(item))
+            .map(|item| (item.id, item.path.clone()))
+            .collect())
+    }
+
+    async fn delete_item(&self, id: Uuid) -> Result<(), ServiceError> {
+        let mut items = self.items.lock().unwrap();
+        if let Some(index) = items.iter().position(|item| item.id == id) {
+            let item = items.remove(index);
+            std::fs::remove_file(&item.path).expect("the item's file");
+        }
         Ok(())
     }
 }
@@ -141,7 +222,7 @@ fn library(name: &str, locations: &[&str]) -> VirtualFolderInfo {
 }
 
 /// A manager under `root` with `library` attached.
-async fn manager(root: &Path, library: &Arc<FakeLibrary>) -> FerrofinLiveTvManager {
+pub(super) async fn manager(root: &Path, library: &Arc<FakeLibrary>) -> FerrofinLiveTvManager {
     let mgr = manager_with_dvr(root).await;
     mgr.set_recording_library(library.clone(), Arc::default());
     mgr
@@ -566,6 +647,7 @@ async fn every_tuner_and_provider_change_runs_the_pass() {
         transcode_dir: dir.path().join("transcodes").into(),
         data_dir: dir.path().join("data"),
         options_file: options_file(dir.path()),
+        ..LiveTvPaths::default()
     });
     mgr.set_recording_library(library.clone(), Arc::default());
     let default = dir.path().join("data/livetv/recordings");
@@ -650,10 +732,11 @@ async fn a_caller_that_goes_away_does_not_stop_the_pass() {
 }
 
 /// The whole of a first recording: its directory does not exist until it
-/// starts, the file stays out of scans while it is written, and the refresh at
-/// the end is what lets a scan find it.
+/// starts, its start makes the library and then refreshes the file, which
+/// gives it its item while it is written (`OnStarted`), and the end refreshes
+/// it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_first_recording_makes_its_library_and_is_refreshed_when_it_ends() {
+async fn a_first_recording_makes_its_library_and_is_refreshed_as_it_starts_and_ends() {
     let dir = tempfile::tempdir().unwrap();
     let library = FakeLibrary::with(Vec::new());
     let mgr = manager(dir.path(), &library).await;
@@ -679,105 +762,24 @@ async fn a_first_recording_makes_its_library_and_is_refreshed_when_it_ends() {
     assert!(made.is_some(), "the recording's start makes the library");
     assert_eq!(library.libraries()[0].0, "Recordings");
     assert_eq!(mgr.paths_being_recorded(), std::slice::from_ref(&path));
-    assert!(library.refreshed().is_empty(), "nothing to scan yet");
+    let started = wait_for(|| async { (!library.refreshed().is_empty()).then_some(()) }).await;
+    assert!(
+        started.is_some(),
+        "the start of a capture refreshes its file"
+    );
+    assert_eq!(library.refreshed(), std::slice::from_ref(&path));
 
     mgr.cancel_timer(&timer_id).await.expect("cancel");
 
-    let refreshed = wait_for(|| async { (!library.refreshed().is_empty()).then_some(()) }).await;
+    let refreshed = wait_for(|| async { (library.refreshed().len() == 2).then_some(()) }).await;
     assert!(
         refreshed.is_some(),
         "the end of a capture refreshes its file"
     );
-    assert_eq!(library.refreshed(), std::slice::from_ref(&path));
+    assert_eq!(library.refreshed(), [path.clone(), path.clone()]);
     let value = mgr.paths_being_recorded();
     assert!(value.is_empty(), "{value:?}");
     let _ = tokio::fs::remove_file(path).await;
-}
-
-/// What is left of a recording after its file went another way than
-/// `DELETE /LiveTv/Recordings/{id}`: a library delete, or the file gone from
-/// under the server. And that delete takes the library item with the file.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recording_lists_while_it_has_a_file_and_deletes_with_its_item() {
-    let dir = tempfile::tempdir().unwrap();
-    let library = FakeLibrary::with(Vec::new());
-    let mgr = manager(dir.path(), &library).await;
-    let list = |mgr: FerrofinLiveTvManager| async move {
-        mgr.get_recordings_matching(
-            &ferrofin_model::live_tv::RecordingQuery::default(),
-            None,
-            &DtoOptions::default(),
-            None,
-        )
-        .await
-        .expect("recordings")
-    };
-    let program = now_playing(&mgr).await;
-    let defaults = mgr
-        .get_new_timer_defaults(Some(Uuid::parse_str(&program.id).expect("guid")))
-        .await
-        .expect("defaults");
-    let timer_id = mgr
-        .create_timer(timer_from_defaults(&defaults))
-        .await
-        .expect("create");
-    let path = wait_for(|| async {
-        mgr.get_active_recording_path(&timer_id)
-            .await
-            .ok()
-            .flatten()
-    })
-    .await
-    .expect("the capture must start");
-    let bytes = wait_for(|| async {
-        let written = tokio::fs::metadata(&path).await.is_ok_and(|m| m.len() > 0);
-        written.then_some(())
-    })
-    .await;
-    assert!(bytes.is_some(), "the capture wrote something");
-    // Still listed while it is written.
-    assert_eq!(list(mgr.clone()).await.items.len(), 1);
-    mgr.cancel_timer(&timer_id).await.expect("cancel");
-    let settled = wait_for(|| async {
-        let mgr = mgr.clone();
-        let items = list(mgr).await.items;
-        (items.len() == 1 && items[0].status.is_none()).then_some(())
-    })
-    .await;
-    assert!(settled.is_some(), "the capture settles as a recording");
-    let id = list(mgr.clone()).await.items[0].id;
-
-    tokio::fs::rename(&path, format!("{path}.moved"))
-        .await
-        .expect("move");
-    let listed = list(mgr.clone()).await;
-    assert!(listed.items.is_empty(), "{:?}", listed.items);
-    assert_eq!(listed.total_record_count, 0);
-    assert!(mgr.get_recording(id).await.expect("read").is_none());
-
-    tokio::fs::rename(format!("{path}.moved"), &path)
-        .await
-        .expect("move back");
-    let listed = list(mgr.clone()).await;
-    assert_eq!(listed.items.len(), 1);
-    assert!(
-        mgr.get_recording(listed.items[0].id)
-            .await
-            .expect("read")
-            .is_some()
-    );
-
-    // Its folder gone too is an unmounted share, not a deleted recording.
-    let folder = Path::new(&path).parent().expect("a folder").to_path_buf();
-    let offline = folder.with_extension("offline");
-    tokio::fs::rename(&folder, &offline).await.expect("unmount");
-    assert_eq!(list(mgr.clone()).await.items.len(), 1);
-    tokio::fs::rename(&offline, &folder).await.expect("mount");
-
-    let before = library.refreshed().len();
-    mgr.delete_recording(id).await.expect("delete");
-    assert!(!Path::new(&path).exists());
-    assert_eq!(library.refreshed()[before..], [path]);
 }
 
 /// A library delete names the item's path: the file, or a series' folder. It
@@ -788,15 +790,12 @@ async fn a_library_delete_forgets_the_recordings_under_its_path() {
     let library = FakeLibrary::with(Vec::new());
     let mgr = manager(dir.path(), &library).await;
     let listed = |mgr: FerrofinLiveTvManager| async move {
-        mgr.get_recordings_matching(
+        crate::dvr_repository::recording_rows(
+            &mgr.db,
             &ferrofin_model::live_tv::RecordingQuery::default(),
-            None,
-            &DtoOptions::default(),
-            None,
         )
         .await
         .expect("recordings")
-        .items
         .len()
     };
     let program = now_playing(&mgr).await;
@@ -835,20 +834,16 @@ async fn a_library_delete_forgets_the_recordings_under_its_path() {
     mgr.cancel_timer(&timer_id).await.expect("cancel");
     let settled = wait_for(|| async {
         let done = !library.refreshed().is_empty() && mgr.paths_being_recorded().is_empty();
-        let in_progress = mgr
-            .get_recordings_matching(
-                &ferrofin_model::live_tv::RecordingQuery {
-                    is_in_progress: Some(true),
-                    ..ferrofin_model::live_tv::RecordingQuery::default()
-                },
-                None,
-                &DtoOptions::default(),
-                None,
-            )
-            .await
-            .expect("recordings")
-            .items
-            .len();
+        let in_progress = crate::dvr_repository::recording_rows(
+            &mgr.db,
+            &ferrofin_model::live_tv::RecordingQuery {
+                is_in_progress: Some(true),
+                ..ferrofin_model::live_tv::RecordingQuery::default()
+            },
+        )
+        .await
+        .expect("recordings")
+        .len();
         (done && in_progress == 0).then_some(())
     })
     .await;
@@ -891,7 +886,12 @@ async fn a_library_delete_forgets_the_recording_at_its_file() {
     )
     .await
     .expect("finish");
-    assert!(mgr.get_recording(id).await.expect("read").is_some());
+    assert!(
+        crate::dvr_repository::recording_row(&mgr.db, id)
+            .await
+            .expect("read")
+            .is_some()
+    );
 
     mgr.forget_recordings(&path).await.expect("forget");
 
@@ -900,5 +900,68 @@ async fn a_library_delete_forgets_the_recording_at_its_file() {
             .await
             .expect("read")
             .is_none()
+    );
+}
+
+/// A post-processor can change codecs or duration with real-time monitoring
+/// disabled. Queue a fresh scan after it exits, including a nonzero exit when
+/// it may already have changed the file.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case(0)]
+#[case(37)]
+#[tokio::test]
+async fn recording_postprocess_refreshes_the_processed_file(#[case] exit_code: i32) {
+    use chrono::Utc;
+    use ferrofin_model::live_tv::{BaseTimerInfoDto, RecordingStatus, TimerInfoDto};
+
+    let dir = tempfile::tempdir().expect("directory");
+    let library = FakeLibrary::with(Vec::new());
+    library.expect_processed.store(true, Ordering::SeqCst);
+    let mgr = manager(dir.path(), &library).await;
+    let target = dir.path().join("capture.ts");
+    let script = dir.path().join("processor.sh");
+    std::fs::write(&target, b"original").expect("capture");
+    std::fs::write(
+        &script,
+        format!("printf processed > \"$1\"\nexit {exit_code}\n"),
+    )
+    .expect("script");
+    write_options(
+        dir.path(),
+        &LiveTvOptions {
+            recording_post_processor: Some("/bin/sh".to_owned()),
+            recording_post_processor_arguments: Some(format!("{} \"{{path}}\"", script.display())),
+            ..LiveTvOptions::default()
+        },
+    );
+    let info = crate::dvr::TimerRecordingInfo {
+        id: "postprocess-refresh".to_owned(),
+        ..crate::dvr::TimerRecordingInfo::default()
+    };
+    let timer = TimerInfoDto {
+        base: BaseTimerInfoDto {
+            id: Some(info.id.clone()),
+            ..BaseTimerInfoDto::default()
+        },
+        status: RecordingStatus::InProgress,
+        ..TimerInfoDto::default()
+    };
+    mgr.persist_timer(&timer).await.expect("timer");
+    let recording_id = Uuid::new_v4();
+    crate::dvr_repository::insert_recording(&mgr.db, recording_id, &info, &target, Utc::now())
+        .await
+        .expect("recording");
+    mgr.settle_timer(timer, &info, Some(recording_id), &target, true, Ok(()))
+        .await
+        .expect("settled");
+    assert_eq!(library.refreshed(), [target.display().to_string()]);
+    assert_eq!(
+        mgr.get_timer(&info.id)
+            .await
+            .expect("timer")
+            .expect("completed")
+            .status,
+        RecordingStatus::Completed
     );
 }

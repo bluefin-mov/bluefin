@@ -15,7 +15,8 @@ keyframes        networking   ├─ traits ─┬─ mediaencoding ─ hls
 chromaprint      health       │          ├─ drawing
                  metrics      │          ├─ providers
                               │          ├─ livetv
-                              │          └─ extensions
+                              │          ├─ extensions
+                              │          └─ wasm (plugin host)
                               └──────────────► core ─► api ─► server (bin)
 ```
 
@@ -25,6 +26,14 @@ under .NET runtime DI but **forbidden by Cargo**. Porting
 `MediaBrowser.Controller`'s interfaces into a trait-only crate that both
 handlers and implementations depend on breaks the cycle, and lets the server
 run on stub implementations while a subsystem is unfinished.
+
+The plugin contracts live in `ferrofin-traits` too (`ScheduledTask`,
+`TaskProgress`, `RegisteredPlugin`, `PluginConfigPage`, the event consumer
+types, and the `TaskRegistry` and `AuthProviderRegistry` an extension registers
+with), so both plugin crates, `ferrofin-extensions` and the WASM plugin host,
+take `ferrofin-core` only as a dev-dependency for their tests. What the plugin
+crates share with core sits below it: the Jellyfin XML importer in
+`ferrofin-common`, the `BaseItems.Data` readers in `ferrofin-db`.
 
 Every manager trait is object-safe (`Arc<dyn Trait>`); `apps/ferrofin-server`
 is the composition root that constructs the concrete implementations and
@@ -38,16 +47,16 @@ injects them into the API's `AppState`.
 | `ferrofin-model` | MediaBrowser.Model | DTOs/enums (serde + utoipa); keeps the DLNA profile/StreamBuilder logic |
 | `ferrofin-naming` | Emby.Naming | filename→media parsing; rich `[Theory]` test corpus transliterated |
 | `ferrofin-keyframes` | Jellyfin.MediaEncoding.Keyframes | keyframe extraction: the ffprobe output parser and the Matroska cue reader |
-| `ferrofin-common` | MediaBrowser.Common | config, app-paths, password hashing (PBKDF2-HMAC-SHA512/SHA1, byte-compatible with Jellyfin) |
+| `ferrofin-common` | MediaBrowser.Common | config, the Jellyfin XML configuration importer, password hashing (PBKDF2-HMAC-SHA512/SHA1, byte-compatible with Jellyfin) |
 | `ferrofin-networking` | Jellyfin.Networking | bind / published-URL resolution |
 | `ferrofin-health` | (new) | lean liveness/readiness router |
 | `ferrofin-metrics` | (new) | Prometheus `/metrics` with Jellyfin-parity names (see `docs/conventions/METRICS.md`) |
 | `ferrofin-chromaprint` | (new) | audio fingerprinting (chromaprint) for the intro-skipper extension |
-| `ferrofin-db` | Jellyfin.Database.* + Jellyfin.Data | **sqlx + SQLite**, runtime queries only; entities mirror the Jellyfin 12.0 schema byte-for-byte (see the schema-conformance test) |
+| `ferrofin-db` | Jellyfin.Database.* + Jellyfin.Data | **sqlx + SQLite**, runtime queries only; entities mirror the Jellyfin 12.0 schema byte-for-byte (see the schema-conformance test); the `BaseItems.Data` readers |
 | `ferrofin-traits` | MediaBrowser.Controller (interfaces) | `#[async_trait]` traits; the DI seam |
 | `ferrofin-mediaencoding` | MediaBrowser.MediaEncoding | ffmpeg/ffprobe: probing, transcode arg-building (pure), the live transcode runtime behind a `Transcoder` seam trait |
 | `ferrofin-hls` | Jellyfin.MediaEncoding.Hls | HLS playlist generation + stream manager |
-| `ferrofin-drawing` | Jellyfin.Drawing + Emby.Photos | image resize/crop/format via the `image` crate |
+| `ferrofin-drawing` | Jellyfin.Drawing + Emby.Photos | image resize/crop/format via the `image` crate, resizes via `fast_image_resize` |
 | `ferrofin-providers` | MediaBrowser.Providers + Xbmc/LocalMetadata | local NFO always on; remote providers (TMDB/TVDB/OMDb/MusicBrainz/fanart) compiled in, gated by the per-library fetcher checkboxes |
 | `ferrofin-livetv` | Jellyfin.LiveTv | M3U tuners + XMLTV guide, DB-backed DVR timers/recordings |
 | `ferrofin-extensions` | (new — Tier 1a of the plugin design) | compiled-in extensions behind an `Extension` trait; see `docs/PLUGINS_UPSTREAM.md` |

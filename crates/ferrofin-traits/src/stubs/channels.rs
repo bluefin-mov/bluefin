@@ -1,9 +1,10 @@
-//! Minimal channels manager trait (deferred subsystem).
+//! The channels manager trait.
 //!
-//! Port of a representative slice of
-//! `MediaBrowser.Controller.Channels.IChannelManager`. Channels are deferred, so
-//! the per-backend `IChannel` strategy interface and the full item-query surface
-//! are **not** ported.
+//! Port of a slice of `MediaBrowser.Controller.Channels.IChannelManager`. The
+//! per-backend `IChannel` strategy interface and the rest of the item-query
+//! surface are not ported, so no channel can be registered and `ferrofin-core`'s
+//! implementation answers every query empty. TODO(parity, gl-298): open work
+//! item: give channels an extension seam.
 //!
 //! Port rules applied: channel/item results reuse `ferrofin-model` DTOs
 //! ([`ChannelFeatures`], `QueryResult<BaseItemDto>`); the `ChannelQuery` param
@@ -18,9 +19,9 @@ use ferrofin_model::querying::QueryResult;
 use crate::error::ServiceError;
 use crate::options::InternalItemsQuery;
 
-/// The (deferred) channels manager.
+/// The channels manager.
 ///
-/// Port of `IChannelManager` (minimal slice).
+/// Port of a slice of `IChannelManager` (see the module docs).
 #[async_trait]
 pub trait ChannelManager: Send + Sync {
     /// Gets the features advertised by a channel (or all channels when `None`).
@@ -29,13 +30,19 @@ pub trait ChannelManager: Send + Sync {
         id: Option<uuid::Uuid>,
     ) -> Result<Vec<ChannelFeatures>, ServiceError>;
 
-    /// Lists the available channels as item DTOs.
+    /// Lists the available channels as item DTOs. Upstream's
+    /// `ChannelsController.GetChannels` calls it; Ferrofin's `/Channels`
+    /// handler answers without it (TODO(parity, gl-298), see `ferrofin-api`'s
+    /// `handlers/channels.rs`).
     async fn get_channels(
         &self,
         query: &ChannelQuery,
     ) -> Result<QueryResult<BaseItemDto>, ServiceError>;
 
-    /// Lists the items inside a channel.
+    /// Lists the items inside a channel. Upstream's
+    /// `ChannelsController.GetChannelItems` calls it; Ferrofin's
+    /// `/Channels/{channelId}/Items` handler answers without it
+    /// (TODO(parity, gl-298), see `ferrofin-api`'s `handlers/channels.rs`).
     async fn get_channel_items(
         &self,
         query: &InternalItemsQuery,

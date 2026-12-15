@@ -431,7 +431,7 @@ async fn exchange(
         return Ok(Json(serde_json::json!({"pending": true})).into_response());
     }
     let session = manager.exchange(&proof.pairing).await?;
-    Ok(Json(super::users::authentication_result(&state, session).await).into_response())
+    Ok(Json(super::users::authentication_result(session)).into_response())
 }
 
 async fn cancel(

@@ -34,19 +34,24 @@
 //!   none tracked — installs are synchronous)
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use ferrofin_model::plugins::{PluginInfo, PluginManifest, PluginStatus};
 use ferrofin_model::updates::{PackageInfo, RepositoryInfo};
-use ferrofin_traits::plugins::PluginDescriptor;
+use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::plugins::{PluginDescriptor, PluginImageSource};
 use uuid::Uuid;
 
-use crate::auth::{RequireAdmin, RequireAuth};
+use crate::auth::RequireAdmin;
 use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonSeqBody, Query};
+use crate::extract::{
+    DotnetGuid, JsonSeqBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    blank_route_values,
+};
+use crate::handlers::streaming::serve_static_file_without_ranges;
 use crate::state::AppState;
 
 /// Ports Jellyfin's `RequiresElevation` policy for the plugin-mutating
@@ -55,11 +60,18 @@ use crate::state::AppState;
 /// Without this gate, any authenticated account (a guest profile, a stolen
 /// playback token) could stage arbitrary code for the next boot.
 ///
-/// Deliberate posture divergence: other admin controllers note that
-/// elevation is "deferred to the composition root", but this controller
-/// gates **in-handler** — staging executable code is not mutating metadata,
-/// and the gate must hold even if the composition changes. Don't "fix" this
-/// back for consistency.
+/// Deliberate: this controller gates **in-handler**. Its elevated routes take
+/// [`RequireAdmin`], and the eight elevated `PluginsController` routes and the
+/// mutating package routes call this check too (the read-only package routes rely on
+/// the extractor, as other admin controllers do) — staging executable code is
+/// not mutating metadata, and the gate must hold even if a route's extractor
+/// changes.
+/// Don't drop it for consistency.
+///
+/// The extractor is [`RequireAdmin`], not [`RequireAuth`](crate::auth::RequireAuth):
+/// a bare `RequiresElevation` runs no `DefaultAuthorizationRequirement`, so an
+/// administrator whose policy has remote access off is still served from a
+/// remote address (v12.4 `ApiServiceCollectionExtensions.cs:86-89`).
 async fn require_admin(
     state: &AppState,
     auth: &ferrofin_traits::options::AuthorizationInfo,
@@ -83,10 +95,11 @@ async fn require_admin(
 /// Every versioned plugin route binds `[FromRoute, Required] Version version`,
 /// so the framework parses before the action runs: a string that is not a
 /// `Version` is a model-binding failure (`400`), never a lookup miss. `Version`
-/// accepts **two to four** dot-separated non-negative `Int32`s, so `"10"` and
-/// `"notaversion"` both fail here exactly as they do upstream, and an absent
-/// component is `-1` — which is why a live 10.11.8 answers 404 for `10.11.8`
-/// against an installed `10.11.8.0` (v10.11.8
+/// accepts **two to four** dot-separated non-negative `Int32`s, each read as
+/// `NumberStyles.Integer` (ASCII white space around it and a leading sign
+/// bind), so `"10"` and `"notaversion"` both fail here exactly as they do
+/// upstream, and an absent component is `-1` — which is why a live 10.11.8
+/// answers 404 for `10.11.8` against an installed `10.11.8.0` (v10.11.8
 /// Emby.Server.Implementations/Plugins/PluginManager.cs:293-311).
 fn parse_dotnet_version(raw: &str) -> Option<[i64; 4]> {
     let parts: Vec<&str> = raw.split('.').collect();
@@ -95,7 +108,11 @@ fn parse_dotnet_version(raw: &str) -> Option<[i64; 4]> {
     }
     let mut out = [-1i64; 4];
     for (slot, part) in out.iter_mut().zip(parts) {
-        let value: i64 = part.parse().ok()?;
+        // `i64::from_str` takes the sign; `NumberStyles` white space is ASCII only.
+        let value: i64 = part
+            .trim_matches(|c| matches!(c, '\t'..='\r' | ' '))
+            .parse()
+            .ok()?;
         if value < 0 || value > i64::from(i32::MAX) {
             return None;
         }
@@ -104,8 +121,11 @@ fn parse_dotnet_version(raw: &str) -> Option<[i64; 4]> {
     Some(out)
 }
 
-/// Resolves the plugin a versioned route addresses, porting
-/// `IPluginManager.GetPlugin(id, version)`.
+/// Binds a versioned route's `[FromRoute, Required] Version version` and
+/// checks it addresses the installed plugin, porting `IPluginManager.GetPlugin(id,
+/// version)`. Returns `Some(response)` when the binder refuses the version,
+/// the model-state `400` it answers before the action (a blank version is
+/// `[Required]`'s, one that is no `Version` [`not_a_version`]); a miss is `404`.
 ///
 /// `GetPlugin` with a version is
 /// `_plugins.FirstOrDefault(p => p.Id.Equals(id) && p.Version.Equals(version))`
@@ -123,18 +143,18 @@ fn parse_dotnet_version(raw: &str) -> Option<[i64; 4]> {
 /// stored version is exactly that string; any other one stays the binder's
 /// `400`. Upstream manifests are always a `Version`, so no Jellyfin-reachable
 /// request changes answer.
-async fn plugin_at_version(
+async fn version_rejection(
     state: &AppState,
     plugin_id: Uuid,
     version: &str,
-) -> Result<PluginDescriptor, ApiError> {
+) -> Result<Option<Response>, ApiError> {
+    if let Some(rejection) = blank_route_values([("version", version)]) {
+        return Ok(Some(rejection));
+    }
     let Some(requested) = parse_dotnet_version(version) else {
         return match state.plugins.get_plugin(plugin_id).await? {
-            Some(descriptor) if descriptor.version == version => Ok(descriptor),
-            // The model binder's own wording, which is what a client reads.
-            _ => Err(ApiError::BadRequest(format!(
-                "The value '{version}' is not valid."
-            ))),
+            Some(descriptor) if descriptor.version == version => Ok(None),
+            _ => Ok(Some(not_a_version(version))),
         };
     };
     let not_found = || ApiError::NotFound(format!("plugin {plugin_id} {version}"));
@@ -148,16 +168,24 @@ async fn plugin_at_version(
     if parse_dotnet_version(&descriptor.version) != Some(requested) {
         return Err(not_found());
     }
-    Ok(descriptor)
+    Ok(None)
+}
+
+/// The model-state `400` for a `{version}` that is no `Version`: the binder's
+/// own wording for `VersionConverter`'s failure, keyed `version`.
+fn not_a_version(version: &str) -> Response {
+    ProblemDetails::member_validation("version", format!("The value '{version}' is not valid."))
+        .into_response()
 }
 
 /// Projects a manager [`PluginDescriptor`] into the `PluginInfo` wire DTO.
 ///
-/// The `enabled` flag becomes `Active`/`Disabled`, the only two states the
-/// manager tracks. TODO(gl-729): report `Restart` for a plugin whose update
-/// is staged and `Malfunctioned` for a WASM plugin the loader skipped, as
-/// upstream's `PluginManager` does.
-fn to_plugin_info(d: PluginDescriptor) -> PluginInfo {
+/// `LocalPlugin.GetPluginInfo`'s status: `Restart` while `restart_required`
+/// (an enable turned the plugin on since the start), else the `enabled` flag
+/// as `Active`/`Disabled`. TODO(gl-729): report `Restart` for a plugin whose
+/// update is staged and `Malfunctioned` for a WASM plugin the loader skipped,
+/// as upstream's `PluginManager` does.
+fn to_plugin_info(d: PluginDescriptor, restart_required: bool) -> PluginInfo {
     PluginInfo {
         name: d.name,
         version: d.version,
@@ -166,7 +194,9 @@ fn to_plugin_info(d: PluginDescriptor) -> PluginInfo {
         id: d.id,
         can_uninstall: d.can_uninstall,
         has_image: d.has_image,
-        status: if d.enabled {
+        status: if restart_required {
+            PluginStatus::Restart
+        } else if d.enabled {
             PluginStatus::Active
         } else {
             PluginStatus::Disabled
@@ -186,17 +216,32 @@ fn to_plugin_info(d: PluginDescriptor) -> PluginInfo {
 )]
 async fn get_plugins(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
 ) -> Result<Json<Vec<PluginInfo>>, ApiError> {
     require_admin(&state, &auth).await?;
     let mut plugins = state.plugins.list_plugins().await?;
     // `PluginsController.GetPlugins` is `_pluginManager.Plugins.OrderBy(p => p.Name)`
-    // (v10.11.8 PluginsController.cs:55-57). Registration order is not the wire
+    // (v12.4 PluginsController.cs:56-58). Registration order is not the wire
     // order: a stock Jellyfin answers AudioDB, MusicBrainz, OMDb, Studio Images,
     // TMDb for the same five plugins Ferrofin registers TMDb-first, and the
-    // dashboard renders the list in the order it arrives.
-    plugins.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Json(plugins.into_iter().map(to_plugin_info).collect()))
+    // dashboard renders the list in the order it arrives. `OrderBy` compares
+    // with `string.CompareTo`, in the request's culture, not bytewise.
+    let comparer =
+        ferrofin_util::current_culture::comparer(&ferrofin_util::current_culture::capture()).ok();
+    plugins.sort_by(|a, b| {
+        comparer
+            .as_ref()
+            .map_or_else(|| a.name.cmp(&b.name), |c| c.compare(&a.name, &b.name))
+    });
+    Ok(Json(
+        plugins
+            .into_iter()
+            .map(|d| {
+                let restart_required = state.plugins.restart_required(d.id);
+                to_plugin_info(d, restart_required)
+            })
+            .collect(),
+    ))
 }
 
 /// `GET /Plugins/{pluginId}/Configuration` — a plugin's stored configuration.
@@ -217,7 +262,7 @@ async fn get_plugins(
 )]
 async fn get_plugin_configuration(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(plugin_id)): Path<DotnetGuid>,
 ) -> Result<Response, ApiError> {
     // A plugin's configuration is where its credentials live; the C# gates this
@@ -287,7 +332,7 @@ fn without_nulls(bytes: Vec<u8>) -> Vec<u8> {
 )]
 async fn update_plugin_configuration(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(plugin_id)): Path<DotnetGuid>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
@@ -316,13 +361,15 @@ async fn update_plugin_configuration(
 )]
 async fn enable_plugin(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
     Path((DotnetGuid(plugin_id), version)): Path<(DotnetGuid, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     require_admin(&state, &auth).await?;
-    plugin_at_version(&state, plugin_id, &version).await?;
+    if let Some(rejection) = version_rejection(&state, plugin_id, &version).await? {
+        return Ok(rejection);
+    }
     state.plugins.enable_plugin(plugin_id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /Plugins/{pluginId}/{version}/Disable` — disable a plugin.
@@ -342,19 +389,21 @@ async fn enable_plugin(
 )]
 async fn disable_plugin(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
     Path((DotnetGuid(plugin_id), version)): Path<(DotnetGuid, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     require_admin(&state, &auth).await?;
-    plugin_at_version(&state, plugin_id, &version).await?;
+    if let Some(rejection) = version_rejection(&state, plugin_id, &version).await? {
+        return Ok(rejection);
+    }
     state.plugins.disable_plugin(plugin_id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `DELETE /Plugins/{pluginId}` — uninstall a plugin.
 ///
 /// A staged WASM plugin is really removed. A plugin that reports
-/// `CanUninstall: false` — Jellyfin's five in-tree metadata providers — is
+/// `CanUninstall: false` — Jellyfin's six in-tree metadata providers — is
 /// ignored with a warning and answered `204`, which is what upstream's
 /// `InstallationManager.UninstallPlugin` + `PluginsController` do. A
 /// compiled-in extension (which reports `CanUninstall: true` only to surface
@@ -373,7 +422,7 @@ async fn disable_plugin(
 )]
 async fn uninstall_plugin(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(plugin_id)): Path<DotnetGuid>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;
@@ -391,26 +440,40 @@ async fn uninstall_plugin(
     ),
     responses(
         (status = 204, description = "Plugin uninstalled, or non-removable and ignored"),
-        (status = 400, description = "Compiled-in extension cannot be uninstalled"),
+        (status = 400, description = "Version is not a valid version string, or a compiled-in extension cannot be uninstalled"),
         (status = 404, description = "Plugin not found")
     ),
     tag = "ferrofin"
 )]
 async fn uninstall_plugin_by_version(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
     Path((DotnetGuid(plugin_id), version)): Path<(DotnetGuid, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     require_admin(&state, &auth).await?;
+    if let Some(rejection) = blank_route_values([("version", version.as_str())]) {
+        return Ok(rejection);
+    }
     // A staged WASM plugin is removable before it is in the registry (the
     // artifact exists, the descriptor does not), so a registry miss here still
     // falls through to `remove_plugin`, which looks for the file first. The
-    // version gate only applies to a plugin the registry KNOWS.
-    if state.plugins.get_plugin(plugin_id).await?.is_some() {
-        plugin_at_version(&state, plugin_id, &version).await?;
+    // version gate only applies to a plugin the registry KNOWS; on a miss, a
+    // version that is no `Version` is the binder's 400 when nothing was staged
+    // under the id either.
+    if state.plugins.get_plugin(plugin_id).await?.is_some()
+        && let Some(rejection) = version_rejection(&state, plugin_id, &version).await?
+    {
+        return Ok(rejection);
     }
-    state.plugins.remove_plugin(plugin_id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    match state.plugins.remove_plugin(plugin_id).await {
+        Err(ServiceError::NotFound(_)) if parse_dotnet_version(&version).is_none() => {
+            Ok(not_a_version(&version))
+        }
+        removed => {
+            removed?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+    }
 }
 
 /// `GET /Plugins/{pluginId}/{version}/Image` — a plugin's bundled image.
@@ -431,24 +494,43 @@ async fn uninstall_plugin_by_version(
 async fn get_plugin_image(
     State(state): State<AppState>,
     Path((DotnetGuid(plugin_id), version)): Path<(DotnetGuid, String)>,
+    request: Request,
 ) -> Result<Response, ApiError> {
     // No auth extractor: this is the ONE action upstream marks
     // `[AllowAnonymous]` (v10.11.8 PluginsController.cs:221), against the
     // controller's class-level `RequiresElevation`.
-    plugin_at_version(&state, plugin_id, &version).await?;
-    match state.plugins.plugin_image(plugin_id).await? {
-        Some(image) => Ok((
-            [
-                (header::CONTENT_TYPE, image.content_type),
-                // `Response.Headers.ContentDisposition = "attachment"` before
-                // the `PhysicalFile(...)`, in both trees.
-                (header::CONTENT_DISPOSITION, "attachment".to_owned()),
-            ],
-            image.data,
-        )
-            .into_response()),
-        None => Err(ApiError::NotFound(format!("image for plugin {plugin_id}"))),
+    if let Some(rejection) = version_rejection(&state, plugin_id, &version).await? {
+        return Ok(rejection);
     }
+    let Some(image) = state.plugins.plugin_image(plugin_id).await? else {
+        return Err(ApiError::NotFound(format!("image for plugin {plugin_id}")));
+    };
+    let mut response = match image.source {
+        // `PhysicalFile(imagePath, MimeTypes.GetMimeType(imagePath))`: the
+        // two-argument overload, so a `Range` is ignored, and the file's
+        // `Last-Modified` answers an `If-Modified-Since` with a `304`.
+        PluginImageSource::File(path) => {
+            let mut response =
+                serve_static_file_without_ranges(&path.to_string_lossy(), request).await?;
+            if let (Some(value), Ok(content_type)) = (
+                response.headers_mut().get_mut(header::CONTENT_TYPE),
+                HeaderValue::from_str(&image.content_type),
+            ) {
+                *value = content_type;
+            }
+            response
+        }
+        PluginImageSource::Bytes(data) => {
+            ([(header::CONTENT_TYPE, image.content_type)], data).into_response()
+        }
+    };
+    // `Response.Headers.ContentDisposition = "attachment"` before either
+    // file result, so a `304` carries it too.
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment"),
+    );
+    Ok(response)
 }
 
 /// `POST /Plugins/{pluginId}/Manifest` — read a plugin's manifest.
@@ -468,7 +550,7 @@ async fn get_plugin_image(
 )]
 async fn get_plugin_manifest(
     State(state): State<AppState>,
-    RequireAuth(auth): RequireAuth,
+    RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(plugin_id)): Path<DotnetGuid>,
 ) -> Result<Json<PluginManifest>, ApiError> {
     require_admin(&state, &auth).await?;
@@ -491,6 +573,8 @@ async fn get_plugin_manifest(
         d.id,
         d.name,
         d.version,
+        // The saved status, never `Restart`: upstream returns `plugin.Manifest`,
+        // and only `LocalPlugin.GetPluginInfo` applies `RestartRequired`.
         if d.enabled {
             PluginStatus::Active
         } else {
@@ -573,11 +657,20 @@ fn parse_assembly_guid(raw: Option<&str>) -> Result<Option<Uuid>, ApiError> {
     }
 }
 
+/// `{name}`, the `[FromRoute, Required] string` of `GetPackageInfo` and
+/// `InstallPackage`.
+struct PackageName;
+
+impl RouteParameter for PackageName {
+    const NAME: &'static str = "name";
+}
+
 /// `GET /Packages/{name}` — a package by name or assembly GUID.
 ///
 /// Port of `PackageController.GetPackageInfo`:
 ///
 /// ```text
+/// if (IsBundledPlugin(name, assemblyGuid)) return NotFound();   // before any repository fetch
 /// var packages = await _installationManager.GetAvailablePackages();
 /// var result = _installationManager.FilterPackages(packages, name, assemblyGuid ?? default).FirstOrDefault();
 /// if (result is null) return NotFound();
@@ -608,7 +701,7 @@ fn parse_assembly_guid(raw: Option<&str>) -> Result<Option<Uuid>, ApiError> {
 async fn get_package_info(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Path(name): Path<String>,
+    RequiredRouteString(name, _): RequiredRouteString<PackageName>,
     Query(query): Query<PackageInfoQuery>,
 ) -> Result<Json<PackageInfo>, ApiError> {
     let assembly_guid = parse_assembly_guid(query.assembly_guid.as_deref())?;
@@ -648,6 +741,9 @@ struct InstallPackageQuery {
 /// `POST /Packages/Installed/{name}` — install a package from the configured
 /// repositories.
 ///
+/// A plugin bundled with the server (`CanUninstall: false`) is a `404` before
+/// any repository is fetched (`PackageController.IsBundledPlugin`).
+///
 /// The manager downloads, verifies (checksum + component validation), and
 /// stages the WASM plugin; it activates on the next restart
 /// (`SystemInfo.HasPendingRestart` flips true, matching Jellyfin's flow).
@@ -669,7 +765,7 @@ struct InstallPackageQuery {
 async fn install_package(
     State(state): State<AppState>,
     RequireAdmin(auth): RequireAdmin,
-    Path(name): Path<String>,
+    RequiredRouteString(name, _): RequiredRouteString<PackageName>,
     Query(query): Query<InstallPackageQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;

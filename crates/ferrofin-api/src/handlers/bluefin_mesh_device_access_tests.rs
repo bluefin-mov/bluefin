@@ -511,9 +511,6 @@ impl UserViewManager for AccessLibraryFixture {
 }
 #[async_trait]
 impl DtoService for AccessLibraryFixture {
-    async fn get_primary_image_aspect_ratio(&self, _: Uuid) -> Result<Option<f64>, ServiceError> {
-        Ok(None)
-    }
     async fn get_base_item_dto(
         &self,
         item: &BaseItemEntity,
@@ -545,15 +542,6 @@ impl DtoService for AccessLibraryFixture {
             values.push(self.get_base_item_dto(item, options, user, owner).await?);
         }
         Ok(values)
-    }
-    async fn get_item_by_name_dto(
-        &self,
-        item: &BaseItemEntity,
-        options: &DtoOptions,
-        _: Option<&[Uuid]>,
-        user: Option<&UserEntity>,
-    ) -> Result<BaseItemDto, ServiceError> {
-        self.get_base_item_dto(item, options, user, None).await
     }
 }
 

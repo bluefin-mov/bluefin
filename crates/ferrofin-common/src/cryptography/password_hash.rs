@@ -9,7 +9,7 @@ use crate::error::{CryptoError, Result};
 /// A parsed password hash: id, ordered parameters, salt, and hash bytes.
 ///
 /// Port of `PasswordHash`. Parameters preserve insertion order (a `Vec` of
-/// key/value pairs) so [`PasswordHash::to_string`] reproduces the C# output
+/// key/value pairs) so `PasswordHash::to_string` reproduces the C# output
 /// byte-for-byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasswordHash {
@@ -285,7 +285,7 @@ fn hex_val(c: u8) -> Result<u8> {
 }
 
 /// Formats bytes as UPPERCASE hex (mirrors `Convert.ToHexString`).
-fn to_hex_string(bytes: &[u8]) -> String {
+pub(crate) fn to_hex_string(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

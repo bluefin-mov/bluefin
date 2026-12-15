@@ -9,9 +9,12 @@
 //! Differences from upstream, all faithful simplifications:
 //! - The C# constructor eagerly loads every device into concurrent maps; this
 //!   port queries the tables on demand instead (no cache-coherency window).
-//! - The `DeviceOptionsUpdated` event is dropped (event wiring is out of scope).
-//! - `GetDeviceOptions` returns the [`DeviceOptionsEntity`] row (the trait's
-//!   documented stopgap pending a ported `DeviceOptionsDto`).
+//! - The `DeviceOptionsUpdated` event is not raised here. Its one subscriber
+//!   (C# `SessionManager.OnDeviceManagerDeviceOptionsUpdated`) is
+//!   `SessionManager::on_device_options_updated`, which `POST /Devices/Options`
+//!   calls after the save.
+//! - `GetDeviceOptions` returns the [`DeviceOptionsEntity`] row; the API layer
+//!   maps it to the `DeviceOptionsDto` upstream returns.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -106,25 +109,6 @@ impl FerrofinDeviceManager {
             .get(device_id)
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// Looks up a device by its (unique) session access token — the lookup
-    /// `AuthorizationContext` performs. Beyond the trait surface because the
-    /// trait's [`DeviceQuery`] has no token filter.
-    ///
-    /// # Errors
-    /// Returns [`ServiceError::Db`] if the query fails.
-    pub async fn get_device_by_access_token(
-        &self,
-        token: &str,
-    ) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
-            r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" LIMIT 1"#,
-        )
-        .bind(token)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
     }
 
     /// Reads a device options row by device id.
@@ -253,9 +237,10 @@ impl FerrofinDeviceManager {
     /// Applies a resolved [`DeviceAccess`] to one device id — the per-device
     /// half of `can_access_device`, with every query hoisted out of it.
     ///
-    /// The membership test matches `preference_contains` (ASCII
-    /// case-insensitive), and the empty-id rejection stays per device so a
-    /// listing still fails the way the per-device call failed.
+    /// The membership test ignores case as C# `CanAccessDevice` does
+    /// (`StringComparison.OrdinalIgnoreCase`),
+    /// and the empty-id rejection stays per device so a listing still fails
+    /// the way the per-device call failed.
     fn access_allows(&self, access: &DeviceAccess, device_id: &str) -> Result<bool, ServiceError> {
         if matches!(access, DeviceAccess::Unfiltered) {
             return Ok(true);
@@ -267,7 +252,7 @@ impl FerrofinDeviceManager {
             DeviceAccess::Unfiltered | DeviceAccess::All => Ok(true),
             DeviceAccess::Enabled(enabled) => Ok(enabled
                 .iter()
-                .any(|v| v.eq_ignore_ascii_case(device_id))
+                .any(|v| ferrofin_util::string_extensions::equals_ordinal_ignore_case(v, device_id))
                 // Devices that don't advertise a persistent identifier are
                 // always usable (C# `!GetCapabilities(id).SupportsPersistentIdentifier`).
                 || !self.capabilities_for(device_id).supports_persistent_identifier),
@@ -298,6 +283,24 @@ impl FerrofinDeviceManager {
         }
         Ok(infos)
     }
+}
+
+/// Orders devices as C# `GetDevicesForUser` does: most recently active first,
+/// then `ThenBy(d => d.DeviceId)` with `Comparer<string>.Default`, the current
+/// culture's compare (ordinal when no comparer can be built).
+fn sort_by_activity(devices: &mut [DeviceEntity]) {
+    let comparer =
+        ferrofin_util::current_culture::comparer(&ferrofin_util::current_culture::capture()).ok();
+    devices.sort_by(|a, b| {
+        b.date_last_activity
+            .cmp(&a.date_last_activity)
+            .then_with(|| {
+                comparer.as_ref().map_or_else(
+                    || a.device_id.cmp(&b.device_id),
+                    |comparer| comparer.compare(&a.device_id, &b.device_id),
+                )
+            })
+    });
 }
 
 /// The user-scoped half of the per-device access check, resolved once per
@@ -411,28 +414,15 @@ impl DeviceManager for FerrofinDeviceManager {
         self.query_devices(query).await
     }
 
-    async fn get_device_infos(
-        &self,
-        query: &DeviceQuery,
-    ) -> Result<QueryResult<DeviceInfo>, ServiceError> {
-        let devices = self.query_devices(query).await?;
-        let rows: Vec<&DeviceEntity> = devices.items.iter().collect();
-        let infos = self.device_infos_for(&rows).await?;
-        Ok(QueryResult::new(
-            Some(devices.start_index),
-            Some(devices.total_record_count),
-            infos,
-        ))
-    }
-
     async fn get_devices_for_user(
         &self,
         user_id: Option<Uuid>,
     ) -> Result<QueryResult<DeviceInfoDto>, ServiceError> {
-        // All devices, most recently active first (C# ordering).
-        let devices = self.repo.all_by_last_activity().await?;
+        let mut devices = self.repo.all_by_last_activity().await?;
+        sort_by_activity(&mut devices);
 
-        let user = match user_id {
+        // C# `!userId.IsNullOrEmpty()`: the nil id (an API key's caller) filters nothing.
+        let user = match user_id.filter(|id| !id.is_nil()) {
             Some(id) => {
                 let row = sqlx::query_as::<_, UserEntity>(
                     r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#,
@@ -580,13 +570,6 @@ impl DeviceManager for FerrofinDeviceManager {
     ) -> Result<Option<DeviceOptionsEntity>, ServiceError> {
         self.options_row(device_id).await
     }
-
-    async fn to_client_capabilities_dto(
-        &self,
-        capabilities: &ClientCapabilities,
-    ) -> Result<ClientCapabilitiesDto, ServiceError> {
-        Ok(client_capabilities_to_dto(capabilities))
-    }
 }
 
 #[cfg(test)]
@@ -614,7 +597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_then_query_and_token_lookup() {
+    async fn create_then_query() {
         let db = test_db().await;
         let uid = Uuid::from_u128(1);
         seed_user(&db, uid).await;
@@ -626,13 +609,6 @@ mod tests {
             .expect("create");
         assert!(created.id > 0);
 
-        let by_token = mgr
-            .get_device_by_access_token("tok-1")
-            .await
-            .expect("token lookup")
-            .expect("device found");
-        assert_eq!(by_token.device_id, "dev-1");
-
         let page = mgr
             .get_devices(&DeviceQuery {
                 user_id: Some(uid),
@@ -642,6 +618,8 @@ mod tests {
             .expect("query");
         assert_eq!(page.total_record_count, 1);
         assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].device_id, "dev-1");
+        assert_eq!(page.items[0].access_token, "tok-1");
     }
 
     #[tokio::test]
@@ -794,6 +772,29 @@ mod tests {
             .collect()
     }
 
+    /// `CanAccessDevice` matches an enabled id with `OrdinalIgnoreCase`, so a
+    /// case difference outside ASCII still enables the device.
+    #[tokio::test]
+    async fn an_enabled_device_matches_ignoring_case_beyond_ascii() {
+        let db = test_db().await;
+        let uid = Uuid::from_u128(11);
+        let user = seed_user(&db, uid).await;
+        let mgr = FerrofinDeviceManager::new(db.clone());
+        device_at(&mgr, uid, "dév-1", Utc::now()).await;
+        crate::user_entity_ext::set_preference(
+            &db,
+            &user.id,
+            PreferenceKind::EnabledDevices,
+            &["DÉV-1".to_owned()],
+        )
+        .await
+        .expect("enable");
+        assert_eq!(
+            ids(&mgr.get_devices_for_user(Some(uid)).await.expect("list")),
+            vec!["dév-1"]
+        );
+    }
+
     /// The access check is now resolved once per listing instead of once per
     /// device; this pins every branch of it as `GET /Devices` observes it —
     /// the `EnabledDevices` membership test, the no-persistent-identifier
@@ -910,6 +911,35 @@ mod tests {
             ids(&mgr.get_devices_for_user(None).await.expect("list")),
             vec!["dev-a", "dev-b"]
         );
+        // The nil id (an API key's caller) is "no user" too, as C# `IsNullOrEmpty`.
+        assert_eq!(
+            ids(&mgr
+                .get_devices_for_user(Some(Uuid::nil()))
+                .await
+                .expect("list")),
+            vec!["dev-a", "dev-b"]
+        );
+    }
+
+    /// C# `ThenBy(d => d.DeviceId)` compares in the current culture, where
+    /// `Dev-c` sorts after `dev-b`; an ordinal compare puts it first.
+    #[tokio::test]
+    async fn equal_activity_tiebreaks_in_the_current_culture() {
+        let db = test_db().await;
+        let uid = Uuid::from_u128(16);
+        seed_user(&db, uid).await;
+        let mgr = FerrofinDeviceManager::new(db);
+
+        let now = Utc::now();
+        for device_id in ["dev-b", "Dev-c", "dev-a"] {
+            device_at(&mgr, uid, device_id, now).await;
+        }
+
+        let listed = ferrofin_util::current_culture::scope("en-US".to_owned(), async {
+            mgr.get_devices_for_user(None).await.expect("list")
+        })
+        .await;
+        assert_eq!(ids(&listed), vec!["dev-a", "dev-b", "Dev-c"]);
     }
 
     /// The per-device `DeviceOptions` and `Users` reads became one batched read
@@ -946,21 +976,6 @@ mod tests {
         assert_eq!(listed.items[0].custom_name, None);
         assert_eq!(listed.items[1].last_user_name.as_deref(), Some("bee"));
         assert_eq!(listed.items[1].custom_name.as_deref(), Some("Living Room"));
-
-        // The un-filtered listing path (`GET /Devices/Info` bulk form) batches
-        // the same two reads and must agree.
-        let infos = mgr
-            .get_device_infos(&DeviceQuery::default())
-            .await
-            .expect("infos");
-        let by_id: HashMap<_, _> = infos
-            .items
-            .iter()
-            .map(|i| (i.id.clone().unwrap_or_default(), i))
-            .collect();
-        assert_eq!(by_id["dev-a"].last_user_name.as_deref(), Some("ay"));
-        assert_eq!(by_id["dev-b"].last_user_name.as_deref(), Some("bee"));
-        assert_eq!(by_id["dev-b"].custom_name.as_deref(), Some("Living Room"));
     }
 
     /// The wire paths must never carry a device's live bearer token: C# `ToDeviceInfo`
@@ -978,11 +993,6 @@ mod tests {
         assert!(listed.items.iter().all(|d| d.access_token.is_none()));
         let one = mgr.get_device("dev-tok").await.expect("get").expect("some");
         assert!(one.access_token.is_none());
-        let infos = mgr
-            .get_device_infos(&DeviceQuery::default())
-            .await
-            .expect("infos");
-        assert!(infos.items.iter().all(|d| d.access_token.is_none()));
     }
 
     /// A device whose owning `Users` row is missing is a `404`, not a silently

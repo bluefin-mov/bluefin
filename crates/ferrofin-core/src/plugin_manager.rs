@@ -12,132 +12,36 @@
 //! [`list_packages`](PluginManager::list_packages) reads the configured
 //! repositories, [`install_package`](PluginManager::install_package)
 //! downloads, verifies and stages an artifact the host loads at the next
-//! start, and [`remove_plugin`](PluginManager::remove_plugin) uninstalls a
+//! start (both also store the package's image, which the next start serves),
+//! and [`remove_plugin`](PluginManager::remove_plugin) uninstalls a
 //! WASM plugin. `remove_plugin` rejects a compiled-in extension, and, like
 //! upstream, silently ignores a plugin that reports `CanUninstall: false`.
 //! See `docs/EXTENSIONS.md` for the two tiers and `docs/PLUGINS_UPSTREAM.md`
 //! for the compiled-in plugin design.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ferrofin_model::updates::{PackageInfo, RepositoryInfo, VersionInfo};
+use ferrofin_model::net::mime_types;
+use ferrofin_model::updates::{InstallationInfo, PackageInfo, RepositoryInfo, VersionInfo};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::plugins::{
-    PluginArtifactValidator, PluginDescriptor, PluginImage, PluginManager, PluginUpdateInfo,
+    PluginArtifactValidator, PluginDescriptor, PluginImage, PluginImageSource, PluginManager,
+    PluginUpdateInfo,
 };
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 
 use crate::system_manager::LifecycleController;
 
-/// A compiled-in plugin registered with the manager at the composition root.
-///
-/// Plain data only (no `ferrofin-api`/router types) so the manager stays below the
-/// dependency arrow; the composition root maps its richer `FerrofinPlugin` trait
-/// objects down to these entries.
-#[derive(Debug, Clone)]
-pub struct RegisteredPlugin {
-    /// The plugin's presentation metadata.
-    pub descriptor: PluginDescriptor,
-    /// The plugin's bundled image, if any.
-    pub image: Option<PluginImage>,
-    /// The plugin's default configuration (JSON bytes), returned until the admin
-    /// writes a value.
-    pub default_config: Vec<u8>,
-    /// The plugin's dashboard pages/resources — projected into
-    /// `GET /web/ConfigurationPages` + served by
-    /// `GET /web/ConfigurationPage?name=…` so the dashboard shows a Settings
-    /// link. The first page is the plugin's main settings page (jellyfin-web
-    /// links the first page whose `PluginId` matches); the rest are typically
-    /// the JS/CSS resources that page loads by name.
-    pub config_pages: Vec<PluginConfigPage>,
-    /// The file a runtime-loaded (WASM) plugin was loaded from, whatever its
-    /// name; uninstalling the plugin deletes it. `None` for a compiled-in one.
-    pub artifact: Option<PathBuf>,
-}
-
-/// One dashboard page (or page resource) a plugin ships. Mirrors the C#
-/// `PluginPageInfo`: a name the dashboard fetches by, the bytes, and whether the
-/// page gets a main-menu (drawer) link.
-#[derive(Debug, Clone)]
-pub struct PluginConfigPage {
-    /// The name the page is fetched by (`?name=…`); resources keep their file
-    /// extension (e.g. `introskipper.js`) so the server picks the MIME type.
-    pub name: String,
-    /// The raw page/resource bytes.
-    pub bytes: Vec<u8>,
-    /// Whether the dashboard drawer shows a direct link to this page
-    /// (`EnableInMainMenu`).
-    pub enable_in_main_menu: bool,
-}
-
-impl RegisteredPlugin {
-    /// Builds a registration, normalizing `has_image`/`can_uninstall` on the
-    /// descriptor. Image presence drives `has_image`.
-    ///
-    /// `can_uninstall` is forced **`true`** even though a compiled-in extension
-    /// can't actually be removed at runtime. jellyfin-web gates the dashboard
-    /// enable/disable toggle on `CanUninstall` — the *same* flag as the uninstall
-    /// button, with no separate "can be disabled" field — so reporting `false`
-    /// hides the toggle entirely and the extension is stuck showing "Active".
-    /// We report `true` to surface the toggle; [`remove_plugin`] still honestly
-    /// rejects the uninstall itself.
-    ///
-    /// [`remove_plugin`]: FerrofinPluginManager::remove_plugin
-    #[must_use]
-    pub fn new(mut descriptor: PluginDescriptor, image: Option<PluginImage>) -> Self {
-        descriptor.has_image = image.is_some();
-        descriptor.can_uninstall = true;
-        Self {
-            descriptor,
-            image,
-            default_config: b"{}".to_vec(),
-            config_pages: Vec::new(),
-            artifact: None,
-        }
-    }
-
-    /// Records the file a runtime-loaded plugin came from (see
-    /// [`Self::artifact`]).
-    #[must_use]
-    pub fn with_artifact(mut self, path: PathBuf) -> Self {
-        self.artifact = Some(path);
-        self
-    }
-
-    /// Reports `CanUninstall: false`, undoing the `true` [`Self::new`] forces.
-    ///
-    /// That `true` exists to surface jellyfin-web's enable/disable toggle for a
-    /// compiled-in **extension**. Jellyfin's own in-tree provider plugins
-    /// (TMDb, OMDb, MusicBrainz, AudioDB, Studio Images) report `false`, and
-    /// they are the row `GET /Plugins` is diffed against, so they opt back out.
-    #[must_use]
-    pub fn non_removable(mut self) -> Self {
-        self.descriptor.can_uninstall = false;
-        self
-    }
-
-    /// Sets the plugin's default configuration JSON.
-    #[must_use]
-    pub fn with_default_config(mut self, config: Vec<u8>) -> Self {
-        self.default_config = config;
-        self
-    }
-
-    /// Appends a dashboard page/resource. Call once per page; the first call
-    /// registers the plugin's main settings page.
-    #[must_use]
-    pub fn with_config_page(mut self, page: PluginConfigPage) -> Self {
-        self.config_pages.push(page);
-        self
-    }
-}
+pub use ferrofin_traits::plugins::{PluginConfigPage, RegisteredPlugin};
 
 /// Merges runtime-loaded (WASM) plugin registrations into an existing
 /// registry, enforcing its two global identifier namespaces:
@@ -206,7 +110,7 @@ const DEFAULT_PLUGIN_DOWNLOAD_MB: u32 = 128;
 
 /// The application version assumed when the composition root wires none — the
 /// Jellyfin API version Ferrofin reports from `/System/Info` (kept in step with
-/// `JELLYFIN_API_VERSION` in `apps/ferrofin-server/src/state.rs`, which is what
+/// `JELLYFIN_API_VERSION` in `crates/ferrofin-api/src/openapi.rs`, which is what
 /// a live server passes to
 /// [`with_application_version`](FerrofinPluginManager::with_application_version)).
 ///
@@ -263,6 +167,12 @@ const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// repository that accepts the connection and says nothing pins the task.
 const REPO_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The total budget for one plugin artifact download, on top of the idle
+/// timeouts: upstream's `InstallationManager.PackageDownloadTimeout`, so a
+/// repository that trickles bytes cannot hold an install, or the Update
+/// Plugins task, open indefinitely.
+const PACKAGE_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
+
 /// Reads a response body in chunks, failing as soon as the running total
 /// exceeds `cap_bytes` — `Content-Length` is advisory (absent on chunked
 /// responses, and a hostile server can lie), so the streamed count is the
@@ -278,11 +188,7 @@ async fn read_capped(
         )));
     }
     let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| ServiceError::backend(format!("downloading {url}: {e}")))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| download_error(url, e))? {
         if (bytes.len() + chunk.len()) as u64 > cap_bytes {
             return Err(ServiceError::invalid_input(format!(
                 "download from {url} exceeds the {cap_bytes}-byte limit"
@@ -291,6 +197,18 @@ async fn read_capped(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// The error for a failed download from `url`. A timeout says so, as
+/// upstream's `TimeoutException` does, rather than reqwest's generic "error
+/// decoding response body". Only `url` names the source: reqwest's own copy
+/// of it is dropped, so a caller passing a redacted one logs no more.
+fn download_error(url: &str, e: reqwest::Error) -> ServiceError {
+    if e.is_timeout() {
+        ServiceError::backend(format!("downloading {url} timed out"))
+    } else {
+        ServiceError::backend(format!("downloading {url}: {}", e.without_url()))
+    }
 }
 
 /// Lowercase-hex SHA-256 of `bytes` (the manifest `sha256` extension field).
@@ -316,14 +234,14 @@ async fn download_and_verify(
     chosen: &ferrofin_model::updates::VersionInfo,
     loopback_ok: bool,
     cap_bytes: u64,
+    budget: std::time::Duration,
 ) -> Result<Vec<u8>, ServiceError> {
     require_https(source_url, loopback_ok)?;
     // GitHub release assets 302 to a CDN, so redirects must be followed —
     // but the default policy would happily follow https → http → an internal
-    // host. Re-run the transport check on every hop instead. (10 = reqwest's
-    // own default hop limit.)
+    // host. Re-run the transport check on every hop instead.
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > 10 {
+        if attempt.previous().len() > ferrofin_util::http_client::MAX_REDIRECTS {
             attempt.error("too many redirects")
         } else if require_https(attempt.url().as_str(), loopback_ok).is_ok() {
             attempt.follow()
@@ -331,19 +249,21 @@ async fn download_and_verify(
             attempt.error("insecure redirect target (plugin downloads require https)")
         }
     });
-    // Idle timeouts, not a total deadline: a legitimate 100 MiB artifact on
-    // a slow link needs minutes of transfer, but must never sit silent.
-    let client = reqwest::Client::builder()
+    // Idle timeouts, so the artifact never sits silent, and the total
+    // `budget` a legitimate artifact on a slow link fits in. Otherwise
+    // `NamedClient.Default`'s defaults, as `PerformPackageInstallation` has.
+    let client = ferrofin_util::http_client::builder(ferrofin_health::USER_AGENT)
         .redirect(policy)
         .connect_timeout(REPO_FETCH_TIMEOUT)
         .read_timeout(REPO_FETCH_TIMEOUT)
+        .timeout(budget)
         .build()
         .map_err(|e| ServiceError::backend(format!("building download client: {e}")))?;
     let response = client
         .get(source_url)
         .send()
         .await
-        .map_err(|e| ServiceError::backend(format!("downloading {source_url}: {e}")))?;
+        .map_err(|e| download_error(source_url, e))?;
     if !response.status().is_success() {
         return Err(ServiceError::backend(format!(
             "downloading {source_url}: HTTP {}",
@@ -375,6 +295,69 @@ async fn download_and_verify(
         )));
     }
     Ok(bytes)
+}
+
+/// The stem of the file a repository plugin's image is stored under, in the
+/// plugin's own directory (`{plugins_dir}/{id}/`).
+const IMAGE_STEM: &str = "image";
+
+/// The name a plugin's image from `url` is stored under: [`IMAGE_STEM`] plus
+/// the extension of the URL's last segment. Upstream stores the file under
+/// that segment (`Path.Join(path, url.Segments[^1])`) and serves it typed by
+/// its extension; here the repository picks only the extension, letters and
+/// digits, so it can name neither another of the plugin's files nor a path
+/// outside its directory, and only one that names an image type, so the
+/// anonymous image route never answers with another (`.html`, `.js`): any
+/// other is served as `application/octet-stream`, upstream's type for an
+/// unknown extension.
+fn image_file_name(url: &str) -> String {
+    let extension = reqwest::Url::parse(url).ok().and_then(|url| {
+        let segment = url.path_segments()?.next_back()?;
+        let (_, extension) = segment.rsplit_once('.')?;
+        (!extension.is_empty()
+            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            && mime_types::is_image(mime_types::get_mime_type(&format!(".{extension}"))))
+        .then(|| extension.to_owned())
+    });
+    extension.map_or_else(
+        || IMAGE_STEM.to_owned(),
+        |extension| format!("{IMAGE_STEM}.{extension}"),
+    )
+}
+
+/// The image stored in a plugin's directory `dir`, if one is there and not
+/// empty (`PluginManager.ImageExists`: an interrupted download may leave an
+/// empty file behind).
+fn stored_image(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_stem().is_some_and(|stem| stem == IMAGE_STEM)
+                && std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
+        .min()
+}
+
+/// The image [`stored_image`] finds in `dir`, served from its file and typed
+/// by its extension, as `GetPluginImage` serves a manifest's `ImagePath`
+/// (`PhysicalFile(imagePath, MimeTypes.GetMimeType(imagePath))`).
+fn stored_plugin_image(dir: &Path) -> Option<PluginImage> {
+    stored_image(dir).map(|path| PluginImage {
+        content_type: mime_types::get_mime_type(&path.to_string_lossy()).to_owned(),
+        source: PluginImageSource::File(path),
+    })
+}
+
+/// `PluginManager.GetPlugin(id, version)`'s `p.Version.Equals(version)`: two
+/// `System.Version`s, or, where one is not a version (upstream fails to
+/// parse it), the strings as written.
+fn same_version(a: &str, b: &str) -> bool {
+    match (parse_dotnet_version(a, -1), parse_dotnet_version(b, -1)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// Sort key for version strings: numeric segments compared numerically
@@ -413,6 +396,16 @@ struct PersistedState {
     /// can never silently swap bytes under a version the admin vetted).
     #[serde(default)]
     installed_digests: BTreeMap<String, BTreeMap<String, String>>,
+    /// The WASM plugin files an uninstall could not delete, by file name in
+    /// the WASM plugins directory: upstream's `PluginStatus.Deleted`, which
+    /// `RemovePlugin` sets when `DeletePlugin` fails. Each start deletes them
+    /// before the host loads that directory
+    /// ([`FerrofinPluginManager::delete_plugins_marked_deleted`]). An
+    /// `OsString`, which serde writes exactly, so a name that is not UTF-8 is
+    /// kept too; on Unix each is `{"Unix":[<the name's bytes>]}`, not
+    /// something to write by hand.
+    #[serde(default)]
+    delete_on_startup: BTreeSet<OsString>,
 }
 
 /// The registry-backed plugin manager.
@@ -462,15 +455,19 @@ pub struct FerrofinPluginManager {
     /// construction, so these ids are skipped by every lookup instead, which
     /// also stops the host running them until the restart.
     removed: Mutex<HashSet<Uuid>>,
+    /// The plugins an enable turned on since the boot, which `GET /Plugins`
+    /// reports as `Restart`: upstream's memory-only `LocalPlugin.RestartRequired`.
+    restart_required: Mutex<HashSet<Uuid>>,
     /// The record of the items the "Plugin media analysis" pass offered to
     /// each analyzer plugin; an uninstall forgets the plugin's, as it removes
     /// the plugin's state file. `None` only at the unit-test seam.
     offered_items: Option<Arc<dyn ferrofin_traits::plugins::PluginOfferedItemStore>>,
+    /// The packages installed since the boot (`_completedInstallationsInternal`),
+    /// reported by [`PluginManager::completed_installations`].
+    completed: Mutex<Vec<InstallationInfo>>,
 }
 
-/// The in-process event a plugin configuration save publishes, with
-/// `{"Id": "<plugin id>"}`; never forwarded to clients.
-pub const PLUGIN_CONFIGURATION_CHANGED: &str = "PluginConfigurationChanged";
+pub use ferrofin_traits::events::PLUGIN_CONFIGURATION_CHANGED;
 
 impl std::fmt::Debug for FerrofinPluginManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -491,7 +488,17 @@ impl FerrofinPluginManager {
     /// `state.json.corrupt`, since the next save would overwrite the enabled
     /// overrides and install ledger it holds.
     #[must_use]
-    pub fn new(plugins: Vec<RegisteredPlugin>, plugins_dir: PathBuf) -> Self {
+    pub fn new(mut plugins: Vec<RegisteredPlugin>, plugins_dir: PathBuf) -> Self {
+        // `LocalPlugin.GetPluginInfo` reports `HasImage` from the manifest's
+        // `ImagePath`, the image a repository install or catalog fetch stored
+        // (`PopulateManifest`): a runtime-loaded plugin's is in its directory.
+        for plugin in plugins
+            .iter_mut()
+            .filter(|plugin| plugin.artifact.is_some() && plugin.image.is_none())
+        {
+            plugin.image = stored_plugin_image(&plugins_dir.join(plugin.descriptor.id.to_string()));
+            plugin.descriptor.has_image = plugin.image.is_some();
+        }
         let path = plugins_dir.join("state.json");
         let state = match std::fs::read(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
@@ -524,7 +531,9 @@ impl FerrofinPluginManager {
             legacy_repositories_migrated: tokio::sync::OnceCell::new(),
             events: None,
             removed: Mutex::default(),
+            restart_required: Mutex::default(),
             offered_items: None,
+            completed: Mutex::default(),
         }
     }
 
@@ -559,7 +568,7 @@ impl FerrofinPluginManager {
 
     /// Sets the application version used for the `targetAbi` compatibility
     /// filter. Called once by the composition root with the same version
-    /// `/System/Info` reports; defaults to [`DEFAULT_APPLICATION_VERSION`].
+    /// `/System/Info` reports; defaults to `DEFAULT_APPLICATION_VERSION`.
     #[must_use]
     pub fn with_application_version(mut self, version: impl Into<String>) -> Self {
         self.application_version = version.into();
@@ -583,13 +592,77 @@ impl FerrofinPluginManager {
     }
 
     /// Overrides the plugin-download size cap, in MiB. `None`/zero keeps the
-    /// default ([`DEFAULT_PLUGIN_DOWNLOAD_MB`]).
+    /// default (`DEFAULT_PLUGIN_DOWNLOAD_MB`).
     #[must_use]
     pub fn with_download_cap_mb(mut self, mb: Option<u32>) -> Self {
         if let Some(mb) = mb.filter(|mb| *mb > 0) {
             self.max_download_bytes = u64::from(mb) * 1024 * 1024;
         }
         self
+    }
+
+    /// Port of the first loop of `PluginManager.LoadAssemblies`, run before
+    /// the WASM host loads `wasm_plugins_dir`: deletes each file an uninstall
+    /// marked for deletion in `{plugins_dir}/state.json` (`PluginStatus.Deleted`)
+    /// and forgets the ones gone. Returns those it still cannot delete, which
+    /// stay marked so every start tries again, and which the host must not
+    /// load ("It will not be loaded, if unable to do so"). Only a marked
+    /// `*.wasm` file name in that directory is ever deleted. A missing or unreadable
+    /// `state.json` deletes nothing ([`Self::new`] reports an unreadable one).
+    #[must_use]
+    pub fn delete_plugins_marked_deleted(
+        plugins_dir: &Path,
+        wasm_plugins_dir: &Path,
+    ) -> Vec<PathBuf> {
+        let Some(mut state) = std::fs::read(plugins_dir.join("state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PersistedState>(&bytes).ok())
+        else {
+            return Vec::new();
+        };
+        let marked = state.delete_on_startup.len();
+        let mut kept = Vec::new();
+        state.delete_on_startup.retain(|name| {
+            let path = Path::new(name);
+            if path.file_name() != Some(name.as_os_str())
+                || path.extension().is_none_or(|extension| extension != "wasm")
+            {
+                tracing::warn!(
+                    name = %path.display(),
+                    "ignoring a plugin deletion mark that is not a .wasm file name in the plugins directory"
+                );
+                return false;
+            }
+            let file = wasm_plugins_dir.join(name);
+            match std::fs::remove_file(&file) {
+                Ok(()) => {
+                    tracing::info!(
+                        path = %file.display(),
+                        "deleted the plugin file an uninstall marked for deletion"
+                    );
+                    false
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %file.display(),
+                        %error,
+                        "unable to delete the plugin file marked for deletion; it is not loaded"
+                    );
+                    kept.push(file);
+                    true
+                }
+            }
+        });
+        if state.delete_on_startup.len() != marked
+            && let Err(error) = Self::write_state(plugins_dir, &state)
+        {
+            tracing::warn!(
+                %error,
+                "could not save the plugin state after deleting the plugin files marked for deletion; the next start looks for them again"
+            );
+        }
+        kept
     }
 
     /// A manager with no plugins — the null shape used before any plugin is wired.
@@ -604,6 +677,23 @@ impl FerrofinPluginManager {
             return None;
         }
         self.plugins.iter().find(|p| p.descriptor.id == id)
+    }
+
+    /// Port of `PackageController.IsBundledPlugin` (Jellyfin 12.0): whether a
+    /// non-empty `assembly_guid`, else `name` (`OrdinalIgnoreCase`), names a
+    /// plugin bundled with the server, one reporting `CanUninstall: false`
+    /// (the in-tree providers). No repository publishes one, so querying them
+    /// "can only ever fail, and does so slowly". A compiled-in extension
+    /// reports `true` ([`RegisteredPlugin::new`]) and is not bundled.
+    fn is_bundled_plugin(&self, name: Option<&str>, assembly_guid: Option<Uuid>) -> bool {
+        let plugin = match assembly_guid.filter(|id| !id.is_nil()) {
+            Some(id) => self.find(id),
+            None => name.and_then(|name| {
+                self.live_plugins()
+                    .find(|p| equals_ordinal_ignore_case(&p.descriptor.name, name))
+            }),
+        };
+        plugin.is_some_and(|p| !p.descriptor.can_uninstall)
     }
 
     /// The registered plugins minus the ones uninstalled since the boot.
@@ -648,6 +738,12 @@ impl FerrofinPluginManager {
         self.plugins_dir.join(id.to_string()).join("config.json")
     }
 
+    /// The path to a plugin's private data, beside its config file: no route
+    /// serves it (`PluginManager::get_plugin_private_data`).
+    fn private_data_path(&self, id: Uuid) -> PathBuf {
+        self.plugins_dir.join(id.to_string()).join("private.json")
+    }
+
     /// Writes `bytes` to `path` atomically, creating parents: a uniquely
     /// named, synced temp file renamed over it, so two writers of one path
     /// never share a temp file.
@@ -660,9 +756,81 @@ impl FerrofinPluginManager {
     /// lock held, so writes land in the order the state changed and an older
     /// snapshot never replaces a newer one.
     fn persist(&self, state: &PersistedState) -> Result<(), ServiceError> {
+        Self::write_state(&self.plugins_dir, state)
+    }
+
+    /// Writes `state` to `{plugins_dir}/state.json`.
+    fn write_state(plugins_dir: &Path, state: &PersistedState) -> Result<(), ServiceError> {
         let bytes = serde_json::to_vec_pretty(state)
             .map_err(|e| ServiceError::backend(format!("serialize plugin state: {e}")))?;
-        Self::atomic_write(&self.plugins_dir.join("state.json"), &bytes)
+        Self::atomic_write(&plugins_dir.join("state.json"), &bytes)
+    }
+
+    /// `RemovePlugin`'s fallback when `DeletePlugin` fails: marks each of
+    /// `files` in `state.json` for deletion at the next start
+    /// (`ChangePluginState(plugin, PluginStatus.Deleted)`), logging it as
+    /// upstream's "Unable to delete {Path}, so marking as deleteOnStartup."
+    /// does. A file outside `wasm_dir` or a mark that cannot be saved is the
+    /// uninstall's error, as `SaveManifest`'s failed write is upstream, and
+    /// then nothing is marked.
+    fn mark_deleted_on_startup(
+        &self,
+        id: Uuid,
+        wasm_dir: &Path,
+        files: &[(&Path, std::io::Error)],
+    ) -> Result<(), ServiceError> {
+        let Some((first, first_error)) = files.first() else {
+            return Ok(());
+        };
+        let removing = format!("removing {}: {first_error}", first.display());
+        let mut names = Vec::with_capacity(files.len());
+        for (path, error) in files {
+            match path.file_name() {
+                Some(name) if path.parent() == Some(wasm_dir) => names.push(name.to_os_string()),
+                _ => {
+                    return Err(ServiceError::backend(format!(
+                        "removing {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let mut state = self.state.lock().expect("plugin state lock poisoned");
+        let added: Vec<OsString> = names
+            .into_iter()
+            .filter(|name| state.delete_on_startup.insert(name.clone()))
+            .collect();
+        if let Err(error) = self.persist(&state) {
+            for name in &added {
+                state.delete_on_startup.remove(name);
+            }
+            return Err(ServiceError::backend(format!(
+                "{removing}; marking it for deletion at the next start: {error}"
+            )));
+        }
+        drop(state);
+        for (path, error) in files {
+            tracing::warn!(
+                plugin = %id,
+                path = %path.display(),
+                %error,
+                "unable to delete the plugin file, so marking it for deletion at the next start"
+            );
+        }
+        Ok(())
+    }
+
+    /// Forgets the deletion mark on the file `name` in the WASM plugins
+    /// directory, which an install has just written again. A mark that cannot
+    /// be forgotten is the install's error: the next start would delete it.
+    fn unmark_deleted_on_startup(&self, name: &OsStr) -> Result<(), ServiceError> {
+        let mut state = self.state.lock().expect("plugin state lock poisoned");
+        if !state.delete_on_startup.remove(name) {
+            return Ok(());
+        }
+        self.persist(&state).inspect_err(|_| {
+            state.delete_on_startup.insert(name.to_os_string());
+        })
     }
 
     /// Refuses an install of `version` when it was installed before with
@@ -708,6 +876,29 @@ impl FerrofinPluginManager {
         }
     }
 
+    /// Records a finished install (`_completedInstallationsInternal.Add`): the
+    /// `InstallationInfo` `GetCompatibleVersions` built for `version` of
+    /// `package`, downloaded from `source_url`.
+    fn record_completed_installation(
+        &self,
+        package: &PackageInfo,
+        version: &VersionInfo,
+        source_url: &str,
+    ) {
+        self.completed
+            .lock()
+            .expect("completed installations lock poisoned")
+            .push(InstallationInfo {
+                id: package.id,
+                name: Some(package.name.clone()),
+                version: Some(version.version_number.clone()),
+                changelog: version.changelog.clone(),
+                source_url: Some(source_url.to_owned()),
+                checksum: version.checksum.clone(),
+                package_info: Some(package.clone()),
+            });
+    }
+
     /// Records an installed plugin's declared egress (best-effort persist).
     fn record_installed_egress(&self, guid: Uuid, declared: Vec<String>) {
         let mut state = self.state.lock().expect("plugin state lock poisoned");
@@ -740,14 +931,145 @@ impl FerrofinPluginManager {
         }
     }
 
-    /// Flips a plugin's enabled flag, persisting the change.
+    /// Flips a plugin's enabled flag, persisting the change, and records an
+    /// enable that turned the plugin on in `restart_required`.
     fn set_enabled(&self, id: Uuid, enabled: bool) -> Result<(), ServiceError> {
-        if self.find(id).is_none() {
+        let Some(plugin) = self.find(id) else {
             return Err(ServiceError::not_found(format!("plugin {id}")));
-        }
+        };
         let mut state = self.state.lock().expect("plugin state lock poisoned");
+        let was_enabled = Self::effective_enabled(&state, plugin);
         state.enabled.insert(id.to_string(), enabled);
+        // Beside the in-memory flag, which a failed save below keeps too.
+        // jellyfin-web shows the switch on after an enable only for `Restart`
+        // (gl-2069); a disable is reported as it is, `Disabled`.
+        {
+            let mut restart_required = self
+                .restart_required
+                .lock()
+                .expect("restart-required lock poisoned");
+            if enabled && !was_enabled {
+                restart_required.insert(id);
+            } else if !enabled {
+                restart_required.remove(&id);
+            }
+        }
         self.persist(&state)
+    }
+
+    /// The image half of `PluginManager.PopulateManifest`: fetches
+    /// `image_url` into the plugin's own directory unless an image is already
+    /// there (`ImageExists`), so the catalog fetched on every dashboard visit
+    /// downloads only a missing one. A failure only costs the image, as
+    /// upstream's `DownloadImage` then records no path; the caller logs it.
+    async fn store_image(
+        &self,
+        id: Uuid,
+        image_url: Option<&str>,
+        loopback_ok: bool,
+    ) -> Result<(), ServiceError> {
+        let Some(url) = image_url.filter(|url| !url.is_empty()) else {
+            return Ok(());
+        };
+        let dir = self.plugins_dir.join(id.to_string());
+        if stored_image(&dir).is_some() {
+            return Ok(());
+        }
+        Self::download_image(&dir, url, loopback_ok)
+            .await
+            .map_err(|error| {
+                let url = ferrofin_util::source_url::redact_url(url);
+                ServiceError::backend(format!("{error} from {url}"))
+            })
+    }
+
+    /// `PopulateManifest` into the fresh folder an install extracts each
+    /// version into: the image the version installed before left goes, and
+    /// `package`'s is fetched. Its http-loopback exemption needs every
+    /// repository listing the package to be loopback, since the `imageUrl` is
+    /// the first one's.
+    async fn replace_image(&self, package: &PackageInfo) {
+        if let Some(previous) = stored_image(&self.plugins_dir.join(package.id.to_string()))
+            && let Err(error) = std::fs::remove_file(&previous)
+        {
+            tracing::warn!(
+                plugin = %package.id,
+                path = %previous.display(),
+                %error,
+                "could not remove the image of the version installed before; it stays"
+            );
+        }
+        let loopback_ok = !package.versions.is_empty()
+            && package
+                .versions
+                .iter()
+                .all(|v| is_loopback_url(&v.repository_url));
+        if let Err(error) = self
+            .store_image(package.id, package.image_url.as_deref(), loopback_ok)
+            .await
+        {
+            tracing::warn!(
+                plugin = %package.id,
+                %error,
+                "could not download the plugin's image; it has none until a catalog fetch after the restart gets it"
+            );
+        }
+    }
+
+    /// `GetAvailablePackages`' populate step for one repository's `package`:
+    /// the manifest of an installed plugin whose id and version the
+    /// repository lists is populated before the versions are filtered, and
+    /// for a runtime plugin (`installed`: each one's id and version) that is
+    /// its image. Every dashboard visit fetches the catalog and tries a
+    /// failed one again, as upstream does, so a failure is logged at `debug`.
+    async fn populate_image(
+        &self,
+        package: &PackageInfo,
+        installed: &[(Uuid, String)],
+        repository_url: &str,
+    ) {
+        let listed = installed.iter().any(|(id, version)| {
+            *id == package.id
+                && package
+                    .versions
+                    .iter()
+                    .any(|v| same_version(&v.version_number, version))
+        });
+        if !listed {
+            return;
+        }
+        let loopback_ok = is_loopback_url(repository_url);
+        if let Err(error) = self
+            .store_image(package.id, package.image_url.as_deref(), loopback_ok)
+            .await
+        {
+            tracing::debug!(plugin = %package.id, %error, "plugin image not downloaded");
+        }
+    }
+
+    /// Downloads a plugin's image from `url` into `dir`: over https, as every
+    /// plugin download ([`require_https`]; the image client never follows
+    /// https to http), and as artwork is downloaded
+    /// ([`ferrofin_providers::download_artwork`]: no private address, no body
+    /// over `image_download_max_mb`, nothing that is not an image), then
+    /// written to a temporary file renamed into place, as `DownloadImage`
+    /// does.
+    async fn download_image(dir: &Path, url: &str, loopback_ok: bool) -> Result<(), ServiceError> {
+        require_https(url, loopback_ok)
+            .map_err(|_| ServiceError::invalid_input("not an https URL"))?;
+        let image = ferrofin_providers::download_artwork(url)
+            .await
+            .map_err(|failure| {
+                ServiceError::backend(match failure {
+                    ferrofin_providers::ArtworkDownloadFailure::Skip => {
+                        "no image there: missing, at a private address or over image_download_max_mb"
+                    }
+                    ferrofin_providers::ArtworkDownloadFailure::Stop => {
+                        "the download failed or did not answer an image"
+                    }
+                })
+            })?;
+        Self::atomic_write(&dir.join(image_file_name(url)), &image.bytes)
     }
 }
 
@@ -955,6 +1277,13 @@ impl PluginManager for FerrofinPluginManager {
         self.set_enabled(id, false)
     }
 
+    fn restart_required(&self, id: Uuid) -> bool {
+        self.restart_required
+            .lock()
+            .expect("restart-required lock poisoned")
+            .contains(&id)
+    }
+
     async fn remove_plugin(&self, id: Uuid) -> Result<(), ServiceError> {
         // A runtime-loaded WASM plugin is removed by the file it was loaded
         // from, whatever its name (a hand-dropped `myplugin.wasm` too); one an
@@ -963,23 +1292,39 @@ impl PluginManager for FerrofinPluginManager {
             let loaded = self.find(id).and_then(|plugin| plugin.artifact.clone());
             let staged = Some(wasm_dir.join(format!("{id}.wasm"))).filter(|path| path.exists());
             if loaded.is_some() || staged.is_some() {
-                for artifact in loaded.iter().chain(&staged) {
+                let mut undeletable = Vec::new();
+                // A repository install, once loaded, is both: one attempt
+                // and one warning for it.
+                let staged_too = staged.iter().filter(|path| loaded.as_ref() != Some(*path));
+                for artifact in loaded.iter().chain(staged_too) {
                     match std::fs::remove_file(artifact) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(ServiceError::backend(format!(
-                                "removing {}: {e}",
-                                artifact.display()
-                            )));
-                        }
+                        Err(e) => undeletable.push((artifact.as_path(), e)),
                     }
                 }
+                // `RemovePlugin`: what `DeletePlugin` cannot delete is marked
+                // `Deleted`, and the uninstall goes on.
+                self.mark_deleted_on_startup(id, wasm_dir, &undeletable)?;
                 // Best-effort cleanup of the plugin's KV state, segment cache,
-                // config dir + enabled override; the artifact removal above is
-                // the load-bearing part.
+                // its directory (configuration, private data and image) and
+                // enabled override; the artifact removal above is the
+                // load-bearing part.
                 let _ = std::fs::remove_file(wasm_dir.join(format!("{id}.state.json")));
-                let _ = std::fs::remove_file(wasm_dir.join(format!("{id}.segments")));
+                let _ = std::fs::remove_file(wasm_dir.join(format!("{id}.state.lock")));
+                // The segment cache is the directory `CachedMediaSegmentProvider`
+                // writes (`{item}.json` + `producer.json`), not a file.
+                let segments = wasm_dir.join(format!("{id}.segments"));
+                if let Err(error) = std::fs::remove_dir_all(&segments)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        plugin = %id,
+                        path = %segments.display(),
+                        %error,
+                        "could not remove the uninstalled plugin's segment cache; installed again, it can serve the segments it wrote before"
+                    );
+                }
                 let _ = std::fs::remove_dir_all(self.plugins_dir.join(id.to_string()));
                 // The items the analysis pass offered it go with its state,
                 // so the plugin installed again is offered the whole library.
@@ -1026,7 +1371,7 @@ impl PluginManager for FerrofinPluginManager {
         // request" and returns, while `PluginsController.UninstallPlugin` goes
         // on to answer `204` (v10.11.8 InstallationManager.cs +
         // PluginsController.cs:136-152). That is not a Jellyfin bug to skip:
-        // every plugin compiled into Jellyfin's own server tree — the five
+        // every plugin compiled into Jellyfin's own server tree — the six
         // in-tree metadata providers Ferrofin now registers — takes this exact
         // path, so `DELETE /Plugins/{shared id}` is a `204` no-op on a stock
         // server and used to be a `400` here.
@@ -1134,6 +1479,10 @@ impl PluginManager for FerrofinPluginManager {
         version: Option<&str>,
         repository_url: Option<&str>,
     ) -> Result<(), ServiceError> {
+        // `InstallPackage` answers `NotFound()` for a bundled plugin first.
+        if self.is_bundled_plugin(Some(name), assembly_guid) {
+            return Err(ServiceError::not_found(format!("package {name}")));
+        }
         let (Some(wasm_dir), Some(validator)) = (&self.wasm_plugins_dir, &self.validator) else {
             return Err(ServiceError::invalid_input(
                 "runtime plugin installation is not available on this server",
@@ -1223,6 +1572,7 @@ impl PluginManager for FerrofinPluginManager {
             chosen,
             loopback_ok,
             self.max_download_bytes,
+            PACKAGE_DOWNLOAD_TIMEOUT,
         )
         .await?;
 
@@ -1255,10 +1605,15 @@ impl PluginManager for FerrofinPluginManager {
         std::fs::create_dir_all(wasm_dir)
             .map_err(|e| ServiceError::backend(format!("create {}: {e}", wasm_dir.display())))?;
         Self::atomic_write(&wasm_dir.join(format!("{}.wasm", package.id)), &bytes)?;
+        // Live again, as `PopulateManifest` writes the new status over `Deleted`.
+        self.unmark_deleted_on_startup(format!("{}.wasm", package.id).as_ref())?;
 
         // Record the installed digest (see step 4b) + declared egress.
         self.record_installed_digest(package.id, &chosen.version, digest);
         self.record_installed_egress(package.id, artifact.declared_egress);
+        self.record_completed_installation(package, chosen, source_url);
+
+        self.replace_image(package).await;
 
         // 7. Activate on next restart (Jellyfin's model).
         if let Some(lifecycle) = &self.lifecycle {
@@ -1273,19 +1628,30 @@ impl PluginManager for FerrofinPluginManager {
         Ok(())
     }
 
+    fn completed_installations(&self) -> Vec<InstallationInfo> {
+        self.completed
+            .lock()
+            .expect("completed installations lock poisoned")
+            .clone()
+    }
+
     async fn get_plugin_configuration(&self, id: Uuid) -> Result<Vec<u8>, ServiceError> {
         let Some(plugin) = self.find(id) else {
             return Err(ServiceError::not_found(format!("plugin {id}")));
         };
-        match std::fs::read(self.config_path(id)) {
+        let config = match tokio::fs::read(self.config_path(id)).await {
             // Overlay the stored values onto the current defaults, so a config
             // saved by an older plugin version (missing newly-added keys) still
             // returns every field at its default — matching how C# deserializes a
             // partial `PluginConfiguration`.
-            Ok(bytes) => Ok(merge_config(&plugin.default_config, &bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(plugin.default_config.clone()),
-            Err(e) => Err(ServiceError::backend(format!("read plugin config: {e}"))),
-        }
+            Ok(bytes) => merge_config(&plugin.default_config, &bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => plugin.default_config.clone(),
+            Err(e) => return Err(ServiceError::backend(format!("read plugin config: {e}"))),
+        };
+        Ok(match plugin.config_view {
+            Some(view) => with_hook(config, view),
+            None => config,
+        })
     }
 
     async fn set_plugin_configuration(
@@ -1310,8 +1676,16 @@ impl PluginManager for FerrofinPluginManager {
             // plugin's configuration AND to violate the contract's
             // `BasePluginConfiguration` object shape.
             serde_json::Value::Null => Ok(()),
-            serde_json::Value::Object(map) => {
-                let projected = project_config(&defaults, &map)?;
+            serde_json::Value::Object(_) => {
+                // Read again keeping each member's raw text, the spelling a
+                // number bound into a string field keeps (`bind_json`).
+                let members = serde_json::from_slice::<Members>(&config)
+                    .map_err(|e| ServiceError::backend(format!("read plugin config: {e}")))?;
+                let projected = project_config(&defaults, &members)?;
+                let projected = match plugin.config_save {
+                    Some(save) => with_hook(projected, save),
+                    None => projected,
+                };
                 Self::atomic_write(&self.config_path(id), &projected)?;
                 // `UpdateConfiguration` raises `ConfigurationChanged` after the
                 // save; a consumer's failure is its own.
@@ -1332,6 +1706,27 @@ impl PluginManager for FerrofinPluginManager {
                 "plugin configuration must be a JSON object",
             )),
         }
+    }
+
+    async fn get_plugin_private_data(&self, id: Uuid) -> Result<Option<Vec<u8>>, ServiceError> {
+        if self.find(id).is_none() {
+            return Err(ServiceError::not_found(format!("plugin {id}")));
+        }
+        match tokio::fs::read(self.private_data_path(id)).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ServiceError::backend(format!(
+                "read plugin private data: {e}"
+            ))),
+        }
+    }
+
+    async fn set_plugin_private_data(&self, id: Uuid, data: Vec<u8>) -> Result<(), ServiceError> {
+        if self.find(id).is_none() {
+            return Err(ServiceError::not_found(format!("plugin {id}")));
+        }
+        // `atomic_write` writes a private temporary file and renames it over.
+        Self::atomic_write(&self.private_data_path(id), &data)
     }
 
     async fn plugin_image(&self, id: Uuid) -> Result<Option<PluginImage>, ServiceError> {
@@ -1369,9 +1764,10 @@ impl PluginManager for FerrofinPluginManager {
     async fn list_packages(&self) -> Result<Vec<PackageInfo>, ServiceError> {
         // Fetch and aggregate the enabled repositories' plugin manifests (each a
         // JSON `PackageInfo[]`), mirroring `InstallationManager.GetAvailablePackages`.
-        // A repository that is unreachable or serves malformed JSON is skipped with
-        // a warning rather than failing the whole catalog. What this lists is
-        // installable via `install_package` when the installer is armed.
+        // A repository that is unreachable, answers a non-2xx status or serves
+        // malformed JSON is skipped with a warning rather than failing the whole
+        // catalog. What this lists is installable via `install_package` when the
+        // installer is armed.
         let repos: Vec<RepositoryInfo> = self
             .configured_repositories()
             .await?
@@ -1379,11 +1775,18 @@ impl PluginManager for FerrofinPluginManager {
             .filter(|r| r.enabled)
             .collect();
         let mut packages: Vec<PackageInfo> = Vec::new();
+        // The runtime-loaded plugins, whose images the catalog populates.
+        let installed: Vec<(Uuid, String)> = self
+            .live_plugins()
+            .filter(|plugin| plugin.artifact.is_some())
+            .map(|plugin| (plugin.descriptor.id, plugin.descriptor.version.clone()))
+            .collect();
         // Manifests are small JSON documents: a total deadline plus a
         // streamed size cap, so a hostile/hung repository can neither OOM
         // the server nor pin the task (GET /Packages is admin-only, but the
-        // repository is remote and untrusted).
-        let client = reqwest::Client::builder()
+        // repository is remote and untrusted). Otherwise `NamedClient.Default`'s
+        // defaults, as `InstallationManager.GetPackages` has.
+        let client = ferrofin_util::http_client::builder(ferrofin_health::USER_AGENT)
             .timeout(REPO_FETCH_TIMEOUT)
             .build()
             .map_err(|e| ServiceError::backend(format!("building repository client: {e}")))?;
@@ -1397,28 +1800,41 @@ impl PluginManager for FerrofinPluginManager {
                 .clone()
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "Unnamed Repo".to_owned());
+            // An operator's URL can carry a token: its scheme and host only.
+            let source = ferrofin_util::source_url::redact_url(url);
             let body = match client.get(url).send().await {
-                Ok(resp) => match read_capped(resp, MAX_MANIFEST_BYTES, url).await {
+                // `GetFromJsonAsync` throws on a non-2xx status, a redirect the
+                // client did not follow included, and `GetPackages` lists nothing.
+                Ok(resp) if !resp.status().is_success() => {
+                    tracing::warn!(
+                        repository = %repo_name,
+                        url = %source,
+                        status = resp.status().as_u16(),
+                        "plugin repository manifest request failed"
+                    );
+                    continue;
+                }
+                Ok(resp) => match read_capped(resp, MAX_MANIFEST_BYTES, &source).await {
                     Ok(body) => body,
                     Err(e) => {
-                        tracing::warn!(url, error = %e, "failed to read plugin repository manifest");
+                        tracing::warn!(repository = %repo_name, url = %source, error = %e, "failed to read plugin repository manifest");
                         continue;
                     }
                 },
                 Err(e) => {
-                    tracing::warn!(url, error = %e, "failed to fetch plugin repository manifest");
+                    tracing::warn!(repository = %repo_name, url = %source, error = %e.without_url(), "failed to fetch plugin repository manifest");
                     continue;
                 }
             };
             let list = match serde_json::from_slice::<Vec<PackageInfo>>(&body) {
                 Ok(list) => list,
                 Err(e) => {
-                    tracing::warn!(url, error = %e, "plugin repository manifest was not valid JSON");
+                    tracing::warn!(repository = %repo_name, url = %source, error = %e, "plugin repository manifest was not valid JSON");
                     continue;
                 }
             };
             for mut package in list {
-                package.versions.retain_mut(|v| {
+                for v in &mut package.versions {
                     // Stamp provenance from the repository we actually fetched
                     // from — the manifest's own repositoryName/Url claims are
                     // attacker-controlled, and the install path's repositoryUrl
@@ -1430,9 +1846,12 @@ impl PluginManager for FerrofinPluginManager {
                     // `VersionNumber` is a computed getter in C#, so it is on the
                     // wire for every entry; a manifest never carries the key.
                     v.fill_version_number();
-                    // "Only show plugins that are greater than or equal to
-                    // targetAbi" — the compatibility filter Ferrofin was missing,
-                    // which over-listed versions built for a newer server.
+                }
+                self.populate_image(&package, &installed, url).await;
+                // "Only show plugins that are greater than or equal to
+                // targetAbi" — the compatibility filter Ferrofin was missing,
+                // which over-listed versions built for a newer server.
+                package.versions.retain(|v| {
                     abi_is_compatible(&self.application_version, v.target_abi.as_deref())
                 });
                 // "Don't add a package that doesn't have any compatible versions."
@@ -1474,13 +1893,18 @@ impl PluginManager for FerrofinPluginManager {
         Ok(packages)
     }
 
-    /// Port of `InstallationManager.FilterPackages` over the aggregated
-    /// catalogue, with a fallback to the compiled-in plugins.
+    /// Port of `PackageController.GetPackageInfo`: `None` for a plugin bundled
+    /// with the server before any repository is fetched, else
+    /// `InstallationManager.FilterPackages` over the aggregated catalogue, with
+    /// a fallback to the compiled-in extensions.
     async fn find_package(
         &self,
         name: Option<&str>,
         assembly_guid: Option<Uuid>,
     ) -> Result<Option<PackageInfo>, ServiceError> {
+        if self.is_bundled_plugin(name, assembly_guid) {
+            return Ok(None);
+        }
         let catalog = self.list_packages().await?;
         if let Some(found) = filter_packages(&catalog, name, assembly_guid) {
             return Ok(Some(found.clone()));
@@ -1556,7 +1980,10 @@ impl PluginManager for FerrofinPluginManager {
         Ok(pages)
     }
 
-    async fn get_configuration_page(&self, name: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+    async fn get_configuration_page(
+        &self,
+        name: &str,
+    ) -> Result<Option<PluginConfigPage>, ServiceError> {
         // Same disabled-plugin gate as `get_configuration_pages`: this
         // endpoint is unauthenticated (matching Jellyfin), so a disabled
         // plugin's page must not remain fetchable by name.
@@ -1569,14 +1996,32 @@ impl PluginManager for FerrofinPluginManager {
                     .config_pages
                     .iter()
                     .find(|page| page.name.eq_ignore_ascii_case(name))
-                    .map(|page| page.bytes.clone())
+                    .cloned()
             }))
+    }
+}
+
+/// `config` changed by `hook` (a plugin's read view or save hook), when it is
+/// an object.
+fn with_hook(
+    config: Vec<u8>,
+    hook: fn(&mut serde_json::Map<String, serde_json::Value>),
+) -> Vec<u8> {
+    match serde_json::from_slice::<serde_json::Value>(&config) {
+        Ok(serde_json::Value::Object(mut members)) => {
+            hook(&mut members);
+            serde_json::to_vec(&members).unwrap_or(config)
+        }
+        _ => config,
     }
 }
 
 /// Overlays a stored config's top-level keys onto the current defaults, so a
 /// config saved by an older plugin version still returns every field (missing
 /// keys keep their default).
+///
+/// Nested objects are overlaid the same way, at every depth outside a list, as
+/// [`overlay`] says.
 ///
 /// A stored document that is not an object falls back to the DEFAULTS rather
 /// than to the raw bytes: this endpoint's contract is a
@@ -1599,7 +2044,7 @@ fn merge_config(defaults: &[u8], stored: &[u8]) -> Vec<u8> {
         parsed_stored,
     ) {
         (Ok(serde_json::Value::Object(mut base)), Ok(serde_json::Value::Object(over))) => {
-            base.extend(over);
+            overlay(&mut base, over);
             serde_json::to_vec(&serde_json::Value::Object(base)).unwrap_or_else(|_| stored.to_vec())
         }
         // The stored document IS a usable object; there is simply nothing to
@@ -1610,18 +2055,42 @@ fn merge_config(defaults: &[u8], stored: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Puts each of `over`'s members into `base`, the way `LoadConfiguration`'s
+/// typed read fills the configuration class: a nested object `over` holds is
+/// overlaid onto `base`'s in turn, so a member it lacks keeps its default.
+/// A nested default of `{}` (a map, `docs/EXTENSIONS.md`) has nothing to fill
+/// from, so it ends up as stored, and a list is never filled, as a save binds
+/// them ([`bind_json`]).
+fn overlay(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    over: serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(serde_json::Value::Object(slot)), serde_json::Value::Object(nested)) => {
+                overlay(slot, nested);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
 /// Projects a posted configuration object onto the plugin's own schema, the way
 /// `JsonSerializer.DeserializeAsync(Request.Body, configPlugin.ConfigurationType)`
-/// does (v10.11.8 Jellyfin.Api/Controllers/PluginsController.cs:194).
+/// does (v12.4 Jellyfin.Api/Controllers/PluginsController.cs:199).
 ///
-/// A typed deserialize has three consequences a raw byte-store does not, and all
-/// three were observable on the wire:
+/// A typed deserialize has three consequences a raw byte-store does not, all
+/// three observable on the wire, and all but the first at every depth
+/// ([`bind_object`]):
 ///   * a key the configuration type does not declare is DROPPED — Ferrofin
-///     round-tripped `{"Bogus":"zzz"}` for ever;
+///     round-tripped `{"Bogus":"zzz"}` for ever. Below the top level a key the
+///     default lacks is kept instead, since the object may be a dictionary
+///     ([`bind_json`]);
 ///   * a value of the wrong JSON kind THROWS — an array where a number belongs,
 ///     say. A number or a bool posted for a string field is the exception:
-///     upstream's `JsonStringConverter` reads it as its text, which Ferrofin does
-///     not port yet and refuses (gl-774);
+///     `JsonStringConverter` reads it as its text ([`bind_json`]);
 ///   * a key the body omits falls back to the C# property default rather than to
 ///     whatever was stored, which is what the merge onto `defaults` gives.
 ///
@@ -1633,10 +2102,7 @@ fn merge_config(defaults: &[u8], stored: &[u8]) -> Vec<u8> {
 /// document) there is no type to project onto, so the object is stored as it
 /// arrives — the pre-existing behaviour, kept deliberately rather than silently
 /// emptying a schemaless plugin's configuration.
-fn project_config(
-    defaults: &[u8],
-    body: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Vec<u8>, ServiceError> {
+fn project_config(defaults: &[u8], body: &Members) -> Result<Vec<u8>, ServiceError> {
     let Ok(serde_json::Value::Object(schema)) =
         serde_json::from_slice::<serde_json::Value>(defaults)
     else {
@@ -1647,24 +2113,53 @@ fn project_config(
         return serde_json::to_vec(body)
             .map_err(|e| ServiceError::backend(format!("serialize plugin config: {e}")));
     }
-    let mut out = schema;
-    for (key, value) in body {
-        let Some(slot) = out.get_mut(key) else {
-            continue; // unknown key: the deserializer drops it
-        };
-        let Some(bound) = bind_json(slot, value) else {
-            return Err(ServiceError::invalid_input(format!(
-                "plugin configuration field {key} has the wrong type"
-            )));
-        };
-        *slot = bound;
-    }
+    let out = bind_object(&schema, body, true).map_err(|key| {
+        ServiceError::invalid_input(format!(
+            "plugin configuration field {key} has the wrong type"
+        ))
+    })?;
     serde_json::to_vec(&serde_json::Value::Object(out))
         .map_err(|e| ServiceError::backend(format!("serialize plugin config: {e}")))
 }
 
-/// What `value` binds to in the field `slot` types, or `None` where the C#
-/// deserializer throws.
+/// A posted configuration object's members, each kept as its raw JSON text.
+type Members<'a> = BTreeMap<String, &'a RawValue>;
+
+/// Binds each of a posted object's `members` that `schema` declares as
+/// [`bind_json`] does, and drops the others, as the deserializer does
+/// ([`bind_json`] keeps them below the top level). `Err` names the first member
+/// that does not bind.
+///
+/// With `defaults`, `schema`'s values are the type's defaults and fill the
+/// members the object omits. Without, they are an example (a list's first
+/// element, which is data), so an omitted member stays out.
+fn bind_object(
+    schema: &serde_json::Map<String, serde_json::Value>,
+    members: &Members,
+    defaults: bool,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut out = if defaults {
+        schema.clone()
+    } else {
+        serde_json::Map::new()
+    };
+    for (key, raw) in members {
+        let Some(slot) = schema.get(key) else {
+            continue; // unknown key: the deserializer drops it
+        };
+        let bound = bind_json(slot, raw, defaults).ok_or_else(|| key.clone())?;
+        out.insert(key.clone(), bound);
+    }
+    Ok(out)
+}
+
+/// What the posted JSON `raw` binds to in the field `slot` types, or `None`
+/// where the C# deserializer throws.
+///
+/// A string field also takes a number or a bool, as the token's raw text:
+/// `JsonDefaults` registers `JsonStringConverter` (`JsonDefaults.cs:45`), whose
+/// `Read` returns any token that is not a string as its UTF-8 text, so `1e3`
+/// stays `"1e3"`. An object or an array there throws.
 ///
 /// `JsonDefaults` reads numbers with `NumberHandling = AllowReadingFromString`
 /// (`src/Jellyfin.Extensions/Json/JsonDefaults.cs:34`), so a number field also
@@ -1677,19 +2172,70 @@ fn project_config(
 /// A number field stores a whole number as an integer ([`integral`]), so a
 /// `"15.0"` posted for an `int` field is read back by the provider's integer
 /// field rather than failing its whole configuration.
-fn bind_json(slot: &serde_json::Value, value: &serde_json::Value) -> Option<serde_json::Value> {
+///
+/// The C# binds the whole body into the configuration type, so a nested object
+/// field binds the members its default names as the configuration does
+/// ([`bind_object`]), and a list binds each element as its default's first
+/// element does; both take `null`, as a reference-type property does. A nested
+/// object keeps the members its default lacks as posted: it may be a
+/// `Dictionary<string, T>`, which keeps every key (gl-1872).
+///
+/// A nested object field also refills the members the post omits from its
+/// default, as a C# class's omitted properties keep their defaults. The C#
+/// replaces a dictionary instead, but the default document cannot tell a map
+/// from a class, so the rule is documented for plugin authors (gl-1878;
+/// `docs/EXTENSIONS.md`, the WIT `default-config`): a map whose entries a user
+/// may remove defaults to `{}`, which has no schema and is stored as posted.
+///
+/// shortcut: the default document is the only schema, so a list whose default is
+/// empty keeps its elements as posted, and a nested object keeps the keys its
+/// default lacks unbound (a class drops them in the C#); give plugins a declared
+/// schema if one needs either.
+fn bind_json(
+    slot: &serde_json::Value,
+    raw: &RawValue,
+    defaults: bool,
+) -> Option<serde_json::Value> {
+    match slot {
+        serde_json::Value::Object(schema) if !schema.is_empty() => {
+            let Some(members) = serde_json::from_str::<Option<Members>>(raw.get()).ok()? else {
+                return Some(serde_json::Value::Null);
+            };
+            let mut out = bind_object(schema, &members, defaults).ok()?;
+            for (key, raw) in members.iter().filter(|(key, _)| !schema.contains_key(*key)) {
+                out.insert(key.clone(), serde_json::from_str(raw.get()).ok()?);
+            }
+            return Some(serde_json::Value::Object(out));
+        }
+        serde_json::Value::Array(example) if !example.is_empty() => {
+            return match serde_json::from_str::<Option<Vec<&RawValue>>>(raw.get()).ok()? {
+                Some(elements) => elements
+                    .into_iter()
+                    .map(|raw| bind_json(&example[0], raw, false))
+                    .collect::<Option<Vec<_>>>()
+                    .map(serde_json::Value::Array),
+                None => Some(serde_json::Value::Null),
+            };
+        }
+        _ => {}
+    }
+    let value = serde_json::from_str::<serde_json::Value>(raw.get()).ok()?;
     match (slot, value) {
+        (
+            serde_json::Value::String(_),
+            serde_json::Value::Number(_) | serde_json::Value::Bool(_),
+        ) => Some(serde_json::Value::String(raw.get().to_owned())),
         (serde_json::Value::Number(_), serde_json::Value::String(text)) => {
             // No surrounding whitespace, which .NET's number reader rejects too.
             (text.trim() == text)
-                .then(|| serde_json::from_str::<serde_json::Number>(text).ok())
+                .then(|| serde_json::from_str::<serde_json::Number>(&text).ok())
                 .flatten()
                 .map(|number| serde_json::Value::Number(integral(number)))
         }
         (serde_json::Value::Number(_), serde_json::Value::Number(number)) => {
-            Some(serde_json::Value::Number(integral(number.clone())))
+            Some(serde_json::Value::Number(integral(number)))
         }
-        _ => same_json_kind(slot, value).then(|| value.clone()),
+        (slot, value) => same_json_kind(slot, &value).then_some(value),
     }
 }
 
@@ -1716,8 +2262,9 @@ fn integral(number: serde_json::Number) -> serde_json::Number {
 /// One `Number` class, as .NET has: a `double RateLimit` accepts the integer
 /// `1` and an `int MaxCastMembers` accepts `15`, so the JSON distinction between
 /// integer and float is not one the C# deserializer draws. A `null` is accepted
-/// for any field — a nullable C# property takes it, and a non-nullable one falls
-/// back to its default rather than throwing.
+/// for any field, as a C# reference-type or nullable property takes it; the
+/// deserializer refuses it for a non-nullable value type (an `int`, a `bool`, an
+/// enum), which the default document cannot tell apart (gl-1735).
 fn same_json_kind(slot: &serde_json::Value, value: &serde_json::Value) -> bool {
     use serde_json::Value::{Array, Bool, Null, Number, Object, String as Str};
     matches!(
@@ -1734,13 +2281,18 @@ fn same_json_kind(slot: &serde_json::Value, value: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod delete_on_startup;
+    mod repository_images;
+
     use super::{
         FerrofinPluginManager, RegisteredPlugin, abi_is_compatible, merge_config,
         parse_dotnet_version, project_config,
     };
     use ferrofin_model::updates::RepositoryInfo;
     use ferrofin_traits::error::ServiceError;
-    use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
+    use ferrofin_traits::plugins::{
+        PluginDescriptor, PluginImage, PluginImageSource, PluginManager,
+    };
     use uuid::Uuid;
 
     #[test]
@@ -1770,6 +2322,32 @@ mod tests {
         assert_eq!(merge_config(b"not json either", stored), stored);
     }
 
+    /// `GetPluginConfiguration` answers the configuration `LoadConfiguration`
+    /// read into the plugin's type, so a nested member a file saved by an older
+    /// plugin version lacks has its default, as the top-level ones do, at every
+    /// depth. A nested default of `{}` is a map (`docs/EXTENSIONS.md`) and is
+    /// answered as stored, a stored `null` stays `null`, and a list is never
+    /// filled, as a save binds them.
+    #[test]
+    fn a_stored_nested_object_is_filled_from_its_default() {
+        let defaults = br#"{"Inner":{"A":1,"B":2},"Outer":{"Inner":{"A":1,"B":2}},"Map":{},
+            "Null":{"A":1},"List":[{"A":1,"B":2}]}"#;
+        let stored = br#"{"Inner":{"A":9},"Outer":{"Inner":{"A":9}},"Map":{"k":1},
+            "Null":null,"List":[{"A":5}]}"#;
+        let merged: serde_json::Value =
+            serde_json::from_slice(&merge_config(defaults, stored)).unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "Inner": {"A": 9, "B": 2},
+                "Outer": {"Inner": {"A": 9, "B": 2}},
+                "Map": {"k": 1},
+                "Null": null,
+                "List": [{"A": 5}],
+            })
+        );
+    }
+
     /// `POST /Plugins/{id}/Configuration` deserializes into the plugin's own
     /// configuration TYPE (PluginsController.cs:194), which drops keys the type
     /// does not declare and throws on a value of the wrong kind. Measured
@@ -1777,11 +2355,11 @@ mod tests {
     /// MusicBrainz reads back without `Bogus`.
     #[test]
     fn a_config_write_is_projected_onto_the_plugin_schema() {
+        fn body(json: &str) -> super::Members<'_> {
+            serde_json::from_str(json).unwrap()
+        }
         let defaults =
             br#"{"Server":"https://musicbrainz.org","RateLimit":1,"ReplaceArtistName":false}"#;
-        let body = |json: &str| -> serde_json::Map<String, serde_json::Value> {
-            serde_json::from_str(json).unwrap()
-        };
 
         let full = project_config(defaults, &body(r#"{"RateLimit":9}"#)).unwrap();
         let full: serde_json::Value = serde_json::from_slice(&full).unwrap();
@@ -1835,6 +2413,113 @@ mod tests {
         let raw = project_config(b"{}", &body(r#"{"Anything":[1,2]}"#)).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(raw["Anything"], serde_json::json!([1, 2]));
+    }
+
+    /// The deserializer binds the whole body into the configuration type, so
+    /// every depth binds as the top level does (gl-777): a nested object keeps
+    /// its defaults for the members the post omits, a list's elements bind as
+    /// its default's first element, and a wrong kind anywhere refuses the save.
+    /// Unlike the top level, a nested object keeps the members it does not
+    /// declare, as posted (gl-1872).
+    #[test]
+    fn a_nested_config_write_is_projected_at_every_depth() {
+        fn project(json: &str) -> Result<serde_json::Value, ServiceError> {
+            let defaults = br#"{"Limits":{"Max":1,"Label":"a"},"Ports":[0],"Tags":["t"],"Rules":[{"Match":"m","Weight":1}],"Free":[]}"#;
+            let body: super::Members<'_> = serde_json::from_str(json).unwrap();
+            project_config(defaults, &body).map(|out| serde_json::from_slice(&out).unwrap())
+        }
+
+        let out =
+            project(r#"{"Limits":{"Max":"5","Bogus":1},"Ports":["1",2],"Tags":[3,true,"x"]}"#)
+                .unwrap();
+        assert_eq!(
+            out["Limits"],
+            serde_json::json!({"Max":5,"Label":"a","Bogus":1})
+        );
+        assert_eq!(out["Ports"], serde_json::json!([1, 2]));
+        assert_eq!(out["Tags"], serde_json::json!(["3", "true", "x"]));
+        // The first default element is an example, not the element type's
+        // defaults: an element's omitted members are not filled from it.
+        let out = project(r#"{"Rules":[{"Match":7,"Extra":1},{"Weight":"2"}]}"#).unwrap();
+        assert_eq!(
+            out["Rules"],
+            serde_json::json!([{"Match":"7","Extra":1},{"Weight":2}])
+        );
+        // An empty default list has no element type: kept as posted.
+        let out = project(r#"{"Free":[1,"x",{"a":[]}]}"#).unwrap();
+        assert_eq!(out["Free"], serde_json::json!([1, "x", {"a": []}]));
+        // A null class or list is taken, as a C# reference property takes it.
+        let out = project(r#"{"Limits":null,"Ports":null}"#).unwrap();
+        assert!(out["Limits"].is_null() && out["Ports"].is_null(), "{out}");
+
+        for posted in [
+            r#"{"Limits":{"Max":[1]}}"#,
+            r#"{"Limits":{"Label":{}}}"#,
+            r#"{"Limits":[1]}"#,
+            r#"{"Ports":["x"]}"#,
+            r#"{"Ports":{}}"#,
+            r#"{"Tags":[{}]}"#,
+            r#"{"Rules":[1]}"#,
+            r#"{"Rules":[{"Weight":"heavy"}]}"#,
+        ] {
+            let err = project(posted).unwrap_err();
+            assert!(
+                matches!(err, ServiceError::InvalidInput(_)),
+                "{posted}: {err:?}"
+            );
+        }
+    }
+
+    /// A nested object may be a `Dictionary<string, T>`, whose every posted key
+    /// the C# keeps, so a key its default lacks is kept as posted (gl-1872); the
+    /// keys the default names still bind by the default's types. The top level
+    /// is the configuration class itself and still drops an undeclared key.
+    #[test]
+    fn a_nested_config_write_keeps_keys_the_default_lacks() {
+        fn project(json: &str) -> Result<serde_json::Value, ServiceError> {
+            let defaults =
+                br#"{"Map":{"a":1},"Rows":[{"Id":"x","Weight":1}],"Deep":{"In":{"n":1}}}"#;
+            let body: super::Members<'_> = serde_json::from_str(json).unwrap();
+            project_config(defaults, &body).map(|out| serde_json::from_slice(&out).unwrap())
+        }
+
+        let out = project(r#"{"Map":{"a":"2","b":"3"}}"#).unwrap();
+        assert_eq!(out["Map"], serde_json::json!({"a":2,"b":"3"}));
+        let out = project(r#"{"Deep":{"In":{"n":"2","m":"x"},"Out":[1]}}"#).unwrap();
+        assert_eq!(
+            out["Deep"],
+            serde_json::json!({"In":{"n":2,"m":"x"},"Out":[1]})
+        );
+        let out = project(r#"{"Rows":[{"Id":"y","Weight":"2","Note":"n"}]}"#).unwrap();
+        assert_eq!(
+            out["Rows"],
+            serde_json::json!([{"Id":"y","Weight":2,"Note":"n"}])
+        );
+        let out = project(r#"{"Map":{"a":1},"Bogus":1}"#).unwrap();
+        assert!(out.get("Bogus").is_none(), "{out}");
+        let err = project(r#"{"Map":{"a":[1],"b":3}}"#).unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
+    }
+
+    /// A nested object refills the entries a post omits from its default, so a
+    /// map whose entries a user may remove ships `{}`, which is stored exactly
+    /// as posted (gl-1878, the rule in `docs/EXTENSIONS.md` and the WIT
+    /// `default-config`).
+    #[test]
+    fn a_nested_map_default_refills_unless_it_is_empty() {
+        fn project(defaults: &str, json: &str) -> serde_json::Value {
+            let body: super::Members<'_> = serde_json::from_str(json).unwrap();
+            let out = project_config(defaults.as_bytes(), &body).unwrap();
+            serde_json::from_slice(&out).unwrap()
+        }
+
+        let out = project(r#"{"Map":{"a":1}}"#, r#"{"Map":{"b":3}}"#);
+        assert_eq!(out["Map"], serde_json::json!({"a":1,"b":3}));
+        let out = project(r#"{"Map":{}}"#, r#"{"Map":{"b":3}}"#);
+        assert_eq!(out["Map"], serde_json::json!({"b":3}));
+        // A save that removed every entry: the default's come back.
+        let out = project(r#"{"Map":{"a":1}}"#, r#"{"Map":{}}"#);
+        assert_eq!(out["Map"], serde_json::json!({"a":1}));
     }
 
     fn descriptor(id: Uuid, name: &str, enabled: bool) -> PluginDescriptor {
@@ -1954,6 +2639,59 @@ mod tests {
         );
     }
 
+    /// gl-2069: an enable that turns a plugin on is reported as needing a
+    /// restart until the next start, which jellyfin-web's plugin page needs to
+    /// show its switch on; a disable clears it, and an enable that changes nothing leaves it.
+    #[tokio::test]
+    async fn an_enable_that_turns_a_plugin_on_needs_a_restart_until_the_next_start() {
+        let id = Uuid::from_u128(2);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins = || vec![RegisteredPlugin::new(descriptor(id, "Demo", false), None)];
+        {
+            let mgr = FerrofinPluginManager::new(plugins(), dir.path().to_path_buf());
+            assert!(!mgr.restart_required(id));
+            mgr.enable_plugin(id).await.expect("enable");
+            assert!(mgr.restart_required(id));
+            assert!(
+                mgr.get_plugin(id)
+                    .await
+                    .expect("get")
+                    .expect("some")
+                    .enabled
+            );
+            mgr.disable_plugin(id).await.expect("disable");
+            assert!(!mgr.restart_required(id));
+            mgr.enable_plugin(id).await.expect("enable again");
+            assert!(mgr.restart_required(id));
+        }
+        // Memory only: the next start reports the plugin as it is.
+        let mgr = FerrofinPluginManager::new(plugins(), dir.path().to_path_buf());
+        assert!(!mgr.restart_required(id));
+        mgr.enable_plugin(id)
+            .await
+            .expect("enable an enabled plugin");
+        assert!(!mgr.restart_required(id));
+    }
+
+    /// A failed save keeps the enable in memory, and its `Restart` with it, so
+    /// a retry does not lose the status.
+    #[tokio::test]
+    async fn an_enable_whose_save_fails_still_needs_a_restart() {
+        let id = Uuid::from_u128(2);
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A file where the plugins directory should be fails every write.
+        let not_a_dir = dir.path().join("plugins");
+        std::fs::write(&not_a_dir, b"").expect("write");
+        let mgr = FerrofinPluginManager::new(
+            vec![RegisteredPlugin::new(descriptor(id, "Demo", false), None)],
+            not_a_dir,
+        );
+        assert!(mgr.enable_plugin(id).await.is_err());
+        assert!(mgr.restart_required(id));
+        assert!(mgr.enable_plugin(id).await.is_err());
+        assert!(mgr.restart_required(id));
+    }
+
     #[tokio::test]
     async fn enable_unknown_plugin_is_not_found() {
         let (mgr, _dir) = manager(Vec::new());
@@ -1979,7 +2717,7 @@ mod tests {
     /// A plugin reporting `CanUninstall: false` is ignored, not refused —
     /// upstream's `InstallationManager.UninstallPlugin` logs
     /// "Attempt to delete non removable plugin … ignoring request" and returns,
-    /// while `PluginsController` still answers `204`. That is the path all five
+    /// while `PluginsController` still answers `204`. That is the path all six
     /// of Jellyfin's in-tree provider plugins take, so `DELETE /Plugins/{id}`
     /// on a shared id must be `204` here too (it was `400`).
     #[tokio::test]
@@ -2018,6 +2756,69 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A plugin's private data (the Single Sign-On plugin's client secrets) is
+    /// a private file beside its configuration that the configuration never
+    /// returns, replaced whole.
+    #[tokio::test]
+    async fn private_data_is_a_private_file_the_configuration_never_returns() {
+        let id = Uuid::from_u128(5);
+        let (mgr, dir) = manager(vec![
+            RegisteredPlugin::new(descriptor(id, "Demo", true), None)
+                .with_default_config(br#"{"Providers":[]}"#.to_vec()),
+        ]);
+        assert_eq!(mgr.get_plugin_private_data(id).await.expect("read"), None);
+        mgr.set_plugin_private_data(id, br#"{"Secret":"first-secret"}"#.to_vec())
+            .await
+            .expect("write");
+        mgr.set_plugin_private_data(id, br#"{"Secret":"second-secret"}"#.to_vec())
+            .await
+            .expect("replace");
+        assert_eq!(
+            mgr.get_plugin_private_data(id).await.expect("read"),
+            Some(br#"{"Secret":"second-secret"}"#.to_vec())
+        );
+        let config = mgr.get_plugin_configuration(id).await.expect("cfg");
+        assert!(
+            !String::from_utf8_lossy(&config).contains("secret"),
+            "{config:?}"
+        );
+
+        let file = dir.path().join(id.to_string()).join("private.json");
+        assert_eq!(
+            std::fs::read(&file).expect("the file"),
+            br#"{"Secret":"second-secret"}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).expect("mode").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
+        // Only the two files: no temporary file is left behind.
+        let mut names: Vec<String> = std::fs::read_dir(file.parent().expect("dir"))
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["private.json"]);
+
+        let unknown = Uuid::from_u128(6);
+        assert!(matches!(
+            mgr.get_plugin_private_data(unknown).await,
+            Err(ServiceError::NotFound(_))
+        ));
+        assert!(matches!(
+            mgr.set_plugin_private_data(unknown, b"{}".to_vec()).await,
+            Err(ServiceError::NotFound(_))
+        ));
     }
 
     /// The TMDb settings page saves its five image sizes, upstream's `string?`
@@ -2063,6 +2864,48 @@ mod tests {
             saved["StillSize"].is_null(),
             "an unset size is null: {saved}"
         );
+    }
+
+    /// `JsonDefaults`' `JsonStringConverter` (v12.4
+    /// `src/Jellyfin.Extensions/Json/Converters/JsonStringConverter.cs`) reads
+    /// a number or a bool posted for a string field as the token's raw text,
+    /// spelling kept; an object or an array there still throws.
+    #[tokio::test]
+    async fn a_string_field_reads_a_number_or_a_bool_as_its_text() {
+        let id = Uuid::from_u128(0x774);
+        let (mgr, _dir) = manager(vec![
+            RegisteredPlugin::new(descriptor(id, "Demo", true), None).with_default_config(
+                br#"{"Server":"https://musicbrainz.org","RateLimit":1}"#.to_vec(),
+            ),
+        ]);
+        for posted in [
+            "5",
+            "1e3",
+            "-0",
+            "5.10",
+            "12345678901234567890123",
+            "true",
+            "false",
+        ] {
+            // Spaced, which the raw text does not include.
+            mgr.set_plugin_configuration(id, format!(r#"{{"Server": {posted} }}"#).into_bytes())
+                .await
+                .expect(posted);
+            let saved: serde_json::Value =
+                serde_json::from_slice(&mgr.get_plugin_configuration(id).await.expect("read"))
+                    .expect("json");
+            assert_eq!(saved["Server"], posted, "{posted} is stored as its text");
+        }
+        for posted in ["{}", "[]", r#"["a"]"#] {
+            let err = mgr
+                .set_plugin_configuration(id, format!(r#"{{"Server":{posted}}}"#).into_bytes())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::InvalidInput(_)),
+                "{posted}: {err:?}"
+            );
+        }
     }
 
     /// A digest `state.json` cannot take is warned about: after a restart the
@@ -2265,7 +3108,7 @@ mod tests {
         let id = Uuid::from_u128(5);
         let image = PluginImage {
             content_type: "image/png".to_owned(),
-            data: vec![1, 2, 3],
+            source: PluginImageSource::Bytes(vec![1, 2, 3]),
         };
         let (mgr, _dir) = manager(vec![RegisteredPlugin::new(
             descriptor(id, "Demo", true),
@@ -2575,6 +3418,83 @@ mod tests {
         assert_eq!(by_guid.name, "Demo");
     }
 
+    /// `PackageController.IsBundledPlugin`: a plugin bundled with the server
+    /// (`CanUninstall: false`, the in-tree providers) is published to no
+    /// repository, so `GetPackageInfo` and `InstallPackage` answer not-found
+    /// before any repository is fetched: by a non-empty guid, else by name. A
+    /// compiled-in extension reports `CanUninstall: true` and still resolves.
+    #[tokio::test]
+    async fn bundled_plugins_are_not_found_without_fetching_a_repository() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let md5 = ferrofin_common::extensions::md5_hex(b"bytes");
+        let (base, _stop) = raw_server(move |base| {
+            // A repository that does list the bundled plugin's identity.
+            let manifest = manifest_json(base, &md5, None, TEST_ABI);
+            Box::new(move |_request| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                http_ok("application/json", manifest.as_bytes())
+            })
+        });
+        let extension = Uuid::from_u128(0x5EED);
+        let state_dir = tempfile::tempdir().unwrap();
+        let wasm_root = tempfile::tempdir().unwrap();
+        let mgr = FerrofinPluginManager::new(
+            vec![
+                RegisteredPlugin::new(descriptor(PKG_ID, "HelloPkg", true), None).non_removable(),
+                RegisteredPlugin::new(descriptor(extension, "Demo", true), None),
+            ],
+            state_dir.path().to_path_buf(),
+        )
+        .with_installer(
+            wasm_root.path().join("plugins"),
+            Arc::new(StubValidator {
+                id: Ok(PKG_ID),
+                abi: TEST_ABI,
+            }),
+            Arc::new(FlagLifecycle(AtomicBool::new(false))),
+        );
+        mgr.set_repositories(vec![repo("test", &format!("{base}/manifest.json"))])
+            .await
+            .unwrap();
+
+        // By name (OrdinalIgnoreCase), by guid whatever the name, and by name
+        // again when the guid is all zeros (`IsEmpty()`).
+        for (name, guid) in [
+            ("hellopkg", None),
+            ("no-such-package", Some(PKG_ID)),
+            ("HelloPkg", Some(Uuid::nil())),
+        ] {
+            assert!(
+                mgr.find_package(Some(name), guid).await.unwrap().is_none(),
+                "find_package({name}, {guid:?})"
+            );
+            let err = mgr
+                .install_package(name, guid, None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::NotFound(_)),
+                "install_package({name}, {guid:?}): {err}"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "no repository was contacted"
+        );
+
+        // A guid naming another plugin is not a bundled lookup, whatever the
+        // name says; nor is a compiled-in extension, which still resolves.
+        let found = mgr
+            .find_package(Some("HelloPkg"), Some(extension))
+            .await
+            .unwrap()
+            .expect("the extension resolves by guid");
+        assert_eq!(found.owner, "Ferrofin (compiled-in)");
+        assert!(hits.load(Ordering::SeqCst) > 0, "that lookup did fetch");
+    }
+
     /// `FilterPackages`' two predicates are ALTERNATIVES and the guid wins; an
     /// all-zeros guid is `IsEmpty()` and falls through to the name.
     #[tokio::test]
@@ -2786,6 +3706,7 @@ mod tests {
         let artifact = b"pretend-wasm-bytes".to_vec();
         let md5 = ferrofin_common::extensions::md5_hex(&artifact);
         let rig = install_rig(&artifact, None, &md5, TEST_ABI, Ok(PKG_ID)).await;
+        assert_eq!(rig.mgr.completed_installations(), Vec::new());
 
         rig.mgr
             .install_package("HelloPkg", None, None, None)
@@ -2795,6 +3716,36 @@ mod tests {
         let staged = rig.wasm_dir.join(format!("{PKG_ID}.wasm"));
         assert_eq!(std::fs::read(&staged).unwrap(), artifact, "artifact staged");
         assert!(rig.lifecycle.has_pending_restart(), "restart flagged");
+        // Recorded as `CompletedInstallations` (gl-1776): the newest version.
+        let completed = rig.mgr.completed_installations();
+        assert_eq!(completed.len(), 1, "{completed:?}");
+        let installation = &completed[0];
+        assert_eq!(installation.id, PKG_ID);
+        assert_eq!(installation.name.as_deref(), Some("HelloPkg"));
+        assert_eq!(installation.version.as_deref(), Some("0.10.0"));
+        assert_eq!(installation.checksum.as_deref(), Some(md5.as_str()));
+        assert!(
+            installation
+                .source_url
+                .as_deref()
+                .is_some_and(|url| url.ends_with("/plugin.wasm"))
+        );
+        assert_eq!(
+            installation.package_info.as_ref().map(|p| p.id),
+            Some(PKG_ID)
+        );
+        // Each later install adds its own entry, in install order.
+        rig.mgr
+            .install_package("HelloPkg", None, Some("0.9.0"), None)
+            .await
+            .expect("second install");
+        let versions: Vec<String> = rig
+            .mgr
+            .completed_installations()
+            .into_iter()
+            .filter_map(|installation| installation.version)
+            .collect();
+        assert_eq!(versions, ["0.10.0", "0.9.0"]);
         // The validator-reported egress allowlist was recorded (upgrade
         // growth diffs against it).
         let persisted: serde_json::Value = serde_json::from_slice(
@@ -2833,8 +3784,14 @@ mod tests {
     #[tokio::test]
     async fn an_uninstalled_wasm_plugin_is_gone_until_the_restart() {
         let rig = update_rig("0.9.0", true, false).await;
+        // The cache is a directory, as `CachedMediaSegmentProvider` writes it:
+        // one `{item}.json` per analysed item and the `producer.json` identity.
         let segments = rig.wasm_dir.join(format!("{PKG_ID}.segments"));
-        std::fs::write(&segments, b"{}").unwrap();
+        std::fs::create_dir(&segments).unwrap();
+        std::fs::write(segments.join(format!("{}.json", Uuid::new_v4())), b"[]").unwrap();
+        std::fs::write(segments.join("producer.json"), format!("\"{PKG_ID}\"")).unwrap();
+        let state_lock = rig.wasm_dir.join(format!("{PKG_ID}.state.lock"));
+        std::fs::write(&state_lock, b"").unwrap();
         let listed = |plugins: Vec<PluginDescriptor>| plugins.iter().any(|d| d.id == PKG_ID);
         assert!(listed(rig.mgr.list_plugins().await.unwrap()));
 
@@ -2845,6 +3802,7 @@ mod tests {
         );
         assert!(!listed(rig.mgr.list_plugins().await.unwrap()));
         assert!(!segments.exists(), "segment cache removed");
+        assert!(!state_lock.exists(), "state lock file removed");
         assert!(rig.lifecycle.has_pending_restart());
         // The disable is forgotten with it: a reinstall starts at its default.
         let persisted: serde_json::Value = serde_json::from_slice(
@@ -3257,6 +4215,11 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
         assert!(!rig.lifecycle.has_pending_restart());
+        assert_eq!(
+            rig.mgr.completed_installations(),
+            Vec::new(),
+            "a failed install is not completed"
+        );
 
         // sha256 preferred over (correct) md5 — and mismatching.
         let rig = install_rig(&artifact, Some("deadbeef"), &md5, TEST_ABI, Ok(PKG_ID)).await;
@@ -3431,6 +4394,80 @@ mod tests {
         assert!(err.to_string().contains("redirect"), "{err}");
     }
 
+    /// A get-only C# property is in every read of the configuration, computed
+    /// from what is stored, and a save ignores it, as `System.Text.Json` does
+    /// (ListenBrainz's `AlgorithmString`, measured on a stock 12.4: a posted
+    /// `"zzz"` reads back as the chosen algorithm's string).
+    #[tokio::test]
+    async fn a_config_view_computes_members_a_save_ignores() {
+        fn view(config: &mut serde_json::Map<String, serde_json::Value>) {
+            let doubled = config["Size"].as_i64().unwrap_or(0) * 2;
+            config.insert("Doubled".to_owned(), doubled.into());
+        }
+        let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Viewed", true), None)
+            .with_default_config(br#"{"Size":1}"#.to_vec())
+            .with_config_view(view);
+        let (mgr, _dir) = manager(vec![plugin]);
+        let read = |bytes: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(
+            read(mgr.get_plugin_configuration(PKG_ID).await.unwrap()),
+            serde_json::json!({"Size": 1, "Doubled": 2})
+        );
+        mgr.set_plugin_configuration(PKG_ID, br#"{"Size":5,"Doubled":99}"#.to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            read(mgr.get_plugin_configuration(PKG_ID).await.unwrap()),
+            serde_json::json!({"Size": 5, "Doubled": 10})
+        );
+    }
+
+    /// A save hook changes what a save stores; a read overlays the stored
+    /// document on the defaults as before.
+    #[tokio::test]
+    async fn a_config_save_hook_changes_what_a_save_stores() {
+        fn save(config: &mut serde_json::Map<String, serde_json::Value>) {
+            config.remove("Hidden");
+        }
+        let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Saved", true), None)
+            .with_default_config(br#"{"Size":1,"Hidden":""}"#.to_vec())
+            .with_config_save(save);
+        let (mgr, dir) = manager(vec![plugin]);
+        let read = |bytes: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        mgr.set_plugin_configuration(PKG_ID, br#"{"Size":5,"Hidden":"kept-out"}"#.to_vec())
+            .await
+            .unwrap();
+        let stored =
+            std::fs::read_to_string(dir.path().join(PKG_ID.to_string()).join("config.json"))
+                .unwrap();
+        assert!(!stored.contains("Hidden"), "{stored}");
+        assert_eq!(
+            read(mgr.get_plugin_configuration(PKG_ID).await.unwrap()),
+            serde_json::json!({"Size": 5, "Hidden": ""})
+        );
+    }
+
+    /// A page served with the type its resource has, not its name's
+    /// (ListenBrainz's notice: `NOTICE.md`, named `…Notice`).
+    #[tokio::test]
+    async fn a_configuration_page_keeps_its_declared_type() {
+        let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Paged", true), None)
+            .with_config_page(super::PluginConfigPage {
+                name: "PagedNotice".to_owned(),
+                bytes: b"# Notice".to_vec(),
+                enable_in_main_menu: false,
+                content_type: Some("text/markdown"),
+            });
+        let (mgr, _dir) = manager(vec![plugin]);
+        let page = mgr
+            .get_configuration_page("pagednotice")
+            .await
+            .unwrap()
+            .expect("page");
+        assert_eq!(page.content_type, Some("text/markdown"));
+        assert_eq!(page.bytes, b"# Notice");
+    }
+
     #[tokio::test]
     async fn disabled_plugins_hide_their_configuration_pages() {
         let plugin = RegisteredPlugin::new(descriptor(PKG_ID, "Paged", true), None)
@@ -3438,6 +4475,7 @@ mod tests {
                 name: "paged-settings".to_owned(),
                 bytes: b"<div data-role=\"page\">x</div>".to_vec(),
                 enable_in_main_menu: false,
+                content_type: None,
             });
         let (mgr, _dir) = manager(vec![plugin]);
         // Enabled: listed and fetchable.
@@ -3471,6 +4509,7 @@ mod tests {
             name: name.to_owned(),
             bytes: b"x".to_vec(),
             enable_in_main_menu: false,
+            content_type: None,
         };
         let base_id = Uuid::from_u128(1);
         let mut registered = vec![
@@ -3653,6 +4692,180 @@ mod tests {
         let resp = reqwest::get(format!("{base}/big")).await.unwrap();
         let ok = super::read_capped(resp, 4096, &base).await.unwrap();
         assert_eq!(ok.len(), 2048);
+    }
+
+    /// `InstallationManager.PackageDownloadTimeout`: the artifact download has
+    /// a total budget besides the idle timeouts, so a repository that trickles
+    /// bytes cannot hold an install (or the Update Plugins task) open, and its
+    /// expiry says the download timed out.
+    #[tokio::test]
+    async fn artifact_download_has_a_total_budget() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/plugin.wasm", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n")
+                .await;
+            // One byte every 20 ms: never idle long enough for the read timeout.
+            for _ in 0..100 {
+                if stream.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        let version = ferrofin_model::updates::VersionInfo {
+            version: "1.0.0".to_owned(),
+            checksum: Some("0".repeat(32)),
+            ..Default::default()
+        };
+        let budget = std::time::Duration::from_millis(300);
+        let err = super::download_and_verify(&url, "Slow", &version, true, 1 << 20, budget)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    /// `InstallationManager` asks for a manifest and a package through
+    /// `NamedClient.Default`: the server's `User-Agent` and the `Accept` list.
+    #[tokio::test]
+    async fn repository_requests_have_the_default_client_headers() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let (base, _stop) = raw_server(move |_| {
+            Box::new(move |request| {
+                log.lock().unwrap().push(request.to_ascii_lowercase());
+                http_ok("application/json", b"[]")
+            })
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = FerrofinPluginManager::new(Vec::new(), dir.path().to_path_buf());
+        mgr.set_repositories(vec![RepositoryInfo {
+            name: Some("headers".to_owned()),
+            url: Some(format!("{base}/manifest.json")),
+            enabled: true,
+        }])
+        .await
+        .unwrap();
+        mgr.list_packages().await.unwrap();
+        let version = ferrofin_model::updates::VersionInfo {
+            version: "1.0.0".to_owned(),
+            checksum: Some("0".repeat(32)),
+            ..Default::default()
+        };
+        // The body is no package: only the request matters here.
+        let budget = std::time::Duration::from_secs(5);
+        let _ = super::download_and_verify(
+            &format!("{base}/plugin.wasm"),
+            "Headers",
+            &version,
+            true,
+            1 << 20,
+            budget,
+        )
+        .await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let agent = format!(
+            "\r\nuser-agent: {}\r\n",
+            ferrofin_health::USER_AGENT.to_ascii_lowercase()
+        );
+        for request in seen.iter() {
+            assert!(request.contains(&agent), "{request}");
+            assert!(
+                request.contains(
+                    "\r\naccept: application/json; q=1.0, application/xml; q=0.9, */*; q=0.8\r\n"
+                ),
+                "{request}"
+            );
+        }
+    }
+
+    /// A repository answering anything but a success, a redirect the client
+    /// did not follow included, lists nothing whatever its body holds:
+    /// `GetFromJsonAsync` throws the `HttpRequestException` that
+    /// `GetPackages` answers with no packages. The warning names the
+    /// repository and only the scheme and host of its URL.
+    #[tokio::test]
+    async fn a_manifest_with_a_failure_status_lists_nothing() {
+        let logs = crate::test_support::CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        for status in ["500 Internal Server Error", "404 Not Found", "302 Found"] {
+            let (base, _stop) = raw_server(move |base| {
+                let manifest = manifest_json(base, &"0".repeat(32), None, TEST_ABI);
+                Box::new(move |_| {
+                    let mut out = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        manifest.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(manifest.as_bytes());
+                    out
+                })
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = FerrofinPluginManager::new(Vec::new(), dir.path().to_path_buf());
+            mgr.set_repositories(vec![RepositoryInfo {
+                name: Some("failing".to_owned()),
+                url: Some(format!(
+                    "{base}/path-secret/manifest.json?token=query-secret"
+                )),
+                enabled: true,
+            }])
+            .await
+            .unwrap();
+            let packages = mgr
+                .list_packages()
+                .await
+                .expect("the catalog still answers");
+            assert!(packages.is_empty(), "{status}: {packages:?}");
+        }
+        // A transport failure: nothing listens there any more.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = FerrofinPluginManager::new(Vec::new(), dir.path().to_path_buf());
+        mgr.set_repositories(vec![RepositoryInfo {
+            name: Some("unreachable".to_owned()),
+            url: Some(format!(
+                "http://{addr}/path-secret/manifest.json?token=query-secret"
+            )),
+            enabled: true,
+        }])
+        .await
+        .unwrap();
+        let packages = mgr.list_packages().await.unwrap();
+        assert!(packages.is_empty(), "{packages:?}");
+
+        let text = logs.text();
+        let count = |message| text.matches(message).count();
+        assert_eq!(
+            count("plugin repository manifest request failed"),
+            3,
+            "{text}"
+        );
+        assert_eq!(
+            count("failed to fetch plugin repository manifest"),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("repository=failing"), "{text}");
+        assert!(text.contains("repository=unreachable"), "{text}");
+        assert!(text.contains("url=http://127.0.0.1:"), "{text}");
+        for secret in ["path-secret", "query-secret"] {
+            assert!(!text.contains(secret), "{secret} logged: {text}");
+        }
     }
 
     #[tokio::test]

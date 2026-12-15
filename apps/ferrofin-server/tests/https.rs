@@ -70,8 +70,8 @@ async fn boot_https_server_with(settings: serde_json::Value) -> HttpsServer {
     let (der, pkcs12) = self_signed_pkcs12("secret");
     let certificate_path = root.join("server.pfx");
     std::fs::write(&certificate_path, pkcs12).expect("write certificate");
-    let named = root.join("config").join("users").join("named");
-    std::fs::create_dir_all(&named).expect("named configuration directory");
+    let named = root.join("config");
+    std::fs::create_dir_all(&named).expect("configuration directory");
     let mut network = serde_json::json!({
         "EnableHttps": true,
         "CertificatePath": certificate_path,
@@ -93,7 +93,11 @@ async fn boot_https_server_with(settings: serde_json::Value) -> HttpsServer {
         admin_user: ADMIN_USER.to_owned(),
         admin_password: ADMIN_PASSWORD.to_owned(),
         port,
-        https_port: boot::free_port(),
+        // A second probe can hand back the HTTP port, and the server then
+        // serves plain HTTP only (`tls.rs`).
+        https_port: std::iter::repeat_with(boot::free_port)
+            .find(|&https_port| https_port != port)
+            .expect("a free port other than the HTTP port"),
         ..Config::test_stub(&root)
     })
     .await;
@@ -250,6 +254,38 @@ async fn addresses_published_by_request_take_the_requests_scheme() {
     );
 
     let token = server.sign_in().await;
+    server.shut_down(&token).await;
+}
+
+/// gl-1791: `ListenWithHttps` reads the saved `EnableHttps`, so a save that
+/// turns HTTPS off advertises the HTTP address at once, while HTTPS still
+/// answers until the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_turns_https_off_advertises_http_at_once() {
+    let server = boot_https_server_with(serde_json::json!({"RequireHttps": false})).await;
+    let token = server.sign_in().await;
+    let local_address = |info: serde_json::Value| info["LocalAddress"].clone();
+    assert_eq!(
+        local_address(server.get_json("/System/Info/Public", &token).await),
+        server.https_base.as_str()
+    );
+
+    let mut network = server
+        .get_json("/System/Configuration/network", &token)
+        .await;
+    network["EnableHttps"] = false.into();
+    assert_eq!(
+        server.save_network(&network, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+    for path in ["/System/Info/Public", "/System/Info"] {
+        assert_eq!(
+            local_address(server.get_json(path, &token).await),
+            server.base.as_str(),
+            "{path}"
+        );
+    }
+
     server.shut_down(&token).await;
 }
 

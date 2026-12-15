@@ -18,7 +18,7 @@ use ferrofin_api::test_support::{
     FakeDisplayPreferences, FakeDto, FakeLibrary, FakeLyrics, FakeMediaSegments, FakeMediaSources,
     FakeMusic, FakePlaylists, FakeProviders, FakeQuickConnect, FakeSearch, FakeSessions,
     FakeSimilarItems, FakeSubtitles, FakeTasks, FakeTrickplay, FakeTvSeries, FakeUserData,
-    FakeUserViews, FakeUsers,
+    FakeUserViews, FakeUsers, FixedAuth, fake_user_entity,
 };
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::activity::{ActivityLogEntry, LogLevel};
@@ -35,7 +35,7 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::filesystem::{FileMetadata, FileSystem};
 use ferrofin_traits::library::UserManager;
 use ferrofin_traits::localization::LocalizationManager;
-use ferrofin_traits::net::{AuthService, AuthorizationContext, RequestContext};
+use ferrofin_traits::net::RequestContext;
 use ferrofin_traits::options::AuthorizationInfo;
 use ferrofin_traits::system::{ServerApplicationPaths, SystemManager};
 use tower::ServiceExt;
@@ -45,73 +45,17 @@ const USER_ID: Uuid = Uuid::from_u128(0x00D1_0000);
 
 /// A minimal authenticated user.
 fn user() -> UserEntity {
-    UserEntity {
-        id: USER_ID.to_string(),
-        audio_language_preference: None,
-        authentication_provider_id: String::new(),
-        cast_receiver_id: None,
-        display_collections_view: false,
-        display_missing_episodes: false,
-        enable_auto_login: false,
-        enable_local_password: false,
-        enable_next_episode_auto_play: false,
-        enable_user_preference_access: false,
-        hide_played_in_latest: false,
-        internal_id: 0,
-        invalid_login_attempt_count: 0,
-        last_activity_date: None,
-        last_login_date: None,
-        login_attempts_before_lockout: None,
-        max_active_sessions: 0,
-        max_parental_rating_score: None,
-        max_parental_rating_sub_score: None,
-        must_update_password: false,
-        password: None,
-        password_reset_provider_id: String::new(),
-        play_default_audio_track: false,
-        remember_audio_selections: false,
-        remember_subtitle_selections: false,
-        remote_client_bitrate_limit: None,
-        row_version: 0,
-        subtitle_language_preference: None,
-        subtitle_mode: 0,
-        sync_play_access: 0,
-        username: "bob".to_owned(),
-        normalized_username: "BOB".to_owned(),
-    }
+    fake_user_entity(USER_ID, "bob")
 }
 
 /// An auth stub that authenticates as [`USER_ID`].
-struct OkAuth;
-
-#[async_trait]
-impl AuthService for OkAuth {
-    async fn authenticate(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(AuthorizationInfo {
-            token: Some("tok".into()),
-            user: Some(Arc::new(user())),
-            is_authenticated: true,
-            ..Default::default()
-        })
-    }
-}
-
-#[async_trait]
-impl AuthorizationContext for OkAuth {
-    async fn get_authorization_info(
-        &self,
-        _request: &RequestContext,
-    ) -> Result<AuthorizationInfo, ServiceError> {
-        Ok(AuthorizationInfo {
-            token: Some("tok".into()),
-            user: Some(Arc::new(user())),
-            is_authenticated: true,
-            ..Default::default()
-        })
-    }
+fn ok_auth() -> FixedAuth {
+    FixedAuth(AuthorizationInfo {
+        token: Some("tok".into()),
+        user: Some(Arc::new(user())),
+        is_authenticated: true,
+        ..Default::default()
+    })
 }
 
 /// A configuration manager returning canned config + branding, capturing writes.
@@ -156,6 +100,9 @@ impl ServerApplicationPaths for StubPaths {
         String::new()
     }
     fn user_configuration_directory_path(&self) -> String {
+        self.config_dir.clone() + "/users"
+    }
+    fn configuration_directory_path(&self) -> String {
         self.config_dir.clone()
     }
     fn internal_metadata_path(&self) -> String {
@@ -185,7 +132,7 @@ impl ServerApplicationPaths for StubPaths {
 impl ServerConfigurationManager for StubConfig {
     fn named_configuration_updated(&self, key: &str, json: Arc<str>) {
         let saved = std::fs::read(
-            self.paths.config_dir.clone() + "/named/" + &key.to_ascii_lowercase() + ".json",
+            self.paths.config_dir.clone() + "/" + &key.to_ascii_lowercase() + ".json",
         )
         .unwrap();
         assert_eq!(json.as_bytes(), saved);
@@ -262,10 +209,10 @@ impl ServerConfigurationManager for StubConfig {
 }
 
 impl StubConfig {
-    /// The bytes saved under `named/{key}.json`, `None` when never saved, or
+    /// The bytes saved under `{key}.json`, `None` when never saved, or
     /// an error when the file cannot be read, as the real manager reports it.
     fn saved_named(&self, key: &str) -> Result<Option<Vec<u8>>, ServiceError> {
-        let path = self.paths.config_dir.clone() + "/named/" + key + ".json";
+        let path = self.paths.config_dir.clone() + "/" + key + ".json";
         match std::fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -485,7 +432,7 @@ fn state_with_config(
     users: Arc<dyn UserManager>,
     config: Arc<dyn ServerConfigurationManager>,
 ) -> AppState {
-    let auth = Arc::new(OkAuth);
+    let auth = Arc::new(ok_auth());
     AppState::new(
         Arc::new(FakeLibrary),
         users,
@@ -605,10 +552,8 @@ async fn the_date_added_behavior_round_trips_through_the_metadata_configuration(
             serde_json::json!(saved)
         );
     }
-    let on_disk: ferrofin_model::configuration::MetadataConfiguration = serde_json::from_slice(
-        &std::fs::read(dir.path().join("named").join("metadata.json")).unwrap(),
-    )
-    .unwrap();
+    let on_disk: ferrofin_model::configuration::MetadataConfiguration =
+        serde_json::from_slice(&std::fs::read(dir.path().join("metadata.json")).unwrap()).unwrap();
     assert!(!on_disk.use_file_creation_time_for_date_added);
 
     // Saving it is an administrator's call.
@@ -642,10 +587,8 @@ async fn a_named_configuration_body_binds_member_names_exactly() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let saved: ferrofin_model::configuration::MetadataConfiguration = serde_json::from_slice(
-        &std::fs::read(dir.path().join("named").join("metadata.json")).unwrap(),
-    )
-    .unwrap();
+    let saved: ferrofin_model::configuration::MetadataConfiguration =
+        serde_json::from_slice(&std::fs::read(dir.path().join("metadata.json")).unwrap()).unwrap();
     assert!(
         saved.use_file_creation_time_for_date_added,
         "the camelCase member must not bind"
@@ -765,11 +708,9 @@ async fn with_captured_logs<F: std::future::Future>(future: F) -> (F::Output, Ca
     (output, captured)
 }
 
-/// Writes `body` to `{dir}/named/{key}.json` (creating the `named/` subdir).
+/// Writes `body` to `{dir}/{key}.json`.
 fn write_named_config(dir: &std::path::Path, key: &str, body: &[u8]) {
-    let named = dir.join("named");
-    std::fs::create_dir_all(&named).unwrap();
-    std::fs::write(named.join(format!("{key}.json")), body).unwrap();
+    std::fs::write(dir.join(format!("{key}.json")), body).unwrap();
 }
 
 /// A stored document that cannot be read at all is the manager's error, which
@@ -782,7 +723,7 @@ async fn an_unreadable_named_configuration_is_a_server_error() {
     // A directory where each file belongs: `read` fails with EISDIR, an I/O
     // error that is not "never saved".
     for key in ["encoding", "network"] {
-        std::fs::create_dir_all(dir.path().join("named").join(format!("{key}.json"))).unwrap();
+        std::fs::create_dir_all(dir.path().join(format!("{key}.json"))).unwrap();
     }
     let state = state_with_paths(StubPaths {
         log_dir: String::new(),
@@ -827,10 +768,22 @@ async fn an_unregistered_named_configuration_is_neither_served_nor_saved() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        post(app, "/System/Configuration/never-saved", &document).await,
+        post(app.clone(), "/System/Configuration/never-saved", &document).await,
         StatusCode::INTERNAL_SERVER_ERROR
     );
-    assert!(!dir.path().join("named/never-saved.json").exists());
+    assert!(!dir.path().join("never-saved.json").exists());
+    // The named documents sit beside `system.json` (gl-319): `system` is no
+    // store, refused before any path is built, so its save cannot replace
+    // the server configuration.
+    std::fs::write(dir.path().join("system.json"), b"{}").unwrap();
+    assert_eq!(
+        post(app, "/System/Configuration/system", &document).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("system.json")).unwrap(),
+        b"{}"
+    );
 }
 
 /// Jellyfin's `database` store selects its database provider; Ferrofin runs on
@@ -849,7 +802,7 @@ async fn the_database_configuration_cannot_be_changed() {
         post(app, "/System/Configuration/Database", &document).await,
         StatusCode::BAD_REQUEST
     );
-    assert!(!dir.path().join("named/database.json").exists());
+    assert!(!dir.path().join("database.json").exists());
 }
 
 /// A Live TV manager whose two configuration reads answer the given rows, or
@@ -940,7 +893,7 @@ impl ferrofin_traits::stubs::LiveTvManager for ScriptedLiveTv {
         _provider_id: &str,
         _tuner_channel_id: &str,
         _provider_channel_id: &str,
-    ) -> Result<ferrofin_model::live_tv::TunerChannelMapping, ServiceError> {
+    ) -> Result<Option<ferrofin_model::live_tv::TunerChannelMapping>, ServiceError> {
         unreachable!()
     }
     async fn delete_listing_provider(&self, _id: &str) -> Result<(), ServiceError> {
@@ -980,9 +933,6 @@ impl ferrofin_traits::stubs::LiveTvManager for ScriptedLiveTv {
         unreachable!()
     }
     async fn refresh_guide(&self) -> Result<(), ServiceError> {
-        unreachable!()
-    }
-    async fn get_channel_stream_url(&self, _id: Uuid) -> Result<Option<String>, ServiceError> {
         unreachable!()
     }
     async fn get_timers(&self) -> Result<Vec<ferrofin_model::live_tv::TimerInfoDto>, ServiceError> {
@@ -1036,23 +986,6 @@ impl ferrofin_traits::stubs::LiveTvManager for ScriptedLiveTv {
         unreachable!()
     }
     async fn cancel_series_timer(&self, _id: &str) -> Result<(), ServiceError> {
-        unreachable!()
-    }
-    async fn get_recordings(
-        &self,
-    ) -> Result<QueryResult<ferrofin_model::dto::BaseItemDto>, ServiceError> {
-        unreachable!()
-    }
-    async fn get_recording(
-        &self,
-        _id: Uuid,
-    ) -> Result<Option<ferrofin_model::dto::BaseItemDto>, ServiceError> {
-        unreachable!()
-    }
-    async fn get_recording_path(&self, _id: Uuid) -> Result<Option<String>, ServiceError> {
-        unreachable!()
-    }
-    async fn delete_recording(&self, _id: Uuid) -> Result<(), ServiceError> {
         unreachable!()
     }
     async fn get_schedules_direct_countries(&self) -> Result<Vec<u8>, ServiceError> {
@@ -1119,8 +1052,8 @@ fn live_tv_rows() -> (
             ..row(&[&OPEN_TUNER_MEMBERS, &BLANKED_TUNER_MEMBERS])
         }],
         vec![ListingsProviderInfo {
-            enabled_tuners: vec!["tuner".to_owned()],
-            channel_mappings: vec![ferrofin_model::dto::NameValuePair::new("1", "one")],
+            enabled_tuners: vec![Some("tuner".to_owned())],
+            channel_mappings: vec![Some(ferrofin_model::dto::NameValuePair::new("1", "one"))],
             ..row(&[&OPEN_PROVIDER_MEMBERS, &BLANKED_PROVIDER_MEMBERS])
         }],
     )
@@ -1461,7 +1394,7 @@ async fn named_configuration_converts_values_before_persisting_and_keeps_failed_
         .header("X-Emby-Token", "tok").header("Content-Type", "application/json")
         .body(Body::from(r#"{"EncodingThreadCount":"3","encodingThreadCount":"bad","DownMixAudioBoost":"1.5","TranscodingTempPath":1.50,"DownMixStereoAlgorithm":1}"#)).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let saved_path = dir.path().join("named/encoding.json");
+    let saved_path = dir.path().join("encoding.json");
     let saved = std::fs::read(&saved_path).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(value["EncodingThreadCount"], 3);
@@ -1495,9 +1428,51 @@ async fn named_configuration_converts_values_before_persisting_and_keeps_failed_
         StatusCode::NO_CONTENT
     );
     let live: ferrofin_model::live_tv::LiveTvOptions =
-        serde_json::from_slice(&std::fs::read(dir.path().join("named/livetv.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(dir.path().join("livetv.json")).unwrap()).unwrap();
     assert_eq!(live.guide_days, None);
+}
+
+/// `LiveTvOptions` and `ListingsProviderInfo` are `#nullable disable` upstream:
+/// a null list binds and the save answers 204 (measured on Jellyfin 12.4).
+/// Ferrofin stores the empty list Jellyfin reads back from `livetv.xml`.
+#[tokio::test]
+async fn null_lists_in_the_livetv_document_are_saved_as_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = post(
+        admin_state_with_paths(paths_at(dir.path())),
+        "/System/Configuration/livetv",
+        &serde_json::json!({
+            "TunerHosts": null,
+            "MediaLocationsCreated": null,
+            "ListingProviders": [{"Type": "xmltv", "EnabledTuners": null, "ChannelMappings": null}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let live: ferrofin_model::live_tv::LiveTvOptions =
+        serde_json::from_slice(&std::fs::read(dir.path().join("livetv.json")).unwrap()).unwrap();
+    let provider = ferrofin_model::live_tv::ListingsProviderInfo {
+        type_: Some("xmltv".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        live,
+        ferrofin_model::live_tv::LiveTvOptions {
+            listing_providers: vec![provider],
+            ..Default::default()
+        }
+    );
+
+    let status = post(
+        admin_state_with_paths(paths_at(dir.path())),
+        "/System/Configuration/livetv",
+        &serde_json::json!({"ListingProviders": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let live: ferrofin_model::live_tv::LiveTvOptions =
+        serde_json::from_slice(&std::fs::read(dir.path().join("livetv.json")).unwrap()).unwrap();
+    assert_eq!(live, ferrofin_model::live_tv::LiveTvOptions::default());
 }
 
 #[tokio::test]
@@ -1521,7 +1496,7 @@ async fn nonfinite_encoding_values_survive_storage_and_fail_http_serialization()
                 post(app.clone(), uri, &serde_json::json!({field: literal})).await,
                 StatusCode::NO_CONTENT
             );
-            let saved = std::fs::read(dir.path().join("named/encoding.json")).unwrap();
+            let saved = std::fs::read(dir.path().join("encoding.json")).unwrap();
             let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
             assert_eq!(value[field], literal);
             // The same ordinary model reader used by the configuration manager
@@ -1595,14 +1570,11 @@ async fn registered_store_validates_before_replacing_configuration() {
             status
         );
         assert_eq!(
-            std::fs::read(dir.path().join("named/encoding.json")).unwrap(),
+            std::fs::read(dir.path().join("encoding.json")).unwrap(),
             original
         );
     }
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("named")).unwrap().count(),
-        1
-    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 /// A host check run after each committed save; it fails the save with a
@@ -1642,8 +1614,7 @@ async fn a_committed_check_answers_every_named_save_after_it_is_kept() {
         StatusCode::NOT_FOUND
     );
     let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("named/network.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(dir.path().join("network.json")).unwrap()).unwrap();
     assert_eq!(saved["CertificatePath"], "missing.pfx");
     // Upstream's handler runs after every named save, branding included.
     assert_eq!(
@@ -1748,8 +1719,7 @@ async fn the_startup_remote_access_toggle_applies_to_the_live_policy() {
         RemoteAccessPolicyResult::RejectDueToRemoteAccessDisabled
     );
     let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("named/network.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(dir.path().join("network.json")).unwrap()).unwrap();
     assert_eq!(saved["EnableRemoteAccess"], false);
     assert_eq!(
         saved["LocalNetworkSubnets"],
@@ -1790,18 +1760,15 @@ async fn failed_and_concurrent_network_saves_keep_effective_policy_consistent() 
     let uri = "/System/Configuration/network";
     let body = serde_json::json!({"LocalNetworkSubnets":["203.0.113.0/24"]});
     // A destination directory makes rename fail after the temporary file is written.
-    std::fs::create_dir_all(dir.path().join("named/network.json")).unwrap();
+    std::fs::create_dir_all(dir.path().join("network.json")).unwrap();
     assert!(!state.is_in_local_network(remote));
     assert_eq!(
         post(state.clone(), uri, &body).await,
         StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(!state.is_in_local_network(remote));
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("named")).unwrap().count(),
-        1
-    );
-    std::fs::remove_dir(dir.path().join("named/network.json")).unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    std::fs::remove_dir(dir.path().join("network.json")).unwrap();
     let mut workers = tokio::task::JoinSet::new();
     for index in 0..20 {
         let app = state.clone();
@@ -1823,14 +1790,10 @@ async fn failed_and_concurrent_network_saves_keep_effective_policy_consistent() 
         assert_eq!(result.unwrap(), StatusCode::NO_CONTENT);
     }
     let saved: NetworkConfiguration =
-        serde_json::from_slice(&std::fs::read(dir.path().join("named/network.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(dir.path().join("network.json")).unwrap()).unwrap();
     let expected = NetworkManager::with_defaults(saved, "").is_in_local_network(remote);
     assert_eq!(state.is_in_local_network(remote), expected);
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("named")).unwrap().count(),
-        1
-    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -1864,8 +1827,8 @@ async fn only_successful_named_saves_notify_configuration_observers() {
         .await,
         StatusCode::INTERNAL_SERVER_ERROR
     );
-    std::fs::remove_file(dir.path().join("named/metadata.json")).unwrap();
-    std::fs::create_dir(dir.path().join("named/metadata.json")).unwrap();
+    std::fs::remove_file(dir.path().join("metadata.json")).unwrap();
+    std::fs::create_dir(dir.path().join("metadata.json")).unwrap();
     assert_eq!(
         post(app, uri, &serde_json::json!({})).await,
         StatusCode::INTERNAL_SERVER_ERROR

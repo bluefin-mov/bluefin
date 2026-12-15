@@ -74,23 +74,6 @@ const ALL_PREFERENCE_KINDS: &[PreferenceKind] = &[
     PreferenceKind::AllowedTags,
 ];
 
-/// A `Guid`-list preference, parsed (C# `GetPreferenceValues<Guid>`); values
-/// that are not GUIDs are skipped, as `Guid.TryParse` skips them.
-///
-/// # Errors
-/// Returns [`ServiceError::Db`] if the query fails.
-pub async fn guid_preference(
-    pool: &sqlx::SqlitePool,
-    user_id: &str,
-    kind: PreferenceKind,
-) -> Result<Vec<uuid::Uuid>, ServiceError> {
-    Ok(get_preference(pool, user_id, kind)
-        .await?
-        .iter()
-        .filter_map(|v| ferrofin_util::guid_extensions::parse_dotnet_guid(v))
-        .collect())
-}
-
 /// [`has_permission`] from the cross-request policy cache ([`Database::user_policy`]), for a read on
 /// a request path. Every committed policy write invalidates the user's entry, so it is as current as
 /// the database for anything outside a transaction.
@@ -122,7 +105,9 @@ pub async fn cached_preference(
     })
 }
 
-/// [`guid_preference`] from the cross-request policy cache, as [`cached_permission`] reads.
+/// A `Guid`-list preference (C# `GetPreferenceValues<Guid>`) from the cross-request policy cache,
+/// as [`cached_permission`] reads. Values that are not GUIDs are skipped, as `Guid.TryParse`
+/// skips them.
 ///
 /// # Errors
 /// Returns [`ServiceError::Db`] if the policy read fails.
@@ -197,6 +182,11 @@ where
 /// `INSERT` (each on its own pooled connection — the pair is idempotent, so it
 /// needs no surrounding transaction).
 ///
+/// `RowVersion` follows EF's concurrency token (`JellyfinDbContext.
+/// HandleConcurrencyToken`): a new row starts at 0, and the `UPDATE` adds 1
+/// only when the value changes, as EF marks a tracked row `Modified` only for a
+/// changed property.
+///
 /// # Errors
 /// Returns [`ServiceError::Db`] if either statement fails.
 pub async fn set_permission(
@@ -206,17 +196,20 @@ pub async fn set_permission(
     value: bool,
 ) -> Result<(), ServiceError> {
     let pool = db.writer();
-    sqlx::query(r#"UPDATE "Permissions" SET "Value" = ?3 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
-        .bind(user_id)
-        .bind(i32::from(kind))
-        .bind(value)
-        .execute(pool)
-        .await
-        .map_err(db_err)?;
+    sqlx::query(
+        r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
+           WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
+    )
+    .bind(user_id)
+    .bind(i32::from(kind))
+    .bind(value)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
 
     let inserted = sqlx::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
-           SELECT ?2, 1, ?1, ?3
+           SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
                SELECT 1 FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2
            )"#,
@@ -263,6 +256,9 @@ where
 /// `SetPreference`). Inserts the row when absent, updates it otherwise, then
 /// drops the user's cached policy rows ([`Database::invalidate_user_policy`]).
 ///
+/// Only tests call it, `ferrofin-livetv`'s among them, so it is not
+/// `#[cfg(test)]`; production writes go through [`set_preference_tx`].
+///
 /// # Errors
 /// Returns [`ServiceError::Db`] if either statement fails.
 pub async fn set_preference(
@@ -276,24 +272,6 @@ pub async fn set_preference(
     tx.commit().await.map_err(db_err)?;
     db.invalidate_user_policy(user_id);
     Ok(())
-}
-
-/// Whether a list-valued preference contains `needle`, case-insensitively (the
-/// comparison C# `CanAccessDevice` uses for `EnabledDevices`).
-///
-/// # Errors
-/// Returns [`ServiceError::Db`] if the query fails.
-pub async fn preference_contains<'e, E>(
-    executor: E,
-    user_id: &str,
-    kind: PreferenceKind,
-    needle: &str,
-) -> Result<bool, ServiceError>
-where
-    E: SqliteExecutor<'e>,
-{
-    let values = get_preference(executor, user_id, kind).await?;
-    Ok(values.iter().any(|v| v.eq_ignore_ascii_case(needle)))
 }
 
 /// Whether the user is currently within an access schedule, or has none (C#
@@ -369,7 +347,10 @@ fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
 }
 
 /// Seeds the default permissions and (empty) preferences for a freshly created
-/// user (C# `AddDefaultPermissions` + `AddDefaultPreferences`).
+/// user (C# `AddDefaultPermissions` + `AddDefaultPreferences`), with each of
+/// `granted` set true: `InitializeAsync` sets its grants on the entity before
+/// its `Add`, so they are inserted, not updated. Every row starts at
+/// `RowVersion` 0, as an added entity does.
 ///
 /// Runs inside the caller's transaction so a half-seeded user is never
 /// committed.
@@ -379,15 +360,16 @@ fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
 pub async fn seed_defaults(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     user_id: &str,
+    granted: &[PermissionKind],
 ) -> Result<(), ServiceError> {
     for (kind, value) in DEFAULT_PERMISSIONS {
         sqlx::query(
             r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
-               VALUES (?1, 1, ?2, ?3)"#,
+               VALUES (?1, 0, ?2, ?3)"#,
         )
         .bind(i32::from(*kind))
         .bind(user_id)
-        .bind(*value)
+        .bind(*value || granted.contains(kind))
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
@@ -396,7 +378,7 @@ pub async fn seed_defaults(
     for kind in ALL_PREFERENCE_KINDS {
         sqlx::query(
             r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
-               VALUES (?1, 1, ?2, '')"#,
+               VALUES (?1, 0, ?2, '')"#,
         )
         .bind(i32::from(*kind))
         .bind(user_id)
@@ -410,7 +392,8 @@ pub async fn seed_defaults(
 
 /// Writes a list-valued preference inside a caller-owned transaction: an
 /// `UPDATE`, then a conditional `INSERT` for a kind the user's row set lacks (a
-/// database adopted from Jellyfin may not carry every kind).
+/// database adopted from Jellyfin may not carry every kind). `RowVersion` is
+/// kept as [`set_permission`] keeps it.
 ///
 /// # Errors
 ///
@@ -422,16 +405,19 @@ pub async fn set_preference_tx(
     values: &[String],
 ) -> Result<(), ServiceError> {
     let joined = values.join(&PREFERENCE_DELIMITER.to_string());
-    sqlx::query(r#"UPDATE "Preferences" SET "Value" = ?3 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
-        .bind(user_id)
-        .bind(i32::from(kind))
-        .bind(&joined)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+    sqlx::query(
+        r#"UPDATE "Preferences" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
+           WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
+    )
+    .bind(user_id)
+    .bind(i32::from(kind))
+    .bind(&joined)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
     sqlx::query(
         r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
-           SELECT ?2, 1, ?1, ?3
+           SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
                SELECT 1 FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2
            )"#,
@@ -445,10 +431,10 @@ pub async fn set_preference_tx(
     Ok(())
 }
 
-/// Sets a permission during first-run bootstrap, inside the caller's
-/// transaction (used by [`crate::user_manager`]'s `initialize`, where the whole
-/// user is created atomically). Runs the same `UPDATE`-then-conditional-`INSERT`
-/// as [`set_permission`] against the transaction connection.
+/// Sets a permission inside the caller's transaction (a policy save, or the
+/// creation of a user an outside provider signs in). Runs the same
+/// `UPDATE`-then-conditional-`INSERT` as [`set_permission`], `RowVersion`
+/// included, against the transaction connection.
 ///
 /// # Errors
 /// Returns [`ServiceError::Db`] if either statement fails.
@@ -458,17 +444,20 @@ pub async fn set_permission_tx(
     kind: PermissionKind,
     value: bool,
 ) -> Result<(), ServiceError> {
-    sqlx::query(r#"UPDATE "Permissions" SET "Value" = ?3 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
-        .bind(user_id)
-        .bind(i32::from(kind))
-        .bind(value)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+    sqlx::query(
+        r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
+           WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
+    )
+    .bind(user_id)
+    .bind(i32::from(kind))
+    .bind(value)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
 
     sqlx::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
-           SELECT ?2, 1, ?1, ?3
+           SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
                SELECT 1 FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2
            )"#,
@@ -495,7 +484,9 @@ mod tests {
         let id = Uuid::from_u128(1);
         seed_user(&db, id).await;
         let mut tx = db.writer().begin().await.expect("begin");
-        seed_defaults(&mut tx, &guid_to_db(id)).await.expect("seed");
+        seed_defaults(&mut tx, &guid_to_db(id), &[])
+            .await
+            .expect("seed");
         tx.commit().await.expect("commit");
 
         assert!(
@@ -610,7 +601,7 @@ mod tests {
         seed_user(&db, id).await;
         let user = guid_to_db(id);
         let mut tx = db.writer().begin().await.expect("begin");
-        seed_defaults(&mut tx, &user).await.expect("seed");
+        seed_defaults(&mut tx, &user, &[]).await.expect("seed");
         tx.commit().await.expect("commit");
 
         // Permission granted, no tuner configured.

@@ -21,7 +21,7 @@ use ferrofin_api::test_support::{
     FakeAppHost, FakeClientEventLogger, FakeCollections, FakeConfig, FakeDto, FakeLibrary,
     FakeLyrics, FakeMediaSegments, FakeMediaSources, FakeMusic, FakePlaylists, FakeQuickConnect,
     FakeSearch, FakeSessions, FakeSimilarItems, FakeSubtitles, FakeSystem, FakeTrickplay,
-    FakeTvSeries, FakeUserData, FakeUserViews,
+    FakeTvSeries, FakeUserData, FakeUserViews, fake_user_entity,
 };
 use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
 use ferrofin_db::entities::users::UserEntity;
@@ -45,46 +45,15 @@ const USER_ID: Uuid = Uuid::from_u128(0x00C1_0000);
 
 /// A minimal authenticated user.
 fn user() -> UserEntity {
-    UserEntity {
-        id: USER_ID.to_string(),
-        audio_language_preference: None,
-        authentication_provider_id: String::new(),
-        cast_receiver_id: None,
-        display_collections_view: false,
-        display_missing_episodes: false,
-        enable_auto_login: false,
-        enable_local_password: false,
-        enable_next_episode_auto_play: false,
-        enable_user_preference_access: false,
-        hide_played_in_latest: false,
-        internal_id: 0,
-        invalid_login_attempt_count: 0,
-        last_activity_date: None,
-        last_login_date: None,
-        login_attempts_before_lockout: None,
-        max_active_sessions: 0,
-        max_parental_rating_score: None,
-        max_parental_rating_sub_score: None,
-        must_update_password: false,
-        password: None,
-        password_reset_provider_id: String::new(),
-        play_default_audio_track: false,
-        remember_audio_selections: false,
-        remember_subtitle_selections: false,
-        remote_client_bitrate_limit: None,
-        row_version: 0,
-        subtitle_language_preference: None,
-        subtitle_mode: 0,
-        sync_play_access: 0,
-        username: "bob".to_owned(),
-        normalized_username: "BOB".to_owned(),
-    }
+    fake_user_entity(USER_ID, "bob")
 }
 
 /// An auth stub that authenticates as [`USER_ID`], carrying client/version so the
 /// client-log handler can build a filename.
 struct OkAuth {
     is_api_key: bool,
+    /// A real API key has no user at all.
+    userless: bool,
 }
 
 #[async_trait]
@@ -98,7 +67,7 @@ impl AuthService for OkAuth {
             client: Some("Test Client".to_owned()),
             version: Some("9.9.9".to_owned()),
             is_api_key: self.is_api_key,
-            user: Some(Arc::new(user())),
+            user: (!self.userless).then(|| Arc::new(user())),
             is_authenticated: true,
             ..Default::default()
         })
@@ -113,7 +82,7 @@ impl AuthorizationContext for OkAuth {
     ) -> Result<AuthorizationInfo, ServiceError> {
         Ok(AuthorizationInfo {
             token: Some("tok".into()),
-            user: Some(Arc::new(user())),
+            user: (!self.userless).then(|| Arc::new(user())),
             // Must agree with `authenticate` above: the router's auth layer
             // inserts THIS value as a request extension and `RequireAuth`
             // prefers it, so a stub that drops `is_api_key` here silently
@@ -172,12 +141,6 @@ impl DeviceManager for StubDevices {
         // no-op (so the panic `FakeSessions.logout_device` is never reached).
         Ok(QueryResult::from_items(Vec::new()))
     }
-    async fn get_device_infos(
-        &self,
-        _query: &DeviceQuery,
-    ) -> Result<QueryResult<ferrofin_model::devices::DeviceInfo>, ServiceError> {
-        unimplemented!()
-    }
     async fn get_devices_for_user(
         &self,
         user_id: Option<Uuid>,
@@ -214,12 +177,6 @@ impl DeviceManager for StubDevices {
         _device_id: &str,
     ) -> Result<Option<DeviceOptionsEntity>, ServiceError> {
         Ok(self.options.clone())
-    }
-    async fn to_client_capabilities_dto(
-        &self,
-        _capabilities: &ferrofin_model::session::ClientCapabilities,
-    ) -> Result<ferrofin_model::dto::ClientCapabilitiesDto, ServiceError> {
-        unimplemented!()
     }
 }
 
@@ -399,7 +356,10 @@ async fn call_with_body(
 /// The non-elevated caller is covered separately by
 /// `an_ordinary_user_cannot_read_devices`, which is what pins the gate itself.
 fn ok_auth() -> Arc<OkAuth> {
-    Arc::new(OkAuth { is_api_key: true })
+    Arc::new(OkAuth {
+        is_api_key: true,
+        userless: false,
+    })
 }
 // ---- Devices ---------------------------------------------------------------
 
@@ -460,6 +420,36 @@ async fn get_devices_treats_an_all_zero_or_empty_user_id_as_absent() {
             "GET /Devices{query} must resolve to the caller, not the literal id"
         );
     }
+}
+
+#[tokio::test]
+async fn get_devices_hands_a_userless_api_key_to_the_manager_as_the_nil_id() {
+    // An API key has no user: `RequestHelpers.GetUserId` yields `Guid.Empty`,
+    // and `DeviceManager.GetDevicesForUser` filters on nothing for it. That
+    // check lives in the manager, where upstream has it (`device_manager.rs`
+    // reads the nil id as no user; `elevation.rs` `an_api_key_lists_every_device`
+    // runs it end to end), so the handler passes the nil caller through, not a
+    // 400 or a 404.
+    let devices = Arc::new(StubDevices {
+        known: vec![device("dev-1")],
+        ..Default::default()
+    });
+    let app = state(
+        Arc::new(OkAuth {
+            is_api_key: true,
+            userless: true,
+        }),
+        devices.clone(),
+        Arc::new(ferrofin_api::test_support::FakeApiKeys),
+        Arc::new(FakeClientEventLogger),
+        Arc::new(FakeConfig),
+    );
+    let (status, _) = call(app, "GET", "/Devices").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        devices.for_user.lock().unwrap().as_slice(),
+        [Some(Uuid::nil())]
+    );
 }
 
 #[tokio::test]

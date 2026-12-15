@@ -503,8 +503,9 @@ interface host {
     /// Updates a user's watch state for one item (played/favorite/resume).
     /// TRUST NOTE: this mutates REAL user data for ANY user — the strongest
     /// write a plugin has (it exists for scrobble-sync plugins like Trakt).
-    /// It is logged per call with the plugin named; install plugins that
-    /// declare it in their documentation and that you trust.
+    /// Each plugin call that writes logs one info line naming the plugin and
+    /// how many writes it made, and each write is logged at debug; install
+    /// plugins that declare it in their documentation and that you trust.
     set-user-data: func(user-id: string, item-id: string, update: user-data-update) -> result<_, string>;
 
     /// Saves lyrics for an audio item (replacing existing ones). `format`
@@ -514,7 +515,8 @@ interface host {
 
     /// Saves a subtitle file for an item. `language` is a three-letter ISO
     /// code, `format` the file extension (`srt`, `ass`); content ≤ 2 MiB
-    /// by default (the operator can raise it).
+    /// by default (the operator can raise it). The item lists the subtitle
+    /// once the refresh the host queues after the save has probed it.
     write-subtitles: func(item-id: string, language: string, format: string, content: list<u8>) -> result<_, string>;
 
     /// Creates a collection OWNED BY THIS PLUGIN, seeded with `item-ids`
@@ -548,7 +550,12 @@ world plugin {
     /// The plugin's identity; called once at load, before anything else.
     export descriptor: func() -> plugin-descriptor;
 
-    /// The seed configuration JSON written on first run.
+    /// The seed configuration JSON written on first run. It is also the
+    /// schema a configuration save binds against: a key the save omits takes
+    /// this document's value, in nested objects too (not in a list's
+    /// elements), so an entry a nested object here ships comes back after a
+    /// save that removed it. Give a map whose entries a user may remove an
+    /// empty default (`{}`): it is stored exactly as posted.
     export default-config: func() -> string;
 
     /// The dashboard settings pages this plugin ships (may be empty — the

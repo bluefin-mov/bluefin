@@ -29,8 +29,8 @@ Each setting has exactly one key; the variable's stem is not accepted for these 
 `FERROFIN_CONFIG_FILE` has no key: it names the file. A key the file cannot hold is ignored with
 a warning at startup that names it, and a key spelled as its variable's stem (`tvdb_pin`) is
 told the key to use (`tvdb_subscriber_pin`). A number or on/off variable whose value does not
-parse (`FERROFIN_PORT=80g`) is ignored with a warning naming it, so the file's value or the
-default applies, and a blank one counts as unset; the rows that say so (`FERROFIN_DB_POOL`,
+parse (`FERROFIN_PORT=80g`) is ignored with a warning naming it, so what it would outrank
+applies, and a blank one counts as unset; the rows that say so (`FERROFIN_DB_POOL`,
 `FERROFIN_DB_STATEMENT_CACHE`, the cache lifetimes, `FERROFIN_TRICKPLAY_CONCURRENCY`, the login
 backoff's numbers) stop the server on a bad value instead.
 
@@ -48,10 +48,12 @@ boots.
 
 `GET /Ferrofin/Settings` (administrators only) reports every setting below with its readable
 name (`Label`), its tab (`Group`), the value in use and its unit (`Unit`, when it has one), its
-default, and where that value comes from: a flag, a variable, `config.toml` or the default. A
-value `config.toml` holds that is not in use (the file changed since the server started, or a flag
-or variable outranks it) is reported beside it. A choice lists its options (`Options`, each with
-its `Value`, `Label` and `Note`) and says when the stored value fits none (`Custom: true`, the
+default, and where that value comes from: a flag, a variable, the Networking page (`port`,
+`https_port` and `base_url` only), `config.toml` or the default. A value `config.toml` holds
+that is not in use (the file
+changed since the server started, or a flag, a variable or the Networking page outranks it) is
+reported beside it. A choice lists its options (`Options`, each with its `Value`, `Label` and
+`Note`) and says when the stored value fits none (`Custom: true`, the
 value as written in `Value`); a setting may carry a longer `Note`; and each says where it is
 stored (`Store`: `ConfigFile`, or `ServerConfiguration` for one the server configuration holds,
 which applies at once, `Applies: Immediately`). Each setting also says
@@ -72,8 +74,8 @@ Trickplay, Images, Providers, Performance, Logging, Plugins, System), the first 
 on the left (a row above the settings on a narrow screen). Each setting
 is headed by a readable name, with its `config.toml` key, variable, flag and default on a small
 line below, then its description. A badge beside the name says what sets it, when anything does
-(`config.toml`, a variable or a flag), and secrets are marked as secrets. Disabling the plugin
-hides the page and the menu entry.
+(`config.toml`, the Networking page, a variable or a flag), and secrets are marked as secrets.
+Disabling the plugin hides the page and the menu entry.
 
 ### Editing settings from the dashboard
 
@@ -113,8 +115,8 @@ A search box and two filters sit above the tabs, since they reach every tab:
 - the search matches a setting's name, description, `config.toml` key, variable and flag,
   ignoring case, and each word typed must match. It lists the matches of every tab, each tab's
   under its name with their count, and dims the tabs with none (so does **Changed**);
-- **Changed** lists, from every tab, the settings something sets (a flag, a variable or
-  `config.toml`) and those holding an edit not saved yet;
+- **Changed** lists, from every tab, the settings something sets (a flag, a variable, the
+  Networking page or `config.toml`) and those holding an edit not saved yet;
 - **Hide read-only** leaves out the settings the page may not change, on a tab and in a list.
 
 Opening a tab ends a search and **Changed**. Each tab shows how many edits it
@@ -143,8 +145,7 @@ changed. These have no field whatever sets them, each with its reason on the pag
   it lists, so it is set the same way, for the same reason;
 - the settings jellyfin-web's own pages cover: `bind_addr`, `published_url`, `port`, `https_port`
   and `base_url` under Dashboard → Networking, `server_name` and `enable_metrics` under
-  Dashboard → General (Networking does not drive `port`, `https_port` and `base_url` yet, so their
-  notes say to set them by hand in `config.toml`, or with their variable or flag);
+  Dashboard → General;
 - the OpenTelemetry variables, which `config.toml` has no key for.
 
 A saved change [applies at the next restart](#when-a-change-applies). After a save the line below
@@ -195,7 +196,8 @@ key: an unknown key, a setting that may not be changed here (with the reason
 saved underneath it would not apply), or an invalid value. The result is then loaded the way a
 start loads it, under the server's environment and flags, before it replaces `config.toml`. Rules
 that only warn at a start (`tvdb_cache_hours`, `tvdb_token_days`, `log_level`, `log_format`,
-`metrics_scan_duration_buckets`, the provider time limits) refuse the value here instead, so a
+`metrics_scan_duration_buckets`, the provider time limits, `ffmpeg_analyze_duration`,
+`ffmpeg_probe_size`) refuse the value here instead, so a
 value the server would ignore is never saved. A URL setting must be an `http` or `https` URL, or
 blank for its default, and is saved trimmed.
 
@@ -224,6 +226,8 @@ the report, the route answers `404` while the **Ferrofin Settings** plugin is di
 | `FERROFIN_WEB_DIR` | `{data_dir}/web` | Built jellyfin-web `dist/` served at `/web`. Absent → API-only. |
 | `FERROFIN_CONFIG_FILE` | `{data_dir}/config.toml` | Path to the optional bootstrap `config.toml`. |
 
+A relative data, configuration, cache or web directory (`--data-dir ./data`) is resolved against the working directory once, at startup, as Jellyfin does: the server uses, logs and reports the absolute path (keeping any `..`). A blank one stops the server, naming it.
+
 The data, configuration and cache directories must be different directories: startup checks each against its Jellyfin marker file (`.jellyfin-data`, `.jellyfin-config`, `.jellyfin-cache`) and stops when two of them are one directory (see `docs/UPGRADING.md`).
 
 The database file is `{data_dir}/ferrofin.db`. For drop-in adoption Ferrofin also opens a
@@ -234,15 +238,15 @@ Jellyfin `jellyfin.db` (root or `data/jellyfin.db`) found in the data dir — se
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_BIND_ADDR` | `0.0.0.0` | Address the HTTP listener binds to. |
-| `FERROFIN_PORT` | `8096` | HTTP port. |
-| `FERROFIN_HTTPS_PORT` | `8920` | HTTPS port (parity value). Served beside the HTTP port when the dashboard's Networking settings enable HTTPS and the PKCS#12 (`.pfx`) certificate at their certificate path loads; see [HTTPS](#https). |
+| `FERROFIN_PORT` | `8096` | HTTP port. It and the `--port` flag outrank **Local HTTP port number** on Dashboard → Networking, which outranks the `config.toml` key `port` unless it holds the default, `8096`. A change on the Networking page applies after a restart, and the dashboard shows the restart as pending. The container image sets `FERROFIN_PORT=8096`, so in a container the Networking page's port applies only once the variable is set blank (`FERROFIN_PORT=`), and the port mapping must follow it. |
+| `FERROFIN_HTTPS_PORT` | `8920` | HTTPS port (parity value). Served beside the HTTP port when the dashboard's Networking settings enable HTTPS and the PKCS#12 (`.pfx`) certificate at their certificate path loads; see [HTTPS](#https). It outranks **Local HTTPS port number** on Dashboard → Networking, which outranks the `config.toml` key `https_port` unless it holds the default, `8920`. A change on the Networking page applies after a restart. When the Networking page gives both ports the same number, it sets neither (Jellyfin resets both to the defaults). |
 | `FERROFIN_PUBLISHED_URL` | auto-detect | Public base URL advertised to clients. |
-| `FERROFIN_BASE_URL` | none | URL path prefix the server is mounted under. |
-| `FERROFIN_SERVER_NAME` | host name | Server name reported to clients. |
+| `FERROFIN_BASE_URL` | none | URL path prefix the server is mounted under. It outranks **Base URL** on Dashboard → Networking, which outranks the `config.toml` key `base_url`. A blank value is set: it serves at the root and still outranks the Networking page. A change on the Networking page applies after a restart, and the dashboard shows the restart as pending. A space or a non-ASCII letter may be written plain or escaped (`/my jellyfin` or `/my%20jellyfin`): either serves `/my%20jellyfin/…`. |
+| `FERROFIN_SERVER_NAME` | machine name | Server name reported to clients when none is saved under Dashboard → General → Server name, which wins over it. The default is the machine name, as Jellyfin's: the host name up to its first dot (`media` for `media.example.lan`), or on Windows the computer name; `ferrofin` when it cannot be read. In a container that is the container's host name. The machine name is read when the server starts or restarts. Jellyfin has no such setting. The `config.toml` key is `server_name`. |
 | `FERROFIN_LOG` | `info` | Log filter, `RUST_LOG`/`EnvFilter` syntax; `RUST_LOG` wins when set. The `config.toml` key is `log_level`. |
 | `FERROFIN_LOG_FORMAT` | `json` | Stdout log lines: `json` (one JSON object per line, with the request's `trace_id`, for a log pipeline) or `text` (human-readable, for running the server by hand). Any other value logs a warning and is `json`. The log file under `{data_dir}/log` is always plain text. The `config.toml` key is `log_format`. |
 | `FERROFIN_QUICK_CONNECT_PENDING_PER_IP` | `10` | How many unauthorized Quick Connect requests one client IP may hold at once. `POST /QuickConnect/Initiate` needs no sign-in, so past this cap the IP's oldest pending request is dropped and its code stops working. Jellyfin has no cap. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's IP, so the cap then counts all clients together. The cap is per address, so an IPv6 client can spread requests across its prefix. `1` to `1000` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `quick_connect_pending_per_ip`. |
-| `FERROFIN_DETECT_NETWORK_CHANGE` | `true` | Listen for the operating system's network changes (an address added or removed, a link or a route changed) and read the network interfaces again 2 seconds after each one, as Jellyfin's `DetectNetworkChange` does. The interfaces decide the server's own local URL (Live TV's stream URLs use it) and the addresses it advertises; a burst of changes is read once. Ferrofin keeps listening on the addresses it bound at startup, as Jellyfin does. On Linux this is a netlink socket, which needs no privileges and works in a container's own network namespace; on macOS a routing socket and on Windows an IP Helper notification. `false` reads the interfaces only at startup, at a network settings save and when a client's URL is worked out. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. The `config.toml` key is `detect_network_change`. |
+| `FERROFIN_DETECT_NETWORK_CHANGE` | `true` | Listen for the operating system's network changes (an address added or removed, a link or a route changed) and read the network interfaces again 2 seconds after each one, as Jellyfin's `DetectNetworkChange` does. The interfaces decide the server's own local URL (Live TV's stream URLs use it) and the addresses it advertises; a burst of changes is read once. Ferrofin keeps listening on the addresses it bound at startup, as Jellyfin does. On Linux this is a netlink socket, which needs no privileges and works in a container's own network namespace; on macOS a routing socket and on Windows an IP Helper notification. `false` reads the interfaces only at startup and at a network settings save, as Jellyfin does with the setting off: the URLs the server advertises then follow an interface change only after one of those. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. The `config.toml` key is `detect_network_change`. |
 | `FERROFIN_LOGIN_BACKOFF` | `true` | Ferrofin's login backoff (Jellyfin has none): repeated failed logins make an account's and a client address's next attempts wait, as the four settings below describe. `false` turns it off. The `config.toml` key is `login_backoff`. |
 | `FERROFIN_LOGIN_BACKOFF_ATTEMPTS` | `5` | Failed logins an account, or a client address, may make before its next attempts are made to wait. The first wait is 1 s, and each further failure doubles it up to `FERROFIN_LOGIN_BACKOFF_MAX_DELAY_SECS`. The backoff never disables the account. A successful login clears the account's count, not the address's. It covers `POST /Users/AuthenticateByName`, `POST /Users/{userId}/Authenticate` and the current password when a user changes theirs. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's address, so one guesser's failures make every login through it wait, and can get them refused as wrong passwords. Add the proxy to Known proxies. The count is per address, so an IPv6 client can spread attempts across its prefix. An account is only made to wait, never refused, so the guesses one account can take grow with the number of addresses guessing it: about two a minute each at the defaults. 3 to 20; any other value stops the server. The `config.toml` key is `login_backoff_attempts`. |
 | `FERROFIN_LOGIN_BACKOFF_MAX_DELAY_SECS` | `30` | The longest wait, in seconds, the login backoff gives an attempt. Attempts that arrive together queue one wait apart. From one address, an attempt that would wait longer than this is answered as a wrong password without its password being checked. An account is never refused: its attempts wait this long at most, so a caller guessing at an account cannot keep its owner out. 5 to 300; any other value stops the server. The `config.toml` key is `login_backoff_max_delay_secs`. |
@@ -253,11 +257,11 @@ Jellyfin `jellyfin.db` (root or `data/jellyfin.db`) found in the data dir — se
 ### HTTPS
 
 Ferrofin serves HTTPS itself, as Jellyfin does, from the dashboard's **Networking** settings
-(`{config}/users/named/network.json`):
+(`{config}/network.json`):
 
 - **Enable HTTPS** with a **Custom SSL certificate path** to a PKCS#12 (`.pfx`/`.p12`) file holding
   the certificate and its private key, plus its password if it has one. At startup the server
-  listens with HTTPS on `FERROFIN_HTTPS_PORT` on every address it listens with HTTP on.
+  listens with HTTPS on its HTTPS port on every address it listens with HTTP on.
   If the certificate does not load, the server logs why and serves HTTP only.
   A certificate without a password must use the usual empty-password form, as OpenSSL writes
   it. The rarer NULL-password form, which .NET loads, does not load yet (gl-815). To rewrite
@@ -271,15 +275,17 @@ Ferrofin serves HTTPS itself, as Jellyfin does, from the dashboard's **Networkin
   `X-Forwarded-Proto: https` counts as HTTPS.
 - A new certificate path takes effect after a restart; the dashboard shows the restart as
   pending. A path to a missing file saves but is answered `404`.
-- The ports are `FERROFIN_PORT` and `FERROFIN_HTTPS_PORT`; the port fields on the Networking
-  page are not read yet (gl-554). When both name the same port, HTTPS is not served and the
-  log says so.
+- The ports are the Networking page's **Local HTTP port number** and **Local HTTPS port
+  number**, below `FERROFIN_PORT` (or `--port`) and `FERROFIN_HTTPS_PORT` (see the table above).
+  An adopted Jellyfin install keeps its ports from its first boot, unless a flag or a variable
+  pins them (the container image sets `FERROFIN_PORT`). When a variable, a flag or
+  `config.toml` leaves both on the same port, HTTPS is not served and the log says so.
 - Adoption keeps Jellyfin's **Enable HTTPS** and **Require HTTPS**, but not its certificate
   path and password, which point into Jellyfin's filesystem.
 
 A reverse proxy that terminates TLS needs none of this. List it under **Known proxies** instead.
 Addresses published from each request (**Enable published server URI by request**) take the
-proxy's `X-Forwarded-Proto`, but not yet its `X-Forwarded-Host` (gl-813).
+proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 
 ## Admin seeding (fresh database only)
 
@@ -295,6 +301,8 @@ proxy's `X-Forwarded-Proto`, but not yet its `X-Forwarded-Host` (gl-813).
 | `FERROFIN_FFMPEG_PATH` | auto-discovered on `$PATH` | Path to `ffmpeg`. Absent ffmpeg only disables transcode. |
 | `FERROFIN_FFPROBE_PATH` | auto-discovered on `$PATH` | Path to `ffprobe` (scan probes). |
 | `FERROFIN_FFMPEG_IMG_EXTRACT_PERF_TRADEOFF` | `false` | Jellyfin's `FFmpeg:imgExtractPerfTradeoff`: trade frame quality for speed when extracting chapter images, video thumbnails and embedded pictures. On, the first attempt decodes keyframes only and takes the first one, instead of picking the most representative of 24 frames; extraction is faster, and the image may be less typical of the scene. The `config.toml` key is `ffmpeg_img_extract_perf_tradeoff`. |
+| `FERROFIN_FFMPEG_ANALYZE_DURATION` | `200M` | Jellyfin's `FFmpeg:analyzeduration`: how long, in microseconds, ffmpeg and ffprobe analyse an input to find its streams when its source names no duration of its own (a Live TV channel's 3 seconds wins). It applies to every probe, scans included, to the media file of every transcode, and to an external subtitle a transcode reads. The value is in ffmpeg's syntax, as Jellyfin takes it: digits, then `K`, `M` or `G` for powers of 1000, or `Ki`, `Mi` or `Gi` for powers of 1024, so `200M` is 200 seconds. A smaller value starts a transcode of a slow or remote source (a `.strm` URL) sooner, because ffmpeg reads the input before the first segment on every job start, a restart after an idle job is ended included; it can also miss a stream that starts late, and a scan keeps what its probe found. `1M` to `600M` (a value outside logs a warning and is clamped; one that does not parse logs a warning and is ignored). Blank is the default (for a blank value Jellyfin drops the flag; Ferrofin does not); `5M` is ffmpeg's own default. The `config.toml` key is `ffmpeg_analyze_duration`. |
+| `FERROFIN_FFMPEG_PROBE_SIZE` | `1G` | Jellyfin's `FFmpeg:probesize`: how many bytes of an input ffmpeg and ffprobe read to find its streams, on the same inputs as `FERROFIN_FFMPEG_ANALYZE_DURATION`, in the same syntax, with the same trade-off. `1M` to `4G` (a value outside logs a warning and is clamped; one that does not parse logs a warning and is ignored). Blank is the default (for a blank value Jellyfin drops the flag; Ferrofin does not); `5M` is ffmpeg's own default. The `config.toml` key is `ffmpeg_probe_size`. |
 | `FERROFIN_MAX_TRANSCODES` | `0` | The most streaming jobs that re-encode the whole server runs at once, `0` to `1024` (a value outside logs a warning and is clamped). `0` means no cap. A job counts when it re-encodes any stream, video or audio, so a copied video with re-encoded audio counts and so does a music transcode; only a job copying every stream, a direct stream or remux, is free. It counts until its ffmpeg exits. Trickplay, chapter images, recordings and library analysis are other work and are not counted. Past the cap, a new job of a signed-in user first ends an idle job of that user on the same device (see `FERROFIN_MAX_TRANSCODES_PER_USER`). If that makes no room the request is refused with `503` and `Retry-After: 10`, before anything is started, and the stream can play once a job ends. Refusals log at `debug`. A job started with an API key counts here, and has no user whose jobs could be ended. Jellyfin has no such cap. The `config.toml` key is `max_transcodes`. |
 | `FERROFIN_MAX_TRANSCODES_PER_USER` | `0` | The most streaming jobs that re-encode one signed-in user runs at once, `0` to `1024`, counted as for `FERROFIN_MAX_TRANSCODES`. `0` means no cap. The user comes from the sign-in, never the request's `userId`, so accounts shared between devices share this cap. An API key has no user and is outside it. Past the cap, the user's idle jobs on the same device are ended first, longest idle first and no more than needed, so "next episode" works while the last episode's job waits to be reaped; if none is idle the request is refused with `503` and `Retry-After: 10`. Idle means no request is reading from the job at that moment. The device is the request's `DeviceId`, which the stream URL from playback info carries from the client's sign-in; a request without one ends nothing. Another device's job is never ended, since a player between two segment requests is idle too: with a cap below the number of devices playing on one account, the next device is refused until a stream ends (a stopped one at once, an abandoned one when it is reaped, about a minute for HLS). Players that share one `DeviceId`, such as two tabs of one browser, count as one device and can still end each other's idle job. Jellyfin has no such cap. The `config.toml` key is `max_transcodes_per_user`. |
 
@@ -307,13 +315,14 @@ proxy's `X-Forwarded-Proto`, but not yet its `X-Forwarded-Host` (gl-813).
 | `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each SQLite connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
 | `FERROFIN_ITEM_VALUES_WRITE_CHUNK` | `500` | How many items' genre, studio, tag and artist links one database transaction rewrites when a metadata edit saves many items at once: a lock set on a folder reaches every item under it, and a series', season's or album's tags and ratings reach its seasons, episodes or tracks. The server has one database writer, so a smaller value holds it for shorter stretches (other writes, such as playback progress, wait behind it) and a larger one finishes a big edit in fewer transactions. `1` writes each item's links in its own transaction, as Jellyfin's per-item saves of such an edit do. `1` to `5000` (a value outside logs a warning and is clamped). The `config.toml` key is `item_values_write_chunk`. |
 | `FERROFIN_SCAN_PROGRESS_EVERY` | built-in | Items between scan-progress log lines, `0` to `100000` (a value outside logs a warning and is clamped); `0` turns them off. |
-| `FERROFIN_PLAYBACK_METRICS_QUEUE` | `1024` | Depth of the playback-metrics write queue, in events. Each PlaybackInfo decision and playstate start/stop is handed to this queue and written by one background task, so a SQLite WAL checkpoint can never stall a playback request. A full queue drops the event with a warning rather than blocking — raise it if `playback-metrics queue full` appears in the log under a load spike. `64` to `65536` (a value outside logs a warning and is clamped); `0` means the default. |
+| `FERROFIN_PLAYBACK_METRICS_QUEUE` | `1024` | Depth of the playback-metrics write queue, in events. Each PlaybackInfo decision and playstate start/stop is handed to this queue and written by one background task, so a SQLite WAL checkpoint can never stall a playback request. A full queue drops the event with a warning rather than blocking — raise it if `playback-metrics queue full` appears in the log under a load spike. `64` to `65536` (a value outside logs a warning and is clamped); `0` means the default. Whatever this is set to, the rows the queue writes (one per decision, with its user and device) expire with the activity log: the "Optimize database" task deletes those older than the server configuration's `ActivityLogRetentionDays` (30 days by default; unset keeps them). |
 | `FERROFIN_SCAN_PROBE_CONCURRENCY` | `8` (capped at cores) | ffprobe processes a library scan keeps in flight. The probe is the bulk of scan time, so this is the scan's main throughput knob: measured ~3.7× at `4` and ~10× at `16` over serial probing on a local SSD. Keep it low on a spinning disk or a network mount, where a wide window turns sequential reads into seek thrash. `1` to `64` (a value outside logs a warning and is clamped); `0` means the default. |
 | `FERROFIN_SCAN_DIRECTORY_CACHE_RECORDS` | `100000` | How many directory-listing records one library scan keeps (a folder counts each entry plus one). A scan lists each folder once and every item in it reads that listing; once the scan holds this many records it drops them all and lists folders again as it reaches them. This bounds the memory a huge library's scan spends on listings. The default is Jellyfin's (`DirectoryService.MaxCachedRecords`). `1000` to `10000000` (a value outside, `0` included, logs a warning and is clamped). The `config.toml` key is `scan_directory_cache_records`. |
 | `FERROFIN_AUTH_CACHE_TTL_SECS` | `30` | Seconds a resolved access token (its device, user and policy, or an API key's name, or the rejection of a token that matched nothing) is served from memory before the database is read again. Every change made through the server applies at once; this only bounds how long a change made outside it, in the database itself, goes unseen. `5` to `300`. The `config.toml` key is `auth_cache_ttl_secs`. |
 | `FERROFIN_ROW_CACHE_TTL_SECS` | `30` | Seconds the per-user access check serves a user's permissions and preferences, the libraries' rows and options, and the views' and the playlists folder's rows, from memory. Queries scoped to the user's libraries, the home screen's views and every lookup of a library's physical folders read the same cached rows and options. Whether a Live TV tuner is configured, which decides whether Live TV is offered, is cached the same way. As for the auth cache, every change made through the server applies at once, and this only bounds changes made outside it (the database, a library's `options.json`). `5` to `300`. The `config.toml` key is `row_cache_ttl_secs`. |
 | `FERROFIN_SCAN_DIRECTORY_CACHE_IDLE_SECS` | `300` | Seconds a library scan's directory listings survive unread before they are dropped. The default is Jellyfin's (`DirectoryService.IdleTimeoutMs`). `30` to `3600` (a value outside, `0` included, logs a warning and is clamped). The `config.toml` key is `scan_directory_cache_idle_secs`. |
-| `FERROFIN_TRICKPLAY_CONCURRENCY` | `auto` | How many videos generate trickplay images at once (each one's selected widths in turn: for each, an ffmpeg frame extraction, then tile packing). A video keeps its place until all of its widths are made, so with **Both** selected a scan makes each video's 320 and 640 sets together. A library scan generates several at once; the **Generate Trickplay Images** task goes one item at a time but shares this cap when it overlaps a scan. `auto` allows as many as the image-encoding limit: **Parallel image encoding limit** on the dashboard (`ParallelImageEncodingLimit`), else one per CPU. An integer sets a lower cap; `0`, a negative number, or a value above the auto value means `auto`. Each generation is an ffmpeg process with its own memory, and with hardware acceleration its own GPU memory (about 1 GiB for a 4K HEVC video on an NVIDIA GPU). Packing its tiles then takes about 60 MiB of server memory at the default tile grid, at 320 or 640, because a wider set packs fewer previews into each tile ([Trickplay](#trickplay)). Jellyfin generates one at a time; `1` does the same. The `config.toml` key `trickplay_concurrency` takes an integer or `"auto"`. |
+| `FERROFIN_BOOK_ARCHIVE_MAX_ENTRIES` | `100000` | The most entries a comic archive (`.cbz`, `.cb7`, `.cbt`) may hold for its pages to set the book's runtime. A book's runtime is its pages × 10000 ticks, which is what jellyfin-web's comic and PDF readers report as the position: a comic counts its archive's entries other than folders, a PDF its pages, as Jellyfin does. The count reads only the archive's directory, never a page; an archive with more entries than this is not counted and its book keeps the runtime it has (one second for a new one). Every entry counts towards the limit, folders included. Jellyfin has no such limit. A book is counted when it is added, when its file changes, when its metadata is refreshed ("Search for missing metadata" or "Replace all metadata"), and on any scan while a `.cbz`, `.cb7`, `.cbt` or PDF still has the one-second runtime (as a book added by an older release does); a counted book whose file has not changed is not opened again, while one whose pages cannot be counted is opened again on each scan but not saved. `1000` to `10000000` (a value outside, `0` included, logs a warning and is clamped). The `config.toml` key is `book_archive_max_entries`. |
+| `FERROFIN_TRICKPLAY_CONCURRENCY` | `auto` | How many videos generate trickplay images at once (each video's selected widths' frames come from one ffmpeg run, or one per width when trickplay uses a VAAPI or QSV GPU, then each width's tiles are packed). A video keeps its place until all of its widths are made, so with **Both** selected a scan makes each video's 320 and 640 sets together. A library scan generates several at once; the **Generate Trickplay Images** task goes one item at a time but shares this cap when it overlaps a scan. `auto` allows as many as the image-encoding limit: **Parallel image encoding limit** on the dashboard (`ParallelImageEncodingLimit`), else one per CPU. An integer sets a lower cap; `0`, a negative number, or a value above the auto value means `auto`. Each generation is an ffmpeg process with its own memory, and with hardware acceleration its own GPU memory (about 1 GiB for a 4K HEVC video on an NVIDIA GPU). Packing its tiles then takes about 60 MiB of server memory at the default tile grid, at 320 or 640, because a wider set packs fewer previews into each tile, and about 50 MiB at 480, whose tiles are a little smaller ([Trickplay](#trickplay)). Jellyfin generates one at a time; `1` does the same. The `config.toml` key `trickplay_concurrency` takes an integer or `"auto"`. |
 
 ## Trickplay
 
@@ -327,7 +336,7 @@ images at once, is `FERROFIN_TRICKPLAY_CONCURRENCY` under [Library & database](#
 
 | Setting | Default | Purpose |
 |---|---|---|
-| Preview Size | 320 | How wide the scrubbing previews are, in pixels: `WidthResolutions` `[320]`, `[640]`, or `[320, 640]` (**Both**, in either order). 320 is fast to fetch but small on a 4K screen. 640 is sharper on 4K, and phones and 1080p screens get a large preview too. Both makes the two, so each client picks by its screen, at two ffmpeg passes per video and the disk of both. Packing a tile takes about 60 MiB of server memory at either width, at the default tile grid. |
+| Preview Size | 320 | How wide the scrubbing previews are, in pixels: `WidthResolutions` `[320]`, `[480]`, `[640]`, or `[320, 640]` (**Both**, in either order). 320 is fast to fetch but small on a 4K screen. 480 is sharper than 320 on a TV. 640 is sharper on 4K, and phones and 1080p screens get a large preview too. Both makes 320 and 640 from one ffmpeg pass per video (one per size when trickplay uses a VAAPI or QSV GPU), so each client picks by its screen, at the disk cost of both; Wholphin and the Jellyfin Android and Android TV apps take 640. A wider size costs each client more tiles to fetch and more of its cache ([Tile size and the client's cache](#tile-size-and-the-clients-cache)). Packing a tile takes about 60 MiB of server memory at 320 or 640 and about 50 MiB at 480, at the default tile grid. |
 | Image Quality | Optimize Disk Usage | How much colour detail the previews keep: `Qscale` and the Ferrofin-only `FullChroma`. **Optimize Disk Usage** is Jellyfin's 4:2:0 at `Qscale` 4, with blocky colour around edges; **Optimize Quality** is 4:4:4 at `Qscale` 2, with full colour detail, and takes as long to generate. A video that trickplay's hardware acceleration (**Enable hardware decoding** and **Enable hardware accelerated MJPEG encoding** on the dashboard's Trickplay page) decodes or encodes on the GPU stays 4:2:0, so it costs the disk without the colour; one the GPU neither decodes nor encodes (a source it cannot decode, with a software MJPEG encoder) gets 4:4:4. `FullChroma` is left out of `GET /System/Configuration` while it is off, so the document is Jellyfin's unless an admin picks Optimize Quality. |
 
 A value the dashboard holds that fits no option (a width typed by hand, a `Qscale` changed alone)
@@ -357,20 +366,39 @@ than 0.1 %.
 
 | Width | Optimize Disk Usage | Optimize Quality |
 |---|---|---|
-| 320 | 2.4 to 3.2 MiB | 3.6 to 4.7 MiB |
-| 640 | 6.0 to 7.7 MiB | 10.2 to 13.0 MiB |
+| 320 | 1.7 to 3.4 MiB | 2.5 to 5.1 MiB |
+| 480 | 2.4 to 6.4 MiB | 4.3 to 9.2 MiB |
+| 640 | 5.0 to 7.8 MiB | 7.6 to 13.4 MiB |
 | Both | 320 and 640 together | 320 and 640 together |
 
-Measured with the server's own writer and the release image's jellyfin-ffmpeg 8.1.3, software
-decoding, on 10-minute excerpts of three films scaled to an hour: a 4K HDR HEVC Blu-ray at 2.40:1,
-a 4K HDR AV1 web download at 16:9 (both tone-mapped) and a 1080p SDR HEVC Blu-ray. Another film
-will land somewhere else, and a busier one higher. With **FFmpeg Threads** (`ProcessThreads`) at
-4, a pass at one width over the three excerpts together (30 minutes of video) took about 4 minutes
-on a running server: at 320, Optimize Disk Usage took 238 and 223 seconds and Optimize Quality
-228; at 640, Optimize Disk Usage took 263; and both widths at Optimize Quality took 443 together
-(640 at Optimize Quality was not timed alone). The first pass after the server started (320,
-Optimize Disk Usage) took 358 seconds. FFmpeg Threads defaults to 1, so a stock server's times
-will differ.
+Measured with the server's own writer and the release image's jellyfin-ffmpeg 8.1.3 (v1.5.2's image,
+before the libjpeg-turbo encoder of this version, whose tile bytes measured within 0.4 % of the
+earlier encoder's), software decoding, on 10-minute excerpts of three films scaled to an hour: a 4K
+HDR HEVC Blu-ray at 2.40:1, a 4K HDR AV1 web download at 16:9 (both tone-mapped) and a 1080p SDR
+HEVC Blu-ray. The 2.40:1 film is the low end of each row and the 1080p one the high end. Another
+film will land somewhere else, and a busier one higher. An earlier measurement on other excerpts of
+the same kinds of film landed inside these ranges at 320 and 640. With **FFmpeg Threads**
+(`ProcessThreads`) at 4, on four CPUs, a pass over the three excerpts together (30 minutes of video)
+took 198 to 208 seconds in each of three runs (480 alone, 320 and 640 together, and all three at
+Optimize Quality), because one decode makes every selected width. FFmpeg Threads defaults to 1, so a
+stock server's times will differ.
+
+### Tile size and the client's cache
+
+Each Preview Size wider than 320 costs a client (width / 320)² times the decoded pixels per minute
+of video: 2.25 times at 480 and 4 times at 640. With the scaled tile grid that cost comes as more
+tiles, not larger ones. At the default **Tile width** and **Tile height** of 10 x 10 (**Dashboard →
+Playback → Trickplay**) and the 10-second interval, a 320 tile holds 100 previews (about 17 minutes
+of video), a 480 tile 36 (6 minutes) and a 640 tile 25 (about 4 minutes), so a straight scrub
+fetches about 2.8 times as many tiles at 480 and 4 times as many at 640. A client that keeps decoded
+tiles in a memory cache of a fixed size then holds under half as much of the video at 480 and a
+quarter at 640, so scrubbing back over what it showed misses that cache about 2.25 or 4 times as
+often. A cache counted in bytes, such as a browser's, keeps a little over half as much at 480 and
+two fifths at 640 (the Optimize Disk Usage means were about 2.5, 4.5 and 6 MiB per hour); at the
+same width, Optimize Quality's files are 1.4 to 1.8 times Optimize Disk Usage's, so such a cache
+keeps about a third less again. Wholphin and the Jellyfin Android and Android TV apps take the 640
+set under Both. A smaller Tile width and Tile height make every tile smaller, at every width, but
+not the cost: each tile then covers less video, so the client fetches more of them.
 
 ## Observability
 
@@ -409,8 +437,8 @@ dimensions decodes nothing, so it needs no limit.
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_IMAGE_DECODE_MAX_MEGAPIXELS` | `200` | The largest image Ferrofin decodes, in megapixels (width × height), clamped to `50`–`1000` (a value outside logs a warning). The file's header gives the size, so a larger image costs no memory. The `config.toml` key is `image_decode_max_megapixels`. |
-| `FERROFIN_IMAGE_DECODE_MAX_MEMORY_MB` | `512` | The memory one decode may take, in MiB, clamped to `256`–`2048` (a value outside logs a warning). An image takes its width × height × its bytes per pixel, which is 3 for an ordinary colour photo, so the default stops those at about 178 megapixels. Each decode has its own allowance, so the most that decoded images can hold together is this times the images being worked on at once: one per CPU at most, and for thumbnails **Parallel image encoding limit** on the dashboard (`ParallelImageEncodingLimit`) when that is lower. The `config.toml` key is `image_decode_max_memory_mb`. |
-| `FERROFIN_IMAGE_RESIZE_BUDGET_MB` | `2048` | The working memory all resizes in flight share, in MiB, clamped to `512`–`8192` (a value outside logs a warning). A resize takes 16 bytes per pixel of the source's width by the output's height, whatever the file's format: a thumbnail 267 pixels tall of an image 6000 pixels wide takes about 24 MiB, and a 2160-pixel-tall view of an image 7680 pixels wide about 253 MiB. The default holds about 13000 by 10000. An image request's `backgroundColor`, `blur` or `foregroundLayer` shares it too, at 4 bytes per output pixel, 3 more when the output is a JPEG, and for a blur 64 per pixel of the output's longest side. The memory an encoder takes to write the file is outside the budget, for every image. Work that alone needs more serves the original file; work that fits but not beside the others waits for them. The `config.toml` key is `image_resize_budget_mb`. |
+| `FERROFIN_IMAGE_DECODE_MAX_MEMORY_MB` | `512` | The memory one decode may take, in MiB, clamped to `256`–`2048` (a value outside logs a warning). An image takes its width × height × its bytes per pixel, which is 3 for an ordinary colour photo, so the default stops those at about 178 megapixels. A JPEG stored in several scans (a progressive one, or one with a scan for each colour component) also takes 2 bytes for each of its samples while it decodes, the picture's coefficients, which its decoder keeps whole: 3 more bytes per pixel with the usual 4:2:0 colour and 6 more with full colour, so the default stops a progressive 4:2:0 photo at about 89 megapixels. A decode also holds the JPEG file itself, outside this count; a file longer than the limit is refused. Each decode has its own allowance, so the most that decoded images can hold together is this times the images being worked on at once: one per CPU at most, and for thumbnails **Parallel image encoding limit** on the dashboard (`ParallelImageEncodingLimit`) when that is lower. The `config.toml` key is `image_decode_max_memory_mb`. |
+| `FERROFIN_IMAGE_RESIZE_BUDGET_MB` | `2048` | The working memory all resizes in flight share, in MiB, clamped to `512`–`8192` (a value outside logs a warning). A resize takes, in the decoded image's own pixels (1 byte for grey, 3 for RGB, 4 for RGBA, twice that for a 16-bit PNG), the source's width by the output's height when it changes both sides (a 16-bit PNG: the output's width by the source's height), and a copy of the whole source when the image has an alpha channel, plus the filter's weights and a row of accumulators, about 2 MiB at most for an ordinarily shaped image but more the further a side shrinks (a strip 20 million pixels long shrunk to 128 takes about 1.4 GB): a thumbnail 267 pixels tall of an RGB image 6000 pixels wide takes about 5 MiB, a 2160-pixel-tall view of an RGB image 7680 by 4320 about 49 MiB, and of an RGBA one about 191 MiB. Its weights apart, a shrink takes at most twice the decoded image, so the default holds the shrink of any ordinarily shaped image the default decode limit lets through, and only decides how many run at once. An image request's `backgroundColor`, `blur` or `foregroundLayer` shares it too, at 4 bytes per output pixel, 3 more when the output is a JPEG, and for a blur 64 per pixel of the output's longest side. The decoded image, the resized one and the memory an encoder takes to write the file are outside the budget. Work that alone needs more serves the original file; work that fits but not beside the others waits for them. The `config.toml` key is `image_resize_budget_mb`. |
 
 Raise a limit for photos or panoramas that come back at full size. Lower them on a host with
 little memory: under a container's memory limit, keep the budget and the decode limit well below
@@ -422,12 +450,14 @@ in-process restart included.
 
 Artwork that lives at a URL, such as a channel logo from an M3U playlist, is downloaded the first
 time a client asks for it. These settings bound what that can cost, and where a download may go.
-One URL is downloaded by one request at a time, and the others wait for the result.
+One URL is downloaded by one request at a time, and the others wait for the result. As in
+Jellyfin, a download never follows a redirect from https to http (logged at `debug`). It follows
+at most 10 redirects, where Jellyfin follows 50.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `FERROFIN_IMAGE_DOWNLOAD_MAX_MB` | `64` | The largest remote image Ferrofin downloads, in MiB, clamped to `16`–`256` (a value outside logs a warning). A response that declares more is refused unread, and a read stops at the limit whatever the response declared. The limit covers everything downloaded from a metadata provider as bytes: channel logos, scan artwork, the **Download** button in the image editor, an LDAP user's picture given as a URL, and OMDb and OpenSubtitles responses. For OMDb and OpenSubtitles this setting is only the size limit: the private-address rule of `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` applies to image downloads alone, and an OpenSubtitles download link follows its own, `FERROFIN_SUBTITLE_PRIVATE_HTTP_ALLOW`. The scan moves on to the provider's next image, saying so at log level `debug`. Each request of a download, each redirect it follows counting as one, also has to finish within `FERROFIN_PROVIDER_TIMEOUT_SECONDS`, so raising the limit may need that raised too. The `config.toml` key is `image_download_max_mb`. |
-| `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` | none | The private hosts and networks image downloads may reach, comma-separated: host names (`nas.lan`), addresses (`192.168.1.20`, `fd00::5`) and networks in CIDR form (`192.168.1.0/24`). Every image download (channel and programme artwork, scan artwork, studio thumbs, the **Download** button in the image editor, an LDAP user's picture given as a URL) refuses loopback, private, link-local (cloud metadata services among them), CGNAT and reserved addresses, on its first request and on every redirect, unless this lists the host or its address, or the host is a configured Live TV tuner's, so tvheadend's `/imagecache/` logos and an HDHomeRun's keep working without it. A tuner's host is allowed by its name, on every port and path, whatever led there and at whatever address the name resolves to: a service on the same machine as a tuner is reachable too, and so is any address a tuner whose name's DNS someone else controls (a remote IPTV playlist, say) points that name at. A host name allows that host at any address; a network allows every address in it, and `0.0.0.0/0, ::/0` every address there is. An entry that is none of these logs a warning and allows nothing. The first refused download logs a warning naming this setting, and later ones log at `debug`. A guide's (XMLTV) host is not a tuner's: list it here when its artwork is on your network; list a host serving LDAP users' pictures here too (LDAP-Auth's `Url` profile image format, which Jellyfin fetches from anywhere). Behind an HTTP proxy (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`), the server checks a host on its own DNS answer before the request, so it must be able to resolve it, and the proxy, which resolves the host again, is trusted to reach the same address. After a redirect, a response that names no image type is refused, where the URL's file extension names it otherwise (a tvheadend `/imagecache/` URL still counts as PNG, as without a redirect). Jellyfin checks none of this. The settings page shows it but does not change it: set it in `config.toml` or the variable. The `config.toml` key is `image_private_http_allow`. |
+| `FERROFIN_IMAGE_DOWNLOAD_MAX_MB` | `64` | The largest remote image Ferrofin downloads, in MiB, clamped to `16`–`256` (a value outside logs a warning). A response that declares more is refused unread, and a read stops at the limit whatever the response declared. The limit covers everything downloaded from a metadata provider: channel logos, scan artwork, the **Download** button in the image editor, an LDAP user's picture given as a URL, a Single Sign-On user's picture from the `picture` claim, and every provider's answer (TMDb, TheTVDB, OMDb, fanart.tv, TheAudioDB, MusicBrainz, ListenBrainz, LRCLIB, OpenSubtitles and the Studio Images list). For those answers this setting is only the size limit: the private-address rule of `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` applies to image downloads alone, and an OpenSubtitles download link follows its own, `FERROFIN_SUBTITLE_PRIVATE_HTTP_ALLOW`. The scan moves on to the provider's next image, saying so at log level `debug`. Each request of a download, each redirect it follows counting as one, also has to finish within `FERROFIN_PROVIDER_TIMEOUT_SECONDS`, so raising the limit may need that raised too. A subtitle read from a URL (the external subtitle of a remote media source), which Jellyfin reads whole, is held to the limit too, counted as it is decoded, so a compressed body cannot pass it, and under neither the private-address rule nor the provider timeout: past the limit, that subtitle request fails with a `500`. As in Jellyfin, whose `HttpClient.Timeout` it follows, the subtitle host has 100 seconds to start its answer, and the body that follows has no time limit. The `config.toml` key is `image_download_max_mb`. |
+| `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` | none | The private hosts and networks image downloads may reach, comma-separated: host names (`nas.lan`), addresses (`192.168.1.20`, `fd00::5`) and networks in CIDR form (`192.168.1.0/24`). Every image download (channel and programme artwork, scan artwork, studio thumbs, the **Download** button in the image editor, an LDAP user's picture given as a URL, a Single Sign-On user's picture from the `picture` claim) refuses loopback, private, link-local (cloud metadata services among them), CGNAT and reserved addresses, on its first request and on every redirect, unless this lists the host or its address, or the host is a configured Live TV tuner's, so tvheadend's `/imagecache/` logos and an HDHomeRun's keep working without it. A tuner's host is allowed by its name, on every port and path, whatever led there and at whatever address the name resolves to: a service on the same machine as a tuner is reachable too, and so is any address a tuner whose name's DNS someone else controls (a remote IPTV playlist, say) points that name at. A host name allows that host at any address; a network allows every address in it, and `0.0.0.0/0, ::/0` every address there is. An entry that is none of these logs a warning and allows nothing. The first refused download logs a warning naming this setting, and later ones log at `debug`. A guide's (XMLTV) host is not a tuner's: list it here when its artwork is on your network; list a host serving LDAP users' pictures here too (LDAP-Auth's `Url` profile image format, which Jellyfin fetches from anywhere), and the host a Single Sign-On provider's `picture` claim names, when the provider's **Sync profile pictures** is on and that host is on your network. Behind an HTTP proxy (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`), the server checks a host on its own DNS answer before the request, so it must be able to resolve it, and the proxy, which resolves the host again, is trusted to reach the same address. After a redirect, a response that names no image type is refused, where the URL's file extension names it otherwise (a tvheadend `/imagecache/` URL still counts as PNG, as without a redirect). Jellyfin checks none of this. The settings page shows it but does not change it: set it in `config.toml` or the variable. The `config.toml` key is `image_private_http_allow`. |
 | `FERROFIN_IMAGE_NEGATIVE_CACHE_TTL_SECS` | `3600` | How long a logo URL that gave no image is left alone before it is tried again, in seconds, clamped to `300`–`86400` (a value outside logs a warning). That is a `404` or `403`, a response that is not an image, an empty one included, one over the limit, or one on a private address image downloads may not reach (`FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW`), which stays refused until the time is up even if a tuner on that host is added meanwhile. A connection failure, a timeout, another status or a provider cooldown is not remembered, so it cannot hide a good image. Until the time is up the client gets a `404`, and Ferrofin keeps the image's row, where Jellyfin removes it. The memory is held per process and a restart clears it. The `config.toml` key is `image_negative_cache_ttl_secs`. |
 
 An image must look like one, whatever the response declares: JPEG, PNG, GIF, WebP, BMP, TIFF, ICO,
@@ -455,13 +485,14 @@ Jellyfin's shared keys. The settings below are optional overrides or additions.
 TMDB's `TmdbApiKey` plugin setting overrides its shared key. OpenSubtitles uses
 Jellyfin's shared application key with the username/password configured in its
 plugin settings; its `ApiKey` field is an optional override. The shared key does
-not replace the account needed for subtitle downloads.
+not replace the account needed for subtitle downloads and for the subtitle
+searches a scan or the scheduled task makes.
 
 ## Extensions
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `FERROFIN_DISABLE_EXTENSIONS` | `false` | Register none of the compiled-in extensions (Intro Skipper, File Transformation, Merge Versions, LDAP-Auth): their plugins, scheduled tasks and event hooks are gone. Meant for measurement, so a benchmark compares Ferrofin with a Jellyfin that has no plugins installed. The **Ferrofin Settings** plugin stays: it is the server's own settings, with no task or hook. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. |
+| `FERROFIN_DISABLE_EXTENSIONS` | `false` | Register none of the compiled-in extensions (Intro Skipper, File Transformation, Merge Versions, LDAP-Auth, Single Sign-On): their plugins, scheduled tasks and event hooks are gone. Meant for measurement, so a benchmark compares Ferrofin with a Jellyfin that has no plugins installed. The **Ferrofin Settings** plugin stays: it is the server's own settings, with no task or hook. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. |
 
 ## WASM plugins (Tier 1b)
 
@@ -471,7 +502,8 @@ and is clamped. Zero is treated as unset; defaults apply.
 
 | Variable | Purpose |
 |---|---|
-| `FERROFIN_WASM_CALL_TIMEOUT_SECS` | Per-guest-call deadline in seconds (default 30, `1` to `600`). A plugin call past the deadline is interrupted; repeated failures sideline the plugin until restart. Exception: time spent inside a host media extraction (`extract-audio`/`extract-frames`) is bounded by the extraction's own 1-minute wall-clock budget instead — the deadline clock does not tick during host calls, so a call using extraction can legitimately outlive this setting by up to that budget. |
+| `FERROFIN_WASM_CALL_TIMEOUT_SECS` | Per-guest-call deadline in seconds (default 30, `1` to `600`). A plugin call past the deadline is interrupted; repeated failures sideline the plugin until restart. The deadline covers the host functions the plugin calls too: `http-fetch`, the media extractions (`extract-audio`, `extract-frames`, `extract-subtitle-track`, including the wait for a decode slot) and the library reads (`query-items`, `next-up`, `media-info`) get only the time left in the call, and one cut at the deadline fails the call like any other overrun. Library writes run to completion. The `config.toml` key is `wasm_call_timeout_secs`. |
+| `FERROFIN_WASM_CALL_GRACE_SECS` | How long, in seconds, a caller waits past a plugin call's deadline before the call counts as stuck (default 10, `2` to `600`). A stuck call, one blocked in a host function that does not end with the deadline, disables the plugin until restart: its caller and every call queued behind it fail, and the stuck thread is abandoned. The wait starts when the call starts running, not when it is queued. Loading a plugin at startup and validating one at install are timed the same way: a stuck plugin is skipped at startup and refused at install. The `config.toml` key is `wasm_call_grace_secs`. |
 | `FERROFIN_WASM_MEMORY_LIMIT_MB` | Per-plugin linear-memory cap in MiB (default 128, `16` to `4096`). A `memory.grow` ceiling, never a reservation — small plugins use a few MiB. Also caps `http-fetch` response bodies. |
 | `FERROFIN_WASM_EVENT_QUEUE_CAPACITY` | Per-plugin event queue depth (default 256, `16` to `65536`). A full queue drops events for that plugin only. Requests to a plugin's own URL space (`/Plugins/{id}/web/…`) may hold at most half of it, queued or running; past that, or when the queue is full, they get `503` at once instead of waiting. |
 | `FERROFIN_WASM_STATE_LIMIT_MB` | Per-plugin key/value state cap in MiB (default 8, `1` to `256`). Settings and cursors fit easily; raise for stats-heavy plugins (e.g. playback reporting). Each plugin's state is also kept parsed in memory while the server runs (roughly twice the logical bytes when values dominate, since they are hex-encoded, plus per-entry overhead), so raising the cap raises that too. |
@@ -489,13 +521,10 @@ Not runtime config, listed for completeness:
 
 - `FERROFIN_REFRESH_PLUGIN_ASSETS=1` — re-fetch vendored extension settings pages during
   `cargo build -p ferrofin-extensions`.
-- `FERROFIN_SCAN_BENCH=1` — run the opt-in library-scan measurement harness
-  (`apps/ferrofin-server/tests/scan_bench.rs`); reports items/second for a generated
-  fixture library. `FERROFIN_SCAN_BENCH_{MOVIES,SERIES,EPISODES}` size it,
-  `FERROFIN_SCAN_BENCH_PROBE=1` turns on the real ffprobe, and
+- `FERROFIN_SCAN_BENCH_{MOVIES,SERIES,EPISODES}` — size the opt-in library-scan
+  measurement harness (`apps/ferrofin-server/tests/scan_bench.rs`, `#[ignore]`d: run it
+  with `-- --include-ignored`), which reports items/second for a generated fixture
+  library. `FERROFIN_SCAN_BENCH_PROBE=1` turns on the real ffprobe, and
   `FERROFIN_SCAN_BENCH_{MEDIA,POSTER}` point it at real sample files.
-- `FERROFIN_FFMPEG_TESTS=1` — run the env-gated real-ffmpeg integration tests.
-- `FERROFIN_LDAP_TESTS=1` — run the LDAP-Auth directory test against OpenLDAP in
-  containers (`crates/ferrofin-extensions/tests/ldap_directory.rs`; needs docker).
 - `FERROFIN_WASM_GUEST_TESTS=1` — build `examples/wasm-hello` from source (needs the
   wasm32-wasip2 target) and run the end-to-end WASM plugin tests.

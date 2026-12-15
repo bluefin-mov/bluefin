@@ -111,6 +111,8 @@ impl Music {
                     format!(r#"{{"artists":[{{"id":"{ARTIST}","name":"Miles Davis"}}]}}"#)
                 } else if line.contains("/album-mb.php") {
                     r#"{"album":[{"strDescription":"Album text.","strGenre":"Jazz"}]}"#.to_owned()
+                } else if line.contains("/artist.php") {
+                    r#"{"artists":[{"idArtist":"113159","strBiography":"Found by its TheAudioDB id.","strWebsite":"www.milesdavis.com"}]}"#.to_owned()
                 } else {
                     r#"{"artists":[{"strBiography":"Artist bio.","strGenre":"Jazz"}]}"#.to_owned()
                 };
@@ -869,6 +871,52 @@ async fn a_music_artist_without_type_options_asks_theaudiodb_despite_the_server_
     );
 }
 
+/// `AudioDbArtistProvider.GetArtist` (v12.4): an artist with no MusicBrainz
+/// id is looked up by its `AudioDbArtist` id (`artist.php`), here read from
+/// its `artist.nfo` in a library that asks only TheAudioDB about artists, and
+/// takes the answer's biography and home page (`strWebsite`).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_artist_known_only_by_its_audiodb_id_is_looked_up_by_it() {
+    use ferrofin_providers::library_options::fetcher_names::AUDIODB;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let fetching = |kind: &str, fetchers: &[&str]| TypeOptions {
+        type_: Some(kind.to_owned()),
+        metadata_fetchers: fetchers.iter().map(|f| (*f).to_owned()).collect(),
+        ..TypeOptions::default()
+    };
+    let fx = Fixture::new(
+        tmp.path(),
+        LibraryOptions {
+            type_options: vec![
+                fetching("MusicAlbum", &[]),
+                fetching("MusicArtist", &[AUDIODB]),
+            ],
+            ..LibraryOptions::default()
+        },
+    )
+    .await;
+    std::fs::write(
+        fx.artist_dir.join("artist.nfo"),
+        "<artist><title>Miles Davis</title><audiodbartistid>111239</audiodbartistid></artist>",
+    )
+    .expect("nfo");
+    fx.scan().await;
+    let asked = fx.music.take();
+    assert!(
+        asked.iter().any(|l| l.contains("/artist.php?i=111239")),
+        "{asked:?}"
+    );
+    assert!(musicbrainz(&asked).is_empty(), "{asked:?}");
+    let artist = fx.row(fx.artist_id()).await;
+    assert_eq!(
+        artist.overview.as_deref(),
+        Some("Found by its TheAudioDB id.")
+    );
+    let data: serde_json::Value =
+        serde_json::from_str(artist.data.as_deref().unwrap_or("{}")).expect("data");
+    assert_eq!(data["HomePageUrl"], "www.milesdavis.com");
+}
+
 /// "Identify → Apply" on an album is the scan of its folder with the chosen
 /// result: its music providers re-fetch by the chosen release and release
 /// group — never by the matched ones, never by a search — and the chosen
@@ -1072,9 +1120,9 @@ async fn a_series_last_media_date_follows_its_episodes_and_sorts_folders() {
 }
 
 /// The library-wide closing passes run on every library validation, each
-/// by its own persisted selection: a `Year` row deleted behind the scan's
-/// back is put back by the next rescan, though that rescan changes nothing
-/// else.
+/// by its own persisted selection: a genre no item names, added behind the
+/// scan's back, is swept by the next rescan, though that rescan changes
+/// nothing else.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_rescan_still_runs_the_closing_passes() {
     let tmp = tempfile::tempdir().expect("tmp");
@@ -1105,38 +1153,35 @@ async fn a_quiet_rescan_still_runs_the_closing_passes() {
         db.clone(),
         Arc::new(ItemTypeLookup::new()),
     ));
-    let years = ferrofin_core::YearStore::new(
-        persistence.clone(),
-        ferrofin_core::item_type_lookup::IdDerivation::Jellyfin {
-            program_data_path: None,
-        },
-        tmp.path().join("metadata/Year"),
-    );
     let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
         .with_items(items)
-        .with_years(years)
         .with_progress_every(0);
     let count = || async {
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE '%Entities.Year'"#,
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("years")
+        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Name" = 'Orphan'"#)
+            .fetch_one(db.pool())
+            .await
+            .expect("orphans")
     };
     scanner.scan_all().await.expect("scan");
+    sqlx::query(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
+            "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "CleanName")
+           VALUES ('0D1C0D1C-0000-4000-8000-000000000001',
+                   'MediaBrowser.Controller.Entities.Genre', 1, 0, 0, 0, 0, 0, 0,
+                   'Orphan', 'orphan')"#,
+    )
+    .execute(db.writer())
+    .await
+    .expect("seed dead genre");
     assert_eq!(count().await, 1);
-    sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Entities.Year'"#)
-        .execute(db.writer())
-        .await
-        .expect("delete");
     let quiet = scanner.scan_all().await.expect("rescan");
     assert_eq!(
         quiet.created + quiet.updated + quiet.removed,
         0,
         "{quiet:?}"
     );
-    assert_eq!(count().await, 1, "the missing year is put back");
+    assert_eq!(count().await, 0, "the dead genre is swept");
 }
 
 /// A library scan cancelled once its walk is done — at the 96 % mark,
@@ -1233,6 +1278,80 @@ async fn an_album_refresh_survives_a_scan_cancelled_before_its_music_pass() {
     );
     fx.scan().await;
     assert!(fx.music.take().is_empty(), "then quiet");
+}
+
+/// gl-608: an album the walk saved for a reason of its own (here a new
+/// `folder.jpg`, upstream's `ImageUpdate`) owes its children-derived tags
+/// (`isFullRefresh || updateType > None`, `MetadataService.cs:404-483`,
+/// `AlbumMetadataService.cs:72-104`), which upstream derives in that same
+/// `RefreshMetadata`. A scan stopped between the walk and the music pass
+/// leaves the debt recorded, so the next scan derives them, though it sees
+/// the album unchanged; and the scan after it derives nothing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_album_saved_by_a_cancelled_walk_still_takes_its_tracks_tags() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let fx = Fixture::build(tmp.path(), LibraryOptions::default(), Vec::new(), false).await;
+    fx.scan().await;
+    assert_eq!(fx.row(fx.album_id()).await.genres, None, "untagged tracks");
+    for track in ["01 - So What.mp3", "02 - Blue in Green.mp3"] {
+        let path = fx.album_dir.join(track);
+        let id = derive_item_id(BaseItemKind::Audio, &path.to_string_lossy()).expect("id");
+        let row = fx.row(id).await;
+        fx.persistence
+            .save_items(&[BaseItemEntity {
+                genres: Some("Jazz".to_owned()),
+                ..row
+            }])
+            .await
+            .expect("retag");
+    }
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 0]))
+        .save(fx.album_dir.join("folder.jpg"))
+        .expect("folder.jpg");
+
+    let stopped = scan_cancelled_after_the_walk(&fx.scanner).await;
+    assert!(stopped.stopped, "{stopped:?}");
+    let images = fx
+        .items
+        .get_image_infos(fx.album_id())
+        .await
+        .expect("images");
+    assert!(
+        images.iter().any(|i| i.path.ends_with("folder.jpg")),
+        "the walk saved the album's new image: {images:?}"
+    );
+    assert_eq!(
+        fx.row(fx.album_id()).await.genres,
+        None,
+        "no music pass ran"
+    );
+    let pending = || async {
+        fx.persistence
+            .pending_child_metadata_ids()
+            .await
+            .expect("pending")
+    };
+    assert_eq!(pending().await, [fx.album_id()], "the debt is recorded");
+
+    fx.scan().await;
+    let album = fx.row(fx.album_id()).await;
+    assert_eq!(
+        album.genres.as_deref(),
+        Some("Jazz"),
+        "the next scan derives what the walk's save owed"
+    );
+    assert_eq!(pending().await, Vec::<Uuid>::new(), "and clears the record");
+    fx.scan().await;
+    assert_eq!(
+        fx.row(fx.album_id()).await.date_last_saved,
+        album.date_last_saved,
+        "then the album is left alone"
+    );
+    assert_eq!(
+        pending().await,
+        Vec::<Uuid>::new(),
+        "an unchanged scan records nothing"
+    );
 }
 
 /// A retagged track changes nothing the album's providers own: with no
@@ -2226,11 +2345,11 @@ async fn a_plugin_is_never_asked_by_an_unchanged_rescan() {
 /// MusicBrainz, TheAudioDB and a plugin ranked first only fill what the NFO
 /// left: the NFO's overview and genres stand over all three; the plugin's
 /// tagline and MusicBrainz's year fill the gaps. "Replace all metadata"
-/// reads neither: an existing NFO enables the Nfo saver at `MetadataEdit`
-/// (`ProviderManager.IsSaverEnabledForItem`, `:880-889`), and upstream skips
-/// the local readers of an item it is saving metadata for under "Replace all
-/// metadata" (`isSavingMetadata && ReplaceAllMetadata`, `MetadataService.cs:
-/// 803`), so the providers' values replace the NFO's.
+/// reads neither in a library that names the Nfo saver
+/// (`ProviderManager.IsSaverEnabledForItem`): upstream skips the local
+/// readers of an item it is saving metadata for under "Replace all metadata"
+/// (`isSavingMetadata && ReplaceAllMetadata`, `MetadataService.cs:803`), so
+/// the providers' values replace the NFO's.
 #[rstest::rstest]
 #[case::first_scan(false)]
 #[case::replace_all(true)]
@@ -2240,7 +2359,11 @@ async fn the_music_nfo_stands_over_every_remote_provider_except_under_replace_al
 ) {
     let plugin = PluginDb::new();
     let tmp = tempfile::tempdir().expect("tmp");
-    let fx = Fixture::with_plugins(tmp.path(), plugin_ranked(true), plugin.source()).await;
+    let options = LibraryOptions {
+        metadata_savers: Some(vec!["Nfo".into()]),
+        ..plugin_ranked(true)
+    };
+    let fx = Fixture::with_plugins(tmp.path(), options, plugin.source()).await;
     std::fs::write(
         fx.album_dir.join("album.nfo"),
         "<album><title>Kind of Blue</title><plot>NFO album text.</plot>\
@@ -2358,6 +2481,54 @@ async fn an_album_under_an_identified_artist_reads_no_nfo() {
     );
 }
 
+/// gl-1744: the chosen result the copied options carry also runs its
+/// provider first for the albums below the identified artist ("When
+/// identifying, run the provider the user picked first",
+/// `MetadataService.cs:876-882`, on `options.SearchResult`), not only for the
+/// artist: with the plugin ranked last, an Identify through it makes its
+/// overview and genres win the album's fields over TheAudioDB's and
+/// MusicBrainz's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_album_under_an_identified_artist_runs_the_chosen_provider_first() {
+    let plugin = PluginDb::new();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let fx = Fixture::with_plugins(tmp.path(), plugin_ranked(false), plugin.source()).await;
+    fx.scan().await;
+    let album = fx.row(fx.album_id()).await;
+    assert_eq!(
+        album.genres.as_deref(),
+        Some("jazz|modal jazz"),
+        "ranked last"
+    );
+
+    let options = MetadataRefreshOptions {
+        search_result: Some(RemoteSearchResult {
+            name: Some("Miles Davis".to_owned()),
+            search_provider_name: Some(PLUGIN.to_owned()),
+            ..RemoteSearchResult::default()
+        }),
+        ..replace_all()
+    };
+    let none = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::None,
+        image_refresh_mode: MetadataRefreshMode::None,
+        ..MetadataRefreshOptions::default()
+    };
+    let cancel = ScanCancel::new();
+    fx.scanner
+        .scan_target(
+            &ScanTarget::Paths(vec![fx.artist_dir.to_string_lossy().into_owned()]),
+            ScanRun::new(&options, &none, &cancel).with_passes(ScanPasses::Touched),
+        )
+        .await
+        .expect("identify");
+    let artist = fx.row(fx.artist_id()).await;
+    assert_eq!(artist.genres.as_deref(), Some("Hard bop"), "the artist's");
+    let album = fx.row(fx.album_id()).await;
+    assert_eq!(album.overview.as_deref(), Some("PluginDb album text."));
+    assert_eq!(album.genres.as_deref(), Some("Cool jazz"));
+}
+
 /// A refresh of an album served inside a scan after the walk decided the
 /// album's refresh leaves the album to that refresh only when it went as
 /// far as the scan's own: a Default refresh served inside a "Search for
@@ -2430,6 +2601,16 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
         )
         .await
         .expect("edit");
+    // The editor saves the lists with their links; a scan save rewrites the
+    // links from the lists (gl-1636).
+    sqlx::query(
+        r#"UPDATE "BaseItems" SET "AlbumArtists" = 'Gil Evans|Bill Evans|Tadd Dameron',
+               "Studios" = 'Blue Note|Prestige|Riverside' WHERE "Id" = ?1"#,
+    )
+    .bind(ferrofin_db::store::guid_to_db(track))
+    .execute(fx.db.writer())
+    .await
+    .expect("edit the lists");
     // Corrupt the album walked first, and the first of each selection.
     let corrupt = |id: String| {
         let db = fx.db.clone();

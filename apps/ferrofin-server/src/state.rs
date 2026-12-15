@@ -12,12 +12,13 @@
 //! and then replaces the media-encoding seams (`hls` / `attachments`) — installed
 //! as disabled stubs by [`AppState::new`] — with the real ffmpeg-backed transcode
 //! pair via [`with_media_encoding`](AppState::with_media_encoding) (built by
-//! [`build_media_encoding`](crate::media_encoding::build_media_encoding)).
+//! [`build_media_encoding`]).
 
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use ferrofin_api::AppState;
+use ferrofin_api::openapi::JELLYFIN_API_VERSION;
 use ferrofin_core::application_host::HostNetworkInfo;
 use ferrofin_core::system_manager::{LifecycleController, SystemHostFacts};
 use ferrofin_core::{
@@ -52,14 +53,16 @@ use crate::config::Config;
 use crate::media_encoding::build_media_encoding_runtime;
 
 /// Starts the task that reads the network interfaces again after the
-/// operating system reports a network change ([`ferrofin_networking::network_change`]).
-/// Where the listener cannot be opened the server goes on without it, as
+/// operating system reports a network change ([`ferrofin_networking::network_change`]),
+/// from `source`, the listener `build_app_state` opened as it built the
+/// manager. Where it could not be opened the server goes on without it, as
 /// with the setting off, and says so.
 fn start_network_change_monitor(
+    source: std::io::Result<ferrofin_networking::network_change::OsNetworkChanges>,
     network: &Arc<std::sync::RwLock<ferrofin_networking::NetworkManager>>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use ferrofin_networking::network_change;
-    match network_change::os_source() {
+    match source {
         Ok(source) => Some(tokio::spawn(tracing::Instrument::instrument(
             network_change::monitor(
                 source,
@@ -86,20 +89,30 @@ fn start_network_change_monitor(
 
 /// Reads the saved network configuration, or the default when there is none.
 ///
-/// The same `{config}/users/named/network.json` that
+/// The same `{config}/network.json` that
 /// `GET/POST /System/Configuration/network` reads and writes — so what the
-/// dashboard's policy settings feed the shared network manager. `AutoDiscovery`
-/// is sampled for each server lifetime; listener/base URL bootstrap settings are
-/// configured separately. Missing or unreadable files use defaults; malformed JSON
+/// dashboard's policy settings feed the shared network manager. `AutoDiscovery`,
+/// `BaseUrl` (`base_url::resolve`) and the ports (`listen::ports`) are sampled
+/// for each server lifetime. Before the configuration manager has seeded that
+/// file on an adopted install's first boot, Jellyfin's `{config}/network.xml`
+/// is read instead, so the listeners bound before it bind what it will hold.
+/// Missing or unreadable files use defaults; malformed JSON
 /// also logs a warning that the remote-IP filter will not be enforced.
 pub(crate) async fn load_network_configuration(
     paths: &impl ferrofin_traits::system::ServerApplicationPaths,
 ) -> ferrofin_networking::NetworkConfiguration {
-    let path = std::path::Path::new(&paths.user_configuration_directory_path())
-        .join("named")
-        .join("network.json");
-    let Ok(bytes) = tokio::fs::read(&path).await else {
-        return ferrofin_networking::NetworkConfiguration::default();
+    let config_dir = std::path::PathBuf::from(paths.configuration_directory_path());
+    // The listeners bind before the boot moves an earlier release's file, and
+    // the export never moves it.
+    let path = ferrofin_core::named_configuration_files::readable(&config_dir, "network.json");
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        // As the seeding, which imports `network.xml` only while there is no
+        // `network.json`.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return adopted_network_configuration(Some(&config_dir.join("network.xml"))).await;
+        }
+        Err(_) => return ferrofin_networking::NetworkConfiguration::default(),
     };
     match serde_json::from_slice(&bytes) {
         Ok(config) => config,
@@ -115,6 +128,74 @@ pub(crate) async fn load_network_configuration(
     }
 }
 
+/// Jellyfin's `network.xml` at `path`, imported as the configuration
+/// manager's seeding will import it, or the defaults when there is none or it
+/// does not import.
+async fn adopted_network_configuration(
+    path: Option<&std::path::Path>,
+) -> ferrofin_networking::NetworkConfiguration {
+    let default = ferrofin_networking::NetworkConfiguration::default();
+    let Some(path) = path else {
+        return default;
+    };
+    let Ok(xml) = tokio::fs::read_to_string(path).await else {
+        return default;
+    };
+    // Unlogged: the seeding imports the same file moments later and says
+    // what it skipped or could not read.
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        ferrofin_core::config_import::import_over(
+            &default,
+            &xml,
+            "NetworkConfiguration",
+            ferrofin_core::config_import::NETWORK_XML_DENY,
+        )
+    })
+    .unwrap_or(default)
+}
+
+/// Marks a restart pending in `lifecycle` when a saved network configuration
+/// resolves (`resolve`) to another value than `running`, the one this
+/// lifetime serves with, and logs that the server needs a restart to
+/// `change`. Every value the server samples from the network configuration
+/// once per lifetime (the base URL, the ports) uses it. `on_save` is told,
+/// for every network save, whether it resolves to another value.
+pub(crate) fn network_restart_listener<T>(
+    running: T,
+    resolve: impl Fn(&ferrofin_networking::NetworkConfiguration) -> T + Send + Sync + 'static,
+    change: &'static str,
+    lifecycle: Arc<dyn LifecycleController>,
+    on_save: impl Fn(bool) + Send + Sync + 'static,
+) -> Arc<ferrofin_traits::configuration::ConfigurationListener>
+where
+    T: PartialEq + Send + Sync + 'static,
+{
+    Arc::new(move |update| {
+        let ferrofin_traits::configuration::ConfigurationUpdate::Named { key, json } = update
+        else {
+            return;
+        };
+        if key != "network" {
+            return;
+        }
+        // A document that does not parse boots as the defaults
+        // (`load_network_configuration`), so it is compared as them.
+        let saved = serde_json::from_str(json).unwrap_or_default();
+        let changed = resolve(&saved) != running;
+        on_save(changed);
+        if !changed {
+            return;
+        }
+        // A restart already pending, for this or any other reason, is not
+        // announced again.
+        let flagged = !lifecycle.has_pending_restart();
+        lifecycle.mark_restart_required();
+        if flagged {
+            tracing::info!("the server needs a restart to {change}");
+        }
+    })
+}
+
 /// The plugin-analysis decode budget: a quarter of the visible cores.
 fn num_cpus_for_analysis() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get() / 4)
@@ -128,16 +209,10 @@ fn num_cpus_for_analysis() -> usize {
 /// The package name reported in system info (`IStartupOptions.PackageName`).
 const PACKAGE_NAME: &str = "ferrofin-server";
 
-/// The **Jellyfin server version Ferrofin reports** in `SystemInfo`/`PublicSystemInfo`
-/// (`Version`): the newest Jellyfin release Ferrofin adopts (12.4.0, whose database
-/// carries 12.2's migration-id set and adopts as generation `12.2.0`; handlers are
-/// ported from `UPSTREAM_TAG`) — NOT Ferrofin's own crate version (`CARGO_PKG_VERSION`, used only for
-/// build/log lines). Clients gate on it: jellyfin-web's SDK refuses any server below
-/// `MINIMUM_VERSION = 10.10.0` with an "Update Required" screen, and jellyfin-sdk-kotlin
-/// (Android TV and friends) flags anything below `Jellyfin.minimumVersion = 12.0.0`
-/// as unsupported. The route gate stays pinned to the 10.11.8 contract, which covers
-/// every 12.x operation except `GET /Items/{itemId}/Collections` (added in 12.1).
-const JELLYFIN_API_VERSION: &str = "12.4.0";
+/// The OpenSubtitles plugin's settings before an admin saves them; the export
+/// reads them too.
+pub(crate) const OPENSUBTITLES_DEFAULT_CONFIG: &[u8] =
+    br#"{"ApiKey":"","Username":"","Password":""}"#;
 
 /// The assembled application state plus the handles the composition root still
 /// needs after wiring (the concrete host, to flip its startup flag and drive
@@ -172,21 +247,31 @@ pub struct WiredApp {
     /// HTTPS for this lifetime, when the server listens with it
     /// (`ListenWithHttps`): the certificate the HTTPS listeners serve.
     pub https: Option<crate::tls::HttpsServing>,
+    /// The base URL this lifetime mounts, redirects to and advertises
+    /// (`base_url::resolve`); empty for none.
+    pub base_url: String,
+    /// The concrete configuration manager behind `state.config`, for the
+    /// listeners the composition root registers once the boot checks have run.
+    pub configuration: Arc<FerrofinServerConfigurationManager>,
 }
 
 /// The concrete [`LifecycleController`] for the running server.
 ///
 /// Port of the slice of `IHostApplicationLifetime` the system manager drives:
-/// `stop(restart)` records whether a restart was requested and signals the axum
-/// graceful-shutdown handle; the `has_pending_restart` / `is_shutting_down`
-/// flags mirror `IServerApplicationHost.HasPendingRestart` / the host's
-/// shutdown state. Only a test `Fake` existed before this unit.
+/// `stop(restart)` records whether a restart was requested (`ShouldRestart`)
+/// and signals the axum graceful-shutdown handle; the `has_pending_restart` /
+/// `is_shutting_down` flags mirror `IServerApplicationHost.HasPendingRestart` /
+/// `ApplicationStopping.IsCancellationRequested`. Only a test `Fake` existed
+/// before this unit.
 pub struct FerrofinLifecycleController {
     /// Fires the axum `with_graceful_shutdown` future; taken on the first stop.
     shutdown: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    /// Set once a stop has been requested (the server is winding down).
+    /// Set once a stop or a signal began the drain (the server is winding down).
     shutting_down: std::sync::atomic::AtomicBool,
-    /// Set when the requested stop should be followed by a restart.
+    /// Set when a change takes a restart to apply (`NotifyPendingRestart`): a
+    /// plugin install or uninstall, a settings or networking save that needs
+    /// one, a scheduled backup restore. A stop leaves it alone, as
+    /// `ShutdownInternal` does.
     restart_pending: std::sync::atomic::AtomicBool,
     /// Set only by `stop(true)`: the drain in progress is an API restart, as
     /// opposed to a shutdown or a signal (which exit the process even when a
@@ -213,13 +298,20 @@ impl FerrofinLifecycleController {
         self.restart_requested
             .load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Marks the drain begun, whatever started it: `ApplicationStopping` is
+    /// cancelled by a SIGTERM or SIGINT as by `StopApplication` (a stop has
+    /// already set it).
+    pub fn mark_shutting_down(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[async_trait::async_trait]
 impl LifecycleController for FerrofinLifecycleController {
     async fn stop(&self, restart: bool) -> Result<(), ferrofin_traits::error::ServiceError> {
         use std::sync::atomic::Ordering;
-        self.restart_pending.store(restart, Ordering::SeqCst);
         self.restart_requested.store(restart, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
         // Fire the graceful-shutdown trigger once; a second stop is a no-op.
@@ -399,6 +491,46 @@ pub async fn build_app_state(
         paths.root_folder_path(),
         paths.data_path(),
     );
+    // Whether every start-time conversion below succeeded: one that fails
+    // warns, runs again at the next start, and clears this, so the start is
+    // not recorded for the export at the end (gl-1952).
+    let mut converted = true;
+    // One-shot, on a database's first boot: Jellyfin's timers and series
+    // timers (`data/livetv/*.json`), which nothing else reads. Before the path
+    // rebase below, which moves a completed recording's file onto this
+    // server's directories as it moves the library's; before the DVR's start
+    // arms the stored timers; and before the Live TV configuration import
+    // further down marks the database as booted.
+    match ferrofin_livetv::import_jellyfin_timers(
+        db,
+        &server_id,
+        std::path::Path::new(&paths.data_path()),
+    )
+    .await
+    {
+        Ok(ferrofin_livetv::ImportedTimers {
+            timers: 0,
+            series_timers: 0,
+            ..
+        }) => {}
+        Ok(ferrofin_livetv::ImportedTimers {
+            timers,
+            recordings,
+            series_timers,
+        }) => tracing::info!(
+            timers,
+            recordings,
+            series_timers,
+            "imported jellyfin's live tv timers"
+        ),
+        Err(err) => {
+            converted = false;
+            tracing::warn!(
+                %err,
+                "live tv timer import failed; it runs again at the next start"
+            );
+        }
+    }
     // A database whose program-data directory moved (an adopted Debian
     // `/var/lib/jellyfin`, or a relocated data_dir) keeps its ids but stores
     // stale absolute paths for the library root and artwork. Before `ensure()`,
@@ -441,12 +573,17 @@ pub async fn build_app_state(
     // scope (`AddUserToQuery`'s playlists and box-set gate) reaches it through
     // this late slot, filled once the evaluator exists.
     let scope_visibility = ferrofin_core::VisibilitySlot::default();
+    // The user-view manager is built over the repository too, so the scope's
+    // `GetUserViews` call (`AddUserToQuery` writes the user's views) reaches it
+    // through this late slot.
+    let scope_user_views = ferrofin_core::UserViewsSlot::default();
     let item_repository_impl = Arc::new(
         FerrofinItemRepository::new(db.clone(), Arc::clone(&item_type_lookup))
             .with_root_ids(root_folder_ids)
             .with_virtual_paths(virtual_paths.clone())
             .with_active_recordings(Arc::clone(&active_recordings))
-            .with_visibility(Arc::clone(&scope_visibility)),
+            .with_visibility(Arc::clone(&scope_visibility))
+            .with_user_views(Arc::clone(&scope_user_views)),
     );
     let item_repository: Arc<dyn ferrofin_traits::persistence::ItemRepository> =
         Arc::clone(&item_repository_impl) as _;
@@ -454,10 +591,23 @@ pub async fn build_app_state(
         FerrofinItemCountService::new(db.clone())
             .with_root_ids(root_folder_ids)
             .with_visibility(Arc::clone(&scope_visibility))
+            .with_user_views(Arc::clone(&scope_user_views))
             .with_virtual_paths(virtual_paths.clone()),
     );
+    // Genre, music genre, studio and new artist rows take the ids Jellyfin
+    // derives from their metadata paths (gl-1597, gl-1624); a pre-parity
+    // database keeps its own.
+    let by_name_identity = ferrofin_core::item_type_lookup::ByNameIdentity::new(
+        &id_derivation,
+        paths.genre_path(),
+        paths.music_genre_path(),
+        paths.studio_path(),
+        paths.artists_path(),
+    );
     let item_persistence_impl = Arc::new(
-        FerrofinItemPersistenceService::new(db.clone()).with_virtual_paths(virtual_paths.clone()),
+        FerrofinItemPersistenceService::new(db.clone())
+            .with_virtual_paths(virtual_paths.clone())
+            .with_by_name_identity(by_name_identity.clone()),
     );
     let item_persistence_service: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
         Arc::clone(&item_persistence_impl) as _;
@@ -474,6 +624,7 @@ pub async fn build_app_state(
             );
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "clean-value repair failed; punctuated by-name lookups may miss until the next boot retries it");
         }
     }
@@ -485,7 +636,39 @@ pub async fn build_app_state(
             tracing::info!(repaired, "recomputed sort names from forced sort names");
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "forced sort-name repair failed; items with a sort-title override may sort by the 10.11.8 key until the next boot retries it");
+        }
+    }
+    // One-shot: sort keys earlier builds stored for non-Latin names were not
+    // romanised; move them to upstream's (`ModifySortChunks` → `Transliterated`).
+    match item_persistence_impl
+        .repair_transliterated_sort_names()
+        .await
+    {
+        Ok(0) => {}
+        Ok(repaired) => {
+            tracing::info!(repaired, "romanised the sort names of non-Latin titles");
+        }
+        Err(err) => {
+            converted = false;
+            tracing::warn!(%err, "sort-name transliteration repair failed; non-Latin titles may sort as written until the next boot retries it");
+        }
+    }
+    // One-shot: earlier builds folded every combining mark out of a name's
+    // `CleanName`/`CleanValue`/`SortName`, and kept the letters outside the
+    // BMP in its clean values; move those keys to upstream's (gl-1908).
+    match item_persistence_impl.repair_diacritic_folds().await {
+        Ok(0) => {}
+        Ok(repaired) => {
+            tracing::info!(
+                repaired,
+                "re-derived name keys with Jellyfin's diacritic table"
+            );
+        }
+        Err(err) => {
+            converted = false;
+            tracing::warn!(%err, "diacritic-fold repair failed; names with combining marks or characters outside the BMP may miss by-name lookups until the next boot retries it");
         }
     }
     // One-shot: box sets and playlists an older build created had no dates,
@@ -500,11 +683,13 @@ pub async fn build_app_state(
             );
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "box set and playlist repair failed; a renamed playlist may not be found by its new name until the next boot retries it");
         }
     }
     // One-shot: the Playlists folder and the Collections library an older
-    // build created were left without some of their dates.
+    // build created were left without some of their dates, and an older
+    // build filled the `DateModified` a refreshed folder has none of.
     match item_persistence_impl
         .repair_container_dates(&format!("{}/collections", paths.data_path()))
         .await
@@ -513,10 +698,11 @@ pub async fn build_app_state(
         Ok(repaired) => {
             tracing::info!(
                 repaired,
-                "backfilled dates of the playlists folder and the collections library"
+                "repaired dates of the playlists folder and the collections library"
             );
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "container date repair failed; the playlists folder or the collections library stays undated until the next boot retries it");
         }
     }
@@ -538,12 +724,14 @@ pub async fn build_app_state(
             );
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "user view consolidation failed; localized views stay duplicated until the next boot");
         }
     }
     let people_repository_impl = Arc::new(
         FerrofinPeopleRepository::new(db.clone())
-            .with_identity(id_derivation.clone(), paths.people_path()),
+            .with_identity(id_derivation.clone(), paths.people_path())
+            .with_virtual_paths(virtual_paths.clone()),
     );
     // One-shot: collapse pre-unification per-(name, type) person items onto
     // the deterministic per-name id (repointing favorites/images), so a
@@ -554,20 +742,23 @@ pub async fn build_app_state(
             tracing::info!(collapsed, "unified person identities onto per-name ids");
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "person identity unification failed; person favorites may not round-trip");
         }
     }
-    // One-shot: rewrite `Person` rows missing their metadata `Path` /
-    // `PresentationUniqueKey`, or carrying the generic lower-cased sort key
-    // instead of the verbatim name Jellyfin sorts people by. C# recomputes all
-    // three on every save; Ferrofin's person inserts are `INSERT OR IGNORE`, so
-    // without this a row written by an older build stays wrong forever.
+    // One-shot: rewrite `Person` rows missing their metadata `Path`, or
+    // carrying the generic lower-cased sort key instead of the verbatim name
+    // Jellyfin sorts people by. C# recomputes both on every save; Ferrofin's
+    // person inserts are `INSERT OR IGNORE`, so without this a row written by
+    // an older build stays wrong forever. (A keyless row's
+    // `PresentationUniqueKey` was already written by `run_migrations`.)
     match people_repository_impl.repair_person_items().await {
         Ok(0) => {}
         Ok(repaired) => {
             tracing::info!(repaired, "repaired person metadata paths and sort keys");
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "person metadata repair failed; person sort order and Path may diverge until the next scan");
         }
     }
@@ -575,7 +766,10 @@ pub async fn build_app_state(
     let people_repository: Arc<dyn ferrofin_traits::persistence::PeopleRepository> =
         people_repository_impl;
     let media_stream_repository: Arc<dyn ferrofin_traits::persistence::MediaStreamRepository> =
-        Arc::new(FerrofinMediaStreamRepository::new(db.clone()));
+        Arc::new(
+            FerrofinMediaStreamRepository::new(db.clone())
+                .with_virtual_paths(virtual_paths.clone()),
+        );
     let media_attachment_repository: Arc<
         dyn ferrofin_traits::persistence::MediaAttachmentRepository,
     > = Arc::new(FerrofinMediaAttachmentRepository::new(db.clone()));
@@ -583,10 +777,17 @@ pub async fn build_app_state(
         Arc::new(FerrofinChapterRepository::new(db.clone()));
     let keyframe_repository: Arc<dyn ferrofin_traits::persistence::KeyframeRepository> =
         Arc::new(FerrofinKeyframeRepository::new(db.clone()));
+    // A reroute waits for a playlist entry edit, as the scan and deletion do.
     let linked_children_service: Arc<dyn ferrofin_traits::persistence::LinkedChildrenService> =
-        Arc::new(FerrofinLinkedChildrenService::new(db.clone()));
-    let next_up_service: Arc<dyn ferrofin_traits::persistence::NextUpService> =
-        Arc::new(FerrofinNextUpService::new(db.clone()).with_virtual_paths(virtual_paths.clone()));
+        Arc::new(
+            FerrofinLinkedChildrenService::new(db.clone())
+                .with_entry_edits(item_persistence_impl.playlist_entry_edits()),
+        );
+    let next_up_service: Arc<dyn ferrofin_traits::persistence::NextUpService> = Arc::new(
+        FerrofinNextUpService::new(db.clone())
+            .with_virtual_paths(virtual_paths.clone())
+            .with_user_views(Arc::clone(&scope_user_views)),
+    );
 
     let image_encoding_limit = parallel_image_encoding_limit(
         server_config.parallel_image_encoding_limit,
@@ -674,7 +875,7 @@ pub async fn build_app_state(
     // MusicAlbum/MusicArtist "Identify" providers.
     let musicbrainz_client = Arc::new(ferrofin_providers::MusicBrainzClient::new(
         &config.musicbrainz_base_url,
-        env!("CARGO_PKG_VERSION"),
+        ferrofin_health::RELEASE_VERSION,
     ));
     // TheAudioDb — artist bio/genre + artist/album artwork by MusicBrainz id
     // (built-in free key). Shared by the scan and the "Choose Image" methods.
@@ -700,6 +901,10 @@ pub async fn build_app_state(
     let studios_client = Arc::new(ferrofin_providers::StudiosClient::with_repo_url(
         &config.studios_repo_url,
     ));
+    // Where the plugin manager keeps each plugin's state (`state.json`) and
+    // `config.json`; the boot's plugin deletes and the LDAP-Auth import below
+    // read the same directory.
+    let plugin_state_dir = config.config_dir.join("plugins");
     // Tier-1b: runtime-installed WASM plugins from `{data_dir}/plugins/*.wasm`
     // (see docs/EXTENSIONS.md). Loading compiles components —
     // CPU-heavy, so it runs on the blocking pool. A load failure degrades to
@@ -712,6 +917,7 @@ pub async fn build_app_state(
             config.wasm_event_queue_capacity,
             config.wasm_private_http_allow.as_deref(),
         )
+        .with_call_grace_secs(config.wasm_call_grace_secs)
         .with_state_limit_mb(config.wasm_state_limit_mb)
         .with_image_download_mb(config.wasm_image_download_mb)
         .with_image_timeout_secs(config.wasm_image_timeout_secs)
@@ -735,8 +941,18 @@ pub async fn build_app_state(
                 ),
         );
         let wasm_dir = config.data_dir.join("plugins");
+        let plugin_state_dir = plugin_state_dir.clone();
         match tokio::task::spawn_blocking(move || {
-            ferrofin_wasm::WasmPluginHost::load(&wasm_dir, &wasm_settings)
+            // `LoadAssemblies`: the files an uninstall could not delete go
+            // first, and one that still cannot be deleted is not loaded.
+            let undeletable = ferrofin_core::FerrofinPluginManager::delete_plugins_marked_deleted(
+                &plugin_state_dir,
+                &wasm_dir,
+            );
+            ferrofin_wasm::WasmPluginHost::load(
+                &wasm_dir,
+                &wasm_settings.with_skipped_files(undeletable),
+            )
         })
         .await
         {
@@ -805,8 +1021,8 @@ pub async fn build_app_state(
         Arc::new(ferrofin_providers::TmdbPersonSearchProvider::new(
             Arc::clone(&tmdb_client),
         )),
-        // Albums/artists identify against MusicBrainz; TheAudioDb is listed
-        // (selectable by name) but, as in Jellyfin, has no name search.
+        // Albums/artists identify against MusicBrainz and TheAudioDb, which,
+        // as in Jellyfin, finds artists only (its album search is empty).
         Arc::new(ferrofin_providers::MusicBrainzAlbumSearchProvider::new(
             Arc::clone(&musicbrainz_client),
         )),
@@ -815,25 +1031,40 @@ pub async fn build_app_state(
         )),
         Arc::new(ferrofin_providers::AudioDbSearchProvider::new(
             ferrofin_model::data::BaseItemKind::MusicAlbum,
+            Arc::clone(&audiodb_client),
         )),
         Arc::new(ferrofin_providers::AudioDbSearchProvider::new(
             ferrofin_model::data::BaseItemKind::MusicArtist,
+            Arc::clone(&audiodb_client),
         )),
     ];
-    // An owned video's parental score follows the ratings its owner gives it.
-    item_persistence_impl.set_localization(Arc::clone(&localization));
+    let item_visibility = Arc::new(
+        ferrofin_core::item_visibility::ItemVisibility::new(
+            db.clone(),
+            Arc::clone(&item_repository),
+            Arc::clone(&localization),
+            ferrofin_traits::system::ServerApplicationPaths::data_path(paths.as_ref()),
+        )
+        .with_virtual_paths(virtual_paths.clone()),
+    );
+    // An owned video's parental score follows the ratings its owner gives it,
+    // by the rule the scan, a refresh and a metadata edit store it by.
+    item_persistence_impl.set_rating_scorer(Arc::clone(&item_visibility) as _);
     let path_manager: Arc<dyn ferrofin_traits::system::PathManager> =
         Arc::new(FerrofinPathManager::new(Arc::clone(&paths)));
     // The one boot repair that re-keys items: a Jellyfin 10.11 local version
     // or stacked part takes the shape 12.x's scanner stores, so the first
-    // scan writes nothing for it. It needs the id derivation, the folders
-    // named after an item and the localization that scores the ratings a
-    // primary copies to its versions, so it runs here rather than with the
-    // others in `open_database`; nothing has scanned yet.
+    // scan moves nothing; then the local versions 12.x re-creates are handed
+    // back to that scan to probe and name afresh. It needs the id
+    // derivation, the folders named after an item and the scorer that
+    // scores the ratings a primary copies to its versions, so it runs here
+    // rather than with the others in `open_database`; nothing has scanned
+    // yet.
     let metadata_library_now = metadata_library.resolve();
     ferrofin_core::adoption_repairs::run_rehome_local_versions(
         db,
         &id_derivation,
+        &virtual_paths,
         Some(metadata_library_now.as_path()),
         Some(path_manager.as_ref()),
         item_persistence_service.as_ref(),
@@ -842,9 +1073,10 @@ pub async fn build_app_state(
     .context("failed to re-home local alternate versions")?;
     // Likewise: a season with no folder an older Ferrofin scan keyed by a
     // synthetic path takes the id Jellyfin keys it by.
-    ferrofin_core::adoption_repairs::run_rekey_virtual_seasons(
+    converted &= ferrofin_core::adoption_repairs::run_rekey_virtual_seasons(
         db,
         &id_derivation,
+        &virtual_paths,
         Some(metadata_library_now.as_path()),
         Some(path_manager.as_ref()),
     )
@@ -852,21 +1084,40 @@ pub async fn build_app_state(
     .context("failed to re-key seasons with no folder")?;
     // …and a playlist an older Ferrofin created with no folder gets the one
     // Jellyfin's `CreatePlaylist` makes, and the id Jellyfin keys it by.
-    ferrofin_core::adoption_repairs::run_rekey_pathless_playlists(
+    converted &= ferrofin_core::adoption_repairs::run_rekey_pathless_playlists(
         db,
         &id_derivation,
         &format!("{}/playlists", paths.data_path()),
+        &virtual_paths,
         Some(metadata_library_now.as_path()),
         Some(path_manager.as_ref()),
     )
     .await
     .context("failed to give playlists their folders")?;
+    // Every boot (gl-1597): genre, music genre and studio rows an earlier
+    // version wrote under its own ids move to the ids Jellyfin derives, their
+    // art folders with them. Rows the version beside this one in a rolling
+    // update writes after this point move on the next boot.
+    converted &= ferrofin_core::adoption_repairs::run_rekey_by_name_rows(
+        db,
+        by_name_identity.as_ref(),
+        &virtual_paths,
+        Some(metadata_library_now.as_path()),
+        Some(path_manager.as_ref()),
+    )
+    .await;
     let client_event_logger: Arc<dyn ferrofin_traits::events::ClientEventLogger> =
         Arc::new(FerrofinClientEventLogger::new(
             Arc::clone(&paths) as Arc<dyn ferrofin_traits::system::ServerApplicationPaths>
         ));
 
     // ---- media encoder (probe-only; ffmpeg process seam) ------------------
+    // Upstream's `SetFFmpegPath` reads the encoding thread count once, at
+    // startup, for every probe and frame extraction: a saved change applies
+    // from the next start.
+    let encoding_options = crate::encoding_options::EncodingOptionsReader::new("media encoder")
+        .read(config_mgr.as_ref())
+        .await;
     let media_encoder: Arc<dyn ferrofin_traits::media_encoding::MediaEncoder> = Arc::new(
         MediaEncoderImpl::new(
             Arc::new(TokioTranscoder::new()),
@@ -874,16 +1125,17 @@ pub async fn build_app_state(
             ffmpeg.ffprobe.to_string_lossy().into_owned(),
             MediaEncoderConfig {
                 // Jellyfin's `FFmpeg:analyzeduration` / `FFmpeg:probesize`
-                // defaults, which every probe passes; without them ffprobe
-                // falls back to its own 5 s / 5 MB and can miss late streams.
-                analyze_duration: Some(
-                    ferrofin_mediaencoding::encoder::media_encoder::DEFAULT_ANALYZE_DURATION
-                        .to_owned(),
-                ),
-                probe_size: Some(
-                    ferrofin_mediaencoding::encoder::media_encoder::DEFAULT_PROBE_SIZE.to_owned(),
-                ),
-                threads: 0,
+                // (`200M` / `1G` unless configured), which every probe passes;
+                // without them ffprobe falls back to its own 5 s / 5 MB and
+                // can miss late streams.
+                analyze_duration: Some(config.ffmpeg_analyze_duration.to_string()),
+                probe_size: Some(config.ffmpeg_probe_size.to_string()),
+                // `GetNumberOfThreads(null, options, null)`; it reads no
+                // capability, only the usable cores, as the planner's does.
+                threads: ferrofin_mediaencoding::EncodingHelper::new(
+                    ferrofin_mediaencoding::NoOptionalEncoders,
+                )
+                .number_of_threads(None, &encoding_options),
                 // Frame extraction (chapter images) writes here, never next to
                 // the media file — media mounts are commonly read-only. The
                 // path comes from `ServerApplicationPaths` so the chapter-image
@@ -930,16 +1182,30 @@ pub async fn build_app_state(
     // Configuration saves update this same object through AppState.
     let network_config = load_network_configuration(paths.as_ref()).await;
     let discovery_enabled = network_config.auto_discovery;
-    // `ApplicationHost.Init`: the certificate is loaded once per lifetime.
-    let https = crate::tls::HttpsServing::from_network_configuration(
-        &network_config,
-        config.port,
-        config.https_port,
-    );
+    // `ApplicationHost.Init`: the ports and the certificate are read once per
+    // lifetime. The HTTP listener resolved the same port before this.
+    let ports = crate::listen::ports(config, &network_config);
+    let https =
+        crate::tls::HttpsServing::from_network_configuration(&network_config, ports.0, ports.1);
     let loaded_certificate_path = network_config.certificate_path.clone();
+    // Read after the configuration manager has imported an adopted
+    // `network.xml`, so an adopted install's prefix applies on its first boot.
+    let base_url =
+        crate::base_url::resolve(&config.base_url, config.base_url_from_env, &network_config);
+    let started_network = network_config.clone();
     let network = Arc::new(std::sync::RwLock::new(
-        ferrofin_networking::NetworkManager::live(network_config),
+        ferrofin_networking::NetworkManager::live(
+            network_config,
+            Arc::new(ferrofin_networking::TracingLogger),
+        ),
     ));
+    // `DetectNetworkChange` subscribes as the manager is built (upstream's
+    // `NetworkManager` constructor): a request reads the manager's snapshot,
+    // so the listener opens now, and a change made during the rest of the
+    // wiring waits in it for the monitor started last.
+    let network_changes = config
+        .detect_network_change
+        .then(ferrofin_networking::network_change::os_source);
 
     let users_impl = Arc::new(
         FerrofinUserManager::new(db.clone())
@@ -952,8 +1218,10 @@ pub async fn build_app_state(
             .with_password_reset_dir(paths.program_data_path())
             .with_auth_cache(Arc::clone(&auth_cache))
             .with_login_backoff(config.login_backoff_settings())
-            // A lockout is a dashboard Alert, not just a log line.
+            // A lockout is a dashboard Alert, not just a log line, and every
+            // password change writes its entry (`UserPasswordChangedLogger`).
             .with_activity(Arc::clone(&activity))
+            .with_localization(Arc::clone(&localization))
             // A rename or policy save is announced (`UserUpdated`).
             .with_events(Arc::clone(&event_manager))
             // Resolves each user's CastReceiverId against the configured
@@ -1031,8 +1299,8 @@ pub async fn build_app_state(
         // `ReleaseDateFormat`, as the NFO savers write theirs.
         .with_release_date_format({
             let nfo = Arc::new(ferrofin_providers::xbmc::config::NfoConfigurationFile::new(
-                std::path::PathBuf::from(paths.user_configuration_directory_path())
-                    .join("named/xbmcmetadata.json"),
+                std::path::PathBuf::from(paths.configuration_directory_path())
+                    .join("xbmcmetadata.json"),
             ));
             Arc::new(move |date| {
                 ferrofin_providers::xbmc::dotnet_date::format_date_time(
@@ -1053,9 +1321,9 @@ pub async fn build_app_state(
                 })
             },
             data_dir: std::path::PathBuf::from(paths.data_path()),
-            options_file: std::path::PathBuf::from(paths.user_configuration_directory_path())
-                .join("named")
+            options_file: std::path::PathBuf::from(paths.configuration_directory_path())
                 .join("livetv.json"),
+            metadata_dir: metadata_root.clone(),
         }),
     );
     let live_tv: Arc<dyn ferrofin_traits::stubs::LiveTvManager> = live_tv_impl.clone();
@@ -1109,8 +1377,14 @@ pub async fn build_app_state(
             .with_image_processor(Arc::clone(&image_processor))
             .with_metadata_root(metadata_root.clone()),
     );
+    // One VAAPI device probe for trickplay and playback, as upstream keeps one
+    // set of device flags: each prober caches its own answers per render node.
+    let vaapi_prober = Arc::new(crate::vaapi_probe::VaapiProber::new(
+        ffmpeg.ffmpeg.clone(),
+        ffmpeg.capabilities.clone(),
+    ));
     // Kept concrete so the "Migrate Trickplay Image Location" task can call the
-    // inherent `move_generated_trickplay_data` helper.
+    // inherent `move_generated_library_trickplay_data` helper.
     let trickplay_impl = Arc::new(
         FerrofinTrickplayManager::new(
             db.clone(),
@@ -1136,7 +1410,9 @@ pub async fn build_app_state(
                 .with_hardware(
                     Arc::new(ffmpeg.capabilities.clone()),
                     Arc::clone(&config_trait),
-                ),
+                )
+                // The VAAPI driver and Vulkan interop, as playback probes them.
+                .with_device_capabilities(Arc::clone(&vaapi_prober) as _),
             ),
             Arc::clone(&image_encoder) as _,
         )
@@ -1175,6 +1451,9 @@ pub async fn build_app_state(
     // every holder: the store memoizes its pass in an `Arc<OnceCell>` that
     // survives cloning, so the virtual-folder, user-view and library managers
     // settle the root together instead of each re-probing it per request.
+    // No holder may call its `ensure()` before `rebase_program_data_paths`
+    // above: the first pass resets a moved root's path, one of the anchors
+    // that repair reads.
     let user_root_store = ferrofin_core::UserRootFolderStore::new(
         Arc::clone(&item_persistence_service),
         id_derivation.clone(),
@@ -1200,12 +1479,24 @@ pub async fn build_app_state(
     // A bare `CollectionFolder` an older build made for the Collections library
     // becomes the real library: before any scan, and before the sweep below
     // reads the libraries' locations.
-    ferrofin_core::adoption_repairs::run_merge_legacy_collections_library(
+    converted &= ferrofin_core::adoption_repairs::run_merge_legacy_collections_library(
         db,
         &virtual_folders_impl,
         &id_derivation,
         (&paths.data_path(), &paths.root_folder_path()),
         &virtual_paths,
+    )
+    .await;
+    // Then a box set an older Ferrofin created with no folder gets the one
+    // Jellyfin's `CreateCollectionAsync` makes in that library's folder, and
+    // the id Jellyfin keys it by.
+    converted &= ferrofin_core::adoption_repairs::run_rekey_pathless_box_sets(
+        db,
+        &id_derivation,
+        (&paths.data_path(), &paths.root_folder_path()),
+        &virtual_paths,
+        Some(metadata_library_now.as_path()),
+        Some(path_manager.as_ref()),
     )
     .await;
     // One-shot (Jellyfin 12.2 `20260915120000_MigrateRatingLevels`): recompute
@@ -1224,6 +1515,7 @@ pub async fn build_app_state(
             );
         }
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "parental rating level repair failed; max-rating filters may misjudge until the next scan");
         }
     }
@@ -1242,10 +1534,12 @@ pub async fn build_app_state(
                 tracing::info!(repaired, "recomputed series presentation keys");
             }
             Err(err) => {
+                converted = false;
                 tracing::warn!(%err, "series presentation key repair failed; grouped series may list per library until the next scan");
             }
         },
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "could not list libraries; series presentation key repair skipped until the next boot");
         }
     }
@@ -1301,23 +1595,40 @@ pub async fn build_app_state(
         .with_self_writes(Arc::clone(&self_writes_guard)),
     );
     let nfo_listener: Arc<dyn ferrofin_traits::library::UserDataSaveListener> = nfo_saver.clone();
-    user_data_impl.set_save_listener(Arc::downgrade(&nfo_listener))?;
-    let item_visibility = Arc::new(
-        ferrofin_core::item_visibility::ItemVisibility::new(
-            db.clone(),
+    // A box set's `collection.xml`: written by the metadata save, read by
+    // the box set's refresh.
+    let container_xml = Arc::new(
+        ferrofin_providers::container_xml::ContainerXmlSaver::new(
             Arc::clone(&item_repository),
-            Arc::clone(&localization),
-            ferrofin_traits::system::ServerApplicationPaths::data_path(paths.as_ref()),
+            Arc::clone(&item_persistence_service),
+            Arc::clone(&people_repository),
+            Arc::clone(&linked_children_service),
+            Arc::clone(&virtual_folders),
+            Arc::clone(&config_trait),
         )
-        .with_virtual_paths(virtual_paths.clone()),
+        .with_self_writes(Arc::clone(&self_writes_guard)),
     );
+    user_data_impl.set_save_listener(Arc::downgrade(&nfo_listener))?;
     // Held weakly by the repository and the count service: the evaluator owns
     // the repository. `set` fails only if already set, which nothing else does.
     let _ = scope_visibility.set(Arc::downgrade(&item_visibility));
+    // The dynamic image providers an item refresh runs: a genre's, playlist's
+    // or folder's generated Primary, and a user's view's collage.
+    let generated_images: Arc<dyn ferrofin_traits::providers::GeneratedImageProvider> = Arc::new(
+        ferrofin_core::dynamic_images::DynamicImageProviders::new(
+            Arc::clone(&item_repository),
+            Arc::clone(&item_persistence_service),
+            Arc::clone(&image_processor),
+            metadata_library.clone(),
+        )
+        .with_users(Arc::clone(&users)),
+    );
     let providers: Arc<dyn ferrofin_traits::providers::ProviderManager> = Arc::new(
         LocalProviderManager::new(Vec::new())
             .with_image_saver(Arc::clone(&image_saver))
+            .with_image_processor(Arc::clone(&image_processor))
             .with_nfo_saver(Arc::clone(&nfo_saver))
+            .with_container_xml(Arc::clone(&container_xml))
             .with_image_store(
                 Arc::clone(&item_persistence_service),
                 metadata_library.clone(),
@@ -1327,6 +1638,8 @@ pub async fn build_app_state(
                 std::time::Duration::from_secs(config.image_negative_cache_ttl_secs),
             )
             .with_remote_images(Arc::clone(&tmdb_client), Arc::clone(&item_repository))
+            // A Chapter image's delete removes the file its chapter names.
+            .with_chapters(Arc::clone(&chapter_repository))
             .with_remote_search_providers(search_providers)
             .with_dynamic_fetchers(wasm_host.provider_names())
             .with_dynamic_image_providers(wasm_host.metadata_providers())
@@ -1352,14 +1665,7 @@ pub async fn build_app_state(
             .with_rating_scorer(Arc::clone(&item_visibility) as _)
             // A genre's, music genre's or playlist's refresh redraws its
             // generated Primary, as the scan's closing pass draws it.
-            .with_generated_images(Arc::new(
-                ferrofin_core::dynamic_images::DynamicImageProviders::new(
-                    Arc::clone(&item_repository),
-                    Arc::clone(&item_persistence_service),
-                    Arc::clone(&image_processor),
-                    metadata_library.clone(),
-                ),
-            ))
+            .with_generated_images(Arc::clone(&generated_images))
             // The SERVER-WIDE per-item-type MetadataOptions. Identify's
             // provider ordering falls back to this array's
             // `MetadataFetcherOrder` for a kind whose library saved no
@@ -1369,6 +1675,12 @@ pub async fn build_app_state(
             .with_metadata_options({
                 let config_mgr = Arc::clone(&config_mgr);
                 move || config_mgr.snapshot_shared().metadata_options.clone()
+            })
+            // A season's refresh reads its episodes (`Season.GetEpisodes`),
+            // with the specials airing within it when the setting is on.
+            .with_display_specials_within_seasons({
+                let config_mgr = Arc::clone(&config_mgr);
+                move || config_mgr.snapshot_shared().display_specials_within_seasons
             })
             // Enables the kind-filtered built-in external-id descriptors the
             // Identify dialog renders as id input fields.
@@ -1399,13 +1711,25 @@ pub async fn build_app_state(
             .with_metadata_country({
                 let config_mgr = Arc::clone(&config_mgr);
                 Arc::new(move || config_mgr.snapshot_shared().metadata_country_code.clone())
+            })
+            // `GetRebasedPath` of the by-name kinds the item refresh moves
+            // (`Genre`/`MusicGenre`/`Person`/`Studio`/`Year.RequiresRefresh`).
+            .with_by_name_rebase({
+                let paths = Arc::clone(&paths);
+                move |kind, path: &str| {
+                    ferrofin_core::item_type_lookup::rebased_by_name_path(
+                        paths.as_ref(),
+                        kind,
+                        path,
+                    )
+                }
             }),
     );
 
     // The virtual-folder manager gives `/Items/Latest` each library's collection
     // type (C# `CollectionFolder.CollectionType`), which is why the user-view
     // manager is built after it.
-    let user_views: Arc<dyn ferrofin_traits::library::UserViewManager> = Arc::new(
+    let user_views_impl = Arc::new(
         FerrofinUserViewManager::new(Arc::clone(&item_repository))
             .with_dashboard_configuration(Arc::clone(&config_trait), Arc::clone(&localization))
             .with_visibility(Arc::clone(&item_visibility))
@@ -1416,6 +1740,8 @@ pub async fn build_app_state(
             // folders, memoized by the store.
             .with_user_root(user_root_store.clone())
             .with_metadata_path(metadata_root.clone())
+            // A view's refresh draws its collage (`DynamicImageProvider`).
+            .with_generated_images(Arc::clone(&generated_images))
             .with_id_derivation(id_derivation.clone())
             .with_virtual_folders(Arc::clone(&virtual_folders))
             // 12.2 lists a playlists/boxsets view only when the user can see
@@ -1423,6 +1749,9 @@ pub async fn build_app_state(
             .with_users(Arc::clone(&users))
             .with_database(db.clone()),
     );
+    let user_views: Arc<dyn ferrofin_traits::library::UserViewManager> =
+        Arc::clone(&user_views_impl) as _;
+    scope_user_views.bind(&user_views);
 
     // Close the Live TV <-> item-layer cycle: the guide refresh mirrors the
     // channel lineup into `BaseItems` (C# `GuideManager.GetChannel` ->
@@ -1442,19 +1771,18 @@ pub async fn build_app_state(
     // Similar items: the local weighted-overlap scorer always runs; the remote
     // providers below run only for a library that ticked them in its
     // "Similarity providers" list, in the admin's configured order.
+    let listenbrainz_client = Arc::new(ferrofin_providers::ListenBrainzClient::new());
     let similar_providers: Vec<Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>> = vec![
         Arc::new(ferrofin_providers::TmdbSimilarProvider::new(
             Arc::clone(&tmdb_client),
             ferrofin_providers::TmdbKind::Movie,
-            ferrofin_providers::TMDB_SIMILAR_CACHE_DAYS,
         )),
         Arc::new(ferrofin_providers::TmdbSimilarProvider::new(
             Arc::clone(&tmdb_client),
             ferrofin_providers::TmdbKind::Series,
-            ferrofin_providers::TMDB_SIMILAR_CACHE_DAYS,
         )),
         Arc::new(ferrofin_providers::ListenBrainzSimilarArtistProvider::new(
-            Arc::new(ferrofin_providers::ListenBrainzClient::default()),
+            Arc::clone(&listenbrainz_client),
         )),
     ];
     let similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager> = Arc::new(
@@ -1468,9 +1796,9 @@ pub async fn build_app_state(
             .with_configuration(Arc::clone(&config_trait)),
     );
     // The by-name `Year` provisioner (`GetYear`): one row per production year
-    // at `{metadata}/Year/{year}` with Jellyfin's normalized by-name id. Shared
-    // by the scan's post-pass (every scanned year) and the library manager's
-    // on-demand `/Years/{year}` resolution.
+    // at `{metadata}/Year/{year}` with Jellyfin's normalized by-name id,
+    // created on demand by the library manager when `/Years` resolves a year.
+    // A scan creates none, as upstream's does not.
     let year_store = ferrofin_core::YearStore::new(
         Arc::clone(&item_persistence_service),
         id_derivation.clone(),
@@ -1506,6 +1834,17 @@ pub async fn build_app_state(
     let item_data_cleanup = Arc::new(ferrofin_core::item_data_cleanup::ItemDataCleanup::new(
         Arc::clone(&paths),
     ));
+    // The files Live TV is writing (`Video.IsActiveRecording`): the scan gives
+    // each its item but does not probe it, and the notifier does not announce
+    // it, until its capture ends.
+    let recording_paths: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+        let live_tv = Arc::downgrade(&live_tv);
+        Arc::new(move || {
+            live_tv
+                .upgrade()
+                .map_or_default(|live_tv| live_tv.paths_being_recorded())
+        })
+    };
     let mut scanner = ferrofin_core::LibraryScanner::new(
         Arc::clone(&virtual_folders),
         Arc::clone(&file_system),
@@ -1514,16 +1853,7 @@ pub async fn build_app_state(
     .with_metadata_savers(Arc::clone(&providers))
     .with_image_saver(image_saver)
     .with_self_writes(Arc::clone(&self_writes_guard))
-    // A file being recorded is left alone until its capture ends.
-    .with_recording_paths({
-        let live_tv = Arc::downgrade(&live_tv);
-        Arc::new(move || {
-            live_tv
-                .upgrade()
-                .map(|live_tv| live_tv.paths_being_recorded())
-                .unwrap_or_default()
-        })
-    })
+    .with_recording_paths(Arc::clone(&recording_paths))
     .with_trickplay(Arc::clone(&trickplay), {
         let config_mgr = Arc::clone(&config_mgr);
         move || config_mgr.snapshot_shared().trickplay_options.scan_behavior
@@ -1534,14 +1864,12 @@ pub async fn build_app_state(
     .with_virtual_paths(virtual_paths.clone())
     // An item moved to a new id (its kind changed) takes its folders along.
     .with_path_manager(Arc::clone(&path_manager))
-    // A row the scan removes takes its metadata folders and extracted data.
+    // A row the scan removes takes its metadata folders and extracted data,
+    // and a video whose file changed loses its extracted data.
     .with_item_data_cleanup(Arc::clone(&item_data_cleanup))
     // Each library location is the `Folder` row Jellyfin keeps for it, under
     // the aggregate root, and what it holds hangs off it (owner decision D1).
     .with_root_folder(root_folder_ids.aggregate)
-    // Materialize a `Year` item per distinct ProductionYear at the end of
-    // every scan (needs the item repository wired via `with_music` below).
-    .with_years(year_store.clone())
     .with_by_name_store(by_name_store.clone())
     // OfficialRating → numeric parental score on each scanned row (the
     // Parental Rating sort and max-rating filters read the numeric column).
@@ -1630,9 +1958,9 @@ pub async fn build_app_state(
             std::path::PathBuf::from(
                 config_mgr
                     .application_paths()
-                    .user_configuration_directory_path(),
+                    .configuration_directory_path(),
             )
-            .join("named/xbmcmetadata.json"),
+            .join("xbmcmetadata.json"),
         ));
         move || source.current()
     })
@@ -1683,6 +2011,11 @@ pub async fn build_app_state(
         }
         scanner = scanner.with_directory_cache_limits(limits);
     }
+    // The comic-archive entry cap a book's page count stops at (bootstrap
+    // knob, clamped to a positive range); unset keeps the providers' default.
+    if let Some(max_entries) = config.book_archive_max_entries {
+        scanner = scanner.with_book_archive_max_entries(max_entries);
+    }
     // Scans publish `RefreshProgress` events, which the consumers registered
     // below (once the session manager exists) forward to clients over the
     // WebSocket; the items a scan changes go to the `LibraryChanged`
@@ -1702,7 +2035,8 @@ pub async fn build_app_state(
                 ferrofin_core::library_changed_notifier::DEFAULT_LIBRARY_UPDATE_DURATION_SECS,
             ),
         )
-        .with_config(Arc::clone(&config_trait)),
+        .with_config(Arc::clone(&config_trait))
+        .with_recording_paths(recording_paths),
     );
     scanner = scanner
         .with_events(Arc::clone(&event_manager))
@@ -1733,6 +2067,8 @@ pub async fn build_app_state(
         .with_visibility(Arc::clone(&item_visibility))
         .with_virtual_folders(Arc::clone(&virtual_folders))
         .with_scanner(Arc::clone(&library_scanner))
+        // An item no scan covers (a box set, a person…) refreshes through it.
+        .with_providers(Arc::clone(&providers))
         .with_scan_progress(&scan_progress)
         // `LibraryChangedNotifier`: item writes through the API (a metadata
         // edit, a delete) announce themselves, as the scanner's changes do,
@@ -1749,6 +2085,8 @@ pub async fn build_app_state(
         .with_user_root(user_root_store)
         .with_years(year_store)
         .with_by_name_store(by_name_store)
+        // A movies or TV view browsed without `Recursive` lists its sub-views.
+        .with_user_views(Arc::clone(&user_views_impl))
         // A stacked video's parts are found by the ids their paths derive to.
         .with_id_derivation(id_derivation)
         // `DELETE /Items` removes the item's files (`DeleteFileLocation`),
@@ -1777,7 +2115,8 @@ pub async fn build_app_state(
         )
         // A box set takes its members' rating when they change.
         .with_visibility(Arc::clone(&item_visibility))
-        // …and its metadata and artwork, through a queued refresh.
+        // …and its metadata and artwork, through a queued refresh (the first
+        // collection's runs at once, ahead of its library's scan).
         .with_providers(Arc::clone(&providers))
         .with_self_writes(Arc::clone(&self_writes_guard))
         // …and names a new Collections library in the server's language.
@@ -1827,6 +2166,7 @@ pub async fn build_app_state(
             virtual_folders: Arc::clone(&virtual_folders),
             library: Arc::clone(&library),
             monitor: Arc::clone(&library_monitor),
+            virtual_paths: virtual_paths.clone(),
         }),
         Arc::clone(&configuration_write_lock),
     );
@@ -1835,13 +2175,21 @@ pub async fn build_app_state(
     let changing_network = Arc::clone(&network);
     if let Some(mut rx) = fs_events {
         let monitor = Arc::clone(&library_monitor);
-        background.push(tokio::spawn(async move {
-            while let Some(path) = rx.recv().await {
-                if let Err(err) = monitor.report_file_system_changed(&path).await {
-                    tracing::warn!(%err, path, "failed to report filesystem change");
+        background.push(tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                while let Some(path) = rx.recv().await {
+                    if let Err(err) = monitor.report_file_system_changed(&path).await {
+                        tracing::warn!(%err, path, "failed to report filesystem change");
+                    }
                 }
-            }
-        }));
+            },
+            tracing::info_span!(
+                parent: None,
+                "file_system_events",
+                task = "library_monitor",
+                trigger = "watcher"
+            ),
+        )));
     }
     // Scheduled tasks: the registry + trigger scheduler behind the dashboard's
     // "Scheduled Tasks" page. Trigger overrides persist across restarts; the
@@ -1849,10 +2197,17 @@ pub async fn build_app_state(
     // managers exist, and the scheduler starts after registration.
     let task_manager = FerrofinTaskManager::new();
     task_manager.set_trigger_store(config.config_dir.join("task_triggers.json"));
+    // A task with no override there takes an adopted Jellyfin's saved
+    // `{ConfigurationDirectoryPath}/ScheduledTasks/{id}.js` (read only).
+    task_manager
+        .set_jellyfin_config_path(std::path::Path::new(&paths.configuration_directory_path()));
     // Last run outcomes persist too (upstream keeps a per-task history file
     // under the data directory), so the dashboard's "Last ran" column and the
     // `LastExecutionResult` field survive a restart.
     task_manager.set_result_store(config.data_dir.join("task_results.json"));
+    // A task with no result there answers an adopted Jellyfin's own
+    // `{DataPath}/ScheduledTasks/{id}.js` until it runs here (read only).
+    task_manager.set_jellyfin_data_path(std::path::Path::new(&paths.data_path()));
     // Run outcomes publish `TaskCompleted` → forwarded to admin sessions as
     // the `ScheduledTaskEnded` push the dashboard's task page listens for.
     task_manager.set_event_manager(Arc::clone(&event_manager));
@@ -1886,7 +2241,6 @@ pub async fn build_app_state(
             Arc::clone(&media_stream_repository),
             Arc::clone(&media_attachment_repository),
             Arc::clone(&media_encoder),
-            Arc::clone(&providers),
         )
         .with_live_tv(Arc::clone(&live_tv))
         // `GetPlaybackMediaSources`' forced probe of a `.strm` shortcut or an
@@ -1932,26 +2286,28 @@ pub async fn build_app_state(
                 enabled: true,
                 has_image: false,
                 can_uninstall: false,
-                configuration_file_name: None,
+                configuration_file_name: Some(
+                    ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME.to_owned(),
+                ),
             },
             None,
         )
-        .with_default_config(br#"{"ApiKey":"","Username":"","Password":""}"#.to_vec()),
+        .with_default_config(OPENSUBTITLES_DEFAULT_CONFIG.to_vec()),
     ];
-    // Jellyfin's five IN-TREE provider plugins (TMDb, Studio Images, OMDb,
-    // MusicBrainz, AudioDB). They are compiled into `MediaBrowser.Providers`
-    // upstream, so every stock server has them and every dashboard shows their
-    // settings pages; Ferrofin ports all five as native providers but had never
-    // given them a plugin identity, which is why `/web/ConfigurationPages`,
-    // `/Plugins` and `/Plugins/{id}/Configuration` came back empty against
-    // Jellyfin's five entries.
+    // Jellyfin's six IN-TREE provider plugins (TMDb, Studio Images, OMDb,
+    // MusicBrainz, ListenBrainz, AudioDB). They are compiled into
+    // `MediaBrowser.Providers` upstream, so every stock server has them and
+    // every dashboard shows their settings pages; Ferrofin ports all six as
+    // native providers but had never given them a plugin identity, which is why
+    // `/web/ConfigurationPages`, `/Plugins` and `/Plugins/{id}/Configuration`
+    // came back empty against Jellyfin's entries.
     //
     // Registered UNCONDITIONALLY — outside the `disable_extensions` branch
     // above. That flag exists so a benchmark leg compares against a
-    // plugin-free Jellyfin; these five are never absent from Jellyfin, so
+    // plugin-free Jellyfin; these six are never absent from Jellyfin, so
     // suppressing them would recreate the exact divergence being closed.
     registered_plugins.extend(ferrofin_providers::builtin_plugins::ALL.iter().map(|p| {
-        ferrofin_core::RegisteredPlugin::new(
+        let plugin = ferrofin_core::RegisteredPlugin::new(
             ferrofin_traits::plugins::PluginDescriptor {
                 id: p.id,
                 name: p.name.to_owned(),
@@ -1970,13 +2326,29 @@ pub async fn build_app_state(
         .non_removable()
         .with_default_config(p.default_config.as_bytes().to_vec())
         .with_config_page(ferrofin_core::PluginConfigPage {
-            // C# `GetPages()` yields exactly one page, named `Name`, with no
-            // main-menu flag — `GET /web/ConfigurationPage?name=TMDb` matches
-            // it case-insensitively.
+            // C# `GetPages()` yields a page named `Name`, with no main-menu
+            // flag — `GET /web/ConfigurationPage?name=TMDb` matches it
+            // case-insensitively.
             name: p.name.to_owned(),
             bytes: p.config_page.to_vec(),
             enable_in_main_menu: false,
-        })
+            content_type: None,
+        });
+        // ListenBrainz's second page, `Name + "Notice"`, served with the type
+        // its resource's name gives (`MimeTypes.GetMimeType`).
+        let plugin = match p.notice {
+            Some(notice) => plugin.with_config_page(ferrofin_core::PluginConfigPage {
+                name: format!("{}Notice", p.name),
+                bytes: notice.to_vec(),
+                enable_in_main_menu: false,
+                content_type: Some(ferrofin_model::net::mime_types::get_mime_type("NOTICE.md")),
+            }),
+            None => plugin,
+        };
+        match p.config_view {
+            Some(view) => plugin.with_config_view(view),
+            None => plugin,
+        }
     }));
     // Every curated extension surfaces as a plugin here.
     registered_plugins.extend(ferrofin_extensions::registered_plugins(&extensions));
@@ -2025,22 +2397,21 @@ pub async fn build_app_state(
     config_mgr.add_configuration_listener(certificate_check.configuration_listener());
     // The install-time artifact validator (component + descriptor checks) —
     // built from the same settings as the host so limits match.
-    let wasm_validator: Arc<dyn ferrofin_traits::plugins::PluginArtifactValidator> = Arc::new(
-        ferrofin_wasm::WasmArtifactValidator::new(
+    let wasm_validator: Arc<dyn ferrofin_traits::plugins::PluginArtifactValidator> =
+        Arc::new(ferrofin_wasm::WasmArtifactValidator::new(
             &ferrofin_wasm::WasmSettings::resolve(
                 config.wasm_call_timeout_secs,
                 config.wasm_memory_limit_mb,
                 config.wasm_event_queue_capacity,
                 config.wasm_private_http_allow.as_deref(),
             )
+            .with_call_grace_secs(config.wasm_call_grace_secs)
             .with_state_limit_mb(config.wasm_state_limit_mb)
             .with_image_download_mb(config.wasm_image_download_mb)
             .with_image_timeout_secs(config.wasm_image_timeout_secs)
             .with_write_content_mb(config.wasm_write_content_mb)
             .with_subtitle_extract_mb(config.wasm_subtitle_extract_mb),
-        )
-        .map_err(|e| anyhow::anyhow!("wasm artifact validator init: {e}"))?,
-    );
+        ));
     // Which items the "Plugin media analysis" pass offered to which plugin:
     // the pass reads and writes it, an uninstall forgets the plugin's.
     let plugin_offered_items: Arc<dyn ferrofin_traits::plugins::PluginOfferedItemStore> = Arc::new(
@@ -2048,9 +2419,6 @@ pub async fn build_app_state(
             db.clone(),
         ),
     );
-    // Where the plugin manager keeps each plugin's state and `config.json`; the
-    // LDAP-Auth import below checks the same directory.
-    let plugin_state_dir = config.config_dir.join("plugins");
     let plugins: Arc<dyn ferrofin_traits::plugins::PluginManager> = Arc::new(
         ferrofin_core::FerrofinPluginManager::new(registered_plugins, plugin_state_dir.clone())
             .with_offered_items(Arc::clone(&plugin_offered_items))
@@ -2068,7 +2436,7 @@ pub async fn build_app_state(
             // A saved configuration is announced in-process (`ConfigurationChanged`).
             .with_events(Arc::clone(&event_manager)),
     );
-    // Jellyfin's five in-tree provider plugins read their settings through
+    // Jellyfin's six in-tree provider plugins read their settings through
     // `Plugin.Instance.Configuration` at call time, so an admin's save on a
     // settings page takes effect on the next lookup with no restart. The
     // metadata clients are built far above this line (they are leaves with no
@@ -2080,6 +2448,7 @@ pub async fn build_app_state(
     musicbrainz_client.attach_plugin_manager(Arc::clone(&plugins));
     audiodb_client.attach_plugin_manager(Arc::clone(&plugins));
     studios_client.attach_plugin_manager(Arc::clone(&plugins));
+    listenbrainz_client.attach_plugin_manager(Arc::clone(&plugins));
 
     // The download link OpenSubtitles answers with refuses private addresses
     // but those its own allow-list names (gl-1160); the image list does not
@@ -2100,7 +2469,9 @@ pub async fn build_app_state(
             metadata_root.clone(),
         )
         .with_virtual_folders(Arc::clone(&virtual_folders))
-        .with_self_writes(Arc::clone(&self_writes_guard)),
+        .with_self_writes(Arc::clone(&self_writes_guard))
+        .with_activity(Arc::clone(&activity))
+        .with_localization(Arc::clone(&localization)),
     );
     let subtitle_downloader = Arc::new(
         ferrofin_core::subtitle_downloader::SubtitleDownloader::new(
@@ -2156,6 +2527,14 @@ pub async fn build_app_state(
     let intro_skipper: Arc<dyn ferrofin_traits::intro_skipper::IntroSkipperStore> = Arc::new(
         ferrofin_core::intro_skipper_repository::FerrofinIntroSkipperStore::new(db.clone()),
     );
+    // The core "Media Segment Scan", registered below; the Intro Skipper's
+    // scan, registered after it under the same key, runs it after detection.
+    let media_segment_scan: Arc<dyn ferrofin_traits::tasks::ScheduledTask> = Arc::new(
+        ferrofin_core::scheduled_tasks::library::MediaSegmentExtractionTask::new(
+            Arc::clone(&library),
+            Arc::clone(&media_segments),
+        ),
+    );
     let extension_cx = ferrofin_extensions::ExtensionContext {
         library: Arc::clone(&library),
         media_segments: Arc::clone(&media_segments),
@@ -2180,14 +2559,17 @@ pub async fn build_app_state(
         // The providers' own download path, so an extension's image fetch keeps
         // the destination policy and size limit set above.
         remote_images: Arc::new(ferrofin_providers::remote_images::LimitedImageFetcher),
+        media_segment_scan: Arc::clone(&media_segment_scan),
     };
     // The user manager was built long before the extensions: their
     // authentication and password-reset providers fill its late slots now,
     // before the server takes a request. Every clone of the manager shares them.
-    ferrofin_extensions::register_auth_providers(&extensions, &extension_cx, &users_impl);
+    ferrofin_extensions::register_auth_providers(&extensions, &extension_cx, users_impl.as_ref());
     // One-shot, before the server takes a request: an adopted Jellyfin's
     // LDAP-Auth settings and uid map come across from the plugin's XML, so its
-    // directory users sign in with no admin action (B7).
+    // directory users sign in with no admin action (B7). This and the import
+    // below do not clear `converted`: until one succeeds, the export keeps the
+    // source's own document as it is (`export_cmd::plugins`).
     ferrofin_extensions::ldap_auth::adoption::import_adopted_config(
         &std::path::Path::new(&paths.plugins_path())
             .join("configurations")
@@ -2196,6 +2578,18 @@ pub async fn build_app_state(
         plugins.as_ref(),
         users.as_ref(),
         extension_cx.external_identities.as_ref(),
+    )
+    .await;
+    // Likewise the settings of every other plugin with a Jellyfin counterpart,
+    // from their `PluginConfiguration` documents, so an adopted server does not
+    // come up with them at the defaults: the metadata plugins Jellyfin builds
+    // in (gl-1574), Intro Skipper, Merge Versions, File Transformation and
+    // OpenSubtitles (gl-1935), under the file names the export writes.
+    ferrofin_core::plugin_config_adoption::import_adopted_plugin_configs(
+        &std::path::Path::new(&paths.plugins_path()).join("configurations"),
+        &plugin_state_dir,
+        plugins.as_ref(),
+        &crate::export_cmd::plugins::adopted_documents(),
     )
     .await;
     let intro_skipper_analysis = ferrofin_extensions::intro_skipper::analysis(&extension_cx);
@@ -2216,12 +2610,7 @@ pub async fn build_app_state(
     for provider in wasm_host.media_segment_providers(&plugins) {
         media_segments.register_segment_provider(provider);
     }
-    task_manager.register(Arc::new(
-        ferrofin_core::scheduled_tasks::library::MediaSegmentExtractionTask::new(
-            Arc::clone(&library),
-            Arc::clone(&media_segments),
-        ),
-    ));
+    task_manager.register(media_segment_scan);
     ferrofin_extensions::register_tasks(&extensions, &extension_cx, &task_manager);
     // Tier-1b WASM plugin tasks and event delivery. Tasks self-gate on the
     // plugin's enabled flag (the Tier-1a pattern); event delivery is
@@ -2231,7 +2620,7 @@ pub async fn build_app_state(
         task_manager.register(task);
     }
     wasm_host.subscribe_events(&event_bus, &plugins);
-    let playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager> = Arc::new(
+    let playlists = Arc::new(
         FerrofinPlaylistManager::new(
             db.clone(),
             Arc::clone(&library),
@@ -2245,9 +2634,29 @@ pub async fn build_app_state(
         .with_self_writes(Arc::clone(&self_writes_guard))
         // Each playlist change announced as `ItemAdded`/`ItemUpdated`.
         .with_item_persistence(Arc::clone(&item_persistence_service))
+        // The scan's playlist sync and re-keys, deletion and version reroutes
+        // wait for an entry edit.
+        .with_entry_edits(item_persistence_impl.playlist_entry_edits())
         // A new playlist's folder stored as `%AppDataPath%/playlists/<name>`.
         .with_virtual_paths(virtual_paths.clone()),
     );
+    // A playlist an older Ferrofin saved with a container as one entry, or
+    // with no media type, takes what a create or add stores today. It needs
+    // the playlist manager's expansion, so it runs here, before the scheduler
+    // can start a scan.
+    converted &=
+        ferrofin_core::adoption_repairs::run_expand_saved_playlist_containers(db, &playlists).await;
+    // The playlists folder's playlist.xml files, which no earlier Ferrofin
+    // wrote, written from the database before a refresh reads one (gl-341).
+    // Boxed: inlined, its future puts startup's over `large_futures`.
+    converted &= Box::pin(ferrofin_core::adoption_repairs::run_save_playlist_xml_once(
+        db,
+        &playlists,
+        &container_xml,
+        item_persistence_service.as_ref(),
+    ))
+    .await;
+    let playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager> = playlists;
 
     // The full Jellyfin dashboard task set (Library + Maintenance categories),
     // now that every backing manager exists. Once registered, the scheduler
@@ -2320,6 +2729,7 @@ pub async fn build_app_state(
             Arc::clone(&library),
             Arc::clone(&virtual_folders),
             Arc::clone(&trickplay),
+            Arc::clone(&media_stream_repository),
         )));
         task_manager.register(Arc::new(maint_tasks::CleanActivityLogTask::new(
             Arc::clone(&config_trait),
@@ -2330,7 +2740,10 @@ pub async fn build_app_state(
         ))));
         task_manager.register(Arc::new(maint_tasks::DeleteLogFileTask::new(
             Arc::clone(&config_trait),
-            server_config.log_file_retention_days,
+            {
+                let config_mgr = Arc::clone(&config_mgr);
+                move || config_mgr.snapshot_shared().log_file_retention_days
+            },
         )));
         task_manager.register(Arc::new(maint_tasks::CleanupUserDataTask::new(db.clone())));
         task_manager.register(Arc::new(maint_tasks::MoveTrickplayImagesTask::new(
@@ -2359,13 +2772,19 @@ pub async fn build_app_state(
         // (no channel-plugin mechanism, see `docs/EXTENSIONS.md`), so the task
         // reports itself hidden just like a Jellyfin with no channel plugin.
         task_manager.register(Arc::new(
-            ferrofin_core::scheduled_tasks::channels::RefreshChannelsTask::new(Arc::new(
-                ferrofin_core::FerrofinChannelManager::new(),
-            ))
+            ferrofin_core::scheduled_tasks::channels::RefreshChannelsTask::new(
+                Arc::new(ferrofin_core::FerrofinChannelManager::new()),
+                Arc::clone(&library),
+            )
             .await,
         ));
     }
-    let tasks: Arc<dyn ferrofin_traits::tasks::TaskManager> = Arc::new(task_manager.clone());
+    let task_registry = Arc::new(task_manager.clone());
+    // A library change's scan (a library added or removed, the first
+    // collection's library, the seeded libraries) is a "Scan Media Library"
+    // run, as upstream's `QueueLibraryScan` queues it.
+    library_impl.attach_refresh_task(&task_registry);
+    let tasks: Arc<dyn ferrofin_traits::tasks::TaskManager> = task_registry;
     // Every item delete and scan removal removes the deleted rows' extracted
     // data (`LibraryManager.DeleteItem` → `DeleteExternalItemFiles`); the
     // library manager and the scanner are built before the chapter and
@@ -2379,6 +2798,12 @@ pub async fn build_app_state(
             Arc::clone(&chapters),
         ));
     item_data_cleanup.set_external_data(external_data);
+    // The rows the repairs deleted while the database opened (orphaned
+    // extras, path duplicates) take their metadata folders and extracted
+    // data, now that the configured directories and the cleanup are known.
+    converted &=
+        ferrofin_core::adoption_repairs::run_cleanup_deleted_item_data(db, &item_data_cleanup)
+            .await;
     // Jellyfin 12.0's sweeps of a 10.11 database's items whose library or
     // file is gone delete through the library manager, so they run once it
     // removes extracted data too, and before a startup trigger can scan.
@@ -2392,12 +2817,19 @@ pub async fn build_app_state(
     )
     .await
     .context("failed to remove items whose library or file is gone")?;
+    // Once per database: the playlists of users deleted before the fix for
+    // gl-131 (or by a hand-over that failed) are handed over or deleted, as
+    // deleting their owner now does. It deletes through the library manager
+    // too; a failure only warns.
+    converted &=
+        ferrofin_core::adoption_repairs::run_remove_orphaned_playlists(db, playlists.as_ref())
+            .await;
     // Jellyfin 12.0's `CleanupOrphanedExternalData`, once per database: the
     // extracted data and chapter images left behind for items no longer
     // stored (every earlier Ferrofin left them when a scan removed an item).
     // After the sweeps that delete items, and before a startup trigger can
     // scan; under the configured metadata path.
-    ferrofin_core::adoption_repairs::run_cleanup_orphaned_external_data(
+    converted &= ferrofin_core::adoption_repairs::run_cleanup_orphaned_external_data(
         db,
         &ferrofin_core::adoption_repairs::ExtractedDataRoots {
             data: std::path::PathBuf::from(paths.data_path()),
@@ -2407,6 +2839,16 @@ pub async fn build_app_state(
     )
     .await
     .context("failed to remove extracted data of items that no longer exist")?;
+    // Once per database (gl-1616): the item and stream paths an earlier
+    // version stored resolved under the data and metadata directories take
+    // the `%AppDataPath%`/`%MetadataPath%` form every save writes. Last of the
+    // repairs that store a path, and before a scan.
+    converted &=
+        ferrofin_core::adoption_repairs::run_reverse_stored_virtual_paths(db, &virtual_paths).await;
+    // Once per database (gl-1911): the videos an earlier version probed get the
+    // `HasSubtitles` a probe stores in `Data` since gl-1632, from their stored
+    // subtitle streams, before a scan.
+    converted &= ferrofin_core::adoption_repairs::run_store_has_subtitles(db).await;
     // The trigger scheduler: fires startup triggers now, then evaluates
     // daily/weekly/interval triggers for the life of this host.
     background.push(task_manager.start_scheduler());
@@ -2429,6 +2871,9 @@ pub async fn build_app_state(
         .with_musicbrainz_server(&config.musicbrainz_base_url)
         .with_virtual_paths(virtual_paths)
         .with_metadata_root(metadata_root.clone())
+        // A genre or studio link to a name with no row yet carries the id its
+        // row is created with (gl-1597).
+        .with_by_name_identity(by_name_identity.clone())
         // The `MediaSources`' default-stream selection normalizes languages
         // through the same localization the media-source manager does.
         .with_localization(Arc::clone(&localization))
@@ -2539,6 +2984,7 @@ pub async fn build_app_state(
     // concrete bus and spawn the async send so publication never blocks.
     {
         use ferrofin_model::session::SessionMessageType;
+        use ferrofin_traits::localization::LocalizationManager as Localizer;
         let forward = |bus: &FerrofinEventManager,
                        event: &'static str,
                        message_type: SessionMessageType,
@@ -2549,7 +2995,10 @@ pub async fn build_app_state(
                 Arc::new(move |payload: &str| {
                     let sessions = Arc::clone(&sessions);
                     let payload = payload.to_owned();
-                    tokio::spawn(async move {
+                    // In the publisher's span (a scan, a task run, a request):
+                    // the push is the tail of its work, and a root per event
+                    // would be a trace per progress report.
+                    tokio::spawn(tracing::Instrument::in_current_span(async move {
                         let result = if admin_only {
                             sessions
                                 .send_message_to_admin_sessions(message_type, &payload)
@@ -2562,7 +3011,7 @@ pub async fn build_app_state(
                         if let Err(err) = result {
                             tracing::debug!(%err, ?message_type, "failed to push event to sessions");
                         }
-                    });
+                    }));
                     // A client push is best-effort and must never hold up the
                     // publisher (a scan publishes RefreshProgress repeatedly),
                     // so this one stays spawned.
@@ -2601,13 +3050,15 @@ pub async fn build_app_state(
 
         // Session start/end also land in the dashboard's activity feed — the
         // bulk of what Jellyfin's feed shows (port of the SessionStartedLogger
-        // / SessionEndedLogger event consumers).
+        // / SessionEndedLogger event consumers). `template` formats the entry's
+        // name from the user and the device, in the server UI culture.
         let log_session_event =
             |bus: &FerrofinEventManager,
              event: &'static str,
              type_: &'static str,
-             template: fn(&str, &str) -> String| {
+             template: fn(&dyn Localizer, &str, &str) -> String| {
                 let activity = Arc::clone(&activity);
+                let localization = Arc::clone(&localization);
                 bus.subscribe(
                     event,
                     Arc::new(move |payload: &str| {
@@ -2624,13 +3075,16 @@ pub async fn build_app_state(
                         let user_id = (!session.user_id.is_nil()).then_some(session.user_id);
                         let device = session.device_name.unwrap_or_default();
                         let entry = ferrofin_traits::activity::ActivityLogCreate {
-                            name: template(&user_name, &device),
+                            name: template(localization.as_ref(), &user_name, &device),
                             type_: type_.to_owned(),
                             user_id,
-                            short_overview: session
-                                .remote_end_point
-                                .filter(|e| !e.is_empty())
-                                .map(|endpoint| format!("IP address: {endpoint}")),
+                            // `LabelIpAddressValue`, formatted whatever the
+                            // endpoint: a session with none (Quick Connect's)
+                            // gets a bare "IP address: ", as upstream's does.
+                            short_overview: Some(localization.format_server_localized(
+                                "LabelIpAddressValue",
+                                &[session.remote_end_point.as_deref().unwrap_or_default()],
+                            )),
                             ..Default::default()
                         };
                         let activity = Arc::clone(&activity);
@@ -2658,13 +3112,13 @@ pub async fn build_app_state(
             &event_bus,
             "SessionStarted",
             "SessionStarted",
-            |user, device| format!("{user} is online from {device}"),
+            |l, user, device| l.format_server_localized("UserOnlineFromDevice", &[user, device]),
         );
         log_session_event(
             &event_bus,
             "SessionEnded",
             "SessionEnded",
-            |user, device| format!("{user} has disconnected from {device}"),
+            |l, user, device| l.format_server_localized("UserOfflineFromDevice", &[user, device]),
         );
         // Port of `AuthenticationSucceededLogger`. It lives here, on the same
         // awaited bus, rather than in the `/Users/AuthenticateByName` handler:
@@ -2677,12 +3131,14 @@ pub async fn build_app_state(
             &event_bus,
             "AuthenticationSucceeded",
             "AuthenticationSucceeded",
-            |user, _device| format!("{user} successfully authenticated"),
+            |l, user, _device| {
+                l.format_server_localized("AuthenticationSucceededWithUserName", &[user])
+            },
         );
         // Port of `PlaybackStartLogger` / `PlaybackStopLogger`, on the same
         // awaited bus, so every route that reports playback (the obsolete
         // `/PlayingItems/{itemId}` forms included) writes its entry.
-        ferrofin_core::playback_activity::subscribe(&event_bus, &activity);
+        ferrofin_core::playback_activity::subscribe(&event_bus, &activity, &localization);
     }
 
     // These two maintenance tasks gate on active playback, so they register
@@ -2699,6 +3155,7 @@ pub async fn build_app_state(
             db.clone(),
             Arc::clone(&sessions),
             Arc::clone(&library),
+            Arc::clone(&config_trait),
         )));
     }
     let tv_series: Arc<dyn ferrofin_traits::tv::TvSeriesManager> =
@@ -2749,14 +3206,13 @@ pub async fn build_app_state(
     // ---- host + system + auth + quick-connect -----------------------------
     let app_host = Arc::new(
         FerrofinServerApplicationHost::new(
-            Arc::clone(&paths),
             Arc::clone(&config_trait),
             HostNetworkInfo {
-                http_port: config.port,
-                https_port: config.https_port,
+                http_port: ports.0,
+                https_port: ports.1,
                 listen_with_https: https.is_some(),
                 published_server_url: config.published_url.clone(),
-                base_url: config.base_url.clone(),
+                base_url: base_url.clone(),
                 // Read live from the network manager attached below; this is
                 // only the startup fact.
                 enable_published_server_uri_by_request: network
@@ -2771,6 +3227,20 @@ pub async fn build_app_state(
         ),
     );
     config_mgr.add_configuration_listener(app_host.configuration_listener());
+    // A Networking page save that changes the base URL or a port served takes
+    // a restart (`ApplicationHost.OnConfigurationUpdated`, for the ports).
+    config_mgr.add_configuration_listener(crate::base_url::restart_listener(
+        base_url.clone(),
+        config.base_url.clone(),
+        config.base_url_from_env,
+        Arc::clone(&lifecycle),
+    ));
+    config_mgr.add_configuration_listener(crate::listen::restart_listener(
+        ports,
+        config.clone(),
+        Arc::clone(&lifecycle),
+        Arc::downgrade(&config_mgr),
+    ));
     app_host.warn_if_published_url_base_path_differs();
     app_host
         .refresh_server_name()
@@ -2797,9 +3267,9 @@ pub async fn build_app_state(
                 system_id: Some(server_id.clone()),
                 package_name: Some(PACKAGE_NAME.to_owned()),
                 transcoding_temp_path: None,
-                completed_installations: Vec::new(),
             },
         )
+        .with_installation_manager(Arc::clone(&plugins))
         .with_library_storage(Arc::new(VirtualFolderStorage(Arc::clone(&virtual_folders))))
         .with_database(db.clone()),
     );
@@ -2827,7 +3297,7 @@ pub async fn build_app_state(
             Arc::clone(&sessions),
             config.quick_connect_pending_per_ip.unwrap_or(0) as usize,
         )
-        .with_managed_pairing(db.clone()),
+        .with_managed_pairing(db.clone(), Arc::clone(&users)),
     );
 
     // Clone the collaborators the media-encoding pair needs before they are
@@ -2912,6 +3382,7 @@ pub async fn build_app_state(
         crate::media_encoding::MediaEncodingExtras {
             // Transcode logs resolve item/series/library names through the library.
             library: Some(me_library),
+            vaapi_prober: Some(vaapi_prober),
             virtual_folders: Some(Arc::clone(&virtual_folders)),
             trickplay: Some(me_trickplay),
             sessions: Some(me_sessions),
@@ -2920,6 +3391,10 @@ pub async fn build_app_state(
             transcode_limits: TranscodeLimits {
                 server: config.max_transcodes,
                 per_user: config.max_transcodes_per_user,
+            },
+            input_analysis: ferrofin_mediaencoding::encoder::media_encoder::InputAnalysis {
+                analyze_duration: config.ffmpeg_analyze_duration,
+                probe_size: config.ffmpeg_probe_size,
             },
         },
     );
@@ -2937,7 +3412,8 @@ pub async fn build_app_state(
     // config file, so nothing else would pick them up — and with no tuner
     // configured Live TV is OFF (`live_tv_enabled_for`), which means adopting a
     // server that had Live TV would silently lose the tuner, the guide and the
-    // view.
+    // view. It stays after the timer import above, which reads its marker as
+    // "a Ferrofin booted this database before".
     match ferrofin_core::live_tv_import::import_live_tv_config(
         db,
         std::path::Path::new(&paths.configuration_directory_path()),
@@ -2947,6 +3423,7 @@ pub async fn build_app_state(
         Ok(0) => {}
         Ok(rows) => tracing::info!(rows, "imported jellyfin's live tv configuration"),
         Err(err) => {
+            converted = false;
             tracing::warn!(%err, "live tv configuration import failed; live tv starts unconfigured");
         }
     }
@@ -3009,12 +3486,15 @@ pub async fn build_app_state(
     // with and where each value comes from, and the settings stored in the
     // server configuration, while the Ferrofin plugin is enabled in the plugin
     // manager.
-    let state = state.with_server_settings(Arc::new(crate::settings::FerrofinServerSettings::new(
-        config.clone(),
-        Arc::clone(&lifecycle),
-        Arc::clone(&plugins),
-        Arc::clone(&config_trait),
-    )));
+    let state = state.with_server_settings(Arc::new(
+        crate::settings::FerrofinServerSettings::new(
+            config.clone(),
+            Arc::clone(&lifecycle),
+            Arc::clone(&plugins),
+            Arc::clone(&config_trait),
+        )
+        .with_network(started_network),
+    ));
 
     // ---- SyncPlay ---------------------------------------------------------
     let state = match bluefin_discovery::DiscoveryService::open_with_metadata_reader(
@@ -3049,18 +3529,20 @@ pub async fn build_app_state(
 
     // The SyncPlay manager shares the session message bus (created with the
     // session manager above) to deliver group commands to member sockets.
-    let sync_play: Arc<dyn ferrofin_traits::stubs::SyncPlayManager> = Arc::new(
+    let sync_play_core = Arc::new(
         ferrofin_core::FerrofinSyncPlayManager::new(Arc::clone(&session_bus))
             // So a group whose queue a user cannot see is hidden from them and
             // refuses their join (C# `Group.HasAccessToPlayQueue`).
             .with_library_access(sync_play_users, sync_play_library),
     );
+    let sync_play: Arc<dyn ferrofin_traits::stubs::SyncPlayManager> =
+        Arc::clone(&sync_play_core) as _;
     // A session that ended (its last socket closed, or it logged out) leaves its
     // SyncPlay group — port of `SyncPlayManager.OnSessionEnded`. Without it the
     // group keeps a participant that can never receive another command, and the
     // registry's session→group map keeps an entry nothing will ever remove.
     {
-        let sync_play = Arc::clone(&sync_play);
+        let sync_play = sync_play_core;
         event_bus.subscribe(
             "SessionEnded",
             Arc::new(move |payload: &str| {
@@ -3077,11 +3559,8 @@ pub async fn build_app_state(
                     user_id: session.user_id,
                     user_name: session.user_name,
                 };
-                let sync_play = Arc::clone(&sync_play);
-                tokio::spawn(async move {
-                    // Not a member of any group: a successful no-op.
-                    let _ = sync_play.leave_group(&member).await;
-                });
+                // Inline, so it runs in the publisher's span.
+                sync_play.session_ended(&member);
                 ferrofin_core::event_manager::consumer_done()
             }),
         );
@@ -3092,13 +3571,16 @@ pub async fn build_app_state(
     // compiled-in registration (the upstream plugin registers it via .NET
     // reflection); both transformers self-gate on their plugin's enabled flag
     // and configuration, so dashboard toggles apply live.
+    let file_transformation_service = Arc::new(
+        ferrofin_extensions::file_transformation::WebFileTransformationService::new(
+            Arc::clone(&plugins),
+            Arc::clone(&app_host) as Arc<_>,
+        ),
+    );
+    // A save of the admin-defined transformations applies from the next request.
+    ferrofin_extensions::file_transformation::subscribe(&event_bus, &file_transformation_service);
     let file_transformations: Arc<dyn ferrofin_traits::plugins::FileTransformationService> =
-        Arc::new(
-            ferrofin_extensions::file_transformation::WebFileTransformationService::new(
-                Arc::clone(&plugins),
-                Arc::clone(&app_host) as Arc<_>,
-            ),
-        );
+        file_transformation_service;
     ferrofin_extensions::file_transformation::register_skip_button_transformer(
         file_transformations.as_ref(),
         Arc::clone(&plugins),
@@ -3131,6 +3613,42 @@ pub async fn build_app_state(
             Arc::clone(&plugins),
             Arc::new(ferrofin_extensions::ldap_auth::directory::Ldap3Directory::default()),
         ));
+    // The Single Sign-On extension's service behind the `/sso` routes, gated
+    // the same way. Its callback URLs fall back to the published URL, never
+    // to a request's Host header. It finds or creates the account a sign-in
+    // ends at through the extensions' user manager and identity links, opens
+    // its session through the session manager, ties a link flow to the
+    // session that started it through the devices holding the tokens, and
+    // writes a refused sign-in and each link change to the activity log; a
+    // native app's Quick Connect code it approves through the Quick Connect
+    // manager. These exist only long after the extension context, so they
+    // come from the state, not from it.
+    let sso: Arc<dyn ferrofin_traits::sso::SsoManager> = Arc::new(
+        ferrofin_extensions::sso::SsoService::new(
+            Arc::clone(&plugins),
+            Arc::clone(&extension_cx.users),
+            Arc::clone(&extension_cx.external_identities),
+            Arc::clone(&state.sessions),
+            Arc::clone(&state.activity),
+            Arc::clone(&state.localization),
+            config.published_url.clone(),
+        )
+        .with_quick_connect(Arc::clone(&state.quick_connect))
+        // A `picture` claim's URL is downloaded under the image limits.
+        .with_remote_images(Arc::clone(&extension_cx.remote_images)),
+    );
+    // The backup engine behind `/Backup*`: archives come from and go back to
+    // the live application paths, and each manifest records this release.
+    let backup_paths: Arc<dyn ferrofin_traits::system::ServerApplicationPaths> =
+        Arc::clone(&paths) as Arc<_>;
+    let backup: Arc<dyn ferrofin_traits::backup::BackupService> =
+        Arc::new(ferrofin_core::backup::FerrofinBackupService::new(
+            backup_paths,
+            Arc::clone(&state.library),
+            Arc::clone(&state.system),
+            Arc::clone(&lifecycle),
+            ferrofin_health::RELEASE_VERSION,
+        ));
     let state = state
         .with_plugin_request_handler(plugin_routes)
         .with_session_bus(Arc::clone(&session_bus))
@@ -3139,6 +3657,8 @@ pub async fn build_app_state(
         .with_file_transformations(Arc::clone(&file_transformations))
         .with_merge_versions(merge_versions)
         .with_ldap(ldap)
+        .with_sso(sso)
+        .with_backup(backup)
         .with_playback_metrics(playback_metrics);
 
     // Establishing the watches is a FILESYSTEM WALK, not a registration: an
@@ -3172,8 +3692,25 @@ pub async fn build_app_state(
     // `NetworkManager` constructor and unsubscribes in `Dispose`). Started
     // last: a `background` handle dropped by an early return would not stop
     // a task that never ends on its own.
-    if config.detect_network_change {
-        background.extend(start_network_change_monitor(&changing_network));
+    if let Some(source) = network_changes {
+        background.extend(start_network_change_monitor(source, &changing_network));
+    }
+    // Last of `build_app_state`, after every start-time conversion and import
+    // above (keep it last): the export takes this data directory only once a start
+    // of the exporting build has recorded it (gl-1910), and only a start where
+    // every one succeeded records it. One where one failed removes the record
+    // an earlier start left, so the export refuses until a start gets through
+    // them all (gl-1952).
+    if converted {
+        if let Err(err) = db.record_started(ferrofin_health::build_version()).await {
+            tracing::warn!(%err, "could not record this start; an export will refuse the data directory until a start records it");
+        }
+    } else if let Err(err) = db.clear_started().await {
+        tracing::warn!(%err, "could not remove the record of an earlier start; an export may take the data directory without the start-time conversion that failed");
+    } else {
+        tracing::warn!(
+            "a start-time conversion failed (warned above); an export will refuse the data directory until a start gets through them all"
+        );
     }
 
     Ok(WiredApp {
@@ -3186,6 +3723,8 @@ pub async fn build_app_state(
         background,
         task_manager,
         https,
+        base_url,
+        configuration: config_mgr,
     })
 }
 
@@ -3345,9 +3884,9 @@ fn subscribe_intro_skipper(
                     ids(&info.items_updated),
                     ids(&info.items_removed),
                 );
-                tokio::spawn(async move {
+                tokio::spawn(tracing::Instrument::in_current_span(async move {
                     analysis.items_changed(&added, &updated, &removed).await;
-                });
+                }));
             }
             ferrofin_core::event_manager::consumer_done()
         }),
@@ -3365,9 +3904,9 @@ fn subscribe_intro_skipper(
                 let completed =
                     result.status == ferrofin_model::tasks::TaskCompletionStatus::Completed;
                 let key = result.key.unwrap_or_default();
-                tokio::spawn(async move {
+                tokio::spawn(tracing::Instrument::in_current_span(async move {
                     analysis.task_completed(&key, completed).await;
-                });
+                }));
             }
             ferrofin_core::event_manager::consumer_done()
         }),
@@ -3391,9 +3930,9 @@ fn subscribe_intro_skipper(
             }
             if let Some(id) = id {
                 let analysis = Arc::clone(&settings);
-                tokio::spawn(async move {
+                tokio::spawn(tracing::Instrument::in_current_span(async move {
                     analysis.plugin_configuration_changed(id).await;
-                });
+                }));
             }
             ferrofin_core::event_manager::consumer_done()
         }),
@@ -3463,8 +4002,9 @@ async fn load_server_id(
     let device_id_path = data_path.join("device.txt");
     // Kept as stored once it parses, like `GetCachedId`; trimmed (and a BOM
     // dropped, as `File.ReadAllText` drops it) so a stray newline never
-    // reaches the `Id` clients see. Ferrofin never writes Jellyfin's file:
-    // a minted id lives in `system_id` alone, as adoption is one-way.
+    // reaches the `Id` clients see. The server never writes Jellyfin's file
+    // (a minted id lives in `system_id` alone); `export-jellyfin` writes it
+    // into its output.
     let adopted = match tokio::fs::read_to_string(&device_id_path).await {
         Ok(value) => {
             let value = value.trim_start_matches('\u{feff}').trim();
@@ -3523,6 +4063,54 @@ mod tests {
     use std::sync::Arc;
 
     use ferrofin_core::system_manager::LibraryStorageProvider as _;
+
+    /// gl-554: before the configuration manager seeds `network.json` on an
+    /// adopted install's first boot, the listeners bound first read
+    /// Jellyfin's `network.xml`; one that does not import is the defaults,
+    /// and once `network.json` exists it wins.
+    #[tokio::test]
+    async fn the_listeners_read_an_adopted_network_xml_until_network_json_exists() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = crate::config::Config::test_stub(tmp.path());
+        let paths = crate::bootstrap::application_paths(&config);
+        let legacy = config.config_dir.join("users").join("named");
+        std::fs::create_dir_all(&legacy).expect("legacy named configuration directory");
+        let port = || async {
+            super::load_network_configuration(&paths)
+                .await
+                .internal_http_port
+        };
+        assert_eq!(port().await, 8096, "nothing saved");
+
+        let xml = config.config_dir.join("network.xml");
+        std::fs::write(&xml, "not xml").expect("write network.xml");
+        assert_eq!(port().await, 8096, "a network.xml that does not import");
+        std::fs::write(
+            &xml,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+             <NetworkConfiguration><InternalHttpPort>8097</InternalHttpPort></NetworkConfiguration>",
+        )
+        .expect("write network.xml");
+        assert_eq!(port().await, 8097, "Jellyfin's network.xml");
+
+        // gl-319: a release before 1.6.0 kept it in `users/named/`, read
+        // until the boot moves it.
+        std::fs::write(legacy.join("network.json"), r#"{"InternalHttpPort":8098}"#)
+            .expect("write the legacy network.json");
+        assert_eq!(
+            port().await,
+            8098,
+            "the network.json an earlier release saved"
+        );
+        ferrofin_core::named_configuration_files::move_legacy(&config.config_dir).expect("move");
+        assert_eq!(port().await, 8098, "the moved network.json");
+        std::fs::write(
+            config.config_dir.join("network.json"),
+            r#"{"InternalHttpPort":8099}"#,
+        )
+        .expect("write network.json");
+        assert_eq!(port().await, 8099, "the seeded or saved network.json");
+    }
 
     /// The storage page lists the libraries from the snapshot, not the full
     /// listing that re-reads every library from disk, and still orders each
@@ -3708,6 +4296,15 @@ mod tests {
         async fn support_bundle(&self) -> String {
             String::new()
         }
+        fn operating_system(&self) -> String {
+            String::new()
+        }
+        async fn create_or_replace_segment(
+            &self,
+            _segment: &ferrofin_model::media_segments::MediaSegmentDto,
+        ) -> Result<(), ferrofin_traits::error::ServiceError> {
+            Ok(())
+        }
         async fn hides_intros(&self, _item_id: uuid::Uuid) -> bool {
             false
         }
@@ -3886,10 +4483,21 @@ mod tests {
         let _router = ferrofin_api::create_router(wired.state.clone());
         // The host starts un-flagged; the composition root flips it after mount.
         wired.app_host.mark_core_startup_complete();
+        // The start recorded its build once the boot repairs ran, which the
+        // export requires of the build exporting the directory (gl-1910).
+        assert_eq!(
+            db.meta_get(ferrofin_db::STARTED_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(ferrofin_health::build_version())
+        );
     }
 
+    /// A stop signals the drain and records the restart decision, and leaves
+    /// `HasPendingRestart` alone, as `ShutdownInternal` does (gl-1792).
     #[tokio::test]
-    async fn lifecycle_controller_signals_shutdown_and_flags_restart() {
+    async fn lifecycle_controller_signals_shutdown_and_leaves_the_pending_restart() {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let lifecycle = FerrofinLifecycleController::new(tx);
         assert!(!lifecycle.is_shutting_down());
@@ -3897,12 +4505,31 @@ mod tests {
 
         lifecycle.stop(true).await.unwrap();
         assert!(lifecycle.is_shutting_down());
-        assert!(lifecycle.has_pending_restart());
+        assert!(lifecycle.restart_requested());
+        assert!(
+            !lifecycle.has_pending_restart(),
+            "a restart request is not pending"
+        );
         // The graceful-shutdown trigger fired.
         assert!(rx.await.is_ok());
 
-        // A second stop is a no-op (trigger already taken) and stays consistent.
+        // A shutdown does not clear a restart a change flagged; a second stop
+        // is a no-op for the trigger (already taken).
+        lifecycle.mark_restart_required();
         lifecycle.stop(false).await.unwrap();
+        assert!(!lifecycle.restart_requested());
+        assert!(lifecycle.has_pending_restart());
+    }
+
+    /// A SIGTERM or SIGINT marks the server as shutting down without asking for
+    /// a restart (`ApplicationStopping`, gl-1792).
+    #[test]
+    fn a_signal_marks_the_lifecycle_shutting_down() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let lifecycle = FerrofinLifecycleController::new(tx);
+        lifecycle.mark_shutting_down();
+        assert!(lifecycle.is_shutting_down());
+        assert!(!lifecycle.restart_requested());
         assert!(!lifecycle.has_pending_restart());
     }
 }

@@ -25,6 +25,7 @@ use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::live_tv::{LiveTvOptions, TimerInfoDto};
 use ferrofin_model::media_info::MediaProtocol;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_util::string_extensions::zero_padded;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
@@ -48,6 +49,12 @@ pub(crate) const COPY_POLL_MS: u64 = 50;
 /// Port of `ProgressiveFileStream`'s `timeoutMs = 30000`: a tuner that has gone
 /// quiet for this long is not coming back within this programme.
 const COPY_IDLE_TIMEOUT_MS: u64 = 30_000;
+
+/// How often the direct recorder checks its cancel while it waits on a tuner
+/// URL (a pending read, or a stream that has ended cleanly), in milliseconds.
+///
+/// Port of `StreamHelper.CopyUntilCancelled`'s `Task.Delay(100)`.
+const CANCEL_POLL_MS: u64 = 100;
 
 /// How long after a failed recording the timer is retried, in seconds.
 ///
@@ -119,6 +126,10 @@ pub struct TimerRecordingInfo {
     pub is_premiere: bool,
     /// The programme id the timer was created for (the guide item's id).
     pub program_id: Option<String>,
+    /// The guide programme item these facts came from, whose artwork "Save
+    /// EPG images" copies (`SaveRecordingMetadata`'s programme lookup); `None`
+    /// when the guide had none, which upstream's stand-in has no images for.
+    pub program_item_id: Option<Uuid>,
     /// The listing provider's own programme id.
     pub external_program_id: Option<String>,
     /// The series timer that scheduled this one, if any.
@@ -155,13 +166,6 @@ impl TimerRecordingInfo {
     pub fn recording_end_date(&self) -> DateTime<Utc> {
         self.end_date + chrono::Duration::seconds(i64::from(self.post_padding_seconds))
     }
-
-    /// The instant the capture starts: the programme's start minus its
-    /// pre-padding (C# `item.StartDate.AddSeconds(-item.PrePaddingSeconds)`).
-    #[must_use]
-    pub fn recording_start_date(&self) -> DateTime<Utc> {
-        self.start_date - chrono::Duration::seconds(i64::from(self.pre_padding_seconds))
-    }
 }
 
 /// A recording currently being captured.
@@ -172,10 +176,11 @@ impl TimerRecordingInfo {
 pub struct ActiveRecording {
     /// The firing timer's id — the key both upstream and Ferrofin use.
     pub timer_id: String,
-    /// The `FerrofinLiveTvRecordings` row this capture is filling.
-    pub recording_id: Uuid,
     /// The file being written.
     pub path: PathBuf,
+    /// The timer being recorded (`ActiveRecordingInfo.Timer`), which the
+    /// recording's DTO reads while it is captured.
+    pub info: TimerRecordingInfo,
     /// When the capture started.
     pub started_at: DateTime<Utc>,
     /// Set to stop the capture (C# `ActiveRecordingInfo.CancellationTokenSource`).
@@ -185,14 +190,24 @@ pub struct ActiveRecording {
 impl ActiveRecording {
     /// Registers a new capture with a fresh cancellation flag.
     #[must_use]
-    pub fn new(timer_id: String, recording_id: Uuid, path: PathBuf) -> Self {
+    pub fn new(timer_id: String, path: PathBuf) -> Self {
         Self {
+            info: TimerRecordingInfo {
+                id: timer_id.clone(),
+                ..TimerRecordingInfo::default()
+            },
             timer_id,
-            recording_id,
             path,
             started_at: Utc::now(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The capture of `info`, the timer's programme facts as it fired.
+    #[must_use]
+    pub fn with_info(mut self, info: TimerRecordingInfo) -> Self {
+        self.info = info;
+        self
     }
 
     /// Stops the capture at its next read (C# `CancellationTokenSource.Cancel`).
@@ -280,16 +295,17 @@ impl RecordingInput {
     }
 }
 
-/// Copies a live source into `target` until `duration` elapses, the source goes
-/// quiet, or `cancel` is set.
+/// Copies a live source into `target` until `duration` elapses or `cancel` is
+/// set, or until the live-stream buffer goes quiet.
 ///
 /// Port of `DirectRecorder`: the target is created fresh, then the bytes are
 /// copied verbatim. The source is infinite, so the recorder owns the stopping.
 ///
 /// # Errors
 ///
-/// Fails when the target cannot be created or written, or when the source
-/// cannot be opened.
+/// Fails when the target cannot be created or written, when the source cannot
+/// be opened, or when a tuner URL's stream fails partway (what it copied stays
+/// in the target).
 pub async fn record_direct(
     tuner: &dyn TunerStreamSource,
     input: &RecordingInput,
@@ -309,8 +325,16 @@ pub async fn record_direct(
         }
         RecordingInput::Url { url, headers } => {
             let mut body = tuner.open(url, headers).await?;
+            // Upstream's token cancels a pending read too (`CopyUntilCancelled`),
+            // which `RecordStream` settles as Completed. The body is dropped
+            // unread after that, so a chunk the read held is lost, as there.
+            let mut stopped = std::pin::pin!(until_stopped(deadline, cancel));
             while tokio::time::Instant::now() < deadline && !cancel.load(Ordering::SeqCst) {
-                match body.next_chunk().await {
+                let read = tokio::select! {
+                    read = body.next_chunk() => read,
+                    () = stopped.as_mut() => break,
+                };
+                match read {
                     Ok(Some(chunk)) => {
                         if chunk.is_empty() {
                             // Yield, as the shared-stream copy does, so a body
@@ -323,10 +347,29 @@ pub async fn record_direct(
                             LiveTvError::io(format!("write {}", target.display()), e)
                         })?;
                     }
-                    Ok(None) => break,
-                    Err(error) => {
-                        tracing::warn!(%error, "live tv: the recording source ended");
+                    // An ended source reads nothing until the duration or the
+                    // cancel stops the copy (`CopyUntilCancelled`). The body
+                    // is not read again: the seam promises nothing after `None`.
+                    Ok(None) => {
+                        stopped.as_mut().await;
                         break;
+                    }
+                    // A read that fails between the stop and its next cancel
+                    // check is the stop all the same.
+                    Err(error)
+                        if cancel.load(Ordering::SeqCst)
+                            || tokio::time::Instant::now() >= deadline =>
+                    {
+                        tracing::debug!(%error, "live tv: the recording source failed after the stop");
+                    }
+                    // `CopyUntilCancelled` lets the read's exception out, so
+                    // `RecordStream` records an error and retries; its `await
+                    // using` flushes what was copied first, which stays on disk.
+                    Err(error) => {
+                        output.flush().await.map_err(|e| {
+                            LiveTvError::io(format!("flush {}", target.display()), e)
+                        })?;
+                        return Err(error);
                     }
                 }
             }
@@ -338,6 +381,15 @@ pub async fn record_direct(
         .await
         .map_err(|e| LiveTvError::io(format!("flush {}", target.display()), e))?;
     Ok(())
+}
+
+/// Resolves once `deadline` passes or `cancel` is set, checking the cancel
+/// every [`CANCEL_POLL_MS`].
+async fn until_stopped(deadline: tokio::time::Instant, cancel: &AtomicBool) {
+    while tokio::time::Instant::now() < deadline && !cancel.load(Ordering::SeqCst) {
+        let pause = Duration::from_millis(CANCEL_POLL_MS);
+        tokio::time::sleep_until((tokio::time::Instant::now() + pause).min(deadline)).await;
+    }
 }
 
 /// Tails the live stream's buffer into `output` until the deadline, the
@@ -518,16 +570,35 @@ pub async fn record_encoded(
         tokio::time::sleep(Duration::from_millis(COPY_POLL_MS)).await;
     }
 
-    // Ask ffmpeg to finish the file it is writing, then insist.
+    // `EncodedRecorder.Stop`: ask ffmpeg to finish the file it is writing,
+    // then insist, logging each step that fails.
+    let path = target.display();
+    tracing::info!(%path, "live tv: stopping the recording process");
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"q\n").await;
-        let _ = stdin.flush().await;
+        let asked = async {
+            stdin.write_all(b"q\n").await?;
+            stdin.flush().await
+        };
+        if let Err(error) = asked.await {
+            tracing::warn!(%path, %error, "live tv: could not ask the recording process to stop");
+        }
     }
     match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
-        Ok(Ok(status)) => tracing::info!(?status, "live tv: the recording process stopped"),
-        _ => {
-            let _ = child.kill().await;
+        Ok(Ok(status)) => {
+            tracing::info!(%path, ?status, "live tv: the recording process stopped");
+            return Ok(());
         }
+        Ok(Err(error)) => tracing::warn!(
+            %path,
+            %error,
+            "live tv: could not wait for the recording process to exit"
+        ),
+        Err(_) => {}
+    }
+    tracing::info!(%path, "live tv: killing the recording process");
+    if let Err(error) = child.kill().await {
+        // The process may still be writing the recording.
+        tracing::error!(%path, %error, "live tv: could not kill the recording process");
     }
     Ok(())
 }
@@ -584,7 +655,12 @@ pub fn recording_name(timer: &TimerRecordingInfo) -> String {
         let mut add_hyphen = true;
         match (timer.season_number, timer.episode_number) {
             (Some(season), Some(episode)) => {
-                let _ = write!(name, " S{season:02}E{episode:02}");
+                let _ = write!(
+                    name,
+                    " S{}E{}",
+                    zero_padded(i64::from(season), 2),
+                    zero_padded(i64::from(episode), 2)
+                );
                 add_hyphen = false;
             }
             _ => {
@@ -602,11 +678,12 @@ pub fn recording_name(timer: &TimerRecordingInfo) -> String {
                 }
             }
         }
+        // `!string.IsNullOrWhiteSpace(info.EpisodeTitle)`, then appended as
+        // written.
         if let Some(episode_title) = timer
             .episode_title
             .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.trim().is_empty())
         {
             let mut candidate = name.clone();
             if add_hyphen {
@@ -817,6 +894,10 @@ mod tests {
             recording_name(&t),
             "Parity Show S02E07 The One With The Port"
         );
+        // A negative number pads its digits, sign in front: `(-4).ToString("00")`.
+        t.season_number = Some(-4);
+        t.episode_title = None;
+        assert_eq!(recording_name(&t), "Parity Show S-04E07");
     }
 
     #[test]
@@ -827,6 +908,20 @@ mod tests {
         let name = recording_name(&t);
         assert!(name.starts_with("Parity Show 2026_08_23_"), "{name}");
         assert!(name.ends_with(" - Untitled"), "{name}");
+    }
+
+    /// `GetRecordingName` appends `" " + info.EpisodeTitle` as written, and
+    /// skips only a blank one (gl-1631).
+    #[test]
+    fn a_padded_episode_title_is_appended_as_written() {
+        let mut t = timer("Parity Show");
+        t.is_program_series = true;
+        t.season_number = Some(1);
+        t.episode_number = Some(2);
+        t.episode_title = Some(" Pilot ".to_owned());
+        assert_eq!(recording_name(&t), "Parity Show S01E02  Pilot ");
+        t.episode_title = Some("   ".to_owned());
+        assert_eq!(recording_name(&t), "Parity Show S01E02");
     }
 
     #[test]
@@ -951,17 +1046,13 @@ mod tests {
         );
         // Another timer already recording to it counts too; this timer's own
         // in-flight path does not.
-        let taken = ActiveRecording::new("t2".to_owned(), uuid::Uuid::nil(), path);
+        let taken = ActiveRecording::new("t2".to_owned(), path);
         let free = dir.path().join("Other.ts");
         assert_eq!(
             ensure_file_unique(
                 &free,
                 "t1",
-                &[ActiveRecording::new(
-                    "t2".to_owned(),
-                    uuid::Uuid::nil(),
-                    free.clone()
-                )]
+                &[ActiveRecording::new("t2".to_owned(), free.clone())]
             ),
             dir.path().join("Other - 1.ts")
         );
@@ -1024,6 +1115,140 @@ mod tests {
         assert!(line.ends_with("/rec/out.ts"), "{line}");
     }
 
+    /// A stand-in ffmpeg in `dir` that runs the shell `script`.
+    #[cfg(unix)]
+    fn stand_in_ffmpeg(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ffmpeg = dir.join("ffmpeg");
+        std::fs::write(&ffmpeg, format!("#!/bin/sh\n{script}")).expect("script");
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ffmpeg
+    }
+
+    /// Captures this thread's log lines in `log` until the guard drops.
+    #[cfg(unix)]
+    fn capture_logs(log: &Path) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(std::fs::File::create(log).expect("log"))
+                .finish(),
+        )
+    }
+
+    /// The input every stand-in recording reads (the stand-ins ignore it).
+    #[cfg(unix)]
+    fn tuner_input() -> RecordingInput {
+        RecordingInput::Url {
+            url: "http://tuner/live".to_owned(),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    /// `EncodedRecorder.Stop`: a process that quits on `q` stops cleanly with
+    /// no warning and no kill; one that cannot be sent `q` is killed, and both
+    /// steps are logged.
+    ///
+    /// One test, so both stand-ins are written before either is spawned: a
+    /// parallel test forking while a script is still open for writing would
+    /// make its exec fail with `ETXTBSY` under `cargo test`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recording_stop_logs_each_step_and_kills_only_a_stuck_process() {
+        use super::record_encoded;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let quits = dir.path().join("quits");
+        std::fs::create_dir(&quits).expect("dir");
+        let quits = stand_in_ffmpeg(&quits, "read -r _\nexit 0\n");
+        let ready = dir.path().join("ready");
+        // It closes its stdin, so `q` cannot reach it, and never exits by itself.
+        let stuck = stand_in_ffmpeg(
+            dir.path(),
+            &format!("exec 0<&-\n: > '{}'\nexec sleep 600\n", ready.display()),
+        );
+        let source = MediaSourceInfo::default();
+        let input = tuner_input();
+
+        let log = dir.path().join("clean.log");
+        let target = dir.path().join("rec").join("clean.ts");
+        {
+            let _logs = capture_logs(&log);
+            record_encoded(
+                quits.to_str().expect("utf-8"),
+                &source,
+                &input,
+                &target,
+                std::time::Duration::from_secs(3600),
+                &AtomicBool::new(true),
+            )
+            .await
+            .expect("record");
+        }
+        let text = std::fs::read_to_string(&log).expect("log");
+        let path = target.display().to_string();
+        for message in [
+            "stopping the recording process",
+            "the recording process stopped",
+        ] {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains("INFO") && l.contains(message) && l.contains(&path)),
+                "no INFO line \"{message}\" naming {path}:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("killing"),
+            "a clean stop was killed:\n{text}"
+        );
+        assert!(!text.contains("WARN"), "a clean stop warned:\n{text}");
+
+        let log = dir.path().join("stuck.log");
+        let target = dir.path().join("rec").join("stuck.ts");
+        let _logs = capture_logs(&log);
+        let cancel = AtomicBool::new(false);
+        let stop = async {
+            for _ in 0..1000 {
+                if ready.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // A recorder that failed to start has returned by now; join! reports it.
+            if ready.exists() {
+                // From here the 10 s wait for an exit passes at once.
+                tokio::time::pause();
+            }
+            cancel.store(true, Ordering::SeqCst);
+        };
+        let (recorded, ()) = tokio::join!(
+            record_encoded(
+                stuck.to_str().expect("utf-8"),
+                &source,
+                &input,
+                &target,
+                std::time::Duration::from_secs(3600),
+                &cancel,
+            ),
+            stop
+        );
+        recorded.expect("record");
+        assert!(ready.exists(), "the stand-in ffmpeg never started");
+        let text = std::fs::read_to_string(&log).expect("log");
+        let path = target.display().to_string();
+        for (level, message) in [
+            ("INFO", "stopping the recording process"),
+            ("WARN", "could not ask the recording process to stop"),
+            ("INFO", "killing the recording process"),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains(level) && l.contains(message) && l.contains(&path)),
+                "no {level} line \"{message}\" naming {path}:\n{text}"
+            );
+        }
+        assert!(!text.contains("ERROR"), "the kill succeeded:\n{text}");
+    }
+
     #[tokio::test]
     async fn a_direct_recording_copies_the_buffer_until_it_is_cancelled() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1064,27 +1289,66 @@ mod tests {
         assert!(recorded.iter().all(|b| *b == 0x47));
     }
 
-    #[tokio::test]
+    /// A tuner that never ends: one packet every 10 ms.
+    struct TickingTuner;
+
+    struct TickingBody;
+
+    #[async_trait::async_trait]
+    impl crate::stream::TunerStreamBody for TickingBody {
+        async fn next_chunk(
+            &mut self,
+        ) -> Result<Option<Vec<u8>>, ferrofin_traits::error::ServiceError> {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            Ok(Some(vec![0x47_u8; 188]))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::stream::TunerStreamSource for TickingTuner {
+        async fn open(
+            &self,
+            _url: &str,
+            _headers: &std::collections::HashMap<String, String>,
+        ) -> Result<Box<dyn crate::stream::TunerStreamBody>, ferrofin_traits::error::ServiceError>
+        {
+            Ok(Box::new(TickingBody))
+        }
+
+        async fn content_type(
+            &self,
+            _url: &str,
+            _headers: &std::collections::HashMap<String, String>,
+        ) -> Option<String> {
+            None
+        }
+    }
+
+    /// On the paused clock: on the wall clock a starved runner could pass the
+    /// duration before the first packet, and the recording was rightly empty.
+    #[tokio::test(start_paused = true)]
     async fn a_direct_recording_from_a_url_stops_at_its_duration() {
         let dir = tempfile::tempdir().expect("temp dir");
         let target = dir.path().join("Url.ts");
-        let tuner = crate::stream::tests::LoopingTuner {
-            chunk: vec![0x47_u8; 188],
-            opens: Arc::new(AtomicUsize::new(0)),
-            content_type: None,
-        };
+        let duration = std::time::Duration::from_millis(80);
+        let started = tokio::time::Instant::now();
         record_direct(
-            &tuner,
+            &TickingTuner,
             &RecordingInput::Url {
                 url: "http://tuner/live".to_owned(),
                 headers: std::collections::HashMap::new(),
             },
             &target,
-            std::time::Duration::from_millis(80),
+            duration,
             &AtomicBool::new(false),
         )
         .await
         .expect("record");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= duration && elapsed < duration * 2,
+            "stopped after {elapsed:?}, not at {duration:?}"
+        );
         let size = tokio::fs::metadata(&target).await.expect("recording").len();
         assert!(size > 0, "the endless tuner must have produced something");
     }
@@ -1167,6 +1431,178 @@ mod tests {
             reads < 100,
             "{reads} empty reads went by before the cancel got a turn"
         );
+    }
+
+    /// A tuner that sends one packet and then hangs up: with a transport error
+    /// (a `Content-Length` it never met), or cleanly.
+    #[derive(Clone, Default)]
+    struct HangUpTuner {
+        fails: bool,
+        /// How long the failing read takes.
+        fails_after: std::time::Duration,
+        /// A stop that lands while the failing read is pending.
+        stop: Option<Arc<AtomicBool>>,
+    }
+
+    struct HangUpBody {
+        sent: bool,
+        tuner: HangUpTuner,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::stream::TunerStreamBody for HangUpBody {
+        async fn next_chunk(
+            &mut self,
+        ) -> Result<Option<Vec<u8>>, ferrofin_traits::error::ServiceError> {
+            if !std::mem::replace(&mut self.sent, true) {
+                return Ok(Some(vec![0x47_u8; 188]));
+            }
+            if self.tuner.fails {
+                tokio::time::sleep(self.tuner.fails_after).await;
+                if let Some(stop) = &self.tuner.stop {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                return Err(ferrofin_traits::error::ServiceError::backend(
+                    "read tuner stream: error decoding response body".to_owned(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::stream::TunerStreamSource for HangUpTuner {
+        async fn open(
+            &self,
+            _url: &str,
+            _headers: &std::collections::HashMap<String, String>,
+        ) -> Result<Box<dyn crate::stream::TunerStreamBody>, ferrofin_traits::error::ServiceError>
+        {
+            Ok(Box::new(HangUpBody {
+                sent: false,
+                tuner: self.clone(),
+            }))
+        }
+
+        async fn content_type(
+            &self,
+            _url: &str,
+            _headers: &std::collections::HashMap<String, String>,
+        ) -> Option<String> {
+            None
+        }
+    }
+
+    /// `CopyUntilCancelled` lets the read's exception out, so `RecordStream`
+    /// records an error and retries; the bytes already copied stay on disk.
+    #[tokio::test]
+    async fn a_direct_recording_cut_off_by_its_tuner_fails_and_keeps_its_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("Cut.ts");
+        let outcome = record_direct(
+            &HangUpTuner {
+                fails: true,
+                ..HangUpTuner::default()
+            },
+            &RecordingInput::Url {
+                url: "http://tuner/live".to_owned(),
+                headers: std::collections::HashMap::new(),
+            },
+            &target,
+            std::time::Duration::from_secs(30),
+            &AtomicBool::new(false),
+        )
+        .await;
+
+        assert!(outcome.is_err(), "a transport error must fail the capture");
+        let recorded = tokio::fs::read(&target).await.expect("recording");
+        assert_eq!(recorded, vec![0x47_u8; 188], "the captured bytes stay");
+    }
+
+    /// A stop that lands while a read is pending, just before that read fails,
+    /// is still the stop (upstream's token would have cancelled the read, a
+    /// Completed): the failure must not turn a cancelled recording into a retry.
+    #[tokio::test]
+    async fn a_direct_recording_whose_read_fails_as_it_is_cancelled_completes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("Stopped.ts");
+        let cancel = Arc::new(AtomicBool::new(false));
+        record_direct(
+            &HangUpTuner {
+                fails: true,
+                fails_after: std::time::Duration::ZERO,
+                stop: Some(Arc::clone(&cancel)),
+            },
+            &RecordingInput::Url {
+                url: "http://tuner/live".to_owned(),
+                headers: std::collections::HashMap::new(),
+            },
+            &target,
+            std::time::Duration::from_secs(30),
+            &cancel,
+        )
+        .await
+        .expect("a read failing after the stop is the stop");
+
+        let recorded = tokio::fs::read(&target).await.expect("recording");
+        assert_eq!(recorded, vec![0x47_u8; 188]);
+    }
+
+    /// `CopyUntilCancelled` keeps reading an ended source until the duration
+    /// or the cancel stops it, and the same token cancels a read the tuner
+    /// never answers, so the recording ends when it was due to either way.
+    #[rstest::rstest]
+    #[case::at_its_duration(std::time::Duration::from_millis(300), None)]
+    #[case::at_its_cancel(
+        std::time::Duration::from_secs(30),
+        Some(std::time::Duration::from_millis(300))
+    )]
+    #[tokio::test]
+    async fn a_direct_recording_whose_tuner_ends_or_goes_silent_stops_when_due(
+        #[case] duration: std::time::Duration,
+        #[case] cancel_after: Option<std::time::Duration>,
+        #[values(false, true)] silent: bool,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("Ended.ts");
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(after) = cancel_after {
+            let stopper = Arc::clone(&cancel);
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                stopper.store(true, Ordering::SeqCst);
+            });
+        }
+        let started = std::time::Instant::now();
+        record_direct(
+            &HangUpTuner {
+                // A read that stays pending for an hour, then fails.
+                fails: silent,
+                fails_after: std::time::Duration::from_secs(3600),
+                stop: None,
+            },
+            &RecordingInput::Url {
+                url: "http://tuner/live".to_owned(),
+                headers: std::collections::HashMap::new(),
+            },
+            &target,
+            duration,
+            &cancel,
+        )
+        .await
+        .expect("record");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(300),
+            "stopped after {elapsed:?}, before it was due to"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the stop never landed: {elapsed:?}"
+        );
+        let recorded = tokio::fs::read(&target).await.expect("recording");
+        assert_eq!(recorded, vec![0x47_u8; 188]);
     }
 
     #[test]

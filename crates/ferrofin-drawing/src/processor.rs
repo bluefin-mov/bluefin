@@ -43,22 +43,23 @@ use ferrofin_traits::drawing::{
     ImageEncoder, ImageProcessor as ImageProcessorTrait, ProcessedImage,
 };
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::options::{ImageCollageOptions, ImageProcessingOptions, ItemImageInfo};
+use ferrofin_traits::options::{
+    ImageCollageOptions, ImageProcessingOptions, ItemImageInfo, file_date_modified,
+};
+use ferrofin_util::ticks::{TICKS_PER_SECOND, UNIX_EPOCH_TICKS};
 use uuid::Uuid;
 
 /// The cache-invalidation version stamped into every resized-image cache key.
 ///
-/// Port of the C# `private const char Version = '3'`: bump it to invalidate all
-/// previously-cached resized images. Surfaced as the default of
-/// [`ImageProcessor::cache_version`] (a configurable setting) rather than a bare
-/// literal, so a host can force a cache flush without a recompile.
+/// Port of the C# `private const char Version` (`'4'` at v12.4): bump it to
+/// invalidate all previously-cached resized images.
 ///
-/// Deliberately ahead of upstream's `'3'`. The JPEG encoder moved from 4:4:4 to
-/// Jellyfin's 4:2:0 chroma subsampling with optimized Huffman tables, so every
-/// image cached by an earlier Ferrofin is stale in a way upstream never had to
-/// invalidate. Without the bump an upgraded install keeps serving the old bytes
-/// from disk forever. The key is Ferrofin-local (its own cache directory) and
-/// never reaches the wire, so this does not diverge from the HTTP contract.
+/// Ferrofin moved to `'4'` while upstream was still at `'3'`, when its JPEG
+/// encoder moved from 4:4:4 to Jellyfin's 4:2:0 chroma subsampling with
+/// optimized Huffman tables: every image cached by an earlier Ferrofin was
+/// stale, and without the bump an upgraded install would keep serving the old
+/// bytes from disk forever. The key is Ferrofin-local (its own cache directory)
+/// and never reaches the wire, so it is not part of the HTTP contract.
 const DEFAULT_CACHE_VERSION: char = '4';
 
 /// The image extensions that require a transparency-preserving output format.
@@ -71,13 +72,9 @@ const TRANSPARENT_IMAGE_TYPES: [&str; 4] = [".png", ".webp", ".gif", ".svg"];
 /// passes through untouched. Port of the C# `MediaTypeNames.Image.Gif` check.
 const GIF_MIME_TYPE: &str = "image/gif";
 
-/// The number of `.NET` ticks (100-nanosecond intervals) in one second.
-const TICKS_PER_SECOND: i64 = 10_000_000;
-
 /// The offset, in seconds, from the `.NET` `DateTime` epoch (`0001-01-01`) to
-/// the Unix epoch (`1970-01-01`). `62_135_596_800 * TICKS_PER_SECOND` is the
-/// well-known `621_355_968_000_000_000` Unix-epoch tick constant.
-const DOTNET_EPOCH_UNIX_OFFSET_SECS: i64 = 62_135_596_800;
+/// the Unix epoch (`1970-01-01`): 62 135 596 800.
+const DOTNET_EPOCH_UNIX_OFFSET_SECS: i64 = UNIX_EPOCH_TICKS / TICKS_PER_SECOND;
 
 /// Read-only filesystem metadata the [`process_image`](ImageProcessor::process_image)
 /// pipeline needs, behind a seam so tests can fake it.
@@ -120,15 +117,12 @@ impl FileMeta for StdFileMeta {
         std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
     }
 
-    /// Port of `IFileSystem.GetLastWriteTimeUtc`. Falls back to [`Utc::now`] when
-    /// the file cannot be stat'd (mirroring the C# fallback to `DateTime.MinValue`
-    /// only loosely — the value is used solely as the returned
-    /// [`ProcessedImage::date_modified`], never re-hashed).
+    /// Port of `IFileSystem.GetLastWriteTimeUtc`: [`file_date_modified`], which
+    /// falls back to [`Utc::now`] when the file cannot be stat'd (mirroring the
+    /// C# fallback to `DateTime.MinValue` only loosely — the value is used solely
+    /// as the returned [`ProcessedImage::date_modified`], never re-hashed).
     fn last_write_time_utc(&self, path: &str) -> DateTime<Utc> {
-        match std::fs::metadata(path).and_then(|m| m.modified()) {
-            Ok(modified) => DateTime::<Utc>::from(modified),
-            Err(_) => Utc::now(),
-        }
+        file_date_modified(Path::new(path))
     }
 }
 
@@ -153,16 +147,15 @@ pub struct ImageProcessor<F = StdFileMeta> {
     /// shared with the blocking-pool tasks that call it.
     file_meta: Arc<F>,
 
-    /// The cache-invalidation version stamped into every cache key. Defaults to
-    /// [`DEFAULT_CACHE_VERSION`]; a configurable setting so a host can force a
-    /// cache flush.
+    /// The cache-invalidation version stamped into every cache key: upstream's
+    /// `Version` constant, [`DEFAULT_CACHE_VERSION`]. Only tests override it.
     cache_version: char,
 }
 
 impl ImageProcessor<StdFileMeta> {
     /// Constructs an [`ImageProcessor`] over `encoder`, caching resized images
     /// beneath `image_cache_path`, using the real `std::fs`-backed [`FileMeta`]
-    /// and the default [`cache_version`](Self::with_cache_version) of `'4'`.
+    /// and the cache version `'4'` (upstream's `Version`).
     #[must_use]
     pub fn new(encoder: Arc<dyn ImageEncoder>, image_cache_path: impl Into<DirectoryPath>) -> Self {
         Self {
@@ -179,8 +172,9 @@ impl ImageProcessor<StdFileMeta> {
 }
 
 impl<F: FileMeta> ImageProcessor<F> {
-    /// Constructs an [`ImageProcessor`] with an explicit [`FileMeta`] seam (used
-    /// by tests to supply a fake filesystem).
+    /// Constructs an [`ImageProcessor`] with an explicit [`FileMeta`] seam, so a
+    /// test can supply a fake filesystem.
+    #[cfg(test)]
     #[must_use]
     pub fn with_file_meta(
         encoder: Arc<dyn ImageEncoder>,
@@ -208,8 +202,9 @@ impl<F: FileMeta> ImageProcessor<F> {
         self
     }
 
-    /// Overrides the [`cache_version`](DEFAULT_CACHE_VERSION) stamped into cache
-    /// keys. Bumping it invalidates every previously-cached resized image.
+    /// Overrides the `cache_version` (default `DEFAULT_CACHE_VERSION`) stamped
+    /// into cache keys. Bumping it invalidates every previously-cached resized image.
+    #[cfg(test)]
     #[must_use]
     pub fn with_cache_version(mut self, version: char) -> Self {
         self.cache_version = version;
@@ -422,10 +417,11 @@ impl<F: FileMeta> ImageProcessor<F> {
 }
 
 /// The 25 container/extension formats the processor advertises as readable
-/// input. Port of the C# `SupportedInputFormats` set (order preserved; the
-/// lookup itself is case-insensitive in C#, but the set is only ever surfaced,
-/// not matched against, in this unit).
-const SUPPORTED_INPUT_FORMATS: [&str; 25] = [
+/// input, without the dot. Port of `ImageProcessor.SupportedInputFormats`
+/// (order preserved), which `PhotoResolver.IsImageFile` tests a file's
+/// extension against, case-insensitively, to decide it is a photo. Not the
+/// encoder's list, which is `image_encoder`'s own.
+pub const SUPPORTED_INPUT_FORMATS: [&str; 25] = [
     "tiff", "tif", "jpeg", "jpg", "png", "cr2", "crw", "nef", "orf", "pef", "arw", "webp", "gif",
     "bmp", "erf", "raf", "rw2", "nrw", "dng", "ico", "astc", "ktx", "pkm", "wbmp", "avif",
 ];
@@ -447,7 +443,7 @@ fn extension_of(path: &str) -> String {
 /// sees it: a size that rounds an axis to 0, a source the decoder rejects
 /// (corrupt, truncated, a read error mid-decode), one over the
 /// [`ImageLimits`](crate::ImageLimits), a resize past their budget, a JPEG
-/// output past 65535 px, or a WebP output past 16383 px. A failed encode writes no
+/// output past 65500 px, or a WebP output past 16383 px. A failed encode writes no
 /// cache file, so it recurs on every request for that image and its volume
 /// grows with items × requests; LOGGING.md §1 keeps that at `debug`.
 /// Everything else (cache-dir I/O, an unreadable or removed source, codec or
@@ -847,8 +843,8 @@ impl<F: FileMeta + 'static> ImageProcessor<F> {
 mod tests {
     //! Round-trip cases transliterated from `ImageProcessor.cs`: the cache tag is
     //! a stable 32-char hex sensitive to path and ticks; the cache key changes per
-    //! option and carries `v=3`; default options pass the original through; a
-    //! resize produces then hits the cache.
+    //! option and carries `v=` and [`DEFAULT_CACHE_VERSION`]; default options pass
+    //! the original through; a resize produces then hits the cache.
     use super::*;
     use crate::error::DrawingError;
     use crate::image_encoder::ImageCrateEncoder;
@@ -1815,9 +1811,9 @@ mod tests {
             // stats on the blocking pool before it takes a slot, so requests
             // spawned together take the slots in no fixed order, and the one
             // aborted below could be the queued one rather than an encode.
-            let mut tasks: Vec<_> = (0..limit)
-                .map(|i| request(Arc::clone(&processor), 100 + i32::try_from(i).unwrap()))
-                .collect();
+            let mut tasks: Vec<_> = Vec::from_fn(limit, |i| {
+                request(Arc::clone(&processor), 100 + i32::try_from(i).unwrap())
+            });
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 work.entered.acquire_many(u32::try_from(limit).unwrap()),
@@ -1909,7 +1905,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .forget();
-        let mut waiters: Vec<_> = (0..WAITERS).map(|_| request(100)).collect();
+        let mut waiters: Vec<_> = Vec::from_fn(WAITERS, |_| request(100));
         let mut first = Some(first);
         if drop_first {
             let first = first.take().unwrap();

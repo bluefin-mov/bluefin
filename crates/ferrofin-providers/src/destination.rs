@@ -8,7 +8,10 @@
 //! link and the WASM plugin host:
 //! [`is_private_address`] names the ranges, a [`DestinationPolicy`] decides
 //! which of them a fetch may still reach, and [`PublicOnlyResolver`] applies
-//! the policy to every name a client resolves.
+//! the policy to every name a client resolves. Behind a proxy, which resolves
+//! names itself, a name is also vetted before each request, and the proxied
+//! client's resolver ([`PublicOnlyResolver::except_proxies`]) exempts only the
+//! proxies' own names.
 //!
 //! Jellyfin has no destination policy (`Jellyfin.Server/Startup.cs` gives its
 //! HTTP clients redirects and no address filter). The guard is an accepted
@@ -107,7 +110,8 @@ impl DestinationPolicy for fn(IpAddr) -> bool {
 }
 
 /// Why a destination was refused. Carried through reqwest's error chain by
-/// [`PublicOnlyResolver`], so a caller can tell its user exactly that.
+/// [`PublicOnlyResolver`], so a caller can tell its user exactly that. It
+/// also carries a failed lookup of a proxy's own name.
 #[derive(Debug)]
 pub enum DestinationRefused {
     /// The name resolves to an address the policy denies.
@@ -119,14 +123,14 @@ pub enum DestinationRefused {
     },
     /// The name does not resolve.
     Unresolvable {
-        /// The URL's host.
+        /// The name looked up: the URL's host, or a proxy's.
         host: String,
         /// The resolver's error.
         error: std::io::Error,
     },
     /// The name resolves to nothing.
     Empty {
-        /// The URL's host.
+        /// The name looked up: the URL's host, or a proxy's.
         host: String,
     },
 }
@@ -214,6 +218,34 @@ impl PublicOnlyResolver {
     pub fn new(policy: Arc<dyn DestinationPolicy>) -> Self {
         Self { policy }
     }
+
+    /// A proxied client's resolver: [`Self::new`], except that the proxies'
+    /// own names (`proxies`, from [`environment_proxies`]) resolve as the
+    /// system answers, since a proxy may well be private. A name sent through
+    /// a proxy never reaches it; a host reached directly does (one `NO_PROXY`
+    /// lists, or of a scheme no proxy variable covers), and is vetted at
+    /// connect like any other, so nothing has to be remembered per host
+    /// (gl-1795). A request made directly to a proxy's own name is vetted
+    /// only before it is sent (`resolve_vetted`), not again at connect: that
+    /// name is the operator's, and its connections already took the system's
+    /// answer.
+    #[must_use]
+    pub fn except_proxies(policy: Arc<dyn DestinationPolicy>, proxies: Vec<String>) -> Self {
+        Self::new(Arc::new(ExceptProxies { proxies, policy }))
+    }
+}
+
+/// `policy`, refusing nothing for the names in `proxies` (as hosts compare).
+struct ExceptProxies {
+    proxies: Vec<String>,
+    policy: Arc<dyn DestinationPolicy>,
+}
+
+#[async_trait]
+impl DestinationPolicy for ExceptProxies {
+    async fn refuses(&self, host: &str, address: IpAddr) -> bool {
+        !self.proxies.contains(&normalized_host(host)) && self.policy.refuses(host, address).await
+    }
 }
 
 impl reqwest::dns::Resolve for PublicOnlyResolver {
@@ -229,15 +261,20 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     }
 }
 
-/// Whether the environment configures an outbound proxy reqwest would use:
-/// a non-empty `ALL_PROXY`, `HTTP_PROXY` or `HTTPS_PROXY`, in either case.
-/// `var` reads the environment (`std::env::var_os`, or a test's map).
+/// The hosts of the outbound proxies the environment configures, as hosts
+/// compare, or `None` when it configures none: a non-empty `ALL_PROXY`,
+/// `HTTP_PROXY` or `HTTPS_PROXY`, in either case, is one (a value without a
+/// scheme is read as `http://`, as reqwest reads it). `var` reads the
+/// environment (`std::env::var_os`, or a test's map).
 ///
 /// A proxy resolves the destination itself, out of a resolver's sight, so a
 /// guarded client that honours it must vet each name before it sends.
-/// Over-reporting only sends fetches down that path, which vets them too.
-pub fn environment_proxy(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
-    [
+/// Over-reporting only sends fetches down that path, which vets them too; a
+/// proxy name missed would be vetted like any other name, refused if private.
+pub fn environment_proxies(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Vec<String>> {
+    let values: Vec<_> = [
         "ALL_PROXY",
         "all_proxy",
         "HTTP_PROXY",
@@ -246,7 +283,25 @@ pub fn environment_proxy(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bo
         "https_proxy",
     ]
     .iter()
-    .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+    .filter_map(|name| var(name).filter(|value| !value.is_empty()))
+    .collect();
+    if values.is_empty() {
+        return None;
+    }
+    Some(
+        values
+            .iter()
+            .filter_map(|value| {
+                let value = value.to_str()?.trim();
+                let url = if value.contains("://") {
+                    reqwest::Url::parse(value)
+                } else {
+                    reqwest::Url::parse(&format!("http://{value}"))
+                };
+                url.ok()?.host_str().map(normalized_host)
+            })
+            .collect(),
+    )
 }
 
 /// `host` as hosts are compared: lower case, without the brackets of an IPv6
@@ -302,7 +357,13 @@ impl PrivateAllowList {
 
     /// One entry: a network in CIDR form, an address, or a host name.
     fn entry(entry: &str) -> Result<Entry, &'static str> {
-        if entry.contains('/') {
+        if let Some((address, _)) = entry.split_once('/') {
+            // As strict as a bare address below: an old numeric spelling
+            // (`0x7f.1`, octal `010`) that the network parser reads as .NET
+            // does is refused, not taken for another network.
+            if address.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
+                return Err("is not a network in CIDR form (address/prefix length)");
+            }
             return ferrofin_networking::net_utils::try_parse_to_subnet(entry, false)
                 .map(|data| Entry::Network(data.subnet))
                 .ok_or("is not a network in CIDR form (address/prefix length)");
@@ -528,9 +589,9 @@ mod tests {
                     .map(|(_, value)| std::ffi::OsString::from(*value))
             }
         };
-        assert!(!environment_proxy(env(&[])));
-        assert!(!environment_proxy(env(&[("HTTP_PROXY", "")])));
-        assert!(!environment_proxy(env(&[("NO_PROXY", "*")])));
+        assert_eq!(environment_proxies(env(&[])), None);
+        assert_eq!(environment_proxies(env(&[("HTTP_PROXY", "")])), None);
+        assert_eq!(environment_proxies(env(&[("NO_PROXY", "*")])), None);
         for name in [
             "ALL_PROXY",
             "all_proxy",
@@ -541,8 +602,27 @@ mod tests {
         ] {
             let set: &'static [(&'static str, &'static str)] =
                 Box::leak(vec![(name, "http://proxy:3128")].into_boxed_slice());
-            assert!(environment_proxy(env(set)), "{name}");
+            assert_eq!(
+                environment_proxies(env(set)),
+                Some(vec!["proxy".to_owned()]),
+                "{name}"
+            );
         }
+        // Every variable's proxy, as hosts compare; a value reqwest reads as
+        // `http://` without a scheme; one that names no host still counts.
+        assert_eq!(
+            environment_proxies(env(&[
+                ("HTTP_PROXY", "http://user:secret@Proxy.LAN.:3128"),
+                ("https_proxy", "tls-proxy.lan:8443"),
+                ("ALL_PROXY", "socks5h://[fd00::1]:1080"),
+                ("all_proxy", "::"),
+            ])),
+            Some(vec![
+                "fd00::1".to_owned(),
+                "proxy.lan".to_owned(),
+                "tls-proxy.lan".to_owned(),
+            ])
+        );
     }
 
     #[rstest]
@@ -554,6 +634,7 @@ mod tests {
     #[case::address("192.168.1.20", "nas.lan", "192.168.1.20", true)]
     #[case::other_address("192.168.1.20", "nas.lan", "192.168.1.21", false)]
     #[case::bracketed_v6("[fd00::5]", "x", "fd00::5", true)]
+    #[case::bracketed_v6_network("[fd00::]/8", "x", "fd12::1", true)]
     #[case::host_name_any_address("NAS.lan", "nas.LAN", "10.9.9.9", true)]
     #[case::host_name_trailing_dot("nas.lan", "nas.lan.", "10.9.9.9", true)]
     #[case::other_host_name("nas.lan", "router.lan", "10.9.9.9", false)]
@@ -585,6 +666,11 @@ mod tests {
     #[case::unspecified("0.0.0.0")]
     #[case::unspecified_v6("::")]
     #[case::rewritten_by_a_url("0x7f.1")]
+    #[case::numeric_network("0x7f.1/8")]
+    #[case::octal_network("192.168.010.0/24")]
+    #[case::bare_integer_network("0/0")]
+    #[case::scoped_network("fe80::%eth0/10")]
+    #[case::network_with_a_port("[fd00::]:80/8")]
     #[case::wildcard("*")]
     #[case::wildcard_domain("*.lan")]
     fn a_bad_entry_is_refused_and_allows_nothing(#[case] entry: &str) {
@@ -696,5 +782,69 @@ mod tests {
             lookup("name.invalid", 80).await,
             Err(DestinationRefused::Unresolvable { .. } | DestinationRefused::Empty { .. })
         ));
+    }
+
+    /// A proxied client's resolver gives a proxy's own name the system's
+    /// answer, private or not, and vets every other name: what reaches it is
+    /// a host reached directly, not through the proxy (gl-1795).
+    #[tokio::test]
+    async fn the_proxied_resolver_vets_every_name_but_the_proxies() {
+        use reqwest::dns::Resolve as _;
+        let policy: Arc<dyn DestinationPolicy> = Arc::new(is_private_address as fn(IpAddr) -> bool);
+        let proxy =
+            PublicOnlyResolver::except_proxies(Arc::clone(&policy), vec!["localhost".into()]);
+        let mut answer = proxy
+            .resolve("LocalHost".parse().expect("name"))
+            .await
+            .expect("the system's answer");
+        assert!(answer.all(|address| address.ip().is_loopback()));
+
+        let other = PublicOnlyResolver::except_proxies(policy, vec!["proxy.lan".into()]);
+        let Err(error) = other.resolve("localhost".parse().expect("name")).await else {
+            panic!("a loopback name that is no proxy's was resolved");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<DestinationRefused>(),
+                Some(DestinationRefused::Private { host, .. }) if host == "localhost"
+            ),
+            "{error}"
+        );
+    }
+
+    /// A private proxy is reached by its own name through a proxied client:
+    /// the host [`environment_proxies`] reads from the variable is the name
+    /// reqwest asks the resolver for. The target is the proxy's to resolve
+    /// (this one resolves nowhere).
+    #[tokio::test]
+    async fn a_private_proxy_is_reached_by_the_name_its_variable_gives() {
+        use crate::mock_http::MockServer;
+        let proxy = MockServer::start_raw(vec![MockServer::raw_ok("", b"ok")]).await;
+        let port = proxy.base_url.rsplit(':').next().expect("port");
+        let value = format!("LocalHost:{port}");
+        let hosts = environment_proxies(|name| {
+            (name == "HTTP_PROXY").then(|| std::ffi::OsString::from(&value))
+        })
+        .expect("a proxy");
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://{value}")).expect("proxy"))
+            .dns_resolver(Arc::new(PublicOnlyResolver::except_proxies(
+                Arc::new(is_private_address as fn(IpAddr) -> bool),
+                hosts,
+            )))
+            .build()
+            .expect("client");
+        let response = client
+            .get("http://images.invalid/a.png")
+            .send()
+            .await
+            .expect("sent through the proxy");
+        assert_eq!(response.text().await.expect("body"), "ok");
+        assert_eq!(proxy.requests(), 1);
+        assert!(
+            proxy.heads()[0].starts_with("get http://images.invalid/a.png "),
+            "{:?}",
+            proxy.heads()
+        );
     }
 }

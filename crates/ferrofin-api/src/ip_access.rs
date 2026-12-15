@@ -110,7 +110,7 @@ pub async fn ip_access_layer(
     let ip = if direct.is_some() {
         peer
     } else {
-        state.client_address_for(peer, &crate::state::forwarded_for(request.headers()))
+        state.client_address_for(peer, request.headers())
     };
     request.extensions_mut().insert(ResolvedClientAddress(ip));
     // Absent where the accept loop could not read the connection's local
@@ -134,6 +134,7 @@ pub async fn ip_access_layer(
     }
     Response::builder()
         .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        .extension(crate::error::FailureLogged)
         .body(axum::body::Body::empty())
         .unwrap_or_default()
 }

@@ -16,13 +16,16 @@
 //!
 //! The views follow the user's display preferences: libraries the user grouped
 //! (`GroupedFolders`) become one Movies and one TV Shows view
-//! ([`FerrofinUserViewManager::with_grouped_views`]), hidden views
+//! (`FerrofinUserViewManager::with_grouped_views`), hidden views
 //! (`MyMediaExcludes`) are left out, and the saved order (`OrderedViews`) is
 //! kept.
 //!
-//! TODO(parity, open work item gl-346): `GetUserViews`' channel views
-//! (`IncludeExternalContent`) and preset views (`PresetViews`, shadow views of
-//! a library) are not built yet.
+//! The request's `UserViewQuery` is honoured too: `IncludeExternalContent`
+//! false leaves out the Live TV view, and a library whose type `PresetViews`
+//! names is listed as its shadow view (`GetShadowView`).
+//!
+//! TODO(parity, open work item gl-298): `IncludeExternalContent` also lists
+//! the channels upstream; Ferrofin has no channel seam, so there are none.
 
 use ferrofin_util::directory_path::DirectoryPath;
 use std::collections::HashMap;
@@ -42,9 +45,10 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{UserManager, UserViewManager, VirtualFolderManager};
 use ferrofin_traits::localization::LocalizationManager;
 use ferrofin_traits::options::{
-    DtoOptions, InternalItemsQuery, LATEST_ITEMS_FALLBACK_LIMIT, LatestItemsQuery,
+    DtoOptions, InternalItemsQuery, LATEST_ITEMS_FALLBACK_LIMIT, LatestItemsQuery, UserViewQuery,
 };
 use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository};
+use ferrofin_traits::providers::GeneratedImageProvider;
 
 use crate::item_type_lookup;
 use crate::kinds;
@@ -62,6 +66,67 @@ use ferrofin_util::sort_name::create_sort_name;
 /// 10.11.8 database stores `%MetadataPath%/views/livetv`; Ferrofin resolves the
 /// token, hence the suffix match.
 pub(crate) const LIVE_TV_VIEW_PATH_SUFFIX: &str = "/views/livetv";
+
+/// Whether `GetNamedView` or `GetShadowView` queues the forced refresh of a
+/// user's view or a shadow view it found (`LibraryManager.cs:3095-3115`,
+/// `:3168-3187`): it was never refreshed, its last refresh is
+/// `_viewRefreshInterval` (24 hours, `:101`) old or older, or its display
+/// parent, when it has one, was saved since.
+fn view_refresh_due(
+    view: &BaseItemEntity,
+    display_parent: Option<&BaseItemEntity>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let Some(refreshed) = view.date_last_refreshed else {
+        return true;
+    };
+    now - refreshed >= chrono::TimeDelta::hours(24)
+        || display_parent
+            .and_then(|parent| parent.date_last_saved)
+            .is_some_and(|saved| saved > refreshed)
+}
+
+/// What the refresh `GetNamedView` and `GetShadowView` queue for a view
+/// leaves on its row, made at once as the view's save
+/// (`MetadataService.RefreshMetadata`, `MetadataService.cs:223,242-256`): the
+/// restat of its directory leaves no `DateModified` (D2), and the refresh
+/// is stamped. The save stamps `DateLastSaved`: an update with its own time,
+/// and an insert as the row carries it, so a new view's caller sets it too.
+async fn stamp_view_refresh(row: &mut BaseItemEntity, now: chrono::DateTime<Utc>) {
+    ferrofin_providers::provider_manager::restat_directory(row).await;
+    row.date_last_refreshed = Some(now);
+}
+
+/// When `dir`, the directory `GetNamedView` just created for a view, was
+/// created (`DirectoryInfo.CreationTimeUtc`), or `fallback` when it cannot
+/// be read.
+async fn view_directory_created(
+    dir: &std::path::Path,
+    fallback: chrono::DateTime<Utc>,
+) -> chrono::DateTime<Utc> {
+    tokio::fs::metadata(dir)
+        .await
+        .ok()
+        .map_or(fallback, |meta| {
+            crate::library_scan::created_and_modified(&meta).0
+        })
+}
+
+/// Saves a stored view refreshed ([`stamp_view_refresh`]); `view` names its
+/// kind in the log. Upstream queues this refresh, so it never fails the
+/// listing: a failure is logged, the row stays due, and the next listing
+/// retries it.
+async fn save_view_refresh(
+    persistence: &dyn ItemPersistenceService,
+    row: &mut BaseItemEntity,
+    now: chrono::DateTime<Utc>,
+    view: &str,
+) {
+    stamp_view_refresh(row, now).await;
+    if let Err(err) = persistence.save_items(std::slice::from_ref(row)).await {
+        tracing::warn!(%err, item_id = %row.id, view, "view refresh failed");
+    }
+}
 
 /// Whether `path` is the Live TV view's, in either separator — C# builds it
 /// with `Path.Combine`, so a database adopted from a Windows Jellyfin stores
@@ -125,12 +190,7 @@ pub(crate) fn is_folders_view_fields(
     }
     let data = crate::item_data::parse_data(blob);
     match data.get("ViewType") {
-        Some(value) => {
-            value.as_i64() == Some(12)
-                || value
-                    .as_str()
-                    .is_some_and(|value| value.eq_ignore_ascii_case("folders"))
-        }
+        Some(value) => CollectionType::from_data_member(value) == Some(CollectionType::folders),
         None => path.is_some_and(|path| path.replace('\\', "/").ends_with("/views/folders")),
     }
 }
@@ -177,6 +237,9 @@ pub struct FerrofinUserViewManager {
     /// The batched `IsVisible` evaluator. Without it (unit tests) an item the
     /// user-scoped query returns counts as visible.
     visibility: Option<Arc<crate::item_visibility::ItemVisibility>>,
+    /// The view refresh's image provider (`DynamicImageProvider`), set by the
+    /// composition root. `None` in unit tests: a view then gets no collage.
+    generated_images: Option<Arc<dyn GeneratedImageProvider>>,
 }
 
 impl std::fmt::Debug for FerrofinUserViewManager {
@@ -186,6 +249,7 @@ impl std::fmt::Debug for FerrofinUserViewManager {
             .field("has_user_root", &self.user_root.is_some())
             .field("has_virtual_folders", &self.virtual_folders.is_some())
             .field("metadata_path", &self.metadata_path)
+            .field("has_generated_images", &self.generated_images.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -226,19 +290,18 @@ pub(crate) fn grouped_view_id(
     )
 }
 
-/// A library's collection type as `CollectionFolder.CollectionType` reads it:
-/// the `CollectionType` its row's `Data` carries, lower-cased. A mixed library
+/// A library's collection type as `CollectionFolder.CollectionType` reads it
+/// ([`crate::item_data::stored_collection_type`]). A mixed library
 /// (`mixed.collection`) has none, as upstream parses it.
 fn library_collection_type(row: &BaseItemEntity) -> Option<String> {
     crate::item_data::stored_collection_type(row.data.as_deref())
-        .filter(|collection_type| collection_type != "mixed")
 }
 
 /// C# `LibraryManager.GetShadowViewId`: the shadow view built from a library,
 /// `GetNewItemId("38_namedview_" + name + parentId + viewType,
-/// typeof(UserView))`, the parent id in its default (`D`) form. Ferrofin builds
-/// no shadow views, but a database adopted from Jellyfin can hold their ids in
-/// users' preferences.
+/// typeof(UserView))`, the parent id in its default (`D`) form: the id of
+/// [`FerrofinUserViewManager::shadow_view`], which a database adopted from
+/// Jellyfin can also hold in users' preferences.
 pub(crate) fn shadow_view_id(
     derivation: &item_type_lookup::IdDerivation,
     name: &str,
@@ -249,6 +312,33 @@ pub(crate) fn shadow_view_id(
         derivation,
         BaseItemKind::UserView,
         &format!("38_namedview_{name}{}{view_type}", parent_id.hyphenated()),
+    )
+}
+
+/// The id of a view's sub-view (`UserViewManager.GetUserSubViewWithName`,
+/// `UserViewManager.cs:187-192`, v12.4): `GetNamedView(name, parentId,
+/// viewType, sortName, uniqueId)`'s `GetNewItemId("37_namedview_" +
+/// parent("N") + viewType + uniqueId, typeof(UserView))`
+/// (`LibraryManager.cs:3199-3215`), `uniqueId` being `parentId + "subview" +
+/// viewType` with the parent in its default (`D`) form. A nil parent has no
+/// `N` part.
+pub(crate) fn sub_view_id(
+    derivation: &item_type_lookup::IdDerivation,
+    parent_id: Uuid,
+    view_type: &str,
+) -> Option<Uuid> {
+    let parent = if parent_id.is_nil() {
+        String::new()
+    } else {
+        parent_id.simple().to_string()
+    };
+    item_type_lookup::derive_item_id_with(
+        derivation,
+        BaseItemKind::UserView,
+        &format!(
+            "37_namedview_{parent}{view_type}{}subview{view_type}",
+            parent_id.hyphenated()
+        ),
     )
 }
 
@@ -268,6 +358,7 @@ impl FerrofinUserViewManager {
             users: None,
             visibility: None,
             metadata_path: None,
+            generated_images: None,
         }
     }
 
@@ -285,7 +376,10 @@ impl FerrofinUserViewManager {
 
     /// `GetNamedView(name, folders, "")`: localization changes the display name
     /// while the type/path-derived id stays stable. Disabled views remain stored
-    /// so the user's hidden-view preferences survive a later re-enable.
+    /// so the user's hidden-view preferences survive a later re-enable. A new
+    /// view is dated from its directory and saved as the refresh queued for it
+    /// leaves it ([`stamp_view_refresh`]); that refresh is never repeated for
+    /// the view's age (`LibraryManager.cs:3002-3052`).
     async fn folders_view(&self) -> Result<Option<BaseItemEntity>, ServiceError> {
         let (Some(configuration), Some(persistence), Some(metadata_path)) =
             (&self.configuration, &self.persistence, &self.metadata_path)
@@ -346,9 +440,9 @@ impl FerrofinUserViewManager {
                 })
         });
         if same_path
-            && previous
-                .as_ref()
-                .is_some_and(|row| row.name.as_deref() == Some(name.as_str()))
+            && previous.as_ref().is_some_and(|row| {
+                row.name.as_deref() == Some(name.as_str()) && row.date_last_refreshed.is_some()
+            })
         {
             return Ok(previous);
         }
@@ -366,12 +460,9 @@ impl FerrofinUserViewManager {
             let metadata = tokio::fs::metadata(&view_path).await.map_err(|error| {
                 ServiceError::backend(format!("read folders view directory dates: {error}"))
             })?;
-            row.date_created = metadata
-                .created()
-                .or_else(|_| metadata.modified())
-                .ok()
-                .map(chrono::DateTime::<Utc>::from);
-            row.date_modified = metadata.modified().ok().map(chrono::DateTime::<Utc>::from);
+            let (created, modified) = crate::library_scan::created_and_modified(&metadata);
+            row.date_created = Some(created);
+            row.date_modified = Some(modified);
         }
         row.id = ferrofin_db::store::guid_to_db(id);
         item_type_lookup::stored_type_name(BaseItemKind::UserView)
@@ -384,6 +475,14 @@ impl FerrofinUserViewManager {
         row.parent_id = None;
         row.is_folder = true;
         row.date_created = row.date_created.or_else(|| Some(Utc::now()));
+        // The refresh queued for a new or renamed view saves only as a first
+        // refresh (`MetadataService.cs:95,242`); a view an earlier build stored
+        // without one gets it here too.
+        if row.date_last_refreshed.is_none() {
+            let now = Utc::now();
+            stamp_view_refresh(&mut row, now).await;
+            row.date_last_saved = Some(now);
+        }
         let mut data = crate::item_data::parse_data(row.data.as_deref());
         data.insert("ViewType".to_owned(), serde_json::json!("folders"));
         row.data = Some(serde_json::Value::Object(data).to_string());
@@ -405,6 +504,14 @@ impl FerrofinUserViewManager {
     #[must_use]
     pub fn with_users(mut self, users: Arc<dyn UserManager>) -> Self {
         self.users = Some(users);
+        self
+    }
+
+    /// Wires the image provider a view's refresh runs (see the
+    /// `generated_images` field). Called once by the composition root.
+    #[must_use]
+    pub fn with_generated_images(mut self, provider: Arc<dyn GeneratedImageProvider>) -> Self {
+        self.generated_images = Some(provider);
         self
     }
 
@@ -540,14 +647,20 @@ impl FerrofinUserViewManager {
                         .and_then(|u| Uuid::parse_str(u).ok())
                         .is_none_or(|u| u.is_nil());
                 };
-                let Some(view_type) = data.get("ViewType").and_then(serde_json::Value::as_str)
-                else {
-                    return true;
+                let view_type = match data.get("ViewType") {
+                    None | Some(serde_json::Value::Null) => return true,
+                    Some(stored) => CollectionType::from_data_member(stored),
                 };
                 let Ok(id) = Uuid::parse_str(&row.id) else {
                     return false;
                 };
-                self.user_named_view_id(user_id, parent, view_type) == Some(id)
+                // `GetNamedViewId` hashes `viewType?.ToString() ?? ""` of the
+                // bound value: a stored `"Movies"` or `1` names the same view
+                // as `"movies"`, and a value that binds to none (`""` too)
+                // hashes as none. Only an absent or `null` member is kept
+                // unchecked.
+                let view_type = view_type.map_or_default(CollectionType::json_name);
+                self.user_named_view_id(user_id, parent, &view_type) == Some(id)
             })
             .collect()
     }
@@ -575,8 +688,8 @@ impl FerrofinUserViewManager {
             // Reading it here keeps this off the virtual-folder listing, which
             // walks the library root and every options file per call — that
             // cost doubled `/Users/{id}/Views` on the bench when tried.
-            // Both read the way their DTOs read them: case-insensitively, and
-            // a numeric `ViewType` from an adopted blob by its discriminant.
+            // Both bind the way their DTOs read them
+            // (`CollectionType::from_item_data`).
             let collection_type = if Some(row.type_.as_str()) == user_view {
                 crate::user_view_repository::view_type_of(row.data.as_deref())
             } else {
@@ -706,7 +819,11 @@ impl FerrofinUserViewManager {
     /// [`grouped_view_id`], created on first read under
     /// `{InternalMetadataPath}/views/{id N}` with its `ViewType` and `UserId`,
     /// and renamed when the server-localized `name_key` reads differently.
-    /// `None` without an item store and a metadata path.
+    /// It is dated from its directory and refreshed when new and then whenever
+    /// [`view_refresh_due`] says, with no display parent (`:3095-3115`); the
+    /// refresh is its save ([`save_view_refresh`]) and its collage
+    /// ([`Self::queue_view_image`]). `None` without an item store and a
+    /// metadata path.
     async fn grouped_view(
         &self,
         user_id: Uuid,
@@ -730,30 +847,318 @@ impl FerrofinUserViewManager {
                 row.name = Some(name);
                 persistence.save_items(std::slice::from_ref(&row)).await?;
             }
+            let now = Utc::now();
+            if view_refresh_due(&row, None, now) {
+                let first = row.date_last_refreshed.is_none();
+                // A view an earlier build wrote has no `ForcedSortName`.
+                row.forced_sort_name.get_or_insert_default();
+                save_view_refresh(persistence.as_ref(), &mut row, now, "grouped").await;
+                self.queue_view_image(&row, user_id, first);
+            }
             return Ok(Some(row));
         }
         let view_path = metadata_path.join("views").join(id.simple().to_string());
         tokio::fs::create_dir_all(&view_path)
             .await
             .map_err(|e| ServiceError::backend(format!("create grouped view directory: {e}")))?;
+        // The refresh follows the creation, as upstream's queued one does.
+        let refreshed = Utc::now();
+        let created = view_directory_created(&view_path, refreshed).await;
         let data = serde_json::json!({
             "ViewType": view_type,
             "UserId": user_id.simple().to_string(),
         });
-        let entity = BaseItemEntity {
+        let mut entity = BaseItemEntity {
             id: ferrofin_db::store::guid_to_db(id),
             type_: item_type_lookup::stored_type_name(BaseItemKind::UserView)
                 .unwrap_or_default()
                 .to_owned(),
+            // `GetUserView(parents, …)` passes `string.Empty` as the
+            // `ForcedSortName`: the sort name comes from the name.
             sort_name: Some(create_sort_name(&name)),
+            forced_sort_name: Some(String::new()),
             name: Some(name),
             path: Some(view_path.to_string_lossy().into_owned()),
             parent_id: None,
             is_folder: true,
-            date_created: Some(Utc::now()),
+            date_created: Some(created),
+            date_last_saved: Some(refreshed),
             data: Some(data.to_string()),
             ..BaseItemEntity::default()
         };
+        stamp_view_refresh(&mut entity, refreshed).await;
+        persistence
+            .save_items(std::slice::from_ref(&entity))
+            .await?;
+        self.queue_view_image(&entity, user_id, true);
+        Ok(Some(entity))
+    }
+
+    /// The image part of the refresh `GetNamedView` queues for a user's
+    /// `view`: its `DynamicImageProvider`, which draws a movies, TV shows or
+    /// playlists view's collage (`MetadataService.RefreshWithProviders`' custom
+    /// providers). It runs every provider on the view's `first` refresh
+    /// (`isFirstRefresh`) and is otherwise gated by the provider's own
+    /// `HasChanged`; a locked view runs none. Upstream queues the refresh, so
+    /// this runs in the background, in a root span of its own (LOGGING.md,
+    /// rule 4), and never holds up or fails the listing; a failure is logged.
+    /// A no-op without an image provider wired.
+    fn queue_view_image(&self, view: &BaseItemEntity, user_id: Uuid, first: bool) {
+        use tracing::Instrument as _;
+        let Some(provider) = self.generated_images.clone() else {
+            return;
+        };
+        if view.is_locked {
+            return;
+        }
+        let span = tracing::info_span!(
+            parent: None,
+            "view_image",
+            item_id = %view.id,
+            user_id = %user_id,
+            trigger = "api"
+        );
+        let view = view.clone();
+        drop(tokio::spawn(
+            async move {
+                if let Err(err) = provider.refresh_generated_image(&view, first).await {
+                    tracing::warn!(%err, "view image failed");
+                }
+            }
+            .instrument(span),
+        ));
+    }
+
+    /// `GetUserViews`' preset arm (`UserViewManager.cs:87-94`, v12.4), and
+    /// `GetUserView(parents, …)`'s for a lone grouped library (`:209-217`): a
+    /// library still listed whose collection type `preset_views` names is
+    /// listed as its [`Self::shadow_view`] instead. A grouped view is no
+    /// library, and the playlists library is a user-specific view before this
+    /// arm, so neither is ever a `CollectionFolder` row here.
+    async fn with_preset_views(
+        &self,
+        views: Vec<BaseItemEntity>,
+        preset_views: &[CollectionType],
+    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        if preset_views.is_empty() {
+            return Ok(views);
+        }
+        let collection_folder = item_type_lookup::stored_type_name(BaseItemKind::CollectionFolder);
+        let mut listed = Vec::with_capacity(views.len());
+        for row in views {
+            let preset = (Some(row.type_.as_str()) == collection_folder)
+                .then(|| library_collection_type(&row))
+                .flatten()
+                .and_then(|stored| {
+                    preset_views
+                        .iter()
+                        .map(|view_type| view_type.json_name())
+                        .find(|name| name.eq_ignore_ascii_case(&stored))
+                });
+            match preset {
+                Some(view_type) => match self.shadow_view(&row, &view_type).await? {
+                    Some(view) => listed.push(view),
+                    None => listed.push(row),
+                },
+                None => listed.push(row),
+            }
+        }
+        Ok(listed)
+    }
+
+    /// `LibraryManager.GetShadowView(library, viewType, string.Empty)`
+    /// (`LibraryManager.cs:3131-3166`, v12.4): the `UserView` with
+    /// [`shadow_view_id`] that stands for `library`, created on first read with
+    /// the library's `Name` and `Path` (whose directory it creates, and whose
+    /// times date it), `ViewType` and `DisplayParentId`, and no parent.
+    /// `None` without an item store, or for a library with no id or path.
+    ///
+    /// The view is refreshed when new and then whenever [`view_refresh_due`]
+    /// says, the library being its display parent (`:3168-3187`); the refresh
+    /// is its save ([`save_view_refresh`]). Upstream's refresh draws no
+    /// collage on it: `DynamicImageProvider` takes only movies, TV shows and
+    /// playlists views, and its query for a movies or TV shows shadow view,
+    /// which has no user, throws in `SetUser`, so upstream never stamps the
+    /// refresh of those two (the `access-filtering` parity row's divergence).
+    async fn shadow_view(
+        &self,
+        library: &BaseItemEntity,
+        view_type: &str,
+    ) -> Result<Option<BaseItemEntity>, ServiceError> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(None);
+        };
+        let (Ok(parent_id), Some(path)) = (Uuid::parse_str(&library.id), library.path.as_deref())
+        else {
+            return Ok(None);
+        };
+        let name = library.name.clone().unwrap_or_default();
+        let Some(id) = shadow_view_id(&self.id_derivation, &name, parent_id, view_type) else {
+            return Ok(None);
+        };
+        if let Some(mut row) = self.items.retrieve_item(id).await? {
+            let now = Utc::now();
+            if view_refresh_due(&row, Some(library), now) {
+                // A view an earlier build wrote has no `ForcedSortName`.
+                row.forced_sort_name.get_or_insert_default();
+                save_view_refresh(persistence.as_ref(), &mut row, now, "shadow").await;
+            }
+            return Ok(Some(row));
+        }
+        // `Directory.CreateDirectory(path)`, whose `CreationTimeUtc` and
+        // `LastWriteTimeUtc` become the view's dates, until its refresh.
+        tokio::fs::create_dir_all(path)
+            .await
+            .map_err(|e| ServiceError::backend(format!("create shadow view directory: {e}")))?;
+        let metadata = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| ServiceError::backend(format!("read shadow view directory: {e}")))?;
+        let (created, modified) = crate::library_scan::created_and_modified(&metadata);
+        // The refresh follows the creation, as upstream's queued one does.
+        let refreshed = Utc::now();
+        let data = serde_json::json!({
+            "ViewType": view_type,
+            "DisplayParentId": parent_id.simple().to_string(),
+        });
+        let mut entity = BaseItemEntity {
+            id: ferrofin_db::store::guid_to_db(id),
+            type_: item_type_lookup::stored_type_name(BaseItemKind::UserView)
+                .unwrap_or_default()
+                .to_owned(),
+            // `ForcedSortName = string.Empty`: the sort name comes from the name.
+            sort_name: Some(create_sort_name(&name)),
+            forced_sort_name: Some(String::new()),
+            name: Some(name),
+            path: Some(path.to_owned()),
+            parent_id: None,
+            is_folder: true,
+            date_created: Some(created),
+            date_modified: Some(modified),
+            date_last_saved: Some(refreshed),
+            data: Some(data.to_string()),
+            ..BaseItemEntity::default()
+        };
+        stamp_view_refresh(&mut entity, refreshed).await;
+        persistence
+            .save_items(std::slice::from_ref(&entity))
+            .await?;
+        Ok(Some(entity))
+    }
+
+    /// `UserViewManager.GetUserSubView(parentId, type, localizationKey,
+    /// sortName)` (`UserViewManager.cs:194-199`, v12.4): the sub-view of
+    /// `parent` named by the server-localized `localization_key` (the key
+    /// itself when it has no translation). See [`Self::user_sub_view_with_name`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the view's directory cannot be created or its row
+    /// cannot be read or written.
+    pub async fn user_sub_view(
+        &self,
+        parent: &BaseItemEntity,
+        view_type: CollectionType,
+        localization_key: &str,
+        sort_name: &str,
+    ) -> Result<Option<BaseItemEntity>, ServiceError> {
+        let name = self.localization.as_ref().map_or_else(
+            || localization_key.to_owned(),
+            |localization| localization.get_server_localized_string(localization_key),
+        );
+        self.user_sub_view_with_name(&name, parent, view_type, sort_name)
+            .await
+    }
+
+    /// `UserViewManager.GetUserSubViewWithName` → `LibraryManager.GetNamedView(
+    /// name, parentId, viewType, sortName, uniqueId)` (`LibraryManager.cs:3199-
+    /// 3266`, v12.4): the row with [`sub_view_id`], created on first read under
+    /// `{InternalMetadataPath}/views/{id N}`, dated from that directory, with
+    /// `ViewType`, `ForcedSortName` and `DisplayParentId`, and no parent. A
+    /// stored row whose name or view type differs takes both and is saved.
+    /// It is refreshed when new and then whenever [`view_refresh_due`] says,
+    /// `parent` being its display parent; the refresh is its save
+    /// ([`save_view_refresh`]). `None` without an item store and a metadata
+    /// path, or for a parent with no id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty name (`ThrowIfNullOrEmpty(name)`), or if
+    /// the view's directory cannot be created or its row cannot be read or
+    /// written.
+    pub async fn user_sub_view_with_name(
+        &self,
+        name: &str,
+        parent: &BaseItemEntity,
+        view_type: CollectionType,
+        sort_name: &str,
+    ) -> Result<Option<BaseItemEntity>, ServiceError> {
+        if name.is_empty() {
+            return Err(ServiceError::invalid_input("a sub-view needs a name"));
+        }
+        let (Some(persistence), Some(metadata_path)) = (&self.persistence, &self.metadata_path)
+        else {
+            return Ok(None);
+        };
+        let Ok(parent_id) = Uuid::parse_str(&parent.id) else {
+            return Ok(None);
+        };
+        let view_type = view_type.json_name();
+        let Some(id) = sub_view_id(&self.id_derivation, parent_id, &view_type) else {
+            return Ok(None);
+        };
+        if let Some(mut row) = self.items.retrieve_item(id).await? {
+            let stored_type = crate::user_view_repository::view_type_of(row.data.as_deref());
+            if stored_type.as_deref() != Some(view_type.as_ref())
+                || row.name.as_deref() != Some(name)
+            {
+                let mut data = crate::item_data::parse_data(row.data.as_deref());
+                data.insert("ViewType".to_owned(), serde_json::json!(view_type));
+                row.data = Some(serde_json::Value::Object(data).to_string());
+                row.name = Some(name.to_owned());
+                persistence.save_items(std::slice::from_ref(&row)).await?;
+            }
+            let now = Utc::now();
+            if view_refresh_due(&row, Some(parent), now) {
+                save_view_refresh(persistence.as_ref(), &mut row, now, "sub-view").await;
+            }
+            return Ok(Some(row));
+        }
+        let view_path = metadata_path.join("views").join(id.simple().to_string());
+        tokio::fs::create_dir_all(&view_path)
+            .await
+            .map_err(|e| ServiceError::backend(format!("create sub-view directory: {e}")))?;
+        let metadata = tokio::fs::metadata(&view_path)
+            .await
+            .map_err(|e| ServiceError::backend(format!("read sub-view directory: {e}")))?;
+        let (created, modified) = crate::library_scan::created_and_modified(&metadata);
+        // The refresh follows the creation, as upstream's queued one does.
+        let refreshed = Utc::now();
+        let data = serde_json::json!({
+            "ViewType": view_type,
+            "DisplayParentId": parent_id.simple().to_string(),
+        });
+        let mut entity = BaseItemEntity {
+            id: ferrofin_db::store::guid_to_db(id),
+            type_: item_type_lookup::stored_type_name(BaseItemKind::UserView)
+                .unwrap_or_default()
+                .to_owned(),
+            sort_name: Some(kinds::saved_sort_name(
+                BaseItemKind::UserView,
+                name,
+                Some(sort_name),
+            )),
+            forced_sort_name: Some(sort_name.to_owned()),
+            name: Some(name.to_owned()),
+            path: Some(view_path.to_string_lossy().into_owned()),
+            parent_id: None,
+            is_folder: true,
+            date_created: Some(created),
+            date_modified: Some(modified),
+            date_last_saved: Some(refreshed),
+            data: Some(data.to_string()),
+            ..BaseItemEntity::default()
+        };
+        stamp_view_refresh(&mut entity, refreshed).await;
         persistence
             .save_items(std::slice::from_ref(&entity))
             .await?;
@@ -769,12 +1174,23 @@ impl FerrofinUserViewManager {
 
     /// Materialises the user's playlists view when a playlists folder exists
     /// and the canonical row does not — the `isNew` branch of `GetNamedView`
-    /// (LibraryManager.cs:3054-3075): `Path = {InternalMetadataPath}/views/{id
-    /// N}`, `Name = folder.Name`, `ViewType = playlists`, `UserId`,
-    /// `DisplayParentId = folder.Id`. The row is looked for among `listed`,
-    /// the view rows the caller has just read, which hold it when it exists.
-    /// Returns whether a row was written. Idempotent; a no-op without an item
-    /// store and a metadata path.
+    /// (LibraryManager.cs:3069-3088, v12.4): `Path =
+    /// {InternalMetadataPath}/views/{id N}`, `Name = folder.Name`, `ViewType =
+    /// playlists`, `UserId`, `DisplayParentId = folder.Id`; and renames a row
+    /// whose name is not the folder's, `GetNamedView`'s other branch
+    /// (`:3089-3093`). The row is looked for among `listed`, the view rows the
+    /// caller has just read, which hold it when it exists.
+    ///
+    /// `GetNamedView` also queues the view's forced refresh, when it is new
+    /// and then whenever [`view_refresh_due`] says (`:3095-3115`). That
+    /// refresh is its save here: the directory's restat leaves no
+    /// `DateModified` (D2), and `DateLastRefreshed` and `DateLastSaved` are
+    /// stamped. A new row is saved as that refresh leaves it, created when its
+    /// directory was (gl-1625), and the refresh draws the view's collage
+    /// ([`Self::queue_view_image`]).
+    ///
+    /// Returns whether a row was created or renamed. Idempotent; a no-op
+    /// without an item store and a metadata path.
     async fn ensure_user_playlists_view(
         &self,
         user_id: Uuid,
@@ -797,6 +1213,7 @@ impl FerrofinUserViewManager {
             })
             .await?;
         let mut written = false;
+        let now = Utc::now();
         for folder in folders {
             let Ok(parent) = Uuid::parse_str(&folder.id) else {
                 continue;
@@ -805,11 +1222,18 @@ impl FerrofinUserViewManager {
                 continue;
             };
             let stored_id = ferrofin_db::store::guid_to_db(id);
-            if listed.iter().any(|row| row.id == stored_id) {
+            let name = folder
+                .name
+                .clone()
+                .unwrap_or_else(|| PLAYLISTS_FOLDER_NAME.to_owned());
+            let stored = listed.iter().find(|row| row.id == stored_id);
+            let renamed = stored.is_some_and(|row| row.name.as_deref() != Some(name.as_str()));
+            if stored.is_some_and(|row| !renamed && !view_refresh_due(row, Some(&folder), now)) {
                 continue;
             }
             // 12.2: the folder is skipped before `GetNamedView`, so a user
-            // with no playlist to see never gets the view row either.
+            // with no playlist to see never gets the view row, nor its rename
+            // or refresh.
             if let Some(user) = user
                 && !self
                     .has_visible_item(BaseItemKind::Playlist, user, visible_items)
@@ -817,14 +1241,30 @@ impl FerrofinUserViewManager {
             {
                 continue;
             }
+            if let Some(row) = stored {
+                let mut row = row.clone();
+                if renamed {
+                    // `BaseItem.Name`'s setter drops the cached `SortName`, so
+                    // upstream's save writes one made from the new name.
+                    row.sort_name = Some(create_sort_name(&name));
+                    row.name = Some(name);
+                    persistence.save_items(std::slice::from_ref(&row)).await?;
+                    written = true;
+                }
+                if view_refresh_due(&row, Some(&folder), now) {
+                    let first = row.date_last_refreshed.is_none();
+                    save_view_refresh(persistence.as_ref(), &mut row, now, "playlists").await;
+                    self.queue_view_image(&row, user_id, first);
+                }
+                continue;
+            }
             let view_path = metadata_path.join("views").join(id.simple().to_string());
             tokio::fs::create_dir_all(&view_path).await.map_err(|e| {
                 ServiceError::backend(format!("create playlists view directory: {e}"))
             })?;
-            let name = folder
-                .name
-                .clone()
-                .unwrap_or_else(|| PLAYLISTS_FOLDER_NAME.to_owned());
+            // The refresh follows the creation, as upstream's queued one does.
+            let refreshed = Utc::now();
+            let created = view_directory_created(&view_path, refreshed).await;
             let data = serde_json::json!({
                 "ViewType": "playlists",
                 "DisplayParentId": parent.simple().to_string(),
@@ -840,13 +1280,16 @@ impl FerrofinUserViewManager {
                 path: Some(view_path.to_string_lossy().into_owned()),
                 parent_id: None,
                 is_folder: true,
-                date_created: Some(Utc::now()),
+                date_created: Some(created),
+                date_last_refreshed: Some(refreshed),
+                date_last_saved: Some(refreshed),
                 data: Some(data.to_string()),
                 ..BaseItemEntity::default()
             };
             persistence
                 .save_items(std::slice::from_ref(&entity))
                 .await?;
+            self.queue_view_image(&entity, user_id, true);
             written = true;
         }
         Ok(written)
@@ -906,6 +1349,11 @@ impl FerrofinUserViewManager {
     /// `None` means the manager has no item store or metadata path wired;
     /// otherwise the id and whether a row was written. With `listed`, the view
     /// rows the caller has read, the row is looked for there instead of by id.
+    ///
+    /// `GetNamedView(name, livetv, name)` (`LibraryManager.cs:3002-3052`): a
+    /// new view is dated from its directory and saved as the refresh queued
+    /// for it leaves it ([`stamp_view_refresh`]), and that refresh is never
+    /// repeated for the view's age.
     async fn provision_live_tv_view(
         &self,
         listed: Option<&[BaseItemEntity]>,
@@ -935,19 +1383,31 @@ impl FerrofinUserViewManager {
         };
         if let Some(mut row) = stored {
             let renamed = row.name.as_deref() != Some(name.as_str());
+            // The refresh queued for a renamed view saves only as a first
+            // refresh (`MetadataService.cs:95,242`); a view an earlier build
+            // stored without one gets it here too.
+            let refresh = row.date_last_refreshed.is_none();
             if renamed {
                 row.sort_name = Some(ferrofin_util::sort_name::forced_sort_key(&name));
                 row.forced_sort_name = Some(name.clone());
                 row.name = Some(name);
+                if refresh {
+                    stamp_view_refresh(&mut row, Utc::now()).await;
+                }
                 persistence.save_items(std::slice::from_ref(&row)).await?;
+            } else if refresh {
+                save_view_refresh(persistence.as_ref(), &mut row, Utc::now(), "live tv").await;
             }
-            return Ok(Some((id, renamed)));
+            return Ok(Some((id, renamed || refresh)));
         }
         // C# `Directory.CreateDirectory(path)` inside `GetNamedView`.
         tokio::fs::create_dir_all(&view_path)
             .await
             .map_err(|e| ServiceError::backend(format!("create live tv view directory: {e}")))?;
-        let entity = BaseItemEntity {
+        // The refresh follows the creation, as upstream's queued one does.
+        let refreshed = Utc::now();
+        let created = view_directory_created(&view_path, refreshed).await;
+        let mut entity = BaseItemEntity {
             // `guid_to_db`, not `to_string()`: `BaseItems."Id"` is plain TEXT
             // with no COLLATE NOCASE, so a lowercase id is a different row.
             id: ferrofin_db::store::guid_to_db(id),
@@ -966,12 +1426,14 @@ impl FerrofinUserViewManager {
             // provision it.
             parent_id: None,
             is_folder: true,
-            date_created: Some(Utc::now()),
+            date_created: Some(created),
+            date_last_saved: Some(refreshed),
             // `UserView.ViewType` backs `IHasCollectionType.CollectionType`
             // (UserView.cs:58) and is what the DTO projection reads.
             data: Some(r#"{"ViewType":"livetv"}"#.to_owned()),
             ..BaseItemEntity::default()
         };
+        stamp_view_refresh(&mut entity, refreshed).await;
         persistence
             .save_items(std::slice::from_ref(&entity))
             .await?;
@@ -1006,13 +1468,14 @@ impl FerrofinUserViewManager {
 #[async_trait]
 impl UserViewManager for FerrofinUserViewManager {
     async fn get_user_views(&self, user_id: Uuid) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        self.get_user_views_with_hidden(user_id, false).await
+        self.get_user_views_with_query(user_id, &UserViewQuery::default())
+            .await
     }
 
-    async fn get_user_views_with_hidden(
+    async fn get_user_views_with_query(
         &self,
         user_id: Uuid,
-        include_hidden: bool,
+        view_query: &UserViewQuery,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         // The user's top-level views are the library collection folders. Per-user
         // access filtering (which libraries the user may see) rides on the
@@ -1034,7 +1497,10 @@ impl UserViewManager for FerrofinUserViewManager {
         // table. `GetNamedView` looks each row up in its item cache; here a row
         // that exists is among the rows just listed, so only a read that writes
         // one lists them again (gl-1322).
-        let live_tv_written = self.ensure_live_tv_view(user_id, &views).await?;
+        // `if (query.IncludeExternalContent)` guards the Live TV arm, so a
+        // request without external content never materializes the view.
+        let live_tv_written = view_query.include_external_content
+            && self.ensure_live_tv_view(user_id, &views).await?;
         let playlists_written = self
             .ensure_user_playlists_view(user_id, user.as_ref(), &mut visible_items, &views)
             .await?;
@@ -1063,7 +1529,17 @@ impl UserViewManager for FerrofinUserViewManager {
             .without_itemless_linked_libraries(user.as_ref(), views, &mut visible_items)
             .await?;
         let (views, regrouped) = self.with_grouped_views(user_id, views).await?;
-        let mut views = self.without_disabled_live_tv(user_id, views).await?;
+        let views = self
+            .with_preset_views(views, &view_query.preset_views)
+            .await?;
+        let mut views = if view_query.include_external_content {
+            self.without_disabled_live_tv(user_id, views).await?
+        } else {
+            views
+                .into_iter()
+                .filter(|v| !is_live_tv_view_row(v))
+                .collect()
+        };
         let mut resort = regrouped;
         if let Some(view) = self.folders_view().await? {
             views.push(view);
@@ -1077,7 +1553,7 @@ impl UserViewManager for FerrofinUserViewManager {
                 )
             });
         }
-        let views = if include_hidden {
+        let views = if view_query.include_hidden {
             views
         } else {
             self.without_hidden_views(user_id, views).await?
@@ -1090,13 +1566,32 @@ impl UserViewManager for FerrofinUserViewManager {
     }
 
     async fn get_media_folders(&self) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        let folders = self.root_children().await?;
-        // An administrator's list, so a manager with no evaluator only skips
-        // the `Enabled` filter; `get_user_root_children` must refuse instead.
-        match &self.visibility {
-            Some(visibility) => visibility.without_disabled_libraries(folders).await,
-            None => Ok(folders),
+        let folders = self.enabled_root_children().await?;
+        if folders.len() < 2 {
+            return Ok(folders);
         }
+        // `Children.Concat(VirtualChildren).OrderBy(i => i.SortName)`: a stable
+        // sort by the request culture's `string.CompareTo`, where
+        // `root_children` compares ordinally.
+        let Ok(comparer) =
+            ferrofin_util::current_culture::comparer(&ferrofin_util::current_culture::capture())
+        else {
+            return Ok(folders);
+        };
+        // The `Concat` order, which the stable sort keeps on a tie: a library
+        // ahead of the playlists folder. `root_children`'s tie order is not it.
+        let (libraries, virtual_children): (Vec<_>, Vec<_>) =
+            folders.into_iter().partition(|folder| {
+                item_type_lookup::kind_from_type_name(&folder.type_)
+                    == Some(BaseItemKind::CollectionFolder)
+            });
+        let mut keyed: Vec<(String, BaseItemEntity)> = libraries
+            .into_iter()
+            .chain(virtual_children)
+            .map(|folder| (crate::item_repository::folder_sort_name(&folder), folder))
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| comparer.compare(a, b));
+        Ok(keyed.into_iter().map(|(_, folder)| folder).collect())
     }
 
     async fn get_user_root_children(
@@ -1251,8 +1746,7 @@ fn latest_parent_collection_type(
         Some(BaseItemKind::ManualPlaylistsFolder | BaseItemKind::PlaylistsFolder) => {
             Some(CollectionType::playlists)
         }
-        Some(BaseItemKind::UserView) => crate::user_view_repository::view_type_of(data)
-            .and_then(|name| serde_json::from_value(serde_json::Value::String(name)).ok()),
+        Some(BaseItemKind::UserView) => CollectionType::from_item_data(data, "ViewType"),
         _ => None,
     }
 }
@@ -1449,18 +1943,23 @@ impl FerrofinUserViewManager {
         let Some(virtual_folders) = &self.virtual_folders else {
             return Ok(HashMap::new());
         };
-        Ok(virtual_folders
-            .library_folders()
-            .await?
-            .iter()
-            .filter_map(|vf| {
-                let id = vf
-                    .item_id
-                    .as_deref()
-                    .and_then(|s| Uuid::parse_str(s).ok())?;
-                Some((id, vf.collection_type.and_then(kinds::collection_type_of)))
-            })
-            .collect())
+        Ok(
+            ferrofin_model::entities_media::VirtualFolderInfo::collection_types_by_id(
+                &virtual_folders.library_folders().await?,
+            ),
+        )
+    }
+
+    /// [`Self::root_children`] less the libraries whose options disable them
+    /// (`GetLibraryOptions(i).Enabled`), in its ordinal `SortName` order.
+    async fn enabled_root_children(&self) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        let folders = self.root_children().await?;
+        // An administrator's list, so a manager with no evaluator only skips
+        // the `Enabled` filter; `get_user_root_children` must refuse instead.
+        match &self.visibility {
+            Some(visibility) => visibility.without_disabled_libraries(folders).await,
+            None => Ok(folders),
+        }
     }
 
     /// Every user-root child, whoever asks: Jellyfin's
@@ -1559,7 +2058,7 @@ impl FerrofinUserViewManager {
             // `get_latest_media` always names one.
             let folders = match &query.user {
                 Some(user) => self.get_user_root_children(user).await?,
-                None => self.get_media_folders().await?,
+                None => self.enabled_root_children().await?,
             };
             parents = folders
                 .iter()
@@ -1810,6 +2309,14 @@ mod tests {
     use ferrofin_model::entities::CollectionTypeOptions;
     use ferrofin_model::entities_media::VirtualFolderInfo;
     use rstest::rstest;
+
+    /// A views request with `includeHidden=true`.
+    fn hidden_too() -> UserViewQuery {
+        UserViewQuery {
+            include_hidden: true,
+            ..UserViewQuery::default()
+        }
+    }
 
     /// The Live TV view's id is derived from a key the C# strips the
     /// program-data path out of, so two servers with different data directories
@@ -2085,7 +2592,7 @@ mod tests {
         );
         assert!(
             manager
-                .get_user_views_with_hidden(user, true)
+                .get_user_views_with_query(user, &hidden_too())
                 .await
                 .expect("views including hidden")
                 .iter()
@@ -2141,6 +2648,325 @@ mod tests {
             !lists(&manager, user, "Playlists").await,
             "a library the user may not open is not one of their top parents"
         );
+    }
+
+    /// gl-1584: an unscoped query for a user writes their Playlists view, as
+    /// upstream's `AddUserToQuery` does through `GetUserViews`
+    /// (`LibraryManager.cs:2090-2117`), though `/UserViews` is never asked. The
+    /// row is the one `/UserViews` then serves, and a repeat query adds none.
+    #[tokio::test]
+    async fn an_unscoped_user_query_writes_the_users_playlists_view() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(0x5401);
+        let user_row = crate::test_support::seed_user_with_defaults(&db, user).await;
+        let folder = Uuid::from_u128(0x5402);
+        put(
+            &db,
+            folder,
+            (BaseItemKind::ManualPlaylistsFolder, "Playlists"),
+            (None, folder),
+            &format!("{DATA}/playlists"),
+            &serde_json::json!({}),
+        )
+        .await;
+        put(
+            &db,
+            Uuid::from_u128(0x5403),
+            (BaseItemKind::Playlist, "Mine"),
+            (Some(folder), folder),
+            &format!("{DATA}/playlists/Mine"),
+            &serde_json::json!({"OwnerUserId": user, "OpenAccess": true}),
+        )
+        .await;
+
+        // Wired as the composition root wires it: the scope reaches the
+        // evaluator and the user-view manager through late slots.
+        let scope_user_views = crate::item_repository::UserViewsSlot::default();
+        let scope_visibility = crate::item_repository::VisibilitySlot::default();
+        let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
+            Arc::new(ItemTypeLookup::new());
+        let items = Arc::new(
+            FerrofinItemRepository::new(db.clone(), lookup)
+                .with_visibility(Arc::clone(&scope_visibility))
+                .with_user_views(Arc::clone(&scope_user_views)),
+        );
+        let evaluator = visibility(&db);
+        assert!(scope_visibility.set(Arc::downgrade(&evaluator)).is_ok());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let users: Arc<dyn UserManager> =
+            Arc::new(crate::user_manager::FerrofinUserManager::new(db.clone()));
+        let manager: Arc<dyn UserViewManager> = Arc::new(
+            FerrofinUserViewManager::new(Arc::clone(&items) as Arc<dyn ItemRepository>)
+                .with_database(db.clone())
+                .with_item_store(Arc::new(FerrofinItemPersistenceService::new(db.clone())))
+                .with_metadata_path(tmp.path())
+                .with_id_derivation(item_type_lookup::IdDerivation::Jellyfin {
+                    program_data_path: Some("/config".to_owned()),
+                })
+                .with_users(users)
+                .with_visibility(Arc::clone(&evaluator)),
+        );
+        scope_user_views.bind(&manager);
+        let views = || {
+            let items = Arc::clone(&items);
+            async move {
+                items
+                    .get_item_list(&InternalItemsQuery {
+                        include_item_types: vec![BaseItemKind::UserView],
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("views")
+                    .into_iter()
+                    .filter(|view| view.name.as_deref() == Some("Playlists"))
+                    .map(|view| view.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert!(views().await.is_empty(), "no view before any query");
+
+        let mut query = InternalItemsQuery {
+            recursive: true,
+            ..Default::default()
+        };
+        query.set_user(Arc::new(user_row));
+        items.get_item_list(&query).await.expect("query");
+        let written = views().await;
+        assert_eq!(
+            written.len(),
+            1,
+            "the user's query wrote their Playlists view"
+        );
+        let served = manager
+            .get_user_views(user)
+            .await
+            .expect("user views")
+            .into_iter()
+            .find(|view| view.name.as_deref() == Some("Playlists"))
+            .expect("served")
+            .id;
+        assert_eq!(written, vec![served], "the row /UserViews serves");
+
+        items.get_item_list(&query).await.expect("again");
+        assert_eq!(views().await.len(), 1, "a repeat query writes no other row");
+    }
+
+    /// gl-1397: `GetNamedView(user, folder.Name, folder.Id, playlists)`
+    /// renames a Playlists view whose name is not the folder's
+    /// (LibraryManager.cs:3089-3093, v12.4), so the views read after the
+    /// playlists folder is renamed lists the new name. A user the folder is
+    /// skipped for, with no playlist to see, never reaches `GetNamedView`, so
+    /// their row keeps its name.
+    #[tokio::test]
+    async fn the_playlists_view_follows_a_renamed_playlists_folder() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(0x5401);
+        crate::test_support::seed_user_with_defaults(&db, user).await;
+        let folder = Uuid::from_u128(0x5402);
+        let name_folder = |name: &'static str| {
+            let db = db.clone();
+            async move {
+                put(
+                    &db,
+                    folder,
+                    (BaseItemKind::ManualPlaylistsFolder, name),
+                    (None, folder),
+                    &format!("{DATA}/playlists"),
+                    &serde_json::json!({}),
+                )
+                .await;
+            }
+        };
+        let open_playlist = |open: bool| {
+            let db = db.clone();
+            async move {
+                put(
+                    &db,
+                    Uuid::from_u128(0x5403),
+                    (BaseItemKind::Playlist, "Mix"),
+                    (Some(folder), folder),
+                    &format!("{DATA}/playlists/Mix"),
+                    &serde_json::json!({"OwnerUserId": Uuid::from_u128(0x5409), "OpenAccess": open}),
+                )
+                .await;
+            }
+        };
+        name_folder("Playlists").await;
+        open_playlist(true).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = manager_with_visibility(&db, tmp.path());
+        let view_names = async || -> Vec<String> {
+            manager
+                .get_user_views(user)
+                .await
+                .expect("views")
+                .into_iter()
+                .filter_map(|v| v.name)
+                .collect()
+        };
+        assert_eq!(view_names().await, ["Playlists"]);
+
+        name_folder("Mixtapes").await;
+        assert_eq!(
+            view_names().await,
+            ["Mixtapes"],
+            "the read that renames the row lists the new name"
+        );
+        let view = manager
+            .user_named_view_id(user, folder, "playlists")
+            .expect("view id");
+        let row = crate::test_support::fetch_item(&db, view).await;
+        assert_eq!(
+            (row.name.as_deref(), row.sort_name.as_deref()),
+            (
+                Some("Mixtapes"),
+                Some(create_sort_name("Mixtapes").as_str())
+            ),
+            "the Name setter drops the cached SortName, so the save recomputes it"
+        );
+        // A rewrite would stamp the sort name back, so a read that matches the
+        // name must leave this one alone: no write on the steady-state path.
+        let mut marked = row;
+        marked.sort_name = Some("SENTINEL".to_owned());
+        FerrofinItemPersistenceService::new(db.clone())
+            .save_items(std::slice::from_ref(&marked))
+            .await
+            .expect("mark the row");
+        assert_eq!(view_names().await, ["Mixtapes"]);
+        assert_eq!(
+            crate::test_support::fetch_item(&db, view)
+                .await
+                .sort_name
+                .as_deref(),
+            Some("SENTINEL"),
+            "a read of an up-to-date name writes nothing"
+        );
+
+        open_playlist(false).await;
+        name_folder("Lists").await;
+        assert!(view_names().await.is_empty(), "no playlist to see: no view");
+        let row = crate::test_support::fetch_item(&db, view).await;
+        assert_eq!(
+            row.name.as_deref(),
+            Some("Mixtapes"),
+            "a skipped folder never reaches GetNamedView's rename"
+        );
+    }
+
+    /// gl-1625: `GetNamedView` dates a new Playlists view from its directory
+    /// and refreshes it, then again only when its last refresh is 24 hours
+    /// old or its display parent was saved since; a refresh restats the
+    /// directory, so no `DateModified` stays, and stamps the refresh and the
+    /// save.
+    #[tokio::test]
+    async fn the_playlists_view_is_refreshed_when_new_daily_and_after_its_folder_is_saved() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(0x5501);
+        crate::test_support::seed_user_with_defaults(&db, user).await;
+        let folder = Uuid::from_u128(0x5502);
+        put(
+            &db,
+            folder,
+            (BaseItemKind::PlaylistsFolder, "Playlists"),
+            (None, folder),
+            &format!("{DATA}/playlists"),
+            &serde_json::json!({}),
+        )
+        .await;
+        put(
+            &db,
+            Uuid::from_u128(0x5503),
+            (BaseItemKind::Playlist, "Mine"),
+            (Some(folder), folder),
+            &format!("{DATA}/playlists/Mine"),
+            &serde_json::json!({"OwnerUserId": user, "OpenAccess": true}),
+        )
+        .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = manager_with_visibility(&db, tmp.path());
+        let view = manager
+            .user_named_view_id(user, folder, "playlists")
+            .expect("view id");
+        let dates = || async {
+            let row = crate::test_support::fetch_item(&db, view).await;
+            (
+                row.date_created,
+                row.date_modified,
+                row.date_last_refreshed,
+                row.date_last_saved,
+            )
+        };
+        let seed = crate::item_persistence_service::seed_refresh_dates;
+        let refreshed_at = |at| seed(&db, view, Some(at), Some(at), None);
+        let folder_saved_at = |at| seed(&db, folder, None, None, Some(at));
+
+        assert!(lists(&manager, user, "Playlists").await);
+        let dir = tmp.path().join("views").join(view.simple().to_string());
+        let dir_created =
+            crate::library_scan::created_and_modified(&std::fs::metadata(&dir).expect("dir")).0;
+        let (created, modified, refreshed, saved) = dates().await;
+        assert_eq!(
+            created.map(ferrofin_db::store::datetime_to_db),
+            Some(ferrofin_db::store::datetime_to_db(dir_created)),
+            "dated from its directory"
+        );
+        assert_eq!(modified, None, "the refresh's restat of a directory");
+        let refreshed = refreshed.expect("refreshed when new");
+        assert!(saved.expect("saved") >= refreshed);
+
+        assert!(lists(&manager, user, "Playlists").await);
+        assert_eq!(dates().await.2, Some(refreshed), "fresh: no refresh");
+
+        // A view an earlier build wrote was never refreshed.
+        let mut never = crate::test_support::fetch_item(&db, view).await;
+        never.date_last_refreshed = None;
+        crate::test_support::save_item(&db, &never).await;
+        assert!(lists(&manager, user, "Playlists").await);
+        let (_, _, again, saved) = dates().await;
+        let again = again.expect("refreshed: never before");
+        assert!(
+            again > refreshed && saved >= Some(again),
+            "{again:?} {saved:?}"
+        );
+
+        let now = Utc::now();
+        refreshed_at(now - chrono::TimeDelta::hours(23)).await;
+        folder_saved_at(now - chrono::TimeDelta::hours(24)).await;
+        let before = dates().await;
+        assert!(lists(&manager, user, "Playlists").await);
+        assert_eq!(dates().await, before, "23 hours, folder saved before");
+
+        // The folder saved before the last refresh: only the age is due.
+        folder_saved_at(now - chrono::TimeDelta::hours(26)).await;
+        refreshed_at(now - chrono::TimeDelta::hours(25)).await;
+        assert!(lists(&manager, user, "Playlists").await);
+        let (_, modified, refreshed, saved) = dates().await;
+        assert_eq!(modified, None, "the refresh's restat");
+        assert!(refreshed.expect("refreshed") >= now, "25 hours");
+        assert!(saved >= refreshed);
+
+        refreshed_at(now - chrono::TimeDelta::hours(1)).await;
+        folder_saved_at(now - chrono::TimeDelta::minutes(30)).await;
+        assert!(lists(&manager, user, "Playlists").await);
+        assert!(
+            dates().await.2.expect("refreshed") >= now,
+            "the folder was saved since"
+        );
+
+        // `GetNamedView` is not reached for a user with no playlist to see.
+        put(
+            &db,
+            Uuid::from_u128(0x5503),
+            (BaseItemKind::Playlist, "Mine"),
+            (Some(folder), folder),
+            &format!("{DATA}/playlists/Mine"),
+            &serde_json::json!({"OwnerUserId": Uuid::from_u128(0x5509), "OpenAccess": false}),
+        )
+        .await;
+        refreshed_at(now - chrono::TimeDelta::hours(25)).await;
+        let before = dates().await;
+        assert!(!lists(&manager, user, "Playlists").await);
+        assert_eq!(dates().await, before, "no playlist to see: no refresh");
     }
 
     /// A playlists view an adopted blob stores with a numeric `ViewType`
@@ -2390,7 +3216,7 @@ mod tests {
         seed_user(&db, user_id).await;
         let user = guid_to_db(user_id);
         let mut tx = db.writer().begin().await.expect("begin");
-        crate::user_entity_ext::seed_defaults(&mut tx, &user)
+        crate::user_entity_ext::seed_defaults(&mut tx, &user, &[])
             .await
             .expect("permissions");
         tx.commit().await.expect("commit");
@@ -2707,7 +3533,7 @@ mod tests {
         );
         assert_eq!(
             names(
-                mgr.get_user_views_with_hidden(user_id, true)
+                mgr.get_user_views_with_query(user_id, &hidden_too())
                     .await
                     .expect("views")
             ),
@@ -3809,6 +4635,46 @@ mod tests {
         );
     }
 
+    /// `GetMediaFolders` sorts `Children.Concat(VirtualChildren)` with the
+    /// stable `OrderBy(i => i.SortName)`, the request culture's
+    /// `string.CompareTo`: `~`, which the sort name keeps, sorts before the
+    /// letters, where an ordinal comparison puts it after them; and a library
+    /// whose sort name ties with the playlists folder's stays ahead of it.
+    #[tokio::test]
+    async fn the_media_folders_sort_in_the_request_culture() {
+        let db = test_db().await;
+        let playlists = Uuid::from_u128(0xAA26);
+        seed_named_item(&db, playlists, BaseItemKind::PlaylistsFolder, "Playlists").await;
+        seed_named_item(&db, MOVIES, BaseItemKind::CollectionFolder, "Films").await;
+        seed_named_item(&db, SHOWS, BaseItemKind::CollectionFolder, "~Archive").await;
+        let library = Uuid::from_u128(0xAA27);
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Playlists").await;
+        let mgr = manager(&db).with_visibility(visibility(&db));
+
+        let folders =
+            ferrofin_util::current_culture::scope("en-US".to_owned(), mgr.get_media_folders())
+                .await
+                .expect("folders");
+        let listed: Vec<_> = folders
+            .iter()
+            .map(|row| {
+                (
+                    row.name.as_deref().unwrap_or_default(),
+                    item_type_lookup::kind_from_type_name(&row.type_),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("~Archive", Some(BaseItemKind::CollectionFolder)),
+                ("Films", Some(BaseItemKind::CollectionFolder)),
+                ("Playlists", Some(BaseItemKind::CollectionFolder)),
+                ("Playlists", Some(BaseItemKind::PlaylistsFolder)),
+            ]
+        );
+    }
+
     /// The first typed parent decides an unscoped grouped request, and the
     /// playlists folder's type matches no arm of `GetItemsForLatestItems`. So
     /// it must not come before a tvshows library that sorts after it: series A
@@ -4525,10 +5391,10 @@ mod tests {
         );
     }
 
-    /// `UserView.CollectionType => ViewType` (UserView.cs:58), read from `Data`
-    /// the way [`view_type_of`](crate::user_view_repository::view_type_of)
-    /// reads it: a name in any case or an adopted blob's discriminant. No
-    /// readable value leaves it null, as on upstream's nullable `ViewType`.
+    /// `UserView.CollectionType => ViewType` (UserView.cs:58), bound from `Data`
+    /// as Jellyfin binds it: a name in any case or a number, declared internal
+    /// values (`110`, `movieresume`) included. No readable value leaves it
+    /// null, as on upstream's nullable `ViewType`.
     #[rstest]
     #[case(Some(r#"{"ViewType":"movies"}"#), Some(CollectionType::movies))]
     #[case(Some(r#"{"ViewType":"tvshows"}"#), Some(CollectionType::tvshows))]
@@ -4539,6 +5405,7 @@ mod tests {
     #[case(Some(r#"{"ViewType":"unknown"}"#), Some(CollectionType::unknown))]
     #[case(Some(r#"{"ViewType":"TvShows"}"#), Some(CollectionType::tvshows))]
     #[case(Some(r#"{"ViewType":2}"#), Some(CollectionType::tvshows))]
+    #[case(Some(r#"{"ViewType":110}"#), Some(CollectionType::Movieresume))]
     #[case(Some(r#"{"ViewType":"nonsense"}"#), None)]
     #[case(Some(r#"{"ViewType":null}"#), None)]
     #[case(Some(r#"{"UserId":"x"}"#), None)]
@@ -4681,14 +5548,9 @@ mod tests {
                     && f.name.as_deref() == Some("Playlists")
             })
             .expect("Playlists media folder present");
-        assert!(
-            playlists
-                .path
-                .as_deref()
-                .is_some_and(|p| p.ends_with("/data/playlists")),
-            "playlists path should end with /data/playlists, got {:?}",
-            playlists.path
-        );
+        // Stored as upstream stores it, `%AppDataPath%/playlists` (gl-1581);
+        // this test's repository reads it as stored, the server's expands it.
+        assert_eq!(playlists.path.as_deref(), Some("%AppDataPath%/playlists"));
         // The backing directory is created on disk.
         assert!(playlists_path.is_dir());
 
@@ -4794,8 +5656,8 @@ mod tests {
         .expect("the test finishes");
     }
 
-    /// The per-user named-view id, pinned against the owner's real 12.0
-    /// database: user `mango`, the `PlaylistsFolder`, and the Playlists view
+    /// The per-user named-view id, pinned against a real Jellyfin 12.0
+    /// database: one user, the `PlaylistsFolder`, and the Playlists view
     /// Jellyfin 12.0.0 created on its first boot (the 10.11 row beside it,
     /// `AA9A5206-…`, is the name-keyed one 12.0 ignores).
     #[tokio::test]
@@ -4811,6 +5673,45 @@ mod tests {
             mgr.user_named_view_id(user, folder, "playlists"),
             Some(Uuid::parse_str("45D83C7B-5EDC-AF5C-B7E4-6C1612C07B6A").expect("view"))
         );
+    }
+
+    /// The canonical-view check hashes the bound `ViewType`'s
+    /// `ToString()`, as `GetNamedViewId` does: the real 12.0 view above stays
+    /// listed whether its blob spells the type `playlists`, `Playlists` or
+    /// `11`, and a row under another id is still dropped.
+    #[tokio::test]
+    async fn the_canonical_view_check_hashes_the_bound_view_type() {
+        let db = test_db().await;
+        let mgr = FerrofinUserViewManager::new(crate::test_support::item_repository_over(db))
+            .with_id_derivation(item_type_lookup::IdDerivation::Jellyfin {
+                program_data_path: Some("/config".to_owned()),
+            });
+        let user = Uuid::parse_str("9ECCC7EC-621F-47CF-ADCB-3CD4A0C29227").expect("user");
+        let view = |id: &str, view_type: &str| BaseItemEntity {
+            id: id.to_owned(),
+            type_: item_type_lookup::stored_type_name(BaseItemKind::UserView)
+                .expect("user view")
+                .to_owned(),
+            data: Some(format!(
+                r#"{{"ViewType":{view_type},"DisplayParentId":"1071671e7bffa0532e930debee501d2e"}}"#
+            )),
+            ..BaseItemEntity::default()
+        };
+        let canonical = "45D83C7B-5EDC-AF5C-B7E4-6C1612C07B6A";
+        for view_type in [r#""playlists""#, r#""Playlists""#, "11"] {
+            let kept = mgr.only_canonical_user_views(
+                user,
+                vec![
+                    view(canonical, view_type),
+                    view("00000000-0000-0000-0000-000000000001", view_type),
+                ],
+            );
+            assert_eq!(
+                kept.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                [canonical],
+                "{view_type}"
+            );
+        }
     }
 
     struct DashboardConfiguration(
@@ -4907,7 +5808,7 @@ mod tests {
         let user_id = Uuid::from_u128(0x5111);
         seed_user(&db, user_id).await;
         let mut tx = db.writer().begin().await.expect("begin");
-        crate::user_entity_ext::seed_defaults(&mut tx, &guid_to_db(user_id))
+        crate::user_entity_ext::seed_defaults(&mut tx, &guid_to_db(user_id), &[])
             .await
             .expect("permissions");
         tx.commit().await.expect("commit");
@@ -4980,7 +5881,7 @@ mod tests {
         .await;
         assert!(
             !manager
-                .get_user_views_with_hidden(user, true)
+                .get_user_views_with_query(user, &hidden_too())
                 .await
                 .unwrap()
                 .iter()
@@ -5044,7 +5945,7 @@ mod tests {
         );
         assert!(
             manager
-                .get_user_views_with_hidden(user, true)
+                .get_user_views_with_query(user, &hidden_too())
                 .await
                 .unwrap()
                 .iter()
@@ -5053,7 +5954,7 @@ mod tests {
         config.0.lock().unwrap().enable_folder_view = false;
         assert!(
             !manager
-                .get_user_views_with_hidden(user, true)
+                .get_user_views_with_query(user, &hidden_too())
                 .await
                 .unwrap()
                 .iter()
@@ -5075,7 +5976,7 @@ mod tests {
         );
         assert_eq!(
             manager
-                .get_user_views_with_hidden(user, true)
+                .get_user_views_with_query(user, &hidden_too())
                 .await
                 .unwrap()
                 .into_iter()
@@ -5100,6 +6001,17 @@ mod tests {
             Some(r#"{"ViewType":"FOLDERS"}"#)
         ));
         assert!(is_folders_view_fields(user_view, path, None));
+        // Bound as Jellyfin binds it: padded, or the number as a string.
+        assert!(is_folders_view_fields(
+            user_view,
+            path,
+            Some(r#"{"ViewType":" folders "}"#)
+        ));
+        assert!(is_folders_view_fields(
+            user_view,
+            path,
+            Some(r#"{"ViewType":"12"}"#)
+        ));
         assert!(!is_folders_view_fields(
             user_view,
             path,
@@ -5285,6 +6197,165 @@ mod tests {
             .into_iter()
             .filter_map(|view| view.name)
             .collect()
+    }
+
+    /// `UserViewQuery.PresetViews` (`UserViewManager.cs:87-94`, v12.4): a
+    /// library of a named type is listed in place as its shadow view
+    /// (`GetShadowView`), made once with the library's name, path,
+    /// `ViewType` and `DisplayParentId`; an untyped library never is, and one
+    /// with no path stays the library. `MyMediaExcludes` hides a view by its
+    /// own id, so hiding a library leaves its shadow view listed, and the
+    /// plain listing keeps the libraries.
+    #[tokio::test]
+    async fn preset_views_list_a_library_of_a_named_type_as_its_shadow_view() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = Uuid::from_u128(0x7801);
+        seed_user(&db, user).await;
+        let (films, songs, mixed, bare) = (
+            Uuid::from_u128(0x7811),
+            Uuid::from_u128(0x7812),
+            Uuid::from_u128(0x7813),
+            Uuid::from_u128(0x7814),
+        );
+        seed_library(&db, films, "Films", Some("movies")).await;
+        seed_library(&db, songs, "Songs", Some("music")).await;
+        seed_library(&db, mixed, "Mixed", Some("mixed")).await;
+        seed_library(&db, bare, "Bare", Some("movies")).await;
+        for (id, name) in [(films, "Films"), (songs, "Songs"), (mixed, "Mixed")] {
+            let path = tmp.path().join("root").join(name);
+            set_item_path(&db, id, path.to_str().expect("utf-8")).await;
+        }
+        let mgr = grouping_manager(&db, &tmp.path().join("metadata"));
+        let shadow = |name: &str, id: Uuid, view_type: &str| {
+            shadow_view_id(&mgr.id_derivation, name, id, view_type).expect("a shadow id")
+        };
+        crate::user_entity_ext::set_preference(
+            &db,
+            &guid_to_db(user),
+            ferrofin_db::enums::PreferenceKind::MyMediaExcludes,
+            &[
+                guid_to_db(films),
+                guid_to_db(shadow("Songs", songs, "music")),
+            ],
+        )
+        .await
+        .expect("save MyMediaExcludes");
+        let listed = |views: Vec<BaseItemEntity>| {
+            views
+                .iter()
+                .map(|v| (v.name.clone().unwrap_or_default(), v.type_.clone(), uuid(v)))
+                .collect::<Vec<_>>()
+        };
+        let folder = stored_type_name(BaseItemKind::CollectionFolder)
+            .unwrap_or_default()
+            .to_owned();
+        let view = stored_type_name(BaseItemKind::UserView)
+            .unwrap_or_default()
+            .to_owned();
+        let preset = UserViewQuery {
+            preset_views: vec![
+                CollectionType::movies,
+                CollectionType::music,
+                CollectionType::tvshows,
+            ],
+            ..UserViewQuery::default()
+        };
+
+        let views = mgr
+            .get_user_views_with_query(user, &preset)
+            .await
+            .expect("views");
+        let made = views
+            .iter()
+            .find(|v| v.name.as_deref() == Some("Films"))
+            .expect("the Films view")
+            .clone();
+        assert_eq!(
+            listed(views),
+            [
+                ("Bare".to_owned(), folder.clone(), bare),
+                (
+                    "Films".to_owned(),
+                    view.clone(),
+                    shadow("Films", films, "movies")
+                ),
+                ("Mixed".to_owned(), folder.clone(), mixed),
+            ],
+            "the Songs shadow view is hidden by its own id, the Films one is not"
+        );
+        let data = crate::item_data::parse_data(made.data.as_deref());
+        assert_eq!(
+            crate::item_data::read_data_string(&data, "ViewType").as_deref(),
+            Some("movies")
+        );
+        assert_eq!(
+            crate::item_data::read_data_string(&data, "DisplayParentId")
+                .and_then(|id| Uuid::parse_str(&id).ok()),
+            Some(films)
+        );
+        assert_eq!(
+            made.path,
+            crate::test_support::fetch_item(&db, films).await.path
+        );
+        assert_eq!(made.parent_id, None);
+        assert!(made.date_created.is_some());
+        assert_eq!(made.date_modified, None, "its refresh's restat");
+
+        // The plain listing keeps the libraries (and hides Films by its id).
+        assert_eq!(
+            listed(mgr.get_user_views(user).await.expect("views")),
+            [
+                ("Bare".to_owned(), folder.clone(), bare),
+                ("Mixed".to_owned(), folder.clone(), mixed),
+                ("Songs".to_owned(), folder, songs),
+            ]
+        );
+    }
+
+    /// `if (query.IncludeExternalContent)` guards `GetInternalLiveTvFolder`,
+    /// so a request without external content neither lists nor creates the
+    /// Live TV view, even for a user with Live TV.
+    #[tokio::test]
+    async fn without_external_content_the_live_tv_view_is_not_made() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = Uuid::from_u128(0x7821);
+        seed_user(&db, user).await;
+        let mut tx = db.writer().begin().await.expect("begin");
+        crate::user_entity_ext::seed_defaults(&mut tx, &guid_to_db(user), &[])
+            .await
+            .expect("permissions");
+        tx.commit().await.expect("commit");
+        db.upsert_live_tv_tuner_host("t1", "http://tuner", "m3u", "{}")
+            .await
+            .expect("tuner");
+        let metadata = tmp.path().join("metadata");
+        let mgr = grouping_manager(&db, &metadata);
+        let live_tv = mgr
+            .live_tv_view_id(&metadata.join("views").join("livetv"))
+            .expect("the Live TV view id");
+        let without = UserViewQuery {
+            include_external_content: false,
+            ..UserViewQuery::default()
+        };
+
+        let views = mgr
+            .get_user_views_with_query(user, &without)
+            .await
+            .expect("views");
+        assert!(views.iter().all(|v| uuid(v) != live_tv), "{views:?}");
+        assert!(
+            mgr.items
+                .retrieve_item(live_tv)
+                .await
+                .expect("read")
+                .is_none(),
+            "not created"
+        );
+
+        let views = mgr.get_user_views(user).await.expect("views");
+        assert!(views.iter().any(|v| uuid(v) == live_tv), "{views:?}");
     }
 
     /// 12.2 `GetUserViews`: the movies, shows and untyped libraries a user
@@ -5499,5 +6570,930 @@ mod tests {
         .await
         .expect("hide");
         assert_eq!(view_names(&mgr, user).await, ["Series"]);
+    }
+
+    type ViewDates = (
+        Option<chrono::DateTime<Utc>>,
+        Option<chrono::DateTime<Utc>>,
+        Option<chrono::DateTime<Utc>>,
+        Option<chrono::DateTime<Utc>>,
+    );
+
+    /// A stored view's `DateCreated`, `DateModified`, `DateLastRefreshed` and
+    /// `DateLastSaved`.
+    async fn view_dates(db: &Database, id: Uuid) -> ViewDates {
+        let row = crate::test_support::fetch_item(db, id).await;
+        (
+            row.date_created,
+            row.date_modified,
+            row.date_last_refreshed,
+            row.date_last_saved,
+        )
+    }
+
+    /// Asserts what a view's first refresh leaves (`MetadataService.cs:95,
+    /// 223,242-256`): created when `dir` was, no `DateModified` (the restat of
+    /// a directory), the refresh and the save stamped. Returns the refresh.
+    async fn assert_first_refresh(
+        db: &Database,
+        id: Uuid,
+        dir: &std::path::Path,
+    ) -> chrono::DateTime<Utc> {
+        let dir_created =
+            crate::library_scan::created_and_modified(&std::fs::metadata(dir).expect("dir")).0;
+        let (created, modified, refreshed, saved) = view_dates(db, id).await;
+        assert_eq!(
+            created.map(ferrofin_db::store::datetime_to_db),
+            Some(ferrofin_db::store::datetime_to_db(dir_created)),
+            "dated from its directory"
+        );
+        assert_eq!(modified, None, "the refresh's restat of a directory");
+        let refreshed = refreshed.expect("refreshed when new");
+        assert!(saved.expect("saved") >= refreshed);
+        refreshed
+    }
+
+    /// A stored view's `ForcedSortName`.
+    async fn forced_sort_name(db: &Database, id: Uuid) -> Option<String> {
+        crate::test_support::fetch_item(db, id)
+            .await
+            .forced_sort_name
+    }
+
+    /// Clears a stored view's `ForcedSortName`, as an earlier build left the
+    /// grouped and shadow views.
+    async fn without_forced_sort_name(db: &Database, id: Uuid) {
+        let mut row = crate::test_support::fetch_item(db, id).await;
+        row.forced_sort_name = None;
+        crate::test_support::save_item(db, &row).await;
+        assert_eq!(forced_sort_name(db, id).await, None);
+    }
+
+    /// Clears a stored view's `DateLastRefreshed`, as an earlier build left
+    /// every view but the Playlists one, and gives it a `DateModified`.
+    async fn never_refreshed(db: &Database, id: Uuid) {
+        let mut row = crate::test_support::fetch_item(db, id).await;
+        row.date_last_refreshed = None;
+        row.date_modified = Some(Utc::now());
+        crate::test_support::save_item(db, &row).await;
+    }
+
+    /// gl-1655: `GetNamedView(user, …)` (`LibraryManager.cs:3054-3117`)
+    /// dates a new grouped view from its directory and gives it the forced
+    /// refresh, then again when it never was or 24 hours after its last
+    /// refresh. A grouped view has no display parent (`Guid.Empty`).
+    #[tokio::test]
+    async fn a_grouped_view_is_dated_from_its_directory_and_refreshed_when_new_and_daily() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = Uuid::from_u128(0x7771);
+        seed_user(&db, user).await;
+        let (action, comedy) = (Uuid::from_u128(0x7772), Uuid::from_u128(0x7773));
+        seed_library(&db, action, "Action", Some("movies")).await;
+        seed_library(&db, comedy, "Comedy", Some("movies")).await;
+        group(&db, user, &[action, comedy]).await;
+        let mgr = grouping_manager(&db, tmp.path());
+        let id = grouped_view_id(&mgr.id_derivation, user, "movies").expect("id");
+        let seed = crate::item_persistence_service::seed_refresh_dates;
+
+        assert_eq!(view_names(&mgr, user).await, ["Movies"]);
+        let dir = tmp.path().join("views").join(id.simple().to_string());
+        let refreshed = assert_first_refresh(&db, id, &dir).await;
+        // `GetUserView(parents, …)`'s `string.Empty`.
+        assert_eq!(forced_sort_name(&db, id).await.as_deref(), Some(""));
+        assert_eq!(view_names(&mgr, user).await, ["Movies"]);
+        assert_eq!(
+            view_dates(&db, id).await.2,
+            Some(refreshed),
+            "fresh: no refresh"
+        );
+
+        let now = Utc::now();
+        seed(
+            &db,
+            id,
+            Some(now),
+            Some(now - chrono::TimeDelta::hours(23)),
+            None,
+        )
+        .await;
+        let before = view_dates(&db, id).await;
+        assert_eq!(view_names(&mgr, user).await, ["Movies"]);
+        assert_eq!(view_dates(&db, id).await, before, "23 hours: no refresh");
+
+        seed(
+            &db,
+            id,
+            None,
+            Some(now - chrono::TimeDelta::hours(25)),
+            None,
+        )
+        .await;
+        assert_eq!(view_names(&mgr, user).await, ["Movies"]);
+        let (_, modified, refreshed, saved) = view_dates(&db, id).await;
+        assert_eq!(modified, None, "the refresh's restat");
+        assert!(refreshed.expect("refreshed") >= now, "25 hours");
+        assert!(saved >= refreshed);
+
+        never_refreshed(&db, id).await;
+        without_forced_sort_name(&db, id).await;
+        let sort_name = crate::test_support::fetch_item(&db, id).await.sort_name;
+        assert_eq!(view_names(&mgr, user).await, ["Movies"]);
+        let (_, modified, again, _) = view_dates(&db, id).await;
+        assert_eq!(modified, None);
+        assert!(again > refreshed, "never refreshed: due");
+        let row = crate::test_support::fetch_item(&db, id).await;
+        assert_eq!(
+            row.forced_sort_name.as_deref(),
+            Some(""),
+            "an earlier build's view takes it at its refresh"
+        );
+        assert_eq!(
+            row.sort_name, sort_name,
+            "the sort name still comes from the name"
+        );
+
+        // A value already set stays.
+        let mut row = row;
+        row.forced_sort_name = Some("Zed".to_owned());
+        crate::test_support::save_item(&db, &row).await;
+        never_refreshed(&db, id).await;
+        assert_eq!(view_names(&mgr, user).await, ["Movies"]);
+        assert_eq!(view_dates(&db, id).await.1, None, "refreshed");
+        assert_eq!(forced_sort_name(&db, id).await.as_deref(), Some("Zed"));
+    }
+
+    /// gl-1655: `GetShadowView` (`LibraryManager.cs:3131-3190`) gives a new
+    /// shadow view the forced refresh, then again 24 hours after its last
+    /// refresh or once its library (the display parent) was saved since.
+    #[tokio::test]
+    async fn a_shadow_view_is_refreshed_when_new_daily_and_after_its_library_is_saved() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = Uuid::from_u128(0x7781);
+        seed_user(&db, user).await;
+        let shows = Uuid::from_u128(0x7782);
+        seed_library(&db, shows, "Shows", Some("tvshows")).await;
+        let library_dir = tmp.path().join("root").join("Shows");
+        set_item_path(&db, shows, library_dir.to_str().expect("utf-8")).await;
+        let mgr = grouping_manager(&db, &tmp.path().join("metadata"));
+        let id = shadow_view_id(&mgr.id_derivation, "Shows", shows, "tvshows").expect("id");
+        let preset = UserViewQuery {
+            preset_views: vec![CollectionType::tvshows],
+            ..UserViewQuery::default()
+        };
+        let list = || async {
+            let views = mgr
+                .get_user_views_with_query(user, &preset)
+                .await
+                .expect("views");
+            assert_eq!(views.iter().map(uuid).collect::<Vec<_>>(), [id]);
+        };
+        let seed = crate::item_persistence_service::seed_refresh_dates;
+        let library_saved_at = |at| seed(&db, shows, None, None, Some(at));
+
+        list().await;
+        let refreshed = assert_first_refresh(&db, id, &library_dir).await;
+        // `GetUserView(folder, …, string.Empty)`.
+        assert_eq!(forced_sort_name(&db, id).await.as_deref(), Some(""));
+        list().await;
+        assert_eq!(
+            view_dates(&db, id).await.2,
+            Some(refreshed),
+            "fresh: no refresh"
+        );
+
+        let now = Utc::now();
+        seed(
+            &db,
+            id,
+            Some(now),
+            Some(now - chrono::TimeDelta::hours(23)),
+            None,
+        )
+        .await;
+        library_saved_at(now - chrono::TimeDelta::hours(24)).await;
+        let before = view_dates(&db, id).await;
+        list().await;
+        assert_eq!(
+            view_dates(&db, id).await,
+            before,
+            "23 hours, library saved before"
+        );
+
+        // The library saved before the last refresh: only the age is due.
+        library_saved_at(now - chrono::TimeDelta::hours(48)).await;
+        seed(
+            &db,
+            id,
+            None,
+            Some(now - chrono::TimeDelta::hours(25)),
+            None,
+        )
+        .await;
+        list().await;
+        let (_, modified, refreshed, _) = view_dates(&db, id).await;
+        assert_eq!(modified, None, "the refresh's restat");
+        assert!(refreshed.expect("refreshed") >= now, "25 hours");
+
+        seed(&db, id, None, Some(now - chrono::TimeDelta::hours(1)), None).await;
+        library_saved_at(now - chrono::TimeDelta::minutes(30)).await;
+        list().await;
+        assert!(
+            view_dates(&db, id).await.2.expect("refreshed") >= now,
+            "the library was saved since"
+        );
+
+        never_refreshed(&db, id).await;
+        without_forced_sort_name(&db, id).await;
+        let sort_name = crate::test_support::fetch_item(&db, id).await.sort_name;
+        list().await;
+        let row = crate::test_support::fetch_item(&db, id).await;
+        assert_eq!(
+            row.forced_sort_name.as_deref(),
+            Some(""),
+            "an earlier build's view takes it at its refresh"
+        );
+        assert_eq!(
+            row.sort_name, sort_name,
+            "the sort name still comes from the name"
+        );
+
+        // A value already set stays.
+        let mut row = row;
+        row.forced_sort_name = Some("Zed".to_owned());
+        crate::test_support::save_item(&db, &row).await;
+        never_refreshed(&db, id).await;
+        list().await;
+        assert_eq!(view_dates(&db, id).await.1, None, "refreshed");
+        assert_eq!(forced_sort_name(&db, id).await.as_deref(), Some("Zed"));
+    }
+
+    /// gl-1655: `GetNamedView(name, viewType, sortName)`
+    /// (`LibraryManager.cs:3002-3052`) gives the Folders view its refresh
+    /// when it is new or renamed, never for its age; renaming one already
+    /// refreshed saves the name and leaves its refresh, as upstream's
+    /// refresh saves nothing that did not change. A view stored without a
+    /// refresh, as an earlier build left it, gets its first refresh.
+    #[tokio::test]
+    async fn the_folders_view_is_refreshed_when_new_never_for_its_age() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(0x7791);
+        seed_user(&db, user).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let metadata = tmp.path().join("metadata");
+        let config = Arc::new(DashboardConfiguration::default());
+        config.0.lock().expect("config").enable_folder_view = true;
+        let localization = Arc::new(
+            crate::LocalizationManager::new("US").with_ui_culture_source({
+                let config = Arc::clone(&config);
+                move || config.0.lock().expect("config").ui_culture.clone()
+            }),
+        );
+        let mgr = manager(&db)
+            .with_item_store(Arc::new(FerrofinItemPersistenceService::new(db.clone())))
+            .with_metadata_path(metadata.clone())
+            .with_database(db.clone())
+            .with_dashboard_configuration(config.clone(), localization);
+        let id =
+            crate::user_view_repository::named_view_id(&mgr.id_derivation, &metadata, "folders")
+                .expect("id");
+        let read = || async {
+            assert!(
+                mgr.get_user_views(user)
+                    .await
+                    .expect("views")
+                    .iter()
+                    .any(|view| uuid(view) == id)
+            );
+        };
+
+        read().await;
+        assert_first_refresh(&db, id, &metadata.join("views").join("folders")).await;
+
+        let now = Utc::now();
+        let old = now - chrono::TimeDelta::hours(25);
+        crate::item_persistence_service::seed_refresh_dates(&db, id, Some(now), Some(old), None)
+            .await;
+        let before = view_dates(&db, id).await;
+        read().await;
+        assert_eq!(view_dates(&db, id).await, before, "25 hours: no refresh");
+
+        config.0.lock().expect("config").ui_culture = "fr".to_owned();
+        read().await;
+        let (_, modified, refreshed, saved) = view_dates(&db, id).await;
+        assert_eq!(
+            (modified, refreshed),
+            (before.1, before.2),
+            "renamed: saved, not refreshed again"
+        );
+        assert!(saved > before.3);
+
+        never_refreshed(&db, id).await;
+        read().await;
+        let (_, modified, refreshed, _) = view_dates(&db, id).await;
+        assert_eq!(modified, None, "the first refresh's restat");
+        assert!(
+            refreshed.expect("refreshed") >= now,
+            "never refreshed: its first refresh"
+        );
+    }
+
+    /// gl-1655: the Live TV view is `GetNamedView(name, livetv, name)`, the
+    /// same overload as the Folders view: dated from its directory and
+    /// refreshed when new, renamed without another refresh, never refreshed
+    /// for its age, and given its first refresh when stored without one.
+    #[tokio::test]
+    async fn the_live_tv_view_is_refreshed_when_new_never_for_its_age() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let metadata = tmp.path().join("metadata");
+        let config = Arc::new(DashboardConfiguration::default());
+        let localization = Arc::new(
+            crate::LocalizationManager::new("US").with_ui_culture_source({
+                let config = Arc::clone(&config);
+                move || config.0.lock().expect("config").ui_culture.clone()
+            }),
+        );
+        let mgr = manager(&db)
+            .with_item_store(Arc::new(FerrofinItemPersistenceService::new(db.clone())))
+            .with_metadata_path(metadata.clone())
+            .with_database(db.clone())
+            .with_dashboard_configuration(config.clone(), localization);
+        let provision = || async {
+            mgr.get_internal_live_tv_folder_id()
+                .await
+                .expect("provision")
+                .expect("an id")
+        };
+
+        let id = provision().await;
+        assert_first_refresh(&db, id, &metadata.join("views").join("livetv")).await;
+
+        let now = Utc::now();
+        let old = now - chrono::TimeDelta::hours(25);
+        crate::item_persistence_service::seed_refresh_dates(&db, id, Some(now), Some(old), None)
+            .await;
+        let before = view_dates(&db, id).await;
+        assert_eq!(provision().await, id);
+        assert_eq!(view_dates(&db, id).await, before, "25 hours: no refresh");
+
+        config.0.lock().expect("config").ui_culture = "fr".to_owned();
+        assert_eq!(provision().await, id);
+        let (_, modified, refreshed, saved) = view_dates(&db, id).await;
+        assert_eq!(
+            (modified, refreshed),
+            (before.1, before.2),
+            "renamed: saved, not refreshed again"
+        );
+        assert!(saved > before.3);
+
+        never_refreshed(&db, id).await;
+        assert_eq!(provision().await, id);
+        let (_, modified, refreshed, _) = view_dates(&db, id).await;
+        assert_eq!(modified, None, "the first refresh's restat");
+        assert!(
+            refreshed.expect("refreshed") >= now,
+            "never refreshed: its first refresh"
+        );
+
+        // Renamed and never refreshed: one save carries both.
+        never_refreshed(&db, id).await;
+        config.0.lock().expect("config").ui_culture = "en-US".to_owned();
+        assert_eq!(provision().await, id);
+        let row = crate::test_support::fetch_item(&db, id).await;
+        assert_eq!(row.name.as_deref(), Some("Live TV"), "renamed");
+        assert_eq!(row.date_modified, None, "the first refresh's restat");
+        assert!(
+            row.date_last_refreshed.expect("refreshed") >= now,
+            "never refreshed: its first refresh"
+        );
+    }
+
+    /// Writes a solid-colour 16:9 PNG at `dir/name`, returning its path.
+    fn solid_png(dir: &std::path::Path, name: &str, rgb: [u8; 3]) -> String {
+        let img = image::RgbImage::from_pixel(32, 18, image::Rgb(rgb));
+        let path = dir.join(name);
+        img.save(&path).expect("write png");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The view's stored Primary, once the refresh's background draw saved it.
+    async fn drawn_primary(db: &Database, view: Uuid) -> ferrofin_traits::options::ItemImageInfo {
+        let items = crate::test_support::item_repository_over(db.clone());
+        for _ in 0..200 {
+            if let Some(primary) = items
+                .get_image_infos(view)
+                .await
+                .expect("images")
+                .into_iter()
+                .find(|i| i.image_type == ferrofin_model::entities::ImageType::Primary)
+            {
+                return primary;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("no Primary was drawn for {view}");
+    }
+
+    /// Adds a solid-colour image of `kind` to each item, written under `dir`.
+    async fn add_images(
+        db: &Database,
+        dir: &std::path::Path,
+        images: &[(Uuid, ferrofin_model::entities::ImageType, [u8; 3])],
+    ) {
+        std::fs::create_dir_all(dir).expect("art dir");
+        let items = crate::test_support::item_repository_over(db.clone());
+        for (n, (item, kind, rgb)) in images.iter().enumerate() {
+            let path = solid_png(dir, &format!("{n}.png"), *rgb);
+            let mut stored = items.get_image_infos(*item).await.expect("images");
+            stored.push(crate::test_support::image_info(*kind, &path, None));
+            crate::test_support::seed_images(db, *item, &stored).await;
+        }
+    }
+
+    /// The dynamic image providers the composition root wires into the
+    /// manager, over `items` and drawing into `art_root` with the real encoder.
+    fn view_image_providers(
+        db: &Database,
+        items: Arc<dyn ItemRepository>,
+        art_root: &std::path::Path,
+        cache: &std::path::Path,
+    ) -> crate::dynamic_images::DynamicImageProviders {
+        let processor: Arc<dyn ferrofin_traits::drawing::ImageProcessor> =
+            Arc::new(ferrofin_drawing::processor::ImageProcessor::new(
+                Arc::new(ferrofin_drawing::image_encoder::ImageCrateEncoder::new()),
+                cache.to_path_buf(),
+            ));
+        crate::dynamic_images::DynamicImageProviders::new(
+            items,
+            Arc::new(FerrofinItemPersistenceService::new(db.clone())),
+            processor,
+            art_root.to_path_buf(),
+        )
+        .with_users(Arc::new(crate::user_manager::FerrofinUserManager::new(
+            db.clone(),
+        )))
+    }
+
+    /// Waits for `view`'s drawn Primary and checks it is a 960×540 thumb
+    /// collage in the view's own folder whose centre is `expected`.
+    async fn assert_collage(
+        db: &Database,
+        art_root: &std::path::Path,
+        view: Uuid,
+        expected: [u8; 3],
+    ) {
+        let primary = drawn_primary(db, view).await;
+        assert_eq!(
+            std::path::PathBuf::from(&primary.path),
+            crate::dynamic_images::own_art_dir(art_root, view).join("poster.png"),
+            "the view's own folder"
+        );
+        assert_eq!((primary.width, primary.height), (960, 540));
+        let drawn = image::open(&primary.path).expect("decode").to_rgb8();
+        assert_eq!(drawn.dimensions(), (960, 540));
+        let pixel = drawn.get_pixel(480, 270).0;
+        assert!(
+            pixel
+                .iter()
+                .zip(expected)
+                .all(|(got, want)| got.abs_diff(want) <= 3),
+            "{view}: {pixel:?}, expected {expected:?}"
+        );
+    }
+
+    /// gl-1656: the refresh `GetNamedView` queues runs `DynamicImageProvider`,
+    /// so a user's grouped Movies and TV Shows views and their Playlists view
+    /// get a 960×540 thumb collage (`CreateThumbCollage`) in the background,
+    /// saved as the view's own `poster.png`. It is drawn from a movie, series
+    /// or playlist the user sees in the view that has a Primary or a Thumb,
+    /// from its Backdrop before its Primary (`GetStripCollageImagePaths`),
+    /// darkened by the strip's shadow; a movie of a library outside the view,
+    /// and a series with only a Backdrop, are never drawn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_users_grouped_and_playlists_views_get_a_thumb_collage() {
+        use ferrofin_model::entities::ImageType;
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let id = |n: u128| Uuid::from_u128(0xC0_1A6E_0000 + n);
+        let user = id(1);
+        crate::test_support::seed_user_with_defaults(&db, user).await;
+        let (action, comedy, anime, drama, elsewhere) = (id(2), id(3), id(4), id(5), id(6));
+        seed_library(&db, action, "Action", Some("movies")).await;
+        seed_library(&db, comedy, "Comedy", Some("movies")).await;
+        seed_library(&db, anime, "Anime", Some("tvshows")).await;
+        seed_library(&db, drama, "Drama", Some("tvshows")).await;
+        seed_library(&db, elsewhere, "Elsewhere", Some("movies")).await;
+        group(&db, user, &[action, comedy, anime, drama]).await;
+        let (heat, outside, show, backdrop_only) = (id(11), id(12), id(13), id(14));
+        seed(
+            &db,
+            &[
+                Row::new(heat, BaseItemKind::Movie, "Heat", day(1), action),
+                Row::new(outside, BaseItemKind::Movie, "Outside", day(1), elsewhere),
+                Row::new(show, BaseItemKind::Series, "Show", day(1), anime),
+                Row::new(backdrop_only, BaseItemKind::Series, "Bare", day(1), drama),
+            ],
+        )
+        .await;
+        let folder = id(20);
+        put(
+            &db,
+            folder,
+            (BaseItemKind::PlaylistsFolder, "Playlists"),
+            (None, folder),
+            &format!("{DATA}/playlists"),
+            &serde_json::json!({}),
+        )
+        .await;
+        let mine = id(21);
+        put(
+            &db,
+            mine,
+            (BaseItemKind::Playlist, "Mine"),
+            (Some(folder), folder),
+            &format!("{DATA}/playlists/Mine"),
+            &serde_json::json!({"OwnerUserId": user, "OpenAccess": true}),
+        )
+        .await;
+        add_images(
+            &db,
+            &tmp.path().join("art"),
+            &[
+                (heat, ImageType::Backdrop, [200, 0, 0]),
+                (heat, ImageType::Primary, [0, 200, 0]),
+                (outside, ImageType::Backdrop, [0, 0, 200]),
+                (outside, ImageType::Primary, [0, 0, 200]),
+                (show, ImageType::Backdrop, [200, 0, 200]),
+                (show, ImageType::Thumb, [0, 200, 200]),
+                (backdrop_only, ImageType::Backdrop, [0, 200, 0]),
+                (mine, ImageType::Primary, [200, 200, 0]),
+            ],
+        )
+        .await;
+        let metadata = tmp.path().join("metadata");
+        let art_root = metadata.join("library");
+        let providers = view_image_providers(
+            &db,
+            crate::test_support::item_repository_over(db.clone()),
+            &art_root,
+            &tmp.path().join("cache"),
+        );
+        let mgr =
+            manager_with_visibility(&db, &metadata).with_generated_images(Arc::new(providers));
+
+        assert_eq!(
+            view_names(&mgr, user).await,
+            ["Elsewhere", "Movies", "Playlists", "TvShows"]
+        );
+        let views = [
+            (
+                grouped_view_id(&mgr.id_derivation, user, "movies").expect("id"),
+                [106, 0, 0],
+            ),
+            (
+                grouped_view_id(&mgr.id_derivation, user, "tvshows").expect("id"),
+                [106, 0, 106],
+            ),
+            (
+                mgr.user_named_view_id(user, folder, "playlists")
+                    .expect("id"),
+                [106, 106, 0],
+            ),
+        ];
+        for (view, expected) in views {
+            assert_collage(&db, &art_root, view, expected).await;
+        }
+    }
+
+    /// A repository whose query scope hides the playlists a user may not see
+    /// (`Playlist.IsVisibleStandalone`), bound as the composition root binds
+    /// it; the evaluator is returned to keep it alive.
+    fn scoped_repository(
+        db: &Database,
+    ) -> (
+        Arc<dyn ItemRepository>,
+        Arc<crate::item_visibility::ItemVisibility>,
+    ) {
+        let slot = crate::item_repository::VisibilitySlot::default();
+        let repository: Arc<dyn ItemRepository> = Arc::new(
+            FerrofinItemRepository::new(db.clone(), Arc::new(ItemTypeLookup::new()))
+                .with_visibility(Arc::clone(&slot)),
+        );
+        let visibility = Arc::new(crate::item_visibility::ItemVisibility::new(
+            db.clone(),
+            Arc::clone(&repository),
+            Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+            DATA.to_owned(),
+        ));
+        assert!(slot.set(Arc::downgrade(&visibility)).is_ok());
+        (repository, visibility)
+    }
+
+    /// gl-1656: the Playlists view's collage comes only from a playlist its
+    /// user may see (`PlaylistsFolder.GetItemsInternal` keeps
+    /// `IsVisibleStandalone`), so another user's private playlist never draws
+    /// it, and draws it once its owner opens it to everyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_users_private_playlist_never_draws_the_playlists_view() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (user, other) = (
+            Uuid::from_u128(0xC0_1A70_0001),
+            Uuid::from_u128(0xC0_1A70_0002),
+        );
+        crate::test_support::seed_user_with_defaults(&db, user).await;
+        seed_named_user(&db, other, "other").await;
+        crate::test_support::grant_default_permissions(&db, other).await;
+        let folder = Uuid::from_u128(0xC0_1A70_0003);
+        put(
+            &db,
+            folder,
+            (BaseItemKind::PlaylistsFolder, "Playlists"),
+            (None, folder),
+            &format!("{DATA}/playlists"),
+            &serde_json::json!({}),
+        )
+        .await;
+        let playlist = |id: u128, name: &'static str, owner: Uuid, open: bool| {
+            let db = db.clone();
+            async move {
+                put(
+                    &db,
+                    Uuid::from_u128(id),
+                    (BaseItemKind::Playlist, name),
+                    (Some(folder), folder),
+                    &format!("{DATA}/playlists/{name}"),
+                    &serde_json::json!({"OwnerUserId": owner, "OpenAccess": open}),
+                )
+                .await;
+            }
+        };
+        playlist(0xC0_1A70_0004, "Mine", user, false).await;
+        playlist(0xC0_1A70_0005, "Theirs", other, false).await;
+        add_images(
+            &db,
+            &tmp.path().join("art"),
+            &[(
+                Uuid::from_u128(0xC0_1A70_0005),
+                ferrofin_model::entities::ImageType::Primary,
+                [0, 0, 200],
+            )],
+        )
+        .await;
+        let metadata = tmp.path().join("metadata");
+        let (repository, _visibility) = scoped_repository(&db);
+        let providers = view_image_providers(
+            &db,
+            repository,
+            &metadata.join("library"),
+            &tmp.path().join("cache"),
+        );
+        let mgr = manager_with_visibility(&db, &metadata);
+        assert!(lists(&mgr, user, "Playlists").await);
+        let view = crate::test_support::fetch_item(
+            &db,
+            mgr.user_named_view_id(user, folder, "playlists")
+                .expect("id"),
+        )
+        .await;
+        let refresh = || providers.refresh_item(&view, true);
+
+        assert_eq!(
+            refresh().await.expect("refresh"),
+            ferrofin_traits::providers::ItemUpdateType::None,
+            "their private playlist"
+        );
+        playlist(0xC0_1A70_0005, "Theirs", other, true).await;
+        assert_eq!(
+            refresh().await.expect("refresh"),
+            ferrofin_traits::providers::ItemUpdateType::ImageUpdate,
+            "their playlist, open to everyone"
+        );
+    }
+
+    /// The image part of a view's refresh, as a fake provider sees it.
+    struct RecordedDraws(tokio::sync::mpsc::UnboundedSender<(Uuid, bool)>);
+
+    #[async_trait]
+    impl GeneratedImageProvider for RecordedDraws {
+        async fn refresh_generated_image(
+            &self,
+            item: &BaseItemEntity,
+            force: bool,
+        ) -> Result<ferrofin_traits::providers::ItemUpdateType, ServiceError> {
+            let _ = self.0.send((uuid(item), force));
+            Ok(ferrofin_traits::providers::ItemUpdateType::None)
+        }
+    }
+
+    /// Lets the spawned draws run, then takes what they recorded.
+    async fn recorded(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(Uuid, bool)>,
+    ) -> Vec<(Uuid, bool)> {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let mut draws = Vec::new();
+        while let Ok(draw) = rx.try_recv() {
+            draws.push(draw);
+        }
+        draws
+    }
+
+    /// gl-1656: a view's refresh runs its image provider with every provider
+    /// on its first refresh (`isFirstRefresh`: a new view, or one an earlier
+    /// build never refreshed) and behind the provider's own gate on a later
+    /// one; a view not due runs nothing, and a locked view runs no provider
+    /// (`RefreshWithProviders`).
+    #[tokio::test]
+    async fn a_view_refresh_draws_its_image_forced_only_the_first_time() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = Uuid::from_u128(0xC0_1A6F_0001);
+        crate::test_support::seed_user_with_defaults(&db, user).await;
+        let (action, comedy) = (
+            Uuid::from_u128(0xC0_1A6F_0002),
+            Uuid::from_u128(0xC0_1A6F_0003),
+        );
+        seed_library(&db, action, "Action", Some("movies")).await;
+        seed_library(&db, comedy, "Comedy", Some("movies")).await;
+        group(&db, user, &[action, comedy]).await;
+        let folder = Uuid::from_u128(0xC0_1A6F_0004);
+        put(
+            &db,
+            folder,
+            (BaseItemKind::PlaylistsFolder, "Playlists"),
+            (None, folder),
+            &format!("{DATA}/playlists"),
+            &serde_json::json!({}),
+        )
+        .await;
+        put(
+            &db,
+            Uuid::from_u128(0xC0_1A6F_0005),
+            (BaseItemKind::Playlist, "Mine"),
+            (Some(folder), folder),
+            &format!("{DATA}/playlists/Mine"),
+            &serde_json::json!({"OwnerUserId": user, "OpenAccess": true}),
+        )
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = manager_with_visibility(&db, tmp.path())
+            .with_generated_images(Arc::new(RecordedDraws(tx)));
+        let movies = grouped_view_id(&mgr.id_derivation, user, "movies").expect("id");
+        let playlists = mgr
+            .user_named_view_id(user, folder, "playlists")
+            .expect("id");
+        let sorted = |mut draws: Vec<(Uuid, bool)>| {
+            draws.sort();
+            draws
+        };
+
+        assert_eq!(view_names(&mgr, user).await, ["Movies", "Playlists"]);
+        assert_eq!(
+            sorted(recorded(&mut rx).await),
+            sorted(vec![(movies, true), (playlists, true)]),
+            "new views: their first refresh"
+        );
+        assert_eq!(view_names(&mgr, user).await, ["Movies", "Playlists"]);
+        assert_eq!(recorded(&mut rx).await, [], "fresh: no refresh");
+
+        let seed = crate::item_persistence_service::seed_refresh_dates;
+        let day_old = Utc::now() - chrono::TimeDelta::hours(25);
+        seed(&db, movies, None, Some(day_old), None).await;
+        seed(&db, playlists, None, Some(day_old), None).await;
+        assert_eq!(view_names(&mgr, user).await, ["Movies", "Playlists"]);
+        assert_eq!(
+            sorted(recorded(&mut rx).await),
+            sorted(vec![(movies, false), (playlists, false)]),
+            "a day old: behind the provider's gate"
+        );
+
+        never_refreshed(&db, movies).await;
+        assert_eq!(view_names(&mgr, user).await, ["Movies", "Playlists"]);
+        assert_eq!(
+            recorded(&mut rx).await,
+            [(movies, true)],
+            "never refreshed: its first refresh"
+        );
+
+        let mut locked = crate::test_support::fetch_item(&db, movies).await;
+        locked.is_locked = true;
+        locked.date_last_refreshed = None;
+        crate::test_support::save_item(&db, &locked).await;
+        assert_eq!(view_names(&mgr, user).await, ["Movies", "Playlists"]);
+        assert_eq!(recorded(&mut rx).await, [], "locked: no provider");
+    }
+
+    /// `GetUserSubView`'s ids, pinned against a stock Jellyfin 12.4: its
+    /// movies and shows libraries' shadow views browsed without `Recursive`
+    /// listed these sub-views, keyed by the library (the views' display
+    /// parent) and the view type alone.
+    #[rstest]
+    #[case::movie_resume(
+        "f137a2dd21bbc1b99aa5c0f6bf02a805",
+        "movieresume",
+        "4dc8c5ea6415c7b1da9ea1d7af00b494"
+    )]
+    #[case::movie_genres(
+        "f137a2dd21bbc1b99aa5c0f6bf02a805",
+        "moviegenres",
+        "046448c43083b73d3ceda56b3b1a05b7"
+    )]
+    #[case::movie_genre(
+        "f137a2dd21bbc1b99aa5c0f6bf02a805",
+        "moviegenre",
+        "3550a16052be8e682f3950b15fe41165"
+    )]
+    #[case::tv_next_up(
+        "a656b907eb3a73532e40e44b968d0225",
+        "tvnextup",
+        "1ede8252e3849578aef6768600397165"
+    )]
+    #[case::tv_genres(
+        "a656b907eb3a73532e40e44b968d0225",
+        "tvgenres",
+        "03ad7a33b0ba8bd1b69c34516aa640e1"
+    )]
+    fn sub_view_ids_match_jellyfin_12_4(
+        #[case] parent: &str,
+        #[case] view_type: &str,
+        #[case] expected: &str,
+    ) {
+        let mode = item_type_lookup::IdDerivation::Jellyfin {
+            program_data_path: Some("/config".to_owned()),
+        };
+        let parent = Uuid::parse_str(parent).expect("parent");
+        assert_eq!(
+            sub_view_id(&mode, parent, view_type),
+            Some(Uuid::parse_str(expected).expect("id"))
+        );
+    }
+
+    /// `GetNamedView(name, parentId, viewType, sortName, uniqueId)`: the first
+    /// read makes the row (no parent, the library as its display parent, the
+    /// forced sort name kept and padded as 12.4 lists it, dated and refreshed);
+    /// a later read finds it, and one with another name renames it.
+    #[tokio::test]
+    async fn a_sub_view_is_made_once_and_renamed_in_place() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let library = Uuid::from_u128(0x7710);
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Movies").await;
+        let library_row = crate::test_support::fetch_item(&db, library).await;
+        let mgr = manager(&db)
+            .with_item_store(Arc::new(FerrofinItemPersistenceService::new(db.clone())))
+            .with_metadata_path(tmp.path());
+        let made = mgr
+            .user_sub_view_with_name("Latest", &library_row, CollectionType::Movielatest, "1")
+            .await
+            .expect("made")
+            .expect("a view");
+        let id = sub_view_id(&mgr.id_derivation, library, "movielatest").expect("id");
+        assert_eq!(made.id, guid_to_db(id));
+        let stored = crate::test_support::fetch_item(&db, id).await;
+        assert_eq!(stored.name.as_deref(), Some("Latest"));
+        assert_eq!(stored.sort_name.as_deref(), Some("0000000001"));
+        assert_eq!(stored.forced_sort_name.as_deref(), Some("1"));
+        assert_eq!(stored.parent_id, None);
+        assert!(stored.is_folder && stored.date_last_refreshed.is_some());
+        let data = crate::item_data::parse_data(stored.data.as_deref());
+        assert_eq!(data["ViewType"], "movielatest");
+        assert_eq!(data["DisplayParentId"], library.simple().to_string());
+        let path = tmp.path().join("views").join(id.simple().to_string());
+        assert_eq!(stored.path.as_deref(), path.to_str());
+        assert!(path.is_dir(), "its directory is made");
+
+        let again = mgr
+            .user_sub_view_with_name("Latest", &library_row, CollectionType::Movielatest, "9")
+            .await
+            .expect("found")
+            .expect("a view");
+        assert_eq!(
+            again.sort_name.as_deref(),
+            Some("0000000001"),
+            "found, not remade"
+        );
+        let renamed = mgr
+            .user_sub_view_with_name("Neueste", &library_row, CollectionType::Movielatest, "1")
+            .await
+            .expect("renamed")
+            .expect("a view");
+        assert_eq!(renamed.id, made.id);
+        assert_eq!(
+            crate::test_support::fetch_item(&db, id)
+                .await
+                .name
+                .as_deref(),
+            Some("Neueste")
+        );
+        assert!(
+            mgr.user_sub_view_with_name("", &library_row, CollectionType::Movielatest, "1")
+                .await
+                .is_err(),
+            "ThrowIfNullOrEmpty(name)"
+        );
     }
 }

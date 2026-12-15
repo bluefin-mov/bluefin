@@ -37,7 +37,7 @@ Consequences you must respect:
 
 ## Workspace layout
 
-Rust workspace, edition 2024, toolchain pinned to **1.99.1** (stable). Library crates in
+Rust workspace, edition 2024, toolchain pinned to **1.100.1** (stable). Library crates in
 `crates/`, the server binary in `apps/`.
 
 ```
@@ -68,7 +68,7 @@ chromaprint      health       │          ├─ drawing
 | `ferrofin-traits` | the manager/service **traits** — the dependency-injection seam (see below) |
 | `ferrofin-mediaencoding` | ffmpeg/ffprobe: probing, transcode arg-building, the live transcode runtime |
 | `ferrofin-hls` | HLS playlist generation + the stream manager |
-| `ferrofin-drawing` | image resize/crop/format (via the `image` crate) |
+| `ferrofin-drawing` | image resize/crop/format (via the `image` crate; resizes via `fast_image_resize`) |
 | `ferrofin-providers` | metadata providers (local NFO + images always on; remote TMDB/TVDB/MusicBrainz/AudioDb/fanart/Studio Images always compiled, gated per library; OMDb uses a built-in key) |
 | `ferrofin-livetv` | Live TV — M3U/HDHomeRun tuners + XMLTV/Schedules Direct guides, DB-backed DVR timers/recordings |
 | `ferrofin-extensions` | compiled-in extensions behind an `Extension` trait (Tier 1a — see `docs/EXTENSIONS.md`) |
@@ -141,21 +141,29 @@ what makes drop-in adoption of an existing Jellyfin DB possible (point Ferrofin 
 migrates in place). Ferrofin-own tables/indexes live in a collision-proof
 `Ferrofin*`/`FerrofinIX_*` namespace. The `schema_conformance` test guards the pin.
 
-**Adoption is one-way, and every doc must say so.** The migration chain rebuilds several
-Jellyfin-owned tables (0007, 0032) and normalises stored values (GUID casing, presentation keys),
-so a database Ferrofin has migrated is not guaranteed to open under Jellyfin again. The
+**Adoption migrates in place; the way back is the export, and the docs claim only what the
+round-trip gate proves.** The migration chain rebuilds several Jellyfin-owned tables (0007,
+0032) and normalises stored values (GUID casing, presentation keys), so a database Ferrofin has
+migrated is not guaranteed to open under Jellyfin again, and no doc tells anyone to try. The
 adoption path copies the original to `jellyfin.db.pre-ferrofin` before touching it and logs
 the path; the table-rebuilding migrations (`0007`, `0032`) and the dangling-row cleanup
 (`0044`) each snapshot the file to `jellyfin.db.pre-00NN` first, the 10.11 missing-item
 removal (`adoption_repairs.rs`) snapshots it to `jellyfin.db.pre-missing-items` first, and
-every file-backed boot runs `PRAGMA foreign_key_check`; returning to Jellyfin means restoring
-`jellyfin.db.pre-ferrofin`, the only copy older than every change Ferrofin made. Any other
-migrating boot also snapshots the file, to a `.pre-NNNN` it deletes once it has passed (as
-Jellyfin does) and only warns about when it cannot write it. Every snapshot is written to
-`.partial` and renamed whole, and an existing one is kept, never replaced. Never describe the
-swap as two-way or round-trip in user-facing text. (Suite v3 exercises adoption — every server
-boots a disposable copy of a Jellyfin-scanned database and Ferrofin migrates it in place —
-but nothing checks that Jellyfin still opens the result, and nothing is expected to.)
+every file-backed boot runs `PRAGMA foreign_key_check`. There are two ways back to Jellyfin:
+`ferrofin-server export-jellyfin`, which copies a stopped data directory into a new one for
+Jellyfin's docker image and never modifies the source, and restoring `jellyfin.db.pre-ferrofin`,
+the only copy older than every change Ferrofin made, which loses everything done in Ferrofin
+since. Any other migrating boot also snapshots the file, to a `.pre-NNNN` it deletes once it
+has passed (as Jellyfin does) and only warns about when it cannot write it. Every snapshot is
+written to `.partial` and renamed whole, and an existing one is kept, never replaced.
+User-facing text says no more about the export than a pass of `gates/roundtrip/` covers
+("What a pass covers" in its README): the synthetic routes, the Jellyfin release `UPSTREAM_TAG`
+names, the docker layout and the windows the gate runs. Whatever it does not cover (a real
+library, other Jellyfin releases, other layouts, refreshes that replace metadata or fetch it,
+real clients, going back more than once) is named as a limit, never implied away. Never call the
+swap two-way or a sync. A claim grows only when the gate grows to prove it. (Suite v3 exercises
+adoption: every server boots a disposable copy of a Jellyfin-scanned database and Ferrofin
+migrates it in place. The round-trip gate is what starts Jellyfin on the export.)
 
 **A migration or one-shot repair runs beside the previous version.** The chart's default
 `RollingUpdate` keeps the old pod serving and writing until the new one is ready, and nothing
@@ -212,6 +220,7 @@ error enum to HTTP status via `IntoResponse` (`NotImplemented → 501`, `Unautho
 ## Building, running, testing
 
 ```bash
+scripts/libjpeg-turbo.sh  # once per checkout: the pinned libjpeg-turbo the build links (needs cmake, curl, and nasm on x86-64)
 cargo build --workspace
 
 # Run the server. Config via flags, FERROFIN_* env, or {data_dir}/config.toml.
@@ -240,7 +249,7 @@ cargo deny --locked check              # advisories, licenses, bans, sources (de
 cargo deny --manifest-path examples/wasm-hello/Cargo.toml --locked check   # the same for the WASM guest
 cargo machete apps crates              # declared but unused dependencies
 scripts/check-workspace-deps.py        # every dependency through [workspace.dependencies]
-cargo vet --locked                     # every crate audited or exempted (supply-chain/; CONTRIBUTING.md "Dependencies")
+cargo vet --locked                     # every crate audited or exempted (gates/supply-chain/; CONTRIBUTING.md "Dependencies")
 ```
 
 **Coverage gate — ≥80% line coverage, enforced per-crate:**
@@ -261,14 +270,24 @@ cargo llvm-cov nextest -p <crate> --fail-under-lines 80 --summary-only
 ### ffmpeg integration tests
 The real `tokio::process` ffmpeg spawn (transcode) can't be unit-tested and is excluded from
 the coverage gate — it lives behind a seam trait with a fake for unit tests. The real
-integration tests are gated behind an env var and skip if ffmpeg is absent:
+integration tests are `#[ignore]`d, so every default run lists them as skipped. Run them with
+`--include-ignored` (nextest: `--run-ignored all`); asked for, they fail when ffmpeg, ffprobe or
+libx264 is missing:
 
 ```bash
-FERROFIN_FFMPEG_TESTS=1 cargo test -p ferrofin-mediaencoding --test segment_transcode_ffmpeg
-FERROFIN_FFMPEG_TESTS=1 cargo test -p ferrofin-hls          --test hls_stream_manager_ffmpeg
-FERROFIN_FFMPEG_TESTS=1 cargo test -p ferrofin-server       --test no_repeat_extraction_ffmpeg
-FERROFIN_FFMPEG_TESTS=1 cargo test -p ferrofin-server       --test subtitle_streams_ffmpeg
+cargo test -p ferrofin-mediaencoding --test segment_transcode_ffmpeg   -- --include-ignored
+cargo test -p ferrofin-hls          --test hls_stream_manager_ffmpeg   -- --include-ignored
+cargo test -p ferrofin-server       --test no_repeat_extraction_ffmpeg -- --include-ignored
+cargo test -p ferrofin-server       --test subtitle_streams_ffmpeg     -- --include-ignored
+# all of them: every *_ffmpeg test binary and the inline real_ffmpeg_* tests
+cargo nextest run --workspace --run-ignored only -E 'binary(/_ffmpeg$/) | test(/real_ffmpeg/)'
 ```
+
+A test that needs more than that returns early with a message when the host lacks it: an ffmpeg
+new enough (`hls_seek_ffmpeg` 5.0; `subtitle_streams_ffmpeg` and the BT.709 chapter-image and
+several trickplay cases 5.1), one whose version reads (several trickplay tests), jellyfin-ffmpeg's
+`tonemapx`, or a VAAPI render node. The chapter-image test fails on an unreadable version
+instead: it hands the version to the encoder.
 
 `no_repeat_extraction_ffmpeg` checks that chapter images, trickplay and Intro Skipper
 analysis are never redone for an unchanged file: library scans, the three scheduled tasks,
@@ -283,10 +302,10 @@ the right time; and it burns an ASS track in with the fonts its file ships, whic
 extracted into the cache whatever their `filename` tags say.
 
 Both of these need an ffmpeg with libx264, and `subtitle_streams_ffmpeg` also needs ffmpeg
-5.1 or later. CI does not run them (CI never sets `FERROFIN_FFMPEG_TESTS`): run them by hand
-for changes to those paths.
+5.1 or later. CI does not run them (no CI job runs ignored tests): run them by hand for
+changes to those paths.
 
-The image limits have the same kind of gate. `image_limits_cgroup` boots the real binary in a
+The image-limit tests are `#[ignore]`d too. `image_limits_cgroup` boots the real binary in a
 `systemd-run --user --scope` with a hard memory cap and swap off, and checks that each limit holds
 there: the pixel limit, the resize budget, the memory limit on a Photo item, the budget shared
 by concurrent resizes, a blur's compositing under the budget, and remote images past the download
@@ -295,10 +314,10 @@ and CI does not run it: run it by hand for changes to `ferrofin-drawing/src/limi
 `ferrofin-providers/src/image_download.rs`:
 
 ```bash
-FERROFIN_CGROUP_TESTS=1 cargo test -p ferrofin-server --test image_limits_cgroup
+cargo test -p ferrofin-server --test image_limits_cgroup -- --include-ignored
 ```
 
-The LDAP-Auth extension's directory client has one too. `ldap_directory` starts two OpenLDAP
+So is the LDAP-Auth extension's directory client test. `ldap_directory` starts two OpenLDAP
 containers (built from `alpine:3.22` on the first run, certificates generated per run) and runs
 the settings page's connection test over plain LDAP, LDAPS and StartTLS: a custom root CA, a
 client certificate, skip-verify, a certificate for the wrong name refused, a wrong bind
@@ -307,13 +326,35 @@ modify, the password-modify operation and the root DSE. It needs `docker`, and C
 it: run it by hand for changes to `crates/ferrofin-extensions/src/ldap_auth/`:
 
 ```bash
-FERROFIN_LDAP_TESTS=1 cargo test -p ferrofin-extensions --test ldap_directory -- --nocapture
+cargo test -p ferrofin-extensions --test ldap_directory -- --include-ignored --nocapture
 ```
 
-Similarly, the end-to-end WASM plugin test builds the reference guest from source (needs the
+So is the Single Sign-On extension's identity provider test. `oidc_keycloak` runs the whole OIDC
+flow against a Keycloak holding the test realm of `contrib/oidc-test-realm/`, through Keycloak's
+login form and the server's router: discovery (and its clean failures), a first sign-in that
+creates the account and a second that finds it, no password signing in to it, replayed and
+tampered callbacks and codes refused, provisioning off and a taken name refused, the required
+group, role sync's administrator flag (the last administrator kept) and its library and Live TV
+mappings, a link and an unlink that signs the account out, and a Quick Connect code approved.
+Every test also fails if a secret it handled (the client secret, a password, a code, a token, a
+JWT, a subject) is in what the process logged at `debug`. It takes the Keycloak from the
+environment, not from a container it starts: the realm's issuer, client and test users
+(`FERROFIN_OIDC_TEST_*`, listed in the realm's README), and each test returns early with a message
+while its variables are unset. Steps that need Keycloak's admin login (a user's group or
+`picture` attribute changed) are not in it: the README lists them as by-hand checks. CI does not
+run it: run it by hand for changes to `crates/ferrofin-extensions/src/sso/`, with the realm's
+values in a file outside the repository:
+
+```bash
+set -a; . ~/.config/ferrofin/oidc-test.env; set +a
+cargo test -p ferrofin-server --test oidc_keycloak -- --include-ignored --nocapture
+```
+
+The end-to-end WASM plugin test builds the reference guest from source (needs the
 `wasm32-wasip2` target — the `examples/wasm-hello/` toolchain island provides it; the root
-toolchain stays server-only). It skips with a message when the target is absent; CI always
-runs it:
+toolchain stays server-only). It has an environment-variable gate instead of `#[ignore]`,
+because CI's ordinary test run sets the variable and must run it. Without the variable, or
+when the target is absent, it returns early with a message and counts as passed:
 
 ```bash
 FERROFIN_WASM_GUEST_TESTS=1 cargo test -p ferrofin-wasm --test wasm_hello_guest
@@ -332,7 +373,7 @@ Jellyfin. Read [`gates/bench/README.md`](gates/bench/README.md) first — it def
 sentence.
 
 ```bash
-# needs docker, k6, jq, taskset, curl, python3, sha256sum, timeout, setsid; ffprobe for TTFS
+# needs docker, k6, jq, taskset, curl, python3, sha256sum, timeout, setsid, flock; ffprobe for TTFS
 # plus ffmpeg (libx264 + libx265) and Python Pillow to build the test data
 export FERROFIN_GATES_DIR=/srv/gates           # output root: absolute, local disk, outside the repo (gates/lib.sh)
 docker pull jellyfin/jellyfin:10.11.8
@@ -345,7 +386,7 @@ gates/bench/run.sh                                     # ~40 min → $FERROFIN_G
 python3 gates/bench/report.py --serve                  # compare runs at 127.0.0.1:8097
 ```
 
-`gates/run all` runs verify, adoption, parity and bench against one image as one session, after one
+`gates/run all` runs verify, adoption, roundtrip, parity and bench against one image as one session, after one
 preflight, and ends with one report, the session's `index.html` ([`gates/README.md`](gates/README.md));
 each gate's own script still runs alone. `make run-gates` (or `make run-<gate>`) does the same, and
 `make test-gates-offline` runs the gates' own tests (no docker), as CI does.
@@ -425,6 +466,15 @@ requirement is unaffected by the release-branch rule above. The full adoption va
 and a failure there blocks the release (see `RELEASE.md`).
 The shell tests in CI exercise the harness without these live fixtures.
 
+### The round trip has its own live check — `gates/roundtrip/`
+`gates/roundtrip/run.sh --image ferrofin:bench` (or `make run-roundtrip`) runs every route of
+`gates/roundtrip/routes.sh` on the adoption fixtures: Ferrofin adopts and uses a copy, `export-jellyfin` exports
+it, and the Jellyfin release `UPSTREAM_TAG` names boots on the export and must answer as Ferrofin did. Run it,
+on the routes a change touches (`--only`), for any change to the export command, the configuration writers,
+the history table, the migration chain or a writer of a Jellyfin-owned table, with its verdict table in the PR.
+The `Adoption` workflow runs it on every route before every release, and a failure there blocks the release
+(see `RELEASE.md`).
+
 ### Green tests are necessary, not sufficient
 Several real bugs in this codebase passed their unit/integration tests and were caught only
 by **running the server and exercising it over real HTTP** (e.g. login once returned no
@@ -481,17 +531,26 @@ The real remaining gaps are **by design**, not un-ported routes:
   `github.com/mangoleaf/ferrofin-plugin-template`, never from the example.
 - **DLNA server discovery (SSDP)** — Ferrofin has the profile/StreamBuilder logic but no
   SSDP broadcast/discovery.
-- **No artwork is written into a media library without the library's opt-in** — an owner
-  decision (2026-10-17). Upstream's `IsSaveLocalMetadataEnabled()` overrides (Genre,
-  MusicGenre, Playlist, Person, Studio, Year, BoxSet, …) save artwork "beside the item"
-  whatever the library says. Ferrofin ports them (Genre, MusicGenre, Playlist, Person,
-  Studio, Year, BoxSet, a by-name MusicArtist and a library's CollectionFolder; not yet
-  UserView) only while the item's own path is in its data or metadata directory or the
-  libraries' root folder (a genre's `{metadata}/Genre/<name>`, a playlist in
-  `{data}/playlists`, a library's `root/default/<name>`). An item inside a media library
-  (an `.m3u` playlist file, a playlist or box-set folder) follows the library's "Save artwork
-  into media folders" (`SaveLocalMetadata`), so with it off the media folders stay
-  untouched and need no write permission.
+- **No artwork or metadata file is written into a media library without the library's
+  opt-in** — owner decisions (2026-10-17; metadata files 2026-11-19). Upstream's
+  `IsSaveLocalMetadataEnabled()` overrides (Genre, MusicGenre, Playlist, Person, Studio,
+  Year, BoxSet, …) save artwork "beside the item" whatever the library says. Ferrofin ports
+  them (Genre, MusicGenre, Playlist, Person, Studio, Year, BoxSet, a by-name MusicArtist
+  and a library's CollectionFolder; not yet UserView) only while the item's own path is in
+  its data or metadata directory or the libraries' root folder (a genre's
+  `{metadata}/Genre/<name>`, a playlist in `{data}/playlists`, a library's
+  `root/default/<name>`). An item inside a media library (an `.m3u` playlist file, a
+  playlist or box-set folder) follows the library's "Save artwork into media folders"
+  (`SaveLocalMetadata`), so with it off the media folders stay untouched and need no write
+  permission. The metadata savers follow the same rule: in a library without a saver list
+  (`MetadataSavers` null) and with `SaveLocalMetadata` off, no edit or member change writes
+  an `.nfo`, a box set's `collection.xml` or a playlist folder's `playlist.xml` into its
+  media folders, not even over a file already there (a library with a saver list writes what
+  the list names). In a library without a saver list, upstream's
+  `ProviderManager.IsSaverEnabledForItem` rewrites a saver's existing file on an edit, and
+  `BoxSet.IsSaveLocalMetadataEnabled()` and `Playlist.IsSaveLocalMetadataEnabled()` always
+  write `collection.xml` and `playlist.xml`; here a file left in place can be read again at a
+  refresh until the library names the saver or turns saving on.
 - **Hardware transcoding is NVENC, VAAPI and QSV only.** AMF (AMD on Windows),
   VideoToolbox (macOS), RKMPP (Rockchip) and V4L2M2M are **not supported** — an owner
   decision (2026-08-26), not an un-ported route: their filter chains cannot be verified
@@ -501,6 +560,15 @@ The real remaining gaps are **by design**, not un-ported routes:
   supported set, so an idle GPU is never a silent mystery. Supporting one means porting
   its chain **and** its `GetEncoderParam`/`GetVideoBitrateParam` arms, verifying on real
   hardware, and adding it to `hardware_path_is_ported`.
+- **Images are shrunk with Lanczos3, not Skia's filters** — owner decisions (2026-11-05, narrowed to
+  shrinks 2026-11-23). Upstream's `SkiaEncoder.ResizeImage` shrinks with bilinear sampling over mipmaps
+  and then sharpens with a 3×3 kernel (`SharpenInPlace`); Ferrofin shrinks with Lanczos3
+  (`fast_image_resize`, premultiplied alpha) and does not sharpen. Measured against Jellyfin 12.4's
+  output, it keeps the same detail without the aliasing and halos (a zone plate shrunk by Lanczos3 from
+  the full decode leaks 2–8 % of its stopband against 15–51 %, a step edge overshoots by 2 grey levels
+  against 9), so a shrunk image's pixels differ from Jellyfin's on purpose. Where neither side shrinks
+  (a collage cell or splashscreen tile drawn from a smaller image), Ferrofin follows upstream: Mitchell,
+  B = C = 1/3.
 - **OMDb** uses Jellyfin's shared key by default; `FERROFIN_OMDB_KEY` / config
   `omdb_api_key` optionally overrides it. Remote providers use built-in keys where
   needed and are gated per library by "Metadata downloaders" / "Image fetchers".

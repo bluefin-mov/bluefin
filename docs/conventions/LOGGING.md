@@ -36,7 +36,12 @@ At the **outermost layer that still has context** — never also at the origin.
   (`ferrofin-api/src/error.rs`) logs 5xx once. Do **not** add origin logging on request
   paths — that double-logs. A handler panic is logged once by the panic boundary
   (`ferrofin-api/src/panic_boundary.rs`) that answers it `500`, beside the panic hook's
-  own line (rule 7).
+  own line (rule 7). Both mark their responses `FailureLogged`, as do the IP filter's
+  `503` and `RequiredRouteString`'s `500` (`ferrofin-api/src/extract.rs`), and the
+  request span (`record_status` in `ferrofin-api/src/router.rs`) logs `response failed`
+  only for a 5xx without that mark: one passed through from a relayed origin, a plugin
+  or a health check. A new 5xx path that logs its own failure marks its response the
+  same way.
 - **Background paths** (spawned tasks, samplers, schedulers): at the task's own top
   level, with the span active.
 - `let _ =` / `.ok()` on a fallible call is allowed **only** when failure is truly
@@ -63,17 +68,27 @@ work across subsystems:
 | `library` | library name/id |
 | `task` | scheduled-task key |
 | `provider` | metadata provider name |
+| `oidc_provider` | Single Sign-On OIDC provider key |
 | `tuner` | Live TV tuner host id |
 | `listings_provider` | Live TV listings provider id |
 | `channel` | Live TV channel name |
 | `job_id` | transcode/other job id |
 | `path` | filesystem path |
 | `config_file` | the bootstrap `config.toml` in use, as context (the startup banner, configuration warnings), when `path` would name the wrong subject |
-| `trigger` | `api` \| `schedule` \| `startup` \| `watcher` \| `webhook` (library scans: `ScanTrigger`) |
+| `trigger` | `api` \| `schedule` \| `startup` \| `watcher` \| `webhook` (library scans: `ScanTrigger`); a scheduled task's run can also be `library_change` (a "Scan Media Library" run a library change queued, whose scan is `api`), and so is Intro Skipper's automatic analysis |
 | `trigger_trace_id` | originating sampled request's trace id (hex), when known |
 
 `Uuid`s via `tracing::field::display()`. Values born inside a function:
 `tracing::field::Empty` + `span.record()`.
+
+An item's metadata provider work runs inside
+`ferrofin_providers::rate_limit::for_item(item_id, …)`: the rate limiter's
+events name only the provider and a redacted context, and the scope adds
+`item_id` to them. This is the one exception to "one span per unit of work"
+(and to TRACING.md's provider-fetch span): a span per refreshed item would put
+one span per item into a scan's trace, so the item is a field, not a span. A new
+caller that fetches for an item wraps that fetch the same way, and a task it
+`tokio::spawn`s opens its own scope: the scope does not cross a spawn.
 
 ## 4. Background work starts a new root trace, tagged with its trigger
 
@@ -103,8 +118,10 @@ line and the stderr tail in its errors filtered (`transcoding::ffmpeg_log`). The
 `-user_agent` and `-referer` values go too. An ordinary file transcode's log stays byte
 for byte. A `.strm` item's media path is its target URL, so whatever names that path does
 the same: subtitle extraction, a failed probe and the `.strm` reader log it through
-`redact_url`, and an error that quotes the input or ffmpeg's arguments (attachment
-extraction, a failed spawn) passes them through `redact_urls_in`.
+`redact_url`, and an error that quotes the input (attachment extraction) or ffmpeg's stderr
+(subtitle extraction) passes it through `redact_urls_in`. A process runner's error that
+quotes ffmpeg's or ffprobe's arguments (a failed spawn or run, unbalanced quoting) also hides
+the `-user_agent`, `-referer` and `-headers` values (`transcoding::shown_argument_line`).
 
 ## 6. The sinks are fixed
 
@@ -121,6 +138,8 @@ with `?` (Debug escapes it), never as the message.
 ## 7. Panics must be visible
 
 The panic hook installed in `init_tracing` logs every panic through `tracing` before
-delegating to the previous hook. **Never remove it "temporarily."** Spawned tasks that
+delegating to the previous hook, and records where it happened
+(`ferrofin_util::panic::record_location`) for a scheduled task's `LongErrorMessage`.
+**Never remove it "temporarily."** Spawned tasks that
 can panic must surface it — check the `JoinHandle` or wrap the future body so a panic
 logs `error!` with the `task` field instead of vanishing into a dead handle.

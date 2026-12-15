@@ -8,17 +8,19 @@
 //! [`StreamStatePlanner`](ferrofin_hls::StreamStatePlanner) seam
 //! (`TokioSegmentTranscoder` → `TranscodeManagerImpl` → `HlsStreamManagerImpl`)
 //! is already ported in `ferrofin-mediaencoding`/`ferrofin-hls`; this unit builds the
-//! concrete [`FerrofinStreamStatePlanner`](crate::planner::FerrofinStreamStatePlanner)
+//! concrete [`FerrofinStreamStatePlanner`]
 //! that feeds it and the two small server-local adapters the attachment extractor
 //! needs (a [`MediaSourceResolver`] over the [`MediaSourceManager`] and a real
 //! ffmpeg/filesystem [`AttachmentIo`]).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrofin_core::FerrofinServerApplicationPaths;
 use ferrofin_hls::{DynamicHlsPlaylistGenerator, EncodingOptionsProvider, HlsStreamManagerImpl};
 use ferrofin_mediaencoding::attachments::{AttachmentIo, MediaSourceResolver};
+use ferrofin_mediaencoding::encoder::media_encoder::InputAnalysis;
 use ferrofin_mediaencoding::subtitles::{
     SubtitleEditParser, SubtitleEncoder as PureSubtitleEncoder, SubtitleEncoderImpl, SubtitleIo,
     subtitle_extraction_timeout,
@@ -35,6 +37,7 @@ use ferrofin_model::entities_media::MediaStream;
 use ferrofin_model::media_info::MediaProtocol;
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::filesystem::OpenedFile;
 use ferrofin_traits::library::MediaSourceManager;
 use ferrofin_traits::media_encoding::SubtitleEncoder;
 use ferrofin_traits::media_encoding::{
@@ -42,6 +45,8 @@ use ferrofin_traits::media_encoding::{
 };
 use ferrofin_traits::persistence::KeyframeRepository;
 use ferrofin_traits::system::PathManager;
+use ferrofin_util::http_client::HTTP_CLIENT_DEFAULT_TIMEOUT;
+use ferrofin_util::source_url::{is_remote_url, redact_url, redact_urls_in};
 use uuid::Uuid;
 
 use crate::bootstrap::FfmpegPaths;
@@ -72,6 +77,12 @@ pub struct MediaEncodingExtras {
     /// The caps on concurrent re-encoding jobs; see
     /// [`crate::config::Config::max_transcodes`].
     pub transcode_limits: TranscodeLimits,
+    /// The `-analyzeduration` / `-probesize` transcode inputs read with; see
+    /// [`crate::config::Config::ffmpeg_probe_size`].
+    pub input_analysis: InputAnalysis,
+    /// The VAAPI device probe the trickplay extractor shares, so a render node
+    /// is probed once. Without it the planner builds its own.
+    pub vaapi_prober: Option<Arc<crate::vaapi_probe::VaapiProber>>,
 }
 
 /// The playlist generator's encoding options: the live configuration, as
@@ -97,11 +108,9 @@ fn playlist_generator(
     encoder: &Arc<dyn MediaEncoder>,
     keyframes: Option<Arc<dyn KeyframeRepository>>,
 ) -> Arc<DynamicHlsPlaylistGenerator<GeneratorEncodingOptions>> {
-    let extractors = keyframes
-        .map(|repository| {
-            ferrofin_core::keyframe_extractors::keyframe_extractors(repository, Arc::clone(encoder))
-        })
-        .unwrap_or_default();
+    let extractors = keyframes.map_or_default(|repository| {
+        ferrofin_core::keyframe_extractors::keyframe_extractors(repository, Arc::clone(encoder))
+    });
     Arc::new(DynamicHlsPlaylistGenerator::new(
         GeneratorEncodingOptions {
             config: Arc::clone(config),
@@ -520,7 +529,6 @@ impl MediaEncodingRuntime {
             Arc::clone(&config),
             Arc::clone(&paths),
             Arc::clone(&subtitles),
-            self.ffmpeg.supports_filter("tonemapx"),
         )
         .with_attachments(Arc::clone(&attachments), path_manager);
         let planner = match self.library.clone() {
@@ -536,7 +544,7 @@ impl MediaEncodingRuntime {
             None => TokioSegmentTranscoder::new(),
         };
         let mut hls_impl = HlsStreamManagerImpl::new(
-            planner,
+            planner.with_jobs(self.manager.clone()),
             transcoder,
             Arc::clone(&self.manager),
             Arc::clone(&self.generator),
@@ -572,18 +580,40 @@ impl ferrofin_api::handlers::bluefin_tv_playback::LocalSourcePins for MediaEncod
 }
 
 /// `GET url`, its body or what went wrong, which names only the URL's host.
-async fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+///
+/// The body is read under `image_download_max_mb`, as a provider's is: the
+/// host is someone else's, and a compressed body is decoded, so a few KB
+/// could otherwise expand without bound (gl-1708). Upstream reads it whole.
+/// The response headers must come within `headers_timeout`, as
+/// `HttpClient.Timeout` bounds upstream's `GetStreamAsync`; the body has no
+/// time limit there either.
+async fn http_get_bytes(url: &str, headers_timeout: Duration) -> Result<Vec<u8>, String> {
+    use ferrofin_providers::rate_limit::{BodyError, read_capped, request_limits};
+    // One client, so the reads share a connection pool; `reqwest::get` builds one per call.
+    // `NamedClient.Default`'s defaults, as upstream reads through it.
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let source = ferrofin_util::source_url::redact_url(url);
-    let resp = reqwest::get(url)
+    let client = CLIENT.get_or_init(|| {
+        ferrofin_util::http_client::builder(ferrofin_health::USER_AGENT)
+            .build()
+            .unwrap_or_default()
+    });
+    let request = client.get(url).send();
+    let resp = tokio::time::timeout(headers_timeout, request)
         .await
+        .map_err(|_| format!("GET {source}: no response headers within {headers_timeout:?}"))?
         .map_err(|e| format!("GET {source}: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("GET {source}: HTTP {}", resp.status()));
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("GET {source} body: {}", e.without_url()))
+    read_capped(resp).await.map_err(|error| match error {
+        BodyError::TooLarge => format!(
+            "GET {source}: the subtitle is over image_download_max_mb ({} MiB); not read",
+            request_limits().download_max_bytes / (1024 * 1024)
+        ),
+        BodyError::Read(e) => format!("GET {source} body: {e}"),
+        BodyError::Decode(e) => format!("GET {source} body: {e}"),
+    })
 }
 
 /// The real ffmpeg + filesystem [`SubtitleIo`] for the subtitle encoder.
@@ -591,7 +621,8 @@ async fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
 /// Mirrors [`FfmpegAttachmentIo`]: cache paths come from the [`PathManager`],
 /// file/HTTP reads use `tokio::fs`/`reqwest`, and extraction runs the injected
 /// ffmpeg binary through `tokio::process`, bounded by the persisted
-/// `SubtitleExtractionTimeoutMinutes` read from `config` on every run.
+/// `SubtitleExtractionTimeoutMinutes` read from `config` on every run, and
+/// hands back the end of what ffmpeg wrote to stderr.
 struct FfmpegSubtitleIo {
     path_manager: Arc<dyn PathManager>,
     input_owner: Option<ferrofin_mediaencoding::transcoding::retained_input::InputProcessBinding>,
@@ -603,23 +634,16 @@ struct FfmpegSubtitleIo {
 
 #[async_trait]
 impl SubtitleIo for FfmpegSubtitleIo {
-    async fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("read {path}: {e}"))
+    async fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        tokio::fs::read(path).await
     }
 
     async fn http_get(&self, url: &str) -> Result<Vec<u8>, String> {
-        http_get_bytes(url).await
+        http_get_bytes(url, HTTP_CLIENT_DEFAULT_TIMEOUT).await
     }
 
     fn path_protocol(&self, path: &str) -> MediaProtocol {
-        let lower = path.trim_start().to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            MediaProtocol::Http
-        } else {
-            MediaProtocol::File
-        }
+        ferrofin_model::media_info::path_protocol(path)
     }
 
     fn subtitle_cache_path(
@@ -632,7 +656,7 @@ impl SubtitleIo for FfmpegSubtitleIo {
             .subtitle_path(media_source_id, subtitle_stream_index, output_extension)
     }
 
-    async fn extract(&self, args: &str, output_paths: &[String]) -> Result<(), String> {
+    async fn extract(&self, args: &str, output_paths: &[String]) -> Result<String, String> {
         // ffmpeg won't create missing output directories; the per-source subtitle
         // cache folder may not exist yet on first extraction, so ensure each
         // output's parent exists (C# creates it before spawning ffmpeg).
@@ -657,14 +681,18 @@ impl SubtitleIo for FfmpegSubtitleIo {
         };
         let parts = ferrofin_mediaencoding::encoder::split_args(args)?;
         let owner = self.input_owner.as_ref().map(ferrofin_mediaencoding::transcoding::retained_input::InputProcessBinding::try_acquire).transpose()?;
-        let child = tokio::process::Command::new(&self.ffmpeg_path)
+        // Upstream's `-nostdin`, and stderr drained while ffmpeg runs, so a full
+        // pipe cannot stall it (jellyfin#17297); what it wrote explains a failure.
+        let mut child = tokio::process::Command::new(&self.ffmpeg_path)
+            .arg("-nostdin")
             .args(&parts)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("spawn ffmpeg {}: {e}", self.ffmpeg_path))?;
+        let stderr = child.stderr.take();
         // From here until ffmpeg exits on its own, any way out — the timeout
         // below, or the request future being dropped (a client disconnecting
         // mid-seek) — kills ffmpeg and deletes its outputs.
@@ -675,31 +703,113 @@ impl SubtitleIo for FfmpegSubtitleIo {
             output_paths,
             finished: false,
         };
-        let Ok(waited) = tokio::time::timeout(timeout, running.child.wait()).await else {
+        let mut tail = Vec::new();
+        let waited = tokio::time::timeout(timeout, async {
+            tokio::join!(running.child.wait(), read_stderr_tail(stderr, &mut tail)).0
+        })
+        .await;
+        let stderr = stderr_text(&tail, &parts);
+        let failed = |message: String| {
+            if stderr.is_empty() {
+                message
+            } else {
+                format!("{message}: {stderr}")
+            }
+        };
+        let Ok(waited) = waited else {
             tracing::warn!(
                 timeout_minutes = minutes,
                 "ffmpeg subtitle extraction timed out; killing it and deleting its outputs"
             );
-            return Err(format!(
+            return Err(failed(format!(
                 "ffmpeg subtitle extraction timed out after {minutes} minute(s)"
-            ));
+            )));
         };
         let status = waited.map_err(|e| format!("wait for ffmpeg {}: {e}", self.ffmpeg_path))?;
         running.finished = true;
         if !status.success() {
-            return Err(format!(
+            return Err(failed(format!(
                 "ffmpeg subtitle extraction exited with {}",
                 status.code().unwrap_or(-1)
-            ));
+            )));
         }
         // The extraction is only useful if every requested output was written.
         for path in output_paths {
             if !std::path::Path::new(path).is_file() {
-                return Err(format!("ffmpeg did not produce {path}"));
+                return Err(failed(format!("ffmpeg did not produce {path}")));
             }
         }
-        Ok(())
+        Ok(stderr)
     }
+}
+
+/// How much of ffmpeg's stderr an extraction keeps: its end, where ffmpeg names
+/// the cause after the banner and stream list it starts with. Upstream keeps
+/// all of it; this is the transcode manager's stderr window
+/// (`STDERR_TAIL_BYTES`), and a candidate setting.
+const EXTRACTION_STDERR_BYTES: usize = 16 * 1024;
+
+/// Reads ffmpeg's stderr `pipe` to its end into `tail`, keeping its last
+/// [`EXTRACTION_STDERR_BYTES`].
+async fn read_stderr_tail(pipe: Option<tokio::process::ChildStderr>, tail: &mut Vec<u8>) {
+    use tokio::io::AsyncReadExt as _;
+
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = [0; 4096];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => return,
+            Ok(read) => {
+                tail.extend_from_slice(&chunk[..read]);
+                tail.drain(..tail.len().saturating_sub(EXTRACTION_STDERR_BYTES));
+            }
+            Err(error) => {
+                tracing::debug!(%error, "reading ffmpeg's stderr failed; keeping what was read");
+                return;
+            }
+        }
+    }
+}
+
+/// ffmpeg's stderr `tail` as an error or a log line may quote it.
+///
+/// A full window may open mid-line, even mid-URL, so its text up to the first
+/// line break goes, or up to the first space when nothing follows that break.
+/// A line ffmpeg rewrote with `\r` (its progress statistics) shows its last
+/// state, as a terminal would, and blank lines go. Each URL (a `.strm` source's
+/// can carry an account) is cut to its scheme and host (`LOGGING.md`, rule 5):
+/// first each remote URL among ffmpeg's `arguments`, which ffmpeg prints
+/// unquoted where a space in it would end the URL [`redact_urls_in`] finds,
+/// then any other, line by line as [`redact_urls_in`] reads stderr.
+fn stderr_text(tail: &[u8], arguments: &[String]) -> String {
+    let text = String::from_utf8_lossy(tail);
+    let mut text = text.as_ref();
+    if tail.len() >= EXTRACTION_STDERR_BYTES {
+        let start = text
+            .find(['\n', '\r'])
+            .map(|at| at + 1)
+            .filter(|&at| !text[at..].trim().is_empty())
+            .or_else(|| {
+                text.find(|c: char| c.is_ascii_whitespace())
+                    .map(|at| at + 1)
+            })
+            .unwrap_or(text.len());
+        text = &text[start..];
+    }
+    let lines: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.rsplit('\r').find(|state| !state.trim().is_empty()))
+        .map(|line| {
+            let mut line = line.trim_end().to_owned();
+            for url in arguments.iter().filter(|argument| is_remote_url(argument)) {
+                line = line.replace(url.as_str(), &redact_url(url));
+            }
+            redact_urls_in(&line).into_owned()
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// A subtitle or attachment extraction ffmpeg that has not exited on its own
@@ -710,7 +820,10 @@ impl SubtitleIo for FfmpegSubtitleIo {
 /// exit code `-1`) and deletes every output it was writing
 /// (`ExtractSubtitlesForFile`, `AttachmentExtractor`'s failure path). Here both
 /// cases are a drop before `finished` is set — the timeout returns early, and a
-/// cancelled request drops the future awaiting it. Without the deletion, a file
+/// cancelled request drops the future awaiting it. An attachment extraction
+/// runs on a task its request only awaits (upstream's token there is one
+/// nothing cancels), so for it only the host's teardown does (a shutdown or a
+/// restart, `AttachmentExtractor::shutdown`). Without the deletion, a file
 /// cut off mid-write would stay in the cache and be served on every later
 /// request, because extraction skips any output that already exists.
 struct RunningExtraction<'a> {
@@ -804,13 +917,17 @@ impl MediaEncoder for DynMediaEncoder {
     }
 }
 
-/// Adapts the [`MediaSourceManager`] to the attachment extractor's
-/// [`MediaSourceResolver`] seam.
+/// Adapts the [`MediaSourceManager`] to the [`MediaSourceResolver`] seam of the
+/// subtitle encoder and the attachment extractor.
 ///
-/// Port of the `IMediaSourceManager.GetPlaybackMediaSources` call inside
-/// `GetAttachment`: resolves `(item_id, media_source_id)` to a
-/// [`MediaSourceInfo`]; each static source already carries its own attachment
-/// rows (so a merged alternate version resolves to ITS attachments).
+/// Port of the `GetPlaybackMediaSources(item, null, true, false)` call inside
+/// `SubtitleEncoder.GetSubtitles` and `AttachmentExtractor.GetAttachment`, so
+/// the subtitle and attachment routes only: a `.strm` item, or one whose first
+/// source lacks its main stream, is refreshed with the remote probe before its
+/// sources are read. The transcode planner never comes here: it hands the
+/// encoder and the extractor the source it holds, as `EncodingHelper` and
+/// `TranscodeManager` do. Each source carries its own attachment rows, so a
+/// merged alternate version resolves to ITS attachments.
 struct MediaSourceManagerResolver {
     media_sources: Arc<dyn MediaSourceManager>,
 }
@@ -822,10 +939,17 @@ impl MediaSourceResolver for MediaSourceManagerResolver {
         item_id: Uuid,
         media_source_id: &str,
     ) -> Result<Option<MediaSourceInfo>, ServiceError> {
-        let sources = self
-            .media_sources
-            .get_static_media_sources(item_id, false, None)
-            .await?;
+        let sources = if self.media_sources.has_pinned_input() {
+            // Resolve against the authorized private generation, never a
+            // replacement file or a remote probe of the new library row.
+            self.media_sources
+                .get_static_media_sources(item_id, false, None)
+                .await?
+        } else {
+            self.media_sources
+                .get_playback_media_sources(item_id, Uuid::nil(), true, false)
+                .await?
+        };
         Ok(sources.into_iter().find(|s| s.id_matches(media_source_id)))
     }
 }
@@ -835,7 +959,7 @@ impl MediaSourceResolver for MediaSourceManagerResolver {
 /// Port of the `Process`/`File`/`Directory` calls in the C# extractor: the cache
 /// folder/file paths come from the injected [`PathManager`]
 /// (`IPathManager.GetAttachmentFolderPath`/`GetAttachmentPath`), the file checks/
-/// reads use `tokio::fs`, and `-dump_attachment` runs through `tokio::process`.
+/// opens use `tokio::fs`, and `-dump_attachment` runs through `tokio::process`.
 struct FfmpegAttachmentIo {
     path_manager: Arc<dyn PathManager>,
     input_owner: Option<ferrofin_mediaencoding::transcoding::retained_input::InputProcessBinding>,
@@ -874,10 +998,18 @@ impl AttachmentIo for FfmpegAttachmentIo {
             .map_err(|e| format!("create {path}: {e}"))
     }
 
-    async fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("read {path}: {e}"))
+    async fn open_file(&self, path: &str) -> std::io::Result<OpenedFile> {
+        let file = tokio::fs::File::open(path).await?;
+        let meta = file.metadata().await?;
+        // A directory opens fine and fails on the first read, after the headers.
+        if meta.is_dir() {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        Ok(OpenedFile {
+            path: path.to_owned(),
+            length: meta.len(),
+            reader: Box::new(file.into_std().await),
+        })
     }
 
     async fn run_ffmpeg(
@@ -904,9 +1036,11 @@ impl AttachmentIo for FfmpegAttachmentIo {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("spawn ffmpeg {ffmpeg_path}: {e}"))?;
-        // Until ffmpeg exits on its own, a cancelled request (its future
-        // dropped) kills it and deletes `outputs`. Upstream has no timeout
-        // here, only the cancellation (owner decision 2026-10-25).
+        // Until ffmpeg exits on its own, dropping this future kills it and
+        // deletes `outputs`. The extractor awaits it on a task of its own, so
+        // only the host's teardown (a shutdown or a restart) does that, never a
+        // request that stops waiting. No timeout, as upstream (owner decision
+        // 2026-10-25).
         let mut running = RunningExtraction {
             child: ferrofin_mediaencoding::transcoding::retained_input::RetainedInputProcess::new(
                 child, owner,
@@ -936,6 +1070,7 @@ mod tests {
     async fn a_failed_remote_subtitle_names_only_the_host() {
         let error = http_get_bytes(
             "http://acct-user:info-secret@127.0.0.1:0/path-secret/en.srt?token=query-secret",
+            HTTP_CLIENT_DEFAULT_TIMEOUT,
         )
         .await
         .expect_err("nothing listens there");
@@ -943,10 +1078,205 @@ mod tests {
         assert_eq!(error, "GET http://127.0.0.1:0: error sending request");
     }
 
-    /// A fake [`MediaSourceManager`] returning fixed sources + attachments.
+    /// A subtitle URL on another scheme is read over HTTP, as upstream reads
+    /// it, and fails there without naming its account or path either.
+    #[tokio::test]
+    async fn a_subtitle_url_on_another_scheme_names_only_the_host() {
+        let error = http_get_bytes(
+            "smb://acct-user:info-secret@nas/path-secret/en.srt",
+            HTTP_CLIENT_DEFAULT_TIMEOUT,
+        )
+        .await
+        .expect_err("no smb client");
+
+        assert!(error.starts_with("GET smb://nas"), "{error}");
+        assert!(
+            !error.contains("secret") && !error.contains("acct"),
+            "{error}"
+        );
+    }
+
+    /// A loopback server answering every request with `decoded`, gzipped and
+    /// sent as `Content-Encoding: gzip`; its `/path-secret/en.srt` URL.
+    async fn gzip_subtitle_url(decoded: &[u8]) -> String {
+        use std::io::Write as _;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(decoded).unwrap();
+        let body = gzip.finish().unwrap();
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move { ([(axum::http::header::CONTENT_ENCODING, "gzip")], body) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}/path-secret/en.srt")
+    }
+
+    /// A remote subtitle is decoded and read whole.
+    #[tokio::test]
+    async fn a_remote_subtitle_is_decoded_and_read_whole() {
+        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+
+        let body = http_get_bytes(&gzip_subtitle_url(srt).await, HTTP_CLIENT_DEFAULT_TIMEOUT).await;
+
+        assert_eq!(body.as_deref(), Ok(&srt[..]));
+    }
+
+    /// `SubtitleEncoder.GetSubtitleStream` reads through `NamedClient.Default`:
+    /// the server's `User-Agent` and the `Accept` list. The origin echoes them.
+    #[tokio::test]
+    async fn a_remote_subtitle_is_asked_for_with_the_default_client_headers() {
+        let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+            let header = |name| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            format!("{:?}|{:?}", header("user-agent"), header("accept"))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let body = http_get_bytes(
+            &format!("http://{addr}/en.srt"),
+            HTTP_CLIENT_DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        let expected = format!(
+            "{:?}|{:?}",
+            Some(ferrofin_health::USER_AGENT),
+            Some("application/json; q=1.0, application/xml; q=0.9, */*; q=0.8")
+        );
+        assert_eq!(String::from_utf8(body).unwrap(), expected);
+    }
+
+    /// A redirect the client does not follow (https to http, or past the
+    /// limit) fails the read, as `GetStreamAsync`'s
+    /// `EnsureSuccessStatusCode` does.
+    #[tokio::test]
+    async fn a_redirect_the_client_does_not_follow_fails_the_subtitle_read() {
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::FOUND,
+                [(axum::http::header::LOCATION, "/en.srt")],
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let error = http_get_bytes(
+            &format!("http://{addr}/en.srt"),
+            HTTP_CLIENT_DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("HTTP 302"), "{error}");
+    }
+
+    /// A small compressed body that decodes past the download limit is
+    /// refused at the limit, not held whole (gl-1708).
+    #[tokio::test]
+    async fn a_remote_subtitle_that_decodes_past_the_limit_is_refused() {
+        let limit = ferrofin_providers::rate_limit::request_limits().download_max_bytes;
+        let url = gzip_subtitle_url(&vec![0; usize::try_from(limit).unwrap() + 1]).await;
+
+        // The length only: a failure must not print the body.
+        let error = http_get_bytes(&url, HTTP_CLIENT_DEFAULT_TIMEOUT)
+            .await
+            .map(|body| body.len())
+            .expect_err("over the limit");
+
+        let host = url.trim_end_matches("/path-secret/en.srt");
+        let mib = limit / (1024 * 1024);
+        assert_eq!(
+            error,
+            format!("GET {host}: the subtitle is over image_download_max_mb ({mib} MiB); not read")
+        );
+    }
+
+    /// How long the tests below give the response headers.
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
+    /// How long a test waits before it calls a hang a failure.
+    const GUARD: Duration = Duration::from_secs(5);
+
+    /// A subtitle host that accepts one connection, reads the request, then
+    /// sends `head` (nothing when it is empty) and each of `chunks`
+    /// [`SHORT_TIMEOUT`] apart, holding the connection open afterwards.
+    async fn slow_subtitle_host(
+        head: &'static str,
+        chunks: &'static [&'static str],
+    ) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let _ = stream.write_all(head.as_bytes()).await;
+            for chunk in chunks {
+                tokio::time::sleep(SHORT_TIMEOUT).await;
+                let _ = stream.write_all(chunk.as_bytes()).await;
+            }
+            std::future::pending::<()>().await;
+        });
+        addr
+    }
+
+    /// A host that never answers is given up on once the response headers are
+    /// late, as `HttpClient.Timeout` gives up on `GetStreamAsync`, and the
+    /// error names only the host.
+    #[tokio::test]
+    async fn a_remote_subtitle_host_that_never_answers_is_given_up_on() {
+        let addr = slow_subtitle_host("", &[]).await;
+        let url =
+            format!("http://acct-user:info-secret@{addr}/path-secret/en.srt?token=query-secret");
+
+        let outcome = tokio::time::timeout(GUARD, http_get_bytes(&url, SHORT_TIMEOUT))
+            .await
+            .expect("gave up");
+
+        assert_eq!(
+            outcome,
+            Err(format!(
+                "GET http://{addr}: no response headers within {SHORT_TIMEOUT:?}"
+            ))
+        );
+    }
+
+    /// Only the headers are timed: `GetStreamAsync` returns at the headers, so
+    /// a body slower than the timeout is still read whole.
+    #[tokio::test]
+    async fn a_remote_subtitle_body_slower_than_the_timeout_is_read_whole() {
+        let addr = slow_subtitle_host(
+            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n",
+            &["abc", "def", "ghi", "jkl"],
+        )
+        .await;
+
+        let body = tokio::time::timeout(
+            GUARD,
+            http_get_bytes(&format!("http://{addr}/en.srt"), SHORT_TIMEOUT),
+        )
+        .await
+        .expect("read");
+
+        assert_eq!(body.as_deref(), Ok(&b"abcdefghijkl"[..]));
+    }
+
+    /// A fake [`MediaSourceManager`] returning fixed sources + attachments,
+    /// recording each playback lookup's `(user, allow probe, path substitution)`.
+    #[derive(Default)]
     struct FakeSources {
         sources: Vec<MediaSourceInfo>,
         attachments: Vec<MediaAttachment>,
+        playback_calls: std::sync::Mutex<Vec<(Uuid, bool, bool)>>,
     }
 
     #[async_trait]
@@ -966,10 +1296,15 @@ mod tests {
         async fn get_playback_media_sources(
             &self,
             _item_id: Uuid,
-            _user_id: Uuid,
-            _allow_media_probe: bool,
-            _enable_path_substitution: bool,
+            user_id: Uuid,
+            allow_media_probe: bool,
+            enable_path_substitution: bool,
         ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
+            self.playback_calls.lock().unwrap().push((
+                user_id,
+                allow_media_probe,
+                enable_path_substitution,
+            ));
             Ok(self.sources.clone())
         }
         async fn get_static_media_sources(
@@ -1193,7 +1528,7 @@ mod tests {
     fn build_media_encoding_produces_real_pair() {
         let media_sources: Arc<dyn MediaSourceManager> = Arc::new(FakeSources {
             sources: vec![source("abc")],
-            attachments: Vec::new(),
+            ..FakeSources::default()
         });
         let encoder: Arc<dyn MediaEncoder> = Arc::new(RecordingEncoder);
         let tmp = tempfile::tempdir().unwrap();
@@ -1223,6 +1558,8 @@ mod tests {
                 sessions: None,
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
+                input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
             },
         );
     }
@@ -1253,7 +1590,7 @@ mod tests {
         let _ = build_media_encoding(
             Arc::new(FakeSources {
                 sources: Vec::new(),
-                attachments: Vec::new(),
+                ..FakeSources::default()
             }),
             Arc::new(RecordingEncoder),
             config,
@@ -1269,6 +1606,8 @@ mod tests {
                 sessions: None,
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
+                input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
             },
         );
         assert!(!job.join("0123abcd0.mp4").exists());
@@ -1338,6 +1677,8 @@ mod tests {
             job_type: ferrofin_traits::media_encoding::TranscodingJobType::Hls,
             device_id: Some("dev".to_owned()),
             live_stream_id: live_stream_id.map(str::to_owned),
+            media_source: None,
+            user_id: None,
         }
     }
 
@@ -1554,7 +1895,7 @@ mod tests {
         vod.run_time_ticks = Some(90 * 60 * 10_000_000);
         let media_sources: Arc<dyn MediaSourceManager> = Arc::new(FakeSources {
             sources: vec![vod],
-            attachments: Vec::new(),
+            ..FakeSources::default()
         });
         let encoder: Arc<dyn MediaEncoder> = Arc::new(RecordingEncoder);
         let directory = tempfile::tempdir().expect("owned composition paths");
@@ -1591,6 +1932,8 @@ mod tests {
                 sessions: None,
                 keyframes: None,
                 transcode_limits: TranscodeLimits::default(),
+                input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
             },
         );
 
@@ -1784,7 +2127,7 @@ mod tests {
         let resolver = MediaSourceManagerResolver {
             media_sources: Arc::new(FakeSources {
                 sources: vec![primary, alternate],
-                attachments: Vec::new(),
+                ..FakeSources::default()
             }),
         };
         let outcome = resolver
@@ -1813,11 +2156,30 @@ mod tests {
         let resolver = MediaSourceManagerResolver {
             media_sources: Arc::new(FakeSources {
                 sources: vec![source("abc")],
-                attachments: Vec::new(),
+                ..FakeSources::default()
             }),
         };
         let outcome = resolver.resolve(Uuid::from_u128(1), "nope").await.unwrap();
         assert!(outcome.is_none());
+    }
+
+    /// `GetSubtitles` and `GetAttachment` read `GetPlaybackMediaSources(item,
+    /// null, true, false)`: no user, the probe a `.strm` (or an item with no
+    /// main stream) gets first, no path substitution.
+    #[tokio::test]
+    async fn resolver_reads_playback_sources_with_the_probe_allowed() {
+        let sources = Arc::new(FakeSources {
+            sources: vec![source("abc")],
+            ..FakeSources::default()
+        });
+        let resolver = MediaSourceManagerResolver {
+            media_sources: Arc::clone(&sources) as Arc<dyn MediaSourceManager>,
+        };
+        resolver.resolve(Uuid::from_u128(1), "abc").await.unwrap();
+        assert_eq!(
+            *sources.playback_calls.lock().unwrap(),
+            [(Uuid::nil(), true, false)]
+        );
     }
 
     #[tokio::test]
@@ -1896,6 +2258,89 @@ mod tests {
         }
     }
 
+    /// The real subtitle I/O reads a path over the protocol
+    /// `GetPathProtocol` gives it: a non-HTTP URL is no local file.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case("/media/Movie.en.srt", MediaProtocol::File)]
+    #[case("https://subs.example/a.srt", MediaProtocol::Http)]
+    #[case("ftp://subs.example/a.srt", MediaProtocol::Ftp)]
+    #[case("smb://nas/share/a.srt", MediaProtocol::Http)]
+    fn subtitle_paths_take_upstreams_protocol(#[case] path: &str, #[case] expected: MediaProtocol) {
+        let tmp = tempfile::tempdir().unwrap();
+        let io = subtitle_io(tmp.path(), "ffmpeg".to_owned(), 1);
+        assert_eq!(io.path_protocol(path), expected);
+    }
+
+    /// A sidecar gone from disk keeps its I/O kind through the real read, so the
+    /// encoder answers the `404` upstream's `FileNotFoundException` is, not a 500.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_sidecar_reads_as_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let io = subtitle_io(tmp.path(), "ffmpeg".to_owned(), 1);
+        let mut stream = MediaStream {
+            stream_type: MediaStreamType::Subtitle,
+            ..MediaStream::default()
+        };
+        stream.is_external = true;
+        stream.codec = Some("srt".to_owned());
+        stream.path = Some(
+            tmp.path()
+                .join("gone.en.srt")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let error = PureSubtitleEncoder::new(SubtitleEditParser::new(), io)
+            .get_subtitles(&MediaSourceInfo::default(), &stream, "vtt", 0, 0, false)
+            .await
+            .unwrap_err();
+        let error = ServiceError::from(error);
+        assert!(matches!(error, ServiceError::NotFound(_)), "{error:?}");
+    }
+
+    /// A PGS sidecar asked for as text is refused unread, after the real
+    /// I/O opens it as `AsyncFile.OpenRead` does: a missing file is the `404`,
+    /// a directory in its place the `500` .NET's open throws for one, and a
+    /// file the parser has no reader for the `400`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pgs_sidecar_asked_for_as_text_is_opened_before_it_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        std::fs::write(tmp.path().join("movie.en.sup"), b"PG").unwrap();
+        std::fs::create_dir(tmp.path().join("folder.en.sup")).unwrap();
+        let encoder = PureSubtitleEncoder::new(
+            SubtitleEditParser::new(),
+            subtitle_io(tmp.path(), "ffmpeg".to_owned(), 1),
+        );
+        for (name, expected) in [
+            ("gone.en.sup", "not found"),
+            ("folder.en.sup", "backend source"),
+            ("movie.en.sup", "invalid input"),
+        ] {
+            let stream = MediaStream {
+                stream_type: MediaStreamType::Subtitle,
+                is_external: true,
+                codec: Some("pgssub".to_owned()),
+                path: Some(path(name)),
+                ..MediaStream::default()
+            };
+            let error = encoder
+                .get_subtitles(&MediaSourceInfo::default(), &stream, "vtt", 0, 0, false)
+                .await
+                .unwrap_err();
+            let error = ServiceError::from(error);
+            let kind = match &error {
+                ServiceError::NotFound(_) => "not found",
+                ServiceError::BackendSource(_) => "backend source",
+                ServiceError::InvalidInput(_) => "invalid input",
+                _ => "other",
+            };
+            assert_eq!(kind, expected, "{name}: {error:?}");
+        }
+    }
+
     /// A configured timeout of zero minutes expires at once: the still-running
     /// ffmpeg is killed and its half-written output deleted, as upstream's
     /// `RunSubtitleExtractionProcess` + `ExtractSubtitlesForFile` do.
@@ -1943,7 +2388,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let file = tmp.path().join("config/users/named/encoding.json");
+        let file = tmp.path().join("config/encoding.json");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"{ \"SubtitleExtractionTimeoutMinutes\": 1, }").unwrap();
 
@@ -1969,24 +2414,132 @@ mod tests {
         );
     }
 
-    /// Within the configured timeout the extraction completes normally.
+    /// Within the configured timeout the extraction completes normally, and
+    /// hands back what ffmpeg wrote to stderr for a caller that finds an
+    /// output empty.
     #[cfg(unix)]
     #[tokio::test]
     async fn subtitle_extraction_within_the_timeout_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
         let ffmpeg = fake_ffmpeg(
             tmp.path(),
-            "for arg; do out=\"$arg\"; done; printf 1 > \"$out\"",
+            "for arg; do out=\"$arg\"; done; printf 1 > \"$out\"; printf 'size=1\\rsize=2\\r\\nmuxing overhead \\n' >&2",
         );
         let output = tmp.path().join("0.srt").to_string_lossy().into_owned();
         let io = subtitle_io(tmp.path(), ffmpeg, 1);
-        io.extract(
-            &format!("-y -i in.mkv \"{output}\""),
-            std::slice::from_ref(&output),
-        )
-        .await
-        .unwrap();
+        let stderr = io
+            .extract(
+                &format!("-y -i in.mkv \"{output}\""),
+                std::slice::from_ref(&output),
+            )
+            .await
+            .unwrap();
         assert!(std::path::Path::new(&output).is_file());
+        assert_eq!(stderr, "size=2\nmuxing overhead");
+    }
+
+    /// A failed extraction's error ends with what ffmpeg wrote to stderr, as
+    /// upstream logs `{FfmpegOutput}` (`ExtractSubtitlesForFile`): the end of a
+    /// long one only, a URL's account taken out, and read while ffmpeg runs, since
+    /// more than a pipe holds would otherwise stall ffmpeg until the timeout.
+    /// ffmpeg gets upstream's `-nostdin` first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_extraction_ends_with_the_tail_of_ffmpegs_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ffmpeg = fake_ffmpeg(
+            tmp.path(),
+            "[ \"$1\" = -nostdin ] || exit 3\n\
+             echo 'ffmpeg version banner' >&2\n\
+             head -c 200000 /dev/zero | tr '\\0' x >&2\n\
+             echo >&2\n\
+             echo 'http://user:secret@host.example/a.mkv: Invalid data found' >&2\n\
+             exit 1",
+        );
+        let output = tmp.path().join("0.srt").to_string_lossy().into_owned();
+        let error = subtitle_io(tmp.path(), ffmpeg, 1)
+            .extract(
+                &format!("-y -i in.mkv \"{output}\""),
+                std::slice::from_ref(&output),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "ffmpeg subtitle extraction exited with 1: http://host.example: Invalid data found"
+        );
+    }
+
+    /// A run that exits 0 without writing an output fails with what ffmpeg
+    /// wrote to stderr too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_output_ends_with_ffmpegs_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ffmpeg = fake_ffmpeg(tmp.path(), "echo 'Output file is empty' >&2");
+        let output = tmp.path().join("0.srt").to_string_lossy().into_owned();
+        let error = subtitle_io(tmp.path(), ffmpeg, 1)
+            .extract(
+                &format!("-y -i in.mkv \"{output}\""),
+                std::slice::from_ref(&output),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("ffmpeg did not produce {output}: Output file is empty")
+        );
+    }
+
+    /// What an error quotes of ffmpeg's stderr, from the window
+    /// [`read_stderr_tail`] keeps of it: a full window loses its text up to the
+    /// first line break (or the first space, when nothing follows the break),
+    /// part of a line or of a URL; a line rewritten with `\r` shows its last
+    /// state; blank lines go; a URL keeps its scheme and host.
+    #[rstest::rstest]
+    #[case::short(
+        b"  Stream #0:0\r\n\nError opening input\n".to_vec(),
+        "  Stream #0:0\nError opening input"
+    )]
+    #[case::progress_then_error(
+        b"size=1\rsize=2\r[srt] Invalid data\nConversion failed!\n".to_vec(),
+        "[srt] Invalid data\nConversion failed!"
+    )]
+    #[case::progress_only(b"size=1\rsize=2\r".to_vec(), "size=2")]
+    #[case::progress_fills_the_window([b"size=1\r".repeat(3_000), b"fatal\n".to_vec()].concat(), "fatal")]
+    #[case::one_long_line_ends_in_a_word([b"x".repeat(20_000), b" fatal\n".to_vec()].concat(), "fatal")]
+    #[case::one_long_word(b"x".repeat(20_000), "")]
+    #[case::url_in_the_window(
+        b"[in#0] http://user:secret@h/a.mkv: Invalid data\n".to_vec(),
+        "[in#0] http://h: Invalid data"
+    )]
+    fn stderr_text_quotes_the_end_of_the_window(#[case] stderr: Vec<u8>, #[case] shown: &str) {
+        let window = &stderr[stderr.len().saturating_sub(EXTRACTION_STDERR_BYTES)..];
+        assert_eq!(stderr_text(window, &[]), shown);
+    }
+
+    /// A window that opens inside a URL drops that part of the line.
+    #[test]
+    fn stderr_text_drops_a_url_the_window_cut() {
+        let mut window = b"ser:secret@h/a.mkv: open failed\nnext\n".to_vec();
+        window.resize(EXTRACTION_STDERR_BYTES, b' ');
+        assert_eq!(stderr_text(&window, &[]), "next");
+        let mut window = b"ser:secret@h/a.mkv: open failed".to_vec();
+        window.resize(EXTRACTION_STDERR_BYTES, b' ');
+        assert_eq!(stderr_text(&window, &[]), "open failed");
+    }
+
+    /// A remote input among ffmpeg's arguments is cut to its scheme and host
+    /// wherever ffmpeg prints it, a space in its path included.
+    #[test]
+    fn stderr_text_redacts_an_input_url_with_a_space() {
+        let url = "http://user:secret@h/a b.mkv?token=x";
+        let arguments = ["-y".to_owned(), "-i".to_owned(), url.to_owned()];
+        let stderr = format!("{url}: Server returned 403 Forbidden\n");
+        assert_eq!(
+            stderr_text(stderr.as_bytes(), &arguments),
+            "http://h: Server returned 403 Forbidden"
+        );
     }
 
     /// A negative timeout, or one past the longest .NET timer delay, is refused
@@ -2093,10 +2646,11 @@ mod tests {
         assert!(killed, "ffmpeg {pid} kept running after the cancellation");
     }
 
-    /// Dropping the request future mid-dump (a client giving up on a font)
-    /// kills ffmpeg and deletes the attachment it was writing, as upstream's
-    /// cancellation does (`Kill(true)`, then the failure path's delete), so a
-    /// truncated font is never served from the attachment cache.
+    /// Dropping the dump mid-run (the host's teardown stopping the
+    /// extraction's task) kills ffmpeg and deletes the attachment it was
+    /// writing, as upstream's cancellation branch would (`Kill(true)`, then the
+    /// failure path's delete), so a truncated font is never served from the
+    /// attachment cache.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_cancelled_attachment_extraction_kills_ffmpeg_and_deletes_its_output() {
@@ -2140,7 +2694,7 @@ mod tests {
             .to_owned();
         assert!(std::path::Path::new(&output).is_file());
 
-        // The request is cancelled.
+        // The extraction's task is dropped.
         drop(dump);
 
         assert!(!std::path::Path::new(&output).exists());
@@ -2197,16 +2751,23 @@ mod tests {
                 .is_some_and(|path| path.ends_with("/src/font.ttf"))
         );
 
-        // file_exists + read_file + remove_file over a real temp file.
+        // file_exists + open_file + remove_file over a real temp file.
         let file = tmp.path().join("data.bin");
         assert!(!io.file_exists(&file.to_string_lossy()));
         std::fs::write(&file, b"hello").unwrap();
         assert!(io.file_exists(&file.to_string_lossy()));
-        assert_eq!(
-            io.read_file(&file.to_string_lossy()).await.unwrap(),
-            b"hello"
-        );
-        assert!(io.read_file("/no/such/file").await.is_err());
+        let mut opened = io.open_file(&file.to_string_lossy()).await.unwrap();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut opened.reader, &mut data).unwrap();
+        assert_eq!((opened.length, data.as_slice()), (5, &b"hello"[..]));
+        // A missing file keeps its kind: the extractor answers it `404`.
+        let missing = io.open_file("/no/such/file").await.unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        let folder = io
+            .open_file(&tmp.path().to_string_lossy())
+            .await
+            .unwrap_err();
+        assert_eq!(folder.kind(), std::io::ErrorKind::IsADirectory);
         io.remove_file(&file.to_string_lossy()).await.unwrap();
         assert!(!io.file_exists(&file.to_string_lossy()));
         // Already gone is not an error: the failed run may never have

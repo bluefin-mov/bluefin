@@ -39,35 +39,25 @@ impl FakeIo {
         io.files.lock().unwrap().insert(path.to_owned(), bytes);
         io
     }
-
-    fn path_protocol_of(path: &str) -> MediaProtocol {
-        if path.is_empty() {
-            MediaProtocol::File
-        } else if path.to_ascii_lowercase().starts_with("http") {
-            MediaProtocol::Http
-        } else {
-            MediaProtocol::File
-        }
-    }
 }
 
 #[async_trait]
 impl SubtitleIo for FakeIo {
-    async fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+    async fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.files
             .lock()
             .unwrap()
             .get(path)
             .cloned()
-            .ok_or_else(|| format!("no such file: {path}"))
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
     }
 
     async fn http_get(&self, url: &str) -> Result<Vec<u8>, String> {
-        self.read_file(url).await
+        self.read_file(url).await.map_err(|e| e.to_string())
     }
 
     fn path_protocol(&self, path: &str) -> MediaProtocol {
-        Self::path_protocol_of(path)
+        ferrofin_model::media_info::path_protocol(path)
     }
 
     fn subtitle_cache_path(
@@ -81,7 +71,7 @@ impl SubtitleIo for FakeIo {
         ))
     }
 
-    async fn extract(&self, args: &str, output_paths: &[String]) -> Result<(), String> {
+    async fn extract(&self, args: &str, output_paths: &[String]) -> Result<String, String> {
         self.extract_args.lock().unwrap().push(args.to_owned());
         // Simulate file creation so post-extraction checks see non-empty outputs.
         let mut files = self.files.lock().unwrap();
@@ -90,7 +80,7 @@ impl SubtitleIo for FakeIo {
                 .entry(path.clone())
                 .or_insert_with(|| b"extracted".to_vec());
         }
-        Ok(())
+        Ok(String::new())
     }
 
     fn file_size(&self, path: &str) -> Option<u64> {
@@ -361,6 +351,222 @@ async fn get_subtitle_stream_bomless_utf16be_keeps_music_notes() {
     assert_bomless_utf16_decoded(true).await;
 }
 
+// ---- GetSubtitleStream ISO-2022-JP detection --------------------------------
+//
+// ISO-2022-JP is 7-bit: every byte is ASCII and ESC sequences switch the
+// character set, so the file is also valid UTF-8. `UtfUnknown`'s escape prober
+// detects it before any UTF-8 answer, and so must the port (gl-1422).
+
+const JAPANESE_TEXT: &str = "日本語の字幕です。";
+
+fn encoder_for_srt(
+    path: &str,
+    bytes: Vec<u8>,
+) -> (SubtitleEncoder<SubtitleEditParser, FakeIo>, SubtitleInfo) {
+    let encoder = SubtitleEncoder::new(SubtitleEditParser::new(), FakeIo::with_file(path, bytes));
+    let file_info = SubtitleInfo {
+        path: path.to_owned(),
+        protocol: MediaProtocol::File,
+        format: "srt".to_owned(),
+        is_external: true,
+    };
+    (encoder, file_info)
+}
+
+#[tokio::test]
+async fn get_subtitle_stream_iso_2022_jp_is_converted() {
+    let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{JAPANESE_TEXT}\n\n");
+    let (jis, _, _) = encoding_rs::ISO_2022_JP.encode(&srt);
+    assert!(jis.is_ascii(), "the fixture is 7-bit");
+    let (encoder, file_info) = encoder_for_srt("/media/japanese.srt", jis.into_owned());
+
+    let stream = encoder.get_subtitle_stream(&file_info).await.unwrap();
+
+    assert!(stream.is_converted(), "ISO-2022-JP must be re-encoded");
+    let text = String::from_utf8(stream.into_bytes()).unwrap();
+    assert!(text.contains(JAPANESE_TEXT), "{text:?}");
+    assert!(
+        !text.contains('\u{1B}'),
+        "no escape sequences left: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn get_subtitle_stream_utf8_with_or_without_an_escape_is_preserved() {
+    // Plain ASCII stays on the shortcut; `ESC [` is no ISO-2022-JP designation,
+    // and non-ASCII UTF-8 is never ISO-2022-JP, so the detector answers UTF-8.
+    for cue in [
+        "red".to_owned(),
+        "\u{1B}[31mred\u{1B}[0m".to_owned(),
+        format!("\u{1B}[31m{JAPANESE_TEXT}\u{1B}[0m"),
+    ] {
+        let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{cue}\n\n");
+        let (encoder, file_info) = encoder_for_srt("/media/utf8.srt", srt.clone().into_bytes());
+
+        let stream = encoder.get_subtitle_stream(&file_info).await.unwrap();
+
+        assert!(!stream.is_converted(), "{cue:?}");
+        assert_eq!(stream.bytes(), srt.as_bytes());
+    }
+}
+
+// ---- 7-bit escape encodings (gl-1657) ---------------------------------------
+//
+// `UtfUnknown`'s escape prober detects ISO-2022-KR and HZ-GB-2312 besides
+// ISO-2022-JP, and Jellyfin decodes both through .NET's code pages. The
+// fixtures are what Python's `iso2022_kr` and `hz` codecs write.
+
+/// `한국어 자막입니다.`, then an ASCII cue with a tilde, as ISO-2022-KR.
+const ISO_2022_KR_SRT: &[u8] = b"1\n00:00:01,000 --> 00:00:02,500\n\x1b$)C\x0eGQ19>n\x0f \x0e@Z87@T4O4Y\x0f.\n\n2\n00:00:02,600 --> 00:00:02,900\nASCII ~~ tilde line\n\n";
+
+/// `中文字幕。`, then the same ASCII cue, as HZ-GB-2312, where `~~` is one `~`.
+const HZ_GB_2312_SRT: &[u8] = b"1\n00:00:01,000 --> 00:00:02,500\n~{VPNDWVD;!#~}\n\n2\n00:00:02,600 --> 00:00:02,900\nASCII ~~~~ tilde line\n\n";
+
+#[rstest::rstest]
+#[case::iso_2022_kr(ISO_2022_KR_SRT, "한국어 자막입니다.")]
+#[case::hz_gb_2312(HZ_GB_2312_SRT, "中文字幕。")]
+#[tokio::test]
+async fn get_subtitle_stream_converts_a_seven_bit_escape_encoding(
+    #[case] bytes: &[u8],
+    #[case] cue: &str,
+) {
+    let (encoder, file_info) = encoder_for_srt("/media/escape.srt", bytes.to_vec());
+
+    let stream = encoder.get_subtitle_stream(&file_info).await.unwrap();
+
+    assert!(stream.is_converted(), "{cue}");
+    assert_eq!(
+        String::from_utf8(stream.into_bytes()).unwrap(),
+        format!(
+            "1\n00:00:01,000 --> 00:00:02,500\n{cue}\n\n2\n00:00:02,600 --> 00:00:02,900\nASCII ~~ tilde line\n\n"
+        )
+    );
+}
+
+#[rstest::rstest]
+#[case::iso_2022_kr(ISO_2022_KR_SRT, "iso-2022-kr")]
+#[case::hz_gb_2312(HZ_GB_2312_SRT, "hz-gb-2312")]
+#[tokio::test]
+async fn convert_text_subtitle_passes_charenc_for_a_seven_bit_escape_encoding(
+    #[case] bytes: &[u8],
+    #[case] charset: &str,
+) {
+    let args = convert_smi_and_capture_args(bytes.to_vec()).await;
+    assert!(
+        args.contains(&format!("-sub_charenc {charset}")),
+        "expected charset hint in: {args}"
+    );
+}
+
+// ---- What .NET's code pages hold that encoding_rs lacks (gl-2000) ------------
+//
+// Jellyfin decodes Korean text with .NET's code page 949, alone (`cp949`) or
+// under ISO-2022-KR (code page 50225). Its rows C9 and FE are the Private Use
+// Area from U+E000, 94 to a row, which WHATWG's EUC-KR index leaves out.
+// Measured on Jellyfin 12.4: a sidecar holding every pair of both rows is
+// served as U+E000 to U+E0BB, in both forms.
+
+/// Enough Korean that chardetng keeps EUC-KR beside two user-defined pairs,
+/// which it counts against the charset.
+const KOREAN_TEXT: &str = "이 영화는 정말 재미있습니다. 우리는 내일 다시 만날 것입니다. 그는 집에 가고 싶어 합니다. 안녕하세요, 만나서 반갑습니다.";
+
+#[tokio::test]
+async fn get_subtitle_stream_reads_the_user_defined_rows_of_code_page_949() {
+    let text = KOREAN_TEXT.repeat(4);
+    let (korean, _, _) = encoding_rs::EUC_KR.encode(&text);
+    // C9A1 and FEFE, the first and the last user-defined cell.
+    let uhc = [
+        b"1\n00:00:01,000 --> 00:00:02,500\n",
+        &korean[..],
+        b" \xc9\xa1 \xfe\xfe\n\n",
+    ]
+    .concat();
+    let iso_2022_kr =
+        b"1\n00:00:01,000 --> 00:00:02,500\n\x1b$)C\x0eGQ19>n\x0f \x0eI!\x0f \x0e~~\x0f\n\n"
+            .to_vec();
+
+    for (bytes, cue) in [(uhc, text.as_str()), (iso_2022_kr, "한국어")] {
+        let (encoder, file_info) = encoder_for_srt("/media/korean.srt", bytes);
+
+        let stream = encoder.get_subtitle_stream(&file_info).await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(stream.into_bytes()).unwrap(),
+            format!("1\n00:00:01,000 --> 00:00:02,500\n{cue} \u{E000} \u{E0BB}\n\n")
+        );
+    }
+}
+
+// Jellyfin reads 8-bit Simplified Chinese as `gb18030`, and .NET's GB18030
+// decodes the four-byte sequence 81 35 F4 37 to U+1E3F, where WHATWG's index
+// has U+E7C7. Measured on Jellyfin 12.4 (gl-2000).
+#[tokio::test]
+async fn get_subtitle_stream_reads_the_four_byte_m_acute_of_gb18030() {
+    let text = "这是中文字幕。我们明天再见。";
+    let (chinese, _, _) = encoding_rs::GBK.encode(text);
+    let srt = [
+        b"1\n00:00:01,000 --> 00:00:02,500\n",
+        &chinese[..],
+        b" \x81\x35\xf4\x37\n\n",
+    ]
+    .concat();
+    let (encoder, file_info) = encoder_for_srt("/media/chinese.srt", srt);
+
+    let stream = encoder.get_subtitle_stream(&file_info).await.unwrap();
+
+    assert_eq!(
+        String::from_utf8(stream.into_bytes()).unwrap(),
+        format!("1\n00:00:01,000 --> 00:00:02,500\n{text} \u{1E3F}\n\n")
+    );
+}
+
+// Bytes with no character in their charset are what .NET's decoders write
+// for them, as Jellyfin 12.4 serves them (gl-2010): `?`, U+30FB in the
+// Japanese code pages, and a code point of its own for a lone byte. Each
+// sequence is one chardetng keeps the charset beside, at a price the text
+// before it has to outweigh.
+#[rstest::rstest]
+#[case::cp949(encoding_rs::EUC_KR, KOREAN_TEXT, b" \x80 \xff", " \u{80} \u{F8F7}")]
+#[case::gb18030(encoding_rs::GBK, "这是中文字幕。我们明天再见。", b" \xff", " ?")]
+#[case::big5(encoding_rs::BIG5, "這是中文字幕。我們明天再見。", b" \xa3\xe2", " ?")]
+#[case::shift_jis(
+    encoding_rs::SHIFT_JIS,
+    "これは日本語の字幕です。あなたはどこにいますか。",
+    b" \x81\xad \xa0",
+    " \u{30FB} \u{F8F0}"
+)]
+#[case::euc_jp(
+    encoding_rs::EUC_JP,
+    "これは日本語の字幕です。あなたはどこにいますか。",
+    b" \xa9\xa1",
+    " \u{30FB}"
+)]
+#[tokio::test]
+async fn get_subtitle_stream_reads_bytes_with_no_character_as_dotnet_does(
+    #[case] encoding: &'static encoding_rs::Encoding,
+    #[case] text: &str,
+    #[case] bytes: &[u8],
+    #[case] expected: &str,
+) {
+    let text = text.repeat(40);
+    let (encoded, _, _) = encoding.encode(&text);
+    let srt = [
+        b"1\n00:00:01,000 --> 00:00:02,500\n",
+        &encoded[..],
+        bytes,
+        b"\n\n",
+    ]
+    .concat();
+    let (encoder, file_info) = encoder_for_srt("/media/legacy.srt", srt);
+
+    let stream = encoder.get_subtitle_stream(&file_info).await.unwrap();
+
+    assert_eq!(
+        String::from_utf8(stream.into_bytes()).unwrap(),
+        format!("1\n00:00:01,000 --> 00:00:02,500\n{text}{expected}\n\n")
+    );
+}
+
 // ---- ConvertTextSubtitleToSrt charset hint ----------------------------------
 //
 // Port of the C# arg construction: `-y{charenc} -i "{in}" -c:s srt "{out}"`.
@@ -394,6 +600,17 @@ async fn convert_text_subtitle_passes_charenc_for_legacy_encoding() {
     let args = convert_smi_and_capture_args(legacy.into_owned()).await;
     assert!(
         args.contains("-sub_charenc windows-1253"),
+        "expected charset hint in: {args}"
+    );
+}
+
+#[tokio::test]
+async fn convert_text_subtitle_passes_charenc_for_iso_2022_jp() {
+    let smi = format!("<SAMI><BODY><SYNC Start=1000><P>{JAPANESE_TEXT}</BODY></SAMI>\n");
+    let (jis, _, _) = encoding_rs::ISO_2022_JP.encode(&smi);
+    let args = convert_smi_and_capture_args(jis.into_owned()).await;
+    assert!(
+        args.contains("-sub_charenc iso-2022-jp"),
         "expected charset hint in: {args}"
     );
 }
@@ -449,9 +666,7 @@ fn generate_srt(stream_index: usize, cue_count: usize) -> String {
 }
 
 fn generate_sources() -> Vec<Vec<u8>> {
-    (0..STREAM_COUNT)
-        .map(|i| generate_srt(i, CUE_COUNT).into_bytes())
-        .collect()
+    Vec::from_fn(STREAM_COUNT, |i| generate_srt(i, CUE_COUNT).into_bytes())
 }
 
 async fn convert(

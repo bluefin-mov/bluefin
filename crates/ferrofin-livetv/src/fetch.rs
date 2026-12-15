@@ -58,11 +58,13 @@ pub trait SourceFetcher: Send + Sync {
 
     /// Opens an XMLTV listings document and answers its bytes as they arrive,
     /// decompressed when the source is gzipped. Port of `GetXml`'s download
-    /// and `UnzipIfNeededAndCopy` (v12.2 XmlTvListingsProvider.cs:100-123,
+    /// and `UnzipIfNeededAndCopy` (v12.4 XmlTvListingsProvider.cs:100-123,
     /// 175-202), which stream the response or the file into the cache; a
     /// source is gzipped when the URL after redirects, or the path, with any
-    /// query stripped ends in `.gz` or `.gzip`. A failure status is an error
-    /// (`EnsureSuccessStatusCode`).
+    /// query stripped ends in `.gz` or `.gzip`, and, for a URL, the body
+    /// still starts with gzip's magic number: the client has already decoded
+    /// one sent with `Content-Encoding: gzip`, which upstream then fails to
+    /// gunzip. A failure status is an error (`EnsureSuccessStatusCode`).
     ///
     /// The default is [`open`](Self::open) with that status check, so a
     /// text-only fake keeps working; the real fetcher decompresses.
@@ -442,7 +444,7 @@ impl SourceResponse {
 /// Jellyfin's default `HttpClient` sends (`Jellyfin-Server/<version>`,
 /// `Jellyfin.Server/Startup.cs`). A generic product token only — never
 /// anything identifying the user or the install.
-const USER_AGENT: &str = concat!("Ferrofin/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = ferrofin_health::USER_AGENT;
 
 /// The real fetcher: `reqwest` for `http(s)://`, a filesystem read otherwise.
 ///
@@ -495,12 +497,12 @@ impl Default for ReqwestFetcher {
 }
 
 impl ReqwestFetcher {
-    /// Creates a fetcher over a fresh `reqwest` client presenting the
-    /// [`USER_AGENT`] product header.
+    /// Creates a fetcher over a fresh `reqwest` client with
+    /// `NamedClient.Default`'s defaults ([`ferrofin_util::http_client::builder`]):
+    /// the `USER_AGENT` product header and the `Accept` list.
     #[must_use]
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
+        let client = ferrofin_util::http_client::builder(USER_AGENT)
             .build()
             // A builder failure here means the TLS backend could not
             // initialise; the plain client surfaces the same condition on
@@ -552,9 +554,18 @@ impl ReqwestFetcher {
     }
 
     /// Performs the `GET` within `deadline`, failing on transport errors and
-    /// non-success statuses.
+    /// non-success statuses (`EnsureSuccessStatusCode`), a redirect the
+    /// client did not follow included.
     async fn get(&self, url: &str, deadline: Deadline) -> Result<reqwest::Response, ServiceError> {
         let resp = self.request(url, None, deadline).await?;
+        // `error_for_status` passes a 3xx; the client hands one back unfollowed.
+        if resp.status().is_redirection() {
+            return Err(ServiceError::Backend(format!(
+                "fetch {}: HTTP {}",
+                redact_url(url),
+                resp.status()
+            )));
+        }
         Ok(resp
             .error_for_status()
             .map_err(|e| LiveTvError::http(format!("fetch {}", redact_url(url)), e))?)
@@ -601,6 +612,57 @@ fn is_gzip_name(name: &str) -> bool {
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("gz") || extension.eq_ignore_ascii_case("gzip")
         })
+}
+
+/// The two bytes a gzip member starts with (RFC 1952's ID1 and ID2).
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// `body` gunzipped when it starts with [`GZIP_MAGIC`], else as it is.
+async fn gunzip_if_gzipped(
+    body: Box<dyn BodyChunks>,
+    name: String,
+) -> Result<Box<dyn BodyChunks>, ServiceError> {
+    let mut head = Vec::new();
+    let mut rest = Some(body);
+    while head.len() < GZIP_MAGIC.len()
+        && let Some(body) = rest.as_mut()
+    {
+        match body.next_chunk().await? {
+            Some(chunk) => head.extend(chunk),
+            None => rest = None,
+        }
+    }
+    let gzipped = head.starts_with(&GZIP_MAGIC);
+    let body = Box::new(Prefixed {
+        head: Some(head),
+        rest,
+    });
+    Ok(if gzipped {
+        Box::new(GunzipBody::new(body, name))
+    } else {
+        body
+    })
+}
+
+/// A body whose first bytes were read ahead: those, then the rest.
+struct Prefixed {
+    /// The bytes read ahead; `None` once handed out.
+    head: Option<Vec<u8>>,
+    /// The body after them; `None` when it ended while they were read.
+    rest: Option<Box<dyn BodyChunks>>,
+}
+
+#[async_trait]
+impl BodyChunks for Prefixed {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ServiceError> {
+        if let Some(head) = self.head.take().filter(|head| !head.is_empty()) {
+            return Ok(Some(head));
+        }
+        match self.rest.as_mut() {
+            Some(rest) => rest.next_chunk().await,
+            None => Ok(None),
+        }
+    }
 }
 
 /// How much compressed input [`GunzipBody`] hands its decoder at once. Deflate
@@ -744,11 +806,17 @@ impl SourceFetcher for ReqwestFetcher {
         } else {
             (url.to_owned(), false, self.open(url, None).await?.body)
         };
-        Ok(if encoded || is_gzip_name(&name) {
-            Box::new(GunzipBody::new(body, redact_url(&name)))
+        if !encoded && !is_gzip_name(&name) {
+            return Ok(body);
+        }
+        let name = redact_url(&name);
+        if is_http(url) {
+            // The client has already decoded a body sent with
+            // `Content-Encoding: gzip`, so over HTTP the bytes decide.
+            gunzip_if_gzipped(body, name).await
         } else {
-            body
-        })
+            Ok(Box::new(GunzipBody::new(body, name)))
+        }
     }
 
     async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, ServiceError> {
@@ -807,7 +875,7 @@ impl SourceFetcher for ReqwestFetcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{ReqwestFetcher, SourceFetcher};
     use ferrofin_traits::error::ServiceError;
 
@@ -869,8 +937,8 @@ mod tests {
     }
 
     /// One-shot HTTP server that answers with `200 #EXTM3U` and reports the
-    /// `User-Agent` header it received.
-    fn serve_once() -> (String, std::sync::mpsc::Receiver<Option<String>>) {
+    /// request it received.
+    fn serve_once() -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}/list.m3u", listener.local_addr().expect("addr"));
@@ -879,13 +947,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buffer = [0_u8; 4096];
                 let read = stream.read(&mut buffer).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
-                let agent = request.lines().find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-                        .map(|(_, value)| value.trim().to_owned())
-                });
-                let _ = sender.send(agent);
+                let _ = sender.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n#EXTM3U",
                 );
@@ -894,10 +956,41 @@ mod tests {
         (url, receiver)
     }
 
+    /// A server answering every request with a redirect to itself, so a
+    /// client stops at its limit with the 3xx in hand.
+    pub(crate) fn redirect_loop() -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/guide.xml", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /guide.xml\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved",
+                );
+            }
+        });
+        url
+    }
+
+    /// A redirect the client does not follow (https to http, or past the
+    /// limit) fails the fetch, as `EnsureSuccessStatusCode` fails on it, and
+    /// its page is never read as the guide.
+    #[tokio::test]
+    async fn a_redirect_the_client_does_not_follow_fails_the_fetch() {
+        let url = redirect_loop();
+        let fetcher = ReqwestFetcher::new();
+        assert!(fetcher.fetch(&url).await.is_err());
+        assert!(fetcher.fetch_bytes(&url).await.is_err());
+        assert!(fetcher.fetch_listings(&url).await.is_err());
+    }
+
     /// `M3uParser.GetListingsStream` sends the tuner's configured user agent;
     /// without one (or with a blank one) the client's own product agent goes.
+    /// Either way the request has `NamedClient.Default`'s `Accept` list.
     #[tokio::test]
-    async fn a_configured_user_agent_is_sent_with_the_playlist_request() {
+    async fn a_configured_user_agent_is_sent_with_the_default_client_headers() {
         for (configured, expected) in [
             (Some(" VLC/3.0 "), Some("VLC/3.0".to_owned())),
             (None, Some(super::USER_AGENT.to_owned())),
@@ -912,7 +1005,20 @@ mod tests {
                 .expect("open");
             assert_eq!(opened.status, 200);
             assert_eq!(opened.into_bytes().await.expect("read"), b"#EXTM3U");
-            assert_eq!(received.recv().expect("agent"), expected, "{configured:?}");
+            let request = received.recv().expect("request");
+            let header = |wanted: &str| {
+                request.lines().find_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                        .map(|(_, value)| value.trim().to_owned())
+                })
+            };
+            assert_eq!(header("user-agent"), expected, "{configured:?}");
+            assert_eq!(
+                header("accept").as_deref(),
+                Some("application/json; q=1.0, application/xml; q=0.9, */*; q=0.8"),
+                "{configured:?}"
+            );
         }
     }
 
@@ -1316,6 +1422,57 @@ mod tests {
             .await
             .expect("fetch");
         assert_eq!(text, "<tv><channel id=\"a\"/></tv>");
+    }
+
+    /// A gzipped guide is gunzipped once whatever its server says: a `.gz` URL
+    /// sent with `Content-Encoding: gzip` arrives already decoded by the client,
+    /// one sent without it arrives gzipped, and a plain URL sent compressed
+    /// arrives decoded.
+    #[rstest::rstest]
+    #[case("/guide.xml.gz", "Content-Encoding: gzip\r\n")]
+    #[case("/guide.xml.gz", "")]
+    #[case("/guide.xml", "Content-Encoding: gzip\r\n")]
+    #[tokio::test]
+    async fn a_guide_is_gunzipped_once_whatever_its_encoding(
+        #[case] path: &str,
+        #[case] encoding: &str,
+    ) {
+        let body = gzipped("<tv><channel id=\"a\"/></tv>");
+        let mut ok = format!(
+            "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        ok.extend_from_slice(&body);
+        let base = serve_sequence(vec![ok]);
+        let text = listings_text(&ReqwestFetcher::new(), &format!("{base}{path}"))
+            .await
+            .expect("fetch");
+        assert_eq!(text, "<tv><channel id=\"a\"/></tv>");
+    }
+
+    /// The magic number is read across pieces too short to hold it, and the
+    /// bytes read for it are kept, a body shorter than it included.
+    #[rstest::rstest]
+    #[case(gzipped("<tv/>"), b"<tv/>")]
+    #[case(b"<tv/>".to_vec(), b"<tv/>")]
+    #[case(b"<".to_vec(), b"<")]
+    #[case(Vec::new(), b"")]
+    #[tokio::test]
+    async fn a_body_arriving_a_byte_at_a_time_is_sniffed_whole(
+        #[case] bytes: Vec<u8>,
+        #[case] expected: &[u8],
+    ) {
+        let pieces = bytes.chunks(1).map(<[u8]>::to_vec).collect();
+        let mut body =
+            super::gunzip_if_gzipped(Box::new(GzPieces(pieces)), "guide.xml.gz".to_owned())
+                .await
+                .expect("sniff");
+        let mut text = Vec::new();
+        while let Some(chunk) = body.next_chunk().await.expect("read") {
+            text.extend(chunk);
+        }
+        assert_eq!(text, expected);
     }
 
     #[tokio::test]

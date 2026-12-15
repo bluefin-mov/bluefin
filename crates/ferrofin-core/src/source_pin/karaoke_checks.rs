@@ -10,7 +10,7 @@ async fn current_audio_refuses_changed_path_while_tv_retains_opened_generation()
     f.replace(other.to_str().unwrap()).await;
     assert!(pin.current_local_audio(f.item, f.viewer).await.is_err());
     let frozen = pin
-        .get_stream_media_source(f.item, None, None)
+        .get_stream_media_source(f.item, None, None, None)
         .await
         .unwrap();
     assert_eq!(std::fs::read(frozen.path.unwrap()).unwrap(), wav([0, 0]));
@@ -81,7 +81,7 @@ async fn lyric_sidecar_metadata_never_becomes_a_decoder_input() {
     evidence.input.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, wav([0, 0]));
     let execution = pin
-        .get_stream_media_source(f.item, None, None)
+        .get_stream_media_source(f.item, None, None, None)
         .await
         .unwrap();
     assert_eq!(execution.media_streams.len(), 1);
