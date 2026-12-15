@@ -18,8 +18,26 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 
+class BluefinApplication : android.app.Application() {
+    override fun onCreate() {
+        super.onCreate()
+        NativeCore.initialize(this)
+    }
+}
+
 object NativeCore {
-    val available = runCatching { System.loadLibrary("bluefin_android") }.isSuccess
+    @Volatile var available = false
+        private set
+
+    internal fun initialize(application: android.app.Application) {
+        available = runCatching {
+            System.loadLibrary("bluefin_android")
+            initializeTrust(application)
+        }.getOrDefault(false)
+        if (!available) android.util.Log.e("Bluefin", "Native library or Android certificate verifier unavailable")
+    }
+
+    @JvmStatic private external fun initializeTrust(context: Context): Boolean
     @JvmStatic external fun invoke(request: String): String
     @JvmStatic external fun decodeMeshImage(bytes: ByteArray): String
 }

@@ -42,6 +42,8 @@ struct HostedCatalogPage: Decodable, Sendable {
 /// Each hit keeps the original destination, even when another source supplies the card.
 enum CatalogHit: Identifiable {
     case library(MediaItem)
+    case sport(SportsOption)
+    case channel(PublicLiveChannel)
     case publicTitle(PublicTitleCatalog, PublicTitleSearch.Title)
     case discovery(ServerDiscoveryItem)
     case free(FreeLibrarySource, FreeLibraryItem)
@@ -51,6 +53,8 @@ enum CatalogHit: Identifiable {
     var id: String {
         switch self {
         case .hosted(let item): return "hosted:" + item.identity.key
+        case .channel(let item): return "station:" + item.id
+        case .sport(let item): return "game:" + item.id
         case .library(let item): return "library:" + MediaItem.identityKey(item.Id)
         case .publicTitle(_, let item): return "catalog:" + item.sourceUrl.absoluteString
         case .discovery(let item): return "discovery:" + item.id
@@ -61,6 +65,8 @@ enum CatalogHit: Identifiable {
     var title: String {
         switch self {
         case .hosted(let item): return item.title
+        case .channel(let item): return item.name
+        case .sport(let item): return item.displayTitle
         case .library(let item): return item.title
         case .publicTitle(_, let item): return item.title
         case .discovery(let item): return item.title
@@ -71,6 +77,8 @@ enum CatalogHit: Identifiable {
     var kind: String {
         switch self {
         case .hosted(let item): return item.kind
+        case .channel: return "channel"
+        case .sport: return "sport"
         case .library(let item):
             switch item.Type {
             case "MusicArtist": return "artist"
@@ -97,6 +105,8 @@ enum CatalogHit: Identifiable {
         switch self {
         case .hosted: return "TMDB"
         case .library: return "Your library"
+        case .channel: return "Free TV"
+        case .sport: return "Sports"
         case .publicTitle(let catalog, _): return catalog.provider
         case .discovery: return "Connected catalog"
         case .free(let source, _): return source.title
@@ -106,6 +116,8 @@ enum CatalogHit: Identifiable {
     var priority: Int {
         switch self {
         case .library: return 0
+        case .channel: return 1
+        case .sport: return 0
         case .free: return 1
         case .discovery: return 2
         case .hosted: return 3
@@ -116,6 +128,10 @@ enum CatalogHit: Identifiable {
         switch self {
         case .library(let item) where item.Type == "Episode": return [item.SeriesName, item.displaySubtitle].compactMap { $0 }.joined(separator: " · ")
         case .music(let item): return item.subtitle
+        case .channel(let item): return item.categories?.first ?? "Live TV"
+        case .sport(let item):
+            return [item.broadcastLabel, item.channel_name, item.scheduleDate.map { SportsSchedule.label($0, timeZone: .current) }]
+                .compactMap { $0 }.joined(separator: " · ")
         case .free(_, let item) where !item.creator.isEmpty: return item.creator
         default: return [kind == "series" ? "TV show" : kind.capitalized, year.map(String.init)].compactMap { $0 }.joined(separator: " · ")
         }
@@ -123,6 +139,7 @@ enum CatalogHit: Identifiable {
     var artwork: URL? {
         switch self {
         case .hosted(let item): return item.artwork?.url
+        case .channel(let item): return item.artworkURL
         case .free(_, let item): return item.artworkURL
         case .publicTitle(_, let item): return item.artwork
         case .music(let item): return item.artwork
@@ -145,6 +162,7 @@ enum CatalogHit: Identifiable {
             }
             return Self.ids(.init(kind: kind, ids: entries))
         case .hosted(let item): return Self.ids(item.identity)
+        case .channel, .sport: return [:]
         case .publicTitle(_, let item): return Self.ids(item.libraryEvidence.libraryIdentity(kind: kind))
         case .discovery(let item):
             return Self.ids(.init(kind: kind, ids: item.tmdbId.map { [.init(source: "tmdb", id: String($0))] } ?? []))
@@ -168,6 +186,14 @@ enum CatalogHit: Identifiable {
     }
 }
 
+extension SportsOption {
+    func matchesSearch(_ term: String) -> Bool {
+        let teams = event?.competitors?.flatMap { [$0.name, $0.short_name, $0.abbreviation].compactMap { $0 } } ?? []
+        let attributes = [displayTitle, event?.league_name, native_title, channel_name].compactMap { $0 }
+        return CatalogHit.normalize((attributes + teams).joined(separator: " ")).contains(term)
+    }
+}
+
 struct CatalogWork: Identifiable {
     var hits: [CatalogHit]
     var ids: [String: String]
@@ -178,6 +204,12 @@ struct CatalogWork: Identifiable {
     var subtitle: String {
         if first.year == nil, let year { return first.subtitle + " · " + String(year) }
         return first.subtitle
+    }
+    var discovery: ServerDiscoveryItem? {
+        for hit in hits {
+            if case .discovery(let item) = hit { return item }
+        }
+        return nil
     }
     var independentSources: Int { Set(hits.map(\.source)).count }
     var requested: Bool { hits.contains {
@@ -248,11 +280,11 @@ struct CatalogWork: Identifiable {
             let left = rows[lhs].first, right = rows[rhs].first
             switch sort {
             case .relevance:
+                let ownedL = left.priority == 0, ownedR = right.priority == 0
+                if ownedL != ownedR { return ownedL }
                 if scores[lhs] != scores[rhs] { return scores[lhs] > scores[rhs] }
                 let lv = ["series", "movie"].contains(left.kind), rv = ["series", "movie"].contains(right.kind)
                 if lv != rv { return lv }
-                let ownedL = left.priority == 0, ownedR = right.priority == 0
-                if ownedL != ownedR { return ownedL }
                 if rows[lhs].requested != rows[rhs].requested { return rows[lhs].requested }
                 if corroboration[lhs] != corroboration[rhs] { return corroboration[lhs] > corroboration[rhs] }
                 if ranks[lhs] != ranks[rhs] { return ranks[lhs] < ranks[rhs] }
@@ -274,6 +306,7 @@ struct CatalogWork: Identifiable {
 
 private enum CombinedCatalogSource {
     case library(UnifiedSearchLane)
+    case stations, directory(PublicLiveDirectoryConfiguration)
     case hosted(String)
     case publicTitle(PublicTitleCatalog)
     case discovery(UnifiedSearchScope)
@@ -284,6 +317,8 @@ private enum CombinedCatalogSource {
         switch self {
         case .hosted(let kind): return "tmdb-" + kind
         case .library(let lane): return "library-" + lane.rawValue
+        case .stations: return "stations"
+        case .directory: return "public-directory"
         case .publicTitle(let catalog): return catalog.operation
         case .discovery(let scope): return "discovery-" + scope.rawValue
         case .music(let kind): return "music-" + kind.rawValue
@@ -294,6 +329,8 @@ private enum CombinedCatalogSource {
         switch self {
         case .hosted: return "TMDB"
         case .library(let lane): return lane.title
+        case .stations: return "Free TV"
+        case .directory: return "Channel directory"
         case .publicTitle(let catalog): return catalog.provider
         case .discovery: return "Connected catalog"
         case .music: return "MusicBrainz"
@@ -326,14 +363,14 @@ private enum CombinedCatalogSource {
     var failed: [String] { Array(Set(feeds.values.filter(\.error).map { $0.source.name })).sorted() }
     var more: Bool { feeds.values.contains { !$0.finished && !$0.error } }
 
-    func start(_ request: UnifiedSearchRequest, store: LibraryStore, configuration: FreeLibraryConfiguration) async {
+    func start(_ request: UnifiedSearchRequest, store: LibraryStore, configuration: FreeLibraryConfiguration, freeOnly: Bool) async {
         let token = UUID()
         generation = token
         feeds = [:]; registryFailed = false; busy = true
         let context = store.accountContext
         var sources: [CombinedCatalogSource] = []
         let term = request.query, scope = request.filters.scope
-        if store.canBrowseLibrary || store.preview {
+        if !freeOnly && (store.canBrowseLibrary || store.preview) {
             sources += (term.isEmpty ? [.library] : request.lanes).map { .library($0) }
         }
         if !request.filters.libraryOnly && !store.preview && term.count >= 2 {
@@ -344,12 +381,17 @@ private enum CombinedCatalogSource {
                 if scope == .all || scope == .tvShows { sources.append(.hosted("series")) }
             }
             if scope.includesArtists { sources += PublicMusicSearchKind.allCases.map { .music($0) } }
+            if scope.includesChannels && PublicLiveCatalog.enabled() {
+                sources.append(.stations)
+                let directory = PublicLiveDirectoryConfiguration.current()
+                if directory.enabled { sources.append(.directory(directory)) }
+            }
             if store.session != nil {
                 if scope.includesCatalog { sources.append(.discovery(scope)) }
                 if scope == .all || scope == .music { sources.append(.discovery(.music)) }
             }
         }
-        if store.session != nil && request.filters.libraryOnly && request.filters.sort != .relevance {
+        if !term.isEmpty && store.session != nil && request.filters.libraryOnly && request.filters.sort != .relevance {
             await store.loadSearchCapabilities()
         }
         guard !Task.isCancelled, generation == token, store.accountContext == context else { return }
@@ -412,11 +454,21 @@ private enum CombinedCatalogSource {
             var hits: [CatalogHit] = []
             let offset = feed.cursor.flatMap(Int.init) ?? 0, query = String(request.query.prefix(160))
             switch source {
+            case .stations:
+                let term = CatalogHit.normalize(query)
+                let channels = try await PublicLiveCatalog.channels()
+                hits = channels.filter { !term.isEmpty && CatalogHit.normalize($0.name + " " + $0.description).contains(term) }
+                    .map(CatalogHit.channel)
+            case .directory(let config):
+                let page = try await PublicLiveDirectoryAPI.page(configuration: config, query: query, cursor: feed.cursor)
+                guard config == PublicLiveDirectoryConfiguration.current() else { return }
+                hits = page.items.map(CatalogHit.channel)
+                next = page.nextCursor
             case .library(let lane):
                 let page: ItemPage
                 if query.isEmpty && (request.filters.scope == .tvShows || request.filters.scope == .movies) {
                     page = try await store.items(start: offset, includeItemTypes: request.filters.scope == .movies ? "Movie" : "Series",
-                                                 filters: .init(sort: request.filters.sort), includeProviderIDs: true)
+                                                 filters: request.filters, includeProviderIDs: true)
                 } else {
                     page = try await UnifiedSearchModel.fetch(request, lane: lane, start: offset,
                         limit: MediaPageWindow.pageSize, store: store, context: context)
@@ -456,9 +508,20 @@ private enum CombinedCatalogSource {
                 hits = page.results.map(CatalogHit.music)
                 if !hits.isEmpty && offset + hits.count < page.total { next = String(offset + hits.count) }
             case .free(let source):
+                let term = CatalogHit.normalize(query)
+                // Publish eligible bundled matches before waiting on a publisher search.
+                if !term.isEmpty, feed.cursor == nil, feed.hits.isEmpty, source.supportsSearch,
+                   ["blender", "incompetech", "dvids", "ccmixter", "librivox", "loc", "gutenberg", "commons"].contains(source.id) {
+                    let local = try await FreeLibraryAPI.page(source: source, configuration: configuration)
+                    guard !Task.isCancelled, generation == token, store.accountContext == context else { return }
+                    feed.hits = local.items.filter { configuration.visible($0) && configuration.eligible($0) &&
+                        FreeLibraryPresentation.matches($0.kind, scope: request.filters.scope) &&
+                        CatalogHit.normalize($0.title + " " + $0.creator).contains(term)
+                    }.map { .free(source, $0) }
+                    feeds[feed.source.key] = feed
+                }
                 let page = try await FreeLibraryAPI.page(source: source, configuration: configuration,
                                                           cursor: feed.cursor, query: source.supportsSearch ? query : "")
-                let term = CatalogHit.normalize(query)
                 hits = page.items.filter { configuration.visible($0) && configuration.eligible($0) &&
                     FreeLibraryPresentation.matches($0.kind, scope: request.filters.scope) &&
                     (term.isEmpty || source.supportsSearch || CatalogHit.normalize($0.title + " " + $0.creator).contains(term))
@@ -480,21 +543,124 @@ private enum CombinedCatalogSource {
     }
 }
 
+/// tvOS defaults to a segmented picker, even for a hundred different years.
+/// A single focus target opens a scrollable list and preserves the current choice.
+struct CatalogChoice<Value: Hashable>: View {
+    let title: String
+    let symbol: String
+    @Binding var selection: Value
+    let options: [Value]
+    let name: (Value) -> String
+    @State private var choosing = false
+
+    var body: some View {
+        #if os(tvOS)
+        Button { choosing = true } label: {
+            Label(name(selection), systemImage: symbol)
+        }
+        .bluefinActionStyle()
+        .accessibilityLabel(title)
+        .accessibilityValue(name(selection))
+        .sheet(isPresented: $choosing) {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    Text(title).font(.title2.bold())
+                    Spacer()
+                    Button("Done") { choosing = false }
+                }
+                ScrollViewReader { proxy in
+                    List(options, id: \.self) { value in
+                        Button {
+                            selection = value
+                            choosing = false
+                        } label: {
+                            HStack {
+                                Text(name(value))
+                                Spacer()
+                                if selection == value { Image(systemName: "checkmark") }
+                            }
+                        }
+                        .accessibilityAddTraits(selection == value ? .isSelected : [])
+                    }
+                    .onAppear { proxy.scrollTo(selection, anchor: .center) }
+                }
+            }.padding(36)
+        }
+        #else
+        Menu {
+            Picker(title, selection: $selection) {
+                ForEach(options, id: \.self) { value in Text(name(value)).tag(value) }
+            }
+        } label: {
+            Label(name(selection), systemImage: symbol)
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(name(selection))
+        #endif
+    }
+}
+
+enum CatalogShelf: String, CaseIterable {
+    case video = "Free to watch", audio = "Free to listen", reading = "Books and more"
+
+    func contains(_ kind: String) -> Bool {
+        switch kind {
+        case "movie", "series", "episode", "video", "musicVideo", "tvChannel": return self == .video
+        case "audio", "audiobook": return self == .audio
+        default: return self == .reading
+        }
+    }
+}
+
 struct CombinedLibraryView: View {
     let title: String
     let scope: UnifiedSearchScope
     @State private var sort = LibrarySearchSort.titleAscending
+    @State private var year: Int?
+    @State private var loadedYears: [Int] = []
+    @EnvironmentObject private var store: LibraryStore
+    @StateObject private var refinements = UnifiedSearchModel()
+    private var years: [Int] {
+        Set(loadedYears + (refinements.facets.years ?? [])).sorted(by: >)
+    }
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    @ViewBuilder private var controls: some View {
+        CatalogChoice(title: "Sort by", symbol: "arrow.up.arrow.down", selection: $sort,
+            options: LibrarySearchSort.allCases.filter { $0 != .relevance && $0 != .recentlyAdded },
+            name: { $0.title }).accessibilityIdentifier("librarySort")
+        if years.count > 1 || year != nil {
+            CatalogChoice(title: "Release year", symbol: "calendar", selection: $year,
+                options: [nil] + years.map(Optional.some), name: { $0.map(String.init) ?? "All years" })
+                .accessibilityIdentifier("combinedCatalogYear")
+        }
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Picker("Sort", selection: $sort) {
-                    ForEach(LibrarySearchSort.allCases.filter { $0 != .relevance && $0 != .recentlyAdded }) {
-                        Text($0.title).tag($0)
-                    }
-                }.accessibilityIdentifier("librarySort")
-                CombinedCatalogResults(query: "", scope: scope, sort: sort, grid: true)
-            }.padding()
-        }.navigationTitle(title).background(BluefinBackground())
+            VStack(alignment: .leading, spacing: 24) {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading) { controls }
+                } else {
+                    HStack(spacing: 24) { controls }
+                }
+                CombinedCatalogResults(query: "", scope: scope, sort: sort, grid: true,
+                                       selectedYear: year, availableYears: $loadedYears)
+            }
+            #if os(tvOS)
+            .padding(.horizontal, BluefinTVLayout.contentInset).padding(.vertical, 24)
+            #else
+            .padding(.horizontal, 20).padding(.bottom, 24)
+            #endif
+        }
+        #if !os(tvOS)
+        .navigationTitle(title)
+        #endif
+        .background(BluefinBackground())
+        .task(id: store.accountContext) { await refinements.loadFacets(store: store) }
+        .onChange(of: store.accountContext) { _ in year = nil; loadedYears = [] }
     }
 }
 
@@ -505,19 +671,27 @@ struct CombinedCatalogResults: View {
     var grid = false
     var shelf = false
     var filters: UnifiedSearchFilters? = nil
+    var selectedYear: Int? = nil
+    var availableYears: Binding<[Int]>? = nil
     @EnvironmentObject private var store: LibraryStore
     private var settings = FreeLibrarySettings()
+    @AppStorage(PublicLiveCatalog.enabledPreference) private var freeTV = true
+    @AppStorage(PublicLiveDirectoryConfiguration.enabledKey) private var directory = true
+    @AppStorage(PublicLiveDirectoryConfiguration.countryKey) private var country = "unselected"
     var body: some View {
         let configuration = settings.configuration
-        let sourceFilters = filters ?? UnifiedSearchFilters(scope: scope, sort: query.isEmpty ? sort : .relevance)
-        CombinedCatalogPage(query: query, scope: scope, sort: sort, grid: grid, shelf: shelf,
-                            configuration: configuration, filters: sourceFilters)
-            .id(UnifiedSearchIdentity(query: query + "|" + configuration.taskKey,
+        let sourceFilters = filters ?? UnifiedSearchFilters(scope: scope, sort: query.isEmpty ? sort : .relevance, year: selectedYear)
+        let stationsKey = !query.isEmpty && scope.includesChannels ? "|\(freeTV)|\(directory)|\(country)" : ""
+        CombinedCatalogPage(sports: store.sports, query: query, scope: scope, sort: sort, grid: grid, shelf: shelf,
+                            configuration: configuration, filters: sourceFilters, selectedYear: selectedYear,
+                            availableYears: availableYears)
+            .id(UnifiedSearchIdentity(query: query + "|" + configuration.taskKey + stationsKey,
                 filters: sourceFilters, account: store.accountContext))
     }
 }
 
 private struct CombinedCatalogPage: View {
+    @ObservedObject var sports: SportsStore
     let query: String
     let scope: UnifiedSearchScope
     let sort: LibrarySearchSort
@@ -525,12 +699,13 @@ private struct CombinedCatalogPage: View {
     let shelf: Bool
     let configuration: FreeLibraryConfiguration
     let filters: UnifiedSearchFilters
+    let selectedYear: Int?
+    let availableYears: Binding<[Int]>?
     @StateObject private var model = CombinedCatalogModel()
     @EnvironmentObject private var store: LibraryStore
     @State private var command = 0
     @State private var retry = false
     @State private var loaded = false
-    @State private var yearFilter: Int?
 
     private var term: CatalogSearchTerm { .init(query) }
     private var request: UnifiedSearchRequest { .init(query: term.title, filters: filters) }
@@ -541,44 +716,68 @@ private struct CombinedCatalogPage: View {
         138
         #endif
     }
+    private var sportsHits: [CatalogHit] {
+        guard scope.includesChannels, !filters.hasFacets, !store.preview, store.session != nil,
+              term.title.count >= 2, let feed = sports.feed else { return [] }
+        let needle = CatalogHit.normalize(term.title)
+        guard !needle.isEmpty else { return [] }
+        return SportsSchedule.broadcasts(feed, now: Date()).filter { $0.matchesSearch(needle) }.map(CatalogHit.sport)
+    }
     var body: some View {
         let parsed = term
-        let all = CatalogWork.grouped(model.hits, query: parsed.title, sort: sort, sourceRanks: model.sourceRanks)
+        let all = CatalogWork.grouped(model.hits + sportsHits, query: parsed.title, sort: sort, sourceRanks: model.sourceRanks)
             .filter(parsed.includes)
         let years = Set(all.flatMap { $0.hits.compactMap(\.year) }).sorted(by: >)
-        let works = all.filter { work in yearFilter == nil || work.hits.contains { $0.year == yearFilter } }
-        Group {
+        let works = all.filter { work in selectedYear == nil || work.hits.contains { $0.year == selectedYear } }
+        // Attach the request once. A task on Group runs on each child, including
+        // transient spinners and newly inserted results.
+        LazyVStack(alignment: .leading, spacing: 16) {
             if let year = parsed.year {
                 Text("Release year " + String(year)).font(.caption).foregroundStyle(.secondary)
-            } else if !shelf && !filters.libraryOnly && scope.includesCatalog && years.count > 1 {
-                Picker("Release year", selection: $yearFilter) {
-                    Text("All years").tag(Int?.none)
-                    ForEach(years, id: \.self) { year in Text(String(year)).tag(Optional(year)) }
-                }.accessibilityIdentifier("combinedCatalogYear")
             }
             if shelf {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 18) {
-                        ForEach(works.prefix(16)) { work in
-                            card(work).frame(width: cardWidth)
+                ForEach(CatalogShelf.allCases, id: \.self) { category in
+                    let items = works.filter { category.contains($0.first.kind) }
+                    if !items.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(category.rawValue).font(.title2.bold())
+                                .accessibilityAddTraits(.isHeader).padding(.horizontal, 24)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 24) {
+                                    ForEach(items.prefix(12)) { work in
+                                        card(work).frame(width: cardWidth).bluefinMediaCardStyle()
+                                    }
+                                }.padding(.horizontal, 24).padding(.vertical, 16)
+                            }
                         }
                     }
                 }
+                if !works.isEmpty || model.registryFailed || !model.failed.isEmpty || model.more {
+                    NavigationLink(destination: FreeLibraryDirectoryView()) {
+                        Label("Browse free libraries", systemImage: "books.vertical")
+                    }
+                    .bluefinActionStyle().padding(.horizontal, 24)
+                    .accessibilityIdentifier("homeFreeLibraries")
+                }
             } else if grid {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: cardWidth), spacing: 20)], alignment: .leading, spacing: 24) {
-                    ForEach(works) { work in card(work) }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: cardWidth), spacing: 24, alignment: .top)], alignment: .leading, spacing: 24) {
+                    ForEach(works) { work in card(work).bluefinMediaCardStyle() }
                 }
             } else {
-                ForEach(works) { work in card(work) }
+                ForEach(works) { work in
+                    card(work).bluefinMediaCardStyle()
+                }
             }
-            if !loaded || model.busy { ProgressView(query.isEmpty ? "Loading library" : "Searching") }
-            if loaded && !model.busy && works.isEmpty {
+            if (!loaded || model.busy) && (!shelf || works.isEmpty) {
+                ProgressView(query.isEmpty ? "Loading library" : "Searching")
+            }
+            if loaded && !model.busy && works.isEmpty && !shelf {
                 Text(query.isEmpty ? "No titles available." : "No matching titles.").foregroundStyle(.secondary)
             }
             if !shelf && model.more && !model.busy {
                 Button("Load more results") { retry = false; command += 1 }
             }
-            if !model.failed.isEmpty || model.registryFailed {
+            if !shelf && (!model.failed.isEmpty || model.registryFailed) {
                 let failed = model.failed + (model.registryFailed ? ["Library sources"] : [])
                 Text("Unavailable: " + failed.joined(separator: ", ")).font(.footnote).foregroundStyle(.secondary)
                 Button("Retry unavailable sources") { retry = true; command += 1 }.disabled(model.busy)
@@ -592,9 +791,10 @@ private struct CombinedCatalogPage: View {
                 }
             }
         }
+        .onChange(of: years) { if selectedYear == nil { availableYears?.wrappedValue = $0 } }
         .task(id: command) {
             if !loaded {
-                await model.start(request, store: store, configuration: configuration)
+                await model.start(request, store: store, configuration: configuration, freeOnly: shelf)
                 if !Task.isCancelled { loaded = true }
             } else {
                 await model.advance(request, store: store, configuration: configuration, retry: retry)
@@ -608,11 +808,18 @@ private struct CombinedCatalogPage: View {
         } else {
             NavigationLink {
                 List {
-                    ForEach(work.hits) { hit in
-                        CatalogHitLink(hit: hit, query: query) {
-                            VStack(alignment: .leading) {
-                                Text(hit.source).font(.headline)
-                                Text(hit.subtitle).foregroundStyle(.secondary)
+                    if let item = work.discovery {
+                        ServerDiscoverySections(item: item)
+                    }
+                    Section("Sources") {
+                        ForEach(work.hits) { hit in
+                            if hit.id != work.discovery.map({ "discovery:" + $0.id }) {
+                                CatalogHitLink(hit: hit, query: query) {
+                                    VStack(alignment: .leading) {
+                                        Text(hit.source).font(.headline)
+                                        Text(hit.subtitle).foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                         }
                     }
@@ -623,8 +830,12 @@ private struct CombinedCatalogPage: View {
     @ViewBuilder private func label(_ work: CatalogWork) -> some View {
         if grid || shelf {
             VStack(alignment: .leading, spacing: 6) {
-                picture(work.first).aspectRatio(2 / 3, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 10))
+                let ratio: CGFloat = shelf && CatalogShelf.audio.contains(work.first.kind) ? 1 : 2 / 3
+                Color.clear.aspectRatio(ratio, contentMode: .fit)
+                    .overlay { picture(work.first) }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 Text(work.first.title).font(.headline).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(work.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         } else {
@@ -633,7 +844,7 @@ private struct CombinedCatalogPage: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(work.first.title).font(.headline)
                     Text(work.subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                    Text(work.sources + (work.requested ? " · Requested" : "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(work.sources + (work.requested ? " · Requested" : (work.discovery?.actions.isEmpty == false ? " · Request available" : ""))).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
         }
@@ -662,6 +873,10 @@ private struct CatalogHitLink<Content: View>: View {
     @EnvironmentObject private var store: LibraryStore
     @ViewBuilder var body: some View {
         switch hit {
+        case .channel(let station):
+            NavigationLink(destination: PublicLiveChannelDetail(channel: station), label: label)
+        case .sport(let option):
+            SportsWatchButton(option: option, label: label)
         case .library(let item):
             if item.Type == "Audio" {
                 Button {

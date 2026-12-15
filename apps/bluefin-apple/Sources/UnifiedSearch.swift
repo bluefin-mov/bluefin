@@ -234,7 +234,7 @@ struct UnifiedSearchFacets: Decodable {
     var truncated: Bool?
 }
 
-private extension LibraryStore {
+extension LibraryStore {
     var canSearchLibrary: Bool { preview || session != nil }
 }
 
@@ -453,52 +453,85 @@ struct UnifiedSearchResults: View {
         model.loadedQuery == query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     var body: some View {
-        List {
-            #if !os(tvOS)
-            if !active { Section { SearchWelcomeHeader() } }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                Button { showFilters = true } label: {
+                    Label(filterSummary, systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .bluefinActionStyle()
+                .accessibilityIdentifier("searchRefinements")
+                results
+            }
+            #if os(tvOS)
+            .padding(.horizontal, BluefinTVLayout.contentInset).padding(.vertical, 18)
+            #else
+            .padding(.horizontal, 20).padding(.vertical, 10)
             #endif
-            Section {
-                scopePicker
-                Picker("Sources", selection: Binding(get: { filters.source }, set: { source in
-                    if source == .allSources { filters = .init(scope: filters.scope, source: source) }
-                    else {
-                        filters.source = source
-                        if !store.supportsExplicitSearchSort { filters.sort = .relevance }
+        }
+        .bluefinScreenSurface()
+        .sheet(isPresented: $showFilters) { advancedSearch }
+        .task(id: identity) { if !combined { await model.load(query: query, store: store, filters: filters) } }
+        .onChange(of: filters.hasFacets) { hasFacets in
+            if hasFacets { filters.source = .library }
+        }
+        .onChange(of: store.supportsExplicitSearchSort) { supported in
+            if !supported && !query.isEmpty && filters.libraryOnly { filters.sort = .relevance }
+        }
+        .onDisappear { model.cancel() }
+    }
+
+    private var filterSummary: String {
+        var summary = ["Advanced search"]
+        if filters.scope != .all { summary.append(filters.scope.title) }
+        if filters.libraryOnly { summary.append("Your library") }
+        if filters.sort != .relevance { summary.append(filters.sort.title) }
+        if filters.hasFacets { summary.append("\(filters.count) filters") }
+        return summary.joined(separator: " · ")
+    }
+
+    private var advancedSearch: some View {
+        BluefinNavigation {
+            List {
+                Section {
+                    scopePicker
+                    if canSearchLibrary {
+                        Picker("Sources", selection: Binding(get: { filters.source }, set: { source in
+                            if source == .allSources { filters = .init(scope: filters.scope) }
+                            else {
+                                filters.source = source
+                                if !store.supportsExplicitSearchSort { filters.sort = .relevance }
+                            }
+                        })) {
+                            ForEach(UnifiedSearchSource.allCases) { Text($0.title).tag($0) }
+                        }.accessibilityIdentifier("searchSources")
                     }
-                })) {
-                    ForEach(UnifiedSearchSource.allCases) { Text($0.title).tag($0) }
-                }.accessibilityIdentifier("searchSources")
-                if filters.source == .library && canSearchLibrary {
-                    Picker("Sort", selection: $filters.sort) {
-                        ForEach(LibrarySearchSort.allCases.filter { query.isEmpty || store.supportsExplicitSearchSort || $0 == .relevance }) {
-                            Text($0.title).tag($0)
-                        }
-                    }.accessibilityIdentifier("searchSort")
-                    if !query.isEmpty && !store.supportsExplicitSearchSort {
-                        Text("This server supports relevance search. Other search orders are unavailable.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                } else if combined {
-                    Picker("Sort", selection: $filters.sort) {
-                        ForEach(LibrarySearchSort.allCases.filter { $0 != .recentlyAdded }) { Text($0.title).tag($0) }
-                    }.accessibilityIdentifier("searchSort")
+                    CatalogChoice(title: "Sort by", symbol: "arrow.up.arrow.down", selection: $filters.sort,
+                        options: LibrarySearchSort.allCases.filter {
+                            filters.libraryOnly ? (query.isEmpty || store.supportsExplicitSearchSort || $0 == .relevance)
+                                : $0 != .recentlyAdded
+                        }, name: { $0.title })
+                        .accessibilityIdentifier("searchSort")
                 }
                 if canSearchLibrary {
-                    Button { showFilters.toggle() } label: {
-                        Label(filters.hasFacets ? "Refine search (\(filters.count))" : "Refine search",
-                              systemImage: "line.3.horizontal.decrease.circle")
-                    }.accessibilityIdentifier("searchRefinements")
-                    if showFilters { refinementControls }
-                    if filters.hasFacets { activeFilterChips }
-                }
-                if filters.libraryOnly && canSearchLibrary {
-                    HStack {
-                        Text("Showing matching titles in your library.").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Clear") { filters = .init(scope: filters.scope, source: filters.source) }
+                    Section("Library filters") {
+                        if filters.hasFacets { activeFilterChips }
+                        refinementControls
                     }
                 }
+                Button("Clear all filters") { filters = .init() }
+                Button("Show results") { showFilters = false }
             }
+            .navigationTitle("Advanced search")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showFilters = false } } }
+            .task(id: store.accountContext) {
+                guard canSearchLibrary else { return }
+                await store.loadSearchCapabilities()
+                await model.loadFacets(store: store)
+            }
+        }
+    }
+
+    @ViewBuilder private var results: some View {
             if active {
                 if filters.libraryOnly && !canSearchLibrary {
                     Section {
@@ -530,34 +563,13 @@ struct UnifiedSearchResults: View {
             } else {
                 SearchExploreSection()
             }
-        }
-        .id(identity)
-        .task(id: identity) { if !combined { await model.load(query: query, store: store, filters: filters) } }
-        .task(id: showFilters ? store.accountContext : nil) {
-            if showFilters { await model.loadFacets(store: store) }
-        }
-        .onChange(of: filters.hasFacets) { hasFacets in
-            if hasFacets { filters.source = .library }
-        }
-        .onChange(of: store.supportsExplicitSearchSort) { supported in
-            if !supported && !query.isEmpty && filters.libraryOnly { filters.sort = .relevance }
-        }
-        .onDisappear { model.cancel() }
     }
 
     private var scopePicker: some View {
-        Group {
-            #if os(tvOS)
-            picker.pickerStyle(.segmented)
-            #else
-            picker
-            #endif
-        }.accessibilityIdentifier("searchScope")
-    }
-    private var picker: some View {
-        Picker("Media type", selection: $filters.scope) {
-            ForEach(UnifiedSearchScope.allCases.filter { $0 != .libraryOnly }) { scope in Text(scope.title).tag(scope) }
-        }
+        CatalogChoice(title: "Media type", symbol: "square.stack", selection: $filters.scope,
+                      options: UnifiedSearchScope.allCases.filter { $0 != .libraryOnly && (canSearchLibrary || $0 != .people) },
+                      name: { $0.title })
+            .accessibilityIdentifier("searchScope")
     }
     private func selection(_ keyPath: WritableKeyPath<UnifiedSearchFilters, String?>) -> Binding<String> {
         Binding(get: { filters[keyPath: keyPath] ?? "" },
@@ -591,28 +603,27 @@ struct UnifiedSearchResults: View {
         Toggle("Favorites only", isOn: $filters.favoritesOnly)
         if model.facetsLoading { ProgressView("Loading refinements") }
         if let genres = model.facets.genres, !genres.isEmpty {
-            Picker("Genre", selection: selection(\.genre)) {
-                Text("All genres").tag("")
-                ForEach(genres, id: \.self) { Text($0).tag($0) }
-            }
+            CatalogChoice(title: "Genre", symbol: "film", selection: selection(\.genre),
+                          options: [""] + genres, name: { $0.isEmpty ? "All genres" : $0 })
         }
-        if filters.source == .library, let years = model.facets.years, !years.isEmpty {
-            Picker("Release year", selection: Binding(get: { filters.year ?? 0 }, set: { filters.year = $0 == 0 ? nil : $0 })) {
-                Text("All years").tag(0)
-                ForEach(years, id: \.self) { Text(String($0)).tag($0) }
-            }
+        if let years = model.facets.years, !years.isEmpty {
+            CatalogChoice(title: "Release year", symbol: "calendar", selection: $filters.year,
+                          options: [nil] + years.map(Optional.some), name: { $0.map(String.init) ?? "All years" })
+                .accessibilityIdentifier("searchReleaseYear")
         }
-        Picker("Studio", selection: selection(\.studioID)) {
-            Text("All studios").tag("")
-            ForEach(model.facets.studios) { Text($0.name).tag($0.id) }
+        if !model.facets.studios.isEmpty {
+            CatalogChoice(title: "Studio", symbol: "building.2", selection: selection(\.studioID),
+                          options: [""] + model.facets.studios.map(\.id),
+                          name: { id in model.facets.studios.first { $0.id == id }?.name ?? "All studios" })
         }
-        Picker("Tag", selection: selection(\.tag)) {
-            Text("All tags").tag("")
-            ForEach(model.facets.tags, id: \.self) { Text($0).tag($0) }
+        if !model.facets.tags.isEmpty {
+            CatalogChoice(title: "Tag", symbol: "tag", selection: selection(\.tag),
+                          options: [""] + model.facets.tags, name: { $0.isEmpty ? "All tags" : $0 })
         }
-        Picker("Collection", selection: selection(\.collectionID)) {
-            Text("All collections").tag("")
-            ForEach(model.facets.collections) { Text($0.name).tag($0.id) }
+        if !model.facets.collections.isEmpty {
+            CatalogChoice(title: "Collection", symbol: "rectangle.stack", selection: selection(\.collectionID),
+                          options: [""] + model.facets.collections.map(\.id),
+                          name: { id in model.facets.collections.first { $0.id == id }?.name ?? "All collections" })
         }
         if model.facets.truncated == true {
             Text("Some refinements are available by opening their collection.")
@@ -656,21 +667,6 @@ struct UnifiedSearchResults: View {
 
 /// Search has its own landing surface; exploring returns to the existing
 /// category owner so playback, retained tabs and navigation history stay intact.
-private struct SearchWelcomeHeader: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Welcome").font(.largeTitle.bold())
-            Text("Find something to watch, listen to or read.")
-                .font(.title3).foregroundStyle(BluefinStyle.secondaryText)
-            Text("Search across catalogs or explore a section.")
-                .foregroundStyle(BluefinStyle.secondaryText)
-        }
-        .padding(.vertical, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("searchWelcome")
-    }
-}
-
 private struct SearchExploreSection: View {
     @Environment(\.bluefinExplore) private var explore
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -721,61 +717,6 @@ private struct SearchExploreSection: View {
     }
 }
 
-struct PublicCatalogExploreView: View {
-    @EnvironmentObject private var store: LibraryStore
-    let title: String
-    let showsNavigationTitle: Bool
-    @State private var query = ""
-    @State private var scope: UnifiedSearchScope
-    @State private var sort = LibrarySearchSort.relevance
-
-    init(title: String = "Search", initialScope: UnifiedSearchScope = .all, showsNavigationTitle: Bool = true) {
-        self.title = title
-        self.showsNavigationTitle = showsNavigationTitle
-        _scope = State(initialValue: [.movies, .tvShows, .music].contains(initialScope) ? initialScope : .all)
-    }
-
-    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var body: some View {
-        List {
-            Group {
-                #if !os(tvOS)
-                if term.isEmpty { Section { SearchWelcomeHeader() } }
-                #endif
-                Section {
-                    TextField("Movies, shows, music, books or audiobooks", text: $query)
-                        .submitLabel(.search)
-                        .accessibilityLabel("Search public catalogs")
-                        .accessibilityIdentifier("publicCatalogQuery")
-                    LocalAssistanceSpeechInput(text: $query, context: store.accountContext)
-                    Picker("Catalog", selection: $scope) {
-                        Text("All media").tag(UnifiedSearchScope.all)
-                        Text("Movies").tag(UnifiedSearchScope.movies)
-                        Text("TV Shows").tag(UnifiedSearchScope.tvShows)
-                        Text("Music").tag(UnifiedSearchScope.music)
-                    }.accessibilityIdentifier("publicCatalogScope")
-                    if term.count == 1 {
-                        Text("Enter at least two characters to search.").foregroundStyle(.secondary)
-                    }
-                }
-                if term.isEmpty { SearchExploreSection() }
-                if term.count >= 2 {
-                    Picker("Sort", selection: $sort) {
-                        ForEach(LibrarySearchSort.allCases.filter { $0 != .recentlyAdded }) { Text($0.title).tag($0) }
-                    }
-                    CombinedCatalogResults(query: term, scope: scope, sort: sort)
-                }
-            }
-            .listRowBackground(BluefinStyle.background)
-        }
-        .listStyle(.plain)
-        .accessibilityIdentifier("publicCatalogExplore")
-        .bluefinNavigationTitle(title, visible: showsNavigationTitle)
-        .bluefinScreenSurface()
-    }
-}
-
 struct FreeMediaBrowseView: View {
     let title: String
     let scope: UnifiedSearchScope
@@ -807,12 +748,12 @@ struct FreeMediaBrowseView: View {
                     if isHome { BluefinTVBrandHeading() }
                     #endif
                     if isHome { HomePersonalSources() }
-                    FreeLibraryShelves(scope: scope, featured: true, viewport: viewport.size)
+                    FreeLibraryShelves(scope: scope)
                     let other = samples
                     let videos = other.filter { $0.item.Type != "Audio" }
                     let songs = other.filter { $0.item.Type == "Audio" }
-                    if !videos.isEmpty { shelf("Free to watch", samples: videos, availableWidth: viewport.size.width) }
-                    if !songs.isEmpty { shelf("Free to listen", samples: songs, availableWidth: viewport.size.width) }
+                    if !videos.isEmpty { shelf("Included films and shows", samples: videos, availableWidth: viewport.size.width) }
+                    if !songs.isEmpty { shelf("Included music", samples: songs, availableWidth: viewport.size.width) }
                     if samples.isEmpty && !isHome {
                         Label(scope == .movies ? "No free movies available" : "No free shows available",
                               systemImage: scope == .movies ? "film" : "tv")
@@ -979,20 +920,13 @@ private struct SampleCardLink<CardLabel: View>: View {
 
     var body: some View {
         if sample.item.playsVideoOnSelection {
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    Task { await store.play(sample.item, publicSample: true) }
-                } label: { label() }
-                .bluefinMediaCardStyle()
-                .disabled(store.startingPlayback)
-                .accessibilityHint(store.publicResumeTicks(sample.item) > 0 ? "Resumes video" : "Plays video")
-                NavigationLink {
-                    PreloadedSampleDetail(sample: sample, remove: remove)
-                } label: {
-                    Label("Details", systemImage: "info.circle").font(.caption)
-                }
-                .bluefinActionStyle()
-            }
+            Button {
+                Task { await store.play(sample.item, publicSample: true) }
+            } label: { label() }
+            .bluefinMediaCardStyle()
+            .disabled(store.startingPlayback)
+            .accessibilityHint(store.publicResumeTicks(sample.item) > 0 ? "Resumes video" : "Plays video")
+            .modifier(CardDetails { PreloadedSampleDetail(sample: sample, remove: remove) })
         } else {
             NavigationLink {
                 PreloadedSampleDetail(sample: sample, remove: remove)
@@ -1063,7 +997,7 @@ struct PublicTitleSearchView: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         BluefinNavigation {
-            PublicCatalogExploreView(title: "Search")
+            SearchView()
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 }

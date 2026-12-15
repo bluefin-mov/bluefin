@@ -39,6 +39,24 @@ trait Work: std::future::Future<Output = Result<Outcome, String>> + 'static {}
 #[cfg(target_arch = "wasm32")]
 impl<T: std::future::Future<Output = Result<Outcome, String>> + 'static> Work for T {}
 
+fn discovery_query(query: &str, filters: &SearchFilters) -> Option<Vec<(&'static str, String)>> {
+    let term = query.trim();
+    if filters.active() || !(2..=160).contains(&term.chars().count()) {
+        return None;
+    }
+    let mut params = vec![("query", term.to_owned()), ("page", "1".to_owned())];
+    use bluefin_contract::search::SearchScope as WireScope;
+    let scope = match filters.scope {
+        SearchScope::All => return Some(params),
+        SearchScope::Movies => WireScope::Movies,
+        SearchScope::TvShows => WireScope::TvShows,
+        SearchScope::Music => WireScope::Music,
+        SearchScope::LiveTv => return None,
+    };
+    params.push(("scope", scope.wire().to_owned()));
+    Some(params)
+}
+
 enum Outcome {
     Login(Session),
     MeshStep(crate::mesh::PairingStep),
@@ -48,7 +66,11 @@ enum Outcome {
     Data(&'static str, Value),
     Home(Home),
     Rows(Page, bool),
-    Search(SearchResults, Option<Facets>),
+    Search(
+        SearchResults,
+        Option<Facets>,
+        Option<Vec<(&'static str, String)>>,
+    ),
     SearchMore(usize, Page),
 }
 type Completion = (u64, Result<Outcome, String>);
@@ -57,7 +79,7 @@ struct PreviousShelf {
     detail: Option<Item>,
     page: Page,
     request: Option<Request>,
-    relationships:Option<crate::relationships::Detail>,
+    relationships: Option<crate::relationships::Detail>,
 }
 trait PlaybackView {
     fn snapshot(&self) -> crate::service::Status;
@@ -144,6 +166,7 @@ pub struct Bluefin {
     rx: Receiver<Completion>,
     pending: Option<AbortHandle>,
     auth_drains: Arc<AtomicUsize>,
+    request_receipt: Option<String>,
     discovery: Option<bluefin_contract::discovery::DiscoveryPage>,
     form: Option<bluefin_contract::discovery::ActionForm>,
     selection: Vec<String>,
@@ -196,7 +219,7 @@ impl Default for Bluefin {
             home: Home::default(),
             page: Page::default(),
             catalog_request: None,
-            relationships:None,
+            relationships: None,
             artwork: artwork::Cache::default(),
             brand_texture: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -223,6 +246,7 @@ impl Default for Bluefin {
             rx,
             pending: None,
             auth_drains: Arc::new(AtomicUsize::new(0)),
+            request_receipt: None,
             discovery: None,
             form: None,
             selection: vec![],
@@ -377,7 +401,11 @@ impl Bluefin {
         self.model.section = section;
         self.query.clear();
         self.previous_shelves.clear();
+        self.request_receipt = None;
         self.discovery = None;
+        self.form = None;
+        self.selection.clear();
+        self.confirmed = false;
         if section == Section::Search {
             self.filters = SearchFilters::default();
             self.search_results = SearchResults::default();
@@ -439,8 +467,8 @@ impl Bluefin {
             .then_some(self.home.history_generation)
             .flatten();
         let query = self.query.clone();
-        self.model.detail=Some(item.clone());
-        self.relationships=None;
+        self.model.detail = Some(item.clone());
+        self.relationships = None;
         self.launch(ctx, async move {
             let path = format!("Users/{}/Items/{}", session.user, item.id);
             let fetch = protocol::request(&session.base, &session.token, "GET", &path, &[], None);
@@ -451,14 +479,17 @@ impl Bluefin {
             };
             let (value, ()) = futures_util::join!(fetch, signal);
             let mut value = value?;
-            let selected: Item = serde_json::from_value(value.clone()).map_err(|_| "Invalid detail.")?;
-            if selected.id != item.id { return Err("The library returned a different item.".into()) }
+            let selected: Item =
+                serde_json::from_value(value.clone()).map_err(|_| "Invalid detail.")?;
+            if selected.id != item.id {
+                return Err("The library returned a different item.".into());
+            }
             if start_playback {
                 return Ok(Outcome::Data("playSelection", value));
             }
-            value["BluefinRelationships"] = serde_json::to_value(
-                crate::relationships::detail(&session, &selected).await
-            ).map_err(|_| "Invalid relationships.")?;
+            value["BluefinRelationships"] =
+                serde_json::to_value(crate::relationships::detail(&session, &selected).await)
+                    .map_err(|_| "Invalid relationships.")?;
             Ok(Outcome::Data("detail", value))
         });
     }
@@ -561,12 +592,15 @@ impl Bluefin {
         if response.clicked() {
             self.open_item(&ui.ctx().clone(), item.clone(), item.playable());
         }
-        if item.playable()
-            && ui
-                .add_sized([width, 32.0], egui::Button::new("Details"))
-                .clicked()
-        {
-            self.open_item(&ui.ctx().clone(), item.clone(), false);
+        if item.playable() {
+            response
+                .on_hover_text("Play · Right-click for details")
+                .context_menu(|ui| {
+                    if ui.button("Details").clicked() {
+                        self.open_item(&ui.ctx().clone(), item.clone(), false);
+                        ui.close();
+                    }
+                });
         }
     }
     fn media_grid(&mut self, ui: &mut egui::Ui, rows: &[Item]) {
@@ -728,6 +762,97 @@ impl Bluefin {
             self.run_search(&ui.ctx().clone(), false);
         }
     }
+    fn discovery_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(page) = self.discovery.clone() else {
+            return;
+        };
+        if page.results.is_empty() {
+            return;
+        }
+        ui.heading("Connected catalog");
+        if let Some(message) = &self.request_receipt {
+            ui.label(message);
+        }
+        let can_request = self
+            .model
+            .capabilities
+            .as_ref()
+            .and_then(|caps| caps.discovery.as_ref())
+            .is_some_and(|caps| caps.requests);
+        if let Some(form) = self.form.clone() {
+            ui.heading(&form.title);
+            ui.label(&form.notice);
+            for choice in &form.choices {
+                let mut checked = self.selection.contains(&choice.id);
+                if ui.checkbox(&mut checked, &choice.label).changed() {
+                    if checked {
+                        self.selection.push(choice.id.clone());
+                    } else {
+                        self.selection.retain(|s| s != &choice.id);
+                    }
+                }
+            }
+            ui.checkbox(&mut self.confirmed, "I am authorized to request this media");
+            let ready = self.pending.is_none()
+                && self.confirmed
+                && (!form.requires_selection || !self.selection.is_empty());
+            if ui
+                .add_enabled(ready, egui::Button::new("Submit request"))
+                .clicked()
+            {
+                let body = bluefin_contract::discovery::SubmitAction {
+                    action_id: form.id,
+                    selections: self.selection.clone(),
+                    authorized_use_confirmed: self.confirmed,
+                };
+                self.call(
+                    ctx,
+                    "receipt",
+                    "POST",
+                    "Bluefin/Discovery/Requests".into(),
+                    vec![],
+                    Some(serde_json::to_value(body).unwrap()),
+                );
+            }
+            if ui
+                .add_enabled(self.pending.is_none(), egui::Button::new("Cancel"))
+                .clicked()
+            {
+                self.form = None;
+            }
+            return;
+        }
+        for item in page.results {
+            ui.push_id(item.id, |ui| {
+                let title = match item.year {
+                    Some(year) => format!("{} ({year})", item.title),
+                    None => item.title,
+                };
+                ui.collapsing(title, |ui| {
+                    ui.label(item.overview);
+                    ui.label(item.availability);
+                    if !can_request {
+                        return;
+                    }
+                    for action in item.actions {
+                        if ui
+                            .add_enabled(self.pending.is_none(), egui::Button::new(action.label))
+                            .clicked()
+                        {
+                            self.call(
+                                ctx,
+                                "form",
+                                "GET",
+                                format!("Bluefin/Discovery/Actions/{}", action.id),
+                                vec![],
+                                None,
+                            );
+                        }
+                    }
+                });
+            });
+        }
+    }
     fn search_field(&mut self, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| {
             let field = ui.add(
@@ -750,12 +875,24 @@ impl Bluefin {
         self.model.detail = None;
         self.previous_shelves.clear();
         self.model.rows.clear();
+        self.request_receipt = None;
+        self.discovery = None;
+        self.form = None;
+        self.selection.clear();
+        self.confirmed = false;
         self.search_results = SearchResults::default();
         let Some(session) = self.model.session.clone() else {
             return;
         };
         let filters = self.filters.clone();
         let query = self.query.clone();
+        let discovery = self
+            .model
+            .capabilities
+            .as_ref()
+            .and_then(|caps| caps.discovery.as_ref())
+            .filter(|caps| caps.search)
+            .and_then(|_| discovery_query(&query, &filters));
         let needs_facets = self.facets.is_none();
         let generation = self.home.history_generation.filter(|_| record);
         self.launch(ctx, async move {
@@ -773,7 +910,7 @@ impl Bluefin {
             };
             let (results, facets, ()) =
                 futures_util::join!(catalog::search(&session, &query, &filters), choices, signal);
-            Ok(Outcome::Search(results?, facets?))
+            Ok(Outcome::Search(results?, facets?, discovery))
         });
     }
     fn load_more(&mut self, ctx: &egui::Context, lane: Option<usize>) {
@@ -842,6 +979,7 @@ impl Bluefin {
             self.mesh_invite = None;
         }
         self.query.clear();
+        self.request_receipt = None;
         self.discovery = None;
         self.form = None;
         self.selection.clear();
@@ -1010,8 +1148,11 @@ impl Bluefin {
             return Err("The device request has no automatic return.".into());
         }
         if self.mesh_access.as_ref().and_then(|v| v["code"].as_str()) != Some(code) {
-            let png = mesh_connect::qr_png_for_text(code, &mesh_connect::QrTheme::bluefin_light())
-                .map_err(|_| "The device request could not be drawn.")?;
+            let png = mesh_connect::qr_png_for_text(
+                code,
+                &mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Light),
+            )
+            .map_err(|_| "The device request could not be drawn.")?;
             let image = image::load_from_memory(&png)
                 .map_err(|_| "The device QR image is invalid.")?
                 .to_rgba8();
@@ -1167,7 +1308,7 @@ impl Bluefin {
             self.model.detail = previous.detail;
             self.page = previous.page;
             self.catalog_request = previous.request;
-            self.relationships=previous.relationships;
+            self.relationships = previous.relationships;
         }
     }
 
@@ -1183,7 +1324,7 @@ impl Bluefin {
                 detail: self.model.detail.take(),
                 page: std::mem::take(&mut self.page),
                 request: self.catalog_request.take(),
-                relationships:self.relationships.take(),
+                relationships: self.relationships.take(),
             });
         } else {
             self.previous_shelves.clear();
@@ -1285,7 +1426,7 @@ impl Bluefin {
                 return;
             }
             Request {
-                canonical_season:None,
+                canonical_season: None,
                 path: "LiveTv/Programs".into(),
                 query: vec![
                     ("UserId", session.user.to_string()),
@@ -1294,7 +1435,7 @@ impl Bluefin {
             }
         } else if self.model.section == Section::Collections {
             Request {
-                canonical_season:None,
+                canonical_season: None,
                 path: format!("Users/{}/Views", session.user),
                 query: vec![],
             }
@@ -1332,7 +1473,8 @@ impl Bluefin {
             }
             "rows" => self.model.rows = protocol::items(value)?,
             "detail" => {
-                self.relationships=serde_json::from_value(value["BluefinRelationships"].clone()).ok();
+                self.relationships =
+                    serde_json::from_value(value["BluefinRelationships"].clone()).ok();
                 self.model.detail =
                     Some(serde_json::from_value(value).map_err(|_| "Invalid detail")?)
             }
@@ -1358,6 +1500,7 @@ impl Bluefin {
                 if form.choices.len() > 256 {
                     return Err("Too many choices".into());
                 }
+                self.request_receipt = None;
                 self.form = Some(form);
                 self.selection.clear();
                 self.confirmed = false;
@@ -1365,7 +1508,7 @@ impl Bluefin {
             "receipt" => {
                 let receipt: bluefin_contract::discovery::ActionReceipt =
                     serde_json::from_value(value).map_err(|_| "Invalid receipt")?;
-                self.error = format!("{}: {}", receipt.status, receipt.message);
+                self.request_receipt = Some(receipt.message);
                 self.form = None;
             }
             _ => {}
@@ -1724,7 +1867,7 @@ impl Bluefin {
                     }
                     self.model.rows = self.page.items.clone();
                 }
-                Ok(Outcome::Search(results, facets)) => {
+                Ok(Outcome::Search(results, facets, discovery)) => {
                     self.model.rows = results
                         .shelves
                         .iter()
@@ -1733,6 +1876,18 @@ impl Bluefin {
                     self.search_results = results;
                     if let Some(facets) = facets {
                         self.facets = Some(facets);
+                    }
+                    // Publish the user's library first. An unavailable discovery
+                    // provider must not discard playable local matches.
+                    if let Some(params) = discovery {
+                        self.call(
+                            ctx,
+                            "discovery",
+                            "GET",
+                            "Bluefin/Discovery/Search".into(),
+                            params,
+                            None,
+                        );
                     }
                 }
                 Ok(Outcome::SearchMore(index, page)) => {
@@ -2451,13 +2606,13 @@ impl eframe::App for Bluefin {
             #[cfg(not(target_arch="wasm32"))]
             if !self.model.fixture {
                 if self.model.section==Section::Sports {self.public_sports.show(ui,&mut self.public_preferences);}
-                if matches!(self.model.section,Section::Guide|Section::Account) {self.public_sources_ui(ui);}
+                if self.model.section == Section::Guide {self.public_sources_ui(ui);}
                 if self.model.section == Section::Search && self.model.session.is_none() {
                     ui.heading("Search");
                     if self.search_field(ui) { self.run_search(ctx, true); }
                     self.free_libraries_ui(ui);
                 }
-                if !personal_home_first && matches!(self.model.section,Section::Home|Section::Movies|Section::Shows|Section::Music|Section::Collections|Section::Account) {self.free_libraries_ui(ui);}
+                if !personal_home_first && matches!(self.model.section,Section::Home|Section::Movies|Section::Shows|Section::Music|Section::Collections) {self.free_libraries_ui(ui);}
                 if self.model.session.is_none() && self.model.section!=Section::Account {
                     if matches!(self.model.section,Section::Queue|Section::Discovery) {ui.label("Connect your own library in Account to browse this collection.");}
                     if !self.error.is_empty(){ui.label(&self.error);}
@@ -2524,14 +2679,16 @@ impl eframe::App for Bluefin {
                 if !wide { self.navigation(ui, true); ui.add_space(12.0); }
                 ui.add_space(12.0);
                 ui.heading(Self::section_title(self.model.section));
-                ui.label(match self.model.section { Section::Home=>"Picked from your account, progress and preferences",Section::Sports=>"Your sports and local broadcasts",Section::Movies=>"Films in your library",Section::Shows=>"Series and episodes",Section::Music=>"Albums, artists and tracks",Section::Guide=>"Your live channels and program guide",Section::Search=>"Search all media in your account",Section::Collections=>"Your libraries and custom groups",Section::Account=>"Your account and connected library",Section::Queue=>"Your music, up next",Section::Discovery=>"Search your server’s discovery catalog" });
+                ui.label(match self.model.section { Section::Home=>"Picked from your account, progress and preferences",Section::Sports=>"Your sports and local broadcasts",Section::Movies=>"Films in your library",Section::Shows=>"Series and episodes",Section::Music=>"Albums, artists and tracks",Section::Guide=>"Your live channels and program guide",Section::Search=>"Search your library and enabled catalogs",Section::Collections=>"Your libraries and custom groups",Section::Account=>"Your account and connected library",Section::Queue=>"Your music, up next",Section::Discovery=>"Search your server’s discovery catalog" });
                 ui.add_space(12.0);
                 if matches!(self.model.section,Section::Search|Section::Discovery) {
                     if self.search_field(ui) {
                         if self.model.section == Section::Search { self.run_search(ctx, true); }
                         else { self.browse(ctx, None); }
                     }
-                    if self.model.section==Section::Search { self.search_controls(ui); }
+                    if self.model.section == Section::Search {
+                        ui.collapsing("Advanced search", |ui| self.search_controls(ui));
+                    }
                 }
                 #[cfg(not(target_arch="wasm32"))]
                 if self.model.section==Section::Account {
@@ -2562,10 +2719,7 @@ if ui.button("Play").clicked(){self.play_selected(Item{id:*id,name:"Queued track
                         if ui.add_enabled(self.pending.is_none()&&self.model.capabilities.as_ref().is_some_and(|c|c.music_queue_sync),egui::Button::new("Save queue to account")).clicked(){let update=UpdateMusicQueue{protocol_version:PROTOCOL_VERSION,expected_revision:self.model.queue.revision,queue:self.model.queue.queue.clone()};self.call(ctx,"queue","PUT","Bluefin/Music/Queue".into(),vec![],Some(serde_json::to_value(update).unwrap()));}
                         if ui.button("Reload queue, discard local edits").clicked(){self.model.queue_dirty=false;self.browse(ctx,None);}
                     }else if self.model.section==Section::Discovery{
-                        if let Some(page)=self.discovery.clone(){for item in page.results{ui.heading(item.title);ui.label(item.overview);ui.label(item.availability);for action in item.actions{if ui.button(action.label).clicked(){self.call(ctx,"form","GET",format!("Bluefin/Discovery/Actions/{}",action.id),vec![],None);}}ui.separator();}}
-                        if let Some(form)=self.form.clone(){ui.heading(&form.title);ui.label(&form.notice);for choice in &form.choices{let mut checked=self.selection.contains(&choice.id);
-if ui.checkbox(&mut checked,&choice.label).changed(){if checked{self.selection.push(choice.id.clone());}else{self.selection.retain(|s|s!=&choice.id);}}}ui.checkbox(&mut self.confirmed,"I confirm I am authorized to use this media");
-if ui.add_enabled(self.pending.is_none()&&self.confirmed&&(!form.requires_selection||!self.selection.is_empty()),egui::Button::new("Submit server action")).clicked(){let body=bluefin_contract::discovery::SubmitAction{action_id:form.id,selections:self.selection.clone(),authorized_use_confirmed:self.confirmed};self.call(ctx,"receipt","POST","Bluefin/Discovery/Requests".into(),vec![],Some(serde_json::to_value(body).unwrap()));}}
+                        self.discovery_results(ui, ctx);
                     }else{
                         if !self.previous_shelves.is_empty() && self.model.detail.is_none()
                             && ui.button("Back").clicked() { self.back_to_shelf(); }
@@ -2586,21 +2740,29 @@ if ui.add_enabled(self.pending.is_none()&&self.confirmed&&(!form.requires_select
                                 if let Some(reference)=related.franchise{ui.heading(reference.title);
                                     for film in related.films{ui.horizontal_wrapped(|ui|{ui.label(&film.record.title);
                                         if film.owned.is_empty(){ui.label("Catalog only — not available in this library.");}
-                                        else{for movie in film.owned{if ui.button("Open in your library").clicked(){self.open_detail(ctx,movie);}}}
+                                        else{for movie in film.owned{if ui.button("Open in your library").clicked(){self.open_item(ctx, movie, false);}}}
                                     });}
                                 }
-                                if !related.problem.is_empty(){ui.label(related.problem);if ui.button("Retry related titles").clicked(){self.open_detail(ctx,item.clone());}}
+                                if !related.problem.is_empty(){ui.label(related.problem);if ui.button("Retry related titles").clicked(){self.open_item(ctx, item.clone(), false);}}
                             }
                         }
                         if self.model.section==Section::Home && self.previous_shelves.is_empty() && self.model.detail.is_none() && !self.home.shelves.is_empty() {
                             if let Some(item)=self.home.featured.clone() {self.featured(ui,&item);ui.add_space(20.0);}
                             for shelf in self.home.shelves.clone() {ui.heading(&shelf.title);ui.add_space(8.0);self.media_grid(ui,&shelf.items);ui.add_space(20.0);}
                         } else if self.model.section==Section::Search && self.previous_shelves.is_empty() && self.model.detail.is_none() {
-                            for (index,shelf) in self.search_results.shelves.clone().into_iter().enumerate() {ui.heading(shelf.lane.title());self.media_grid(ui,&shelf.page.items);if !shelf.warning.is_empty(){ui.label(&shelf.warning);}if shelf.page.more() && ui.add_enabled(self.pending.is_none(),egui::Button::new("Load more")).clicked(){self.load_more(ctx,Some(index));}ui.add_space(16.0);}
+                            for (index,shelf) in self.search_results.shelves.clone().into_iter().enumerate() {
+                                if shelf.page.items.is_empty() && shelf.warning.is_empty() { continue; }
+                                ui.heading(shelf.lane.title());self.media_grid(ui,&shelf.page.items);if !shelf.warning.is_empty(){ui.label(&shelf.warning);}if shelf.page.more() && ui.add_enabled(self.pending.is_none(),egui::Button::new("Load more")).clicked(){self.load_more(ctx,Some(index));}ui.add_space(16.0);}
+                            self.discovery_results(ui, ctx);
                         } else {let rows=self.model.rows.clone();self.media_grid(ui,&rows);if self.page.more() && ui.add_enabled(self.pending.is_none(),egui::Button::new("Load more")).clicked(){self.load_more(ctx,None);} }
-                        if self.model.rows.is_empty()&&self.pending.is_none(){ui.label(if self.model.section==Section::Search && self.query.is_empty(){"Enter a title, artist or keyword, or choose a refinement."}else{"No media to show for this account and view."});}
+                        if self.model.rows.is_empty() && self.pending.is_none() && self.discovery.as_ref().is_none_or(|p| p.results.is_empty()) {ui.label(if self.model.section==Section::Search && self.query.is_empty(){"Enter a title, artist or keyword, or choose a refinement."}else{"No media to show for this account and view."});}
                     }
                 });
+            }
+            #[cfg(not(target_arch="wasm32"))]
+            if !self.model.fixture && self.model.section == Section::Account {
+                self.public_sources_ui(ui);
+                self.free_libraries_ui(ui);
             }
             #[cfg(not(target_arch="wasm32"))]
             if !self.model.fixture && (personal_home_first || (self.model.section == Section::Search
@@ -2698,6 +2860,36 @@ mod layout_tests {
         result
     }
     #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn discovery_skips_private_refinements_and_preserves_media_scope() {
+        let mut filters = SearchFilters::default();
+        assert!(discovery_query(" ", &filters).is_none());
+        assert_eq!(
+            discovery_query("Stella", &filters).unwrap(),
+            vec![("query", "Stella".to_owned()), ("page", "1".to_owned())]
+        );
+        for (scope, expected) in [
+            (SearchScope::Movies, "movies"),
+            (SearchScope::Music, "music"),
+        ] {
+            filters.scope = scope;
+            assert!(
+                discovery_query("Stella", &filters)
+                    .unwrap()
+                    .contains(&("scope", expected.into()))
+            );
+        }
+        filters.scope = SearchScope::TvShows;
+        let params = discovery_query(" Stella ", &filters).unwrap();
+        assert!(params.contains(&("scope", "tvShows".into())));
+        assert!(params.contains(&("query", "Stella".into())));
+        filters.tag = "private".into();
+        assert!(discovery_query("Stella", &filters).is_none());
+        filters.tag.clear();
+        filters.scope = SearchScope::LiveTv;
+        assert!(discovery_query("Stella", &filters).is_none());
+    }
+
     #[test]
     fn guest_shows_lists_an_enabled_episode_source() {
         let ctx = egui::Context::default();
@@ -3057,7 +3249,7 @@ mod layout_tests {
                 // and recovery controls remain reachable by native scrolling.
                 if account {
                     // The portrait tab bar can cover y=600. Aim native wheel
-                    // events at the actual main-page clip that painted Free TV.
+                    // events at the actual main-page clip that painted Connect.
                     let main_scroll_point = output
                         .shapes
                         .iter()
@@ -3066,12 +3258,13 @@ mod layout_tests {
                             texts(&shape.shape, &mut painted);
                             painted
                                 .iter()
-                                .any(|(text, _)| text == "Free TV")
+                                .any(|(text, _)| text == "Connect your Bluefin library")
                                 .then_some(shape.clip_rect.center())
                         })
-                        .expect("Account must render its main-page source controls");
+                        .expect("Account must render its connection controls");
                     for _ in 0..12 {
                         if [
+                            "Free TV",
                             "Connect your Bluefin library",
                             "Paste a connection code or launch link",
                             "Resume saved connection",
@@ -3122,6 +3315,7 @@ mod layout_tests {
                     ]
                 } else if account {
                     vec![
+                        "Free TV",
                         "Connect your Bluefin library",
                         "Paste a connection code or launch link",
                         "Resume saved connection",
@@ -3167,7 +3361,7 @@ mod layout_tests {
         }
     }
     #[test]
-    fn media_tile_click_selects_real_item_and_exposes_play_action() {
+    fn media_tile_plays_immediately_and_offers_details_on_secondary_click() {
         let ctx = egui::Context::default();
         let mut app = Bluefin::default();
         app.model.fixture = true;
@@ -3193,6 +3387,37 @@ mod layout_tests {
             vec![egui::Event::PointerMoved(pos), pointer(true)],
         );
         let _ = frame(&mut app, &ctx, 1280.0, vec![pointer(false)]);
+        assert!(app.model.detail.is_none());
+        // This fixture has no playback session. A primary click must attempt play.
+        assert_eq!(app.error, "Connect a library before playing this title");
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut app, &ctx, 1280.0, vec![secondary(true)]);
+        let _ = frame(&mut app, &ctx, 1280.0, vec![secondary(false)]);
+        let output = frame(&mut app, &ctx, 1280.0, vec![]);
+        let pos = labels(&output)
+            .into_iter()
+            .find(|(text, _)| text == "Details")
+            .unwrap()
+            .1
+            .center();
+        let select = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(
+            &mut app,
+            &ctx,
+            1280.0,
+            vec![egui::Event::PointerMoved(pos), select(true)],
+        );
+        let _ = frame(&mut app, &ctx, 1280.0, vec![select(false)]);
         assert_eq!(app.model.detail.as_ref().unwrap().id, app.model.rows[0].id);
         let output = frame(&mut app, &ctx, 1280.0, vec![]);
         assert!(labels(&output).iter().any(|(text, _)| text == "Play"));

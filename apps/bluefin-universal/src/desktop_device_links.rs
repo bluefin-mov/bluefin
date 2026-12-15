@@ -1179,13 +1179,17 @@ mod tests {
         let fixture = Fixture(
             std::env::temp_dir().join(format!("bluefin-desktop-pair-{}", uuid::Uuid::new_v4())),
         );
-        let bind = ([127, 0, 0, 1], 0).into();
         let a = fixture.0.join("first");
         let b = fixture.0.join("second");
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut sender = Owner::open(Some(a.clone())).unwrap();
             sender
-                .issue(bind, mesh_connect::DEFAULT_CONNECT_WINDOW_SECONDS)
+                .execute(
+                    Command::Issue {
+                        lifetime_seconds: mesh_connect::DEFAULT_CONNECT_WINDOW_SECONDS,
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                )
                 .await
                 .unwrap();
             let invitation = sender.host.as_ref().unwrap().invitation().clone();

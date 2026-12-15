@@ -31,7 +31,7 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
     var downloads by mutableStateOf<List<String>>(emptyList()); private set
     var homeShelves by mutableStateOf<List<HomeShelf>>(emptyList()); private set
     var homeLibraryUnavailable by mutableStateOf(false); private set
-    var sportsListings by mutableStateOf<List<Pair<String, LibraryItem?>>>(emptyList()); private set
+    internal var sportsListings by mutableStateOf<List<LibraryBroadcast>>(emptyList()); private set
     var searchFilters by mutableStateOf(MediaSearchFilters()); private set
     var searchFacets by mutableStateOf(MediaSearchFacets()); private set
     var facetsMessage by mutableStateOf<String?>(null); private set
@@ -224,7 +224,7 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         section = name; query = search; parentId = parent; artistId = artist; selected = null; error = null
         if (!append) { nextIndex = 0; rows = emptyList(); total = 0 }
         if (name != "Home") homeShelves = emptyList()
-        if (name != "Sports") sportsListings = emptyList()
+        if (!append) sportsListings = emptyList()
         if (demo) {
             rows = Demo.section(name, search).filter { name != "Search" || searchFilters.scope.types.isEmpty() || it.type in searchFilters.scope.types }
             if (name == "Home") homeShelves = listOf(HomeShelf("Explore Bluefin", rows))
@@ -241,6 +241,17 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         }
         val criteria = searchFilters
         job = viewModelScope.launch {
+            val sportsSearch = name == "Search" && search.trim().length >= 2 &&
+                criteria.scope in setOf(MediaSearchScope.ALL, MediaSearchScope.LIVE) &&
+                criteria.tag == null && criteria.collection == null && criteria.studio == null
+            if (!append && (name == "Home" || sportsSearch)) launch {
+                try {
+                    val listings = libraryBroadcasts(core.callOwned(owner, "sportsHome"), java.time.Instant.now())
+                    if (generation == epoch && core.account == owner)
+                        sportsListings = if (sportsSearch) listings.filter { it.matches(search.trim()) } else listings
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* The optional sports feed must not block the library. */ }
+            }
             busy = true
             try {
                 if (relationship != null) {
@@ -260,7 +271,9 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
                         val array = home.optJSONArray(key) ?: JSONArray()
                         return HomeShelf(title, JSONObject().put("Items", array).items())
                     }
-                    val initial = listOf(shelf("resume", "Continue watching"), shelf("nextUp", "Up next"), shelf("latest", "Recently added")).filter { it.items.isNotEmpty() }
+                    val progress = listOf(shelf("resume", "Continue watching"), shelf("nextUp", "Up next")).filter { it.items.isNotEmpty() }
+                    val latest = latestShelves(shelf("latest", "").items)
+                    val initial = progress + latest
                     if (epoch == generation && core.account == owner) {
                         homeLibraryUnavailable = false
                         homeShelves = initial; rows = initial.flatMap { it.items }.distinctBy { it.id }; busy = false
@@ -273,22 +286,13 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
                     }.filter { it.items.isNotEmpty() }
                     if (epoch == generation && core.account == owner) {
                         homeHistoryGeneration = if (recommendations.optBoolean("searchHistorySupported")) recommendations.getLong("searchHistoryGeneration") else null
-                        homeShelves = initial.take(2) + personal + initial.drop(2)
+                        homeShelves = progress + personal + latest
                         rows = homeShelves.flatMap { it.items }.distinctBy { it.id }; total = rows.size
                     }
                     return@launch
                 }
                 if (name == "Sports") {
-                    val feed = core.callOwned(owner, "sportsHome")
-                    val listings = listOf("games", "local_broadcasts").flatMap { key ->
-                        val array = feed.optJSONArray(key) ?: JSONArray()
-                        (0 until minOf(array.length(), 200)).map { array.getJSONObject(it) }
-                    }.map { listing ->
-                        val title = listing.optJSONObject("event")?.optString("name")?.takeIf { it.isNotBlank() } ?: listing.optString("title").ifBlank { listing.optString("native_title").ifBlank { "Sports broadcast" } }
-                        val channel = listing.optString("channel_id").takeIf { listing.optString("kind") in setOf("LIVE", "ON_NOW", "UPCOMING") && it.matches(Regex("[A-Za-z0-9-]{1,128}")) }
-                        val item = channel?.let { LibraryItem(it, listing.optString("channel_name", title), "TvChannel", title) }
-                        title to item
-                    }.distinctBy { it.first to it.second?.id }
+                    val listings = libraryBroadcasts(core.callOwned(owner, "sportsHome"), java.time.Instant.now())
                     if (epoch == generation && core.account == owner) { sportsListings = listings; total = 0 }
                     return@launch
                 }

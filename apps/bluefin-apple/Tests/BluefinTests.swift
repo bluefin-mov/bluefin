@@ -33,6 +33,29 @@ final class BluefinTests: XCTestCase {
         XCTAssertEqual(recovered.aliases, [second, first])
     }
 
+    func testHistoryFailureDoesNotMaskAStreamReleaseFailure() async throws {
+        let session = AccountSession(server: "https://example.com", token: "fixture", userId: "u",
+                                     username: "Fixture", deviceId: "d", allowHttp: false)
+        let plan = PlaybackPlan(url: "https://example.com/live", playSessionId: "p", mediaSourceId: "m",
+                                playMethod: "Transcode", source: .init(LiveStreamId: "live"), proxyId: "cap")
+        for releaseFails in [false, true] {
+            let reporter = PlaybackReporter(session: session, itemId: "channel", plan: plan) { operation, _, _ in
+                if operation == "stopped" || (operation == "releasePlayback" && releaseFails) {
+                    throw BluefinError.message(operation)
+                }
+            }
+            do {
+                try await reporter.finish(ticks: 42, wasStarted: true)
+                XCTFail("Expected a reporting or release failure")
+            } catch is PlaybackReporter.HistoryFailure {
+                XCTAssertFalse(releaseFails)
+            } catch let BluefinError.message(operation) {
+                XCTAssertTrue(releaseFails)
+                XCTAssertEqual(operation, "releasePlayback")
+            }
+        }
+    }
+
     @MainActor func testBrandedPasskeyQrUsesStandardAppleScannerAtDisplaySize() async throws {
         let challenge = String(repeating: "a", count: 64)
         let secret = String(repeating: "b", count: 64)
@@ -47,27 +70,36 @@ final class BluefinTests: XCTestCase {
             "DE1P6-ABR03-NM78X-3GECX-2YBVK-CNHPY-VK45N-S6AV3-1F4Q6-AY31D-NR6RS-9F082-C0002-048N2-1H004-6VG00-0000",
             "0-00000-00000-01258-STSCD-B6NJM-AKT"
         ].joined()
+        let link = "bluefin://connect/" + invitation.components(separatedBy: "=").last!
+        XCTAssertEqual(BluefinQrCode.scanPayload(invitation), invitation)
+        XCTAssertEqual(BluefinQrCode.scanPayload(link), link.replacingOccurrences(of: "-", with: ""))
         let cases: [(name: String, payload: String, widths: [Int])] = [
             ("server", "https://bluefin.test/web/bluefin/", [320]),
             ("passkey", "https://bluefin.test/Bluefin/Accounts/Passkey#0123456789abcdef0123456789abcdef", [320]),
             ("mesh-passkey", "https://bluefin.test/Bluefin/Accounts/Mesh/Passkey#\(challenge).\(secret)", [320, 640, 960]),
-            ("invitation", invitation, [640, 960])
+            ("invitation", invitation, [640, 960]),
+            ("device", BluefinQrCode.scanPayload(link), [320, 420, 640])
         ]
         for appearance in BluefinQrAppearance.allCases {
             for sample in cases {
                 let rendered = try await RustBridge.qrPresentation(for: sample.payload, appearance: appearance)
-                let image = rendered.image
+                let image = try rendered.vector.scanImage()
+                var candidates = [image, rendered.image]
                 let originalSource = try XCTUnwrap(CGImageSourceCreateWithData(rendered.png as CFData, nil))
-                var candidates = [image, try XCTUnwrap(CGImageSourceCreateImageAtIndex(originalSource, 0, nil))]
+                candidates.append(try XCTUnwrap(CGImageSourceCreateImageAtIndex(originalSource, 0, nil)))
+                let export = try XCTUnwrap(UIImage(cgImage: image).pngData())
                 #if !os(tvOS)
-                let shareItem = BluefinQrPngShareItem(png: rendered.png)
+                let shareItem = BluefinQrPngShareItem(png: export)
                 let activity = UIActivityViewController(activityItems: [shareItem], applicationActivities: nil)
-                XCTAssertEqual(shareItem.activityViewControllerPlaceholderItem(activity) as? Data, rendered.png)
-                XCTAssertEqual(shareItem.activityViewController(activity, itemForActivityType: nil) as? Data, rendered.png)
+                XCTAssertEqual(shareItem.activityViewControllerPlaceholderItem(activity) as? Data, export)
+                XCTAssertEqual(shareItem.activityViewController(activity, itemForActivityType: nil) as? Data, export)
                 XCTAssertEqual(shareItem.activityViewController(activity, dataTypeIdentifierForActivityType: nil), "public.png")
                 #endif
                 for width in sample.widths {
-                    let height = max(1, Int((Double(image.height) * Double(width) / Double(image.width)).rounded()))
+                    let modules = image.width / BluefinQrDrawing.pixelsPerModule
+                    let pitch = width / modules
+                    let width = pitch < 3 ? width : pitch * modules
+                    let height = width
                     let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height,
                         bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -76,7 +108,7 @@ final class BluefinTests: XCTestCase {
                     candidates.append(try XCTUnwrap(context.makeImage()))
                 }
                 // Also qualify downstream UIImage PNG export at source resolution.
-                let png = try XCTUnwrap(UIImage(cgImage: image).pngData())
+                let png = export
                 let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
                 let exported = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
                 XCTAssertEqual(exported.width, image.width)
@@ -84,6 +116,10 @@ final class BluefinTests: XCTestCase {
                 candidates.append(exported)
                 for candidate in candidates {
                     let scan = VNDetectBarcodesRequest()
+                    #if targetEnvironment(simulator)
+                    scan.revision = VNDetectBarcodesRequestRevision1
+                    scan.usesCPUOnly = true
+                    #endif
                     scan.symbologies = [.qr]
                     try VNImageRequestHandler(cgImage: candidate, options: [:]).perform([scan])
                     XCTAssertEqual(scan.results?.compactMap(\.payloadStringValue), [sample.payload],

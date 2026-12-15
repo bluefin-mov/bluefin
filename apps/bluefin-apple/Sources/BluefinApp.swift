@@ -209,9 +209,6 @@ struct RootView: View {
             Task { do { try await NativeIntegrations.shared.continueSpotlight(activity) } catch { store.error = error.localizedDescription } }
         }
         #endif
-        .alert("Bluefin", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
-            Button("OK") { store.error = nil }
-        } message: { Text(store.error ?? "") }
     }
 
     #if os(iOS) && !targetEnvironment(macCatalyst)
@@ -1764,6 +1761,30 @@ private struct TVVideoPlaybackPresentation: ViewModifier {
 }
 #endif
 
+/// Present preparation errors on the visible navigation host, including Search.
+private struct LibraryFeedback: ViewModifier {
+    @EnvironmentObject private var store: LibraryStore
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .bottom) {
+                if active, let notice = store.playbackNotice {
+                    HStack {
+                        Text(notice).font(.subheadline)
+                        Button("Dismiss") { store.playbackNotice = nil }
+                    }
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal)
+                }
+            }
+            .alert("Bluefin", isPresented: Binding(get: { active && store.error != nil },
+                set: { if active && !$0 { store.error = nil } })) {
+                Button("OK") { store.error = nil }
+            } message: { Text(store.error ?? "") }
+    }
+}
+
 struct LibraryTabs: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dynamicTypeSize) private var textSize
@@ -1855,12 +1876,14 @@ struct LibraryTabs: View {
                 .environment(\.bluefinConnect, { utility = .connect })
                 .environment(\.bluefinExplore, explore)
                 .foregroundStyle(BluefinStyle.text)
+                .modifier(LibraryFeedback(active: true))
                 #if os(tvOS)
                 .modifier(TVVideoPlaybackPresentation(active: true))
                 #else
                 .tint(BluefinStyle.accent)
                 #endif
             }
+            .modifier(LibraryFeedback(active: utility == nil))
             #if os(iOS) && !targetEnvironment(macCatalyst)
             .onOpenURL { url in
                 guard let route = WidgetRoute.admitted(url, authenticated: store.session != nil, preview: store.preview) else { return }
@@ -1984,23 +2007,23 @@ struct LibraryTabs: View {
         if #available(tvOS 18, *) {
             TabView(selection: televisionSelection) {
                 ForEach(televisionCategories) { category in
-                    Tab(category.title, systemImage: category.symbol, value: category.rawValue) {
+                    Tab(value: category.rawValue) {
                         televisionTabContent(category)
-                    }
+                    } label: { Text(category.title) }
                 }
-                Tab("Library", systemImage: "rectangle.stack", value: Self.libraryTab) { televisionLibrary }
-                Tab(value: Self.searchTab, role: .search) { televisionSearch }
+                Tab(value: Self.libraryTab) { televisionLibrary } label: { Text("Library") }
+                Tab(value: Self.searchTab) { televisionSearch } label: { Text("Search") }
             }
             .tabViewStyle(.tabBarOnly)
         } else {
             TabView(selection: televisionSelection) {
                 ForEach(televisionCategories) { category in
                     televisionTabContent(category)
-                        .tabItem { Label(category.title, systemImage: category.symbol) }
+                        .tabItem { Text(category.title) }
                         .tag(category.rawValue)
                 }
-                televisionLibrary.tabItem { Label("Library", systemImage: "rectangle.stack") }.tag(Self.libraryTab)
-                televisionSearch.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(Self.searchTab)
+                televisionLibrary.tabItem { Text("Library") }.tag(Self.libraryTab)
+                televisionSearch.tabItem { Text("Search") }.tag(Self.searchTab)
             }
         }
     }
@@ -2016,8 +2039,7 @@ struct LibraryTabs: View {
 
     private var televisionSearch: some View {
         BluefinNavigation {
-            if store.canBrowseLibrary { SearchView(showsNavigationTitle: false) }
-            else { PublicCatalogExploreView(title: "Search", showsNavigationTitle: false) }
+            SearchView(showsNavigationTitle: false)
         }.id(store.accountContext)
     }
 
@@ -2026,13 +2048,11 @@ struct LibraryTabs: View {
             ScrollView {
                 HStack(alignment: .top, spacing: BluefinTVLayout.sectionSpacing) {
                     VStack(alignment: .leading, spacing: BluefinTVLayout.controlSpacing) {
-                        if store.signedIn {
-                            MediaNavigationLink(destination: .collections) {
-                                televisionLibraryLabel("My library", symbol: "rectangle.stack")
-                            }
-                            .bluefinActionStyle(primary: true)
-                            .accessibilityIdentifier("openCollections")
+                        MediaNavigationLink(destination: .collections) {
+                            televisionLibraryLabel("My library", symbol: "rectangle.stack")
                         }
+                        .bluefinActionStyle(primary: true)
+                        .accessibilityIdentifier("openCollections")
                         Button { utility = .addToLibrary } label: {
                             televisionLibraryLabel("Sources", symbol: "line.3.horizontal.decrease")
                         }
@@ -2248,7 +2268,8 @@ struct LibraryTabs: View {
             CombinedLibraryView(title: category.title, scope: category.searchScope)
         case .liveTV:
             #if os(tvOS)
-            LiveGuideView()
+            if store.session != nil && !store.preview { LiveGuideView() }
+            else { LiveTVView() }
             #else
             LiveTVView()
             #endif
@@ -2260,14 +2281,8 @@ struct LibraryTabs: View {
     @ViewBuilder private func utilityContent(_ destination: BluefinUtility) -> some View {
         switch destination {
         case .search:
-            if store.canBrowseLibrary { SearchView(initialScope: searchScope) }
-            else { PublicCatalogExploreView(title: "Search", initialScope: searchScope) }
-        case .collections:
-            if store.signedIn { LibrariesView() }
-            else {
-                LibraryConnectionPrompt(title: "Bring your library to Bluefin",
-                    message: "Connect a library to browse your movies, shows, music and saved collections.")
-            }
+            SearchView(initialScope: searchScope)
+        case .collections: LibrariesView()
         case .addToLibrary: LibrarySourcePicker()
         case .rooms:
             if store.session != nil && !store.preview { NativeRoomBrowser() }
@@ -2296,7 +2311,7 @@ struct LibraryTabs: View {
             }
             Button { openSearch() } label: { Label("Search", systemImage: "magnifyingglass") }
                 .accessibilityIdentifier("openSearch")
-            Button { utility = .collections } label: { Label("Collections", systemImage: "square.stack") }
+            Button { utility = .collections } label: { Label("My library", systemImage: "square.stack") }
                 .accessibilityIdentifier("openCollections")
             Button { utility = .rooms } label: { Label("Watch together", systemImage: "person.2") }
                 .accessibilityIdentifier("openWatchRooms")
@@ -2315,7 +2330,7 @@ struct LibraryTabs: View {
                 }
                 .accessibilityIdentifier("moreBluefinConnect")
                 addToLibraryButton
-                Button { utility = .collections } label: { Label("Collections", systemImage: "square.stack") }
+                Button { utility = .collections } label: { Label("My library", systemImage: "square.stack") }
                     .accessibilityIdentifier("openCollections")
                 Button { utility = .rooms } label: { Label("Watch together", systemImage: "person.2") }
                     .accessibilityIdentifier("openWatchRooms")
@@ -2526,13 +2541,7 @@ struct HomeView: View {
                 if let featured = store.home.featured { FeaturedItem(item: featured, viewport: viewport.size) }
                 if !store.home.resume.isEmpty { MediaShelf(title: "Continue watching", items: store.home.resume, landscape: true) }
                 if !store.home.nextUp.isEmpty { MediaShelf(title: "Up next", items: store.home.nextUp, landscape: true) }
-                ForEach(store.home.recommendations) { shelf in
-                    if !shelf.items.isEmpty { MediaShelf(title: shelf.title, items: shelf.items) }
-                }
-                if !store.home.latest.isEmpty { MediaShelf(title: store.homeFromCatalog ? "Browse your library" : "Recently added", items: store.home.latest) }
-                if !store.preview {
-                    HomePersonalSources()
-                }
+                HomeMediaShelves()
                 if let issue = store.libraryProblem {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(issue).font(.callout).foregroundStyle(.secondary)
@@ -2550,27 +2559,7 @@ struct HomeView: View {
                         EmptyLibrary(title: "Browse your library", message: "Open Collections to see your libraries.", symbol: "square.stack")
                     }
                 }
-                if !store.preview {
-                    if sports.feed == nil {
-                        NavigationLink(destination: SportsDashboard(sports: sports).bluefinBackNavigation()) {
-                            Label("Sports", systemImage: "sportscourt")
-                        }.padding(.horizontal, 24)
-                    }
-                    SportsHomeSection(sports: sports)
-                }
-                if !store.preview {
-                    NavigationLink(destination: FreeLibraryDirectoryView()) {
-                        Label("Free libraries", systemImage: "books.vertical")
-                    }
-                    .padding(.horizontal, 24)
-                    .accessibilityIdentifier("homeFreeLibraries")
-                    FreeLibraryShelves(scope: .all, viewport: viewport.size)
-                }
-                NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
-                    Label("Add to Library", systemImage: "plus.circle")
-                }
-                .padding(.horizontal, 24)
-                .accessibilityIdentifier("homeAddToLibrary")
+                if !store.preview { HomeSourcesAndSports(sports: sports) }
             }.padding(.vertical, 16)
         }
         }
@@ -2580,6 +2569,47 @@ struct HomeView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .bluefinRefresh { await store.refresh(); await sports.connect(store.session) }
+    }
+}
+
+struct HomeMediaShelves: View {
+    @EnvironmentObject private var store: LibraryStore
+
+    var body: some View {
+        ForEach(store.home.recommendations) { shelf in
+            if !shelf.items.isEmpty {
+                if shelf.items.allSatisfy({ ["Audio", "MusicAlbum", "MusicArtist", "Playlist"].contains($0.Type ?? "") }) {
+                    MusicBrowseShelf(title: shelf.title == "Library" ? "Music for you" : shelf.title, items: shelf.items)
+                } else {
+                    MediaShelf(title: shelf.title, items: shelf.items)
+                }
+            }
+        }
+        let movies = store.home.latest.filter { $0.Type == "Movie" }
+        let shows = store.home.latest.filter { ["Series", "Season", "Episode"].contains($0.Type ?? "") }
+        let music = store.home.latest.filter { ["Audio", "MusicAlbum", "MusicArtist"].contains($0.Type ?? "") }
+        let videos = store.home.latest.filter { $0.Type == "MusicVideo" }
+        let included = Set((movies + shows + music + videos).map(\.Id))
+        let other = store.home.latest.filter { !included.contains($0.Id) }
+        if !movies.isEmpty { MediaShelf(title: store.homeFromCatalog ? "Movies" : "Recently added movies", items: movies) }
+        if !shows.isEmpty { MediaShelf(title: store.homeFromCatalog ? "TV Shows" : "Recently added shows", items: shows) }
+        if !music.isEmpty { MusicBrowseShelf(title: store.homeFromCatalog ? "Music" : "Recently added music", items: music) }
+        if !videos.isEmpty { MediaShelf(title: "Music videos", items: videos) }
+        if !other.isEmpty { MediaShelf(title: "More from your library", items: other) }
+    }
+}
+
+struct HomeSourcesAndSports: View {
+    @ObservedObject var sports: SportsStore
+    var body: some View {
+        SportsHomeSection(sports: sports)
+        FreeLibraryShelves(scope: .all)
+        HomePersonalSources()
+        NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
+            Label("Manage sources", systemImage: "slider.horizontal.3")
+        }
+        .bluefinActionStyle().padding(.horizontal, 24)
+        .accessibilityIdentifier("homeAddToLibrary")
     }
 }
 
@@ -2916,12 +2946,11 @@ struct LibrariesView: View {
                 }
             }
             Section {
-                NavigationLink("Source libraries") {
-                    List { ForEach(store.libraries) { library in
-                        MediaNavigationLink(destination: .collection(title: library.title, parent: library, types: nil)) {
-                            Label(library.title, systemImage: symbol(library.CollectionType))
-                        }
-                    } }.navigationTitle("Source libraries")
+                NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
+                    Label("Manage sources", systemImage: "slider.horizontal.3")
+                }
+                if !store.libraries.isEmpty {
+                    sourceLibraries
                 }
             }
             Section("More") {
@@ -2933,6 +2962,16 @@ struct LibrariesView: View {
                 }
             }
         }.navigationTitle("Library")
+    }
+
+    private var sourceLibraries: some View {
+        NavigationLink("Source libraries") {
+            List { ForEach(store.libraries) { library in
+                MediaNavigationLink(destination: .collection(title: library.title, parent: library, types: nil)) {
+                    Label(library.title, systemImage: symbol(library.CollectionType))
+                }
+            } }.navigationTitle("Source libraries")
+        }
     }
     private func symbol(_ collection: String?) -> String {
         switch collection { case "movies": return "film"; case "tvshows": return "tv"; case "music": return "music.note"; case "livetv": return "dot.radiowaves.left.and.right"; case "books": return "book"; default: return "square.stack" }
@@ -3060,21 +3099,60 @@ struct SearchView: View {
     @EnvironmentObject private var store: LibraryStore
     @State private var query = ""
     @State private var committed = ""
+    @FocusState private var editing: Bool
+
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var body: some View {
-        UnifiedSearchResults(query: committed, initialScope: initialScope)
-        .bluefinNavigationTitle("Search", visible: showsNavigationTitle)
-        .searchable(text: $query, prompt: Text("Movies, shows, music and live TV"))
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+        VStack(spacing: 0) {
+            #if !os(tvOS)
+            HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                    TextField("Search all media", text: $query)
+                        .focused($editing)
+                        .submitLabel(.search)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("universalSearchField")
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            committed = ""
+                            editing = true
+                        } label: { Image(systemName: "xmark.circle.fill") }
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 14).frame(minHeight: 48)
+                .background(BluefinStyle.brand.opacity(0.16), in: RoundedRectangle(cornerRadius: 15))
                 LocalAssistanceSpeechInput(text: $query, context: store.accountContext)
+                    .labelStyle(.iconOnly)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 8)
+            #endif
+            UnifiedSearchResults(query: committed, initialScope: initialScope)
+        }
+        .bluefinNavigationTitle("Search", visible: showsNavigationTitle)
+        #if os(tvOS)
+        .searchable(text: $query, prompt: Text("Search all media"))
+        #else
+        .task {
+            await Task.yield()
+            if query.isEmpty && !Task.isCancelled { editing = true }
+        }
+        #endif
+        .onSubmit(of: .search) {
+            let search = term
+            committed = search
+            if !search.isEmpty && store.canSearchLibrary {
+                Task { await store.recordHomeSearch(query: search) }
             }
         }
-        .onSubmit(of: .search) {
-            committed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            Task { await store.recordHomeSearch(query: query) }
-        }
-        .task(id: query) {
-            do { try await Task.sleep(nanoseconds: 350_000_000); try Task.checkCancellation(); committed = query.trimmingCharacters(in: .whitespacesAndNewlines) } catch {}
+        .task(id: term) {
+            let search = term
+            if search == committed { return }
+            if !search.isEmpty { try? await Task.sleep(nanoseconds: 250_000_000) }
+            if !Task.isCancelled { committed = search }
         }
     }
 }
@@ -3408,7 +3486,7 @@ struct LibraryConnectionPrompt: View {
                 }
             }
             Section("Keep exploring") {
-                NavigationLink(destination: PublicCatalogExploreView(title: "Search")) {
+                NavigationLink(destination: SearchView()) {
                     Label("Search movies, shows and music", systemImage: "magnifyingglass")
                 }
                 NavigationLink(destination: MusicServicesView()) {

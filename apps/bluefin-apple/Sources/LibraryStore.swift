@@ -51,6 +51,7 @@ struct PublicPlaybackProgress {
     @Published var loading = false
     @Published private(set) var libraryProblem: String?
     @Published var error: String?
+    @Published var playbackNotice: String?
     @Published var playback: PlaybackController?
     @Published var startingPlayback = false
     @Published var musicExpanded = false
@@ -99,7 +100,7 @@ struct PublicPlaybackProgress {
     var supportsExplicitSearchSort: Bool {
         preview || (librarySearchCapabilityContext == accountContext && librarySearchCapability?.supported == true)
     }
-    private var accountGeneration = UUID()
+    private var accountGeneration = UUID() { didSet { playbackNotice = nil } }
     private var refreshID: UUID?
     private var pendingPreparation: PendingPlayback?
     private var playbackRevision = UUID()
@@ -788,6 +789,7 @@ struct PublicPlaybackProgress {
               freeLibrary: FreeLibraryItem? = nil, freeAudioQueue: [FreeLibraryItem]? = nil,
               freeAudioBook: FreeLibraryItem? = nil) async {
         guard !startingPlayback, !signingOut else { return }
+        playbackNotice = nil
         let freeLibrary = freeLibrary ?? freeAudioItems[item.Id]
         if item.Id.hasPrefix("free-library:"), freeLibrary == nil {
             error = "This public track is no longer in the queue. Open it from its source again."
@@ -1383,9 +1385,21 @@ struct PublicPlaybackProgress {
         playbackRevision = UUID()
         guard let playback else { return }
         let generation = accountGeneration
-        playbackTeardowns.retain(playback.stop()) { [weak self] in
+        let revision = playbackRevision
+        let channel = ["TvChannel", "LiveTvChannel"].contains(playback.item.Type ?? "")
+        let stopping = playback.stop()
+        let cleanup = Task { [weak self] in
+            do { try await stopping.value }
+            catch is PlaybackReporter.HistoryFailure {
+                guard let self, self.accountGeneration == generation, self.playbackRevision == revision else { return }
+                self.playbackNotice = "Playback stopped. Watch history couldn’t sync."
+            }
+        }
+        playbackTeardowns.retain(cleanup) { [weak self] in
             guard let self, self.accountGeneration == generation else { return }
-            self.error = "Playback cleanup could not be confirmed. Check your connection."
+            self.playbackNotice = channel
+                ? "Couldn’t confirm that the live stream closed. Check your connection."
+                : "Couldn’t confirm that playback stopped. Check your connection."
         }
         self.playback = nil
         nextMusicCandidateKey = nil

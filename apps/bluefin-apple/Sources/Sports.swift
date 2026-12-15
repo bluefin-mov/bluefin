@@ -1,44 +1,94 @@
 import SwiftUI
 
 struct SportsHomeSection: View {
-    @EnvironmentObject private var store: LibraryStore
     @ObservedObject var sports: SportsStore
     var body: some View {
         if let feed = sports.feed {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    NavigationLink(destination: SportsDashboard(sports: sports).bluefinBackNavigation()) { Label("Sports", systemImage: "sportscourt").font(.title2.bold()) }
-                    Spacer()
-                    NavigationLink(destination: SportsSettingsView(sports: sports).bluefinBackNavigation()) { Image(systemName: "slider.horizontal.3").frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Sports preferences")
-                }.padding(.horizontal, 24)
-                if feed.games.isEmpty && feed.local_broadcasts.isEmpty {
-                    Text("No sports guide listings are available in this page. Your preferences are kept.").foregroundStyle(.secondary).padding(.horizontal, 24)
-                }
-                ForEach(Array(feed.games.prefix(8))) { item in SportsBroadcastRow(option: item).padding(.horizontal, 24) }
-                if feed.games.count > 8 { NavigationLink("All matched events", destination: SportsBroadcastList(title: "Matched events", options: feed.games)).padding(.horizontal, 24) }
-                if !feed.local_broadcasts.isEmpty {
-                    Text("Sports on your channels").font(.headline).padding(.horizontal, 24)
-                    Text("Guide listings. An on-now broadcast may include general coverage rather than a verified game.").font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 24)
-                    ForEach(Array(feed.local_broadcasts.prefix(8))) { item in SportsBroadcastRow(option: item).padding(.horizontal, 24) }
-                    if feed.local_broadcasts.count > 8 { NavigationLink("All sports broadcasts", destination: SportsBroadcastList(title: "Sports broadcasts", options: feed.local_broadcasts)).padding(.horizontal, 24) }
+            TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                let options = SportsSchedule.broadcasts(feed, now: timeline.date)
+                if !options.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Sports").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            NavigationLink("See all", destination: SportsDashboard(sports: sports).bluefinBackNavigation())
+                                .bluefinActionStyle()
+                        }.padding(.horizontal, 24)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 24) {
+                                ForEach(options.prefix(8)) { option in
+                                    SportsWatchButton(option: option) {
+                                        SportsHomeCard(option: option, now: timeline.date)
+                                    }.bluefinMediaCardStyle()
+                                }
+                            }.padding(.horizontal, 24).padding(.vertical, 16)
+                        }
+                    }
                 }
             }
-        } else if sports.loading {
-            ProgressView("Loading sports").padding(.horizontal, 24)
-        } else if let failure = sports.failure {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Sports couldn't load").font(.headline)
-                Text(failure).font(.footnote).foregroundStyle(.secondary)
-                Button("Try again") { Task { await sports.connect(store.session) } }
-            }.padding(.horizontal, 24)
         }
     }
 }
 
-private struct SportsBroadcastList: View {
-    let title: String
-    let options: [SportsOption]
-    var body: some View { List(options) { SportsBroadcastRow(option: $0) }.navigationTitle(title) }
+private struct SportsHomeCard: View {
+    let option: SportsOption
+    let now: Date
+    @Environment(\.timeZone) private var timeZone
+    private var width: CGFloat {
+        #if os(tvOS)
+        490
+        #else
+        284
+        #endif
+    }
+    var body: some View {
+        let airing = option.isAiring(on: now)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                if airing {
+                    Label("On now", systemImage: "dot.radiowaves.left.and.right")
+                } else if let date = option.scheduleDate {
+                    Text(SportsSchedule.label(date, timeZone: timeZone))
+                } else {
+                    Text(option.broadcastLabel)
+                }
+                Spacer()
+                if let league = option.event?.league_name { Text(league).foregroundStyle(.secondary) }
+            }.font(.caption.bold()).lineLimit(1)
+            Text(option.displayTitle).font(.headline).lineLimit(2)
+            Label(airing ? "Watch " + (option.channel_name ?? "channel") : "Where to watch",
+                  systemImage: airing ? "play.fill" : "tv")
+                .font(.subheadline.weight(.medium)).lineLimit(1)
+        }
+        .padding(18).frame(width: width, alignment: .leading)
+        .background(BluefinStyle.secondaryBackground, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+/// Select can tune in only during the channel's scheduled broadcast window.
+struct SportsWatchButton<Content: View>: View {
+    let option: SportsOption
+    @ViewBuilder let label: () -> Content
+    @EnvironmentObject private var store: LibraryStore
+    @State private var watching = false
+
+    var body: some View {
+        let context = store.accountContext
+        Button {
+            guard let id = option.channel_id, option.isAiring(on: Date()),
+                  store.session != nil, !store.preview else { watching = true; return }
+            Task {
+                guard context == store.accountContext, !store.signingOut, store.session != nil else { return }
+                guard option.isAiring(on: Date()) else { watching = true; return }
+                await store.play(MediaItem(Id: id, Name: option.channel_name ?? "Live channel", Type: "TvChannel"))
+            }
+        } label: { label() }
+        .disabled(store.startingPlayback)
+        .contextMenu { Button("Where to watch") { watching = true } }
+        .accessibilityAction(named: "Where to watch") { watching = true }
+        .sheet(isPresented: $watching) { SportsWatchSheet(option: option).environmentObject(store) }
+        .onChange(of: store.accountContext) { _ in watching = false }
+    }
 }
 
 struct SportsBroadcastRow: View {

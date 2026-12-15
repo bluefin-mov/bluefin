@@ -36,6 +36,26 @@ final class SportsPresentationTests: XCTestCase {
         item.channel_id = nil
         XCTAssertFalse(item.isAiring(on: start))
     }
+    func testHomeScheduleDeduplicatesGuideSlotsAndDropsExpiredGames() throws {
+        var game = SportsFixtures.game()
+        game.native_start = "2026-11-08T00:00:00Z"
+        game.native_end = "2026-11-08T01:00:00Z"
+        var duplicate = game
+        duplicate.kind = "ON_NOW"
+        duplicate.item_id = "other-listing"
+        var future = game
+        future.item_id = "later"
+        future.kind = "UPCOMING"
+        future.event?.state = "PRE"
+        future.native_start = "2026-11-08T02:00:00Z"
+        future.native_end = "2026-11-08T03:00:00Z"
+        let feed = SportsFeed(schema: 1, sports_only: true, games: [future, game],
+                              local_broadcasts: [duplicate], presentation_only: true)
+        let now = try XCTUnwrap(SportsSchedule.date(game.native_start))
+        XCTAssertEqual(SportsSchedule.broadcasts(feed, now: now).map(\.id), [game.id, future.id])
+        XCTAssertEqual(SportsSchedule.broadcasts(feed, now: now.addingTimeInterval(3600)).map(\.id), [future.id])
+    }
+
     func testLocalDayIncludesGameAcrossUTCMidnight() throws {
         let zone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
         let game = try XCTUnwrap(SportsFixtures.game().scheduleDate)

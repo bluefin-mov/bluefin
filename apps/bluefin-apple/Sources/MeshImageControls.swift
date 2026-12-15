@@ -130,12 +130,19 @@ final class MeshCameraController: UIViewController, AVCaptureMetadataOutputObjec
     private func configure() {
         let capture = capture
         queue.async { [weak self] in
-            guard let camera = AVCaptureDevice.default(for: .video),
+            guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                    ?? AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: camera) else {
                 DispatchQueue.main.async { self?.report("This device has no available camera. Open an image or paste a code.") }
                 return
             }
+            if let _ = try? camera.lockForConfiguration() {
+                if camera.isFocusModeSupported(.continuousAutoFocus) { camera.focusMode = .continuousAutoFocus }
+                if camera.isSmoothAutoFocusSupported { camera.isSmoothAutoFocusEnabled = false }
+                camera.unlockForConfiguration()
+            }
             capture.beginConfiguration()
+            if capture.canSetSessionPreset(.high) { capture.sessionPreset = .high }
             if capture.inputs.isEmpty {
                 let output = AVCaptureMetadataOutput()
                 guard capture.canAddInput(input), capture.canAddOutput(output) else {

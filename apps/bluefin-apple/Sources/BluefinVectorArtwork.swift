@@ -65,6 +65,35 @@ struct BluefinQrDrawing {
         accent = Self.color(vector.accent)
     }
 
+    /// Render only the encoded matrix. Both the displayed image and the exported PNG
+    /// use whole black cells and a white, four-module margin on every side.
+    static let pixelsPerModule = 8
+    func scanImage() throws -> CGImage {
+        let pixelsPerModule = Self.pixelsPerModule
+        let bounds = squareModules.boundingBoxOfPath.union(roundedModules.boundingBoxOfPath)
+        let modules = Int(bounds.width)
+        guard bounds.origin == .zero, bounds.width == bounds.height,
+              (21...177).contains(modules), (modules - 21).isMultiple(of: 4) else { throw BluefinQrVectorError.invalidDrawing }
+        let side = (modules + 8) * pixelsPerModule
+        guard let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+            throw BluefinQrVectorError.invalidDrawing
+        }
+        context.setShouldAntialias(false)
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        context.translateBy(x: 0, y: CGFloat(side))
+        context.scaleBy(x: CGFloat(pixelsPerModule), y: -CGFloat(pixelsPerModule))
+        context.translateBy(x: 4, y: 4)
+        context.setFillColor(gray: 0, alpha: 1)
+        context.addPath(squareModules)
+        context.addPath(roundedModules)
+        context.fillPath()
+        guard let image = context.makeImage() else { throw BluefinQrVectorError.invalidDrawing }
+        return image
+    }
+
     private static func cells(_ coordinates: [[Int]], rounded: Bool) -> CGPath {
         let path = CGMutablePath()
         for cell in coordinates {

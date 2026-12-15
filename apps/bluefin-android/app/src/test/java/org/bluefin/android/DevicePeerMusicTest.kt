@@ -250,12 +250,24 @@ class DevicePeerMusicTest {
     }
     @Test fun pendingPairingDoesNotBlockExplicitMediaWithPreviouslyLinkedPeers() = runBlocking {
         val store = Store(); val ledger = DeviceLinkLedger(store)
-        val pending = DeviceLinkOutgoing("0b".repeat(16))
+        val invite = DeviceLinkInvite("MC1-LOCAL-SHAPE-FIXTURE", "bluefin://connect/MC1-LOCAL-SHAPE-FIXTURE",
+            "06".repeat(32), Long.MAX_VALUE)
+        val pending = DeviceLinkOutgoing("0b".repeat(16), invite)
+        var restorations = 0
+        val restoringPort = object : DeviceLinkPort by linkPort {
+            override fun savedStatus(seed: String, requestId: String, issuerState: String?): DeviceLinkReply {
+                assertEquals("08".repeat(32), seed)
+                assertEquals(pending.requestId, requestId)
+                restorations++
+                return DeviceLinkReply("issued", invitation = invite)
+            }
+        }
         ledger.save(ledger.load(), DeviceLinkProfile("08".repeat(32), listOf(recipient, sender), outgoing = pending))
         val port = Port(); val resources = DevicePeerMusicResources(port) { 1000 }
-        val coordinator = DeviceLinkCoordinator(ledger, linkPort, automaticObservation = false, music = resources)
+        val coordinator = DeviceLinkCoordinator(ledger, restoringPort, automaticObservation = false, music = resources)
         assertEquals(1, coordinator.shareAudio(recipient, track.id).music.shares.size)
         val reader = coordinator.openSong(offer())
+        assertEquals(1, restorations)
         assertTrue(reader.isActive); assertEquals(pending, ledger.load().profile!!.outgoing)
         coordinator.closeSong(reader.handle)
         coordinator.stopSharing(offer().grantId)

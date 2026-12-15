@@ -2,6 +2,8 @@ import Foundation
 
 /// The same ordered lifecycle is used by the player and by host regression checks.
 actor PlaybackReporter {
+    /// Failure to save history after a successful stop must not block the next stream.
+    struct HistoryFailure: Error {}
     typealias Request = (String, AccountSession, [String: Any]) async throws -> Void
     private let session: AccountSession
     private let itemId: String
@@ -42,13 +44,15 @@ actor PlaybackReporter {
                 catch { failure = error }
             }
             if let previous { _ = await previous.result }
+            var historyFailed = false
             if wasStarted {
                 do { try await send("stopped", ticks: ticks, paused: true) }
-                catch { failure = failure ?? error }
+                catch { historyFailed = true }
             }
             do { try await request("releasePlayback", session, PlaybackCleanup.fields(plan)) }
             catch { failure = failure ?? error }
             if let failure { throw failure }
+            if historyFailed { throw HistoryFailure() }
         }
         teardown = task
         try await task.value

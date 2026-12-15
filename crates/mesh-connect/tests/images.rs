@@ -19,6 +19,39 @@ fn png(img: RgbImage) -> Vec<u8> {
 }
 
 #[test]
+fn scan_theme_keeps_the_native_link_readable_across_display_modes() {
+    let invite = invite();
+    let link = format!(
+        "bluefin://connect/{}",
+        invite.to_code().unwrap().replace('-', "")
+    );
+    for appearance in [
+        mesh_connect::QrAppearance::Light,
+        mesh_connect::QrAppearance::Dark,
+    ] {
+        let theme = QrTheme::scan(appearance);
+        let bytes = qr_png_for_text(&link, &theme).unwrap();
+        assert_eq!(decode_qr_image(&bytes).unwrap(), invite);
+        let matrix = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let margin = theme.module_pixels * 4;
+        for (x, y, pixel) in matrix.enumerate_pixels() {
+            if x < margin
+                || y < margin
+                || x >= matrix.width() - margin
+                || y >= matrix.height() - margin
+            {
+                assert_eq!(*pixel, Rgb([255; 3]));
+            }
+        }
+        for side in [320, 420, 640] {
+            let scaled =
+                image::imageops::resize(&matrix, side, side, image::imageops::FilterType::Nearest);
+            assert_eq!(decode_qr_image(&png(scaled)).unwrap(), invite);
+        }
+    }
+}
+
+#[test]
 fn device_request_image_is_not_a_grant_and_mixed_codes_are_ambiguous() {
     use mesh_connect::{ConnectCode, DeviceApprovalRequest, decode_connect_qr_image};
     let request = DeviceApprovalRequest::new([7; 32], "Living Room TV".into(), 1_000_000).unwrap();

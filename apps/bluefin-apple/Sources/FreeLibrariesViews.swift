@@ -425,23 +425,11 @@ private struct FreeLibrarySourceInfoView: View {
 struct FreeLibraryShelves: View {
     @Environment(\.bluefinCategoryIsActive) private var active
     let scope: UnifiedSearchScope
-    var featured = false
-    var viewport = CGSize(width: 390, height: 700)
     private var settings = FreeLibrarySettings()
 
     var body: some View {
         if active && settings.enabled {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("Library").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    NavigationLink("Browse all", destination: CombinedLibraryView(title: "Library", scope: scope))
-                    NavigationLink(destination: FreeLibraryDirectoryView()) {
-                        Label("Sources", systemImage: "slider.horizontal.3")
-                    }.accessibilityIdentifier("browseFreeLibraries")
-                }
-                CombinedCatalogResults(query: "", scope: scope, sort: .titleAscending, shelf: true)
-            }.padding(.horizontal, 20)
+            CombinedCatalogResults(query: "", scope: scope, sort: .titleAscending, shelf: true)
         }
     }
 }
@@ -540,19 +528,14 @@ struct FreeLibraryCardLink<CardLabel: View>: View {
     var body: some View {
         let configuration = settings.configuration
         if item.mediaItem.playsVideoOnSelection && !item.childrenAvailable && item.permittedActions.contains("play") {
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    Task { await store.play(item.mediaItem, freeLibrary: item) }
-                } label: { label() }
-                .bluefinMediaCardStyle()
-                .disabled(store.startingPlayback || !configuration.enabled || !configuration.enabled(source) ||
-                          !source.eligibility.eligible || !configuration.visible(item) || !configuration.eligible(item))
-                .accessibilityHint(store.publicResumeTicks(item.mediaItem) > 0 ? "Resumes video" : "Plays video")
-                NavigationLink(destination: FreeLibraryItemDetail(item: item, source: source)) {
-                    Label("Details", systemImage: "info.circle").font(.caption)
-                }
-                .bluefinActionStyle()
-            }
+            Button {
+                Task { await store.play(item.mediaItem, freeLibrary: item) }
+            } label: { label() }
+            .bluefinMediaCardStyle()
+            .disabled(store.startingPlayback || !configuration.enabled || !configuration.enabled(source) ||
+                      !source.eligibility.eligible || !configuration.visible(item) || !configuration.eligible(item))
+            .accessibilityHint(store.publicResumeTicks(item.mediaItem) > 0 ? "Resumes video" : "Plays video")
+            .modifier(CardDetails { FreeLibraryItemDetail(item: item, source: source) })
         } else {
             NavigationLink(destination: FreeLibraryItemDetail(item: item, source: source), label: label)
         }

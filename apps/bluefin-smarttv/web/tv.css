@@ -175,3 +175,18 @@ input[type="checkbox"]:disabled{opacity:.55}
 @media(max-width:700px){.public-feature{display:flex;flex-direction:column-reverse}.public-shelf-heading{flex-wrap:wrap}.public-shelf .public-card{flex-basis:190px}}
 
 header [data-view][aria-current=page]{background:rgba(130,137,165,.32);color:var(--text);border-radius:1.25em}
+
+/* Keep one target for immediate playback. Reveal Details on the active poster
+   and leave it reachable with a remote, keyboard or touch screen. */
+.catalog-card { position: relative; }
+.catalog-card > button:last-child:not(.tile) {
+  position: absolute; top: 14px; right: 14px; z-index: 2;
+  min-height: 44px; padding: 6px 14px; border-radius: 24px;
+  background: var(--bg); color: var(--text); font-size: 18px;
+}
+@supports selector(:focus-within) {
+  .catalog-card:not(:hover):not(:focus-within) > button:last-child:not(.tile),
+  .public-card:not(:hover):not(:focus-within) .public-card-details {
+    opacity: 0; pointer-events: none;
+  }
+}

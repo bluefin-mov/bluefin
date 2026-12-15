@@ -232,7 +232,13 @@ enum MediaDestination: Hashable {
         case .trailerCatalog: TrailersView(onBack: back)
         case .channel(let channel): LiveChannelView(channel: channel).bluefinBackNavigation(back)
         case .channels: LiveTVView().bluefinBackNavigation(back)
-        case .guide: LiveGuideView().bluefinBackNavigation(back)
+        case .guide:
+            #if os(tvOS)
+            if let back { LiveGuideView().onExitCommand(perform: back) }
+            else { LiveGuideView() }
+            #else
+            LiveGuideView().bluefinBackNavigation(back)
+            #endif
         case .musicCollection(let item, let type):
             MusicCollection(title: item.title, type: type, parent: item).bluefinBackNavigation(back)
         case .rights: AuthorizedUseView().bluefinBackNavigation(back)
@@ -260,6 +266,24 @@ struct MediaNavigationLink<Label: View>: View {
     }
 }
 
+/// One focus stop per card. Hold Select (or long-press) for secondary actions.
+struct CardDetails<Destination: View>: ViewModifier {
+    @ViewBuilder let destination: () -> Destination
+    @State private var showing = false
+
+    func body(content: Content) -> some View {
+        content
+            .contextMenu {
+                Button { showing = true } label: { Label("Details", systemImage: "info.circle") }
+            }
+            .accessibilityAction(named: "Details") { showing = true }
+            .background {
+                NavigationLink(isActive: $showing, destination: destination) { EmptyView() }
+                    .frame(width: 0, height: 0).hidden().accessibilityHidden(true)
+            }
+    }
+}
+
 struct MediaCardLink<CardLabel: View>: View {
     let item: MediaItem
     var query = ""
@@ -272,25 +296,20 @@ struct MediaCardLink<CardLabel: View>: View {
 
     var body: some View {
         if item.playsVideoOnSelection {
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    let context = store.accountContext
-                    Task {
-                        guard store.accountContext == context else { return }
-                        await store.play(item)
-                        if !query.isEmpty, store.accountContext == context {
-                            await store.recordHomeSearch(query: query, selectedItem: item)
-                        }
+            Button {
+                let context = store.accountContext
+                Task {
+                    guard store.accountContext == context else { return }
+                    await store.play(item)
+                    if !query.isEmpty, store.accountContext == context {
+                        await store.recordHomeSearch(query: query, selectedItem: item)
                     }
-                } label: { label() }
-                .bluefinMediaCardStyle()
-                .disabled(store.startingPlayback)
-                .accessibilityHint(item.resumeTicks > 0 ? "Resumes video" : "Plays video")
-                MediaNavigationLink(destination: destination) {
-                    Label("Details", systemImage: "info.circle").font(.caption)
                 }
-                .bluefinActionStyle()
-            }
+            } label: { label() }
+            .bluefinMediaCardStyle()
+            .disabled(store.startingPlayback)
+            .accessibilityHint(item.resumeTicks > 0 ? "Resumes video" : "Plays video")
+            .modifier(CardDetails { destination.screen() })
         } else {
             MediaNavigationLink(destination: destination, label: label)
         }
@@ -784,43 +803,14 @@ struct TVHomeView: View {
                     }
                     if !store.home.resume.isEmpty { MediaShelf(title: "Continue watching", items: store.home.resume, landscape: true) }
                     if !store.home.nextUp.isEmpty { MediaShelf(title: "Up next", items: store.home.nextUp, landscape: true) }
-                    ForEach(store.home.recommendations) { shelf in
-                        if !shelf.items.isEmpty { MediaShelf(title: shelf.title, items: shelf.items) }
-                    }
-                    let movies = store.home.latest.filter { $0.Type == "Movie" }
-                    let shows = store.home.latest.filter { ["Series", "Season", "Episode"].contains($0.Type ?? "") }
-                    if !movies.isEmpty { MediaShelf(title: store.homeFromCatalog ? "Movies" : "Recently added movies", items: movies) }
-                    if !shows.isEmpty { MediaShelf(title: store.homeFromCatalog ? "TV Shows" : "Recently added shows", items: shows) }
-                    if !store.preview { HomePersonalSources() }
+                    HomeMediaShelves()
                     if let issue = store.libraryProblem {
                         VStack(alignment: .leading, spacing: 12) {
                             Label(issue, systemImage: "arrow.clockwise").font(.callout).foregroundStyle(.secondary).lineLimit(2)
                             Button("Refresh library") { Task { await store.refresh() } }.disabled(store.loading)
                         }.padding(.horizontal, BluefinTVLayout.contentInset)
                     }
-                    if !store.preview {
-                        NavigationLink(destination: FreeLibraryDirectoryView()) {
-                            Label("Free libraries", systemImage: "books.vertical")
-                        }
-                        .bluefinActionStyle()
-                        .padding(.horizontal, BluefinTVLayout.contentInset)
-                        .accessibilityIdentifier("homeFreeLibraries")
-                    }
-                    if !store.preview {
-                        FreeLibraryShelves(scope: .all, viewport: viewport.size)
-                        if sports.feed == nil {
-                            NavigationLink(destination: SportsDashboard(sports: sports).bluefinBackNavigation()) {
-                                Label("Sports guide", systemImage: "sportscourt")
-                            }.bluefinActionStyle().padding(.horizontal, BluefinTVLayout.contentInset)
-                        }
-                        SportsHomeSection(sports: sports)
-                    }
-                    NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
-                        Label("Add to Library", systemImage: "plus.circle")
-                    }
-                    .bluefinActionStyle()
-                    .padding(.horizontal, BluefinTVLayout.contentInset)
-                    .accessibilityIdentifier("homeAddToLibrary")
+                    if !store.preview { HomeSourcesAndSports(sports: sports) }
                 }.padding(.vertical, 24)
             }
         }

@@ -181,9 +181,9 @@ impl View {
                     .is_none_or(|(old, dark, _)| old != &code || *dark != appearance)
                 {
                     let theme = if appearance {
-                        mesh_connect::QrTheme::bluefin_dark()
+                        mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Dark)
                     } else {
-                        mesh_connect::QrTheme::bluefin_light()
+                        mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Light)
                     };
                     match mesh_connect::qr_png(invite, &theme)
                         .map_err(|_| "The connection QR could not be rendered.".to_string())
@@ -219,9 +219,9 @@ impl View {
                         .clicked()
                     {
                         let theme = if appearance {
-                            mesh_connect::QrTheme::bluefin_dark()
+                            mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Dark)
                         } else {
-                            mesh_connect::QrTheme::bluefin_light()
+                            mesh_connect::QrTheme::scan(mesh_connect::QrAppearance::Light)
                         };
                         match mesh_connect::qr_png(invite, &theme) {
                             Ok(bytes) => self.pick_save(code.clone(), bytes),

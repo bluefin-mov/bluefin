@@ -417,6 +417,21 @@ pub extern "system" fn Java_org_bluefin_android_NativeCore_decodeMeshImage(
             .unwrap_or(std::ptr::null_mut()),
     }
 }
+// The public catalogs use reqwest's Android platform verifier. Give it the
+// application class loader before any network worker can start a TLS handshake.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_bluefin_android_NativeCore_initializeTrust<'local>(
+    mut env: jni_verifier::EnvUnowned<'local>,
+    _: jni_verifier::objects::JClass<'local>,
+    context: jni_verifier::objects::JObject<'local>,
+) -> jni::sys::jboolean {
+    let result = env
+        .with_env(|env| rustls_platform_verifier::android::init_with_env(env, context))
+        .into_outcome();
+    matches!(result, jni_verifier::Outcome::Ok(())) as jni::sys::jboolean
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_bluefin_android_NativeCore_invoke(
     mut env: JNIEnv,

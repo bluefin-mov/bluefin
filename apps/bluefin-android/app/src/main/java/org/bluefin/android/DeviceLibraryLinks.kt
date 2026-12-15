@@ -74,7 +74,12 @@ internal class DeviceLibraryLinks(
                     retry = 0
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) {
-                    state.value = state.value.copy(message = "Connection saved. Bluefin will retry automatically.", retrying = true)
+                    // The listener can be offline before anyone has ever asked to pair.
+                    if (hasPending()) {
+                        state.value = state.value.copy(message = "Reconnecting to Bluefin…", retrying = true)
+                    } else if (state.value.retrying) {
+                        state.value = DeviceLibraryProgress()
+                    }
                     retry = minOf(retry + 1, delays.lastIndex)
                 }
                 wait(delays[retry].coerceAtLeast(1_000))

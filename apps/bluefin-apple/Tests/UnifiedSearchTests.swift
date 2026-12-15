@@ -6,6 +6,23 @@ import XCTest
 #endif
 
 @MainActor final class UnifiedSearchTests: XCTestCase {
+    func testOwnedResultComesBeforeAnExactExternalMatch() {
+        let owned = CatalogHit.library(.init(Id: "local", Name: "Stella and Sam", Type: "Series"))
+        let remote = CatalogHit.discovery(.init(id: "catalog", title: "Stella", overview: "", year: "2005",
+            kind: "series", availability: "unknown", tmdbId: 101, actions: [.init(id: "request", label: "Request")]))
+        let rows = CatalogWork.grouped([remote, owned], query: "stella", sort: .relevance)
+        XCTAssertEqual(rows.map(\.id), [owned.id, remote.id])
+        XCTAssertEqual(rows.last?.discovery?.actions.first?.id, "request")
+    }
+
+    func testSportsSearchMatchesTeamsAndLocalStations() {
+        var game = SportsFixtures.game()
+        game.channel_name = "KTVX-4"
+        XCTAssertTrue(game.matchesSearch("ktvx 4"))
+        XCTAssertTrue(game.matchesSearch("harbor herons"))
+        XCTAssertFalse(game.matchesSearch("unrelated"))
+    }
+
     func testCombinedSearchRanksExactTitlesAndKeepsAlternateSources() throws {
         let library = CatalogHit.library(.init(Id: "ours", Name: "Stella", Type: "Series", ProductionYear: 2005,
                                                ProviderIds: ["Tmdb": "101"]))

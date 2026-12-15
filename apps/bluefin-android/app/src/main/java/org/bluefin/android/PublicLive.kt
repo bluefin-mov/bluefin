@@ -3,6 +3,7 @@ package org.bluefin.android
 import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -181,12 +182,12 @@ object PublicLivePreference {
     LaunchedEffect(Unit) { while (true) { clock = Instant.now(); delay(30_000) } }
     LazyColumn(Modifier.fillMaxSize(), state = listState, verticalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Text("Live TV", style = MaterialTheme.typography.headlineMedium)
+            if (!television) Text("Live TV", style = MaterialTheme.typography.headlineMedium)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Show free channels")
                 Switch(checked = access.enabled, onCheckedChange = { setting { PublicLivePreference.set(context, it) } })
             }
-            Text("Public channels play without connecting a library. Programmes, advertising, regional availability and audio languages follow the broadcaster.")
+            Text("Free public channels. Availability and ads vary by broadcaster.", style = MaterialTheme.typography.bodySmall)
         }
         if (model.core.account != null) item {
             Text("Your channels", style = MaterialTheme.typography.titleLarge)
@@ -248,18 +249,18 @@ object PublicLivePreference {
                 PublicChannelArtwork(channel, Modifier.size(84.dp, 56.dp))
                 Column {
                     Text(channel.name, style = MaterialTheme.typography.titleLarge)
-                    Text(channel.description, style = MaterialTheme.typography.bodyMedium)
+                    Text(channel.description, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 }
             }
+            Button(onClick = play, enabled = enabled) { Text("Watch " + channel.name) }
             val current = programmes.filter { it.start <= clock && clock < it.end }.maxByOrNull { it.start }
             val next = programmes.filter { it.start > clock }.minByOrNull { it.start }
             val time = remember { DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withZone(ZoneId.systemDefault()) }
             for ((label, programme) in listOf("Now" to current, "Next" to next)) {
-                Text(if (programme == null) "$label  ·  No listing" else "$label  ·  ${time.format(programme.start)}  ${programme.title}",
-                    style = MaterialTheme.typography.titleMedium)
-                if (programme?.description?.isNotBlank() == true) Text(programme.description, maxLines = 2, style = MaterialTheme.typography.bodySmall)
+                if (programme == null) continue
+                Text("$label  ·  ${time.format(programme.start)}  ${programme.title}", style = MaterialTheme.typography.titleMedium)
+                if (programme.description?.isNotBlank() == true) Text(programme.description, maxLines = 2, style = MaterialTheme.typography.bodySmall)
             }
-            Button(onClick = play, enabled = enabled) { Text("Watch " + channel.name) }
             Text(channel.credit, style = MaterialTheme.typography.bodySmall)
             if (television) {
                 Text(channel.sourceUrl, style = MaterialTheme.typography.bodySmall)
@@ -269,5 +270,52 @@ object PublicLivePreference {
                 TextButton(onClick = { open(channel.licenseUrl) }) { Text("Rights and use terms") }
             }
         }
+    }
+}
+
+@Composable internal fun PublicChannelResults(core: CoreClient, query: String, play: (PublicLivePlayback) -> Unit) {
+    val context = LocalContext.current
+    val access = rememberPublicLiveAccess()
+    if (!access.enabled || query.isBlank()) return
+    val owner = core.account
+    fun current() = core.account == owner && PublicLivePreference.read(context) == access
+    var results by remember(access, owner, query) { mutableStateOf(emptyList<PublicLiveChannel>()) }
+    var notice by remember(access, owner, query) { mutableStateOf("") }
+    LaunchedEffect(access, owner, query) {
+        val builtIn = try {
+            core.publicLiveChannels().filter { access.permits(it.id) &&
+                (it.name.contains(query, true) || it.description.contains(query, true)) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { emptyList() }
+        if (!current()) return@LaunchedEffect
+        results = builtIn
+        if (access.directoryEnabled && query.toByteArray().size <= 120) {
+            try {
+                val page = core.publicLiveDirectory(access, query, null, ::current)
+                currentCoroutineContext().ensureActive()
+                if (current() && page.items.isNotEmpty()) {
+                    results = (builtIn + page.items.filter { access.permits(it.id) }).distinctBy { it.id }
+                    notice = page.notice
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* Keep any matching built-in channels. */ }
+        }
+    }
+    if (results.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Free live channels", style = MaterialTheme.typography.titleLarge)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(results, key = { it.id }) { channel ->
+                Card(onClick = { if (current() && access.permits(channel.id)) play(PublicLivePlayback(channel, access)) },
+                    modifier = Modifier.width(200.dp)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PublicChannelArtwork(channel, Modifier.size(84.dp, 56.dp))
+                        Text("Watch " + channel.name, style = MaterialTheme.typography.titleMedium)
+                        Text(channel.credit, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+        if (notice.isNotBlank()) Text(notice, style = MaterialTheme.typography.bodySmall)
     }
 }

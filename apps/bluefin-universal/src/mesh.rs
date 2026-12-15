@@ -2134,10 +2134,7 @@ pub fn qr_image(
     if text.is_empty() || text.len() > 4096 {
         return Err("QR text limit.".into());
     }
-    let theme = match appearance {
-        mesh_connect::QrAppearance::Light => mesh_connect::QrTheme::bluefin_light(),
-        mesh_connect::QrAppearance::Dark => mesh_connect::QrTheme::bluefin_dark(),
-    };
+    let theme = mesh_connect::QrTheme::scan(appearance);
     let (mime, bytes) = match format {
         "svg" => (
             "image/svg+xml",

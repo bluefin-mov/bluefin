@@ -2,6 +2,7 @@ package org.bluefin.android
 
 import android.content.Intent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -234,6 +235,10 @@ class MainActivity : ComponentActivity() {
     val openAccount = { accountScreen = true; deviceLinkScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false }
     val showDeviceCode = { openConnection(); deviceLinkIssueSerial++; deviceLinkIssueRequest = deviceLinkIssueSerial }
     val openLibraries = { librariesScreen = true; deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false }
+    val playChannel: (PublicLivePlayback) -> Unit = { selection ->
+        currentMusicOpen = false; freePlayback = null; livePlayback = selection
+        offline = false; queueIndex = null; playing = selection.channel.item
+    }
     val playFree: (FreeLibraryPlayback) -> Unit = { selection ->
         currentMusicOpen = false; livePlayback = null; freePlayback = selection; offline = false; queueIndex = null; playing = selection.item.libraryItem
     }
@@ -253,7 +258,7 @@ class MainActivity : ComponentActivity() {
             when (name) {
                 "Libraries & sources" -> librariesScreen = true
                 "Search" -> model.openSection("Search")
-                "Collections" -> model.openSection("Library")
+                "My library" -> model.openSection("Library")
                 "Queue" -> queueScreen = true
                 "Downloads" -> { downloadsScreen = true; if (model.core.account != null) model.downloads() }
                 else -> accountScreen = true
@@ -306,22 +311,22 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                model.section == "Library" && publicBrowse && !model.demo && model.selected == null ->
+                    FreeLibrariesHome(model.core, television, title = "My library", manage = openLibraries,
+                        search = { browse("Search") }, connect = openConnection, play = playFree)
                 model.section == "Home" && !model.demo && model.selected == null && model.homeShelves.isEmpty() ->
                     FreeLibrariesHome(model.core, television, manage = openLibraries,
                         search = { browse("Search") }, connect = openConnection, play = playFree)
                 publicBrowse && !model.demo && model.section in setOf("Movies", "TV Shows", "Music") && model.selected == null && model.query.isBlank() ->
                     FreeLibrariesHome(model.core, television, title = model.section,
-                        kinds = when (model.section) { "Movies" -> setOf("movie"); "TV Shows" -> setOf("episode"); else -> setOf("audio", "audiobook", "musicVideo") },
+                        kinds = when (model.section) { "Movies" -> setOf("movie"); "TV Shows" -> setOf("series", "episode"); else -> setOf("audio", "audiobook", "musicVideo") },
                         manage = openLibraries, search = { browse("Search") }, connect = openConnection, play = playFree)
                 (model.section == "Search" || publicBrowse && model.section in setOf("Movies", "TV Shows", "Music")) && model.selected == null ->
-                    SearchResultsScreen(model, television, browse, showDeviceCode) { offline = false; queueIndex = null; playing = it }
+                    SearchResultsScreen(model, television, browse, openLibraries, playFree, playChannel) { offline = false; queueIndex = null; playing = it }
                 model.section == "Live TV" && !model.demo && !libraryLiveTV -> PublicLiveScreen(model, television,
-                    openConnection, { libraryLiveTV = true }) { selection ->
-                        currentMusicOpen = false; freePlayback = null; livePlayback = selection
-                        offline = false; queueIndex = null; playing = selection.channel.item
-                    }
+                    openConnection, { libraryLiveTV = true }, playChannel)
                 model.section == "Sports" && !model.demo && model.selected == null ->
-                    PublicSportsScreen(model, television, openConnection) { model.select(it) }
+                    PublicSportsScreen(model, television, openConnection) { offline = false; queueIndex = null; playing = it }
                 disconnected -> ConnectionExplainer(model.section, when (model.section) {
                     "Sports" -> "Connect a library with sports listings to find games and channels you can watch."
                     "Live TV" -> "Connect a library with Live TV to browse its channels and program guide."
@@ -331,7 +336,7 @@ class MainActivity : ComponentActivity() {
                     if (item.audio) { offline = false; queueIndex = null; playing = item } else model.select(item)
                 }
                 else -> {
-                    Text(model.section, style = MaterialTheme.typography.headlineMedium)
+                    if (!television || model.selected != null) Text(model.section, style = MaterialTheme.typography.headlineMedium)
                     val detail = model.selected
                     if (detail != null) {
                         Detail(detail, model, { offline = false; queueIndex = null; playing = detail })
@@ -349,16 +354,12 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
+                            if (model.sportsListings.isNotEmpty()) item { BroadcastShelf(model) { offline = false; queueIndex = null; playing = it } }
                             item { FreeLibraryShelves(model.core, television, manage = openLibraries, play = playFree) }
                         }
                         if (model.homeShelves.isEmpty() && !model.busy) Text("Your Home fills from the media and activity on your server.")
                     } else if (model.section == "Sports") {
-                        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(model.sportsListings) { listing ->
-                                Text(listing.first, style = MaterialTheme.typography.titleMedium)
-                                listing.second?.let { channel -> Action("View " + channel.name) { model.select(channel) } }
-                            }
-                        }
+                        BroadcastShelf(model) { offline = false; queueIndex = null; playing = it }
                         if (model.sportsListings.isEmpty() && !model.busy) Text("No sports listings are available from this server.")
                     } else {
                         if (model.canBrowseAllEpisodes) Action("All episodes", !model.busy) { model.allSeriesEpisodes() }
@@ -390,10 +391,13 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable private fun SearchResultsScreen(model: LibraryModel, television: Boolean,
-    explore: (String) -> Unit, connect: () -> Unit, play: (LibraryItem) -> Unit) {
+    explore: (String) -> Unit, manage: () -> Unit, playFree: (FreeLibraryPlayback) -> Unit,
+    playChannel: (PublicLivePlayback) -> Unit, play: (LibraryItem) -> Unit) {
     val landing = model.section == "Search" && model.query.isBlank()
     var term by rememberSaveable(model.section, model.query) { mutableStateOf(model.query) }
     val search = remember { FocusRequester() }
+    val input = remember { FocusRequester() }
+    var advanced by rememberSaveable(model.section) { mutableStateOf(false) }
     val filters = model.searchFilters
     val openCatalogCopy: (LibraryItem) -> Unit = { item ->
         if (item.playable) play(item) else model.select(item)
@@ -409,22 +413,30 @@ class MainActivity : ComponentActivity() {
     val publicSearch = !model.demo && filters.studio == null && filters.tag == null && filters.collection == null && catalogQuery.length >= 2
     LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item(key = "search-controls") {
-            val controls: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextEntry(term, { term = it }, "Search titles, artists, and channels", television,
-                    modifier = Modifier.fillMaxWidth(), next = if (!model.busy) search else null,
+                    modifier = Modifier.fillMaxWidth().focusRequester(input), next = if (!model.busy) search else null,
                     imeAction = ImeAction.Search, submit = { if (!model.busy) model.submitSearch(term) })
-                Action("Search", !model.busy, Modifier.focusRequester(search)) { model.submitSearch(term) }
-                if (connected || model.demo) SearchRefinements(model)
-                else {
+                LaunchedEffect(model.section) {
+                    if (landing && !television) input.requestFocus()
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Action("Search", !model.busy, Modifier.focusRequester(search)) { model.submitSearch(term) }
+                    TextButton(onClick = { advanced = !advanced }) {
+                        Text(if (advanced) "Hide filters" else "Advanced search", color = MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+                if (advanced && (connected || model.demo)) SearchRefinements(model)
+                else if (advanced) {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(MediaSearchScope.ALL, MediaSearchScope.MOVIES, MediaSearchScope.SHOWS, MediaSearchScope.MUSIC).forEach { scope ->
+                        MediaSearchScope.entries.forEach { scope ->
                             FilterChip(selected = filters.scope == scope, onClick = { model.refine(MediaSearchFilters(scope = scope)) },
                                 label = { Text(when (scope) {
                                     MediaSearchScope.ALL -> "All media"
                                     MediaSearchScope.MOVIES -> "Movies"
                                     MediaSearchScope.SHOWS -> "TV Shows"
-                                    else -> "Music"
+                                    MediaSearchScope.LIVE -> "Live TV"
+                                    MediaSearchScope.MUSIC -> "Music"
                                 }) })
                         }
                     }
@@ -433,10 +445,53 @@ class MainActivity : ComponentActivity() {
                     else if (model.query.length < 2) Text("Search public catalogs for a movie, show, artist, album or song.")
                 }
             }
-            }
-            if (landing) SearchBrowseWelcome(television, connect, controls) else controls()
         }
         if (landing) item(key = "search-explore") { SearchBrowseExplore(television, explore) }
+        if (!landing && (connected || model.demo)) {
+            item(key = "library-label") { Text(if (model.demo) "Sample library" else "Your library", style = MaterialTheme.typography.titleLarge) }
+            items(model.rows, key = { "library-" + it.id }) { item ->
+                Row(Modifier.fillMaxWidth().combinedClickable(
+                    onClick = { openCatalogCopy(item) },
+                    onLongClickLabel = "Details", onLongClick = { model.select(item) }
+                ).padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    ItemArtwork(item, model, Modifier.size(if (television) 100.dp else 64.dp))
+                    Column {
+                        Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 2)
+                        Text(item.type, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            if (model.sportsListings.isNotEmpty()) item { BroadcastShelf(model, play) }
+            if (model.rows.isEmpty() && model.sportsListings.isEmpty() && !model.busy) item { Text("No matching items in your library.") }
+            if (model.hasMore) item { Action("Load more", !model.busy) { model.more() } }
+        }
+        if (publicSearch && !landing && filters.scope in setOf(MediaSearchScope.ALL, MediaSearchScope.LIVE)) {
+            item(key = "free-channels") { PublicChannelResults(model.core, catalogQuery, playChannel) }
+        }
+        if (publicSearch && connected && filters.scope != MediaSearchScope.LIVE) {
+            item(key = "connected-catalog") {
+                model.core.account?.let { owner ->
+                    key(owner, catalogQuery, filters.scope) {
+                        ConnectedCatalogResults(model.core, owner, catalogQuery, filters.scope)
+                    }
+                }
+            }
+        }
+        if (publicSearch && !landing) {
+            item(key = "free-libraries") {
+                val kinds = when (filters.scope) {
+                    MediaSearchScope.ALL -> null
+                    MediaSearchScope.MOVIES -> setOf("movie")
+                    MediaSearchScope.SHOWS -> setOf("series", "episode")
+                    MediaSearchScope.MUSIC -> setOf("audio", "audiobook", "musicVideo")
+                    MediaSearchScope.LIVE -> setOf("tvChannel")
+                }
+                key(model.core.account, catalogQuery, filters.scope) {
+                    FreeLibraryShelves(model.core, television, kinds, manage, playFree, query = catalogQuery)
+                }
+            }
+        }
         if (publicSearch && filters.scope in listOf(MediaSearchScope.ALL, MediaSearchScope.SHOWS)) {
             item(key = "public-tv") { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PublicTvResults(model.core, catalogQuery, openCatalogCopy)
@@ -451,12 +506,6 @@ class MainActivity : ComponentActivity() {
             item(key = "public-music") { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PublicMusicResults(model.core, catalogQuery, openCatalogCopy)
             } }
-        }
-        if (!landing && (connected || model.demo)) {
-            item(key = "library-label") { Text(if (model.demo) "Sample library" else "Your library", style = MaterialTheme.typography.titleLarge) }
-            items(model.rows, key = { "library-" + it.id }) { item -> LibraryTile(item, model) { openCatalogCopy(item) } }
-            if (model.rows.isEmpty() && !model.busy) item { Text("No matching items in your library.") }
-            if (model.hasMore) item { Action("Load more", !model.busy) { model.more() } }
         }
     }
 }
@@ -612,8 +661,10 @@ class MainActivity : ComponentActivity() {
 }
 @Composable private fun LibraryTile(item: LibraryItem, model: LibraryModel, click: () -> Unit) {
     var focus by remember { mutableStateOf(false) }
-    Card(onClick = click, modifier = Modifier.fillMaxWidth().onFocusChanged { focus = it.hasFocus }
-        .border(if (focus) 3.dp else 0.dp, if (focus) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(12.dp))) {
+    Card(modifier = Modifier.fillMaxWidth().onFocusChanged { focus = it.hasFocus }
+        .border(if (focus) 3.dp else 0.dp, if (focus) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(12.dp))
+        .combinedClickable(onClick = click, onLongClickLabel = "Details",
+            onLongClick = if (item.playable) ({ model.select(item) }) else null)) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val aspect = when (item.type) {
                 "Movie", "Series", "Season" -> 2f / 3f
@@ -625,7 +676,6 @@ class MainActivity : ComponentActivity() {
                 ItemArtwork(item, model, Modifier.fillMaxSize())
             }
             Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 2)
-            if (item.playable) TextButton(onClick = { model.select(item) }) { Text("Details") }
         }
     }
 }
@@ -715,8 +765,8 @@ class MainActivity : ComponentActivity() {
     val doneFocus = remember { FocusRequester() }
     val minimumWidth = with(LocalDensity.current) { 320.toDp() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val width = minOf(maxWidth, maxOf(320.dp, minimumWidth))
-        if (image != null) Image(image.asImageBitmap(), contentDescription = description,
+        val width = minOf(maxWidth, maxOf(if (television) 460.dp else 360.dp, minimumWidth))
+        if (image != null) Image(image.asImageBitmap(), contentDescription = description, filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
             modifier = Modifier.width(width).aspectRatio(image.width.toFloat() / image.height), contentScale = ContentScale.Fit)
         else Text(error.ifEmpty { "Preparing QR image…" })
     }
@@ -730,7 +780,7 @@ class MainActivity : ComponentActivity() {
                         Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                         Action("Done", modifier = Modifier.focusRequester(doneFocus)) { expanded = false }
                     }
-                    if (image != null) Image(image.asImageBitmap(), contentDescription = "Full-size " + description,
+                    if (image != null) Image(image.asImageBitmap(), contentDescription = "Full-size " + description, filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
                         modifier = Modifier.fillMaxWidth().weight(1f), contentScale = ContentScale.Fit)
                     else Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         Text(error.ifEmpty { "Preparing QR image…" })
