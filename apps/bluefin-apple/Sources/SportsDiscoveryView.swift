@@ -126,7 +126,7 @@ private struct SportsDiscoveryPage: View {
         request.key + "|" + String(describing: library.accountContext) + "|\(visible)|\(categoryActive)|\(scenePhase == .active)"
     }
     private var active: Bool { visible && categoryActive && scenePhase == .active }
-    private var displayed: SportsDiscoveryResponse? { feed.details ?? feed.response }
+    private var displayed: SportsDiscoveryResponse? { feed.displayed }
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
@@ -309,7 +309,7 @@ private struct SportsDiscoveryPage: View {
             ForEach(contest.participants) { person in participantLine(person) }
         }
         SportsDiscoveryLiveState(contest: contest, sport: response.competition?.sport ?? "")
-        ForEach(feed.details == nil ? feed.participants : contest.participants) { person in
+        ForEach(feed.displaysDetails ? contest.participants : feed.participants) { person in
             VStack(alignment: .leading, spacing: 10) {
                 if contest.participants.count > 2 {
                     participantLine(person)
@@ -332,9 +332,9 @@ private struct SportsDiscoveryPage: View {
                 }
             }.padding(16).background(BluefinStyle.secondaryBackground, in: RoundedRectangle(cornerRadius: 18))
         }
-        if feed.loadingDetails && feed.details == nil {
+        if feed.loadingDetails && !feed.displaysDetails {
             ProgressView("Loading play-by-play")
-        } else if contest.detailCapabilities.summary && feed.details == nil && feed.detailFailure == nil {
+        } else if contest.detailCapabilities.summary && !feed.displaysDetails && feed.detailFailure == nil {
             Button(feed.loadingDetails ? "Loading details" : feed.details == nil ? "Load statistics and play-by-play" : "Refresh statistics and play-by-play") {
                 run { current in await feed.loadDetails(current: current) }
             }.bluefinActionStyle().disabled(feed.loadingDetails)

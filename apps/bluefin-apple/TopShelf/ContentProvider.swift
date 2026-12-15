@@ -26,6 +26,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             item.expirationDate = snapshot.expires
             item.setImageURL(image, for: .screenScale1x)
             item.setImageURL(image, for: .screenScale2x)
+            item.previewVideoURL = snapshot.previewURL(for: card)
             item.displayAction = TVTopShelfAction(url: url)
             if card.playable == true, let action = snapshot.launchURL(for: card, play: true) {
                 item.playAction = TVTopShelfAction(url: action)

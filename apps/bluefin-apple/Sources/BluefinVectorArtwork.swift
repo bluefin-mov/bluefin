@@ -139,8 +139,8 @@ enum BluefinBrandDrawing {
         return path
     }()
 
-    /// Stabilize near-integer display pitches without reducing a small symbol
-    /// to one pixel per module or letting any cell cross the original clearance.
+    /// Center a regular pitch in the mark. Dense symbols need fractional
+    /// pitches on compact displays. Round to whole pixels when space permits.
     private static func matrixPlacement(_ qr: BluefinQrDrawing, in context: CGContext) -> (origin: CGPoint, step: CGFloat) {
         let cells = qr.squareModules.boundingBoxOfPath.union(qr.roundedModules.boundingBoxOfPath)
         let original = CGRect(x: qr.origin.x + cells.minX * qr.step,
@@ -155,26 +155,17 @@ enum BluefinBrandDrawing {
         guard scale.isFinite, scale > 0, abs(xAxis.y) < 0.000001, abs(yAxis.x) < 0.000001,
               abs(abs(yAxis.y) - scale) < 0.000001 else { return (qr.origin, qr.step) }
         let pitch = qr.step * scale
-        let pixelPitch = floor(pitch)
-        guard pixelPitch >= 2, (pitch - pixelPitch) / pitch <= 0.04 else {
-            return (qr.origin, qr.step)
-        }
-        let last = context.convertToDeviceSpace(CGPoint(x: original.maxX, y: original.maxY))
-        let device = CGRect(x: min(first.x, last.x), y: min(first.y, last.y),
-                            width: abs(last.x - first.x), height: abs(last.y - first.y))
-        let size = CGSize(width: cells.width * pixelPitch, height: cells.height * pixelPitch)
-        let lower = CGPoint(x: ceil(device.minX), y: ceil(device.minY))
-        let upper = CGPoint(x: floor(device.maxX - size.width), y: floor(device.maxY - size.height))
-        guard lower.x <= upper.x, lower.y <= upper.y else { return (qr.origin, qr.step) }
-        let left = min(max((device.midX - size.width / 2).rounded(), lower.x), upper.x)
-        let bottom = min(max((device.midY - size.height / 2).rounded(), lower.y), upper.y)
-        let corner = CGPoint(x: xAxis.x > 0 ? left : left + size.width,
-                             y: yAxis.y > 0 ? bottom : bottom + size.height)
+        let candidate: CGFloat = pitch < 1.5 ? 10.0 / 7.0 : pitch.rounded()
+        guard abs(pitch - candidate) / pitch <= 0.12 else { return (qr.origin, qr.step) }
+        let size = CGSize(width: cells.width * candidate, height: cells.height * candidate)
+        let center = context.convertToDeviceSpace(CGPoint(x: original.midX, y: original.midY))
+        let corner = CGPoint(x: (center.x - (xAxis.x > 0 ? 1 : -1) * size.width / 2).rounded(),
+                             y: (center.y - (yAxis.y > 0 ? 1 : -1) * size.height / 2).rounded())
         let origin = context.convertToUserSpace(corner)
-        let step = pixelPitch / scale
+        let step = candidate / scale
         let adjusted = CGRect(x: origin.x, y: origin.y,
                               width: cells.width * step, height: cells.height * step)
-        guard origin.x.isFinite, origin.y.isFinite, original.contains(adjusted) else {
+        guard canvas.contains(adjusted.insetBy(dx: -4 * step, dy: -4 * step)) else {
             return (qr.origin, qr.step)
         }
         return (CGPoint(x: origin.x - cells.minX * step, y: origin.y - cells.minY * step), step)
@@ -238,12 +229,22 @@ enum BluefinBrandDrawing {
             context.clip()
             context.translateBy(x: qr.origin.x, y: qr.origin.y)
             context.scaleBy(x: qr.step, y: qr.step)
+            // Preserve the original outline without competing with the three
+            // finder patterns. Decorative cells never enter the quiet zone.
+            context.setAlpha(0.24)
             context.setFillColor(qr.ink)
             context.addPath(qr.decorations)
             context.fillPath()
             context.restoreGState()
 
             context.saveGState()
+            let bounds = qr.squareModules.boundingBoxOfPath.union(qr.roundedModules.boundingBoxOfPath)
+            let placement = matrixPlacement(qr, in: context)
+            let clear = bounds.insetBy(dx: -4, dy: -4)
+            context.setFillColor(qr.paper)
+            context.fill(CGRect(x: placement.origin.x + clear.minX * placement.step,
+                                y: placement.origin.y + clear.minY * placement.step,
+                                width: clear.width * placement.step, height: clear.height * placement.step))
             context.setFillColor(qr.ink)
             context.setShouldAntialias(false)
             if let modules = pixelAlignedModules(qr, in: context) {

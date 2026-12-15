@@ -1,19 +1,21 @@
-//! Shared GPUI surface. Only the media sink and preference store are host-specific.
+//! Shared GPUI surface. Source policy, identities and playback stay in Bluefin's shared core.
 mod catalog;
+mod editions;
 #[cfg(target_family = "wasm")]
 #[path = "browser.rs"]
 mod host;
 #[cfg(not(target_family = "wasm"))]
 #[path = "desktop.rs"]
 mod host;
+mod search_input;
 mod texture;
-use catalog::{Shelf, TABS, Tile};
+use catalog::{Action, Availability, Shelf, Sort, Tile};
 use gpui::{
-    App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, RenderImage,
-    ScrollHandle, StyledImage, Window, WindowAppearance, WindowBounds, WindowOptions, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, size,
+    App, Bounds, Context, ElementInputHandler, FocusHandle, FontWeight, KeyDownEvent, ObjectFit,
+    RenderImage, ScrollHandle, StyledImage, Window, WindowAppearance, WindowBounds, WindowOptions,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, size,
 };
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 const NAVY: u32 = 0x071828;
 const SILVER: u32 = 0xa2acb0;
@@ -31,52 +33,68 @@ fn decode(bytes: &[u8]) -> Arc<RenderImage> {
             .to_rgba8(),
     )
 }
-
-// Use the same 24-point path data as the Android navigation bar.
 fn nav_icon(shelf: Shelf) -> gpui::Svg {
-    macro_rules! path {
-        ($name:literal) => {
-            include_str!(concat!(
-                "../../bluefin-android/app/src/main/res/drawable/bluefin_nav_",
-                $name,
-                ".xml"
-            ))
-        };
-    }
-    let vector = match shelf {
-        Shelf::Home => path!("home"),
-        Shelf::Movies => path!("movies"),
-        Shelf::Live => path!("live"),
-        Shelf::Music => path!("music"),
-        Shelf::Search => path!("search"),
+    let path = match shelf {
+        Shelf::Home => "M3 10 12 3l9 7M5 9v12h5v-7h4v7h5V9",
+        Shelf::Movies => "M4 3h16v18H4zM4 8h16M4 16h16M8 3v18M16 3v18",
+        Shelf::Music => {
+            "M9 18V5l11-2v13M9 7l11-2M9 18c0 2-5 4-6 1s6-5 6-1M20 16c0 2-5 4-6 1s6-5 6-1"
+        }
+        Shelf::Books => "M12 5v16M12 5C8 2 5 3 2 4v15c4-1 6-1 10 2 4-3 6-3 10-2V4c-3-1-6-2-10 1",
+        Shelf::Audiobooks => "M3 16v-4a9 9 0 0 1 18 0v4M3 14h4v7H3zM17 14h4v7h-4z",
+        Shelf::Live => "M3 7h18v14H3zM8 2l4 5 4-5M10 11l5 3-5 3z",
+        Shelf::Guide => "M3 5h18v16H3zM3 10h18M8 2v6M16 2v6M7 14h3M14 14h3M7 18h3",
+        Shelf::Search => "M16 16l6 6M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0",
+        Shelf::Sources => "M4 5h16M4 12h16M4 19h16M8 2v6M16 9v6M10 16v6",
+        Shelf::More => "M4 12h1M11 12h1M18 12h1",
     };
-    let d = vector
-        .split_once("android:pathData=\"")
-        .unwrap()
-        .1
-        .split('"')
-        .next()
-        .unwrap();
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{d}"/></svg>"#
-    );
-    gpui::svg().data(svg.as_bytes())
+    gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes())
 }
-
+struct Guide {
+    pending: Option<host::Pending>,
+    programs: Vec<catalog::Programme>,
+    error: String,
+    loaded: bool,
+}
+struct Reader {
+    tile: Tile,
+    pending: Option<host::Pending>,
+    pages: Vec<String>,
+    page: usize,
+}
 struct Bluefin {
     focus: FocusHandle,
     scroll: ScrollHandle,
     items: Vec<Tile>,
-    tab: usize,
+    preferences: Availability,
+    order: Vec<Shelf>,
+    shelf: Shelf,
     query: String,
+    searching: bool,
+    text_selection: Range<usize>,
+    marked: Option<Range<usize>>,
+    all_titles: bool,
+    creator: String,
+    category: String,
+    source: String,
+    sort: Sort,
+    parent: Option<Tile>,
+    detail: Option<Tile>,
+    reader: Option<Reader>,
+    guide: Guide,
+    editions: [editions::Page; 2],
     selected: usize,
     in_menu: bool,
     television: bool,
     error: String,
     player: Option<host::Player>,
+    playing: Option<Tile>,
     frame: Option<Arc<RenderImage>>,
     bunny: Arc<RenderImage>,
     sintel: Arc<RenderImage>,
+    spring: Arc<RenderImage>,
+    pride: Arc<RenderImage>,
+    pride_solo: Arc<RenderImage>,
     mark: Arc<RenderImage>,
     light_mark: Arc<RenderImage>,
     selection: Arc<RenderImage>,
@@ -86,16 +104,36 @@ impl Bluefin {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
-        let (items, error) = match host::preferences() {
-            Ok(p) => (catalog::load(&p), String::new()),
-            Err(e) => (vec![], e),
+        let (preferences, error) = match host::preferences() {
+            Ok(p) => (p, String::new()),
+            Err(e) => (Availability::default(), e),
         };
         Self {
+            items: catalog::load(&preferences),
+            order: catalog::ordered(&preferences.order),
+            preferences,
             focus,
-            items,
             error,
-            tab: 0,
+            shelf: Shelf::Home,
             query: String::new(),
+            searching: false,
+            text_selection: 0..0,
+            marked: None,
+            all_titles: false,
+            creator: String::new(),
+            category: String::new(),
+            source: String::new(),
+            sort: Sort::Featured,
+            parent: None,
+            detail: None,
+            reader: None,
+            editions: Default::default(),
+            guide: Guide {
+                pending: None,
+                programs: vec![],
+                error: String::new(),
+                loaded: false,
+            },
             selected: 0,
             in_menu: false,
             scroll: ScrollHandle::new(),
@@ -104,9 +142,13 @@ impl Bluefin {
             #[cfg(target_family = "wasm")]
             television: false,
             player: None,
+            playing: None,
             frame: None,
             bunny: decode(include_bytes!("../assets/bunny.webp")),
             sintel: decode(include_bytes!("../assets/sintel.jpg")),
+            spring: decode(include_bytes!("../assets/spring.jpg")),
+            pride: decode(include_bytes!("../assets/pride-audiobook.jpg")),
+            pride_solo: decode(include_bytes!("../assets/pride-audiobook-solo.jpg")),
             selection: image_for(texture::selection()),
             appearance: None,
             light_mark: {
@@ -127,39 +169,138 @@ impl Bluefin {
             )),
         }
     }
-    fn browse(&mut self, index: usize) {
-        self.tab = index;
+    fn reset_scroll(&mut self) {
+        self.scroll = ScrollHandle::new();
+    }
+    fn browse(&mut self, shelf: Shelf) {
+        if let Some(i) = editions::index(self.shelf) {
+            self.editions[i].leave();
+        }
+        self.shelf = shelf;
         self.selected = 0;
-        self.scroll.scroll_to_top_of_item(0);
+        self.parent = None;
+        self.detail = None;
+        self.reader = None;
+        self.all_titles = false;
+        self.creator.clear();
+        self.category.clear();
+        self.source.clear();
+        self.query.clear();
+        self.text_selection = 0..0;
+        self.marked = None;
+        self.searching = shelf == Shelf::Search;
+        self.reset_scroll();
     }
     fn results(&self) -> Vec<&Tile> {
-        self.items
-            .iter()
-            .filter(|t| catalog::matches(t, TABS[self.tab].0, &self.query))
-            .collect()
+        catalog::results(
+            &self.items,
+            self.shelf,
+            &self.query,
+            &self.category,
+            &self.source,
+            self.parent
+                .as_ref()
+                .map(|t| (t.source.as_str(), t.id.as_str())),
+            self.sort,
+        )
+        .into_iter()
+        .filter(|t| self.creator.is_empty() || t.subtitle == self.creator)
+        .filter(|t| {
+            self.parent.is_some()
+                || editions::index(self.shelf).is_none_or(|i| {
+                    self.editions[i].topic.is_empty() || t.source == "internet-archive"
+                })
+        })
+        .collect()
     }
-    fn play(&mut self, index: usize) {
-        let Some(tile) = self.results().get(index).copied() else {
-            return;
-        };
-        let result = host::preferences().and_then(|prefs| {
-            if prefs.permits(tile) {
-                host::Player::new(tile)
-            } else {
-                Err("This source has been turned off.".into())
-            }
-        });
-        self.selected = index;
+    fn activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
         self.error.clear();
-        match result {
-            Ok(player) => self.player = Some(player),
-            Err(error) => self.error = error,
+        self.searching = false;
+        self.detail = None;
+        let prefs = match host::preferences() {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = e;
+                return;
+            }
+        };
+        if !prefs.permits(&tile) {
+            self.error = "This title is unavailable with the current source choices.".into();
+            return;
+        }
+        match tile.action {
+            Action::Play => match host::Player::new(&tile) {
+                Ok(p) => {
+                    self.player = Some(p);
+                    self.playing = Some(tile);
+                }
+                Err(e) => self.error = e,
+            },
+            Action::Read => match host::read_book(&tile) {
+                Ok(pending) => {
+                    self.reader = Some(Reader {
+                        tile,
+                        pending: Some(pending),
+                        pages: vec![],
+                        page: 0,
+                    })
+                }
+                Err(e) => self.error = e,
+            },
+            Action::Chapters => {
+                self.parent = Some(tile);
+                self.selected = 0;
+                self.reset_scroll();
+            }
+            Action::Open => cx.open_url(&tile.source_url),
+        }
+    }
+    fn play(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(tile) = self.results().get(index).copied().cloned() {
+            self.selected = index;
+            self.activate(tile, cx);
         }
     }
     fn stop(&mut self, w: &mut Window) {
         self.player = None;
+        self.playing = None;
         if let Some(frame) = self.frame.take() {
             let _ = w.drop_image(frame);
+        }
+    }
+    fn reload(&mut self) {
+        match host::preferences() {
+            Ok(p) => {
+                self.editions = Default::default();
+                self.items = catalog::load(&p);
+                self.preferences = p;
+                self.guide.pending = None;
+                self.guide.loaded = false;
+                self.guide.programs.clear();
+                self.error.clear();
+                self.selected = 0;
+            }
+            Err(e) => self.error = e,
+        }
+    }
+    fn save_sources(&mut self, next: Availability) {
+        match host::save_sources(next.enabled, next.live, &next.country, &next.sources) {
+            Ok(()) => self.reload(),
+            Err(e) => self.error = e,
+        }
+    }
+    fn reorder(&mut self, index: usize, delta: isize) {
+        let to = index.saturating_add_signed(delta).min(self.order.len() - 1);
+        let mut order = self.order.clone();
+        let tab = order.remove(index);
+        order.insert(to, tab);
+        let names: Vec<_> = order.iter().map(|s| s.title().to_owned()).collect();
+        match host::save_order(&names) {
+            Ok(()) => {
+                self.order = order;
+                self.error.clear();
+            }
+            Err(e) => self.error = e,
         }
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -171,7 +312,71 @@ impl Bluefin {
                 "space" | "enter" => p.toggle(),
                 _ => return,
             }
+        } else if self.reader.is_some() || self.detail.is_some() {
+            match key {
+                "escape" | "back" => {
+                    self.reader = None;
+                    self.detail = None;
+                }
+                "right" if self.reader.is_some() => {
+                    let r = self.reader.as_mut().unwrap();
+                    r.page = (r.page + 1).min(r.pages.len().saturating_sub(1));
+                    self.reset_scroll();
+                }
+                "left" if self.reader.is_some() => {
+                    let r = self.reader.as_mut().unwrap();
+                    r.page = r.page.saturating_sub(1);
+                    self.reset_scroll();
+                }
+                _ => return,
+            }
+        } else if (e.keystroke.modifiers.platform || e.keystroke.modifiers.control) && key == "f"
+            || key == "/" && !self.searching
+        {
+            self.browse(Shelf::Search);
+        } else if self.searching {
+            match key {
+                "escape" | "down" | "enter" | "tab" => {
+                    self.searching = false;
+                    self.marked = None;
+                }
+                "backspace" => {
+                    if self.text_selection.is_empty() && self.text_selection.start > 0 {
+                        let end = search_input::byte_offset(&self.query, self.text_selection.start);
+                        let ch = self.query[..end].chars().next_back().unwrap();
+                        self.text_selection.start -= ch.len_utf16();
+                    }
+                    gpui::EntityInputHandler::replace_text_in_range(self, None, "", w, cx);
+                }
+                "a" if e.keystroke.modifiers.platform || e.keystroke.modifiers.control => {
+                    self.text_selection = 0..self.query.encode_utf16().count()
+                }
+                "v" if e.keystroke.modifiers.platform || e.keystroke.modifiers.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        gpui::EntityInputHandler::replace_text_in_range(self, None, &text, w, cx);
+                    }
+                }
+                "left" | "right" => {
+                    let byte = search_input::byte_offset(&self.query, self.text_selection.end);
+                    let cursor = if key == "left" {
+                        self.text_selection.start.saturating_sub(
+                            self.query[..byte]
+                                .chars()
+                                .next_back()
+                                .map_or(0, char::len_utf16),
+                        )
+                    } else {
+                        self.text_selection.end
+                            + self.query[byte..].chars().next().map_or(0, char::len_utf16)
+                    };
+                    self.text_selection = cursor..cursor;
+                }
+                _ => return,
+            }
         } else if self.in_menu {
+            let mut tabs = self.order[..4].to_vec();
+            tabs.push(Shelf::More);
+            let current = tabs.iter().position(|s| *s == self.shelf).unwrap_or(4);
             let delta = match key {
                 "up" if side => -1,
                 "down" if side => 1,
@@ -184,48 +389,150 @@ impl Bluefin {
                 _ => return,
             };
             if delta != 0 {
-                self.browse((self.tab as i32 + delta).rem_euclid(TABS.len() as i32) as usize);
+                self.browse(tabs[(current as i32 + delta).rem_euclid(5) as usize]);
             }
-        } else {
-            let count = self.results().len();
+        } else if self.shelf == Shelf::More {
             match key {
-                "tab" | "left" | "escape" => self.in_menu = true,
-                "up" if self.selected == 0 => self.in_menu = true,
-                "up" => self.selected -= 1,
-                "down" if self.selected + 1 < count => self.selected += 1,
-                "enter" => self.play(self.selected),
-                "backspace" if TABS[self.tab].0 == Shelf::Search => {
-                    self.query.pop();
-                    self.selected = 0;
+                "tab" | "escape" | "back" | "left" => self.in_menu = true,
+                "up" if e.keystroke.modifiers.alt => {
+                    self.reorder(self.selected, -1);
+                    self.selected = self.selected.saturating_sub(1);
                 }
-                _ if TABS[self.tab].0 == Shelf::Search
-                    && !e.keystroke.modifiers.platform
-                    && !e.keystroke.modifiers.control =>
-                {
-                    if let Some(s) = &e.keystroke.key_char {
-                        if self.query.len() < 256 {
-                            self.query.push_str(s);
-                            self.selected = 0;
+                "down" if e.keystroke.modifiers.alt => {
+                    self.reorder(self.selected, 1);
+                    self.selected = (self.selected + 1).min(self.order.len() - 1);
+                }
+                "up" => self.selected = self.selected.saturating_sub(1),
+                "down" => self.selected = (self.selected + 1).min(self.order.len() - 1),
+                "enter" | "space" => self.browse(self.order[self.selected]),
+                _ => return,
+            }
+            self.scroll.scroll_to_item(self.selected + 1);
+        } else if self.shelf == Shelf::Sources {
+            let sources = bluefin_catalog::free_libraries::sources(Some(&self.preferences.country));
+            match key {
+                "tab" | "escape" | "back" | "left" => self.in_menu = true,
+                "up" => self.selected = self.selected.saturating_sub(1),
+                "down" => self.selected = (self.selected + 1).min(sources.len() + 4),
+                "enter" | "space" => {
+                    let mut p = self.preferences.clone();
+                    match self.selected {
+                        0 => p.enabled = !p.enabled,
+                        1 => p.live = !p.live,
+                        2 => p.country = "unselected".into(),
+                        3 => p.country = "US".into(),
+                        index if index < sources.len() + 4 => {
+                            let id = &sources[index - 4].id;
+                            let on = p.sources.get(id).copied().unwrap_or(true);
+                            p.sources.insert(id.clone(), !on);
                         }
-                    } else if key == "space" {
-                        self.query.push(' ');
-                        self.selected = 0;
+                        _ => {
+                            self.reload();
+                            cx.notify();
+                            return;
+                        }
                     }
+                    let selected = self.selected;
+                    self.save_sources(p);
+                    self.selected = selected;
                 }
                 _ => return,
             }
-            let has_hero = self
-                .results()
-                .first()
-                .is_some_and(|item| self.artwork(item).is_some());
-            self.scroll
-                .scroll_to_item(if self.selected == 0 || has_hero {
-                    self.selected
-                } else {
-                    self.selected + 1
-                });
+            self.scroll.scroll_to_item(self.selected);
+        } else if self.shelf == Shelf::Guide {
+            let channels: Vec<_> = self
+                .items
+                .iter()
+                .filter(|t| t.shelf == Shelf::Live && t.category == "Television")
+                .cloned()
+                .collect();
+            match key {
+                "tab" | "escape" | "back" | "left" => self.in_menu = true,
+                "up" => self.selected = self.selected.saturating_sub(1),
+                "down" => self.selected = (self.selected + 1).min(channels.len().saturating_sub(1)),
+                "enter" | "space" => {
+                    if let Some(tile) = channels.get(self.selected) {
+                        self.activate(tile.clone(), cx);
+                    }
+                }
+                "right" if self.preferences.live => self.browse(Shelf::Live),
+                "right" => self.browse(Shelf::Sources),
+                "r" if self.preferences.live => self.request_guide(),
+                _ => return,
+            }
+        } else {
+            if matches!(key, "up" | "down" | "enter")
+                && self.parent.is_none()
+                && self.shelf != Shelf::Search
+            {
+                self.all_titles = true;
+            }
+            let count = self.results().len();
+            match key {
+                "escape" | "back" if self.parent.is_some() => {
+                    self.parent = None;
+                    self.selected = 0;
+                }
+                "back" | "escape" | "left" if self.shelf == Shelf::Live => {
+                    self.browse(Shelf::Guide)
+                }
+                "tab" | "left" | "escape" => self.in_menu = true,
+                "pagedown" if editions::index(self.shelf).is_some() && self.parent.is_none() => {
+                    if let Some(i) = editions::index(self.shelf)
+                        && (self.editions[i].next.is_some() || !self.editions[i].error.is_empty())
+                    {
+                        self.editions[i].fetch(&self.preferences, self.shelf);
+                    }
+                }
+                "up" if self.selected == 0 => self.in_menu = true,
+                "up" => self.selected -= 1,
+                "down" if self.selected + 1 < count => self.selected += 1,
+                "enter" => self.play(self.selected, cx),
+                _ => return,
+            }
+            self.scroll.scroll_to_item(self.selected + 1);
         }
+        cx.stop_propagation();
         cx.notify();
+    }
+    fn button(
+        &self,
+        id: &'static str,
+        label: impl Into<gpui::SharedString>,
+        ink: u32,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .when(
+                self.shelf == Shelf::Sources
+                    && !self.in_menu
+                    && match id {
+                        "libraries-enabled" => self.selected == 0,
+                        "live-enabled" => self.selected == 1,
+                        "country-none" => self.selected == 2,
+                        "country-us" => self.selected == 3,
+                        "reload" => {
+                            self.selected
+                                == bluefin_catalog::free_libraries::sources(Some(
+                                    &self.preferences.country,
+                                ))
+                                .len()
+                                    + 4
+                        }
+                        _ => false,
+                    },
+                |d| d.border_2().border_color(rgb(PERIWINKLE)),
+            )
+            .cursor_pointer()
+            .flex_none()
+            .rounded_full()
+            .px_4()
+            .py_2()
+            .bg(rgba((ink << 8) | 20))
+            .hover(|d| d.bg(rgba((ink << 8) | 40)))
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label.into())
     }
     fn nav(&self, side: bool, compact: bool, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let tint = |alpha| rgba((ink << 8) | alpha);
@@ -234,28 +541,27 @@ impl Bluefin {
             .flex()
             .flex_none()
             .border_1()
-            .border_color(tint(65))
+            .border_color(tint(50))
             .bg(linear_gradient(
                 125.,
-                linear_color_stop(tint(48), 0.),
-                linear_color_stop(tint(12), 1.),
+                linear_color_stop(tint(32), 0.),
+                linear_color_stop(tint(8), 1.),
             ))
-            .rounded(px(28.))
+            .rounded(px(24.))
             .p(px(6.))
             .gap(px(3.));
         if side {
             rail = rail
                 .flex_col()
-                .w(px(if compact { 154. } else { 206. }))
+                .w(px(if compact { 154. } else { 174. }))
                 .h_full()
-                .overflow_y_scroll()
                 .child(
                     div()
                         .flex()
                         .gap_2()
                         .items_center()
-                        .pl_3()
-                        .py_2()
+                        .px_3()
+                        .py_3()
                         .font_weight(FontWeight::BOLD)
                         .child(
                             img(if ink == NAVY {
@@ -263,15 +569,18 @@ impl Bluefin {
                             } else {
                                 self.mark.clone()
                             })
-                            .size(px(32.)),
+                            .size(px(28.)),
                         )
                         .child("Bluefin"),
                 );
         } else {
-            rail = rail.flex_row().justify_around().w_full();
+            rail = rail.flex_row().justify_between().w_full();
         }
-        for (i, (shelf, name)) in TABS.iter().copied().enumerate() {
-            let selected = self.tab == i;
+        let mut tabs = self.order[..4].to_vec();
+        tabs.push(Shelf::More);
+        for (i, shelf) in tabs.into_iter().enumerate() {
+            let selected = self.shelf == shelf
+                || shelf == Shelf::More && !self.order[..4].contains(&self.shelf);
             rail = rail.child(
                 div()
                     .id(("nav", i))
@@ -279,23 +588,16 @@ impl Bluefin {
                     .flex()
                     .items_center()
                     .rounded_full()
-                    .h(px(if compact && side { 44. } else { 52. }))
-                    .px(px(if side {
-                        14.
-                    } else if compact {
-                        5.
-                    } else {
-                        18.
-                    }))
-                    .text_size(px(if side {
-                        16.
-                    } else if compact {
-                        12.
-                    } else {
-                        17.
-                    }))
+                    .h(px(if compact && side { 44. } else { 50. }))
+                    .min_w_0()
+                    .when(side, |d| d.w_full().px_3().gap_2())
+                    .when(!side, |d| {
+                        d.flex_1().flex_col().justify_center().gap_1().px_1()
+                    })
+                    .text_size(px(if side { 15. } else { 11. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .relative()
+                    .overflow_hidden()
                     .when(selected, |d| {
                         d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)).child(
                             img(self.selection.clone())
@@ -309,31 +611,484 @@ impl Bluefin {
                     .when(selected && self.in_menu, |d| {
                         d.border_2().border_color(rgb(ink))
                     })
-                    .when(!selected, |d| d.hover(|d| d.bg(tint(34))))
-                    .when(!side && compact, |d| d.flex_col().justify_center().gap_1())
-                    .when(side || !compact, |d| d.gap_2())
+                    .when(!selected, |d| d.hover(|d| d.bg(tint(24))))
                     .child(
                         nav_icon(shelf)
-                            .size(px(if compact && !side { 17. } else { 21. }))
+                            .size(px(if side { 20. } else { 18. }))
                             .text_color(rgb(if selected { NAVY } else { ink })),
                     )
-                    .child(name)
+                    .child(div().relative().child(shelf.title()))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         w.focus(&this.focus, cx);
                         this.in_menu = false;
-                        this.browse(i);
+                        this.browse(shelf);
                         cx.notify();
                     })),
             );
         }
+        if side {
+            rail = rail
+                .child(div().flex_1())
+                .child(div().px_3().py_2().text_xs().child("Your public library"));
+        }
         rail
     }
     fn artwork(&self, t: &Tile) -> Option<Arc<RenderImage>> {
-        match t.id.as_str() {
-            "sample-bunny" => Some(self.bunny.clone()),
-            "sintel" => Some(self.sintel.clone()),
+        match (t.source.as_str(), t.parent.as_deref().unwrap_or(&t.id)) {
+            ("internet-archive", id) => self.editions[editions::index(t.shelf)?]
+                .images
+                .get(id)
+                .cloned(),
+            ("blender", "sample-bunny") => Some(self.bunny.clone()),
+            ("blender", "sintel") => Some(self.sintel.clone()),
+            ("commons", "commons-spring") => Some(self.spring.clone()),
+            ("librivox", "book-253") => Some(self.pride.clone()),
+            ("librivox", "book-254") => Some(self.pride_solo.clone()),
             _ => None,
         }
+    }
+    fn search_field(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let text = if self.query.is_empty() {
+            if self.searching {
+                "│ Titles, creators, sources…".to_owned()
+            } else {
+                "Titles, creators, sources…".to_owned()
+            }
+        } else if self.searching {
+            let offset = search_input::byte_offset(&self.query, self.text_selection.end);
+            format!("{}│{}", &self.query[..offset], &self.query[offset..])
+        } else {
+            self.query.clone()
+        };
+        div()
+            .id("search-field")
+            .relative()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_full()
+            .px_4()
+            .py_3()
+            .border_1()
+            .border_color(rgba((ink << 8) | if self.searching { 180 } else { 40 }))
+            .bg(rgba((ink << 8) | 12))
+            .child(nav_icon(Shelf::Search).size(px(20.)).text_color(rgb(ink)))
+            .child(div().flex_1().min_w_0().overflow_hidden().child(text))
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, w, cx| {
+                        w.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.searching = true;
+                w.focus(&this.focus, cx);
+                cx.notify();
+            }))
+    }
+    fn more(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut page = div().flex().flex_col().gap_3();
+        page = page.child(div().text_sm().child("Browse your library"));
+        for (i, shelf) in self.order.iter().copied().enumerate() {
+            page = page.child(
+                div()
+                    .id(("destination", i))
+                    .when(self.selected == i && !self.in_menu, |d| {
+                        d.border_2().border_color(rgb(PERIWINKLE))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgba((ink << 8) | 16))
+                    .cursor_pointer()
+                    .child(nav_icon(shelf).size(px(23.)).text_color(rgb(ink)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(shelf.title()),
+                    )
+                    .child("›")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.browse(shelf);
+                        cx.notify();
+                    })),
+            );
+        }
+        page = page.child(div().pt_4().text_xl().font_weight(FontWeight::BOLD).child("Customize navigation"))
+            .child(div().text_sm().child("The first four sections appear in the sidebar and tab bar. Changes are saved on this device."));
+        for (i, shelf) in self.order.iter().copied().enumerate() {
+            page = page.child(
+                div()
+                    .id(("reorder-row", i))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(div().w(px(26.)).text_sm().child(format!("{}", i + 1)))
+                    .child(div().flex_1().child(shelf.title()))
+                    .when(i > 0, |d| {
+                        d.child(self.button("move-up", "↑", ink).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.reorder(i, -1);
+                                cx.notify();
+                            },
+                        )))
+                    })
+                    .when(i + 1 < self.order.len(), |d| {
+                        d.child(self.button("move-down", "↓", ink).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.reorder(i, 1);
+                                cx.notify();
+                            },
+                        )))
+                    }),
+            );
+        }
+        page
+    }
+    fn sources(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.preferences;
+        let mut page = div().flex().flex_col().gap_3()
+            .child(div().text_sm().child("Source choices are stored on this device and apply to every title you open."))
+            .child(self.button("libraries-enabled", if p.enabled { "Public libraries · On" } else { "Public libraries · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.enabled = !p.enabled; this.save_sources(p); cx.notify(); })))
+            .child(self.button("live-enabled", if p.live { "Free live TV & radio · On" } else { "Free live TV & radio · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.live = !p.live; this.save_sources(p); cx.notify(); })))
+            .child(div().pt_3().text_xl().font_weight(FontWeight::BOLD).child("Content country"))
+            .child(div().text_sm().child("Public-domain book and audiobook sources require a United States content-country selection. Choose the country where you use Bluefin."))
+            .child(div().flex().flex_wrap().gap_2()
+                .child(self.button("country-none", if p.country == "unselected" { "✓ Not selected" } else { "Not selected" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "unselected".into(); this.save_sources(p); cx.notify(); })))
+                .child(self.button("country-us", if p.country == "US" { "✓ United States" } else { "United States" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "US".into(); this.save_sources(p); cx.notify(); })))
+                .when(p.country != "unselected" && p.country != "US", |d| d.child(div().px_4().py_2().child(format!("Current: {}", p.country)))))
+            .child(div().pt_3().text_xl().font_weight(FontWeight::BOLD).child("Libraries"));
+        for (i, source) in bluefin_catalog::free_libraries::sources(Some(&p.country))
+            .into_iter()
+            .enumerate()
+        {
+            let id = source.id.clone();
+            let on = p.sources.get(&source.id).copied().unwrap_or(true);
+            page = page.child(
+                div()
+                    .id(("source-row", i))
+                    .when(self.selected == i + 4 && !self.in_menu, |d| {
+                        d.border_2().border_color(rgb(PERIWINKLE))
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded_xl()
+                    .p_3()
+                    .bg(rgba((ink << 8) | 14))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(source.title),
+                            )
+                            .child(
+                                div()
+                                    .id(("source-toggle", i))
+                                    .cursor_pointer()
+                                    .rounded_full()
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgba((ink << 8) | 20))
+                                    .child(if on { "On" } else { "Off" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut p = this.preferences.clone();
+                                        p.sources.insert(id.clone(), !on);
+                                        this.save_sources(p);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_sm().child(source.description))
+                    .when_some(source.eligibility.reason, |d, reason| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(reason),
+                        )
+                    }),
+            );
+        }
+        page.child(
+            self.button("reload", "Refresh source choices", ink)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reload();
+                    cx.notify();
+                })),
+        )
+    }
+    fn discovery(
+        &self,
+        tiles: &[&Tile],
+        compact: bool,
+        portrait: bool,
+        _ink: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut page = div().flex().flex_col().gap_4().pb_4();
+        if self.shelf == Shelf::Music && self.creator.is_empty() {
+            let mut artists: Vec<(String, usize)> = Vec::new();
+            for tile in tiles {
+                if let Some((_, count)) =
+                    artists.iter_mut().find(|(name, _)| *name == tile.subtitle)
+                {
+                    *count += 1;
+                } else {
+                    artists.push((tile.subtitle.clone(), 1));
+                }
+            }
+            let mut row = div()
+                .id("artist-shelf")
+                .flex()
+                .w_full()
+                .gap_3()
+                .overflow_x_scroll();
+            for (i, (artist, count)) in artists.into_iter().enumerate() {
+                let label = artist.clone();
+                let initials: String = artist
+                    .split_whitespace()
+                    .filter_map(|s| s.chars().next())
+                    .take(2)
+                    .collect();
+                row = row.child(
+                    div()
+                        .id(("artist", i))
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(px(if portrait { 146. } else { 178. }))
+                        .gap_2()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w_full()
+                                .h(px(if portrait { 146. } else { 178. }))
+                                .rounded(px(24.))
+                                .overflow_hidden()
+                                .bg(rgb(PERIWINKLE))
+                                .child(
+                                    img(self.selection.clone())
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .rounded(px(24.)),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .text_size(px(48.))
+                                        .line_height(px(60.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(NAVY))
+                                        .child(initials),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(artist.clone()),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "{count} {}",
+                            if count == 1 { "track" } else { "tracks" }
+                        )))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.creator = label.clone();
+                            this.all_titles = false;
+                            this.selected = 0;
+                            this.reset_scroll();
+                            cx.notify();
+                        })),
+                );
+            }
+            page = page
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Artists"),
+                )
+                .child(row);
+        }
+        for (group, (title, mut rows)) in
+            catalog::shelves(tiles, self.shelf).into_iter().enumerate()
+        {
+            if self.sort == Sort::Featured {
+                // Don't put the featured cover or a second recording of the
+                // same work immediately beneath the hero. Keep every edition.
+                let is_book = editions::index(self.shelf).is_some();
+                let featured = tiles
+                    .first()
+                    .filter(|t| is_book && t.action != Action::Open && self.artwork(t).is_some());
+                rows.sort_by_key(|t| {
+                    (
+                        self.artwork(t).is_none(),
+                        featured.is_some_and(|f| {
+                            t.title.starts_with(&f.title) && t.subtitle == f.subtitle
+                        }),
+                    )
+                });
+            }
+            let mut row = div()
+                .id(("artwork-shelf", group))
+                .flex()
+                .w_full()
+                .gap_3()
+                .overflow_x_scroll();
+            for (i, tile) in rows.into_iter().enumerate() {
+                let t = tile.clone();
+                let detail = t.clone();
+                let action = t.clone();
+                let book = matches!(t.shelf, Shelf::Books | Shelf::Audiobooks);
+                let width = if book {
+                    if portrait { 144. } else { 164. }
+                } else if portrait {
+                    202.
+                } else if compact {
+                    214.
+                } else {
+                    252.
+                };
+                let height = if book { width } else { width * 0.59 };
+                let mut cover = div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .w_full()
+                    .h(px(height))
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(rgb(PERIWINKLE))
+                    .text_color(rgb(NAVY));
+                if let Some(art) = self.artwork(&t) {
+                    cover = cover.child(img(art).size_full().rounded_xl().object_fit(if book {
+                        ObjectFit::Contain
+                    } else {
+                        ObjectFit::Cover
+                    }));
+                } else {
+                    cover = cover
+                        .child(
+                            img(self.selection.clone())
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .rounded_xl(),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .p_3()
+                                .child(
+                                    nav_icon(t.shelf)
+                                        .size(px(if book { 42. } else { 38. }))
+                                        .text_color(rgb(NAVY)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_3()
+                                .right_3()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t.source_title.clone()),
+                        );
+                }
+                cover = cover.child(
+                    self.button("shelf-action", t.action.label(), SILVER)
+                        .absolute()
+                        .bottom_2()
+                        .right_2()
+                        .px_3()
+                        .py_1()
+                        .bg(rgba(0x071828e8))
+                        .text_color(rgb(SILVER))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.activate(action.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+                row = row.child(
+                    div()
+                        .id(("artwork-card", i))
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(px(width))
+                        .gap_2()
+                        .cursor_pointer()
+                        .child(cover)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .line_height(px(22.))
+                                .child(t.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_sm()
+                                .child(if t.shelf == Shelf::Live {
+                                    t.category.clone()
+                                } else {
+                                    t.subtitle.clone()
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.detail = Some(detail.clone());
+                            this.searching = false;
+                            cx.notify();
+                        })),
+                );
+            }
+            page = page
+                .child(
+                    div()
+                        .text_xl()
+                        .line_height(px(30.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(title),
+                )
+                .child(row);
+        }
+        page
     }
     fn library(
         &self,
@@ -343,8 +1098,8 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let filtered = self.results();
-        let search = TABS[self.tab].0 == Shelf::Search;
-        let wash = rgba((ink << 8) | 22);
+        let mut more_editions = None;
+        let wash = rgba((ink << 8) | 16);
         let mut list = div()
             .id("shelf")
             .flex()
@@ -354,145 +1109,452 @@ impl Bluefin {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .gap_2()
+            .gap_3()
             .px_2();
-        let mut header = div().flex().flex_col().flex_none().gap_2().pb_2();
-        if search {
-            header = header.child(div().bg(wash).rounded_full().px_4().py_3().child(
-                if self.query.is_empty() {
-                    "Search films, music and channels…".into()
-                } else {
-                    self.query.clone()
-                },
+        let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
+        let title = if !self.creator.is_empty() {
+            self.creator.as_str()
+        } else {
+            self.parent
+                .as_ref()
+                .map_or(self.shelf.title(), |t| t.title.as_str())
+        };
+        header = header.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(if compact { 28. } else { 36. }))
+                        .line_height(px(if compact { 38. } else { 46. }))
+                        .font_weight(FontWeight::BOLD)
+                        .child(title.to_owned()),
+                )
+                .when(
+                    self.shelf != Shelf::Search
+                        && self.shelf != Shelf::More
+                        && self.shelf != Shelf::Sources
+                        && self.shelf != Shelf::Guide,
+                    |d| {
+                        d.child(self.button("search", "Search", ink).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.browse(Shelf::Search);
+                                cx.notify();
+                            },
+                        )))
+                    },
+                ),
+        );
+        if self.shelf == Shelf::More {
+            return list
+                .child(header)
+                .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
+                .child(self.more(ink, cx));
+        }
+        if self.shelf == Shelf::Guide {
+            return list.child(header).child(self.guide(ink, cx));
+        }
+        if self.shelf == Shelf::Sources {
+            return list
+                .child(header)
+                .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
+                .child(self.sources(ink, cx));
+        }
+        if self.shelf == Shelf::Search {
+            header = header.child(self.search_field(ink, cx));
+        }
+        if !self.creator.is_empty() {
+            header = header.child(self.button("back-artist", "‹ All artists", ink).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.creator.clear();
+                    this.all_titles = false;
+                    this.selected = 0;
+                    cx.notify();
+                }),
             ));
         }
-        if !self.error.is_empty() {
-            header = header.child(self.error.clone());
+        if self.parent.is_none() && self.shelf != Shelf::Search {
+            header = header.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        self.button("discover-mode", "Discover", ink)
+                            .when(!self.all_titles, |d| {
+                                d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.all_titles = false;
+                                this.sort = Sort::Featured;
+                                this.selected = 0;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.button("all-titles-mode", "All titles", ink)
+                            .when(self.all_titles, |d| {
+                                d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.all_titles = true;
+                                this.selected = 0;
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
-        if let Some(first) = filtered.first() {
-            if let Some(art) = self.artwork(first) {
-                header = header.child(
-                    div()
-                        .id("hero")
-                        .flex()
-                        .when(portrait, |d| d.flex_col_reverse().w_full())
-                        .when(!portrait, |d| d.px_3().pt_4())
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .pt_2()
-                        .pb_3()
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .flex()
-                                .when(portrait, |d| d.w_full().flex_none())
-                                .when(!portrait, |d| d.flex_1())
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(if portrait {
-                                            28.
-                                        } else if compact {
-                                            34.
-                                        } else {
-                                            48.
-                                        }))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(first.title.clone()),
-                                )
-                                .child(div().text_sm().child(first.subtitle.clone()))
-                                .child(
-                                    div().flex().child(
-                                        div()
-                                            .rounded_full()
-                                            .bg(rgb(if self.selected == 0 && !self.in_menu {
-                                                PERIWINKLE
-                                            } else {
-                                                ink
-                                            }))
-                                            .text_color(rgb(
-                                                if ink == NAVY
-                                                    && (self.selected != 0 || self.in_menu)
-                                                {
-                                                    SILVER
-                                                } else {
-                                                    NAVY
-                                                },
-                                            ))
-                                            .px_4()
-                                            .py_2()
-                                            .child("Play"),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .w(gpui::relative(if portrait { 1. } else { 0.56 }))
-                                .flex_none()
-                                .h(px(if portrait {
-                                    190.
-                                } else if compact {
-                                    198.
-                                } else {
-                                    296.
-                                }))
-                                .rounded_xl()
-                                .overflow_hidden()
-                                .child(
-                                    img(art)
-                                        .size_full()
-                                        .rounded_xl()
-                                        .object_fit(ObjectFit::Cover),
-                                )
-                                .when(!portrait, |d| {
-                                    let base = if ink == NAVY { SILVER } else { NAVY };
-                                    d.child(div().absolute().inset_0().bg(linear_gradient(
-                                        90.,
-                                        linear_color_stop(rgb(base), 0.),
-                                        linear_color_stop(rgba(base << 8), 0.48),
-                                    )))
-                                }),
-                        )
+        if self.parent.is_some() {
+            header = header
+                .child(
+                    self.button("back-books", "‹ All books", ink)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.play(0);
+                            this.parent = None;
+                            this.selected = 0;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child("Every chapter supplied by the publisher, in its original order."),
+                );
+        } else {
+            let mut categories = Vec::new();
+            for item in self.items.iter().filter(|t| {
+                t.parent.is_none()
+                    && (self.shelf == Shelf::Home
+                        || self.shelf == Shelf::Search
+                        || t.shelf == self.shelf)
+            }) {
+                if !categories.contains(&item.category.as_str()) {
+                    categories.push(item.category.as_str());
+                }
+            }
+            if categories.len() > 1 && (self.shelf != Shelf::Home || self.all_titles) {
+                let mut chips = div().flex().flex_wrap().gap_2();
+                for (i, label) in std::iter::once("All").chain(categories).enumerate() {
+                    let category = if i == 0 { String::new() } else { label.into() };
+                    let active = category == self.category;
+                    chips = chips.child(
+                        div()
+                            .id(("category", i))
+                            .cursor_pointer()
+                            .rounded_full()
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .bg(if active {
+                                rgba((PERIWINKLE << 8) | 210)
+                            } else {
+                                wash
+                            })
+                            .when(active, |d| d.text_color(rgb(NAVY)))
+                            .child(label.to_owned())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.category = category.clone();
+                                this.selected = 0;
+                                this.reset_scroll();
+                                cx.notify();
+                            })),
+                    );
+                }
+                header = header.child(chips);
+            }
+            let source_label = if self.source.is_empty() {
+                "All sources".to_owned()
+            } else {
+                self.items
+                    .iter()
+                    .find(|t| t.source == self.source)
+                    .map_or(self.source.clone(), |t| t.source_title.clone())
+            };
+            header = header.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().child(format!(
+                        "{} {}",
+                        filtered.len(),
+                        if filtered.len() == 1 {
+                            "title"
+                        } else {
+                            "titles"
+                        }
+                    )))
+                    .child(
+                        self.button("filter-source", source_label, ink)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut sources = vec![String::new()];
+                                for item in this.items.iter().filter(|t| {
+                                    t.parent.is_none()
+                                        && (this.shelf == Shelf::Home
+                                            || this.shelf == Shelf::Search
+                                            || t.shelf == this.shelf)
+                                }) {
+                                    if !sources.contains(&item.source) {
+                                        sources.push(item.source.clone());
+                                    }
+                                }
+                                let index =
+                                    sources.iter().position(|s| *s == this.source).unwrap_or(0);
+                                this.source = sources[(index + 1) % sources.len()].clone();
+                                this.selected = 0;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.button("sort", self.sort.label(), ink)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.all_titles = true;
+                                this.sort = this.sort.next();
+                                this.selected = 0;
+                                this.reset_scroll();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if !self.error.is_empty() {
+            header = header.child(div().rounded_xl().p_3().bg(wash).child(self.error.clone()));
+        }
+        if self.shelf == Shelf::Live {
+            header = header.child(self.button("back-guide", "‹ Live TV guide", ink).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.browse(Shelf::Guide);
+                    cx.notify();
+                }),
+            ));
+        }
+        if let Some(i) = editions::index(self.shelf)
+            && self.parent.is_none()
+            && self.preferences.source_enabled("internet-archive")
+        {
+            let page = &self.editions[i];
+            let mut topics = div()
+                .id("edition-subjects")
+                .w_full()
+                .flex()
+                .gap_2()
+                .overflow_x_scroll();
+            for (n, topic) in editions::TOPICS.into_iter().enumerate() {
+                let active = page.topic == topic;
+                topics = topics.child(
+                    div()
+                        .id(("subject", n))
+                        .flex_none()
+                        .px_3()
+                        .py_2()
+                        .cursor_pointer()
+                        .rounded_full()
+                        .text_sm()
+                        .bg(if active {
+                            rgba((PERIWINKLE << 8) | 255)
+                        } else {
+                            wash
+                        })
+                        .when(active, |d| d.text_color(rgb(NAVY)))
+                        .child(if n == 0 { "All subjects" } else { topic })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.editions[i].topic == topic {
+                                return;
+                            }
+                            this.items.retain(|t| {
+                                t.source != "internet-archive" || t.shelf != this.shelf
+                            });
+                            this.editions[i] = Default::default();
+                            this.editions[i].topic = topic;
+                            this.selected = 0;
+                            this.source.clear();
+                            this.reset_scroll();
                             cx.notify();
                         })),
                 );
             }
-        } else if self.error.is_empty() {
-            header = header.child(if search {
-                "No matching titles"
-            } else {
-                "No titles from enabled sources"
-            });
-        }
-        list = list.child(header);
-        let mut previous = None;
-        for (index, item) in filtered.iter().enumerate() {
-            if index == 0 && self.artwork(item).is_some() {
-                continue;
-            }
-            let selected = index == self.selected && !self.in_menu;
-            let section = previous != Some(item.shelf);
-            previous = Some(item.shelf);
-            let mut block = div().flex().flex_col().flex_none().gap_2();
-            if section {
-                let title = match item.shelf {
-                    Shelf::Movies => "Free to watch",
-                    Shelf::Music => "Free to listen",
-                    _ => "Live TV & Radio",
-                };
-                block = block.child(
-                    div()
-                        .pt_2()
-                        .font_weight(FontWeight::BOLD)
-                        .text_xl()
-                        .child(title),
+            header = header.child(topics);
+            if page.loading() {
+                header = header.child(div().text_sm().child("Finding titles…"));
+            } else if page.next.is_some() || !page.error.is_empty() {
+                let mut controls = div().flex().items_center().flex_wrap().gap_2();
+                if !page.error.is_empty() {
+                    controls = controls.child(div().text_sm().child(page.error.clone()));
+                }
+                more_editions = Some(
+                    controls.child(
+                        self.button(
+                            "more-editions",
+                            if page.error.is_empty() {
+                                "Load more"
+                            } else {
+                                "Retry"
+                            },
+                            ink,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.editions[i].fetch(&this.preferences, this.shelf);
+                            cx.notify();
+                        })),
+                    ),
                 );
             }
+        }
+        let discovery = !self.all_titles && self.shelf != Shelf::Search && self.parent.is_none();
+        let hero = discovery
+            && matches!(
+                self.shelf,
+                Shelf::Home | Shelf::Movies | Shelf::Books | Shelf::Audiobooks
+            )
+            && self.query.is_empty()
+            && self.category.is_empty()
+            && self.source.is_empty()
+            && self.sort == Sort::Featured;
+        if hero {
+            if let Some(first) = filtered.first().filter(|t| t.action != Action::Open) {
+                let edition = editions::index(first.shelf).is_some();
+                if let Some(art) = self.artwork(first) {
+                    let tile = (*first).clone();
+                    header = header.child(
+                        div()
+                            .id("hero")
+                            .relative()
+                            .flex()
+                            .rounded(px(22.))
+                            .overflow_hidden()
+                            .bg(wash)
+                            .when(portrait, |d| d.flex_col_reverse())
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_4()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("FROM YOUR PUBLIC LIBRARY"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(if compact { 28. } else { 42. }))
+                                            .line_height(px(if compact { 36. } else { 50. }))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(first.title.clone()),
+                                    )
+                                    .child(div().text_sm().child(if edition {
+                                        first.subtitle.clone()
+                                    } else {
+                                        first.description.clone()
+                                    }))
+                                    .child(
+                                        div().flex().child(
+                                            self.button("hero-play", first.action.label(), ink)
+                                                .bg(rgb(PERIWINKLE))
+                                                .text_color(rgb(NAVY))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.activate(tile.clone(), cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                img(art)
+                                    .rounded(px(22.))
+                                    .when(portrait, |d| d.w_full())
+                                    .when(!portrait, |d| d.w(gpui::relative(0.49)))
+                                    .h(px(if edition {
+                                        185.
+                                    } else if portrait {
+                                        188.
+                                    } else if compact {
+                                        215.
+                                    } else {
+                                        280.
+                                    }))
+                                    .flex_none()
+                                    .object_fit(
+                                        if matches!(first.shelf, Shelf::Books | Shelf::Audiobooks) {
+                                            ObjectFit::Contain
+                                        } else {
+                                            ObjectFit::Cover
+                                        },
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+        if filtered.is_empty()
+            && !editions::index(self.shelf)
+                .is_some_and(|i| self.editions[i].loading() || !self.editions[i].error.is_empty())
+        {
+            let message = if self.shelf == Shelf::Search && !self.query.is_empty() {
+                "No matching titles. Try another title, creator or source."
+            } else if editions::index(self.shelf)
+                .is_some_and(|i| !self.editions[i].topic.is_empty())
+            {
+                "No matching titles. Try a different subject or load more."
+            } else if matches!(self.shelf, Shelf::Books | Shelf::Audiobooks)
+                && self.preferences.country != "US"
+            {
+                "Choose your content country in Sources to browse available books and complete audiobooks."
+            } else if !self.category.is_empty() || !self.source.is_empty() {
+                "No titles match these filters."
+            } else {
+                "No titles from enabled sources. Choose the public libraries you want to browse in Sources."
+            };
+            header = header
+                .child(div().rounded_xl().p_4().bg(wash).child(message))
+                .child(
+                    self.button("empty-sources", "Manage sources", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browse(Shelf::Sources);
+                            cx.notify();
+                        })),
+                );
+        }
+        list = list.child(header);
+        if discovery && !filtered.is_empty() {
+            return list
+                .child(self.discovery(&filtered, compact, portrait, ink, cx))
+                .children(more_editions);
+        }
+        let mut previous = None;
+        for (index, item) in filtered.iter().enumerate() {
+            if hero && index == 0 && self.artwork(item).is_some() {
+                continue;
+            }
+            let selected = index == self.selected && !self.in_menu && !self.searching;
+            let mut block = div()
+                .id(("block", index))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_2();
+            if previous != Some(item.shelf)
+                && (self.shelf == Shelf::Home || self.shelf == Shelf::Search)
+                && self.sort == Sort::Featured
+            {
+                block = block.child(
+                    div()
+                        .pt_3()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child(item.shelf.title()),
+                );
+            }
+            previous = Some(item.shelf);
+            let tile = (*item).clone();
+            let action_tile = tile.clone();
             let mut row = div()
                 .id(("title", index))
                 .cursor_pointer()
@@ -502,48 +1564,371 @@ impl Bluefin {
                 .rounded_xl()
                 .p_3()
                 .bg(wash)
-                .when(selected, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
-                .when(!selected, |d| d.hover(|d| d.bg(rgba((ink << 8) | 44))));
+                .when(selected, |d| {
+                    d.bg(rgba((PERIWINKLE << 8) | 190)).text_color(rgb(NAVY))
+                })
+                .when(!selected, |d| d.hover(|d| d.bg(rgba((ink << 8) | 28))));
             if let Some(art) = self.artwork(item) {
                 row = row.child(
                     img(art)
-                        .w(px(84.))
-                        .h(px(52.))
+                        .w(px(if portrait { 58. } else { 84. }))
+                        .h(px(54.))
                         .object_fit(ObjectFit::Cover)
                         .rounded_md(),
                 );
+            } else {
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(48.))
+                        .flex_none()
+                        .rounded_lg()
+                        .bg(rgba((ink << 8) | 12))
+                        .child(
+                            nav_icon(item.shelf)
+                                .size(px(23.))
+                                .text_color(rgb(if selected { NAVY } else { ink })),
+                        ),
+                );
             }
-            list = list.child(
-                block.child(
-                    row.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(item.title.clone()),
-                            )
-                            .child(div().text_sm().child(item.subtitle.clone())),
-                    )
-                    .child("Play")
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        w.focus(&this.focus, cx);
-                        this.in_menu = false;
-                        this.play(index);
-                        cx.notify();
-                    })),
-                ),
+            row = row
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(item.title.clone()),
+                        )
+                        .child(div().text_sm().child(if item.shelf == Shelf::Live {
+                            item.category.clone()
+                        } else {
+                            item.subtitle.clone()
+                        }))
+                        .when(!portrait, |d| {
+                            d.child(div().text_xs().child(item.source_title.clone()))
+                        }),
+                )
+                .child(
+                    self.button("activate", item.action.label(), ink)
+                        .px_3()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.selected = index;
+                            this.activate(action_tile.clone(), cx);
+                            cx.notify();
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    w.focus(&this.focus, cx);
+                    this.searching = false;
+                    this.selected = index;
+                    this.detail = Some(tile.clone());
+                    cx.notify();
+                }));
+            list = list.child(block.child(row));
+        }
+        list.children(more_editions).child(
+            div()
+                .py_3()
+                .text_xs()
+                .child("Publisher credits and source permissions accompany every title."),
+        )
+    }
+    fn request_guide(&mut self) {
+        self.guide.programs.clear();
+        self.guide.error.clear();
+        self.guide.loaded = true;
+        match host::guide() {
+            Ok(p) => self.guide.pending = Some(p),
+            Err(e) => self.guide.error = e,
+        }
+    }
+    fn guide(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut page = div().flex().flex_col().gap_3();
+        if !self.preferences.live {
+            return page
+                .child("Turn on public live TV in Sources to see the guide.")
+                .child(
+                    self.button("live-settings", "Sources", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browse(Shelf::Sources);
+                            cx.notify();
+                        })),
+                );
+        }
+        page = page.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(self.button("explore-live", "Explore TV & radio", ink).on_click(cx.listener(|this, _, _, cx| { this.browse(Shelf::Live); cx.notify(); })))
+                .child(div().flex_1().text_sm().child("Broadcaster programmes · All times UTC"))
+                .child(self.button("refresh-guide", "Refresh", ink).on_click(cx.listener(|this, _, _, cx| { this.request_guide(); cx.notify(); }))))
+            .child(div().text_sm().child("Schedules are supplied by the broadcaster and can change. Select a programme to watch its live channel."));
+        if self.guide.pending.is_some() {
+            page = page.child(div().p_3().child("Loading broadcaster schedules…"));
+        }
+        if !self.guide.error.is_empty() {
+            page = page.child(
+                div()
+                    .rounded_xl()
+                    .p_3()
+                    .bg(rgba((ink << 8) | 16))
+                    .child(self.guide.error.clone()),
             );
         }
-        list.child(
+        for (i, channel) in self
+            .items
+            .iter()
+            .filter(|t| t.shelf == Shelf::Live && t.category == "Television")
+            .enumerate()
+        {
+            let tile = channel.clone();
+            let url = channel.source_url.clone();
+            let mut section = div()
+                .id(("guide-channel", i))
+                .when(self.selected == i && !self.in_menu, |d| {
+                    d.border_1()
+                        .border_color(rgb(PERIWINKLE))
+                        .rounded_xl()
+                        .p_2()
+                })
+                .flex()
+                .flex_col()
+                .gap_2()
+                .py_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .child(channel.title.clone()),
+                        )
+                        .child(
+                            self.button("guide-play", "Watch live", ink)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.activate(tile.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            self.button("guide-source", "Broadcaster ↗", ink)
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        ),
+                );
+            let programs: Vec<_> = self
+                .guide
+                .programs
+                .iter()
+                .filter(|p| p.channel_id == channel.id)
+                .collect();
+            if programs.is_empty() && self.guide.pending.is_none() {
+                section = section.child(div().text_sm().child(
+                    "No programme schedule available. The live stream may still be on air.",
+                ));
+            }
+            for (j, p) in programs.iter().enumerate() {
+                let tile = channel.clone();
+                section = section.child(
+                    div()
+                        .id(("programme", j))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_3()
+                        .rounded_xl()
+                        .bg(rgba((ink << 8) | 16))
+                        .hover(|d| d.bg(rgba((ink << 8) | 28)))
+                        .child(div().text_xs().child(format!(
+                            "{} · {}–{} UTC",
+                            &p.start[..10],
+                            &p.start[11..16],
+                            &p.end[11..16]
+                        )))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(p.title.clone()),
+                        )
+                        .when(!p.description.is_empty(), |d| {
+                            d.child(div().text_sm().child(p.description.clone()))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.activate(tile.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            page = page.child(section);
+        }
+        page
+    }
+    fn detail(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.detail.as_ref().unwrap();
+        let tile = t.clone();
+        let url = t.source_url.clone();
+        div()
+            .id("detail")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_4()
+            .p_3()
+            .child(
+                div().flex().child(
+                    self.button("close-detail", "‹ Back to library", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.detail = None;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when_some(self.artwork(t), |d, art| {
+                d.child(
+                    img(art)
+                        .w_full()
+                        .h(px(240.))
+                        .object_fit(ObjectFit::Contain)
+                        .rounded_xl(),
+                )
+            })
+            .child(
+                div()
+                    .text_3xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child(t.title.clone()),
+            )
+            .child(div().child(t.subtitle.clone()))
+            .child(
+                div()
+                    .text_sm()
+                    .child(format!("{} · {}", t.category, t.source_title)),
+            )
+            .child(div().child(t.description.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        self.button("detail-activate", t.action.label(), ink)
+                            .bg(rgb(PERIWINKLE))
+                            .text_color(rgb(NAVY))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.activate(tile.clone(), cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.button(
+                            "detail-source",
+                            if t.shelf == Shelf::Live {
+                                "Broadcaster & schedule ↗"
+                            } else {
+                                "Open source ↗"
+                            },
+                            ink,
+                        )
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                    ),
+            )
+            .child(div().text_sm().child(t.credit.clone()))
+    }
+    fn reader(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let reader = self.reader.as_ref().unwrap();
+        let url = reader.tile.source_url.clone();
+        let mut view = div().flex().flex_col().flex_1().min_h_0().gap_3().child(
             div()
-                .text_xs()
-                .py_3()
-                .child("Big Buck Bunny (2008) and Sintel (2010) © Blender Foundation · CC BY 3.0"),
-        )
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    self.button("close-reader", "‹ Library", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reader = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_weight(FontWeight::BOLD)
+                        .child(reader.tile.title.clone()),
+                )
+                .child(
+                    self.button("reader-source", "Open source ↗", ink)
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                ),
+        );
+        if reader.pending.is_some() {
+            return view.child(div().p_4().child("Loading the complete reviewed edition…"));
+        }
+        if !self.error.is_empty() {
+            view = view.child(div().p_3().child(self.error.clone()));
+        }
+        if let Some(text) = reader.pages.get(reader.page) {
+            view = view
+                .child(
+                    div()
+                        .id("book-text")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .px_4()
+                        .py_3()
+                        .text_size(px(18.))
+                        .line_height(px(29.))
+                        .child(text.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            self.button("previous-page", "‹ Previous", ink)
+                                .when(reader.page == 0, |d| d.opacity(0.4))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let r = this.reader.as_mut().unwrap();
+                                    r.page = r.page.saturating_sub(1);
+                                    this.reset_scroll();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "{} / {}",
+                            reader.page + 1,
+                            reader.pages.len()
+                        )))
+                        .child(
+                            self.button("next-page", "Next ›", ink)
+                                .when(reader.page + 1 == reader.pages.len(), |d| d.opacity(0.4))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let r = this.reader.as_mut().unwrap();
+                                    r.page = (r.page + 1).min(r.pages.len() - 1);
+                                    this.reset_scroll();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().text_xs().child(reader.tile.credit.clone()));
+        }
+        view
     }
     fn playback(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let player = self.player.as_ref().unwrap();
@@ -556,7 +1941,7 @@ impl Bluefin {
         if !finished && !paused {
             w.request_animation_frame();
         }
-        let tile = self.results()[self.selected];
+        let tile = self.playing.as_ref().unwrap();
         let mut view = div().flex().flex_col().size_full().gap_2().child(
             div()
                 .flex()
@@ -612,11 +1997,92 @@ impl Bluefin {
             );
         }
 
+        if let Some(parent) = tile.parent.as_ref() {
+            let siblings: Vec<_> = self
+                .items
+                .iter()
+                .filter(|t| t.source == tile.source && t.parent.as_ref() == Some(parent))
+                .collect();
+            if let Some(index) = siblings.iter().position(|t| t.id == tile.id) {
+                let mut chapters = div().flex().flex_wrap().items_center().gap_3();
+                if index > 0 {
+                    let previous = siblings[index - 1].clone();
+                    chapters = chapters.child(
+                        self.button("previous-chapter", "‹ Previous chapter", SILVER)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.stop(w);
+                                this.activate(previous.clone(), cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+                chapters = chapters.child(div().text_sm().child(format!(
+                    "Chapter {} of {}",
+                    index + 1,
+                    siblings.len()
+                )));
+                if index + 1 < siblings.len() {
+                    let next = siblings[index + 1].clone();
+                    chapters = chapters.child(
+                        self.button("next-chapter", "Next chapter ›", SILVER)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.stop(w);
+                                this.activate(next.clone(), cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+                view = view.child(chapters);
+            }
+        }
         view
     }
 }
 impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(i) = editions::index(self.shelf)
+            && self.editions[i].poll(&self.preferences, self.shelf, &mut self.items)
+        {
+            w.request_animation_frame();
+        }
+        if self.shelf == Shelf::Guide && self.preferences.live && !self.guide.loaded {
+            self.request_guide();
+        }
+        if let Some(result) = self.guide.pending.as_ref().and_then(host::Pending::poll) {
+            self.guide.pending = None;
+            match result.and_then(|value| catalog::guide_response(&value)) {
+                Ok((programs, unavailable)) => {
+                    self.guide.programs = programs;
+                    if unavailable {
+                        self.guide.error =
+                            "Some broadcaster schedules are temporarily unavailable.".into();
+                    }
+                }
+                Err(e) => self.guide.error = e,
+            }
+        }
+        if self.guide.pending.is_some() {
+            w.request_animation_frame();
+        }
+        if let Some(reader) = &mut self.reader {
+            if let Some(result) = reader.pending.as_ref().and_then(host::Pending::poll) {
+                reader.pending = None;
+                let result = result.and_then(|response| {
+                    let input = host::preferences()?.book_request(&reader.tile)?;
+                    bluefin_catalog::free_books::complete_response(&input, &response)
+                        .map_err(str::to_owned)
+                });
+                match result {
+                    Ok(value) => {
+                        reader.pages = catalog::book_pages(value["text"].as_str().unwrap_or(""));
+                    }
+                    Err(e) => self.error = e,
+                }
+            }
+            if reader.pending.is_some() {
+                w.request_animation_frame();
+            }
+        }
         let dark = matches!(
             self.appearance.unwrap_or_else(|| w.appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -639,13 +2105,20 @@ impl Render for Bluefin {
             return root.child(self.playback(w, cx));
         }
         let menu = self.nav(side, compact, ink, cx).into_any_element();
-        let library = self.library(compact, size.width < px(580.), ink, cx);
-        if side {
-            root.flex_row().child(menu).child(library)
-        } else if self.television {
-            root.flex_col().child(menu).child(library)
+        let page = if self.reader.is_some() {
+            self.reader(ink, cx).into_any_element()
+        } else if self.detail.is_some() {
+            self.detail(ink, cx).into_any_element()
         } else {
-            root.flex_col().child(library).child(menu)
+            self.library(compact, size.width < px(580.), ink, cx)
+                .into_any_element()
+        };
+        if side {
+            root.flex_row().child(menu).child(page)
+        } else if self.television {
+            root.flex_col().child(menu).child(page)
+        } else {
+            root.flex_col().child(page).child(menu)
         }
     }
 }
@@ -690,12 +2163,24 @@ fn capture_layouts() {
         Arc::new(()),
         gpui_platform::current_headless_renderer,
     );
-    for (name, width, height, tv) in [
-        ("desktop", 1180., 760., false),
-        ("phone", 390., 844., false),
-        ("tv", 1280., 720., true),
-        ("landscape", 844., 390., false),
-        ("dark", 844., 390., false),
+    for (name, width, height, tv, shelf) in [
+        ("desktop", 1180., 760., false, Shelf::Home),
+        ("phone", 390., 844., false, Shelf::Home),
+        ("tv", 1280., 720., true, Shelf::Home),
+        ("landscape", 844., 390., false, Shelf::Home),
+        ("dark", 844., 390., false, Shelf::Home),
+        ("books", 1180., 760., false, Shelf::Books),
+        ("books-phone", 390., 844., false, Shelf::Books),
+        ("audiobooks", 1180., 760., false, Shelf::Audiobooks),
+        ("movies", 1180., 760., false, Shelf::Movies),
+        ("music", 1180., 760., false, Shelf::Music),
+        ("music-phone", 390., 844., false, Shelf::Music),
+        ("all-books", 1180., 760., false, Shelf::Books),
+        ("live", 1180., 760., false, Shelf::Live),
+        ("guide", 1180., 760., false, Shelf::Guide),
+        ("more-phone", 390., 844., false, Shelf::More),
+        ("sources-phone", 390., 844., false, Shelf::Sources),
+        ("search-phone", 390., 844., false, Shelf::Search),
     ] {
         let handle = app
             .open_window(size(px(width), px(height)), |w, cx| {
@@ -705,21 +2190,136 @@ fn capture_layouts() {
                     if name == "dark" {
                         root.appearance = Some(WindowAppearance::Dark);
                     }
-                    root.items = catalog::load(&catalog::Availability {
-                        movies: true,
-                        music: true,
+                    root.preferences = Availability {
+                        enabled: true,
                         live: true,
+                        country: "US".into(),
                         ..Default::default()
-                    });
+                    };
+                    root.items = catalog::load(&root.preferences);
                     root.error.clear();
+                    root.browse(shelf);
+                    // Network checks are explicit. The default run remains deterministic.
+                    if let Some(i) = editions::index(shelf) {
+                        if std::env::var_os("BLUEFIN_RENDER_PUBLISHER").is_some()
+                            && matches!(name, "audiobooks" | "books")
+                        {
+                            let start = std::time::Instant::now();
+                            while root.editions[i].poll(&root.preferences, shelf, &mut root.items) {
+                                assert!(start.elapsed().as_secs() < 75, "Publisher timed out");
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                            assert!(
+                                root.editions[i].error.is_empty(),
+                                "{}",
+                                root.editions[i].error
+                            );
+                            assert!(!root.editions[i].images.is_empty());
+                        } else {
+                            root.editions[i].started = true;
+                        }
+                    }
+                    if name == "all-books" {
+                        root.all_titles = true;
+                    }
+                    if shelf == Shelf::Guide {
+                        root.guide.loaded = true;
+                    }
+                    if shelf == Shelf::Search {
+                        root.query = "bunny".into();
+                        root.text_selection = 5..5;
+                    }
                     root
                 })
             })
             .unwrap();
         app.run_until_parked();
+        handle
+            .update(&mut app, |root, _, _| {
+                assert_eq!(
+                    root.scroll.offset().y,
+                    px(0.),
+                    "{name}: initial content is clipped"
+                )
+            })
+            .unwrap();
         let image = app.capture_screenshot(handle.into()).unwrap();
         assert_eq!(image.width() * height as u32, image.height() * width as u32);
         assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+        if width == 390. {
+            let scale = image.width() as f32 / width;
+            for slot in 0..5 {
+                let left = ((10. + slot as f32 * 74.) * scale) as u32;
+                let right = (left + (74. * scale) as u32).min(image.width());
+                let top = ((height - 70.) * scale) as u32;
+                let bottom = ((height - 10.) * scale) as u32;
+                let ink = (top..bottom)
+                    .flat_map(|y| (left..right).map(move |x| (x, y)))
+                    .filter(|(x, y)| {
+                        let p = image.get_pixel(*x, *y);
+                        u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]) < 200
+                    })
+                    .count();
+                assert!(
+                    ink > 30,
+                    "{name}: navigation slot {slot} is missing ({ink} ink pixels)"
+                );
+            }
+        }
         image.save(folder.join(format!("{name}.png"))).unwrap();
     }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+#[test]
+fn remote_navigation_and_unicode_input_are_usable() {
+    use gpui::{EntityInputHandler, Keystroke};
+    let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+    let window = app
+        .open_window(size(px(390.), px(844.)), |w, cx| {
+            cx.new(|cx| Bluefin::new(w, cx))
+        })
+        .unwrap();
+    window
+        .update(&mut app, |root, w, cx| {
+            root.order = catalog::ordered(&[]);
+            root.browse(Shelf::More);
+            let event = |key: &str| KeyDownEvent {
+                keystroke: Keystroke::parse(key).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            root.key(&event("down"), w, cx);
+            assert_eq!(root.selected, 1);
+            root.key(&event("enter"), w, cx);
+            assert_eq!(root.shelf, Shelf::Movies);
+            root.preferences.live = true;
+            root.browse(Shelf::Guide);
+            root.key(&event("right"), w, cx);
+            assert_eq!(root.shelf, Shelf::Live);
+            root.key(&event("left"), w, cx);
+            assert_eq!(root.shelf, Shelf::Guide);
+            root.preferences.live = false;
+            root.key(&event("right"), w, cx);
+            assert_eq!(root.shelf, Shelf::Sources);
+            root.browse(Shelf::Search);
+            root.replace_text_in_range(None, "🌊 café 日本語", w, cx);
+            assert_eq!(root.query, "🌊 café 日本語");
+            root.set_selected_text_range(0..2, w, cx);
+            root.replace_text_in_range(None, "Bluefin", w, cx);
+            assert_eq!(root.query, "Bluefin café 日本語");
+            root.replace_and_mark_text_in_range(Some(8..12), "été", Some(3..3), w, cx);
+            assert_eq!(root.query, "Bluefin été 日本語");
+            root.unmark_text(w, cx);
+            root.key(&event("backspace"), w, cx);
+            assert_eq!(root.query, "Bluefin ét 日本語");
+            root.key(&event("escape"), w, cx);
+            assert!(!root.searching);
+            root.browse(Shelf::Sources);
+            root.key(&event("down"), w, cx);
+            assert_eq!(root.selected, 1);
+            root.key(&event("tab"), w, cx);
+            assert!(root.in_menu);
+        })
+        .unwrap();
 }

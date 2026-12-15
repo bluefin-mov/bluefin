@@ -126,7 +126,7 @@ struct MusicSearchRelevance {
         return 0
     }
 
-    private static func normalized(_ value: String) -> String {
+    static func normalized(_ value: String) -> String {
         value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
                       locale: Locale(identifier: "en_US_POSIX"))
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -139,6 +139,110 @@ struct MusicSearchRelevance {
             let right = scores[$1.element, default: -1]
             return left == right ? $0.offset < $1.offset : left > right
         }.map(\.element)
+    }
+}
+
+/// Relevance uses a returned item's own name before its parent metadata. Stable
+/// parent IDs may reduce broad-query duplicates; names never manufacture parents.
+struct LibrarySearchRelevance {
+    let query: String
+    private let relevance: MusicSearchRelevance
+    private let episode: (season: Int?, number: Int, remaining: String)?
+    private let season: (number: Int, remaining: String)?
+
+    init(_ query: String) {
+        self.query = query
+        relevance = MusicSearchRelevance(query)
+        let pattern = #"\b(?:s(?:eason)?\s*0*([0-9]{1,3})\s*)?e(?:pisode)?\s*0*([0-9]{1,4})\b"#
+        if let expression = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+           let match = expression.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
+           let numberRange = Range(match.range(at: 2), in: query), let number = Int(query[numberRange]),
+           let fullRange = Range(match.range, in: query) {
+            let season = Range(match.range(at: 1), in: query).flatMap { Int(query[$0]) }
+            var remaining = query; remaining.replaceSubrange(fullRange, with: " ")
+            episode = (season, number, remaining.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else { episode = nil }
+        if let expression = try? NSRegularExpression(pattern: #"\bs(?:eason)?\s*0*([0-9]{1,3})\b"#, options: .caseInsensitive),
+           let match = expression.firstMatch(in: query, range: NSRange(query.startIndex..., in: query)),
+           let numberRange = Range(match.range(at: 1), in: query), let number = Int(query[numberRange]),
+           let fullRange = Range(match.range, in: query) {
+            var remaining = query; remaining.replaceSubrange(fullRange, with: " ")
+            season = (number, remaining.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else { season = nil }
+    }
+
+    static func hierarchy(_ kind: String) -> Int {
+        switch kind.lowercased() {
+        case "series", "movie", "musicartist", "artist": return 0
+        case "season", "musicalbum", "release", "releasegroup": return 1
+        case "episode", "audio", "recording": return 2
+        default: return 3
+        }
+    }
+
+    private func context(_ item: MediaItem) -> String {
+        ([item.SeriesName, item.Album, item.AlbumArtist] + (item.Artists ?? []).map(Optional.some))
+            .compactMap { $0 }.joined(separator: " ")
+    }
+
+    func score(_ item: MediaItem) -> Int {
+        let direct = relevance.score(item.title) * 4
+        if let episode {
+            guard item.Type == "Episode", item.IndexNumber == episode.number,
+                  episode.season.map({ item.ParentIndexNumber == $0 }) ?? true else { return direct }
+            if episode.remaining.isEmpty { return max(direct, 13) }
+            let name = item.title + " " + context(item)
+            return MusicSearchRelevance(episode.remaining).score(name) > 0 ? max(direct, 13) : direct
+        }
+        if let season {
+            guard item.Type == "Season", item.IndexNumber == season.number else { return direct }
+            if season.remaining.isEmpty { return max(direct, 13) }
+            return MusicSearchRelevance(season.remaining).score(item.title + " " + context(item)) > 0 ? max(direct, 13) : direct
+        }
+        let metadata = context(item)
+        return max(direct, max(relevance.score(item.title + " " + metadata),
+                               relevance.score(metadata + " " + item.title)))
+    }
+
+    func namesThisItem(_ item: MediaItem) -> Bool {
+        if relevance.score(item.title) > 0 { return true }
+        if episode != nil || season != nil { return score(item) == 13 }
+        guard score(item) > 0 else { return false }
+        let common: Set<Substring> = ["the", "a", "an", "and", "or", "of", "in", "on", "to", "for", "with", "from", "by"]
+        let terms = Set(MusicSearchRelevance.normalized(query).split(separator: " ")).subtracting(common)
+        return !terms.intersection(MusicSearchRelevance.normalized(item.title).split(separator: " ")).isEmpty
+    }
+
+    func parents(of item: MediaItem, among candidates: [MediaItem]) -> [MediaItem] {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !namesThisItem(item) else { return [] }
+        func matches(_ id: String?, _ parent: MediaItem) -> Bool { id.map { MediaItem.matchesID($0, parent.Id) } ?? false }
+        return candidates.filter { parent in
+            guard score(parent) > 0, !MediaItem.matchesID(parent.Id, item.Id) else { return false }
+            switch (item.Type, parent.Type) {
+            case ("Episode", "Series"), ("Season", "Series"): return matches(item.SeriesId, parent)
+            case ("Episode", "Season"): return matches(item.SeasonId, parent)
+            case ("Audio", "MusicAlbum"): return matches(item.AlbumId, parent)
+            case ("Audio", "MusicArtist"), ("MusicAlbum", "MusicArtist"):
+                return item.ArtistItems?.contains { matches($0.Id, parent) } == true
+            default: return false
+            }
+        }.sorted {
+            let lhs = score($0), rhs = score($1)
+            if lhs != rhs { return lhs > rhs }
+            let a = Self.hierarchy($0.Type ?? ""), b = Self.hierarchy($1.Type ?? "")
+            return a == b ? MediaItem.identityKey($0.Id) < MediaItem.identityKey($1.Id) : a < b
+        }
+    }
+
+    func ranked(_ items: [MediaItem]) -> [MediaItem] {
+        var seen = Set<String>()
+        return items.enumerated().filter { seen.insert(MediaItem.identityKey($0.element.Id)).inserted }
+            .sorted {
+                let a = score($0.element), b = score($1.element)
+                if a != b { return a > b }
+                let left = Self.hierarchy($0.element.Type ?? ""), right = Self.hierarchy($1.element.Type ?? "")
+                return left == right ? $0.offset < $1.offset : left < right
+            }.map(\.element)
     }
 }
 
@@ -267,7 +371,9 @@ extension LibraryStore {
     }
     var pages: [UnifiedSearchLane: UnifiedSearchPage] { laneModels.mapValues(\.window) }
     var items: [MediaItem] {
-        [UnifiedSearchLane.library, .albums, .songs, .otherMusic].flatMap { laneModels[$0]?.items ?? [] }
+        let values = [UnifiedSearchLane.library, .albums, .songs, .otherMusic].flatMap { laneModels[$0]?.items ?? [] }
+        guard let request = loadedRequest, !request.query.isEmpty, request.filters.sort == .relevance else { return values }
+        return LibrarySearchRelevance(request.query).ranked(values)
     }
     var artists: [MediaItem] { laneModels[.artists]?.items ?? [] }
     var channels: [MediaItem] { laneModels[.channels]?.items ?? [] }
@@ -329,8 +435,8 @@ extension LibraryStore {
         // through their visible error state, so an interrupted retry can resume.
         completedInitialLanes.insert(lane)
         if request.ranksMusic {
-            let relevance = MusicSearchRelevance(request.query)
-            musicScores[lane] = model.items.map { relevance.score($0.title) }.max() ?? -1
+            let relevance = LibrarySearchRelevance(request.query)
+            musicScores[lane] = model.items.map { relevance.score($0) }.max() ?? -1
         }
     }
 

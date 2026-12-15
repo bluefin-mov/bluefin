@@ -852,6 +852,11 @@
   async function changeVocal(view,level){
     if(view!==singView||view.pending||busy||!lease||current?.Type!=='Audio'||level===vocalLevel)return;
     const item=current,session=accountClient.session,generation=playbackGeneration;
+    const source=String(lease.mediaSourceId||'').replace(/-/g,'').toLowerCase();
+    if(!/^[a-f0-9]{32}$/.test(source)){
+      view.status.textContent='Update your library server to identify the playing version before changing vocals.';
+      return;
+    }
     const active=()=>view===singView&&session===accountClient.session&&generation===playbackGeneration&&!document.hidden;
     const position=output().position();
     const ticks=Math.round((singOffset+position.position)*1e7);
@@ -864,6 +869,7 @@
       if(level!==undefined)body.playback.leadVocal=level;
       next=await request('/Bluefin/TV/v1/leases','POST',body);
       grantURL(next.releaseUrl,true);grantURL(next.mediaUrl,false);
+      if(String(next.mediaSourceId||'').replace(/-/g,'').toLowerCase()!==source)throw Error('The playing version changed.');
       if(!active()||busy)return;
       const prepared=next;next=null;
       await play(item,ticks,{leadVocal:level},prepared);
@@ -953,7 +959,7 @@
     host.appendChild(lyrics);host.appendChild(button('Close Sing',()=>{closeSing();node('sing').focus();showPlaybackControls();}));
     focusFirst(host);
     let lines;
-    try{lines=await accountClient.lyrics(current.Id,view.controller.signal);}
+    try{lines=await accountClient.lyrics(current.Id,view.controller.signal,lease.mediaSourceId);}
     catch(_){lines=[];}
     if(singView!==view||document.hidden)return;
     if(!lines.length){lyrics.textContent='No lyrics available for this track.';return;}
@@ -964,13 +970,20 @@
     function update(){
       if(singView!==view)return;
       const frame=window.BluefinTVAccount.lyricFrame(lines,singOffset+output().position().position);
-      const key=frame.index+'|'+frame.cue?.from;
+      const key=frame.index+'|'+frame.singing.map(part=>part.index+':'+part.cue?.from).join(',');
       if(painted===key)return;
       painted=key;lyrics.textContent='';
-      const first=Math.max(0,frame.index-1);
-      lines.slice(first,first+4).forEach((line,i)=>{
-        const active=first+i===frame.index,cue=active&&frame.cue;
+      const first=Math.max(0,frame.index-1),visible=new Set(frame.singing.map(part=>part.index));
+      for(let i=first;i<Math.min(lines.length,first+4);i++)visible.add(i);
+      Array.from(visible).sort((a,b)=>a-b).forEach(i=>{
+        const line=lines[i],part=frame.singing.find(part=>part.index===i),active=!!part,cue=part?.cue;
         const row=el('p',cue?'':line.text,active?'current-lyric':'');
+        if(line.voice){
+          row.setAttribute('data-voice',line.voice);
+          const voice=el('small',({lead:'Voice 1',partner:'Voice 2',together:'Together',backing:'Backing'})[line.voice]);
+          lyrics.appendChild(voice);
+          voice.setAttribute('data-voice',line.voice);
+        }
         if(cue){
           row.appendChild(el('span',line.text.slice(0,cue.from)));
           row.appendChild(el('mark',line.text.slice(cue.from,cue.to)));

@@ -1125,7 +1125,7 @@ test('TV Sing keeps the current audio on refusal and switches levels at the song
    const body=JSON.parse(options.body);leases.push(body.playback);
    if(body.playback.leadVocal===25)return json({},404);
    const grant=String(leases.length).repeat(64);
-   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'session'});
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,mediaSourceId:'99999999999949998999999999999999',playSessionId:'session'});
   }
   if(url.pathname.endsWith('/Lyrics'))return json({Lyrics:[]});
  },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
@@ -1176,12 +1176,42 @@ test('TV Sing requires explicit microphone consent and closes late streams after
  await t.ui.stop();assert.equal(stops,3);assert.equal(closes,3);
 });
 
+test('TV Sing renders prepared overlapping voices and rejects a different edition without stopping the song',async()=>{
+ const song={Id:'1'.repeat(32),Type:'Audio',Name:'Duet'},source='2'.repeat(32),releases=[];let issued=0,plays=0;
+ const t=await setup((url,options)=>{
+  if(url.pathname==='/Bluefin/TV/v1/leases'){
+   const grant=String(++issued).repeat(64);
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,
+     mediaSourceId:issued===1?source:'3'.repeat(32),playSessionId:'duet'});
+  }
+  if(options.method==='DELETE'){releases.push(url.pathname);return json({});}
+  if(url.pathname==='/Bluefin/Karaoke/'+song.Id){
+   assert.equal(url.searchParams.get('mediaSourceId'),source);
+   return json({itemId:song.Id,mediaSourceId:source,durationSeconds:3,timingKind:'word',timeline:{offsetSeconds:0,
+     lines:[{id:'one',voice:'lead',tokens:[{text:'Go 🎵',start:0,end:1}]},
+       {id:'two',voice:'partner',tokens:[{text:'Hello',start:.5,end:1.5}]}]}});
+  }
+ },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
+  context.BluefinTVAccountMedia={create:()=>({play:async()=>{plays++;},active:()=>true,stop:async()=>{},
+    position:()=>({position:.7,duration:3,paused:false})})};
+ }});
+ await t.ui.resumeAccount();await t.ui.play(song);await t.ui.showSing();
+ const host=t.nodes.get('tracklist');
+ assert.equal(host.querySelectorAll('.current-lyric').length,2);
+ assert.equal(host.querySelectorAll('mark').length,2);
+ assert.match(host.textContent,/Voice 1/);assert.match(host.textContent,/Voice 2/);
+ await t.ui.vocal(25);
+ assert.equal(plays,1);assert.match(host.textContent,/unchanged/);
+ assert(releases.includes('/Bluefin/TV/v1/leases/'+'2'.repeat(64)));
+ await t.ui.stop();
+});
+
 test('a second Stop during a Sing handoff retires the new lease without restarting playback',async()=>{
  let finish,issued=0,plays=0,active=false;
  const t=await setup((url,options)=>{
   if(url.pathname==='/Bluefin/TV/v1/leases'){
    const grant=String(++issued).repeat(64);
-   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'song'});
+   return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,mediaSourceId:'99999999999949998999999999999999',playSessionId:'song'});
   }
   if(url.pathname.endsWith('/Lyrics'))return json({Lyrics:[]});
  },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{

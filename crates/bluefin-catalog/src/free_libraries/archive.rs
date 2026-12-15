@@ -229,8 +229,13 @@ pub(super) fn url(request: &Request) -> Result<Url> {
     // locally can leave an entire destination empty. The file and rights
     // checks still run independently at browse and playback time.
     let mut query = match request.archive_shelf.as_deref() {
-        Some("books") if request.query.is_none() => "mediatype:texts AND collection:standardebooks",
+        Some("books") if request.query.is_none() && request.archive_topic.is_none() => {
+            "mediatype:texts AND collection:standardebooks"
+        }
         Some("books") => "mediatype:texts",
+        Some("audiobooks") if request.archive_topic.is_some() || request.query.is_some() => {
+            "mediatype:audio AND (collection:librivoxaudio OR subject:audiobook) AND NOT subject:podcast"
+        }
         Some("audiobooks") => "mediatype:audio AND collection:librivoxaudio",
         _ => "mediatype:(movies OR audio OR texts)",
     }
@@ -246,6 +251,9 @@ pub(super) fn url(request: &Request) -> Result<Url> {
             .append_pair("sort[]", "identifier asc");
     } else {
         query.push_str(" AND licenseurl:(http*creativecommons.org*)");
+    }
+    if let Some(topic) = &request.archive_topic {
+        query.push_str(&format!(" AND subject:\"{}\"", media::literal(topic)));
     }
     query.push_str(" AND NOT access-restricted-item:true");
     if let Some(q) = &request.query {
@@ -291,6 +299,17 @@ mod tests {
         input["archiveShelf"] = serde_json::json!("audiobooks");
         assert!(query(&input).contains("collection:librivoxaudio"));
         assert!(query(&input).contains("NOT access-restricted-item:true"));
+        input["archiveTopic"] = json!("science fiction");
+        assert!(query(&input).contains("subject:\"science fiction\""));
+        assert!(query(&input).contains("OR subject:audiobook"));
+        assert!(query(&input).contains("NOT subject:podcast"));
+        assert!(query(&input).contains("creativecommons.org*zero*"));
+        input["archiveShelf"] = json!("books");
+        assert!(!query(&input).contains("collection:standardebooks"));
+        assert!(query(&input).contains("mediatype:texts"));
+        input["archiveTopic"] = json!("title OR private:*");
+        assert!(Request::parse(&input).is_err());
+        input["archiveTopic"] = Value::Null;
         input["archiveShelf"] = serde_json::json!("movies OR restricted");
         assert!(Request::parse(&input).is_err());
     }

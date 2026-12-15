@@ -868,13 +868,14 @@ struct SportsEventView: View {
             }
             try Task.checkCancellation()
             guard store.accountContext == context else { return }
-            guard response.provider == "ESPN", response.league == event.league, response.event.id == event.id,
+            guard response.schema == 1, response.provider == "ESPN", response.league == event.league,
+                  response.event.league == event.league, response.event.id == event.id,
                   response.event.away.id == event.away.id, response.event.home.id == event.home.id
             else { throw BluefinError.message("The scores feed returned a different game.") }
             let needsProgress = response.progression == nil && (current.isLive || response.event.isLive)
             let needsDrives = league == .nfl && !response.event.isScheduled && response.drives?.isEmpty != false
             if !fromPublicFeed, needsProgress || needsDrives,
-               let supplement = try? await PublicSportsScoreboard.detail(event, league: league), !supplement.stale {
+               let supplement = try? await PublicSportsScoreboard.detail(event, league: league), supplement.canSupplement(response) {
                 try Task.checkCancellation()
                 guard store.accountContext == context else { return }
                 publicLiveDetail = supplement

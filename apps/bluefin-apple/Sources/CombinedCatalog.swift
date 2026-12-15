@@ -184,6 +184,17 @@ enum CatalogHit: Identifiable {
         s.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .split(whereSeparator: { !$0.isNumber && !$0.isLetter }).joined(separator: " ")
     }
+    func searchScore(_ query: String, library: LibrarySearchRelevance? = nil) -> Int {
+        if case .library(let item) = self { return (library ?? LibrarySearchRelevance(query)).score(item) }
+        let relevance = MusicSearchRelevance(query)
+        let direct = relevance.score(title) * 4
+        // Artist credit may explain a returned recording, but cannot outrank a
+        // title named by the query or establish a parent relationship by itself.
+        switch self {
+        case .music, .free: return max(direct, relevance.score(title + " " + subtitle))
+        default: return direct
+        }
+    }
 }
 
 extension SportsOption {
@@ -197,6 +208,7 @@ extension SportsOption {
 struct CatalogWork: Identifiable {
     var hits: [CatalogHit]
     var ids: [String: String]
+    var matchedChildren: [CatalogHit] = []
     var id: String { hits[0].id }
     var first: CatalogHit { hits[0] }
     var sources: String { Array(Set(hits.map(\.source))).sorted().joined(separator: " · ") }
@@ -271,9 +283,43 @@ struct CatalogWork: Identifiable {
         }
         var groups: [Int: [CatalogHit]] = [:]
         for (index, entry) in entries.enumerated() { groups[root(index), default: []].append(entry.hit) }
-        let rows = groups.keys.sorted().map { Self(hits: groups[$0] ?? [], ids: known[$0]) }
-        let relevance = MusicSearchRelevance(query)
-        let scores = rows.map { work in work.hits.map { relevance.score($0.title) }.max() ?? 0 }
+        var rows = groups.keys.sorted().map { Self(hits: groups[$0] ?? [], ids: known[$0]) }
+        let relevance = LibrarySearchRelevance(query)
+        if sort == .relevance && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let library = rows.flatMap(\.hits).compactMap { hit -> MediaItem? in
+                if case .library(let item) = hit { return item }; return nil
+            }
+            let libraryByID = Dictionary(uniqueKeysWithValues: library.map { (MediaItem.identityKey($0.Id), $0) })
+            var destinations: [String: Int] = [:]
+            for (index, row) in rows.enumerated() {
+                for hit in row.hits {
+                    if case .library(let item) = hit { destinations[MediaItem.identityKey(item.Id)] = index }
+                }
+            }
+            var parents: [Int: Int] = [:]
+            for (index, row) in rows.enumerated() {
+                let children = row.hits.compactMap { hit -> MediaItem? in
+                    if case .library(let item) = hit { return item }; return nil
+                }
+                // Every owned edition must agree on the same returned parent.
+                let targets = children.map { child in
+                    let ids = [child.SeriesId, child.SeasonId, child.AlbumId] + (child.ArtistItems ?? []).map(\.Id)
+                    let candidates = ids.compactMap { $0 }.compactMap { libraryByID[MediaItem.identityKey($0)] }
+                    return relevance.parents(of: child, among: candidates).first.flatMap { destinations[MediaItem.identityKey($0.Id)] }
+                }
+                if !targets.isEmpty, let target = targets[0], targets.allSatisfy({ $0 == target }), target != index {
+                    parents[index] = target
+                }
+            }
+            for child in parents.keys.sorted() {
+                var parent = parents[child]!, visited: Set<Int> = [child]
+                while let next = parents[parent], visited.insert(parent).inserted { parent = next }
+                guard !visited.contains(parent) else { continue }
+                rows[parent].matchedChildren += rows[child].hits
+            }
+            rows = rows.enumerated().filter { parents[$0.offset] == nil }.map(\.element)
+        }
+        let scores = rows.map { work in work.hits.map { $0.searchScore(query, library: relevance) }.max() ?? 0 }
         let corroboration = rows.map(\.independentSources)
         let ranks = rows.map { $0.hits.compactMap { sourceRanks[$0.id] }.min() ?? Int.max }
         return rows.indices.sorted { lhs, rhs in
@@ -283,8 +329,8 @@ struct CatalogWork: Identifiable {
                 let ownedL = left.priority == 0, ownedR = right.priority == 0
                 if ownedL != ownedR { return ownedL }
                 if scores[lhs] != scores[rhs] { return scores[lhs] > scores[rhs] }
-                let lv = ["series", "movie"].contains(left.kind), rv = ["series", "movie"].contains(right.kind)
-                if lv != rv { return lv }
+                let lv = LibrarySearchRelevance.hierarchy(left.kind), rv = LibrarySearchRelevance.hierarchy(right.kind)
+                if lv != rv { return lv < rv }
                 if rows[lhs].requested != rows[rhs].requested { return rows[lhs].requested }
                 if corroboration[lhs] != corroboration[rhs] { return corroboration[lhs] > corroboration[rhs] }
                 if ranks[lhs] != ranks[rhs] { return ranks[lhs] < ranks[rhs] }
@@ -571,18 +617,24 @@ struct CatalogChoice<Value: Hashable>: View {
                     Button("Done") { choosing = false }
                 }
                 ScrollViewReader { proxy in
-                    List(options, id: \.self) { value in
-                        Button {
-                            selection = value
-                            choosing = false
-                        } label: {
-                            HStack {
-                                Text(name(value))
-                                Spacer()
-                                if selection == value { Image(systemName: "checkmark") }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(options, id: \.self) { value in
+                                Button {
+                                    selection = value
+                                    choosing = false
+                                } label: {
+                                    HStack {
+                                        Text(name(value))
+                                        Spacer()
+                                        if selection == value { Image(systemName: "checkmark") }
+                                    }
+                                }
+                                .bluefinActionStyle(primary: selection == value)
+                                .accessibilityAddTraits(selection == value ? .isSelected : [])
+                                .id(value)
                             }
-                        }
-                        .accessibilityAddTraits(selection == value ? .isSelected : [])
+                        }.padding(12)
                     }
                     .onAppear { proxy.scrollTo(selection, anchor: .center) }
                 }
@@ -616,18 +668,226 @@ enum CatalogShelf: String, CaseIterable {
     }
 }
 
+/// A studio/collection's own image is authoritative. If the library has no
+/// logo, use actual jackets from its contents before the initials fallback.
+struct CatalogDestinationTile: View {
+    let name: String
+    let entity: MediaItem?
+    let filters: UnifiedSearchFilters
+    var types: String? = nil
+    @EnvironmentObject private var store: LibraryStore
+    @State private var artwork: UIImage?
+    @State private var covers = [MediaItem]()
+    #if os(tvOS)
+    private let width: CGFloat = 340
+    #else
+    private let width: CGFloat = 185
+    #endif
+
+    var body: some View {
+        NavigationLink(destination: ItemGrid(title: name, parent: nil, includeItemTypes: types, selection: filters)) {
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack {
+                    BluefinStyle.secondaryBackground
+                    if let artwork {
+                        Image(uiImage: artwork).resizable()
+                            .aspectRatio(contentMode: entity?.Type == "Studio" ? .fit : .fill)
+                    } else if !covers.isEmpty {
+                        HStack(spacing: 2) {
+                            ForEach(covers) { item in Artwork(item: item, thumbnailWidth: 320) }
+                        }
+                    } else {
+                        Text(name.prefix(1)).font(.largeTitle.bold()).foregroundStyle(BluefinStyle.brand)
+                    }
+                }
+                .frame(width: width, height: width * 9 / 16)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                Text(name).font(.headline).lineLimit(1)
+            }.frame(width: width, alignment: .leading)
+        }
+        .bluefinMediaCardStyle()
+        .task(id: "\(store.accountContext)|\(filters)|\(types ?? "")") {
+            artwork = nil
+            covers = []
+            guard let session = store.session else { return }
+            if let entity, let image = await Artwork.nativeImage(for: entity, session: session,
+                backdrop: entity.Type == "BoxSet", thumbnailWidth: 640) {
+                if !Task.isCancelled { artwork = image }
+                return
+            }
+            if let page = try? await store.items(includeItemTypes: types ?? "Movie,Series", limit: 6, filters: filters),
+               !Task.isCancelled {
+                var seen = Set<String>()
+                covers = Array(page.Items.filter { seen.insert($0.Id).inserted }.prefix(3))
+            }
+        }
+    }
+}
+
+struct CatalogRibbon<Cards: View>: View {
+    let title: String
+    @ViewBuilder var cards: () -> Cards
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 20) { cards() }.padding(.vertical, 12).padding(.horizontal, 6)
+                    #if os(tvOS)
+                    .focusSection()
+                    #endif
+            }
+        }
+    }
+}
+
+struct CatalogFamily {
+    let title: String
+    let works: [CatalogWork]
+    let children: [String]
+    let collections: [UnifiedSearchFacetOption]
+
+    static func matching(_ term: String, works: [CatalogWork], collections: [UnifiedSearchFacetOption]) -> Self? {
+        let phrase = CatalogHit.normalize(term)
+        guard phrase.count > 1 else { return nil }
+        let key = " " + phrase + " "
+        func matches(_ title: String) -> Bool { (" " + CatalogHit.normalize(title) + " ").contains(key) }
+        let sets = collections.filter { matches($0.name) }
+        let titles = works.filter { ["movie", "series"].contains($0.first.kind) && matches($0.first.title) }
+        // Without explicit library membership, present a search grouping,
+        // never relabel unrelated matches as an official studio franchise.
+        let distinct = Set(titles.map { CatalogHit.normalize($0.first.title) })
+        guard !sets.isEmpty || (distinct.count >= 3 && phrase.contains(" ")) else { return nil }
+        var counts: [String: Int] = [:]
+        for work in titles {
+            let title = " " + CatalogHit.normalize(work.first.title) + " "
+            guard let range = title.range(of: key) else { continue }
+            let prefix = title[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            if !prefix.isEmpty && prefix.split(separator: " ").count <= 3 {
+                counts[prefix + " " + phrase, default: 0] += 1
+            }
+        }
+        let children = counts.keys.filter { counts[$0, default: 0] > 1 }.sorted()
+        return Self(title: term, works: titles, children: children, collections: sets)
+    }
+}
+
 struct CombinedLibraryView: View {
     let title: String
     let scope: UnifiedSearchScope
+    @EnvironmentObject private var store: LibraryStore
+    @StateObject private var search = UnifiedSearchModel()
     @State private var sort = LibrarySearchSort.titleAscending
+    @State private var genre = ""
+    @State private var query = ""
+    @State private var watched = LibraryWatchFilter.all
+    @State private var studio = ""
+    @State private var discover = true
+
+    private func matches(_ item: MediaItem) -> Bool {
+        scope == .movies ? item.Type == "Movie" : ["Series", "Episode"].contains(item.Type ?? "")
+    }
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var genres: [String] {
+        let values = (search.facets.genres ?? []) + store.home.latest.filter(matches).flatMap { $0.Genres ?? [] }
+        return [""] + Set(values.filter { !$0.isEmpty }).sorted()
+    }
+    private var filters: UnifiedSearchFilters {
+        .init(scope: scope, studioID: studio.isEmpty ? nil : studio, sort: term.isEmpty ? sort : .relevance,
+              watched: watched, genre: genre.isEmpty ? nil : genre)
+    }
+
+    private var types: String? { scope == .movies ? "Movie" : scope == .tvShows ? "Series" : nil }
+    @ViewBuilder private var shelves: some View {
+        let progress = store.home.resume.filter(matches)
+        if !progress.isEmpty { MediaShelf(title: "Continue watching", items: progress, landscape: true) }
+        ForEach(store.home.recommendations.prefix(3)) { shelf in
+            let items = shelf.items.filter(matches)
+            if !items.isEmpty { MediaShelf(title: shelf.title, items: items) }
+        }
+        if !search.facets.collections.isEmpty {
+            CatalogRibbon(title: "Collections & franchises") {
+                ForEach(search.facets.collections) { value in
+                    CatalogDestinationTile(name: value.name, entity: MediaItem(Id: value.id, Name: value.name, Type: "BoxSet"),
+                                           filters: .init(collectionID: value.id))
+                }
+            }
+        }
+        let recent = store.home.latest.filter { matches($0) && $0.Type != "Episode" }
+        if !recent.isEmpty { MediaShelf(title: "Recently added", items: recent) }
+        if !search.facets.studios.isEmpty {
+            CatalogRibbon(title: "Studios & streaming services") {
+                ForEach(search.facets.studios) { value in
+                    CatalogDestinationTile(name: value.name, entity: MediaItem(Id: value.id, Name: value.name, Type: "Studio"),
+                                           filters: .init(studioID: value.id), types: types)
+                }
+            }
+        }
+        if genres.count > 1 {
+            CatalogRibbon(title: "Genres") {
+                ForEach(genres.dropFirst(), id: \.self) { value in
+                    CatalogDestinationTile(name: value, entity: nil, filters: .init(genre: value), types: types)
+                }
+            }
+        }
+    }
+
+    private var refinements: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 16) {
+                if store.canBrowseLibrary && term.isEmpty && !filters.hasFacets {
+                    Button { discover.toggle() } label: {
+                        Label(discover ? "All titles" : "Explore", systemImage: discover ? "square.grid.2x2" : "sparkles")
+                    }.bluefinActionStyle()
+                }
+                if term.isEmpty {
+                    CatalogChoice(title: "Sort by", symbol: "arrow.up.arrow.down", selection: $sort,
+                        options: LibrarySearchSort.allCases.filter { $0 != .relevance },
+                        name: { $0.title }).accessibilityIdentifier("librarySort")
+                }
+                if genres.count > 1 {
+                    CatalogChoice(title: "Genres", symbol: "tag", selection: $genre,
+                                  options: genres, name: { $0.isEmpty ? "All genres" : $0 })
+                }
+                if !search.facets.studios.isEmpty {
+                    CatalogChoice(title: "Studios", symbol: "film", selection: $studio,
+                                  options: [""] + search.facets.studios.map(\.id), name: { id in
+                        search.facets.studios.first { $0.id == id }?.name ?? "All studios"
+                    })
+                }
+                if store.canBrowseLibrary {
+                    CatalogChoice(title: "Watch status", symbol: "checkmark.circle", selection: $watched,
+                                  options: LibraryWatchFilter.allCases, name: { $0.title })
+                }
+                if filters.hasFacets {
+                    Button("Reset") { genre = ""; studio = ""; watched = .all }.bluefinActionStyle()
+                }
+            }.padding(.vertical, 8).padding(.horizontal, 4)
+            #if os(tvOS)
+            .focusSection()
+            #endif
+        }
+    }
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                CatalogChoice(title: "Sort by", symbol: "arrow.up.arrow.down", selection: $sort,
-                    options: LibrarySearchSort.allCases.filter { $0 != .relevance && $0 != .recentlyAdded },
-                    name: { $0.title }).accessibilityIdentifier("librarySort")
-                CombinedCatalogResults(query: "", scope: scope, sort: sort, grid: true)
+            LazyVStack(alignment: .leading, spacing: 18) {
+                #if os(tvOS)
+                TVSearchField(prompt: "Search " + title, text: $query)
+                #else
+                TextField("Search " + title, text: $query).autocorrectionDisabled()
+                    .submitLabel(.search).textFieldStyle(.roundedBorder)
+                #endif
+                refinements
+                if discover && term.isEmpty && !filters.hasFacets && store.canBrowseLibrary {
+                    shelves
+                    Text("All " + title.lowercased()).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                }
+                CombinedCatalogResults(query: term, scope: scope, sort: filters.sort, grid: true, filters: filters)
             }
+            .task(id: store.accountContext) {
+                genre = ""; watched = .all; studio = ""
+                await search.loadFacets(store: store)
+            }
+            .onChange(of: sort) { _ in discover = false }
             #if os(tvOS)
             .padding(.horizontal, BluefinTVLayout.contentInset).padding(.vertical, 24)
             #else
@@ -651,6 +911,7 @@ struct CombinedCatalogResults: View {
     var filters: UnifiedSearchFilters? = nil
     @EnvironmentObject private var store: LibraryStore
     private var settings = FreeLibrarySettings()
+    @StateObject private var familyFacets = UnifiedSearchModel()
     @AppStorage(PublicLiveCatalog.enabledPreference) private var freeTV = true
     @AppStorage(PublicLiveDirectoryConfiguration.enabledKey) private var directory = true
     @AppStorage(PublicLiveDirectoryConfiguration.countryKey) private var country = "unselected"
@@ -659,9 +920,13 @@ struct CombinedCatalogResults: View {
         let sourceFilters = filters ?? UnifiedSearchFilters(scope: scope, sort: query.isEmpty ? sort : .relevance)
         let stationsKey = !query.isEmpty && scope.includesChannels ? "|\(freeTV)|\(directory)|\(country)" : ""
         CombinedCatalogPage(sports: store.sports, query: query, scope: scope, sort: sort, grid: grid, shelf: shelf,
-                            featureViewport: featureViewport, configuration: configuration, filters: sourceFilters)
+                            featureViewport: featureViewport, configuration: configuration, filters: sourceFilters,
+                            collections: familyFacets.facets.collections)
             .id(UnifiedSearchIdentity(query: query + "|" + configuration.taskKey + stationsKey,
                 filters: sourceFilters, account: store.accountContext))
+            .task(id: "\(store.accountContext)|\(query.count >= 2)") {
+                if query.count >= 2 && store.canBrowseLibrary { await familyFacets.loadFacets(store: store) }
+            }
     }
 }
 
@@ -683,6 +948,7 @@ private struct CombinedCatalogPage: View {
     let featureViewport: CGSize?
     let configuration: FreeLibraryConfiguration
     let filters: UnifiedSearchFilters
+    let collections: [UnifiedSearchFacetOption]
     @StateObject private var model = CombinedCatalogModel()
     @EnvironmentObject private var store: LibraryStore
     @State private var command = 0
@@ -709,9 +975,15 @@ private struct CombinedCatalogPage: View {
         let parsed = term
         let works = CatalogWork.grouped(model.hits + sportsHits, query: parsed.title, sort: sort, sourceRanks: model.sourceRanks)
             .filter(parsed.includes)
+        let family = sort == .relevance && !filters.hasFacets && parsed.year == nil &&
+            [.all, .movies, .tvShows, .libraryOnly].contains(scope)
+            ? CatalogFamily.matching(parsed.title, works: works, collections: collections) : nil
+        let grouped = Set(family?.works.map(\.id) ?? [])
+        let visibleWorks = works.filter { !grouped.contains($0.id) }
         // Attach the request once. A task on Group runs on each child, including
         // transient spinners and newly inserted results.
         LazyVStack(alignment: .leading, spacing: 16) {
+            if let family { familyLink(family) }
             if let year = parsed.year {
                 Text("Release year " + String(year)).font(.caption).foregroundStyle(.secondary)
             }
@@ -756,17 +1028,17 @@ private struct CombinedCatalogPage: View {
                 }
             } else if grid {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: cardWidth), spacing: 24, alignment: .top)], alignment: .leading, spacing: 24) {
-                    ForEach(works) { work in card(work).bluefinMediaCardStyle() }
+                    ForEach(visibleWorks) { work in card(work).bluefinMediaCardStyle() }
                 }
             } else {
-                ForEach(works) { work in
+                ForEach(visibleWorks) { work in
                     card(work).bluefinMediaCardStyle()
                 }
             }
             if (!loaded || model.busy) && (!shelf || works.isEmpty) {
                 ProgressView(query.isEmpty ? "Loading library" : "Searching")
             }
-            if loaded && !model.busy && works.isEmpty && !shelf {
+            if loaded && !model.busy && works.isEmpty && !shelf && family == nil {
                 if grid && query.isEmpty && model.failed.isEmpty && !model.registryFailed {
                     VStack(alignment: .leading, spacing: 14) {
                         Label(scope == .tvShows ? "Find your favorite shows" : "Find a movie",
@@ -809,9 +1081,67 @@ private struct CombinedCatalogPage: View {
         }
     }
 
-    @ViewBuilder private func card(_ work: CatalogWork) -> some View {
+    private func familyLink(_ family: CatalogFamily) -> some View {
+        NavigationLink {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    Text(family.title).font(.title.bold())
+                    if !family.collections.isEmpty {
+                        CatalogRibbon(title: "Collections") {
+                            ForEach(family.collections) { value in
+                                CatalogDestinationTile(name: value.name, entity: MediaItem(Id: value.id, Name: value.name, Type: "BoxSet"),
+                                                       filters: .init(collectionID: value.id))
+                            }
+                        }
+                    }
+                    ForEach(family.children, id: \.self) { child in
+                        let entries = family.works.filter { (CatalogHit.normalize($0.first.title) + " ").hasPrefix(child + " ") }
+                        let name = entries.first?.first.title.split(whereSeparator: \.isWhitespace)
+                            .prefix(child.split(separator: " ").count).joined(separator: " ")
+                        familyShelf(name ?? child.capitalized, entries)
+                    }
+                    familyShelf("Movies", family.works.filter { $0.first.kind == "movie" })
+                    familyShelf("TV Shows", family.works.filter { $0.first.kind == "series" })
+                    if model.more { Button("Load more titles") { retry = false; command += 1 }.bluefinActionStyle() }
+                }.padding(24)
+            }.bluefinScreenSurface().bluefinBackNavigation()
+        } label: {
+            HStack(spacing: 18) {
+                HStack(spacing: 2) {
+                    if let collection = family.collections.first {
+                        Artwork(item: .init(Id: collection.id, Name: collection.name, Type: "BoxSet"), backdrop: true)
+                    } else {
+                        ForEach(family.works.prefix(3)) { entry in
+                            Color.clear.overlay { picture(entry.first) }.clipped()
+                        }
+                    }
+                }
+                .frame(width: cardWidth, height: cardWidth * 9 / 16)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                VStack(alignment: .leading) {
+                    Text(family.title).font(.headline).lineLimit(2)
+                    Text(family.collections.isEmpty ? "Related titles" : "Collections & titles")
+                        .font(.caption).lineLimit(2)
+                }
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.right")
+            }
+        }.bluefinMediaCardStyle().accessibilityIdentifier("catalogFamily")
+    }
+
+    @ViewBuilder private func familyShelf(_ title: String, _ works: [CatalogWork]) -> some View {
+        if !works.isEmpty {
+            CatalogRibbon(title: title) {
+                ForEach(works) { work in
+                    card(work, poster: true).frame(width: cardWidth).bluefinMediaCardStyle()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func card(_ work: CatalogWork, poster: Bool = false) -> some View {
         if work.hits.count == 1 {
-            CatalogHitLink(hit: work.first, query: query) { label(work) }
+            CatalogHitLink(hit: work.first, query: query) { label(work, poster: poster) }
         } else {
             NavigationLink {
                 List {
@@ -831,11 +1161,11 @@ private struct CombinedCatalogPage: View {
                         }
                     }
                 }.navigationTitle(work.first.title)
-            } label: { label(work) }
+            } label: { label(work, poster: poster) }
         }
     }
-    @ViewBuilder private func label(_ work: CatalogWork) -> some View {
-        if grid || shelf {
+    @ViewBuilder private func label(_ work: CatalogWork, poster: Bool) -> some View {
+        if grid || shelf || poster {
             VStack(alignment: .leading, spacing: 6) {
                 let ratio: CGFloat = shelf && CatalogShelf.audio.contains(work.first.kind) ? 1 :
                     (shelf && work.first.kind == "movie" ? 16 / 9 : 2 / 3)
@@ -843,8 +1173,8 @@ private struct CombinedCatalogPage: View {
                     .overlay { picture(work.first) }
                     .overlay(alignment: .bottom) {
                         if case .library(let item) = work.first, item.progress > 0 {
-                            ProgressView(value: item.progress).tint(.white).padding(12)
-                                .background(LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom))
+                            ProgressView(value: item.progress).tint(BluefinStyle.accent).padding(12)
+                                .background(LinearGradient(colors: [.clear, BluefinStyle.deepNavy.opacity(0.65)], startPoint: .top, endPoint: .bottom))
                                 .accessibilityHidden(true)
                         }
                     }

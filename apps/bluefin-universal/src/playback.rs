@@ -426,6 +426,13 @@ pub async fn vocal_mix(session: &Session, playing: &Plan, level: u8) -> Result<P
     )
     .await?;
     let (path, retire) = mix_paths(&response)?;
+    // The single-stream endpoint may select a different edition from native
+    // PlaybackInfo. Retire that lease before it can replace the playing source.
+    if !same_sing_source(&response, &playing.media_source) {
+        let _ =
+            protocol::request(&session.base, &session.token, "DELETE", &retire, &[], None).await;
+        return Err("This mix does not match the playing version".into());
+    }
     let play = id(&response, "playSessionId");
     let url = protocol::api_url(&session.base, &path, &[]);
     let (Ok(play_session), Ok(url)) = (play, url) else {
@@ -445,6 +452,16 @@ pub async fn vocal_mix(session: &Session, playing: &Plan, level: u8) -> Result<P
     plan.selection.audio = None;
     plan.selection.subtitle = None;
     Ok(plan)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn same_sing_source(response: &Value, source: &str) -> bool {
+    source.parse::<uuid::Uuid>().ok().is_some_and(|source| {
+        response["mediaSourceId"]
+            .as_str()
+            .and_then(|v| v.parse::<uuid::Uuid>().ok())
+            == Some(source)
+    })
 }
 
 pub async fn release(session: &Session, plan: &Plan) -> Result<()> {
@@ -690,4 +707,23 @@ fn native_sing_requires_one_matching_media_and_release_capability() {
         response["mediaUrl"] = json!(path);
         assert!(mix_paths(&response).is_err());
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn native_sing_never_switches_to_another_or_unidentified_edition() {
+    let source = "99999999-9999-4999-8999-999999999999";
+    assert!(same_sing_source(
+        &json!({"mediaSourceId":source.replace('-', "")}),
+        source
+    ));
+    assert!(!same_sing_source(&json!({}), source));
+    assert!(!same_sing_source(
+        &json!({"mediaSourceId":uuid::Uuid::nil()}),
+        source
+    ));
+    assert!(!same_sing_source(
+        &json!({"mediaSourceId":"not-a-source"}),
+        "not-a-source"
+    ));
 }

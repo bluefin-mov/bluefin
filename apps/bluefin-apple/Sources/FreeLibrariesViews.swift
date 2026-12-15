@@ -570,8 +570,8 @@ struct FreeLibraryItemDetail: View {
             VStack(alignment: .leading, spacing: 22) {
                 FreeLibraryArtwork(item: item).frame(maxWidth: .infinity).frame(height: 260).clipped()
                 VStack(alignment: .leading, spacing: 16) {
-                    Text(item.title).font(.largeTitle.bold())
-                    Text(item.creator).font(.title3).foregroundStyle(.secondary)
+                    Text(item.displayCredit.title).font(.largeTitle.bold())
+                    Text(item.displayCredit.author).font(.title3).foregroundStyle(.secondary)
                     Text(source.title).font(.subheadline.weight(.semibold))
                     if !item.description.isEmpty { Text(item.description) }
                     if item.childrenAvailable {
@@ -938,6 +938,25 @@ enum MediaSection: String, CaseIterable, Identifiable {
         case .youtube: return kind == "episode"
         }
     }
+    func linked(_ library: MediaItem) -> Bool {
+        // Jellyfin can expose spoken-word libraries under its generic books type.
+        let name = library.title.lowercased().filter { $0.isLetter }
+        if name.contains("podcast") { return self == .podcasts }
+        if name.contains("audiobook") { return self == .audiobooks }
+        return linked(library.CollectionType)
+    }
+
+    func accepts(_ item: MediaItem) -> Bool {
+        if item.isContainer { return linked(item) || (item.CollectionType == nil &&
+            !item.title.localizedCaseInsensitiveContains("podcast")) }
+        let type = item.Type?.lowercased() ?? ""
+        switch self {
+        case .books: return ["book", "ebook"].contains(type)
+        case .audiobooks: return ["audio", "audiobook"].contains(type)
+        case .podcasts: return ["audio", "episode", "podcast"].contains(type)
+        case .youtube: return false
+        }
+    }
     func linked(_ type: String?) -> Bool {
         switch self {
         case .books: return type?.lowercased() == "books"
@@ -1012,6 +1031,11 @@ struct MediaDestinationView: View {
     }
 
     @State private var retry = 0
+    @State private var podcastTopic = "Explore"
+    @State private var podcastOrder = "Featured"
+    private let topics = ["Explore", "Daily news", "Science", "Comedy", "True crime", "Sports", "Technology",
+                          "History", "Arts", "Fiction", "Education", "Business", "Health", "Kids & family"]
+
     private var catalog: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 28) {
@@ -1022,28 +1046,45 @@ struct MediaDestinationView: View {
                     .autocorrectionDisabled().submitLabel(.search)
                     .accessibilityIdentifier("mediaSearch").textFieldStyle(.roundedBorder)
                 #endif
-                if store.canBrowseLibrary {
-                    ForEach(store.libraries.filter { section.linked($0.CollectionType) }) { library in
-                        LinkedTitleShelf(library: library, term: term)
-                    }
+                let linked = store.canBrowseLibrary ? store.libraries.filter { section.linked($0) } : []
+                if section == .podcasts {
+                    ForEach(linked) { library in LinkedTitleShelf(library: library, term: term) }
+                } else {
+                    let available = settings.enabled ? sources.filter { $0.eligibility.eligible } : []
+                    EditionBrowser(section: section, query: term, sources: available.sorted { priority($0) < priority($1) },
+                                   libraries: linked, configuration: settings.configuration)
                 }
                 if settings.enabled {
                     if section == .podcasts {
-                        if term.isEmpty {
+                        HStack(spacing: 16) {
+                            if term.isEmpty {
+                                CatalogChoice(title: "Category", symbol: "square.grid.2x2", selection: $podcastTopic,
+                                              options: topics, name: { $0 })
+                            }
+                            CatalogChoice(title: "Sort", symbol: "arrow.up.arrow.down", selection: $podcastOrder,
+                                          options: ["Featured", "Title A–Z", "Title Z–A"], name: { $0 })
+                        }
+                        if term.isEmpty && podcastTopic == "Explore" && podcastOrder == "Featured" {
                             PodcastRow(title: "News & conversation", query: "daily news")
                             PodcastRow(title: "Science & discovery", query: "science")
                             PodcastRow(title: "Comedy", query: "comedy")
                             PodcastRow(title: "True crime", query: "true crime")
                             PodcastRow(title: "Sports", query: "sports")
-                        } else { PodcastRow(title: "Shows", query: term) }
+                        } else {
+                            let keyword = podcastTopic == "Explore" ? "podcast" : podcastTopic
+                            PodcastRow(title: term.isEmpty && podcastTopic != "Explore" ? podcastTopic : "Shows",
+                                       query: term.isEmpty ? keyword : term, grid: true, order: podcastOrder)
+                        }
                     }
                     if let failure = registry.failure {
                         Button(failure + " Retry") { retry += 1 }.bluefinActionStyle()
                     } else if registry.country == nil && section != .podcasts {
                         ProgressView("Finding titles")
                     }
-                    ForEach(sources.filter { $0.eligibility.eligible }.sorted { priority($0) < priority($1) }) { source in
-                        DestinationRow(section: section, source: source, query: term)
+                    if section == .podcasts {
+                        ForEach(sources.filter { $0.eligibility.eligible }) { source in
+                            DestinationRow(section: section, source: source, query: term)
+                        }
                     }
                     if settings.configuration.country == "unselected" && section != .podcasts {
                         HStack {
@@ -1094,6 +1135,265 @@ private let destinationWidth: CGFloat = 274
 private let destinationInset: CGFloat = 18
 private let destinationWidth: CGFloat = 150
 #endif
+
+
+enum EditionOrder: String, CaseIterable {
+    case discover = "Explore", az = "Title A–Z", za = "Title Z–A", author = "Author"
+    static let topics = ["All subjects", "Fiction", "History", "Science fiction", "Adventure",
+                         "Mystery", "Philosophy", "Poetry", "Biography", "Science", "Fantasy", "Romance"]
+}
+
+private enum Edition: Identifiable, Sendable {
+    case linked(MediaItem)
+    case catalog(FreeLibraryItem, FreeLibrarySource)
+
+    var item: MediaItem {
+        switch self {
+        case .linked(let value): return value
+        case .catalog(let value, _): return value.mediaItem
+        }
+    }
+    var id: String { item.Id }
+    var title: String { item.title }
+    var author: String { item.Artists?.joined(separator: ", ") ?? item.AlbumArtist ?? "" }
+    var identity: String {
+        let key = MediaItem.identityKey(title)
+        guard !key.isEmpty, !author.isEmpty else { return id }
+        return key + "|" + MediaItem.identityKey(author)
+    }
+}
+
+private struct EditionFeed: Identifiable, Sendable {
+    enum Source: Sendable {
+        case linked(MediaItem)
+        case catalog(FreeLibrarySource)
+    }
+    let source: Source
+    let topic: String?
+    var id: String {
+        switch source {
+        case .linked(let library): return "linked:" + library.id
+        case .catalog(let source): return source.id + "|" + (topic ?? "")
+        }
+    }
+    var cursor: String?
+    var entries = [Edition]()
+    var complete = false
+    var failed = false
+
+    @MainActor func next(section: MediaSection, query: String, configuration: FreeLibraryConfiguration,
+                         store: LibraryStore) async -> Self {
+        var feed = self
+        feed.failed = false
+        do {
+            try Task.checkCancellation()
+            switch source {
+            case .linked(let library):
+                let start = Int(cursor ?? "") ?? 0
+                var filters = UnifiedSearchFilters()
+                filters.genre = topic
+                let page = try await store.items(parent: library, query: query, start: start, limit: 48, filters: filters)
+                let end = start + page.Items.count
+                feed.cursor = String(end)
+                feed.complete = page.Items.isEmpty || end >= (page.TotalRecordCount ?? (end + 1))
+                feed.entries += page.Items.filter { section.accepts($0) }.map(Edition.linked)
+            case .catalog(let source):
+                let term = source.supportsSearch ? String(query.prefix(120)) : ""
+                for _ in 0..<3 {
+                    try Task.checkCancellation()
+                    let page = try await FreeLibraryAPI.page(source: source, configuration: configuration,
+                        cursor: feed.cursor, query: term, archiveShelf: section == .books ? "books" : "audiobooks",
+                        archiveTopic: topic)
+                    let matches = page.items.filter { value in
+                        guard section.includes(kind: value.kind), configuration.visible(value),
+                              configuration.eligible(value) else { return false }
+                        let text = value.title + " " + value.creator + " " + value.description
+                        if !source.supportsSearch && !query.isEmpty && !text.localizedCaseInsensitiveContains(query) { return false }
+                        if let topic, source.id != "internet-archive" { return text.localizedCaseInsensitiveContains(topic) }
+                        return true
+                    }
+                    for var item in matches {
+                        if source.id.hasPrefix("custom-") { item.catalogCursor = feed.cursor }
+                        feed.entries.append(.catalog(item, source))
+                    }
+                    feed.complete = page.nextCursor == nil || page.nextCursor == feed.cursor
+                    feed.cursor = page.nextCursor
+                    if !matches.isEmpty || feed.complete { break }
+                }
+            }
+        } catch { feed.failed = true }
+        return feed
+    }
+}
+
+private struct EditionBrowser: View {
+    let section: MediaSection
+    let query: String
+    let sources: [FreeLibrarySource]
+    let libraries: [MediaItem]
+    let configuration: FreeLibraryConfiguration
+    @EnvironmentObject private var store: LibraryStore
+    @State private var order = EditionOrder.discover
+    @State private var topic = EditionOrder.topics[0]
+    @State private var feeds = [EditionFeed]()
+    @State private var loadedKey: String?
+    @State private var generation = UUID()
+    @State private var more = 0
+    @State private var loading = false
+    @State private var retry = false
+    private var selectedTopic: String? { topic == EditionOrder.topics[0] ? nil : topic }
+    private var explore: Bool { order == .discover && query.isEmpty && selectedTopic == nil }
+    private var requestKey: String {
+        [section.id, store.accountContext.uuidString, configuration.taskKey, query, topic,
+         libraries.map(\.Id).joined(separator: ","), sources.map(\.id).joined(separator: ",")].joined(separator: "|")
+    }
+    private var grid: [GridItem] { [GridItem(.adaptive(minimum: destinationWidth), spacing: 18, alignment: .top)] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 16) {
+                CatalogChoice(title: "Browse", symbol: "arrow.up.arrow.down", selection: $order,
+                              options: EditionOrder.allCases, name: { $0.rawValue })
+                    .accessibilityIdentifier("editionSort")
+                CatalogChoice(title: "Subject", symbol: "books.vertical", selection: $topic,
+                              options: EditionOrder.topics, name: { $0 })
+                    .accessibilityIdentifier("editionTopic")
+            }
+            .foregroundStyle(BluefinStyle.text)
+            let entries = merged()
+            if !entries.isEmpty {
+                if explore { highlights(entries) }
+                Text(query.isEmpty ? (selectedTopic ?? "All " + section.rawValue.lowercased()) : "Search results")
+                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                LazyVGrid(columns: grid, alignment: .leading, spacing: 24) {
+                    ForEach(entries) { value in card(value) }
+                }
+            } else if !loading && !feeds.isEmpty && !feeds.contains(where: \.failed) {
+                Text("No matches here. Try a different subject or search.").foregroundStyle(BluefinStyle.secondaryText)
+            }
+            if loading { ProgressView(entries.isEmpty ? "Finding titles" : "Loading more") }
+            else {
+                if feeds.contains(where: { !$0.complete && !$0.failed }) {
+                    Button("Load more") { retry = false; more += 1 }.bluefinActionStyle()
+                }
+                if feeds.contains(where: \.failed) {
+                    Button("Retry unavailable libraries") { retry = true; more += 1 }.bluefinActionStyle()
+                }
+            }
+        }
+        .task(id: "\(requestKey)|\(more)") {
+            await load(reset: loadedKey != requestKey)
+        }
+    }
+
+    @MainActor private func load(reset: Bool) async {
+        let token = UUID()
+        generation = token
+        loading = true
+        defer { if generation == token { loading = false } }
+        if reset {
+            feeds = []
+            if !query.isEmpty {
+                do { try await Task.sleep(nanoseconds: 340_000_000) } catch { return }
+            }
+            guard !Task.isCancelled, generation == token else { return }
+            loadedKey = requestKey
+            feeds = libraries.map { EditionFeed(source: .linked($0), topic: selectedTopic) }
+                + sources.map { EditionFeed(source: .catalog($0), topic: selectedTopic) }
+            if let archive = sources.first(where: { $0.id == "internet-archive" }), selectedTopic == nil, query.isEmpty {
+                for topic in ["Fiction", "History", "Poetry"] {
+                    feeds.append(EditionFeed(source: .catalog(archive), topic: topic))
+                }
+            }
+        }
+        let jobs = feeds.filter { !$0.complete && (reset || $0.failed == retry) }
+        retry = false
+        let section = section, term = query, config = configuration, library = store
+        await withTaskGroup(of: EditionFeed.self) { group in
+            var pending = jobs.makeIterator()
+            @Sendable func nextJob(_ feed: EditionFeed) async -> EditionFeed {
+                await feed.next(section: section, query: term, configuration: config, store: library)
+            }
+            for _ in 0..<3 {
+                if let feed = pending.next() { group.addTask { await nextJob(feed) } }
+            }
+            for await result in group {
+                guard !Task.isCancelled, generation == token else { group.cancelAll(); return }
+                if let index = feeds.firstIndex(where: { $0.id == result.id }) { feeds[index] = result }
+                if let feed = pending.next() { group.addTask { await nextJob(feed) } }
+            }
+        }
+    }
+
+    private func merged() -> [Edition] {
+        var seen = Set<String>()
+        var entries = feeds.flatMap(\.entries).filter { seen.insert($0.identity).inserted }
+        if order != .discover {
+            entries.sort { a, b in
+                if order == .author, a.author != b.author {
+                    if a.author.isEmpty || b.author.isEmpty { return b.author.isEmpty }
+                    return a.author.localizedStandardCompare(b.author) == .orderedAscending
+                }
+                let value = a.title.localizedStandardCompare(b.title)
+                if value == .orderedSame { return a.id < b.id }
+                return order == .za ? value == .orderedDescending : value == .orderedAscending
+            }
+        }
+        return entries
+    }
+
+    @ViewBuilder private func highlights(_ entries: [Edition]) -> some View {
+        let started = entries.filter { $0.item.resumeTicks > 0 || store.publicResumeTicks($0.item) > 0 }
+        let creators = Set(started.map(\.author).filter { !$0.isEmpty })
+        let active = Set(started.map(\.id))
+        let moreByAuthor = entries.filter { creators.contains($0.author) && !active.contains($0.id) }
+        if !started.isEmpty { row(section == .books ? "Continue reading" : "Continue listening", started) }
+        if !moreByAuthor.isEmpty { row("More by your authors", moreByAuthor) }
+        let main = Set(feeds.filter { $0.topic == nil }.flatMap(\.entries).map(\.id))
+        let featured = entries.filter { main.contains($0.id) && !active.contains($0.id) }
+        if !featured.isEmpty { row("Featured", Array(featured.prefix(12))) }
+        ForEach(feeds.filter { $0.topic != nil && !$0.entries.isEmpty }) { feed in
+            row(feed.topic ?? "", Array(feed.entries.prefix(12)))
+        }
+        let authors = Dictionary(grouping: entries, by: \.author)
+        let popular = authors.keys.filter { name in
+            !name.isEmpty && !["various", "various authors", "anonymous", "unknown"].contains(name.lowercased())
+                && (authors[name]?.count ?? 0) >= 3
+        }.sorted { a, b in
+            let count = (authors[a]?.count ?? 0) - (authors[b]?.count ?? 0)
+            return count == 0 ? a < b : count > 0
+        }
+        ForEach(popular.prefix(3), id: \.self) { name in
+            row("By " + name, Array((authors[name] ?? []).prefix(12)))
+        }
+    }
+
+    private func row(_ title: String, _ entries: [Edition]) -> some View {
+        TitleRow(title: title) { ForEach(entries) { value in card(value) } }
+    }
+
+    @ViewBuilder private func card(_ value: Edition) -> some View {
+        switch value {
+        case .linked(let item):
+            if item.isContainer {
+                NavigationLink(destination: ItemGrid(title: item.title, parent: item, query: "")) {
+                    tile(item)
+                }.bluefinMediaCardStyle()
+            } else {
+                MediaCardLink(item: item, query: query) { tile(item) }
+            }
+        case .catalog(let item, let source):
+            FreeLibraryCardLink(item: item, source: source) {
+                TitleTile(title: value.title, credit: value.author, portrait: section == .books) {
+                    FreeLibraryArtwork(item: item)
+                }
+            }.bluefinMediaCardStyle()
+        }
+    }
+    private func tile(_ item: MediaItem) -> some View {
+        TitleTile(title: item.title, credit: item.subtitle, portrait: section == .books) { Artwork(item: item) }
+    }
+}
 
 private struct LinkedTitleShelf: View {
     let library: MediaItem
@@ -1224,22 +1524,33 @@ private struct PodcastCover: View {
 private struct PodcastRow: View {
     let title: String
     let query: String
+    var grid = false
+    var order = "Featured"
     @State private var shows: [PodcastDirectory.Show] = []
+    private var cards: some View {
+        let sorted = order == "Featured" ? shows : shows.sorted {
+            $0.collectionName.localizedStandardCompare($1.collectionName) == (order == "Title A–Z" ? .orderedAscending : .orderedDescending)
+        }
+        return ForEach(sorted) { show in
+            NavigationLink(destination: PodcastEpisodes(show: show)) {
+                TitleTile(title: show.collectionName, credit: show.artistName ?? "", portrait: false) {
+                    PodcastCover(show: show)
+                }
+            }.bluefinMediaCardStyle()
+        }
+    }
     @State private var loading = true
     @State private var retry = 0
     @State private var failed = false
     var body: some View {
         VStack(alignment: .leading) {
             if !shows.isEmpty {
-                TitleRow(title: title) {
-                    ForEach(shows) { show in
-                        NavigationLink(destination: PodcastEpisodes(show: show)) {
-                            TitleTile(title: show.collectionName, credit: show.artistName ?? "", portrait: false) {
-                                PodcastCover(show: show)
-                            }
-                        }.bluefinMediaCardStyle()
+                if grid {
+                    Text(title).font(.title2.bold())
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: destinationWidth), spacing: 18, alignment: .top)], spacing: 24) {
+                        cards
                     }
-                }
+                } else { TitleRow(title: title) { cards } }
             } else if loading { ProgressView("Finding " + title.lowercased()) }
             else if failed { Button("Retry " + title) { retry += 1 }.bluefinActionStyle() }
             else { Text("No shows found for “\(query)”") }
@@ -1332,15 +1643,11 @@ struct PublisherLink: View {
 #if os(iOS) || os(visionOS)
 import SafariServices
 
-/// Official pages use the system browser surface. Bluefin receives no cookies,
-/// account credentials or page content. Eligible media still uses the player above.
+/// Official account pages stay in the system browser surface. Bluefin cannot
+/// read account cookies, page content, Google credentials or Premium status.
 private struct YouTubePage: UIViewControllerRepresentable {
-    let query: String
+    let url: URL
     func makeUIViewController(context: Context) -> SFSafariViewController {
-        let url: URL
-        if let video = URL(string: query), YouTubeVideoButton.supports(url: video) { url = video }
-        else if !query.isEmpty, let search = URL(string: YouTubeSearchResults.webSearch(query)) { url = search }
-        else { url = URL(string: "https://m.youtube.com/")! }
         let controller = SFSafariViewController(url: url)
         controller.preferredBarTintColor = UIColor(BluefinStyle.background)
         controller.preferredControlTintColor = UIColor(BluefinStyle.text)
@@ -1410,128 +1717,351 @@ final class ChannelEntries: NSObject, XMLParserDelegate {
     }
 }
 
+
 struct YouTubeDestination: View {
     @EnvironmentObject private var store: LibraryStore
     @State private var query: String
-    @State private var feeds: [String: [TVVideo]] = [:]
-    @State private var results: [TVVideo] = []
     @State private var submitted = ""
-    @State private var busy = false
-    @State private var loading = true
-    @State private var limited = false
+    @State private var topicID = ""
+    @State private var accountVisible = false
+    @State private var following = [String]()
+    @State private var followingScope = ""
+    private var scopeKey: String {
+        "bluefin.youtube.following." + (store.session.map(OfflineLibrary.identity) ?? "anonymous")
+    }
+    private var followed: [String] { followingScope == scopeKey ? following : [] }
+    private func toggleFollow(_ channel: String) {
+        let ids = followed.contains(channel) ? followed.filter { $0 != channel } : [channel] + followed
+        followingScope = scopeKey
+        following = YouTubeGuestCatalog.channels(ids)
+        UserDefaults.standard.set(following, forKey: scopeKey)
+    }
+    private func channelID(for item: TVVideo) -> String? {
+        feeds.first { $0.value.contains { $0.id == item.id } }?.key
+    }
+    #if os(tvOS)
+    @StateObject private var launcher = YouTubeTVLaunchModel()
+    #endif
+    @State private var feeds: [String: [TVVideo]] = [:]
+    @State private var loading = false
     @State private var retry = 0
-    @State private var failedLaunch = false
+    @State private var officialPage: YouTubeOfficialSelection?
+    @StateObject private var search = YouTubeSearchModel()
     #if os(tvOS)
     private let inset: CGFloat = 58
     private let width: CGFloat = 356
     #else
-    @State private var browser: String?
     private let inset: CGFloat = 16
     private let width: CGFloat = 260
     #endif
-    private let channels = ["UCLA_DiR1FfKNvjuUpBHmylQ", "UCzR-rom72PHN9Zg7RML9EbA",
-                            "UCSMOQeBJ2RAnuFungnQOxLg", "UCsooa4yRKGN_zEE8iknghZA"]
-    init(query: String) { _query = State(initialValue: query) }
+    init(query: String) {
+        _query = State(initialValue: query)
+        _submitted = State(initialValue: query.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var visible: [TVVideo] {
+    private var topic: YouTubeDiscoveryTopic {
+        YouTubeDiscoveryTopic.all.first { $0.id == topicID } ?? YouTubeDiscoveryTopic.all[0]
+    }
+    private func featured(_ topic: YouTubeDiscoveryTopic) -> [TVVideo] {
         var seen = Set<String>()
-        let pool = channels.map { feeds[$0] ?? [] }
-        var combined = submitted == term ? results : []
-        for index in 0..<15 {
-            for channel in pool where index < channel.count {
-                let v = channel[index]
-                if term.isEmpty || (v.title + " " + v.channel).localizedStandardContains(term) { combined.append(v) }
+        // Interleave channels so a prolific publisher cannot consume the shelf.
+        return (0..<15).flatMap { index in
+            topic.channels.compactMap { id -> TVVideo? in
+                guard let entries = feeds[id], entries.indices.contains(index) else { return nil }
+                return entries[index]
             }
-        }
-        return combined.filter { $0.url != nil && seen.insert($0.id).inserted }
+        }.filter { $0.url != nil && seen.insert($0.id).inserted }
     }
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 28) {
-                #if os(tvOS)
-                TVSearchField(prompt: "Search YouTube", text: $query)
-                    .accessibilityIdentifier("youtubeSearch")
-                #else
-                TextField("Search YouTube", text: $query)
-                    .textFieldStyle(.roundedBorder).submitLabel(.search)
-                    .accessibilityIdentifier("youtubeSearch")
-                    .onSubmit { if !term.isEmpty && (limited || results.isEmpty) { browser = term } }
-                if !term.isEmpty {
-                    Button { browser = term } label: { Label("Search all of YouTube", systemImage: "magnifyingglass") }
-                        .bluefinActionStyle()
+                HStack(alignment: .top, spacing: 14) {
+                    searchControls
+                    Button { accountVisible.toggle() } label: {
+                        Image(systemName: "person.crop.circle").font(.title2)
+                    }.bluefinActionStyle(primary: accountVisible).accessibilityLabel("YouTube account")
+                }
+                if accountVisible { accountActions }
+                if !submitted.isEmpty { searchResults }
+                else { topicBrowser }
+            }.padding(.horizontal, inset).padding(.vertical, 20)
+        }
+        .onChange(of: scopeKey) { _ in
+            feeds = [:]; query = ""; submitted = ""; officialPage = nil; accountVisible = false
+        }
+        .task(id: "\(scopeKey)|\(topicID)|\(retry)|\(submitted.isEmpty)") {
+            if followingScope != scopeKey {
+                following = YouTubeGuestCatalog.channels(UserDefaults.standard.stringArray(forKey: scopeKey) ?? [])
+                followingScope = scopeKey
+            }
+            let selected = submitted.isEmpty ? topicID : ""
+            loading = true
+            defer { if !Task.isCancelled { loading = false } }
+            let topics = selected.isEmpty ? YouTubeDiscoveryTopic.all : [topic]
+            var seen = Set<String>()
+            var missing = (followed + topics.flatMap(\.channels)).filter {
+                seen.insert($0).inserted && feeds[$0]?.isEmpty != false
+            }.makeIterator()
+            await withTaskGroup(of: (String, [TVVideo]).self) { group in
+                for _ in 0..<4 {
+                    if let id = missing.next() { group.addTask { (id, await ChannelEntries.recent(id)) } }
+                }
+                for await (id, entries) in group {
+                    guard !Task.isCancelled else { group.cancelAll(); return }
+                    feeds[id] = entries
+                    if let next = missing.next() { group.addTask { (next, await ChannelEntries.recent(next)) } }
+                }
+            }
+        }
+        .task(id: "\(submitted)|\(store.accountContext)|\(store.session != nil && !store.preview)") {
+            guard !submitted.isEmpty else { search.reset(); return }
+            #if os(tvOS)
+            guard store.session != nil && !store.preview else { search.reset(); return }
+            #endif
+            let context = store.accountContext
+            let searchTerm = submitted
+            await search.start(term: searchTerm) { text, cursor in
+                #if os(iOS)
+                if YouTubeAccountModel.shared.connected {
+                    return try await YouTubeAccountModel.shared.search(term: text, cursor: cursor)
                 }
                 #endif
-                HStack {
-                    Text(term.isEmpty ? "Latest on YouTube" : limited ? "Results from featured channels" : "Search results")
-                        .font(.title2.bold())
-                    if busy || loading { ProgressView() }
-                    Spacer()
-                    #if os(tvOS)
-                    if limited { Text("Full search needs YouTube access on your connected library.").font(.caption) }
-                    #endif
+                guard store.session != nil, !store.preview, store.accountContext == context else {
+                    throw URLError(.userAuthenticationRequired)
                 }
-                if visible.isEmpty && !loading && !busy {
-                    Text(term.isEmpty ? "Videos couldn’t load." : "No matching videos. Try another title or channel.")
-                    Button("Try again") { retry += 1 }
-                }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: 34)], alignment: .leading, spacing: 36) {
-                    ForEach(visible) { item in
-                        Button {
-                            guard let url = item.url else { return }
-                            #if os(tvOS)
-                            UIApplication.shared.open(url) { success in failedLaunch = !success }
-                            #else
-                            browser = url.absoluteString
-                            #endif
-                        } label: {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Color.clear.aspectRatio(16/9, contentMode: .fit)
-                                    .overlay {
-                                        AsyncImage(url: URL(string: "https://i.ytimg.com/vi/" + item.id + "/hqdefault.jpg")) { image in
-                                            image.resizable().scaledToFill()
-                                        } placeholder: { EditionCover(title: item.title, credit: item.channel, kind: "video") }
-                                    }.clipped().clipShape(RoundedRectangle(cornerRadius: 14))
-                                Text(item.title).font(.headline).lineLimit(2).frame(height: 86, alignment: .topLeading)
-                                Text(item.channel).font(.caption).lineLimit(1).foregroundStyle(.secondary)
-                            }
-                        }.bluefinMediaCardStyle()
-                    }
-                }
-            }.padding(.horizontal, inset).padding(.vertical, 30)
-        }
-        .task(id: retry) {
-            loading = true
-            await withTaskGroup(of: (String,[TVVideo]).self) { group in
-                for id in channels { group.addTask { (id, await ChannelEntries.recent(id)) } }
-                for await (id, entries) in group where !Task.isCancelled { feeds[id] = entries }
+                var fields: [String: Any] = ["query": text]
+                if let cursor { fields["cursor"] = cursor }
+                let result: YouTubeSearchResults = try await store.authenticated("youtubeSearch", fields: fields)
+                guard store.accountContext == context else { throw CancellationError() }
+                return result
             }
-            loading = false
-        }
-        .task(id: [term, String(retry), String(describing: store.accountContext)]) {
-            let text = term
-            results = []; submitted = ""; limited = false; busy = false
-            guard text.count >= 2 else { return }
-            guard store.session != nil && !store.preview else { limited = true; return }
-            do {
-                try await Task.sleep(nanoseconds: 650_000_000)
-                busy = true
-                let page: YouTubeSearchResults = try await store.authenticated("youtubeSearch", fields: ["query": text])
-                try Task.checkCancellation()
-                guard text == term else { return }
-                submitted = text; results = Array(page.items.prefix(20))
-            } catch {
-                guard !Task.isCancelled, text == term else { return }
-                limited = true
+            #if os(iOS)
+            // A linked library can lack a Data API key. A submitted query
+            // should still open the complete search inside Bluefin.
+            if !Task.isCancelled, store.accountContext == context, submitted == searchTerm,
+               search.failure != nil, search.items.isEmpty, officialPage == nil,
+               let url = URL(string: YouTubeSearchResults.webSearch(searchTerm)) {
+                open(url, title: searchTerm)
             }
-            busy = false
+            #endif
         }
-        #if !os(tvOS)
-        .sheet(isPresented: Binding(get: { browser != nil }, set: { if !$0 { browser = nil } })) {
-            if let browser { YouTubePage(query: browser).ignoresSafeArea() }
+        .sheet(item: $officialPage) { selection in
+            #if os(tvOS)
+            YouTubeTVHandoffView(url: selection.url, title: selection.title)
+            #else
+            YouTubePage(url: selection.url).ignoresSafeArea()
+            #endif
         }
-        #else
-        .alert("YouTube playback is unavailable on this TV.", isPresented: $failedLaunch) { Button("OK") {} }
-        #endif
+        .onDisappear { search.reset() }
         .bluefinScreenSurface()
     }
+    private var accountActions: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Browse as a guest, or use your own account on YouTube. Hold a video to follow its channel on this device.")
+                .font(.caption).foregroundStyle(BluefinStyle.secondaryText)
+            #if os(iOS) || os(visionOS)
+            Button("Sign in on YouTube") {
+                open(YouTubeAccountPage.subscriptions.url, title: "Your YouTube account")
+            }.bluefinActionStyle()
+            #endif
+            #if os(iOS)
+            if YouTubeOAuthConfiguration.available {
+                NavigationLink(destination: ScrollView { YouTubeAccountLibraryView().padding() }.bluefinBackNavigation()) {
+                    Label("Channels & subscriptions", systemImage: "person.crop.circle")
+                }.bluefinActionStyle()
+            }
+            #endif
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 16) {
+                    ForEach(YouTubeAccountPage.allCases) { page in
+                        Button { open(page.url, title: page.title) } label: {
+                            Label(page.title, systemImage: page.symbol)
+                        }.bluefinActionStyle()
+                    }
+                }.padding(10)
+            }
+        }
+    }
+    private var searchControls: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            #if os(tvOS)
+            TVSearchField(prompt: "Search YouTube", text: $query)
+                .accessibilityIdentifier("youtubeSearch").onSubmit { submit() }
+            #else
+            TextField("Search YouTube", text: $query)
+                .textFieldStyle(.roundedBorder).submitLabel(.search).autocorrectionDisabled()
+                .accessibilityIdentifier("youtubeSearch").onSubmit { submit() }
+            #endif
+            if !term.isEmpty {
+                HStack(spacing: 18) {
+                    Button("Search") { submit() }.bluefinActionStyle(primary: true)
+                        .disabled(!YouTubeSearchResults.validSearch(term) || search.busy)
+                    Button("Clear") { query = ""; submitted = "" }.bluefinActionStyle()
+                }
+            }
+        }
+        .onChange(of: term) { value in if value != submitted { submitted = "" } }
+    }
+    private var topicBrowser: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    Button("Explore") { topicID = "" }.bluefinActionStyle(primary: topicID.isEmpty)
+                    ForEach(YouTubeDiscoveryTopic.all) { choice in
+                        Button {
+                            if choice.channels.isEmpty { query = choice.search; submit() }
+                            else { topicID = choice.id }
+                        } label: {
+                            Label(choice.title, systemImage: choice.symbol)
+                        }.bluefinActionStyle(primary: topicID == choice.id)
+                            .accessibilityAddTraits(topicID == choice.id ? .isSelected : [])
+                    }
+                }.padding(.vertical, 8).padding(.horizontal, 6)
+                #if os(tvOS)
+                .focusSection()
+                #endif
+            }
+            if topicID.isEmpty {
+                let uploads = (0..<15).flatMap { index in
+                    followed.compactMap { id -> TVVideo? in
+                        guard let items = feeds[id], items.indices.contains(index) else { return nil }
+                        return items[index]
+                    }
+                }
+                if !uploads.isEmpty {
+                    TitleRow(title: "Following on this device") {
+                        ForEach(uploads.prefix(24)) { item in videoCard(item).frame(width: width) }
+                    }
+                }
+                ForEach(YouTubeDiscoveryTopic.all) { choice in
+                    let videos = featured(choice)
+                    if !videos.isEmpty {
+                        TitleRow(title: choice.title) {
+                            ForEach(videos.prefix(12)) { item in
+                                videoCard(item).frame(width: width)
+                            }
+                        }
+                    }
+                }
+            } else {
+                videoGrid(featured(topic))
+                Button("Search YouTube for " + topic.title) { query = topic.search; submit() }
+                    .bluefinActionStyle()
+            }
+            if loading && (topicID.isEmpty ? feeds.isEmpty : featured(topic).isEmpty) {
+                ProgressView("Loading videos")
+            } else if !loading && (topicID.isEmpty ? feeds.values.allSatisfy(\.isEmpty) : featured(topic).isEmpty) {
+                Button("Retry videos") { retry += 1 }.bluefinActionStyle()
+            }
+        }
+    }
+    private var searchResults: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            HStack {
+                Text("Results for “" + submitted + "”").font(.title2.bold())
+                if search.busy { ProgressView() }
+            }
+            if !search.busy, let url = URL(string: YouTubeSearchResults.webSearch(submitted)) {
+                Button { open(url, title: submitted) } label: {
+                    Label("All YouTube results", systemImage: "play.rectangle")
+                }.bluefinActionStyle()
+            }
+            let local = search.items.isEmpty ? YouTubeGuestCatalog.results(submitted, feeds: feeds, followed: followed) : []
+            if !local.isEmpty {
+                Text("Recent uploads").font(.headline)
+                videoGrid(local)
+            } else if loading && search.items.isEmpty && !search.busy {
+                ProgressView("Searching recent uploads")
+            } else if !search.loaded && !search.busy && search.failure == nil {
+                Text("No recent uploads match. Choose All YouTube results to search beyond these channels.")
+                    .foregroundStyle(.secondary)
+            }
+            if let failure = search.failure, local.isEmpty {
+                Text(failure).foregroundStyle(.secondary)
+                Button("Try search again") { Task { await search.retry() } }.bluefinActionStyle().disabled(search.busy)
+            }
+            if search.loaded && search.items.isEmpty && !search.busy && local.isEmpty {
+                Text("No videos found here. Search on YouTube for more results.").foregroundStyle(.secondary)
+            }
+            videoGrid(search.items)
+            HStack(spacing: 20) {
+                if search.hasPrevious {
+                    Button("Previous page") { Task { await search.previousPage() } }.bluefinActionStyle()
+                }
+                if search.loaded { Text("Page \(search.page + 1)").foregroundStyle(.secondary) }
+                if search.hasNext {
+                    Button("Next page") { Task { await search.nextPage() } }.bluefinActionStyle()
+                }
+            }.disabled(search.busy)
+        }
+    }
+    private func videoGrid(_ videos: [TVVideo]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: 34)], alignment: .leading, spacing: 36) {
+            ForEach(videos) { item in videoCard(item) }
+        }
+    }
+    @ViewBuilder private func videoCard(_ item: TVVideo) -> some View {
+        if let url = item.url {
+            Button {
+                #if os(tvOS)
+                Task {
+                    await launcher.open(url)
+                    if launcher.phase == .unavailable { open(url, title: item.title) }
+                }
+                #else
+                open(url, title: item.title)
+                #endif
+            } label: {
+                VStack(alignment: .leading, spacing: 10) {
+                    Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+                        .overlay {
+                            AsyncImage(url: URL(string: "https://i.ytimg.com/vi/" + item.id + "/hqdefault.jpg")) { image in
+                                image.resizable().scaledToFill()
+                            } placeholder: { EditionCover(title: item.title, credit: item.channel, kind: "video") }
+                        }.clipped().clipShape(RoundedRectangle(cornerRadius: 14))
+                    Text(item.title).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
+                    Text(item.channel).font(.caption).lineLimit(1)
+                }
+            }
+            .bluefinMediaCardStyle()
+            .accessibilityIdentifier("youtubeVideo-" + item.id)
+            .contextMenu {
+                if let id = channelID(for: item) {
+                    Button(followed.contains(id) ? "Unfollow " + item.channel : "Follow " + item.channel + " on this device") {
+                        toggleFollow(id)
+                    }
+                    if let page = URL(string: "https://www.youtube.com/channel/" + id) {
+                        Button("View channel") { open(page, title: item.channel) }
+                    }
+                }
+                Button("Video details") { open(url, title: item.title) }
+                #if os(iOS) || os(visionOS)
+                YouTubePublicButton(url: url, title: item.title)
+                #endif
+            }
+        }
+    }
+    private func submit() {
+        guard YouTubeSearchResults.validSearch(term) else { return }
+        accountVisible = false
+        #if os(iOS)
+        if YouTubeAccountModel.shared.connected { submitted = term; return }
+        #endif
+        #if !os(tvOS)
+        if store.session == nil || store.preview, let url = URL(string: YouTubeSearchResults.webSearch(term)) {
+            open(url, title: term)
+            return
+        }
+        #endif
+        submitted = term
+    }
+    private func open(_ url: URL, title: String) {
+        officialPage = .init(url: url, title: title)
+    }
+}
+
+private struct YouTubeOfficialSelection: Identifiable {
+    let url: URL
+    let title: String
+    var id: String { url.absoluteString }
 }

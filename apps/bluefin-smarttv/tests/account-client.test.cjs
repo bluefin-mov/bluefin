@@ -2,6 +2,40 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {create,nativePort,route}=require('../web/account-client.js');
 const identity={kind:'connected',handle:'bluefin-mesh-v1:'+'a'.repeat(64),user:'1'.repeat(32)};
+function singManifest(){return {itemId:'1'.repeat(32),mediaSourceId:'2'.repeat(32),durationSeconds:3,timingKind:'syllable',
+  timeline:{offsetSeconds:.1,lines:[{id:'one',voice:'lead',tokens:[{text:'Go 🎵',start:0,end:1}]},
+    {id:'two',voice:'partner',tokens:[{text:'Hello',start:.5,end:1.5}]}]}};}
+
+test('TV prepared duets highlight both voices on the source clock and stop after each part',()=>{
+  const {singLines,lyricFrame}=require('../web/account-client.js'),value=singManifest();
+  const lines=singLines(value,value.itemId,value.mediaSourceId);
+  assert.equal(lines[0].start,.1);assert.equal(lines[0].cues[0].to,5);
+  assert.deepEqual(lyricFrame(lines,.7).singing.map(part=>part.index),[0,1]);
+  assert.deepEqual(lyricFrame(lines,1.1).singing.map(part=>part.index),[1]);
+  assert.deepEqual(lyricFrame(lines,1.6).singing,[]);
+  assert.deepEqual(lyricFrame(lines,.4).singing.map(part=>part.index),[0]);
+  for(const mutate of [value=>value.mediaSourceId='3'.repeat(32),value=>value.timeline.lines[1].id='one',
+    value=>value.timeline.lines[0].tokens[0].end=4,value=>value.timeline.lines[0].voice='unknown',
+    value=>value.timeline.lines[0].tokens[0].start=-1]){
+    const bad=singManifest();mutate(bad);assert.throws(()=>singLines(bad,value.itemId,value.mediaSourceId));
+  }
+});
+
+test('TV lyric loading uses exact edition timing and preserves ordinary lyrics when timing is unavailable',async()=>{
+  const value=singManifest(),calls=[];let manifest=value;
+  const owner=create({invoke:async command=>{
+    calls.push(command);if(command.op==='resume')return identity;
+    if(command.path.startsWith('Bluefin/Karaoke/'))return manifest;
+    return {Lyrics:[{Text:'Ordinary lyrics',Start:0}]};
+  }});
+  await owner.resume();
+  assert.equal((await owner.lyrics(value.itemId,undefined,value.mediaSourceId))[1].voice,'partner');
+  assert.deepEqual(calls.at(-1).query,[['mediaSourceId',value.mediaSourceId]]);
+  manifest={...value,timingKind:'none',timeline:null};
+  assert.equal((await owner.lyrics(value.itemId,undefined,value.mediaSourceId))[0].text,'Ordinary lyrics');
+  manifest={...value,mediaSourceId:'3'.repeat(32)};
+  assert.equal((await owner.lyrics(value.itemId,undefined,value.mediaSourceId))[0].text,'Ordinary lyrics');
+});
 test('TV private requests retain only the captured opaque handle and never an HTTP destination',async()=>{
   const calls=[],owner=create({invoke:async command=>{calls.push(command);return command.op==='begin'?identity:{Items:[]};}});
   await owner.begin('MC1-FIXTURE');await owner.request('/Items?Limit=40');

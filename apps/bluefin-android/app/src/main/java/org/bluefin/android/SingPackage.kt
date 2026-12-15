@@ -40,24 +40,29 @@ internal class SingMix(val backing: SingWave, val lead: SingWave, val startMs: L
         require(backing.rate == lead.rate && backing.channels == lead.channels && backing.frames == lead.frames)
     }
 
-    fun render(input: ByteBuffer, output: ByteBuffer, timeUs: Long, rate: Int, volume: Float) {
+    fun render(input: ByteBuffer, output: ByteBuffer, timeUs: Long, rate: Int, volume: Float, channels: Int = 2) {
+        require(channels in 1..2 && rate > 0)
         val gain = if (volume.isFinite()) volume.coerceIn(0f, 1f) else 0f
         val first = (timeUs + startMs * 1000) * backing.rate / 1000000.0
         val step = backing.rate.toDouble() / rate
+        val frameBytes = channels * 2
+        fun sample(wave: SingWave, frame: Int, channel: Int): Float =
+            if (channels == 1 && wave.channels == 2) (wave.sample(frame, 0) + wave.sample(frame, 1)) * .5f
+            else wave.sample(frame, channel).toFloat()
         var index = 0
-        while (input.remaining() >= 4) {
+        while (input.remaining() >= frameBytes) {
             val pos = first + index++ * step
             if (pos < 0 || pos >= backing.frames) {
-                output.putInt(input.int)
+                repeat(channels) { output.putShort(input.short) }
                 continue
             }
-            input.position(input.position() + 4)
+            input.position(input.position() + frameBytes)
             val frame = pos.toInt()
             val next = minOf(frame + 1, backing.frames - 1)
             val fraction = (pos - frame).toFloat()
-            for (channel in 0..1) {
-                val a = backing.sample(frame, channel) + lead.sample(frame, channel) * gain
-                val b = backing.sample(next, channel) + lead.sample(next, channel) * gain
+            for (channel in 0 until channels) {
+                val a = sample(backing, frame, channel) + sample(lead, frame, channel) * gain
+                val b = sample(backing, next, channel) + sample(lead, next, channel) * gain
                 output.putShort((a + (b - a) * fraction).toInt().coerceIn(-32768, 32767).toShort())
             }
         }

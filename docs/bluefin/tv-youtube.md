@@ -4,6 +4,23 @@ Common web TV clients, Roku and Vega browse public channels, handles and playlis
 
 The service executes the shared Rust YouTube contract and official metadata checks. TV clients validate the source echo, exact video URL, bounded title, every eligibility identity and its freshness. These records authorize metadata presentation only. Common web TV and Vega use their existing official URL handoff; Roku presents the exact official video or source link for another device. No TV adapter extracts media, downloads YouTube audio/video, bypasses ads, or claims an unsupported embedded player.
 
+## Guest discovery
+
+The universal web app can display recent uploads without a Google account or API key. Deploy the matching Bluefin service and web assets on the same origin. The Rust service accepts anonymous `GET /Bluefin/Public/YouTube/Highlights` requests with no query parameters, account headers or cookies. It reads a fixed set of [public channel feeds](https://developers.google.com/youtube/data/guides/push_notifications) with bounded concurrency and response sizes. Clients cannot choose the upstream URL. Refreshes share a five-minute in-memory cache. Empty results retry after 30 seconds.
+
+Search within these shelves filters recent uploads locally. A missing upload here says nothing about whether the title is available elsewhere on YouTube. The Apple app also reads channel feeds directly. Hold a video to follow a channel on this device. Local follows stay separate from Google subscriptions.
+
+## Viewer accounts and distribution
+
+Each viewer can use their own YouTube account. On iPhone, choose **Sign in on YouTube** to open YouTube in the system browser sheet. When the full catalog API is unavailable, submitting a search can open YouTube results in that sheet. Android opens the viewer's account in YouTube or their browser. Apple TV offers the selected item through YouTube and a QR link. YouTube controls playback, account status and Premium benefits on its own surfaces. Guests can skip sign-in.
+
+For distributors who want native results and subscription controls, there are two independent application settings.
+
+* The service reads `BLUEFIN_YOUTUBE_API_KEY` for [YouTube Data API searches](https://developers.google.com/youtube/v3/docs/search/list). Restrict the key to the API and the deployment. Keep it on the service.
+* Native iPhone subscriptions require an [iOS OAuth client](https://developers.google.com/identity/sign-in/ios/start-integrating) registered to the shipping bundle ID. Put the public client ID in `BluefinYouTubeClientID` and its reversed scheme in `CFBundleURLTypes` under `CFBundleURLSchemes`. Without both, the native account controls stay hidden. Complete Google's consent and verification process for the intended audience before distribution.
+
+The native iPhone connection uses the system authorization session, PKCE and Keychain. Each viewer consents to [subscription access](https://developers.google.com/youtube/v3/docs/subscriptions/list) and can disconnect. Never bundle a maintainer's Google login, refresh token, client secret or server key. A channel feed entry does not authorize embedded playback. The [YouTube player requirements](https://developers.google.com/youtube/terms/required-minimum-functionality) still apply.
+
 ## Sources and paging
 
 A saved YouTube descriptor appears in Libraries & sources. Its Browse action opens checked catalog records rather than treating the channel as a playable file. A separate manual channel/handle/playlist control supports browsing without saving a source. Both paths require the Free libraries master switch; saved descriptors also require their source switch and current content country.

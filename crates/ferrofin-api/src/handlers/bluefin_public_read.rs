@@ -182,6 +182,7 @@ pub(super) fn credentials(headers: &HeaderMap) -> bool {
 fn allowed_fields(operation: &str) -> Result<&'static [&'static str], &'static str> {
     let allowed: &[&str] = match operation {
         "freeLibrarySources" => &["operation", "country"],
+        "freeLibraryCover" => &["operation", "sourceId", "itemId", "enabled", "freeLibrariesEnabled"],
         "freeLibraryBrowse" => &[
             "operation",
             "sourceId",
@@ -190,6 +191,8 @@ fn allowed_fields(operation: &str) -> Result<&'static [&'static str], &'static s
             "freeLibrariesEnabled",
             "cursor",
             "query",
+            "archiveShelf",
+            "archiveTopic",
             "parentItemId",
         ],
         "freeLibraryPlan" | "freeLibraryResource" => &[
@@ -286,6 +289,9 @@ fn validate(input: &Value) -> Result<(), &'static str> {
         return Err("Public reads do not accept account, relay, media URL or extra fields");
     }
     match operation {
+        "freeLibraryCover" => {
+            bluefin_catalog::archive_cover::work(input)?;
+        }
         "freeLibraryResource" | "externalSourceResource" => {
             bluefin_catalog::public_resources::Request::parse(input)?;
         }
@@ -321,6 +327,7 @@ fn validate(input: &Value) -> Result<(), &'static str> {
 }
 async fn dispatch(input: &Value) -> Result<Value, String> {
     match input["operation"].as_str().unwrap_or("") {
+        "freeLibraryCover" => bluefin_catalog::archive_cover::fetch(input).await.map_err(str::to_owned),
         "freeLibraryResource" | "externalSourceResource" => {
             bluefin_catalog::public_resources_http::PublicResourceClient::new()
                 .read(input)
@@ -546,6 +553,30 @@ mod tests {
                 let mut forged = input.clone();
                 forged[field] = json!("private");
                 assert!(validate(&forged).is_err(), "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn book_shelves_accept_only_valid_archive_browse_filters() {
+        use serde_json::json;
+        for shelf in ["books", "audiobooks"] {
+            let input = json!({"operation":"freeLibraryBrowse","sourceId":"internet-archive",
+                "country":"unselected","enabled":true,"freeLibrariesEnabled":true,
+                "archiveShelf":shelf,"archiveTopic":"Science Fiction"});
+            assert!(super::validate(&input).is_ok());
+            for (field, value) in [
+                ("sourceId", json!("librivox")),
+                ("archiveShelf", json!("movies")),
+                ("archiveTopic", json!("title OR private:*")),
+                ("parentItemId", json!("archive-example")),
+                ("operation", json!("freeLibraryPlan")),
+                ("url", json!("https://example.org/")),
+                ("enabled", json!(false)),
+            ] {
+                let mut changed = input.clone();
+                changed[field] = value;
+                assert!(super::validate(&changed).is_err(), "{field}");
             }
         }
     }
@@ -893,14 +924,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::SET_COOKIE).is_none());
         assert_eq!(
-            response
-                .json::<Value>()
-                .await
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            2
+            response.json::<Value>().await.unwrap(),
+            json!(bluefin_catalog::public_live::CHANNELS)
         );
         let rejected = client
             .post(&url)

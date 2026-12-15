@@ -81,6 +81,52 @@ class SingTest {
         assertThrows(IllegalArgumentException::class.java) { SingWave(pcm(42).putInt(40, 400), .000125) }
     }
 
+    @Test fun separateVocalsSupportMonoWithoutChangingFrameCountOrSeekPosition() {
+        val mix = SingMix(SingWave(pcm(100, 500, 900, 1200), .0005),
+            SingWave(pcm(100, 400, 600, 800), .0005), 0, null)
+        val input = ByteBuffer.allocate(6).order(ByteOrder.nativeOrder())
+            .putShort(7).putShort(8).putShort(9)
+        input.flip()
+        val output = ByteBuffer.allocate(6).order(input.order())
+        mix.render(input, output, 250, 8000, .5f, 1)
+        assertFalse(input.hasRemaining())
+        assertEquals(6, output.position())
+        output.flip()
+        // Two prepared frames, followed by the original sample past package end.
+        assertEquals(listOf(1200, 1600, 9), List(3) { output.short.toInt() })
+    }
+
+    @Test fun monoProcessorPassesOriginalSamplesAndReservesCenterReductionForStereo() {
+        val processor = SingProcessor()
+        val format = androidx.media3.common.audio.AudioProcessor.AudioFormat(8000, 1,
+            androidx.media3.common.C.ENCODING_PCM_16BIT)
+        processor.configure(format)
+        processor.flush()
+        assertTrue(processor.compatible)
+        assertFalse(processor.stereo)
+        processor.amount = 1f
+        val input = ByteBuffer.allocateDirect(6).order(ByteOrder.nativeOrder())
+            .putShort(700).putShort(-300).putShort(900)
+        input.flip()
+        processor.queueInput(input)
+        val result = processor.output.order(ByteOrder.nativeOrder())
+        assertEquals(listOf(700, -300, 900), List(3) { result.short.toInt() })
+        processor.reset()
+        assertFalse(processor.compatible)
+    }
+
+    @Test fun stereoPackagesDownmixBothChannelsWhenTheDecoderOutputIsMono() {
+        fun stereo(vararg samples: Int) = pcm(*samples).putShort(22, 2).putShort(32, 4).putInt(28, 32000)
+        val mix = SingMix(SingWave(stereo(100, 300, 500, 700), .00025),
+            SingWave(stereo(20, 60, 100, 140), .00025), 0, null)
+        val input = ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(0)
+        input.flip()
+        val output = ByteBuffer.allocate(4).order(input.order())
+        mix.render(input, output, 0, 8000, .5f, 1)
+        output.flip()
+        assertEquals(listOf(220, 660), List(2) { output.short.toInt() })
+    }
+
     @Test fun duetPartsHighlightIndependentlyAndRespectOffset() {
         val manifest = JSONObject("""{"timingKind":"word","durationSeconds":2,"timeline":{"offsetSeconds":0.1,
             "lines":[{"id":"one","voice":"lead","tokens":[{"text":"Hi","start":0,"end":1}]},

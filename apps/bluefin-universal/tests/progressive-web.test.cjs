@@ -6086,6 +6086,62 @@ test('global search ranks the exact series and keeps its catalog and request act
  t.events.pagehide();
 });
 
+test('related search opens sub-franchises and restores the ungrouped results',async()=>{
+ const names=['Star Wars','LEGO Star Wars Adventures','LEGO Star Wars Special','A separate match'];
+ const items=names.map((Name,n)=>({Name,Type:n===1?'Series':'Movie',Id:String(n+1).repeat(32)}));
+ const t=setupLegacy({apiResponse:u=>u.pathname.endsWith('/Items')&&u.searchParams.has('SearchTerm')?jsonReply({Items:items,TotalRecordCount:4}):undefined});
+ await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ await t.ui.startSearch('Star Wars');
+ const cover=()=>findElement(t.root,e=>e.dataset.focusKey==='related-titles');
+ assert(cover());await cover().listeners.click();
+ await findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent==='LEGO Star Wars').listeners.click();
+ const model=t.ui.state.route.combinedWindow;
+ assert.equal(model.count(),2);
+ assert(model.at(0).title.startsWith('LEGO Star Wars'));
+ await cover().listeners.click();
+ assert.equal(t.ui.state.route.combinedWindow.at(0).title,'A separate match');
+ t.events.pagehide();
+});
+
+test('actual universal search collapses broad show matches and preserves specific episode targets',async()=>{
+ const show={Id:'66666666666646668666666666666666',Type:'Series',Name:'Harbor Lights'},
+  episode={Id:'77777777777747778777777777777777',Type:'Episode',Name:'The Storm',SeriesName:show.Name,SeriesId:show.Id,ParentIndexNumber:2,IndexNumber:3};
+ const t=setupLegacy({apiResponse:u=>u.pathname.endsWith('/Items')&&u.searchParams.has('SearchTerm')?jsonReply({Items:[episode,show],TotalRecordCount:2}):undefined});
+ await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ await t.ui.startSearch('Harbor Lights',{scope:'tvShows'});
+ let model=t.ui.state.route.combinedWindow;
+ assert.equal(model.at(0).first.libraryItem.Id,show.Id);
+ assert(model.at(0).matchedChildren.some(entry=>entry.libraryItem.Id===episode.Id));
+ assert(!Array.from({length:model.count()},(_,i)=>model.at(i)).some(work=>work.first.libraryItem?.Id===episode.Id));
+ for(const query of ['The Storm','Harbor Lights S02E03','Harbor Lights The Storm']){
+  await t.ui.startSearch(query,{scope:'tvShows'});model=t.ui.state.route.combinedWindow;
+  assert.equal(model.at(0).first.libraryItem.Id,episode.Id,query);
+  assert(Array.from({length:model.count()},(_,i)=>model.at(i)).some(work=>work.first.libraryItem?.Id===show.Id));
+ }
+ t.events.pagehide();
+});
+
+test('actual music search prefers the returned artist while direct song queries keep the recording',async()=>{
+ const artist={Id:'66666666666646668666666666666666',Type:'MusicArtist',Name:'Aster'},
+  album={Id:'77777777777747778777777777777777',Type:'MusicAlbum',Name:'Nightfall',AlbumArtist:'Aster',ArtistItems:[{Id:artist.Id,Name:artist.Name}]},
+  song={Id:'88888888888848888888888888888888',Type:'Audio',Name:'Beacon',Album:album.Name,AlbumId:album.Id,Artists:['Aster'],ArtistItems:album.ArtistItems};
+ const t=setupLegacy({apiResponse:u=>{
+  if(u.pathname==='/Artists')return jsonReply({Items:[artist],TotalRecordCount:1});
+  if(u.pathname.endsWith('/Items')&&u.searchParams.has('SearchTerm')){
+   const types=(u.searchParams.get('IncludeItemTypes')||'').split(','),Items=[album,song].filter(item=>types.includes(item.Type));
+   return jsonReply({Items,TotalRecordCount:Items.length});
+  }
+ }});
+ await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ await t.ui.startSearch('Aster',{scope:'music'});
+ let model=t.ui.state.route.combinedWindow;
+ assert.equal(model.at(0).first.libraryItem.Id,artist.Id);
+ assert.equal(model.at(0).matchedChildren.length,2);
+ await t.ui.startSearch('Aster Beacon',{scope:'music'});model=t.ui.state.route.combinedWindow;
+ assert.equal(model.at(0).first.libraryItem.Id,song.Id);
+ t.events.pagehide();
+});
+
 test('release year filters the combined catalogs and a requested exact series wins its tie',async()=>{
  const series=year=>({id:{kind:'tmdbSeries',value:year===2005?4670:39367},title:'Stella',year,summary:'Comedy series'});
  const t=setupLegacy({apiResponse:u=>{
@@ -6372,4 +6428,90 @@ test('pooled public search renders seeded matches before a slow provider finishe
    if(fails){assert(t.ui.state.search.feedPages[0].error);assert(t.root.textContent.includes(t.ui.state.search.feedPages[0].error));}
   }finally{release?.();t.events.pagehide();}
  }
+});
+
+test('YouTube guest shelves use public uploads, search locally and discard invalid and repeated IDs',async()=>{
+ const video={topic:'Science',title:'Moon landing',id:'sdqmf-ZuWJ4',channel:'NASA'};
+ const t=setup({apiResponse:u=>{
+  if(u.pathname==='/Bluefin/Public/YouTube/Highlights')return jsonReply([video,video,
+   {...video,id:'abcdefghijk',title:'Rainforest',topic:'Nature',channel:'Wildlife'},
+   {...video,id:'../not-safe',title:'Invalid upload'}]);
+ }});
+ await t.ui.navigate('YouTube');
+ const requests=t.requests.filter(r=>r.url.includes('/Bluefin/Public/YouTube/Highlights'));
+ assert.equal(requests.length,1);
+ assert.equal(requests[0].options.credentials,'omit');
+ assert.equal(new URL(requests[0].url).search,'');
+ assert.equal(t.ui.state.route.uploads.length,2);
+ assert(findElement(t.root,e=>e.dataset.focusKey==='youtube-video|abcdefghijk'));
+ const form=findElement(t.root,e=>e.tagName==='FORM'&&e.children.some(v=>v.placeholder==='Search YouTube'));
+ const input=form.children.find(e=>e.tagName==='INPUT');input.value='NASA moon';
+ form.onsubmit({preventDefault(){}});
+ assert(findElement(t.root,e=>e.dataset.focusKey==='youtube-video|sdqmf-ZuWJ4'));
+ assert(!findElement(t.root,e=>e.dataset.focusKey==='youtube-video|abcdefghijk'));
+ assert(!t.requests.some(r=>r.url.includes('NASA')||r.url.includes('/Bluefin/YouTube/Search')));
+ t.events.pagehide();
+});
+
+test('Books loads subject shelves and keeps the query scoped to the selected subject and type',async()=>{
+ const engine=freeLibraryEngine().engine,calls=[],pages=new Map();
+ const prepare=engine.webFreeLibraryPrepare;
+ engine.webFreeLibraryPrepare=raw=>{
+  const input=JSON.parse(raw),value=JSON.parse(prepare(raw.replace('"internet-archive"','"reviewed"')));
+  if(value.response?.sources){
+   Object.assign(value.response.sources[0],{id:'internet-archive',mediaTypes:['book','audiobook']});
+  }
+  if(value.response?.items){
+   if(input.archiveShelf){
+    pages.set(input.archiveTopic||'featured',value.response);
+   }
+   const id=input.archiveTopic||'featured';
+   const book={...value.response.items[0],sourceId:'internet-archive',title:id+' by A. Writer',creator:'Standard Ebooks',kind:'book',id:'archive-'+id,sourceUrl:'https://archive.org/details/'+id};
+   value.response.sourceId='internet-archive';
+   value.response.items=[book,{...book,title:'Unrelated podcast',kind:'episode',id:'podcast'}];
+   return JSON.stringify({sourceId:'internet-archive',url:'https://archive.org/advancedsearch.php',maxBytes:2097152});
+  }
+  return JSON.stringify(value);
+ };
+ const t=setup({engine:async()=>engine,apiResponse:(url,options)=>{
+  if(url.hostname==='archive.org')throw new TypeError('Browser blocked cross-origin read');
+  if(url.pathname!=='/Bluefin/Public/v1/read')return;
+  const q=JSON.parse(options.body);
+  if(q.sourceId!=='internet-archive')return;
+  assert.equal(options.credentials,'omit');
+  calls.push(q);
+  return Response.json(pages.get(q.archiveTopic||'featured'));
+ }});
+ await t.ui.navigate('Books');
+ assert.deepEqual(calls.map(q=>q.archiveTopic||'featured').sort(),['Fiction','History','Poetry','featured']);
+ const cover=findElement(t.root,e=>e.tagName==='IMG'&&e.src==='https://archive.org/services/img/featured');
+ assert(cover);assert.equal(cover.crossOrigin,undefined);assert.equal(cover.referrerPolicy,'no-referrer');
+ assert(findElement(t.root,e=>e.dataset.shelfKey==='editions|Fiction'));
+ assert(findElement(t.root,e=>e.dataset.shelfKey==='editions|Poetry'));
+ assert(!t.root.textContent.includes('Unrelated podcast'));
+ const topic=findElement(t.root,e=>e.id==='search-edition-topic');topic.value='Adventure';await topic.onchange();
+ assert(calls.some(q=>q.archiveShelf==='books'&&q.archiveTopic==='Adventure'));
+ assert(!findElement(t.root,e=>e.dataset.shelfKey==='editions|Fiction'));
+ t.events.pagehide();
+});
+
+test('YouTube search keeps the term, advances and returns without replaying a repeated cursor',async()=>{
+ const t=setupLegacy({apiResponse:u=>{
+  if(u.pathname==='/Bluefin/Public/YouTube/Highlights')return jsonReply([]);
+  if(u.pathname==='/Bluefin/YouTube/Search'){
+   assert.equal(u.searchParams.get('q'),'library tour');
+   const second=u.searchParams.get('cursor')==='NEXT';
+   return jsonReply({items:[{id:second?'abcdefghijk':'sdqmf-ZuWJ4',title:second?'Part Two':'Part One',channel:'Example'}],next:'NEXT'});
+  }
+ }});
+ await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ await t.ui.navigate('YouTube');
+ const form=findElement(t.root,e=>e.tagName==='FORM'&&e.children.some(v=>v.placeholder==='Search YouTube'));
+ form.children[0].value='library tour';await form.onsubmit({preventDefault(){}});
+ const buttonNamed=label=>findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.trim()===label);
+ await buttonNamed('Next videos').listeners.click();
+ assert(!buttonNamed('Next videos'));assert.equal(t.ui.state.route.results[0].title,'Part Two');
+ await buttonNamed('Previous videos').listeners.click();
+ assert.equal(t.ui.state.route.results[0].title,'Part One');
+ t.events.pagehide();
 });

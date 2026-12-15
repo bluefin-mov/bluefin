@@ -165,8 +165,9 @@ final class SportsDiscoveryTests: XCTestCase {
             date: "2026-11-29", eventId: "99", contestId: "99", participantIds: ["10", "20"])
     }
 
-    private func teamFixture(detail: Bool = false) throws -> SportsDiscoveryResponse {
+    private func teamFixture(detail: Bool = false, fetchedAt: String? = nil, state: String? = nil) throws -> SportsDiscoveryResponse {
         var raw = fixture()
+        if let fetchedAt { raw["fetchedAt"] = fetchedAt }
         raw["sourceUrl"] = detail
             ? "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=99"
             : "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=20261129"
@@ -184,6 +185,7 @@ final class SportsDiscoveryTests: XCTestCase {
         raw["event"] = event
         var contest = try XCTUnwrap(raw["contest"] as? [String: Any])
         contest["id"] = "99"; contest["kind"] = "teamMatch"
+        if let state { contest["status"] = ["state": state] }
         contest["participantCount"] = 2; contest["participants"] = people
         contest["detailCapabilities"] = ["summary": true, "stats": detail ? "available" : "notReported",
             "plays": "notReported", "state": "notReported", "source": detail ? "summary" : "scoreboard"]
@@ -281,6 +283,38 @@ final class SportsDiscoveryTests: XCTestCase {
         XCTAssertTrue(store.isStale)
     }
 
+    @MainActor func testNewerScoreboardKeepsItsScoresWhenAnOlderSummaryArrives() async throws {
+        let selected = teamRequest
+        var detailed = selected; detailed.detail = true
+        let script = SportsDiscoveryFetchScript(responses: [
+            SportsDiscoveryFetchScript.key(selected, nil): try teamFixture(fetchedAt: "2026-11-29T18:00:30Z"),
+            SportsDiscoveryFetchScript.key(detailed, nil): try teamFixture(detail: true, fetchedAt: "2026-11-29T18:00:00Z")
+        ])
+        let store = SportsDiscoveryStore(fetch: { try await script.fetch($0, cursor: $1) })
+        await store.activate(selected, current: { true })
+        await store.loadDetails(current: { true })
+        XCTAssertNotNil(store.details)
+        XCTAssertFalse(store.displaysDetails)
+        XCTAssertEqual(store.displayed?.fetchedAt, "2026-11-29T18:00:30Z")
+        XCTAssertEqual(store.displayed?.contest?.detailCapabilities.source, "scoreboard")
+    }
+
+    @MainActor func testSummaryCanAdvanceTheExactContestAndCannotReopenACompletedGame() async throws {
+        for (base, summary, expected) in [("in", "post", true), ("post", "in", false)] {
+            let selected = teamRequest
+            var detailed = selected; detailed.detail = true
+            let script = SportsDiscoveryFetchScript(responses: [
+                SportsDiscoveryFetchScript.key(selected, nil): try teamFixture(fetchedAt: "2026-11-29T18:00:00Z", state: base),
+                SportsDiscoveryFetchScript.key(detailed, nil): try teamFixture(detail: true, fetchedAt: "2026-11-29T18:00:30Z", state: summary)
+            ])
+            let store = SportsDiscoveryStore(fetch: { try await script.fetch($0, cursor: $1) })
+            await store.activate(selected, current: { true })
+            await store.loadDetails(current: { true })
+            XCTAssertEqual(store.displaysDetails, expected)
+            XCTAssertEqual(store.displayed?.contest?.status.state, expected ? summary : base)
+        }
+    }
+
     @MainActor func testDuplicateContinuationRowsCannotReplaceTheLastGoodWindow() async throws {
         let selected = request
         let script = SportsDiscoveryFetchScript(responses: [
@@ -310,6 +344,27 @@ final class SportsDiscoveryTests: XCTestCase {
         XCTAssertThrowsError(try decode(raw).validate(for: request))
         XCTAssertFalse(SportsDiscoveryValidation.identifier("99\n"))
         XCTAssertFalse(SportsDiscoveryValidation.cursor("abc\n"))
+    }
+
+    func testPublishedCompetitionsRemainSelectableBeyondTheShortcutList() throws {
+        for (sport, slug) in [("football", "college-football"), ("basketball", "womens-college-basketball"),
+            ("soccer", "eng.league_cup"), ("hockey", "womens-college-hockey"),
+            ("baseball", "college-softball"), ("rugby", "2009"), ("australian-football", "afl")] {
+            let raw: [String: Any] = ["id": "espn:\(sport):\(slug)", "providerId": "espn", "sport": sport,
+                "slug": slug, "name": "Published competition", "nameStatus": "publisherName",
+                "sourceUrl": "https://sports.core.api.espn.com/v2/sports/\(sport)/leagues/\(slug)?lang=en&region=us",
+                "dataAuthorization": "operatorEvidenceRequired"]
+            let record = try JSONDecoder().decode(SportsDiscoveryRecord.self, from: JSONSerialization.data(withJSONObject: raw))
+            XCTAssertTrue(record.valid(competition: true))
+            let choice = ScoreCompetition(record)
+            XCTAssertEqual(ScoreCompetition.order(try JSONEncoder().encode([choice])), [choice])
+            let selected = SportsDiscoveryRequest(operation: .contest, competitionId: choice.id,
+                date: "2026-12-15", eventId: "99", contestId: "99", participantIds: ["10", "20"])
+            XCTAssertEqual(try selected.fields()["competitionId"] as? String, choice.id)
+            // The same five sport families supported by the provider normalizer
+            // admit optional summary data for every league, including college play.
+            XCTAssertEqual(selected.supportsSummary, ["football", "basketball", "soccer", "hockey", "baseball"].contains(sport))
+        }
     }
 
     func testPublisherEventLinkCannotCollideAcrossSports() {

@@ -89,7 +89,19 @@ function create(options={}){
   if(Object.hasOwn(prepared,'response'))return prepared.response;
   if(localOnly)return null;
   const url=publicURL(prepared.url);if(!url||prepared.sourceId!==input.sourceId||!(prepared.maxBytes===MAX_BODY||externalOperation&&input.source?.kind==='m3u'&&prepared.maxBytes===MAX_PLAYLIST))throw Error('Invalid public source request.');
-  const wait=(retryAt.get(input.sourceId)||0)-Date.now();if(wait>0)throw Error('This source can retry in '+Math.ceil(wait/1000)+' seconds.');
+  // Featured and subject shelves share the same provider. Space the starts
+  // instead of treating an adjacent shelf as a failed request. Recheck after
+  // waking so concurrent shelves and provider Retry-After still take turns.
+  for(;;){
+   const wait=(retryAt.get(input.sourceId)||0)-Date.now();if(wait<=0)break;
+   if(input.sourceId!=='internet-archive'||!input.archiveShelf||wait>1000)throw Error('This source can retry in '+Math.ceil(wait/1000)+' seconds.');
+   await new Promise((resolve,reject)=>{
+    const stop=()=>{clearTimeout(timer);reject(aborted());};
+    const timer=setTimeout(()=>{signal.removeEventListener('abort',stop);resolve();},wait);
+    signal.addEventListener('abort',stop,{once:true});
+   });
+   current(stamp,signal);
+  }
   retryAt.set(input.sourceId,Date.now()+(input.sourceId==='librivox'?3000:250));
   let response;
   try{response=await (options.fetch||fetch)(url,{credentials:'omit',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal,
@@ -152,11 +164,12 @@ function create(options={}){
   if(value?.schema!==1||value.sourceId!==sourceId||!Array.isArray(value.items)||value.items.length>50||value.items.some(item=>item.sourceId!==sourceId)||
    value.nextCursor!=null&&(typeof value.nextCursor!=='string'||value.nextCursor.length>4096))throw Error('Invalid public library page.');
  }
- async function browse(sourceId,{cursor,query='',parentItemId,archiveShelf,signal}={}){
+ async function browse(sourceId,{cursor,query='',parentItemId,archiveShelf,archiveTopic,signal}={}){
   if(!sourceEnabled(sourceId))throw Error('Enable this library and choose an eligible region first.');
   const fields={};if(cursor)fields.cursor=cursor;if(query)fields.query=query;if(parentItemId&&!external.has(sourceId))fields.parentItemId=parentItemId;
   if(sourceId==='internet-archive'&&['books','audiobooks'].includes(archiveShelf)&&!parentItemId)fields.archiveShelf=archiveShelf;
-  const key=JSON.stringify([sourceId,query,parentItemId||'',cursor||'',archiveShelf||'']);
+  if(archiveTopic&&fields.archiveShelf&&/^[A-Za-z ]{1,32}$/.test(archiveTopic))fields.archiveTopic=archiveTopic;
+  const key=JSON.stringify([sourceId,query,parentItemId||'',cursor||'',archiveShelf||'',fields.archiveTopic||'']);
   return task('browse:'+key,async(signal,stamp)=>{
    const value=await call(request('freeLibraryBrowse',sourceId,fields),signal,stamp);current(stamp,signal);validatePage(value,sourceId);
    const result={...value,items:value.items.map(item=>allowedItem(item)?item:null)};

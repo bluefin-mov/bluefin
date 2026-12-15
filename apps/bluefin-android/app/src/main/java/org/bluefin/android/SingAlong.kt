@@ -104,6 +104,7 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
         core.account == owner && !core.cleanupPending
     val processor = service.singProcessor
     var stereo by remember(track) { mutableStateOf(false) }
+    var compatible by remember(track) { mutableStateOf(false) }
     var amount by remember(track) { mutableFloatStateOf(0f) }
     var lyrics by remember(track) { mutableStateOf<List<SingLine>?>(null) }
     val cache = LocalContext.current.cacheDir
@@ -122,6 +123,7 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
     LaunchedEffect(track, service) {
         while (current()) {
             stereo = processor.stereo
+            compatible = processor.compatible
             amount = processor.amount
             if (mix !== processor.stems) mix = processor.stems
             delay(200)
@@ -142,7 +144,7 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
     val controls: @Composable () -> Unit = {
         Text(title, style = MaterialTheme.typography.headlineSmall, maxLines = 2)
         transport()
-        if (stereo && owner != null && track.libraryId != null && track.sourceId != null) {
+        if (compatible && owner != null && track.libraryId != null && track.sourceId != null) {
             when {
                 mix != null -> {
                     Text("Lead vocal  ·  " + (vocal * 100).toInt() + "%", style = MaterialTheme.typography.titleMedium)
@@ -163,7 +165,7 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
                         preparation = scope.launch {
                             try {
                                 val ready = prepareSing(core, owner, track, cache, ::current) { status = it }
-                                if (current() && processor.stereo) {
+                                if (current() && processor.compatible) {
                                     processor.amount = 0f
                                     processor.vocal = vocal
                                     processor.stems = ready
@@ -192,7 +194,7 @@ internal fun activeLyric(lines: List<SingLine>, timeMs: Long): Int {
                 }
             }, modifier = Modifier.semantics { contentDescription = "Reduce center" })
             Text("Softens centered vocals and instruments in stereo recordings.", style = MaterialTheme.typography.bodySmall)
-        } else if (!stereo) Text("Center reduction needs stereo audio.", style = MaterialTheme.typography.bodyMedium)
+        } else if (!stereo && mix == null) Text("Center reduction needs stereo audio.", style = MaterialTheme.typography.bodyMedium)
         SingMicrophone(track, ::current)
         if (!following) TextButton(onClick = { following = true }) { Text("Follow lyrics") }
         if (attribution.isNotBlank()) Text(attribution, style = MaterialTheme.typography.bodySmall)

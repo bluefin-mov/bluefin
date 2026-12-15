@@ -291,6 +291,13 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var failure by remember { mutableStateOf(false) }
+    var accountError by remember { mutableStateOf<String?>(null) }
+    fun openAccount() {
+        accountError = null
+        // Keep authentication in a viewer-owned YouTube session. Never
+        // forward login parameters from the guest WebView.
+        openYouTubePage(context, "https://www.youtube.com/feed/subscriptions") { accountError = it }
+    }
     val web = remember(context) {
         runCatching {
             WebView(context).apply {
@@ -307,6 +314,11 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         val url = request.url
                         if (!request.isForMainFrame) return false
+                        if (url.scheme == "https" && url.host == "accounts.google.com") {
+                            if (request.hasGesture()) openAccount()
+                            else accountError = "Use Your YouTube account to sign in."
+                            return true
+                        }
                         return url.scheme != "https" || url.userInfo != null || url.port != -1 ||
                             url.host !in setOf("m.youtube.com", "www.youtube.com", "youtube.com", "youtu.be",
                                 "consent.youtube.com", "consent.google.com", "music.youtube.com")
@@ -339,5 +351,13 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
             if (web != null) Button(onClick = { failure = false; web.reload() }) { Text("Try again") }
             TextButton(onClick = close) { Text("Back") }
         }
-    } else AndroidView(factory = { web }, modifier = Modifier.fillMaxSize())
+    } else Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth()) {
+            TextButton(onClick = close) { Text("Back") }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { openAccount() }) { Text("Your YouTube account") }
+        }
+        accountError?.let { Text(it, modifier = Modifier.padding(horizontal = 16.dp)) }
+        AndroidView(factory = { web }, modifier = Modifier.fillMaxWidth().weight(1f))
+    }
 }

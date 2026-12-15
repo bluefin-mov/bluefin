@@ -41,10 +41,13 @@ internal class SingProcessor : BaseAudioProcessor() {
     }
     @Volatile var stereo = false
         private set
+    @Volatile var compatible = false
+        private set
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         stereo = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT && inputAudioFormat.channelCount == 2
-        return if (stereo) inputAudioFormat else AudioProcessor.AudioFormat.NOT_SET
+        compatible = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT && inputAudioFormat.channelCount in 1..2
+        return if (compatible) inputAudioFormat else AudioProcessor.AudioFormat.NOT_SET
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -52,13 +55,14 @@ internal class SingProcessor : BaseAudioProcessor() {
         if (!inputBuffer.hasRemaining()) return
         val output = replaceOutputBuffer(inputBuffer.remaining()).order(inputBuffer.order())
         val mix = stems
-        if (mix == null || timeUs == C.TIME_UNSET) mixStereo(inputBuffer, output, amount)
-        else mix.render(inputBuffer, output, timeUs, inputAudioFormat.sampleRate, vocal)
+        if (mix == null || timeUs == C.TIME_UNSET) mixStereo(inputBuffer, output, if (stereo) amount else 0f)
+        else mix.render(inputBuffer, output, timeUs, inputAudioFormat.sampleRate, vocal, inputAudioFormat.channelCount)
         output.flip()
     }
 
     override fun onReset() {
         stereo = false
+        compatible = false
         restore()
     }
 }

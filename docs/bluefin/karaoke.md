@@ -10,7 +10,8 @@ depends on the recording, the library and the playback device.
 - On Android and Android TV, Sing follows timed lyrics. Choose **Prepare
   separate vocals** on an eligible library track to adjust the lead vocal.
   **Reduce center** works on decoded 16-bit stereo and may soften centered
-  instruments too. Mono and unsupported formats keep the original mix.
+  instruments too. Separate vocals support decoded 16-bit mono and stereo;
+  unsupported formats keep the original mix.
   **Hear my voice in headphones** requires a wired or USB headset and
   microphone permission. Monitoring stops when you leave Sing, put Bluefin
   in the background or disconnect the headset.
@@ -24,12 +25,17 @@ depends on the recording, the library and the playback device.
   Choose **Backing only** or a level from 25% to 100%. **Original** restores
   the original recording. These players also follow timed lyrics. On desktop
   you can select a lyric to seek or reduce the center of a stereo mix,
-  which can affect instruments too.
+  which can affect instruments too. Native desktop also offers a lead vocal
+  slider from 0% to 100%; applying a new level prepares a server mix.
 
-On Apple devices, Android and the web, a song with timed singing parts
+On Apple devices, Android, native desktop and the web (including smart TV), a song with timed singing parts
 shows **Voice 1**, **Voice 2**, **Together** and **Backing** as assigned.
 Both singers' lines can light up at once. Ordinary lyrics without these
 assignments keep their original timing.
+Native desktop and smart TV load prepared timing for the exact playing
+version, retaining ordinary lyrics when prepared timing is unavailable.
+Their vocal mix controls require a library server that identifies the
+playing version; a different version cannot replace the current audio.
 
 Separate vocals require an authorized pair of stems for this recording.
 For single-stream players, the library needs a Bluefin version supporting

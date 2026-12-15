@@ -1,0 +1,302 @@
+//! Shared, on-demand book discovery for the native and browser GPUI hosts.
+use super::{
+    catalog::{Action, Availability, Shelf, Tile},
+    host, image_for,
+};
+use bluefin_catalog::{archive_cover, free_libraries as free};
+use gpui::RenderImage;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
+
+const ARCHIVE: &str = "internet-archive";
+pub const TOPICS: [&str; 9] = [
+    "",
+    "Fiction",
+    "History",
+    "Poetry",
+    "Mystery",
+    "Adventure",
+    "Science Fiction",
+    "Fantasy",
+    "Romance",
+];
+pub fn index(shelf: Shelf) -> Option<usize> {
+    match shelf {
+        Shelf::Books => Some(0),
+        Shelf::Audiobooks => Some(1),
+        _ => None,
+    }
+}
+fn request(
+    p: &Availability,
+    shelf: Shelf,
+    topic: &str,
+    cursor: Option<&str>,
+) -> Result<Value, String> {
+    let kind = match shelf {
+        Shelf::Books => "books",
+        Shelf::Audiobooks => "audiobooks",
+        _ => return Err("Choose a book format.".into()),
+    };
+    let mut v = json!({"operation":"freeLibraryBrowse","sourceId":ARCHIVE,"enabled":p.source_enabled(ARCHIVE),"freeLibrariesEnabled":p.enabled,"country":p.country,"archiveShelf":kind,"cursor":cursor});
+    if !topic.is_empty() {
+        v["archiveTopic"] = topic.into();
+    }
+    free::Request::parse(&v).map_err(str::to_owned)?;
+    Ok(v)
+}
+fn convert(
+    p: &Availability,
+    shelf: Shelf,
+    cursor: Option<&str>,
+    response: &Value,
+) -> Result<(Vec<Tile>, Option<String>), String> {
+    let invalid = "The publisher returned a different collection.";
+    if response["schema"] != 1 || response["sourceId"] != ARCHIVE {
+        return Err(invalid.into());
+    }
+    let rows = response["items"]
+        .as_array()
+        .filter(|a| a.len() <= free::PAGE_SIZE)
+        .ok_or(invalid)?;
+    let mut tiles = Vec::new();
+    let kind = if shelf == Shelf::Books {
+        "book"
+    } else {
+        "audiobook"
+    };
+    for value in rows {
+        let item: free::Item = serde_json::from_value(value.clone()).map_err(|_| invalid)?;
+        if item.source_id != ARCHIVE
+            || item.kind != kind
+            || !item.permitted_actions.iter().any(|a| a == "openSource")
+        {
+            continue;
+        }
+        let Some(slug) = item.id.strip_prefix("archive-") else {
+            continue;
+        };
+        if !free::valid_item_id(ARCHIVE, &item.id)
+            || slug == "."
+            || slug.contains(':')
+            || item.source_url != format!("https://archive.org/details/{slug}")
+            || item.title.trim().is_empty()
+        {
+            continue;
+        }
+        let tile = Tile {
+            id: item.id,
+            title: item.title,
+            credit: item.attribution,
+            subtitle: item.creator,
+            description: item.description,
+            source: ARCHIVE.into(),
+            source_title: "Internet Archive".into(),
+            source_url: item.source_url,
+            category: if shelf == Shelf::Books {
+                "Text"
+            } else {
+                "Audiobooks"
+            }
+            .into(),
+            parent: None,
+            action: Action::Open,
+            shelf,
+            plan: Value::Null,
+            countries: item.allowed_countries,
+        };
+        if p.permits(&tile) {
+            tiles.push(tile);
+        }
+    }
+    let next = match &response["nextCursor"] {
+        Value::Null => None,
+        Value::String(s) => {
+            let pos = free::Request::parse(&request(p, shelf, "", cursor)?)?.offset()?;
+            if s != &format!("remote:{}", pos + free::PAGE_SIZE) {
+                return Err(invalid.into());
+            }
+            Some(s.clone())
+        }
+        _ => return Err(invalid.into()),
+    };
+    Ok((tiles, next))
+}
+fn cover_request(id: &str) -> Value {
+    json!({"operation":"freeLibraryCover","sourceId":ARCHIVE,"itemId":id,"enabled":true,"freeLibrariesEnabled":true})
+}
+fn decode_cover(id: &str, response: &Value) -> Option<Arc<RenderImage>> {
+    let bytes = archive_cover::decode(&cover_request(id), response).ok()?;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(12 * 1024 * 1024);
+    reader.limits(limits);
+    let thumb = reader.decode().ok()?.thumbnail(240, 320);
+    Some(image_for(thumb.to_rgba8()))
+}
+
+#[derive(Default)]
+pub struct Page {
+    pub topic: &'static str,
+    pub started: bool,
+    pub next: Option<String>,
+    pending: Option<host::Pending>,
+    waiting: VecDeque<String>,
+    covers: Vec<(String, host::Pending)>,
+    pub images: BTreeMap<String, Arc<RenderImage>>,
+    pub error: String,
+}
+impl Page {
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn leave(&mut self) {
+        if self.pending.take().is_some() && self.next.is_none() {
+            self.started = false
+        }
+        for (id, _) in self.covers.drain(..) {
+            self.waiting.push_front(id);
+        }
+    }
+    pub fn fetch(&mut self, p: &Availability, shelf: Shelf) {
+        if self.loading() {
+            return;
+        }
+        self.started = true;
+        self.error.clear();
+        match request(p, shelf, self.topic, self.next.as_deref()).and_then(host::edition) {
+            Ok(job) => self.pending = Some(job),
+            Err(e) => self.error = e,
+        }
+    }
+    pub fn poll(&mut self, p: &Availability, shelf: Shelf, items: &mut Vec<Tile>) -> bool {
+        if !p.source_enabled(ARCHIVE) {
+            return false;
+        }
+        if !self.started {
+            self.fetch(p, shelf)
+        }
+        if let Some(result) = self.pending.as_ref().and_then(host::Pending::poll) {
+            self.pending = None;
+            match result.and_then(|v| convert(p, shelf, self.next.as_deref(), &v)) {
+                Err(e) => self.error = e,
+                Ok((tiles, next)) => {
+                    for t in tiles {
+                        if items.iter().any(|x| x.id == t.id && x.source == ARCHIVE) {
+                            continue;
+                        }
+                        self.waiting.push_back(t.id.clone());
+                        items.push(t);
+                    }
+                    self.next = next.filter(|_| {
+                        items
+                            .iter()
+                            .filter(|x| x.shelf == shelf && x.source == ARCHIVE)
+                            .count()
+                            < 120
+                    });
+                }
+            }
+        }
+        self.covers.retain(|(id, job)| {
+            let Some(result) = job.poll() else {
+                return true;
+            };
+            if let Some(art) = result.ok().and_then(|r| decode_cover(id, &r)) {
+                self.images.insert(id.clone(), art);
+            }
+            false
+        });
+        while self.covers.len() < 3 {
+            let Some(id) = self.waiting.pop_front() else {
+                break;
+            };
+            if let Ok(job) = host::edition(cover_request(&id)) {
+                self.covers.push((id, job))
+            }
+        }
+        self.loading() || !self.covers.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn prefs() -> Availability {
+        Availability {
+            enabled: true,
+            country: "unselected".into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn editions_preserve_publisher_and_format_and_refuse_wrong_cursors() {
+        let mut p = prefs();
+        let v = request(&p, Shelf::Books, "Fiction", None).unwrap();
+        let r = free::Request::parse(&v).unwrap();
+        let mut page=free::remote_response(&r,&json!({"response":{"docs":[{"identifier":"work-one","title":"Test","mediatype":"texts","creator":"Example","licenseurl":"https://creativecommons.org/publicdomain/zero/1.0/"}]}})).unwrap();
+        let read =
+            |p: &Availability, sh: Shelf, v: &Value| convert(p, sh, None, v).unwrap().0.len();
+        assert_eq!(read(&p, Shelf::Books, &page), 1);
+        assert_eq!(read(&p, Shelf::Audiobooks, &page), 0);
+        p.hidden.push("internet-archive|archive-work-one".into());
+        assert_eq!(read(&p, Shelf::Books, &page), 0);
+        p.hidden.clear();
+        page["items"][0]["sourceUrl"] = json!("https://archive.org/details/different");
+        assert_eq!(read(&p, Shelf::Books, &page), 0);
+        page["nextCursor"] = json!("remote:0");
+        assert!(convert(&p, Shelf::Books, None, &page).is_err());
+        p.enabled = false;
+        assert!(request(&p, Shelf::Books, "", None).is_err());
+    }
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "reads the public publisher catalog and covers"]
+    fn publisher_pages_and_cover_art() {
+        let p = prefs();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let source =
+                    bluefin_catalog::free_libraries_http::FreeLibraryClient::new().unwrap();
+                for shelf in [Shelf::Books, Shelf::Audiobooks] {
+                    let page = source
+                        .dispatch(&request(&p, shelf, "", None).unwrap())
+                        .await
+                        .unwrap();
+                    let (rows, next) = convert(&p, shelf, None, &page).unwrap();
+                    assert!(!rows.is_empty());
+                    let mut found = false;
+                    for item in rows.iter().take(4) {
+                        if let Ok(v) = archive_cover::fetch(&cover_request(&item.id)).await {
+                            if decode_cover(&item.id, &v).is_some() {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    assert!(found);
+                    let cursor = next.as_deref().unwrap();
+                    let more = source
+                        .dispatch(&request(&p, shelf, "", Some(cursor)).unwrap())
+                        .await
+                        .unwrap();
+                    let (more, _) = convert(&p, shelf, Some(cursor), &more).unwrap();
+                    assert!(more.iter().any(|b| !rows.iter().any(|a| a.id == b.id)));
+                    println!(
+                        "{shelf:?} {} + {} works with a decoded publisher cover",
+                        rows.len(),
+                        more.len()
+                    );
+                }
+            });
+    }
+}

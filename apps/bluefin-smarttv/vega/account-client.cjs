@@ -37,7 +37,34 @@ function lyricFrame(lines,time){
   let index=-1,start=-Infinity;
   lines.forEach((line,i)=>{if(line.start!==null&&line.start<=time&&line.start>=start){index=i;start=line.start;}});
   const line=lines[index],cue=line?.cues.find(c=>c.start<=time&&time<c.end);
-  return {index,cue};
+  const singing=[];
+  lines.forEach((line,i)=>{
+    if(line.voice?line.start<=time&&time<line.end:i===index)
+      singing.push({index:i,cue:line.cues.find(c=>c.start<=time&&time<c.end)});
+  });
+  return {index,cue,singing};
+}
+function singLines(data,item,source){
+  const id=value=>typeof value==='string'?value.replace(/-/g,'').toLowerCase():'';
+  if(!/^[a-f0-9]{32}$/.test(id(source))||id(data?.itemId)!==id(item)||id(data?.mediaSourceId)!==id(source))throw Error('Sing timing does not match the playing version.');
+  if(data.timingKind==='none'){if(data.timeline!=null)throw Error('Unexpected Sing timing.');return null;}
+  if(![undefined,'word','syllable'].includes(data.timingKind))throw Error('Invalid Sing timing.');
+  const duration=data.durationSeconds,offset=data.timeline?.offsetSeconds,raw=data.timeline?.lines;
+  if(!Number.isFinite(duration)||duration<=0||duration>14400||!Number.isFinite(offset)||Math.abs(offset)>14400||!Array.isArray(raw)||!raw.length||raw.length>4096)throw Error('Invalid Sing timing.');
+  let size=0,count=0,previous=-1;const ids=new Set();
+  return raw.map(raw=>{
+    if(typeof raw.id!=='string'||!raw.id||raw.id.length>128||ids.has(raw.id)||!Array.isArray(raw.tokens)||!raw.tokens.length||raw.tokens.length>1000||(count+=raw.tokens.length)>16384)throw Error('Invalid Sing line.');
+    ids.add(raw.id);
+    const voice=raw.voice??'lead';if(!['lead','partner','together','backing'].includes(voice))throw Error('Invalid Sing voice.');
+    const line={text:'',start:null,end:0,cues:[],voice};let last=0;
+    for(const token of raw.tokens){
+      if(typeof token.text!=='string'||!token.text||token.text.length>4096||(size+=token.text.length)>262144||line.text.length+token.text.length>8192||!Number.isFinite(token.start)||!Number.isFinite(token.end)||token.start<last||token.end<=token.start||token.end+offset>duration+.05)throw Error('Invalid Sing token.');
+      if(line.start===null){if(token.start<previous)throw Error('Invalid Sing order.');previous=token.start;line.start=token.start+offset;}
+      const from=line.text.length;line.text+=token.text;
+      line.cues.push({from,to:line.text.length,start:token.start+offset,end:token.end+offset});last=token.end;
+    }
+    line.end=last+offset;return line;
+  });
 }
 function create({invoke,cancel=()=>{}}){
   if(typeof invoke!=='function')throw Error('The native PQ account port is unavailable.');
@@ -125,9 +152,15 @@ function create({invoke,cancel=()=>{}}){
     requestAccess(){return control('requestAccess');},approvalStatus(){return control('approvalStatus');},
     async discard(){revision++;session=null;cancelQueued();notify();cancel();return invoke({op:'discard'});},
     qr(code){return invoke({op:'qr',code});},
-    async lyrics(item,signal){
+    async lyrics(item,signal,source){
       const id=String(item).replace(/-/g,'');
       if(!/^[a-f0-9]{32}$/i.test(id))throw Error('Invalid song.');
+      if(/^[a-f0-9-]{32,36}$/i.test(source||'')){
+        try{
+          const prepared=singLines(await request('/Bluefin/Karaoke/'+id+'?mediaSourceId='+encodeURIComponent(source),'GET',undefined,signal),id,source);
+          if(prepared)return prepared;
+        }catch(error){if(error.name==='AbortError')throw error;}
+      }
       return lyricLines(await request('/Audio/'+id+'/Lyrics','GET',undefined,signal));
     },
     request,artwork(item,backdrop=false){return scoped('artwork',{item,backdrop});},
@@ -164,6 +197,6 @@ function nativePort(port){
 function isDeviceCode(value){
   return typeof value==='string'&&value.length<=32&&/^[0-9A-TV-Z]{8}$/i.test(value.replace(/[-\t\n\r\f ]/g,''));
 }
-const api={create,nativePort,route,lyricLines,lyricFrame,isDeviceCode};
+const api={create,nativePort,route,lyricLines,lyricFrame,singLines,isDeviceCode};
 if(typeof module==='object'&&module.exports)module.exports=api;else root.BluefinTVAccount=api;
 })(globalThis);

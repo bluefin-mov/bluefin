@@ -10,15 +10,23 @@ struct TopShelfSnapshot: Codable {
         let image: UUID
         var context: String? = nil
         var playable: Bool? = nil
+        var previewLength: Int? = nil
     }
 
     let generation: UUID
     let expires: Date
-    let cards: [Card]
+    var cards: [Card]
 
     static let group = "group.org.glopyglerky.bluefin.topshelf"
     static let preference = "bluefin.showLibraryInTopShelf"
     static let maximumCards = 6
+    static let previewPreference = "bluefin.topShelf.libraryClips"
+    #if BLUEFIN_SHELF_KEYCHAIN
+    static let maximumVideoSize = 512 * 1024
+    private static let partSize = 96 * 1024
+    #else
+    static let maximumVideoSize = 4 * 1024 * 1024
+    #endif
 
     static var directory: URL? {
         #if BLUEFIN_SHELF_KEYCHAIN
@@ -76,12 +84,12 @@ struct TopShelfSnapshot: Codable {
         return result
     }
 
-    func publish() throws {
+    func publish(previewsOnly: Bool = false) throws {
         let manifest = try JSONEncoder().encode(self)
         guard let root = Self.directory, let folder, manifest.count <= 16 * 1024 else { throw CocoaError(.fileWriteUnknown) }
         #if BLUEFIN_SHELF_KEYCHAIN
         // Alternating slots keep the prior generation readable during replacement.
-        for (index, card) in cards.enumerated() {
+        for (index, card) in cards.enumerated() where !previewsOnly {
             let jpeg = try Data(contentsOf: folder.appendingPathComponent(card.image.uuidString + ".jpg"))
             guard jpeg.count <= 128 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
             try Self.write(Data(card.image.uuidString.utf8) + jpeg, name: slot(index))
@@ -110,6 +118,51 @@ struct TopShelfSnapshot: Codable {
         }
         #endif
         return FileManager.default.isReadableFile(atPath: image.path) ? image : nil
+    }
+
+    // Only local, size-bounded previews can cross the extension boundary.
+    // The extension never receives an authenticated playback URL or a token.
+    func previewURL(for card: Card) -> URL? {
+        guard let folder, let count = card.previewLength, (1...Self.maximumVideoSize).contains(count),
+              let index = cards.firstIndex(where: { $0.image == card.image }),
+              cards[index].previewLength == count, expires > .now else { return nil }
+        let url = folder.appendingPathComponent(card.image.uuidString + ".mp4")
+        #if BLUEFIN_SHELF_KEYCHAIN
+        if !FileManager.default.isReadableFile(atPath: url.path) {
+            let prefix = Data(card.image.uuidString.utf8)
+            var data = Data()
+            for part in 0..<((count + Self.partSize - 1) / Self.partSize) {
+                guard let chunk = Self.value(slot(index) + "-video-\(part)"),
+                      chunk.starts(with: prefix), chunk.count == prefix.count + min(Self.partSize, count - data.count)
+                else { return nil }
+                data.append(chunk.dropFirst(prefix.count))
+            }
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch { return nil }
+        }
+        #endif
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+              values.fileSize == count, values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+        return url
+    }
+
+    mutating func attachPreview(_ url: URL, index: Int) throws {
+        guard cards.indices.contains(index), let folder, url.isFileURL,
+              url == folder.appendingPathComponent(cards[index].image.uuidString + ".mp4"),
+              let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (1...Self.maximumVideoSize).contains(size) else { throw CocoaError(.fileReadCorruptFile) }
+        #if BLUEFIN_SHELF_KEYCHAIN
+        let bytes = try Data(contentsOf: url)
+        guard bytes.count == size else { throw CocoaError(.fileReadCorruptFile) }
+        let prefix = Data(cards[index].image.uuidString.utf8)
+        for offset in stride(from: 0, to: size, by: Self.partSize) {
+            let chunk = bytes[offset..<min(size, offset + Self.partSize)]
+            try Self.write(prefix + chunk, name: slot(index) + "-video-\(offset / Self.partSize)")
+        }
+        #endif
+        cards[index].previewLength = size
     }
 
     func launchURL(for card: Card, play: Bool = false) -> URL? {

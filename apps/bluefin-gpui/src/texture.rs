@@ -6,7 +6,7 @@ pub fn selection() -> RgbaImage {
     const SIDE: usize = 256;
     let mut seed = 0xd31f7a6bu32;
     let mut field = vec![0f32; SIDE * SIDE];
-    for (block, amount) in [(1, 1.14), (4, 5.3), (8, 5.7), (32, 1.3)] {
+    for (block, amount) in [(1, 0.6), (4, 2.4), (8, 2.8), (32, 0.65)] {
         let n = SIDE / block;
         let grid: Vec<_> = (0..n * n)
             .map(|_| {
@@ -50,7 +50,7 @@ fn reference_median_and_grain() {
             / values.len() as f32)
             .sqrt();
         assert!(
-            (deviation - [3.44, 3.22, 2.49][i]).abs() < 0.25,
+            (deviation - [1.65, 1.53, 1.21][i]).abs() < 0.25,
             "channel {i} deviates by {deviation}"
         );
     }

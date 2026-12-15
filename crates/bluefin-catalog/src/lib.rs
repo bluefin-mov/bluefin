@@ -39,6 +39,7 @@ pub mod public_resources;
 #[cfg(feature = "http")]
 pub mod public_resources_http;
 
+pub mod archive_cover;
 pub mod free_books;
 #[cfg(feature = "http")]
 pub mod free_books_http;
@@ -57,3 +58,6 @@ pub mod sports_http;
 
 pub mod search;
 pub mod seed_catalog;
+
+#[cfg(feature = "http")]
+pub mod youtube_feed;
