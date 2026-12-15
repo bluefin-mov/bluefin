@@ -789,7 +789,9 @@ struct TVHomeView: View {
         GeometryReader { viewport in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: BluefinTVLayout.sectionSpacing) {
-                    BluefinTVBrandHeading()
+                    if store.home.resume.isEmpty && store.home.featured == nil {
+                        BluefinTVBrandHeading()
+                    }
                     if store.preview {
                         Label("Sample library", systemImage: "sparkles")
                             .font(.callout).foregroundStyle(.secondary)
@@ -829,6 +831,10 @@ private struct TVFeaturedItem: View {
             LinearGradient(colors: [BluefinStyle.deepNavy.opacity(0.97), BluefinStyle.deepNavy.opacity(0.50), .clear],
                            startPoint: .bottomLeading, endPoint: .topTrailing)
             VStack(alignment: .leading, spacing: 14) {
+                if item.resumeTicks > 0 {
+                    Label("Continue watching", systemImage: "play.circle.fill")
+                        .font(.callout.weight(.medium)).foregroundStyle(BluefinStyle.moonSilver)
+                }
                 Text(item.displayTitle).font(.largeTitle.weight(.bold)).lineLimit(2)
                 if !item.displaySubtitle.isEmpty { Text(item.displaySubtitle).font(.callout).foregroundStyle(BluefinStyle.moonSilver.opacity(0.8)) }
                 if let overview = item.Overview, !overview.isEmpty {
@@ -846,7 +852,9 @@ private struct TVFeaturedItem: View {
                 }
                 .environment(\.colorScheme, .dark)
                 .focusSection()
-            }.foregroundStyle(BluefinStyle.moonSilver).padding(36)
+            }
+            .frame(maxWidth: 920, alignment: .leading)
+            .foregroundStyle(BluefinStyle.moonSilver).padding(40)
         }.frame(height: height).clipShape(RoundedRectangle(cornerRadius: 28))
             .padding(.horizontal, BluefinTVLayout.contentInset)
     }
@@ -862,9 +870,48 @@ struct TVEpisodeShelf: View {
 extension View {
     @ViewBuilder func bluefinMediaCardStyle() -> some View {
         #if os(tvOS)
-        buttonStyle(.card).tint(BluefinStyle.brand).foregroundStyle(BluefinStyle.text)
+        buttonStyle(TelevisionMediaStyle())
         #else
         buttonStyle(.plain)
         #endif
     }
 }
+
+#if os(tvOS)
+/// A focus ring follows the actual content, including multi-line titles. The
+/// highlight sits outside the artwork so captions stay legible on focus.
+private struct TelevisionMediaStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        FocusedMediaLabel(label: configuration.label, pressed: configuration.isPressed)
+    }
+
+    private struct FocusedMediaLabel: View {
+        let label: ButtonStyleConfiguration.Label
+        let pressed: Bool
+        @Environment(\.isFocused) private var focused
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            label
+                .foregroundStyle(BluefinStyle.text)
+                .contentShape(Rectangle())
+                .background {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(BluefinStyle.text.opacity(focused ? 0.10 : 0))
+                        .padding(-6)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(BluefinStyle.text, lineWidth: 4)
+                        .padding(-7)
+                        .opacity(focused ? 1 : 0)
+                        .allowsHitTesting(false)
+                }
+                .opacity(!enabled ? 0.55 : pressed ? 0.72 : 1)
+                .scaleEffect(reduceMotion || !focused || pressed ? 1 : 1.025)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: focused)
+        }
+    }
+}
+#endif

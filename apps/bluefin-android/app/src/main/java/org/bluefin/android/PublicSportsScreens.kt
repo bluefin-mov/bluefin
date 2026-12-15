@@ -113,16 +113,12 @@ private class SportsLoad<T> {
     var selected by remember(model.core.account, leagueId) { mutableStateOf<PublicSportsEvent?>(null) }
     val following = rememberPublicSportsFollowing()
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (!television) Text("Sports", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { explore = true }) { Text("All competitions") }
-        }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PublicSportsLeague.entries.forEach { value ->
                 FilterChip(selected = value == league, onClick = { leagueId = value.id },
                     label = { Text(value.title) })
             }
+            TextButton(onClick = { explore = true }) { Text("All competitions", color = MaterialTheme.colorScheme.onSurface) }
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Scores", "Standings", "Following").forEach { value ->
@@ -160,12 +156,17 @@ private class SportsLoad<T> {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { changeDate(LocalDate.parse(date).minusDays(1).toString()) },
                     enabled = date > "1900-01-01", modifier = Modifier.semantics { contentDescription = "Previous day" }) { Text("‹") }
-                TextButton(onClick = { datePicker = !datePicker }, modifier = Modifier.weight(1f)) {
+                TextButton(onClick = { datePicker = !datePicker }, modifier = if (television) Modifier.widthIn(min = 130.dp) else Modifier.weight(1f)) {
                     val day = LocalDate.parse(date)
                     Text(if (day == LocalDate.now()) "Today" else day.format(java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)))
                 }
                 TextButton(onClick = { changeDate(LocalDate.parse(date).plusDays(1).toString()) },
                     enabled = date < "2200-12-31", modifier = Modifier.semantics { contentDescription = "Next day" }) { Text("›") }
+                if (television) {
+                    Spacer(Modifier.weight(1f))
+                    FilterChip(selected = followedOnly, onClick = { followedOnly = !followedOnly }, label = { Text("Followed teams") })
+                    TextButton(onClick = { retry++ }, enabled = !load.loading) { Text("Refresh") }
+                }
             }
             if (datePicker) {
                 TextEntry(editDate, { editDate = it.take(10) }, "Game date · YYYY-MM-DD", television, modifier = Modifier.fillMaxWidth())
@@ -178,7 +179,7 @@ private class SportsLoad<T> {
                 }
                 dateProblem?.let { Text(it) }
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (!television) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 FilterChip(selected = followedOnly, onClick = { followedOnly = !followedOnly }, label = { Text("Followed teams") })
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = { retry++ }, enabled = !load.loading) { Text("Refresh") }
@@ -191,15 +192,25 @@ private class SportsLoad<T> {
                 "ESPN reports no " + league.title + " games for " + date + "."
                 else "No games for your followed teams on this date. Turn off Followed teams to see all games.")
         }
-        items(events.orEmpty(), key = { it.key }) { event ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(if (television) 20.dp else 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(event.startLabel(), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    SportsTeamLine(event.away, Modifier.fillMaxWidth())
-                    SportsTeamLine(event.home, Modifier.fillMaxWidth())
-                    Text(event.status.detail ?: "Game status not reported")
-                    Button(onClick = { select(event) }) { Text("Game details · " + (event.shortName ?: event.name)) }
+        val columns = if (television) 2 else 1
+        items(events.orEmpty().chunked(columns), key = { it.first().key }) { games ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                games.forEach { event ->
+                    val upcoming = event.status.state == "pre"
+                    Card(onClick = { select(event) }, modifier = Modifier.weight(1f),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .08f),
+                            contentColor = MaterialTheme.colorScheme.onSurface)) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(if (upcoming) event.startLabel() else event.status.detail ?: event.startLabel(),
+                                style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            SportsTeamLine(if (upcoming) event.away.copy(score = null) else event.away, Modifier.fillMaxWidth())
+                            SportsTeamLine(if (upcoming) event.home.copy(score = null) else event.home, Modifier.fillMaxWidth())
+                            Text(event.broadcasts.joinToString(" · ").ifBlank { "Game details" }, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
                 }
+                if (games.size < columns) Spacer(Modifier.weight(1f))
             }
         }
         if (listingOwner == null) item { TextButton(onClick = connect) { Text("Connect your library channels") } }
@@ -230,7 +241,12 @@ private class SportsLoad<T> {
 @Composable private fun SportsLoadStatus(loading: Boolean, problem: String?, fetchedAt: String?, stale: Boolean, retry: () -> Unit) {
     if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
     problem?.let { Text(it); TextButton(onClick = retry, enabled = !loading) { Text("Retry sports feed") } }
-    fetchedAt?.let { Text("ESPN · updated " + it + if (stale) " · saved response" else "", style = MaterialTheme.typography.bodySmall) }
+    fetchedAt?.let { value ->
+        val time = runCatching { java.time.Instant.parse(value).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)) }.getOrNull()
+        Text("ESPN" + (time?.let { " · Updated " + it } ?: "") + if (stale) " · Saved scores" else "",
+            style = MaterialTheme.typography.bodySmall)
+    }
 }
 @Composable private fun SportsSource(league: PublicSportsLeague) {
     val uri = LocalUriHandler.current

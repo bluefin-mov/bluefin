@@ -3,6 +3,8 @@ import SwiftUI
 struct MusicLyricsView: View {
     @ObservedObject var playback: PlaybackController
     var embedded = false
+    var opensSing = false
+    var showsTrack = true
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -45,7 +47,11 @@ struct MusicLyricsView: View {
                 if lyricRequest == request && !Task.isCancelled { failure = error.localizedDescription }
             }
         }
+        .onAppear { if opensSing { singingControls = true } }
         .onChange(of: identity) { _ in cancelPreparation(); playback.stopKaraokeMicrophones() }
+        .onChange(of: singingControls) { shown in
+            if !shown { cancelPreparation(); playback.stopKaraokeMicrophones() }
+        }
         .onDisappear { cancelPreparation(); playback.stopKaraokeMicrophones() }
     }
 
@@ -54,7 +60,7 @@ struct MusicLyricsView: View {
             KaraokeLyricsView(playback: playback, audio: karaoke, timeline: timeline)
         } else {
             VStack(spacing: 0) {
-                trackHeader
+                if showsTrack { trackHeader }
                 lyricContent
                 if let karaoke = playback.karaoke {
                     KaraokePlaybackControls(playback: playback, audio: karaoke, following: $following,
@@ -158,19 +164,21 @@ struct MusicLyricsView: View {
             if singingControls {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        if store.session != nil && playback.isLibraryPlayback {
+                            Button(preparing == nil ? "Adjust lead vocals" : "Cancel preparation") {
+                                if preparing != nil { cancelPreparation() } else { startSinging() }
+                            }
+                            if let preparationStatus { ProgressView(preparationStatus) }
+                            else if let karaokeFailure { Text(karaokeFailure).font(.callout).foregroundStyle(.secondary) }
+                            else { Text("Turn down the singer or switch to the instrumental on supported tracks.").font(.caption).foregroundStyle(.secondary) }
+                            Divider()
+                        }
                         #if os(tvOS)
                         if #available(tvOS 17.0, *) { KaraokeContinuityControls(microphone: playback.continuityMicrophone) }
                         else { Text("An iPhone microphone requires tvOS 17 or later and a compatible Apple TV.").font(.callout).foregroundStyle(.secondary) }
                         #else
                         KaraokeMicrophoneControls(microphone: playback.karaokeMicrophone)
                         #endif
-                        Divider()
-                        Button(preparing == nil ? "Adjust lead vocals" : "Cancel preparation") {
-                            if preparing != nil { cancelPreparation() } else { startSinging() }
-                        }.disabled(store.session == nil && preparing == nil)
-                        if let preparationStatus { ProgressView(preparationStatus) }
-                        else if let karaokeFailure { Text(karaokeFailure).font(.callout).foregroundStyle(.secondary) }
-                        else { Text("Your server prepares separate vocals and accompaniment. Lyrics follow the timing available for this song.").font(.caption).foregroundStyle(.secondary) }
                     }.padding(.bottom, 4)
                 }.frame(maxHeight: dynamicTypeSize.isAccessibilitySize ? 320 : 230)
             }
@@ -181,7 +189,7 @@ struct MusicLyricsView: View {
         preparationID = UUID(); preparing?.cancel(); preparing = nil; preparationStatus = nil; karaokeFailure = nil
     }
     @MainActor private func startSinging() {
-        guard let session = store.session else { return }
+        guard playback.isLibraryPlayback, let session = store.session else { return }
         let request = UUID(); preparationID = request; karaokeFailure = nil
         preparing = Task { @MainActor in
             defer { if preparationID == request { preparing = nil; preparationStatus = nil } }

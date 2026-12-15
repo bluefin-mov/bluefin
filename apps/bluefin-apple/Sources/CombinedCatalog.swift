@@ -543,7 +543,6 @@ private enum CombinedCatalogSource {
     }
 }
 
-/// tvOS defaults to a segmented picker, even for a hundred different years.
 /// A single focus target opens a scrollable list and preserves the current choice.
 struct CatalogChoice<Value: Hashable>: View {
     let title: String
@@ -618,36 +617,13 @@ struct CombinedLibraryView: View {
     let title: String
     let scope: UnifiedSearchScope
     @State private var sort = LibrarySearchSort.titleAscending
-    @State private var year: Int?
-    @State private var loadedYears: [Int] = []
-    @EnvironmentObject private var store: LibraryStore
-    @StateObject private var refinements = UnifiedSearchModel()
-    private var years: [Int] {
-        Set(loadedYears + (refinements.facets.years ?? [])).sorted(by: >)
-    }
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    @ViewBuilder private var controls: some View {
-        CatalogChoice(title: "Sort by", symbol: "arrow.up.arrow.down", selection: $sort,
-            options: LibrarySearchSort.allCases.filter { $0 != .relevance && $0 != .recentlyAdded },
-            name: { $0.title }).accessibilityIdentifier("librarySort")
-        if years.count > 1 || year != nil {
-            CatalogChoice(title: "Release year", symbol: "calendar", selection: $year,
-                options: [nil] + years.map(Optional.some), name: { $0.map(String.init) ?? "All years" })
-                .accessibilityIdentifier("combinedCatalogYear")
-        }
-    }
-
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                if typeSize.isAccessibilitySize {
-                    VStack(alignment: .leading) { controls }
-                } else {
-                    HStack(spacing: 24) { controls }
-                }
-                CombinedCatalogResults(query: "", scope: scope, sort: sort, grid: true,
-                                       selectedYear: year, availableYears: $loadedYears)
+            VStack(alignment: .leading, spacing: 20) {
+                CatalogChoice(title: "Sort by", symbol: "arrow.up.arrow.down", selection: $sort,
+                    options: LibrarySearchSort.allCases.filter { $0 != .relevance && $0 != .recentlyAdded },
+                    name: { $0.title }).accessibilityIdentifier("librarySort")
+                CombinedCatalogResults(query: "", scope: scope, sort: sort, grid: true)
             }
             #if os(tvOS)
             .padding(.horizontal, BluefinTVLayout.contentInset).padding(.vertical, 24)
@@ -659,8 +635,6 @@ struct CombinedLibraryView: View {
         .navigationTitle(title)
         #endif
         .background(BluefinBackground())
-        .task(id: store.accountContext) { await refinements.loadFacets(store: store) }
-        .onChange(of: store.accountContext) { _ in year = nil; loadedYears = [] }
     }
 }
 
@@ -670,9 +644,8 @@ struct CombinedCatalogResults: View {
     let sort: LibrarySearchSort
     var grid = false
     var shelf = false
+    var featureViewport: CGSize? = nil
     var filters: UnifiedSearchFilters? = nil
-    var selectedYear: Int? = nil
-    var availableYears: Binding<[Int]>? = nil
     @EnvironmentObject private var store: LibraryStore
     private var settings = FreeLibrarySettings()
     @AppStorage(PublicLiveCatalog.enabledPreference) private var freeTV = true
@@ -680,13 +653,20 @@ struct CombinedCatalogResults: View {
     @AppStorage(PublicLiveDirectoryConfiguration.countryKey) private var country = "unselected"
     var body: some View {
         let configuration = settings.configuration
-        let sourceFilters = filters ?? UnifiedSearchFilters(scope: scope, sort: query.isEmpty ? sort : .relevance, year: selectedYear)
+        let sourceFilters = filters ?? UnifiedSearchFilters(scope: scope, sort: query.isEmpty ? sort : .relevance)
         let stationsKey = !query.isEmpty && scope.includesChannels ? "|\(freeTV)|\(directory)|\(country)" : ""
         CombinedCatalogPage(sports: store.sports, query: query, scope: scope, sort: sort, grid: grid, shelf: shelf,
-                            configuration: configuration, filters: sourceFilters, selectedYear: selectedYear,
-                            availableYears: availableYears)
+                            featureViewport: featureViewport, configuration: configuration, filters: sourceFilters)
             .id(UnifiedSearchIdentity(query: query + "|" + configuration.taskKey + stationsKey,
                 filters: sourceFilters, account: store.accountContext))
+    }
+}
+
+private extension CatalogWork {
+    var canFeatureFreeFilm: Bool {
+        guard hits.count == 1, case .free(_, let item) = first else { return false }
+        return item.kind == "movie" && item.artworkURL != nil && item.mediaItem.playsVideoOnSelection
+            && !item.childrenAvailable && item.permittedActions.contains("play")
     }
 }
 
@@ -697,10 +677,9 @@ private struct CombinedCatalogPage: View {
     let sort: LibrarySearchSort
     let grid: Bool
     let shelf: Bool
+    let featureViewport: CGSize?
     let configuration: FreeLibraryConfiguration
     let filters: UnifiedSearchFilters
-    let selectedYear: Int?
-    let availableYears: Binding<[Int]>?
     @StateObject private var model = CombinedCatalogModel()
     @EnvironmentObject private var store: LibraryStore
     @State private var command = 0
@@ -725,10 +704,8 @@ private struct CombinedCatalogPage: View {
     }
     var body: some View {
         let parsed = term
-        let all = CatalogWork.grouped(model.hits + sportsHits, query: parsed.title, sort: sort, sourceRanks: model.sourceRanks)
+        let works = CatalogWork.grouped(model.hits + sportsHits, query: parsed.title, sort: sort, sourceRanks: model.sourceRanks)
             .filter(parsed.includes)
-        let years = Set(all.flatMap { $0.hits.compactMap(\.year) }).sorted(by: >)
-        let works = all.filter { work in selectedYear == nil || work.hits.contains { $0.year == selectedYear } }
         // Attach the request once. A task on Group runs on each child, including
         // transient spinners and newly inserted results.
         LazyVStack(alignment: .leading, spacing: 16) {
@@ -736,8 +713,23 @@ private struct CombinedCatalogPage: View {
                 Text("Release year " + String(year)).font(.caption).foregroundStyle(.secondary)
             }
             if shelf {
+                let featured = featureViewport == nil ? nil : works.first(where: { $0.canFeatureFreeFilm })
+                if let featured, let viewport = featureViewport, case .free(let source, let item) = featured.first {
+                    FreeLibraryCardLink(item: item, source: source) {
+                        HomeFeatureCard(title: item.title, subtitle: item.creator, viewport: viewport) {
+                            FreeLibraryArtwork(item: item)
+                        } actions: {
+                            Label(store.publicResumeTicks(item.mediaItem) > 0 ? "Resume" : "Play", systemImage: "play.fill")
+                                .font(.headline).padding(.horizontal, 26).padding(.vertical, 12)
+                                .foregroundStyle(BluefinStyle.background).background(BluefinStyle.text, in: Capsule())
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                    }
+                    .padding(.horizontal, 24)
+                    .accessibilityIdentifier("featuredFreeFilm")
+                }
                 ForEach(CatalogShelf.allCases, id: \.self) { category in
-                    let items = works.filter { category.contains($0.first.kind) }
+                    let items = works.filter { category.contains($0.first.kind) && $0.id != featured?.id }
                     if !items.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(category.rawValue).font(.title2.bold())
@@ -772,7 +764,20 @@ private struct CombinedCatalogPage: View {
                 ProgressView(query.isEmpty ? "Loading library" : "Searching")
             }
             if loaded && !model.busy && works.isEmpty && !shelf {
-                Text(query.isEmpty ? "No titles available." : "No matching titles.").foregroundStyle(.secondary)
+                if grid && query.isEmpty && model.failed.isEmpty && !model.registryFailed {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Label(scope == .tvShows ? "Find your favorite shows" : "Find a movie",
+                              systemImage: scope == .tvShows ? "tv" : "film").font(.title2.bold())
+                        Text("Choose a source or connect a library to see titles here.").foregroundStyle(.secondary)
+                        NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
+                            Label("Add a source", systemImage: "plus.circle")
+                        }.bluefinActionStyle()
+                    }
+                    .padding(24).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(BluefinStyle.secondaryBackground, in: RoundedRectangle(cornerRadius: 18))
+                } else {
+                    Text(query.isEmpty ? "No titles available." : "No matching titles.").foregroundStyle(.secondary)
+                }
             }
             if !shelf && model.more && !model.busy {
                 Button("Load more results") { retry = false; command += 1 }
@@ -791,7 +796,6 @@ private struct CombinedCatalogPage: View {
                 }
             }
         }
-        .onChange(of: years) { if selectedYear == nil { availableYears?.wrappedValue = $0 } }
         .task(id: command) {
             if !loaded {
                 await model.start(request, store: store, configuration: configuration, freeOnly: shelf)
@@ -830,13 +834,23 @@ private struct CombinedCatalogPage: View {
     @ViewBuilder private func label(_ work: CatalogWork) -> some View {
         if grid || shelf {
             VStack(alignment: .leading, spacing: 6) {
-                let ratio: CGFloat = shelf && CatalogShelf.audio.contains(work.first.kind) ? 1 : 2 / 3
+                let ratio: CGFloat = shelf && CatalogShelf.audio.contains(work.first.kind) ? 1 :
+                    (shelf && work.first.kind == "movie" ? 16 / 9 : 2 / 3)
                 Color.clear.aspectRatio(ratio, contentMode: .fit)
                     .overlay { picture(work.first) }
+                    .overlay(alignment: .bottom) {
+                        if case .library(let item) = work.first, item.progress > 0 {
+                            ProgressView(value: item.progress).tint(.white).padding(12)
+                                .background(LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom))
+                                .accessibilityHidden(true)
+                        }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 10))
-                Text(work.first.title).font(.headline).lineLimit(2)
+                Text(work.first.title).font(.subheadline.weight(.semibold)).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(work.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if !grid {
+                    Text(work.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
         } else {
             HStack(spacing: 14) {
@@ -851,7 +865,7 @@ private struct CombinedCatalogPage: View {
     }
     @ViewBuilder private func picture(_ hit: CatalogHit) -> some View {
         if case .library(let item) = hit {
-            Artwork(item: item, thumbnailWidth: grid ? 320 : 128)
+            Artwork(item: item, thumbnailWidth: grid || shelf ? 480 : 160)
         } else if case .free(_, let item) = hit {
             FreeLibraryArtwork(item: item)
         } else {

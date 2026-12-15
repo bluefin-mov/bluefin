@@ -81,7 +81,7 @@ struct AddExternalLibraryView: View {
                 TextField("Name (optional)", text: $name)
                     .accessibilityIdentifier("externalLibraryName")
             } footer: {
-                Text("Add a public feed, book catalog, live TV playlist, or YouTube video, playlist, or channel. Private libraries connect through Your servers.")
+                Text("Add a public feed, book catalog, live TV playlist, or YouTube video, playlist, or channel. Use Bluefin Connect for a private Bluefin library.")
             }
             Section {
                 Button(adding ? "Adding source…" : "Add source") {

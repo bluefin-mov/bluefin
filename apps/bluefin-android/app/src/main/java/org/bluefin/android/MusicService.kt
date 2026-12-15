@@ -36,6 +36,15 @@ private data class FreeAudio(val selection: FreeLibraryPlayback, val owner: Acco
 /** Owns the player, account, reporting and proxy lease independently of any Activity. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MusicService : MediaLibraryService() {
+    internal val singProcessor = SingProcessor()
+    internal var singTrack: SingTrack? = null
+        private set
+
+    private fun endSing() {
+        singProcessor.amount = 0f
+        singTrack = null
+    }
+
     private lateinit var player: ExoPlayer
     private lateinit var session: MediaLibrarySession
     private val sessionId = java.util.UUID.randomUUID().toString()
@@ -106,9 +115,11 @@ class MusicService : MediaLibraryService() {
     private var queueIndex = 0
     private var queueSize = 0
     private var requestedIndex: Int? = null
+    internal fun canNavigate(delta: Int) = hasActivePlayback && requestedIndex == null &&
+        queueIndex + delta in 0 until queueSize
     private fun navigate(delta: Int) {
         val next = queueIndex + delta
-        if (work?.isActive == true && next in 0 until queueSize) requestedIndex = next
+        if (canNavigate(delta)) requestedIndex = next
     }
     var status = "Ready"; private set
     internal var publicPlayback: FreeLibraryPlayback? = null; private set
@@ -116,7 +127,7 @@ class MusicService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        player = ExoPlayer.Builder(this).build().apply {
+        player = ExoPlayer.Builder(this, SingRenderers(this, singProcessor)).build().apply {
             setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             setHandleAudioBecomingNoisy(true)
             setWakeMode(C.WAKE_MODE_LOCAL)
@@ -400,6 +411,9 @@ class MusicService : MediaLibraryService() {
                     check(core.account == owner && (!fromCar || !core.cleanupPending && !foregroundVideoReaders.isActive))
                     player.setMediaItem(MediaItem.Builder().setUri(uri).setMediaId(java.util.UUID.randomUUID().toString())
                         .setMediaMetadata(MediaMetadata.Builder().setTitle(item.name).build()).build())
+                    singTrack = SingTrack(item.id.takeIf { !offline && owner != null && plan != null },
+                        (plan?.optLong("startOffsetTicks") ?: 0L) / 10000,
+                        if (!offline && plan != null) item.artworkSources else emptyList())
                     player.seekTo((item.ticks - (plan?.optLong("startOffsetTicks") ?: 0)).coerceAtLeast(0) / 10000); player.prepare(); player.play()
                     preparing = false
                     onUpdateNotification(session, true)
@@ -419,7 +433,7 @@ class MusicService : MediaLibraryService() {
                 finally {
                     // Stop readers before releasing the proxy or allowing removal/sign-out.
                     val report = fields()
-                    if (!destroyed) { player.stop(); player.clearMediaItems() }
+                    if (!destroyed) { endSing(); player.stop(); player.clearMediaItems() }
                     withContext(NonCancellable) {
                         if (plan != null) {
                             if (started) runCatching { core.callOwned(owner, "stopped", report) }
@@ -463,7 +477,7 @@ class MusicService : MediaLibraryService() {
                 fun current() = !destroyed && request.valid(this@MusicService) && publicPlayback == selection
                 val preferences = FreeLibraryPreferences.stores(this@MusicService)
                 val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-                    if (!current() && !destroyed) { player.stop(); player.clearMediaItems() }
+                    if (!current() && !destroyed) { endSing(); player.stop(); player.clearMediaItems() }
                 }
                 preferences.forEach { it.registerOnSharedPreferenceChangeListener(listener) }
                 try {
@@ -483,6 +497,7 @@ class MusicService : MediaLibraryService() {
                             .setUri(plan.streamUrl).apply { if (plan.mimeType != null) setMimeType(plan.mimeType) }
                             .setMediaMetadata(MediaMetadata.Builder().setTitle(plan.item.title)
                                 .setArtist(plan.item.creator).setAlbumTitle(item.title).build()).build())
+                        if (chapter.kind == "audio") singTrack = SingTrack(null, 0L)
                         player.prepare(); player.play()
                         preparing = false
                         onUpdateNotification(session, true)
@@ -493,12 +508,12 @@ class MusicService : MediaLibraryService() {
                             player.playerError?.let { throw IllegalStateException("Playback failed: " + it.errorCodeName) }
                             if (player.playbackState == Player.STATE_IDLE) return@withLock
                             status = when {
-                                player.isPlaying -> chapter.title + " · " + (queueIndex + 1) + " of " + queueSize
+                                player.isPlaying -> if (queueSize > 1) "Track " + (queueIndex + 1) + " of " + queueSize else ""
                                 player.playbackState == Player.STATE_BUFFERING -> "Buffering " + chapter.title
-                                else -> "Paused · " + chapter.title
+                                else -> "Paused"
                             }
                         }
-                        player.stop(); player.clearMediaItems()
+                        endSing(); player.stop(); player.clearMediaItems()
                         queueIndex = requestedIndex ?: (queueIndex + 1)
                         requestedIndex = null
                     }
@@ -508,7 +523,7 @@ class MusicService : MediaLibraryService() {
                 finally {
                     preferences.forEach { it.unregisterOnSharedPreferenceChangeListener(listener) }
                     lastPublicStatus = selection.key to status
-                    if (!destroyed) { player.stop(); player.clearMediaItems() }
+                    if (!destroyed) { endSing(); player.stop(); player.clearMediaItems() }
                 }
             }
         }
@@ -527,6 +542,7 @@ class MusicService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        endSing()
         destroyed = true
         work?.cancel()
         player.stop()

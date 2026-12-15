@@ -305,7 +305,7 @@ fun MusicScreen(item: LibraryItem, model: LibraryModel, offline: Boolean, queue:
     androidx.activity.compose.BackHandler { done() }
     val allowed = { model.core.account == owner && !model.core.cleanupPending &&
         MusicService.current()?.hasActivePlayback == true && MusicService.current()?.publicPlayback == null }
-    ExpandedMusicPlayer(item.name, "", status, controller, allowed, collapse = done,
+    ExpandedMusicPlayer(model.core, item.name, "", status, controller, allowed, collapse = done,
         stop = {
             if (model.core.account == owner) MusicService.requestStop()
             scope.launch { if (model.core.account == owner) MusicService.stopAndJoin(); done() }

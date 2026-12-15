@@ -243,7 +243,10 @@ object PublicLivePreference {
 }
 @Composable private fun PublicLiveCard(channel: PublicLiveChannel, television: Boolean, enabled: Boolean,
     programmes: List<PublicProgramme>, clock: Instant, play: () -> Unit, open: (String) -> Unit) {
-    Card(Modifier.fillMaxWidth()) {
+    var showSource by remember(channel.id) { mutableStateOf(false) }
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .07f),
+        contentColor = MaterialTheme.colorScheme.onSurface)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 PublicChannelArtwork(channel, Modifier.size(84.dp, 56.dp))
@@ -252,7 +255,13 @@ object PublicLivePreference {
                     Text(channel.description, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 }
             }
-            Button(onClick = play, enabled = enabled) { Text("Watch " + channel.name) }
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = play, enabled = enabled) { Text("Watch " + channel.name, maxLines = 2) }
+                TextButton(onClick = { showSource = !showSource }) {
+                    Text(if (showSource) "Hide source" else "Source & rights", color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
             val current = programmes.filter { it.start <= clock && clock < it.end }.maxByOrNull { it.start }
             val next = programmes.filter { it.start > clock }.minByOrNull { it.start }
             val time = remember { DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withZone(ZoneId.systemDefault()) }
@@ -262,10 +271,10 @@ object PublicLivePreference {
                 if (programme.description?.isNotBlank() == true) Text(programme.description, maxLines = 2, style = MaterialTheme.typography.bodySmall)
             }
             Text(channel.credit, style = MaterialTheme.typography.bodySmall)
-            if (television) {
+            if (showSource && television) {
                 Text(channel.sourceUrl, style = MaterialTheme.typography.bodySmall)
                 Text(channel.licenseUrl, style = MaterialTheme.typography.bodySmall)
-            } else {
+            } else if (showSource) {
                 TextButton(onClick = { open(channel.sourceUrl) }) { Text("Broadcaster and schedule") }
                 TextButton(onClick = { open(channel.licenseUrl) }) { Text("Rights and use terms") }
             }

@@ -347,9 +347,16 @@ struct MusicBrowseShelf: View {
     let title: String
     let items: [MediaItem]
     var circular = false
+    private var shelfInset: CGFloat {
+        #if os(tvOS)
+        BluefinTVLayout.contentInset
+        #else
+        20
+        #endif
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(title).font(.title2.bold()).padding(.horizontal, 20).accessibilityAddTraits(.isHeader)
+            Text(title).font(.title2.bold()).padding(.horizontal, shelfInset).accessibilityAddTraits(.isHeader)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 18) {
                     ForEach(Array(items.prefix(16))) { item in
@@ -366,7 +373,12 @@ struct MusicBrowseShelf: View {
                             }.modifier(MusicContentLinkStyle())
                         }
                     }
-                }.padding(.horizontal, 20).padding(.vertical, 8)
+                }.padding(.horizontal, shelfInset)
+                #if os(tvOS)
+                .padding(.vertical, 18).focusSection()
+                #else
+                .padding(.vertical, 8)
+                #endif
             }
         }
     }

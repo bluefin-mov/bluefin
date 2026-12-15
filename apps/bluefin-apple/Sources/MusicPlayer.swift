@@ -443,6 +443,7 @@ struct MusicPlayer: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var queueVisible = false
     @State private var lyricsVisible = false
+    @State private var showSing = false
     @State private var addToPlaylist = false
     @State private var qualityVisible = false
     @State private var roomVisible = false
@@ -497,17 +498,20 @@ struct MusicPlayer: View {
         .alert("Music", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) { Button("OK") { problem = nil } } message: { Text(problem ?? "") }
     }
     @ViewBuilder private func lyricLayout(size: CGSize) -> some View {
-        #if os(tvOS)
-        HStack(spacing: 34) {
-            ScrollView {
-                VStack(spacing: 24) { cover.frame(maxWidth: 330); controls }
-                    .frame(maxWidth: 480).padding(24)
-            }.frame(maxWidth: 520)
-            MusicLyricsView(playback: playback, embedded: true)
-        }.padding(.horizontal, 24)
-        #else
-        MusicLyricsView(playback: playback, embedded: true)
-        #endif
+        if size.width > size.height && size.width >= 850 && size.height >= 520 {
+            HStack(spacing: 32) {
+                ScrollView {
+                    VStack(spacing: 24) {
+                        cover.frame(maxWidth: min(size.width * 0.27, 370))
+                        controls
+                    }.padding(20)
+                }
+                .frame(width: min(570, size.width * 0.40))
+                MusicLyricsView(playback: playback, embedded: true, opensSing: showSing, showsTrack: false)
+            }.padding(.horizontal, 24)
+        } else {
+            MusicLyricsView(playback: playback, embedded: true, opensSing: showSing)
+        }
     }
     private var playerHeader: some View {
         HStack {
@@ -525,7 +529,7 @@ struct MusicPlayer: View {
     }
 
     private func closePlayer() {
-        if lyricsVisible { lyricsVisible = false } else { dismiss() }
+        if lyricsVisible { lyricsVisible = false; showSing = false } else { dismiss() }
     }
     // Keep the availability check out of the surrounding stack's result builder.
     // Menu is available on iOS 14, but requires tvOS 17.
@@ -618,27 +622,38 @@ struct MusicPlayer: View {
                     }.accessibilityLabel("Repeat").accessibilityValue(store.musicRepeat == .one ? "One track" : store.musicRepeat == .all ? "All tracks" : "Off").frame(maxWidth: .infinity)
                 }
             }
-            if hasQueue {
-                HStack(spacing: 16) {
-                    if playback.onFavorite != nil {
-                        Button { Task { await saveFavorite() } } label: { Image(systemName: favorite ? "star.fill" : "star").frame(width: 44, height: 44) }.accessibilityLabel(favorite ? "Remove favorite" : "Add favorite").disabled(favoriteBusy)
-                        Spacer()
-                    }
-                    Button { lyricsVisible = true } label: { Image(systemName: "quote.bubble").frame(width: 44, height: 44) }.accessibilityLabel("Lyrics and Sing")
-                    Spacer()
-                    #if os(iOS)
-                    MusicRoutePicker().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
-                    #endif
-                    Spacer()
-                    Button { queueVisible = true } label: { Image(systemName: "list.bullet").frame(width: 44, height: 44) }.accessibilityLabel("Up next queue")
-                }.buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 5)
-                    .modifier(BluefinGlassSurface(cornerRadius: 27))
-            }
-            #if os(iOS)
-            if !hasQueue {
+            HStack(spacing: 0) {
+                if playback.onFavorite != nil {
+                    Button { Task { await saveFavorite() } } label: {
+                        Image(systemName: favorite ? "star.fill" : "star").frame(minWidth: 44, minHeight: 44)
+                    }.accessibilityLabel(favorite ? "Remove favorite" : "Add favorite").disabled(favoriteBusy)
+                        .frame(maxWidth: .infinity)
+                }
+                if !lyricsVisible {
+                    Button { showSing = false; lyricsVisible = true } label: {
+                        Image(systemName: "quote.bubble").frame(minWidth: 44, minHeight: 44)
+                    }.accessibilityLabel("Lyrics").frame(maxWidth: .infinity)
+                    Button { showSing = true; lyricsVisible = true } label: {
+                        #if os(tvOS)
+                        Label("Sing", systemImage: "mic.fill").fixedSize()
+                        #else
+                        Image(systemName: "mic.fill").frame(minWidth: 44, minHeight: 44)
+                        #endif
+                    }.accessibilityLabel("Sing").accessibilityIdentifier("nowPlayingSing")
+                        .frame(maxWidth: .infinity)
+                }
+                #if os(iOS)
                 MusicRoutePicker().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
+                    .frame(maxWidth: .infinity)
+                #endif
+                if hasQueue {
+                    Button { queueVisible = true } label: {
+                        Image(systemName: "list.bullet").frame(minWidth: 44, minHeight: 44)
+                    }.accessibilityLabel("Up next queue").frame(maxWidth: .infinity)
+                }
             }
-            #endif
+            .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 5)
+            .modifier(BluefinGlassSurface(cornerRadius: 27))
             #if os(iOS)
             HStack(spacing: 12) {
                 Image(systemName: "speaker.fill").foregroundStyle(.secondary).accessibilityHidden(true)

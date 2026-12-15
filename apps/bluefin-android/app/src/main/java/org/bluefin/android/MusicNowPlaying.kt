@@ -4,7 +4,18 @@ import android.content.ComponentName
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -53,7 +64,8 @@ import kotlinx.coroutines.launch
 
 private data class MusicDisplay(
     val title: String = "", val artist: String = "", val playing: Boolean = false,
-    val position: Long = 0, val duration: Long = 0, val volume: Float = 1f
+    val position: Long = 0, val duration: Long = 0, val volume: Float = 1f,
+    val previous: Boolean = false, val next: Boolean = false
 )
 
 @Composable private fun musicDisplay(player: Player?): MusicDisplay {
@@ -65,7 +77,8 @@ private data class MusicDisplay(
                     player.mediaMetadata.artist?.toString().orEmpty(), player.isPlaying,
                     player.currentPosition.coerceAtLeast(0),
                     player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0,
-                    player.volume.coerceIn(0f, 1f))
+                    player.volume.coerceIn(0f, 1f), MusicService.current()?.canNavigate(-1) == true,
+                    MusicService.current()?.canNavigate(1) == true)
             }.onSuccess { value = it }
             delay(200)
         }
@@ -78,23 +91,61 @@ private fun musicTime(milliseconds: Long): String {
     return java.lang.String.format(java.util.Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
 }
 
+@Composable private fun TransportIcon(icon: Int, label: String, enabled: Boolean, primary: Boolean = false,
+    compact: Boolean = false, action: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val size = if (compact) 48.dp else if (primary) 68.dp else 56.dp
+    val modifier = Modifier.size(size).onFocusChanged { focused = it.isFocused }
+        .then(if (focused) Modifier.border(3.dp, MaterialTheme.colorScheme.onSurface, CircleShape) else Modifier)
+    val glyph: @Composable () -> Unit = {
+        Icon(painterResource(icon), label, Modifier.size(if (compact) 26.dp else 34.dp))
+    }
+    if (primary) FilledIconButton(onClick = action, enabled = enabled, modifier = modifier, content = glyph)
+    else IconButton(onClick = action, enabled = enabled, modifier = modifier, content = glyph)
+}
+
 @Composable private fun MusicTransport(player: Player?, allowed: () -> Boolean, display: MusicDisplay, compact: Boolean) {
     fun enabled(command: Int) = allowed() && player?.isCommandAvailable(command) == true
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-        TextButton(onClick = { if (enabled(Player.COMMAND_SEEK_TO_PREVIOUS)) player?.seekToPrevious() },
-            enabled = enabled(Player.COMMAND_SEEK_TO_PREVIOUS),
-            modifier = Modifier.semantics { contentDescription = "Previous music track" }) { Text(if (compact) "Back" else "Previous") }
-        Button(onClick = {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+        TransportIcon(R.drawable.bluefin_previous, "Previous music track",
+            display.previous && enabled(Player.COMMAND_SEEK_TO_PREVIOUS), compact = compact) {
+            if (enabled(Player.COMMAND_SEEK_TO_PREVIOUS)) player?.seekToPrevious()
+        }
+        TransportIcon(if (display.playing) R.drawable.bluefin_pause else R.drawable.bluefin_play,
+            if (display.playing) "Pause music" else "Play music", enabled(Player.COMMAND_PLAY_PAUSE),
+            primary = true, compact = compact) {
             if (enabled(Player.COMMAND_PLAY_PAUSE)) {
                 if (player?.isPlaying == true) player.pause() else player?.play()
             }
-        }, enabled = enabled(Player.COMMAND_PLAY_PAUSE),
-            modifier = Modifier.semantics { contentDescription = if (display.playing) "Pause music" else "Play music" }) {
-            Text(if (display.playing) "Pause" else "Play")
         }
-        TextButton(onClick = { if (enabled(Player.COMMAND_SEEK_TO_NEXT)) player?.seekToNext() },
-            enabled = enabled(Player.COMMAND_SEEK_TO_NEXT),
-            modifier = Modifier.semantics { contentDescription = "Next music track" }) { Text("Next") }
+        TransportIcon(R.drawable.bluefin_next, "Next music track",
+            display.next && enabled(Player.COMMAND_SEEK_TO_NEXT), compact = compact) {
+            if (enabled(Player.COMMAND_SEEK_TO_NEXT)) player?.seekToNext()
+        }
+    }
+}
+
+@Composable private fun AlbumCover(core: CoreClient, track: SingTrack?, publicItem: FreeLibraryItem?, modifier: Modifier) {
+    val cover = modifier.clip(RoundedCornerShape(14.dp))
+    if (publicItem != null) {
+        if (publicItem.artwork == null) LibraryArtworkFallback(publicItem, cover) else FreeLibraryArtworkView(publicItem, cover)
+        return
+    }
+    val owner = core.account
+    var image by remember(track, owner) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(track, owner) {
+        if (owner != null && track?.libraryId != null && track === MusicService.current()?.singTrack) {
+            val result = Artwork.fetch(core, owner, track.artwork)
+            if (owner == core.account && track === MusicService.current()?.singTrack) image = result
+        }
+    }
+    val art = image
+    if (art != null) Image(art.asImageBitmap(), null, cover, contentScale = ContentScale.Crop)
+    else Surface(cover, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .07f)) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(painterResource(R.drawable.bluefin_nav_music), null, Modifier.fillMaxSize(.32f),
+                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = .6f))
+        }
     }
 }
 
@@ -104,7 +155,10 @@ private fun musicTime(milliseconds: Long): String {
     val duration = display.duration.coerceAtMost(7L * 24 * 60 * 60 * 1000)
     val seekable = allowed() && duration > 0 && player?.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) == true
     val shown = (seeking?.toLong() ?: display.position).coerceIn(0, maxOf(1, duration))
-    Text(musicTime(shown) + " / " + musicTime(duration), style = MaterialTheme.typography.bodySmall)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(musicTime(shown), style = MaterialTheme.typography.bodySmall)
+        if (duration > 0) Text("−" + musicTime(duration - shown), style = MaterialTheme.typography.bodySmall)
+    }
     Slider(value = (seeking ?: shown.toFloat()).coerceIn(0f, maxOf(1f, duration.toFloat())),
         onValueChange = { seeking = it }, valueRange = 0f..maxOf(1f, duration.toFloat()), enabled = seekable,
         onValueChangeFinished = {
@@ -120,43 +174,66 @@ private fun musicTime(milliseconds: Long): String {
 
 /** This surface changes presentation only. Its owner keeps the existing Media3 queue. */
 @Composable internal fun ExpandedMusicPlayer(
-    title: String, subtitle: String, status: String, player: Player?,
+    core: CoreClient, title: String, subtitle: String, status: String, player: Player?,
     allowed: () -> Boolean, collapse: () -> Unit, stop: () -> Unit,
     attribution: String = "", artworkItem: FreeLibraryItem? = null
 ) {
     val display = musicDisplay(player)
-    BoxWithConstraints(Modifier.fillMaxSize().collapseMusic(collapse).padding(16.dp)
+    var track by remember(player) { mutableStateOf<SingTrack?>(null) }
+    val currentAllowed by rememberUpdatedState(allowed)
+    LaunchedEffect(player) {
+        while (player != null) {
+            track = if (currentAllowed()) MusicService.current()?.singTrack else null
+            delay(200)
+        }
+    }
+    var singing by remember(track) { mutableStateOf(false) }
+    BackHandler(enabled = singing) { singing = false }
+    BoxWithConstraints(Modifier.fillMaxSize().then(if (singing) Modifier else Modifier.collapseMusic(collapse)).padding(16.dp)
         .semantics { contentDescription = "Expanded Now Playing" }) {
         val landscape = maxWidth > maxHeight
+        val coverSize = if (landscape) minOf(maxWidth * .44f, maxHeight - 96.dp) else minOf(maxWidth, maxHeight * .38f)
+        val details: @Composable () -> Unit = {
+            Text(display.title.ifBlank { title }, style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val artist = display.artist.ifBlank { subtitle }
+            if (artist.isNotBlank()) Text(artist, style = MaterialTheme.typography.titleMedium)
+            if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodySmall)
+        }
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                IconButton(onClick = collapse, modifier = Modifier.semantics { contentDescription = "Collapse Now Playing" }) {
-                    Icon(painterResource(R.drawable.bluefin_collapse), contentDescription = null)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TransportIcon(R.drawable.bluefin_collapse, "Collapse Now Playing", true, compact = true, action = collapse)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    if (track == null) Text("Now Playing", style = MaterialTheme.typography.titleMedium)
+                    else FilledTonalButton(onClick = { singing = !singing }) { Text(if (singing) "Done" else "Sing") }
                 }
-                Text("Now Playing", style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = stop) { Text("Stop music") }
+                TransportIcon(R.drawable.bluefin_stop, "Stop music", true, compact = true, action = stop)
             }
-            if (landscape) {
-                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(display.title.ifBlank { title }, style = MaterialTheme.typography.headlineSmall)
-                        Text(display.artist.ifBlank { subtitle })
-                        artworkItem?.let { FreeLibraryArtworkView(it, Modifier.fillMaxWidth().heightIn(max = 240.dp)) }
-                        Text(status, style = MaterialTheme.typography.bodySmall)
-                        if (attribution.isNotBlank()) Text(attribution, style = MaterialTheme.typography.bodySmall)
+            val active = track
+            if (singing && active != null && player != null) {
+                SingAlong(core, player, active, display.position, display.title.ifBlank { title }, attribution,
+                    allowed, landscape, Modifier.weight(1f)) {
+                    MusicTransport(player, allowed, display, false)
+                }
+            } else if (landscape) {
+                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        AlbumCover(core, track, artworkItem, Modifier.size(coverSize.coerceAtLeast(48.dp)))
                     }
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        details()
                         MusicTransport(player, allowed, display, false)
                         MusicSliders(player, allowed, display)
+                        if (attribution.isNotBlank()) Text(attribution, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             } else {
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(display.title.ifBlank { title }, style = MaterialTheme.typography.headlineSmall)
-                    Text(display.artist.ifBlank { subtitle })
-                    artworkItem?.let { FreeLibraryArtworkView(it, Modifier.fillMaxWidth().heightIn(max = 240.dp)) }
-                    Text(status, style = MaterialTheme.typography.bodySmall)
+                    AlbumCover(core, track, artworkItem, Modifier.size(coverSize).align(Alignment.CenterHorizontally))
+                    details()
                     if (attribution.isNotBlank()) Text(attribution, style = MaterialTheme.typography.bodySmall)
                 }
                 MusicTransport(player, allowed, display, false)
@@ -207,7 +284,7 @@ private fun musicTime(milliseconds: Long): String {
                 .semantics { contentDescription = "Open Now Playing" }) {
                 Text(display.title.ifBlank { "Music" }, maxLines = 2)
             }
-            Box(Modifier.widthIn(min = 200.dp, max = 260.dp)) { MusicTransport(player, allowed, display, true) }
+            Box(Modifier.width(152.dp)) { MusicTransport(player, allowed, display, true) }
         }
     }
 }
@@ -231,8 +308,8 @@ private fun musicTime(milliseconds: Long): String {
         done()
     }
     BackHandler(onBack = done)
-    ExpandedMusicPlayer(publicSelection?.item?.title ?: "Music", publicSelection?.item?.creator.orEmpty(), status, player, allowed,
+    ExpandedMusicPlayer(model.core, publicSelection?.item?.title ?: "Music", publicSelection?.item?.creator.orEmpty(), status, player, allowed,
         collapse = done, stop = { scope.launch { if (allowed()) MusicService.stopAndJoin(); done() } },
         attribution = publicSelection?.item?.let { it.attribution + "\n" + it.licenseName }.orEmpty(),
-        artworkItem = publicSelection?.item?.takeIf { it.artwork != null })
+        artworkItem = publicSelection?.item)
 }

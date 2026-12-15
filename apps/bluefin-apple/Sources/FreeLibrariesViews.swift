@@ -425,11 +425,12 @@ private struct FreeLibrarySourceInfoView: View {
 struct FreeLibraryShelves: View {
     @Environment(\.bluefinCategoryIsActive) private var active
     let scope: UnifiedSearchScope
+    var featureViewport: CGSize? = nil
     private var settings = FreeLibrarySettings()
 
     var body: some View {
         if active && settings.enabled {
-            CombinedCatalogResults(query: "", scope: scope, sort: .titleAscending, shelf: true)
+            CombinedCatalogResults(query: "", scope: scope, sort: .titleAscending, shelf: true, featureViewport: featureViewport)
         }
     }
 }
@@ -527,14 +528,14 @@ struct FreeLibraryCardLink<CardLabel: View>: View {
 
     var body: some View {
         let configuration = settings.configuration
-        if item.mediaItem.playsVideoOnSelection && !item.childrenAvailable && item.permittedActions.contains("play") {
+        if (item.mediaItem.playsVideoOnSelection || item.kind == "audio") && !item.childrenAvailable && item.permittedActions.contains("play") {
             Button {
                 Task { await store.play(item.mediaItem, freeLibrary: item) }
             } label: { label() }
             .bluefinMediaCardStyle()
             .disabled(store.startingPlayback || !configuration.enabled || !configuration.enabled(source) ||
                       !source.eligibility.eligible || !configuration.visible(item) || !configuration.eligible(item))
-            .accessibilityHint(store.publicResumeTicks(item.mediaItem) > 0 ? "Resumes video" : "Plays video")
+            .accessibilityHint(store.publicResumeTicks(item.mediaItem) > 0 ? "Resume playback" : "Play now")
             .modifier(CardDetails { FreeLibraryItemDetail(item: item, source: source) })
         } else {
             NavigationLink(destination: FreeLibraryItemDetail(item: item, source: source), label: label)

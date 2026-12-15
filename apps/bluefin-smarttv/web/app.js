@@ -285,7 +285,7 @@
   function showPage(name){
     if(libraryDevice&&name!=='libraryDevice'){libraryDevice.destroy().catch(showError);libraryDevice=null;}
     stopGuideClock();if(publicSurface)publicSurface.cancel();publicView=false;
-    cancelCatalog();browseHistory=[];viewName=name==='library'?'home':name;page=0;epoch++;searchState=null;content.textContent='';document.getElementById('tracklist').textContent='';
+    cancelCatalog();content.removeAttribute('aria-label');browseHistory=[];viewName=name==='library'?'home':name;page=0;epoch++;searchState=null;content.textContent='';document.getElementById('tracklist').textContent='';
     var version=epoch;message('');
     Array.prototype.forEach.call(document.querySelectorAll('header [data-view]'),function(control){control.setAttribute('aria-current',control.dataset.view===viewName?'page':'false');});
     if(viewName==='connect')return connectionScreen();
@@ -319,14 +319,14 @@
       content.appendChild(el('p','Library sign-out closes account access. Direct device links and sharing permissions are managed separately in Connect.'));content.appendChild(button('Music queue',function(){return show('queue');}));content.appendChild(button('Sign out of library',signOut));focusFirst(content);return Promise.resolve();
     }
     var section={movies:['Movies','Movie'],shows:['TV Shows','Series'],music:['Music','Audio,MusicAlbum,MusicArtist,Playlist']}[viewName];
-    if(!section)return Promise.resolve();content.appendChild(el('h2',section[0]));
+    if(!section)return Promise.resolve();content.setAttribute('aria-label',section[0]);
     return loadItems(section[1],0).then(function(){return appendPublic(viewName==='music'?'music':viewName==='shows'?'shows':'movie',version);});
   }
   function renderItems(items,host){
     var grid=el('div',undefined,'grid');items.slice(0,200).forEach(function(item){
       var playable=['Movie','Episode','Video','MusicVideo','Trailer','Audio','TvChannel'].indexOf(item.Type)>=0;
       var tile=button('',function(){return details(item,playable);});tile.className='tile poster'+(['MusicAlbum','MusicArtist','Audio'].indexOf(item.Type)>=0?' square-art':'');var copy=el('span',undefined,'poster-copy');
-      copy.appendChild(el('strong',item.Name||'Untitled'));if(item.ProductionYear)copy.appendChild(el('small',String(item.ProductionYear)));
+      copy.appendChild(el('strong',item.Name||'Untitled'));if(viewName==='search'&&item.ProductionYear)copy.appendChild(el('small',String(item.ProductionYear)));
       var position=item.UserData&&Number(item.UserData.PlaybackPositionTicks),duration=Number(item.RunTimeTicks);
       if(position>0&&duration>0){var progress=el('progress');progress.max=duration;progress.value=Math.min(duration,position);progress.setAttribute('aria-label','Watched');copy.appendChild(progress);}
       tile.appendChild(copy);artwork(item,tile,false);
