@@ -26,19 +26,20 @@ function parse(raw) {
   return record
 }
 
-async function derive(prf, salt) {
+async function derive(prf, salt, domain) {
   const ikm = await crypto.subtle.importKey('raw', prf, 'HKDF', false, ['deriveKey'])
-  new Uint8Array(prf).fill(0)
   return crypto.subtle.deriveKey({
     name: 'HKDF', hash: 'SHA-256', salt,
-    info: encoder.encode('Bluefin browser preferences v1')
+    info: encoder.encode(domain)
   }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
 
-export async function openProfile(draft, onConflict) {
+export async function openProfile(draft, onConflict, discover = false) {
   const previous = localStorage.getItem(STORE)
   const saved = previous === null ? null : parse(previous)
-  const creating = !saved && !draft
+  // Discover only when no local ciphertext exists. A different credential
+  // must never replace an existing profile or become its decryption key.
+  const creating = !saved && !draft && !discover
   const challenge = random(32)
   const rpId = location.hostname
   const salt = saved ? decode(saved.salt) : draft?.salt ?? random(32)
@@ -53,7 +54,7 @@ export async function openProfile(draft, onConflict) {
         attestation: 'none'
       } })
     : await navigator.credentials.get({ publicKey: {
-        ...options, rpId, allowCredentials: [{ type: 'public-key', id }], userVerification: 'required'
+        ...options, rpId, allowCredentials: id ? [{ type: 'public-key', id }] : [], userVerification: 'required'
       } })
   const client = JSON.parse(new TextDecoder().decode(credential.response.clientDataJSON))
   const rawId = new Uint8Array(credential.rawId)
@@ -65,7 +66,12 @@ export async function openProfile(draft, onConflict) {
   if (result?.results?.first?.byteLength !== 32) {
     throw new DOMException('Please use a passkey provider that supports PRF encryption.', 'NotSupportedError')
   }
-  const key = await derive(result.results.first, salt)
+  // Domain-separated non-exportable keys. Each local profile has its own
+  // random salt so another credential cannot open a previous installation.
+  const [key, deviceKey, libraryKey] = await Promise.all([
+    'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1'
+  ].map(domain => derive(result.results.first, salt, domain)))
+  new Uint8Array(result.results.first).fill(0)
   const header = { version: 1, id: base64(rawId), salt: base64(salt) }
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
   let last = previous
@@ -107,5 +113,6 @@ export async function openProfile(draft, onConflict) {
       })
     }
   })
-  return { preferences, flush: () => pending }
+  const connect = Object.freeze({ namespace: url64(salt), deviceKey, libraryKey })
+  return { preferences, connect, flush: () => pending }
 }

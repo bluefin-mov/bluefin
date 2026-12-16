@@ -27,6 +27,21 @@ pub struct View {
     pub short: Option<String>,
     pub message: String,
     pub libraries: Vec<(String, String)>,
+    #[cfg(target_arch = "wasm32")]
+    current: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl View {
+    pub fn preferred_library(&self) -> Option<&str> {
+        match self.libraries.as_slice() {
+            [(id, _)] => Some(id),
+            _ => self
+                .current
+                .as_deref()
+                .filter(|id| self.libraries.iter().any(|(key, _)| key == id)),
+        }
+    }
 }
 
 pub fn device_code(input: &str) -> Result<String> {
@@ -44,11 +59,23 @@ pub fn device_code(input: &str) -> Result<String> {
 }
 
 pub fn image(invite: &ConnectInvite, dark: bool) -> Result<Vec<u8>> {
-    let theme = QrTheme::scan(if dark {
+    render_invitation(invite, dark, false)
+}
+
+pub fn render_invitation(invite: &ConnectInvite, dark: bool, expanded: bool) -> Result<Vec<u8>> {
+    let appearance = if dark {
         QrAppearance::Dark
     } else {
         QrAppearance::Light
-    });
+    };
+    let theme = if expanded {
+        QrTheme::scan(appearance)
+    } else {
+        let mut branded = QrTheme::for_appearance(appearance);
+        branded.module_pixels = 4;
+        branded.quiet_zone_modules = 4;
+        branded
+    };
     #[cfg(target_arch = "wasm32")]
     if let Some(location) = web_sys::window().map(|w| w.location())
         && let (Ok(origin), Ok(path)) = (location.origin(), location.pathname())
@@ -58,6 +85,11 @@ pub fn image(invite: &ConnectInvite, dark: bool) -> Result<Vec<u8>> {
             .map_err(|_| "The invitation image is unavailable.".into());
     }
     mesh_connect::qr_png(invite, &theme).map_err(|_| "The invitation image is unavailable.".into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn read_device_qr(bytes: &[u8]) -> Result<String> {
+    crate::web_device_links::image(bytes)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -115,7 +147,17 @@ impl Devices {
 
     #[cfg(target_arch = "wasm32")]
     pub async fn update(action: Action) -> Result<View> {
+        Self::browser(action, false).await
+    }
+
+    /// Called by the unlocked first-party client with profile-scoped keys.
+    /// Embedded and temporary clients keep the existing ephemeral behavior.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn browser(action: Action, remember: bool) -> Result<View> {
         use serde_json::json;
+        if remember {
+            crate::mesh::select_connection_storage(true).await?;
+        }
         let command = match action {
             Action::Status => json!({"operation":"status"}),
             Action::Show => json!({"operation":"issue","lifetimeSeconds":1800}),
@@ -123,7 +165,7 @@ impl Devices {
             Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?}),
             Action::Resume => json!({"operation":"resume"}),
         };
-        let state = crate::web_device_links::dispatch(&command.to_string(), false).await?;
+        let state = crate::web_device_links::dispatch(&command.to_string(), remember).await?;
         let links = crate::mesh::library_links::sources()
             .await
             .unwrap_or_default();
@@ -143,6 +185,11 @@ impl Devices {
             short: state["invitation"]["shortCode"].as_str().map(String::from),
             message: links["progress"].as_str().unwrap_or_default().to_owned(),
             libraries: library_list(&links),
+            current: links["libraries"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|r| r["current"] == true))
+                .and_then(|r| r["id"].as_str())
+                .map(str::to_owned),
         })
     }
 }

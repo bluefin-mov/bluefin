@@ -908,6 +908,23 @@ impl LinearColorStop {
 }
 
 impl Background {
+    /// Bluefin: mark a solid tint for optical composition. Use a word
+    /// unused by solid colors, keeping the existing GPU instance layout.
+    /// Other renderers continue to draw an ordinary translucent solid.
+    pub fn glass(tint: Rgba, scale: f32) -> Self {
+        Self { gradient_angle_or_pattern_height: -scale.clamp(0.25, 8.0), ..tint.into() }
+    }
+
+    /// A soft, localized reading shadow over a full-color film still.
+    pub fn reading_shadow(tint: Rgba) -> Self {
+        Self { gradient_angle_or_pattern_height: 1., ..tint.into() }
+    }
+
+    /// Whether a renderer should sample the scene behind this quad.
+    pub fn is_glass(&self) -> bool {
+        self.tag == BackgroundTag::Solid && self.gradient_angle_or_pattern_height < 0.0
+    }
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {

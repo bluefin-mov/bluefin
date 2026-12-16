@@ -498,7 +498,7 @@ pub fn from_upstream_with_metadata(
 }
 
 impl Catalog {
-    #[cfg(feature = "http")]
+    #[cfg(feature = "guide")]
     pub(crate) fn guide_key(&self, id: &str) -> Option<&str> {
         self.channels
             .iter()

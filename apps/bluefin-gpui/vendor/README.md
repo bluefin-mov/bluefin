@@ -17,3 +17,19 @@ Keep the path override at the workspace root so the platform and application
 link the same GPUI. To verify an upgrade, run the render tests in the parent
 directory and the Apple WebKit host tests with the newly packaged Wasm.
 The tvOS port uses the separate UIKit backend in tvos, sharing the Bluefin view.
+
+## Browser and GPU
+
+The web and wgpu crates come from the same mhr-gpui 0.2.1 release and retain
+their Apache-2.0 licenses. Original crates.io SHA-256 checksums follow.
+
+* mhr-gpui-web — `6a0ace3af59a39260c636277d8271ac49354b8198c5e5bc8f6f3edd73935fe49`
+* mhr-gpui-wgpu — `08225d7d6dea3c26726b1a575007f0ca79820b9e2fc0fb116d50301344931ba9`
+
+The web host measures the backing surface in device pixels, preserving
+logical coordinates for layout and pointer events. The renderer shares its
+continuous corner profile between masks, borders and tinted glass. Capsules
+and circles retain circular ends. The glass pass samples a bounded copy of the
+scene. Solid tints remain available on other renderers. An additional local
+shadow protects title contrast on wide art without dimming the entire image.
+An empty SVG layout skips atlas allocation until the next measured frame.

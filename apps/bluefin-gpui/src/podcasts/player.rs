@@ -2,7 +2,7 @@
 //! native audio while video and AVKit retain their normal presentation.
 use super::*;
 #[cfg(not(target_os = "tvos"))]
-use crate::{NAVY, PERIWINKLE, SILVER, nav_icon};
+use crate::{NAVY, PERIWINKLE, SILVER};
 use gpui::Window;
 #[cfg(not(target_os = "tvos"))]
 use gpui::{FontWeight, ObjectFit, StyledImage, div, img, prelude::*, px, rgb};
@@ -56,7 +56,8 @@ impl Bluefin {
         #[cfg(target_family = "wasm")]
         let (position, duration, paused, finished, message) = {
             let media = &player.0;
-            let failed = media.network_state() == web_sys::HtmlMediaElement::NETWORK_NO_SOURCE;
+            // NETWORK_NO_SOURCE also occurs during asynchronous source selection.
+            let failed = media.error().is_some();
             (
                 media.current_time(),
                 media.duration(),
@@ -130,11 +131,7 @@ impl Bluefin {
                     .items_center()
                     .justify_center()
                     .when_some(self.previews.visible(tile, cx), |d, layer| d.child(layer))
-                    .child(
-                        nav_icon(tile.shelf)
-                            .size(px(edge * 0.5))
-                            .text_color(rgb(PERIWINKLE)),
-                    ),
+                    .child(crate::jacket::jacket(tile, edge, edge)),
             );
         }
         page = page.child(

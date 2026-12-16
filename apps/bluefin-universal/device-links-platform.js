@@ -1,5 +1,6 @@
 // Platform custody only. Rust owns identity validation, /2 claims and peer authority.
-const NAME='bluefin-device-links-v1', LIMIT=262144, AAD=new TextEncoder().encode(NAME);
+const profile = globalThis.bluefinConnectStorage
+const NAME='bluefin-device-links-v1' + (profile ? '-' + profile.namespace : ''), LIMIT=262144, AAD=new TextEncoder().encode(NAME);
 let mode=null, memory={revision:0,value:null}, databasePromise, releaseLease, leaseHeld=false, retired=false;
 const request=value=>new Promise((resolve,reject)=>{
   const timer=setTimeout(()=>reject(Error('Device storage did not respond')),5000);
@@ -40,6 +41,7 @@ async function transaction(db,work){
   });
 }
 async function key(db){
+  if(profile) return profile.deviceKey
   let found=await request(db.transaction('vault').objectStore('vault').get('key'));
   if(found)return found;
   const generated=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);

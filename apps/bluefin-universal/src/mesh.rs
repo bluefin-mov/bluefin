@@ -361,7 +361,7 @@ async fn installation_identity() -> Result<[u8; 32]> {
     Ok(saved.seed)
 }
 
-async fn select_connection_storage(remember: bool) -> Result<()> {
+pub(crate) async fn select_connection_storage(remember: bool) -> Result<()> {
     if remember != remembered_storage() {
         approval::settle_storage().await?;
     }

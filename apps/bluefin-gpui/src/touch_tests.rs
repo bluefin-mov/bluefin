@@ -155,7 +155,7 @@ fn info_target_opens_details_without_starting_playback() {
     let bounds = p.read(|r| r.rails.handle("Movies").bounds());
     p.tap(
         f32::from(bounds.origin.x) + 120.,
-        f32::from(bounds.origin.y) + 185.,
+        f32::from(bounds.origin.y + bounds.size.height) - 22.,
     );
     assert!(p.read(|r| r.detail.is_some() && r.player.is_none()));
 }

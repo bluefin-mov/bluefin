@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-#[cfg(any(feature = "http", test))]
+#[cfg(any(feature = "guide", test))]
 extern crate std;
 
 pub mod apple_music_charts;
@@ -30,7 +30,7 @@ pub mod public_live;
 pub mod public_live_directory;
 #[cfg(feature = "http")]
 pub mod public_live_directory_http;
-#[cfg(feature = "http")]
+#[cfg(feature = "guide")]
 pub mod public_live_guide;
 #[cfg(feature = "http")]
 pub mod public_live_guide_http;

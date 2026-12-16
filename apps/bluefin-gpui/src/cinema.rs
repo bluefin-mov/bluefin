@@ -8,7 +8,7 @@ pub(super) struct Stage {
     stacked: bool,
     short: bool,
     pub(super) width: f32,
-    height: f32,
+    pub(super) height: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,9 +36,9 @@ impl Stage {
         let sidebar = if !nav.side {
             0.
         } else if nav.compact {
-            166.
+            184.
         } else {
-            186.
+            222.
         };
         let width = (w - 2. * inset - 16. - sidebar).max(1.);
         Self {
@@ -71,7 +71,7 @@ impl Stage {
             art_height: height,
             copy_width,
             inset,
-            font: (width * 0.063).clamp(23., 84.).min(self.height * 0.092),
+            font: (width * 0.067).clamp(25., 84.).min(self.height * 0.092),
             tight: width < 890. || self.short,
         }
     }
@@ -129,7 +129,7 @@ impl Frame {
         // Use actual glyph advances, including non-Latin scripts. Keep the
         // title reserve fixed as covers arrive so actions never move.
         let mut face = gpui::font(if cfg!(target_family = "wasm") {
-            "Ubuntu"
+            "Inter"
         } else {
             ".SystemUIFont"
         });
@@ -270,7 +270,7 @@ fn shade_for_level(level: u32) -> u32 {
 
 fn synopsis_copy(text: &str, width: f32, size: f32, lines: usize, cx: &Context<Bluefin>) -> String {
     let mut face = gpui::font(if cfg!(target_family = "wasm") {
-        "Ubuntu"
+        "Inter"
     } else {
         ".SystemUIFont"
     });
@@ -294,8 +294,8 @@ fn synopsis_copy(text: &str, width: f32, size: f32, lines: usize, cx: &Context<B
     }
 }
 
-// A narrow outline follows the actual glyphs across busy stills. The
-// shadow copies are absolute so they have no influence on text layout.
+// Offset a single translucent shadow. Repainting each glyph on four sides
+// made small text look outlined and multiplied shaping and raster work.
 fn overlay_text(
     value: String,
     size: f32,
@@ -317,24 +317,14 @@ fn overlay_text(
         .relative()
         .w_full()
         .flex_none()
-        .when(shadow, |mut d| {
-            let radius = (size * 0.055).clamp(0.9, 1.8);
-            for (x, y) in [
-                (-radius, 0.),
-                (radius, 0.),
-                (0., -radius),
-                (0., radius * 1.5),
-            ] {
-                d = d.child(
-                    label()
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .w_full()
-                        .text_color(rgba((NAVY << 8) | 236)),
-                );
-            }
-            d
+        .when(shadow, |d| {
+            d.child(
+                label()
+                    .absolute()
+                    .top(px((size * 0.035).clamp(1., 2.)))
+                    .w_full()
+                    .text_color(rgba((NAVY << 8) | 158)),
+            )
         })
         .child(label().relative())
 }
@@ -360,7 +350,32 @@ impl Bluefin {
         {
             return None;
         }
-        tiles.iter().copied().find(|t| t.action != Action::Open)
+        let first = tiles.iter().copied().find(|t| t.action != Action::Open)?;
+        if self.shelf != Shelf::Home || !self.rotatable(first) {
+            return Some(first);
+        }
+        let candidates = tiles.iter().copied().filter(|t| self.rotatable(t)).take(12);
+        let count = candidates.clone().count();
+        candidates.into_iter().nth(self.feature_index % count)
+    }
+
+    // Retain an in-progress title, a newly added file, or an owned library
+    // selection ahead of the rotating sample catalog.
+    fn rotatable(&self, t: &Tile) -> bool {
+        surface::bundled_film(t).is_some_and(|i| i < 3) && t.action == Action::Play
+    }
+
+    pub(super) fn rotate_feature(&mut self, forward: bool) {
+        let count = self
+            .results()
+            .into_iter()
+            .filter(|t| self.rotatable(t))
+            .take(12)
+            .count();
+        if count > 1 {
+            self.feature_index =
+                (self.feature_index % count + if forward { 1 } else { count - 1 }) % count;
+        }
     }
 
     fn stage_art(
@@ -391,12 +406,37 @@ impl Bluefin {
             let size = art.size(0);
             let wide = size.width.0 > size.height.0;
             if video && wide {
-                // A single edge-to-edge plane, with no side mask, poster inset
-                // or gradient. Dim bright stills uniformly behind the type.
-                let shade = exposure(&art);
-                scene = scene
-                    .child(fitted(art, frame.art_width, frame.art_height))
-                    .child(div().absolute().inset_0().bg(rgba((NAVY << 8) | shade)));
+                // A soft local shadow belongs to the copy, never the entire still.
+                // Compact layouts place the copy below the art and need no mask.
+                let r = if stage.full_screen {
+                    0.
+                } else if frame.tight {
+                    24.
+                } else {
+                    34.
+                };
+                if stage.width >= 590. {
+                    let shade = (exposure(&art) * 5 / 4).min(205);
+                    #[cfg(not(target_os = "tvos"))]
+                    let shadow = gpui::Background::reading_shadow(rgba((NAVY << 8) | shade));
+                    #[cfg(target_os = "tvos")]
+                    let shadow = rgba((NAVY << 8) | shade.min(97));
+                    scene = scene
+                        .child(fitted(art, frame.art_width, frame.art_height).rounded(px(r)))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(frame.art_width))
+                                .h(px(frame.art_height))
+                                .rounded(px(r))
+                                .bg(shadow),
+                        );
+                } else {
+                    scene =
+                        scene.child(fitted(art, frame.art_width, frame.art_height).rounded(px(r)));
+                }
             } else {
                 // A portrait-only source keeps its own proportions and never
                 // becomes a cropped backdrop. Reserve the same scroll extent.
@@ -417,18 +457,52 @@ impl Bluefin {
                         },
                     )
                 };
+                scene =
+                    scene.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top(px(top))
+                            .w(px(width))
+                            .h(px(height))
+                            .child(
+                                fitted(art, width, height)
+                                    .rounded(px(if tile.shelf == Shelf::Books { 8. } else { 18. })),
+                            ),
+                    );
+            }
+        } else {
+            scene = scene.when_some(self.previews.visible(tile, cx), |d, layer| d.child(layer));
+            if !video
+                && matches!(
+                    tile.shelf,
+                    Shelf::Books | Shelf::Audiobooks | Shelf::Podcasts | Shelf::Music
+                )
+            {
+                let h = frame.art_height * 0.94;
+                let w = h * if tile.shelf == Shelf::Books {
+                    0.687
+                } else {
+                    1.
+                };
+                let top = if stage.stacked {
+                    0.
+                } else {
+                    (frame.height - frame.art_height) * 0.5
+                };
                 scene = scene.child(
                     div()
                         .absolute()
                         .right_0()
                         .top(px(top))
-                        .w(px(width))
-                        .h(px(height))
-                        .child(fitted(art, width, height)),
+                        .w(px(frame.art_width))
+                        .h(px(frame.art_height))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(jacket::jacket(tile, w, h)),
                 );
             }
-        } else {
-            scene = scene.when_some(self.previews.visible(tile, cx), |d, layer| d.child(layer));
         }
         scene
     }
@@ -441,8 +515,27 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let video = is_video(t);
+        let separate = video && stage.width < 590.;
         let frame = if video {
-            stage.video()
+            let mut f = stage.video();
+            // Packaged stills have known, stable native proportions. Never leave
+            // interactive controls in letterbox bars around scope-ratio frames.
+            if surface::bundled_film(t).is_some()
+                && let Some(art) = self.artwork(t)
+            {
+                let size = art.size(0);
+                let ratio = size.height.0 as f32 / size.width.0.max(1) as f32;
+                if (0.38..=0.57).contains(&ratio) {
+                    f.art_height = (f.art_width * ratio).round();
+                    f.height = f.art_height;
+                }
+            }
+            if separate {
+                f.font = (stage.width * 0.092).clamp(27., 43.);
+                f.copy_width = stage.width;
+                f.inset = 0.;
+            }
+            f
         } else {
             stage.frame(detail)
         };
@@ -477,7 +570,7 @@ impl Bluefin {
             Action::Browse if t.shelf == Shelf::Series => "Episodes",
             _ => t.action.label(),
         };
-        let short = (video || !stage.stacked) && (height < 263. || stage.short);
+        let short = video || stage.stacked || height < 263. || stage.short;
         let visible = if stage.full_screen {
             height.min(stage.height)
         } else {
@@ -488,12 +581,19 @@ impl Bluefin {
             .split_once(". ")
             .filter(|(lead, _)| lead.chars().count() >= 48)
             .map_or(summary, |(lead, _)| &summary[..=lead.len()]);
-        let meta =
-            if !t.subtitle.trim().is_empty() && t.subtitle != t.category && t.subtitle != t.title {
-                t.subtitle.clone()
-            } else {
-                String::new()
-            };
+        let (display_title, author) = if t.shelf == Shelf::Books && t.source == editions::ARCHIVE {
+            t.title.rsplit_once(" by ").unwrap_or((&t.title, ""))
+        } else {
+            (t.title.as_str(), "")
+        };
+        let meta = if !author.is_empty() {
+            author.to_owned()
+        } else if !t.subtitle.trim().is_empty() && t.subtitle != t.category && t.subtitle != t.title
+        {
+            t.subtitle.clone()
+        } else {
+            String::new()
+        };
         let synopsis = (!detail || stage.full_screen)
             && !stage.stacked
             && visible > 474.
@@ -518,15 +618,22 @@ impl Bluefin {
                 }
                 this.changed(cx);
             }));
-        let mut actions = div().flex().items_center().flex_none().flex_wrap().gap_2();
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .flex_wrap()
+            .gap(px(if tight { 10. } else { 14. }))
+            .when(separate, |d| d.w_full().justify_center());
         if self.tv_details(t) && !self.airing_now(t) {
             actions = actions.child(self.recording_controls(t, SILVER, cx));
         } else {
-            actions = actions.child(primary);
+            actions = actions.child(primary.when(separate, |d| d.flex_1()));
         }
         if !detail {
             actions = actions.child(
                 self.action_pill("feature-info", "Details", None, focus == Some(1), tight)
+                    .when(separate, |d| d.flex_1())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_target(&info, true, cx);
                         this.changed(cx);
@@ -577,7 +684,9 @@ impl Bluefin {
         let heading = if let Some(art) = logo {
             let size = art.size(0);
             let ratio = size.width.0 as f32 / size.height.0 as f32;
-            let max_h = if video {
+            let max_h = if separate {
+                62.
+            } else if video {
                 (visible * 0.25).min(frame.font * 2.4)
             } else if detail && !stage.stacked {
                 (height * 0.36).min(frame.font * 3.1)
@@ -591,17 +700,17 @@ impl Bluefin {
                 .h(px(width / ratio))
                 .child(img(art).size_full().object_fit(ObjectFit::Contain))
         } else {
-            let (title_size, line) = frame.title(&t.title, lines, cx);
+            let (title_size, line) = frame.title(display_title, lines, cx);
             overlay_text(
-                t.title.clone(),
+                display_title.to_owned(),
                 title_size,
                 line,
                 lines,
                 FontWeight::BOLD,
-                video,
+                video && !separate,
             )
         };
-        let body_size = (frame.copy_width * 0.037).clamp(if video { 13. } else { 15. }, 24.);
+        let body_size = (frame.copy_width * 0.034).clamp(if video { 14. } else { 15. }, 21.);
         let mut copy = div()
             .relative()
             .flex()
@@ -609,7 +718,16 @@ impl Bluefin {
             .flex_none()
             .justify_center()
             .w(px(frame.copy_width))
-            .gap(px(if tight { 7. } else { 12. }))
+            .when(separate || stage.stacked && !video, |d| {
+                d.items_center().text_center().pt(px(15.))
+            })
+            .gap(px(if separate {
+                4.
+            } else if tight {
+                7.
+            } else {
+                11.
+            }))
             .when(!short, |d| {
                 d.child(
                     div()
@@ -637,14 +755,14 @@ impl Bluefin {
                 )
             })
             .child(heading);
-        if !meta.is_empty() && !(video && height < 180. && t.category != "Episode") {
+        if !meta.is_empty() && !(video && !separate && height < 180. && t.category != "Episode") {
             copy = copy.child(overlay_text(
                 meta,
                 body_size,
                 body_size * 1.28,
                 1,
-                FontWeight::SEMIBOLD,
-                video,
+                FontWeight::MEDIUM,
+                video && !separate,
             ));
         }
         if synopsis {
@@ -659,11 +777,25 @@ impl Bluefin {
                 size,
                 body_size * 1.28,
                 lines,
-                FontWeight::SEMIBOLD,
-                video,
+                FontWeight::MEDIUM,
+                video && !separate,
             ));
         }
-        copy = copy.child(div().pt_1().child(actions));
+        copy = copy.child(
+            div()
+                .flex()
+                .w_full()
+                .when(stage.stacked && !video, |d| d.justify_center())
+                .pt(px(if separate { 10. } else { 5. }))
+                .child(actions),
+        );
+        let arrow_bottom = if separate {
+            0.
+        } else {
+            height - visible + (visible * 0.084).clamp(16., 68.)
+        };
+        let carousel = !detail && self.shelf == Shelf::Home && self.rotatable(t);
+
         div()
             .id(if detail { "detail-stage" } else { "hero" })
             .relative()
@@ -671,22 +803,49 @@ impl Bluefin {
             .flex_col()
             .flex_none()
             .w_full()
-            .rounded(px(22.))
-            .overflow_hidden()
-            .h(px(height))
-            .pl(px(inset))
+            .when(!separate, |d| d.rounded(px(28.)).overflow_hidden().h(px(height)).pl(px(inset)))
+            .when(separate, |d| d.pt(px(frame.art_height)))
             .when(stage.stacked && !video, |d| d.pt(px(frame.art_height)))
-            .bg(rgb(NAVY))
-            .text_color(rgb(SILVER))
+            .when(!separate && video, |d| d.bg(rgb(NAVY)).text_color(rgb(SILVER)))
             .when(!video, |d| d.justify_center())
-            .when(video, |d| {
-                d.rounded_none()
+            .when(video && !separate, |d| {
+                d.when(stage.full_screen, |d| d.rounded_none())
                     .justify_end()
-                    .pb(px(height - visible + (visible * 0.085).clamp(11., 72.)))
+                    .pb(px(arrow_bottom))
             })
             .child(self.stage_art(t, stage, frame, video, cx))
             .when_some(logo_load, |d, layer| d.child(layer))
             .child(copy)
+            .when(carousel, |d| {
+                let count = self.results().into_iter().filter(|x| self.rotatable(x)).take(12).count();
+                if count < 2 { return d; }
+                let mut controls = div().absolute()
+                    .when(separate, |d| d.top(px((frame.art_height - 44.) * 0.5)).left(px(5.)).right(px(5.)).justify_between())
+                    .when(!separate, |d| d.bottom(px(arrow_bottom)).right(px(inset))
+                        .rounded_full().bg(rgba((NAVY<<8)|161)).px_1()
+                        .when(self.preferences.glass, |d| d.child(material::glass(1000., SILVER, false))))
+                    .flex().items_center();
+                for (id, forward, path) in [("previous-feature", false, "M15 5 8 12l7 7"), ("next-feature", true, "M9 5l7 7-7 7")] {
+                    controls = controls.child(div().id(id).size(px(44.)).flex().items_center()
+                        .justify_center().rounded_full().cursor_pointer()
+                        .when(separate, |d| d.child(div().absolute().inset(px(5.)).rounded_full().bg(rgba((NAVY<<8)|123))))
+                        .hover(|d| d.bg(rgba((NAVY << 8) | 175)))
+                        .child(gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(19.)).text_color(rgb(SILVER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.rotate_feature(forward);
+                            this.feature_choice = 0;
+                            this.changed(cx);
+                        })));
+                    if !forward && !separate {
+                        for index in 0..count {
+                            controls = controls.child(div().mx(px(3.)).rounded_full().h(px(6.))
+                                .w(px(if index == self.feature_index % count { 16. } else { 6. }))
+                                .bg(rgba((SILVER<<8) | if index == self.feature_index % count { 255 } else { 115 })));
+                        }
+                    }
+                }
+                d.child(controls)
+            })
     }
 
     fn action_pill(
@@ -707,7 +866,7 @@ impl Bluefin {
             .relative()
             .flex_none()
             .cursor_pointer()
-            .rounded_full()
+            .rounded(px(if tight { 20. } else { 24. }))
             .flex()
             .gap_2()
             .items_center()
@@ -722,21 +881,31 @@ impl Bluefin {
                 rgba((NAVY << 8) | 208)
             })
             .text_color(rgb(ink))
-            .when(bright, |d| d.child(texture::layer(&self.selection, 1000.)))
-            .when(self.preferences.glass, |d| {
-                d.child(material::glass(1000., SILVER, bright))
+            .when(bright, |d| {
+                d.child(texture::layer(
+                    &self.selection,
+                    if tight { 20. } else { 24. },
+                ))
             })
-            .when(!bright, |d| {
-                d.border_1().border_color(rgba((SILVER << 8) | 88))
+            .when(self.preferences.glass, |d| {
+                d.child(material::glass(
+                    if tight { 20. } else { 24. },
+                    SILVER,
+                    bright,
+                ))
             })
             .when(focused, |d| d.border_2().border_color(rgb(PERIWINKLE)))
-            .hover(|s| s.border_1().border_color(rgb(PERIWINKLE)))
+            .hover(|s| s.opacity(0.91))
+            .active(|s| s.opacity(0.72))
             .when_some(action, |d, kind| {
                 d.child(
                     symbol(kind)
                         .size(px(if tight { 16. } else { 19. }))
                         .text_color(rgb(ink)),
                 )
+            })
+            .when(id == "feature-info", |d| {
+                d.child(crate::info_icon().size(px(20.)).text_color(rgb(ink)))
             })
             .child(div().relative().child(label))
     }

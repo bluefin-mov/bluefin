@@ -193,6 +193,39 @@ pub(super) fn transcript(work: &Tile, response: &Value) -> Result<Tile, String> 
     Ok(tile)
 }
 
+// Archive's generic item tile isn't readable from a static browser origin.
+// These public Standard Ebooks editions were matched against Archive's EPUB
+// filenames, including the translator. Never turn a search result into a URL.
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+fn standard_ebooks_cover(id: &str) -> Option<String> {
+    let slug = id.strip_prefix("archive-")?;
+    let edition = match slug {
+        "laozi_tao-te-ching" => "laozi_tao-te-ching_james-legge",
+        "seneca-dialogues-aubrey-stewart" => "seneca_dialogues_aubrey-stewart",
+        "miguel-de-cervantes-saavedra_don-quixote_john-ormsby"
+        | "mary-shelley_frankenstein"
+        | "marcus-aurelius_meditations_george-long"
+        | "oscar-wilde_the-picture-of-dorian-gray"
+        | "h-g-wells_the-time-machine"
+        | "louisa-may-alcott_little-women"
+        | "oscar-wilde_the-importance-of-being-earnest"
+        | "jane-austen_pride-and-prejudice"
+        | "henry-david-thoreau_walden"
+        | "p-t-barnum_the-art-of-money-getting"
+        | "james-joyce_dubliners"
+        | "friedrich-nietzsche_beyond-good-and-evil_helen-zimmern"
+        | "benjamin-franklin_the-autobiography-of-benjamin-franklin"
+        | "robert-louis-stevenson_treasure-island"
+        | "agatha-christie_the-mysterious-affair-at-styles"
+        | "jack-london_the-call-of-the-wild" => slug,
+        _ => return None,
+    };
+    Some(format!(
+        "https://standardebooks.org/ebooks/{}/downloads/cover-thumbnail.jpg",
+        edition.replace('_', "/")
+    ))
+}
+
 fn cover_request(id: &str) -> Value {
     json!({"operation":"freeLibraryCover","sourceId":ARCHIVE,"itemId":id,"enabled":true,"freeLibrariesEnabled":true})
 }
@@ -264,11 +297,11 @@ impl Page {
             match result.and_then(|v| convert(p, shelf, self.next.as_deref(), &v)) {
                 Err(e) => self.error = e,
                 Ok((tiles, next)) => {
-                    for t in tiles {
+                    for mut t in tiles {
                         if items.iter().any(|x| x.id == t.id && x.source == ARCHIVE) {
                             continue;
                         }
-                        self.waiting.push_back(t.id.clone());
+                        self.shelf_cover(&mut t);
                         items.push(t);
                     }
                     self.next = next.filter(|_| {
@@ -285,8 +318,37 @@ impl Page {
         self.loading() || !self.covers.is_empty()
     }
 
+    // Only ordinary shelf browsing comes through here. Online search calls
+    // queue_cover directly, keeping even recognized IDs on Archive alone.
+    fn shelf_cover(&mut self, tile: &mut Tile) {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if self.topic.is_empty() && tile.shelf == Shelf::Books && tile.source == ARCHIVE {
+            // The publisher now redirects this standalone edition to an
+            // anthology. Preserve its original CC0 Archive item tile instead.
+            // https://archive.org/download/joseph-conrad_heart-of-darkness/__ia_thumb.jpg
+            if tile.id == "archive-joseph-conrad_heart-of-darkness" {
+                self.images.insert(
+                    tile.id.clone(),
+                    super::decode(include_bytes!("../assets/heart-of-darkness.jpg")),
+                );
+                return;
+            }
+            if let Some(url) = standard_ebooks_cover(&tile.id) {
+                tile.preview = Some(url);
+                tile.credit.push_str("\nCover from Standard Ebooks.");
+                return;
+            }
+        }
+        self.queue_cover(&tile.id);
+    }
+
     pub(super) fn queue_cover(&mut self, id: &str) {
-        self.waiting.push_back(id.to_owned());
+        if !self.images.contains_key(id)
+            && !self.waiting.iter().any(|queued| queued == id)
+            && !self.covers.iter().any(|(pending, _)| pending == id)
+        {
+            self.waiting.push_back(id.to_owned());
+        }
     }
 
     pub(super) fn poll_covers(&mut self) {
@@ -320,6 +382,25 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn publisher_covers_are_exact_and_search_uses_only_archive() {
+        assert_eq!(
+            standard_ebooks_cover("archive-laozi_tao-te-ching").as_deref(),
+            Some(
+                "https://standardebooks.org/ebooks/laozi/tao-te-ching/james-legge/downloads/cover-thumbnail.jpg"
+            )
+        );
+        assert!(standard_ebooks_cover("archive-joseph-conrad_heart-of-darkness").is_none());
+        assert!(standard_ebooks_cover("archive-some-author_unknown-book").is_none());
+        assert!(standard_ebooks_cover("archive-mary-shelley_frankenstein/..").is_none());
+        let id = "archive-mary-shelley_frankenstein";
+        let mut search = Page::default();
+        search.queue_cover(id);
+        search.queue_cover(id);
+        assert_eq!(search.waiting.len(), 1);
+        assert_eq!(search.waiting[0], id);
+    }
+
     #[test]
     fn editions_preserve_publisher_and_format_and_refuse_wrong_cursors() {
         let mut p = prefs();

@@ -2,6 +2,8 @@
 #[cfg(all(target_family = "wasm", feature = "static-site", feature = "web-admin"))]
 compile_error!("The static site must never include the server administration editor.");
 mod attached;
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+mod browser_files;
 mod catalog;
 mod channels;
 mod editions;
@@ -24,8 +26,11 @@ mod host;
 #[path = "desktop.rs"]
 mod host;
 mod instance;
+mod jacket;
 mod material;
 mod navigation;
+#[cfg(all(test, feature = "render-tests"))]
+mod navigation_audit;
 mod surface;
 use navigation::{Entry, Layout};
 #[cfg(not(target_family = "wasm"))]
@@ -60,10 +65,21 @@ fn decode(bytes: &[u8]) -> Arc<RenderImage> {
             .to_rgba8(),
     )
 }
+fn fin() -> gpui::Svg {
+    gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="195 190 630 650"><path d="M225 604C388 534 410 344 620 239C580 399 670 554 790 604C560 554 420 687 225 604Z"/><path d="M235 724C430 789 575 644 790 712M235 784C430 849 575 704 790 772" stroke="black" stroke-width="29" stroke-linecap="round" fill="none"/></svg>"#)
+}
+fn info_icon() -> gpui::Svg {
+    gpui::svg()
+                            .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="black" stroke-width="1.8"/><path d="M12 11v6M12 7v.3" stroke="black" stroke-width="2.2" stroke-linecap="round"/></svg>"#)
+}
 fn nav_icon(shelf: Shelf) -> gpui::Svg {
     let path = match shelf {
-        Shelf::Home => "M3 10 12 3l9 7M5 9v12h5v-7h4v7h5V9",
-        Shelf::Movies => "M4 3h16v18H4zM4 8h16M4 16h16M8 3v18M16 3v18",
+        Shelf::Home => {
+            "M3 10.5 10.6 4a2.1 2.1 0 0 1 2.8 0l7.6 6.5M5 9v9.8A2.2 2.2 0 0 0 7.2 21H10v-6.2a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8V21h2.8a2.2 2.2 0 0 0 2.2-2.2V9"
+        }
+        Shelf::Movies => {
+            "M3.2 9.2 2.4 6a1.6 1.6 0 0 1 1.2-2L18 1.6a1.6 1.6 0 0 1 1.9 1.3l.5 2.8L3.2 9.2h17.6V18a2.8 2.8 0 0 1-2.8 2.8H6A2.8 2.8 0 0 1 3.2 18zM7 3.6l3 4M13 2.5l3 4"
+        }
         Shelf::Music => {
             "M9 18V5l11-2v13M9 7l11-2M9 18c0 2-5 4-6 1s6-5 6-1M20 16c0 2-5 4-6 1s6-5 6-1"
         }
@@ -73,20 +89,45 @@ fn nav_icon(shelf: Shelf) -> gpui::Svg {
             "M6 17a9 9 0 1 1 12 0M9 14a5 5 0 1 1 6 0M11 15h2v6h-2zM11 10a1 1 0 1 1 2 0a1 1 0 1 1-2 0"
         }
         Shelf::YouTube => "M2 5h20v14H2zM10 9v6l5-3z",
-        Shelf::Live => "M3 7h18v14H3zM8 2l4 5 4-5M10 11l5 3-5 3z",
-        Shelf::Guide => "M3 5h18v16H3zM3 10h18M8 2v6M16 2v6M7 14h3M14 14h3M7 18h3",
-        Shelf::Search => "M16 16l6 6M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0",
+        Shelf::Live => {
+            "M11.95 12h.1M8.7 8.6a4.8 4.8 0 0 0 0 6.8M15.3 8.6a4.8 4.8 0 0 1 0 6.8M5.4 5.3a9.4 9.4 0 0 0 0 13.4M18.6 5.3a9.4 9.4 0 0 1 0 13.4"
+        }
+        Shelf::Guide => {
+            "M11.95 12h.1M8.7 8.6a4.8 4.8 0 0 0 0 6.8M15.3 8.6a4.8 4.8 0 0 1 0 6.8M5.4 5.3a9.4 9.4 0 0 0 0 13.4M18.6 5.3a9.4 9.4 0 0 1 0 13.4"
+        }
+        Shelf::Search => "M16.2 16.2 21 21M18.2 10.6a7.6 7.6 0 1 1-15.2 0 7.6 7.6 0 1 1 15.2 0",
         Shelf::Sources => "M4 5h16M4 12h16M4 19h16M8 2v6M16 9v6M10 16v6",
         Shelf::Settings => "M4 6h16M4 12h16M4 18h16M9 3v6M15 9v6M9 15v6",
-        Shelf::Series => "M3 5h18v13H3zM9 21h6",
+        Shelf::Series => {
+            "M4.8 4h14.4A2.8 2.8 0 0 1 22 6.8v8.4a2.8 2.8 0 0 1-2.8 2.8H4.8A2.8 2.8 0 0 1 2 15.2V6.8A2.8 2.8 0 0 1 4.8 4ZM8 21h8"
+        }
         Shelf::Sports => "M3 5h18v14H3zM12 5v14M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
         Shelf::Collections => "M3 8h18v12H3zM5 5h14M8 2h8",
-        Shelf::More => "M4 12h1M11 12h1M18 12h1",
+        Shelf::More => {
+            "M4.5 12a.75.75 0 1 1 1.5 0 .75.75 0 1 1-1.5 0M11.25 12a.75.75 0 1 1 1.5 0 .75.75 0 1 1-1.5 0M18 12a.75.75 0 1 1 1.5 0 .75.75 0 1 1-1.5 0"
+        }
     };
     gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes())
 }
 mod reading;
 use reading::Reader;
+struct SectionDrag(Shelf);
+impl Render for SectionDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .gap_3()
+            .items_center()
+            .bg(rgb(PERIWINKLE))
+            .text_color(rgb(NAVY))
+            .rounded(px(19.))
+            .px_4()
+            .h(px(50.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(nav_icon(self.0).size(px(22.)).text_color(rgb(NAVY)))
+            .child(self.0.title())
+    }
+}
 struct Bluefin {
     data_pending: bool,
     #[cfg(test)]
@@ -96,12 +137,14 @@ struct Bluefin {
     rails: surface::Rails,
     rail_focus: Option<surface::Target>,
     feature_choice: usize,
+    feature_index: usize,
     preferred_column: usize,
     detail_choice: usize,
     detail_scroll: ScrollHandle,
     items: Vec<Tile>,
     preferences: Availability,
     order: Vec<Shelf>,
+    editing_menu: bool,
     shelf: Shelf,
     query: String,
     searching: bool,
@@ -126,6 +169,8 @@ struct Bluefin {
     attached: attached::Library,
     library: instance::Library,
     on_device: instance::Library,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    files: browser_files::Files,
     plex: plex_source::Library,
     sports: sports::Sports,
     youtube: youtube::Library,
@@ -144,8 +189,6 @@ struct Bluefin {
     spring: Arc<RenderImage>,
     pride: Arc<RenderImage>,
     pride_solo: Arc<RenderImage>,
-    mark: Arc<RenderImage>,
-    light_mark: Arc<RenderImage>,
     selection: Arc<RenderImage>,
     materials: [std::sync::OnceLock<Arc<RenderImage>>; 2],
     appearance: Option<WindowAppearance>,
@@ -164,6 +207,7 @@ impl Bluefin {
             data_passes: 0,
             items: catalog::load(&preferences),
             order: catalog::ordered(&preferences.order),
+            editing_menu: false,
             television: preferences.top_bar,
             preferences,
             focus,
@@ -191,12 +235,22 @@ impl Bluefin {
             rail_focus: None,
             preferred_column: 0,
             feature_choice: 0,
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            feature_index: host::home_turn(),
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+            feature_index: if cfg!(test) {
+                0
+            } else {
+                uuid::Uuid::new_v4().as_bytes()[0] as usize
+            },
             detail_choice: 0,
             detail_scroll: ScrollHandle::new(),
             settings: settings::Settings::startup(),
             attached: Default::default(),
             library: Default::default(),
             on_device: Default::default(),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            files: Default::default(),
             plex: Default::default(),
             sports: Default::default(),
             youtube: Default::default(),
@@ -218,22 +272,6 @@ impl Bluefin {
             selection: decode(texture::ACCENT),
             materials: Default::default(),
             appearance: None,
-            light_mark: {
-                let mut pixels = image::load_from_memory(include_bytes!(
-                    "../../bluefin-universal/assets/bluefin-mark.png"
-                ))
-                .unwrap()
-                .to_rgba8();
-                for pixel in pixels.pixels_mut() {
-                    if pixel[0] > 145 {
-                        pixel.0[0..3].copy_from_slice(&NAVY.to_be_bytes()[1..]);
-                    }
-                }
-                image_for(pixels)
-            },
-            mark: decode(include_bytes!(
-                "../../bluefin-universal/assets/bluefin-mark.png"
-            )),
         };
         root.launch_invitation();
         root
@@ -247,6 +285,9 @@ impl Bluefin {
         self.rail_focus = None;
     }
     fn browse(&mut self, shelf: Shelf) {
+        if shelf == Shelf::Home {
+            self.feature_index = self.feature_index.wrapping_add(1);
+        }
         self.data_pending = true;
         self.previews.leave();
         self.guide.directory.cancel_tuning();
@@ -268,6 +309,7 @@ impl Bluefin {
         self.finder = Default::default();
         self.public_search = Default::default();
         self.shelf = shelf;
+        self.editing_menu = false;
         self.selected = 0;
         self.parent = None;
         self.close_detail();
@@ -297,6 +339,17 @@ impl Bluefin {
         self.error.clear();
         self.searching = false;
         self.guide.directory.cancel_tuning();
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if tile.source == browser_files::SOURCE {
+            match host::Player::new(&tile) {
+                Ok(player) => {
+                    self.player = Some(instance::Player::Public(player));
+                    self.playing = Some(tile);
+                }
+                Err(message) => self.error = message,
+            }
+            return;
+        }
         if tile.source == requests::SOURCE {
             self.detail = Some(tile);
             return;
@@ -612,6 +665,7 @@ impl Bluefin {
             self.settings_key(key);
         } else if self.shelf == Shelf::More {
             match key {
+                "escape" | "back" if self.editing_menu => self.editing_menu = false,
                 "tab" | "escape" | "back" => self.in_menu = true,
                 "up" if self.selected == 0 && !e.keystroke.modifiers.alt => self.in_menu = true,
                 "left" | "right" => self.reorder(self.selected, if key == "left" { -1 } else { 1 }),
@@ -729,6 +783,14 @@ impl Bluefin {
         label: impl Into<gpui::SharedString>,
         ink: u32,
     ) -> gpui::Stateful<gpui::Div> {
+        let label = label.into();
+        let icon = match id {
+            "choose-files" => Some(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" fill="none" stroke="black" stroke-linecap="round" stroke-width="2.3"/></svg>"#)),
+            "search" => Some(nav_icon(Shelf::Search)),
+            "local-setup" => Some(fin()),
+            _ => None,
+        };
+        let radius = if label.is_empty() { 22. } else { 19. };
         div()
             .id(id)
             .when(
@@ -758,11 +820,12 @@ impl Bluefin {
             .justify_center()
             .min_h(px(44.))
             .min_w(px(44.))
-            .rounded_full()
+            .rounded(px(radius))
             .px_4()
             .py_2()
             .bg(rgba((ink << 8) | 20))
-            .hover(|d| d.bg(rgba((ink << 8) | 40)))
+            .hover(|d| d.bg(rgba((ink << 8) | 46)))
+            .active(|d| d.opacity(0.72))
             .when(self.shelf == Shelf::Guide && self.guide.focused(id), |d| {
                 d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
             })
@@ -776,44 +839,38 @@ impl Bluefin {
                     "all-titles-mode" => self.all_titles,
                     _ => false,
                 },
-                |button| button.child(texture::layer(&self.selection, 1000.)),
+                |button| button.child(texture::layer(&self.selection, radius)),
             )
-            .when(self.preferences.glass, |d| {
-                d.child(material::glass(1000., ink, false))
+            .when(self.preferences.glass && !label.is_empty(), |d| {
+                d.child(material::glass(radius, ink, false))
             })
-            .child(div().relative().child(label.into()))
+            .when(label.is_empty(), |d| d.px_0())
+            .when_some(icon, |d, icon| {
+                d.gap(px(7.)).child(icon.size(px(21.)).text_color(rgb(ink)))
+            })
+            .when(!label.is_empty(), |d| {
+                d.child(div().relative().child(label))
+            })
     }
     fn nav(&self, nav: &Layout, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let tint = |alpha| rgba((ink << 8) | alpha);
+        let radius = if nav.side { 32. } else { 34. };
         let mut rail = div()
             .id("menu")
             .relative()
             .flex()
             .flex_none()
-            .border_1()
-            .border_color(tint(51))
-            .bg(linear_gradient(
-                125.,
-                linear_color_stop(tint(32), 0.),
-                linear_color_stop(tint(8), 1.),
-            ))
-            .rounded(px(if nav.top { 36. } else { 24. }))
+            .rounded(px(radius))
             .p(px(6.))
             .gap(px(3.))
+            .bg(tint(if self.preferences.glass { 7 } else { 16 }))
             .when(self.preferences.glass, |d| {
-                d.child(material::glass(if nav.top { 36. } else { 24. }, ink, false))
+                d.child(material::glass(radius, ink, false))
             });
-        let mark = || {
-            if ink == NAVY {
-                self.light_mark.clone()
-            } else {
-                self.mark.clone()
-            }
-        };
         if nav.side {
             rail = rail
                 .flex_col()
-                .w(px(if nav.compact { 154. } else { 174. }))
+                .w(px(if nav.compact { 172. } else { 210. }))
                 .h_full()
                 .child(
                     div()
@@ -823,7 +880,12 @@ impl Bluefin {
                         .px_3()
                         .py_3()
                         .font_weight(FontWeight::BOLD)
-                        .child(img(mark()).size(px(28.)))
+                        .text_size(px(if nav.compact { 21. } else { 26. }))
+                        .child(
+                            fin()
+                                .size(px(if nav.compact { 32. } else { 40. }))
+                                .text_color(rgb(ink)),
+                        )
                         .child("Bluefin"),
                 );
         } else {
@@ -841,22 +903,22 @@ impl Bluefin {
             let (icon, label) = match entry {
                 Entry::Page(shelf) => (
                     nav_icon(shelf)
-                        .size(px(if nav.side || nav.top { 20. } else { 18. }))
+                        .size(px(if nav.side || nav.top { 22. } else { 23. }))
                         .text_color(rgb(color))
                         .into_any_element(),
                     shelf.title(),
                 ),
                 Entry::Connect => (
-                    img(if color == NAVY {
-                        self.light_mark.clone()
-                    } else {
-                        self.mark.clone()
-                    })
-                    .size(px(24.))
-                    .into_any_element(),
+                    fin()
+                        .text_color(rgb(color))
+                        .size(px(24.))
+                        .into_any_element(),
                     "Connect",
                 ),
             };
+            if nav.side && matches!(entry, Entry::Page(Shelf::More)) {
+                rail = rail.child(div().flex_1().min_h_0());
+            }
             rail = rail.child(
                 div()
                     .id(("nav", i))
@@ -866,7 +928,11 @@ impl Bluefin {
                     .rounded_full()
                     .h(px(if nav.side && nav.compact { 44. } else { 50. }))
                     .min_w_0()
-                    .when(nav.side, |d| d.w_full().px_3().gap_2())
+                    .when(nav.side, |d| {
+                        d.w_full()
+                            .px(px(if nav.compact { 12. } else { 17. }))
+                            .gap(px(if nav.compact { 10. } else { 14. }))
+                    })
                     .when(nav.top, |d| d.flex_grow(1.).justify_center().gap_2().px_2())
                     .when(!nav.top && !nav.side, |d| {
                         d.flex_1().flex_col().justify_center().gap_1().px_1()
@@ -874,7 +940,7 @@ impl Bluefin {
                     .text_size(px(if nav.top {
                         if nav.compact { 15. } else { 18. }
                     } else if nav.side {
-                        15.
+                        if nav.compact { 16. } else { 17. }
                     } else {
                         11.
                     }))
@@ -890,13 +956,10 @@ impl Bluefin {
                         d.child(material::glass(1000., ink, true))
                     })
                     .when(selected && self.in_menu, |d| {
-                        d.border_2().border_color(rgb(NAVY))
+                        d.border_2().border_color(rgb(PERIWINKLE))
                     })
                     .when(!selected, |d| d.hover(|d| d.bg(tint(24))))
-                    .when(
-                        entry != Entry::Page(Shelf::More) || (!nav.side && !nav.top),
-                        |d| d.child(icon),
-                    )
+                    .child(icon)
                     .child(div().relative().whitespace_nowrap().child(label))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         w.focus(&this.focus, cx);
@@ -930,7 +993,8 @@ impl Bluefin {
                 .images
                 .get(id)
                 .cloned()
-                .or_else(|| self.public_search.cover(id)),
+                .or_else(|| self.public_search.cover(id))
+                .or_else(|| self.previews.image(t)),
             ("loc", "film-2023602025") => self.poster(t),
             ("blender", "sample-bunny") => Some(self.bunny.clone()),
             ("blender", "sintel") => Some(self.sintel.clone()),
@@ -946,9 +1010,9 @@ impl Bluefin {
         let text = if self.query.is_empty() {
             if self.shelf == Shelf::Guide {
                 if self.searching {
-                    "| Search channels or categories…"
+                    "| Search channels"
                 } else {
-                    "Search channels or categories…"
+                    "Search channels"
                 }
                 .to_owned()
             } else if self.shelf == Shelf::Search
@@ -994,7 +1058,7 @@ impl Bluefin {
                 |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)),
             )
             .child(nav_icon(Shelf::Search).size(px(20.)).text_color(rgb(ink)))
-            .child(div().flex_1().min_w_0().overflow_hidden().child(text))
+            .child(div().flex_1().min_w_0().truncate().child(text))
             .child(
                 gpui::canvas(
                     |_, _, _| (),
@@ -1013,10 +1077,36 @@ impl Bluefin {
             }))
     }
     fn more(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing = self.editing_menu || self.television;
         let mut page = div().flex().flex_col().gap_2().child(
-            div().text_sm().child("Select a section to open it. Move it with the arrows or press Left and Right on your remote."));
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(44.))
+                .flex_none()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                    if self.television {
+                        "Use Left and Right to reorder"
+                    } else if editing {
+                        "Drag or use the arrows"
+                    } else {
+                        "Navigation"
+                    },
+                ))
+                .when(!self.television, |d| {
+                    d.child(
+                        self.button("edit-menu", if editing { "Done" } else { "Edit" }, ink)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editing_menu = !this.editing_menu;
+                                this.changed(cx);
+                            })),
+                    )
+                }),
+        );
         for (i, shelf) in self.order.iter().copied().enumerate() {
-            let selected = self.selected == i && !self.in_menu;
+            let selected =
+                self.selected == i && !self.in_menu && (editing || self.menu_slot.is_some());
             let color = if selected { NAVY } else { ink };
             let step = |delta: isize, label: &'static str| {
                 div()
@@ -1044,8 +1134,16 @@ impl Bluefin {
                     .flex_none()
                     .px_3()
                     .py_1()
-                    .rounded_xl()
-                    .bg(rgba((ink << 8) | 16))
+                    .rounded(px(19.))
+                    .bg(rgba((ink << 8) | 15))
+                    .when(editing, |d| d.drag_over::<Shelf>(|s,_,_,_| s.bg(rgba((PERIWINKLE<<8)|100)))
+                        .on_drop(cx.listener(move |this, from: &Shelf, _, cx| {
+                            if this.shelf == Shelf::More && this.editing_menu
+                                && let Some(source) = this.order.iter().position(|s| s == from) {
+                                this.reorder(source, i as isize - source as isize);
+                                this.changed(cx);
+                            }
+                        })))
                     .when(selected, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
                     .child(
                         div()
@@ -1063,13 +1161,18 @@ impl Bluefin {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(shelf.title()),
                             )
+                            .when(editing && !self.television, |d| d.on_drag(shelf, |s,_,_,cx| cx.new(|_| SectionDrag(*s))))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.editing_menu {return;}
                                 this.go_to(Entry::Page(shelf));
                                 this.changed(cx);
                             })),
                     )
-                    .when(i > 0, |d| d.child(step(-1, "↑")))
-                    .when(i + 1 < self.order.len(), |d| d.child(step(1, "↓"))),
+                    .when(editing && i > 0, |d| d.child(step(-1, "↑")))
+                    .when(editing && i + 1 < self.order.len(), |d| d.child(step(1, "↓")))
+                    .when(!editing, |d|d.hover(|s|s.bg(rgba((ink << 8)|29))).child(
+                        gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="black" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/></svg>"#)
+                            .size(px(18.)).text_color(rgba((ink<<8)|154)))),
             );
         }
         page
@@ -1157,7 +1260,8 @@ impl Bluefin {
         tiles: &[&Tile],
         compact: bool,
         portrait: bool,
-        _ink: u32,
+        ink: u32,
+        stage_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut page = div()
@@ -1168,8 +1272,26 @@ impl Bluefin {
             .min_w_0()
             .gap_4()
             .pb_4();
-        for (title, rows) in self.grouped(tiles) {
+        let groups = self.grouped(tiles);
+        let columns = self.shelf == Shelf::Home
+            && !self.television
+            && stage_width >= 960.
+            && groups.len() >= 2
+            && groups[0].1.len() <= 3
+            && groups[0]
+                .1
+                .iter()
+                .all(|t| surface::bundled_film(t).is_some())
+            && groups[1].1.iter().all(|t| t.shelf == Shelf::Music);
+        let mut leading = None;
+        for (index, (title, rows)) in groups.into_iter().enumerate() {
             let rail = self.rails.handle(&title);
+            let destination = rows.first().map(|t| t.shelf).filter(|s| {
+                self.shelf == Shelf::Home
+                    && *s != Shelf::Home
+                    && title == s.title()
+                    && rows.iter().all(|t| t.shelf == *s)
+            });
             let mut row = div()
                 .id(format!("artwork-shelf-{title}"))
                 .flex()
@@ -1181,7 +1303,11 @@ impl Bluefin {
                 .restrict_scroll_to_axis()
                 .track_scroll(&rail);
             let book = surface::is_book(&rows);
-            let ideal = surface::card_width(book, compact, portrait);
+            let ideal = if columns && index < 2 {
+                ((stage_width - 32.) / 6. - surface::GAP * 2. / 3.).floor()
+            } else {
+                surface::card_width(book, compact, portrait)
+            };
             let range = surface::visible_range(&rail, rows.len(), ideal);
             let remaining = rows.len() - range.end;
             if range.start > 0 {
@@ -1191,6 +1317,7 @@ impl Bluefin {
                 let t = *t;
                 let action = surface::Target::from(t);
                 let secondary = action.clone();
+                let details = action.clone();
                 let width = ideal;
                 let print = t.shelf == Shelf::Books || (book && surface::poster_title(t));
                 let artist = t.category == "MusicArtist";
@@ -1208,7 +1335,7 @@ impl Bluefin {
                     .justify_between()
                     .w_full()
                     .h(px(height))
-                    .rounded_xl()
+                    .rounded(px(17.))
                     .overflow_hidden()
                     .bg(rgb(PERIWINKLE))
                     .text_color(rgb(NAVY));
@@ -1235,7 +1362,7 @@ impl Bluefin {
                                 .object_fit(ObjectFit::Cover),
                         );
                     } else {
-                        cover = cover.child(cinema::fitted(art, width, height).rounded_xl());
+                        cover = cover.child(cinema::fitted(art, width, height).rounded(px(17.)));
                     }
                 } else {
                     cover = cover
@@ -1246,31 +1373,7 @@ impl Bluefin {
                                 d.when_some(self.previews.visible(t, cx), |d, layer| d.child(layer))
                             },
                         )
-                        .child(texture::layer(&self.selection, 12.))
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_1()
-                                .items_center()
-                                .justify_center()
-                                .p_3()
-                                .child(
-                                    nav_icon(t.shelf)
-                                        .size(px(if book { 42. } else { 38. }))
-                                        .text_color(rgb(NAVY)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top_2()
-                                .left_3()
-                                .right_3()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(t.source_title.clone()),
-                        );
+                        .child(jacket::jacket(t, width, height));
                 }
                 cover = cover.when_some(material::progress(t), |d, p| d.child(material::bar(p)));
                 let direct = matches!(
@@ -1278,10 +1381,14 @@ impl Bluefin {
                     Action::Play | Action::Browse | Action::Chapters | Action::Read
                 );
                 let control = if direct {
-                    div().id("shelf-info").size(px(44.)).flex().items_center().justify_center().rounded_full()
-                        .child(gpui::svg()
-                            .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="black" stroke-width="1.8"/><path d="M12 11v6M12 7v.3" stroke="black" stroke-width="2.2" stroke-linecap="round"/></svg>"#)
-                            .size(px(23.)).text_color(rgb(SILVER)))
+                    div()
+                        .id("shelf-info")
+                        .size(px(44.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .child(info_icon().size(px(23.)).text_color(rgb(SILVER)))
                 } else {
                     div()
                         .id("shelf-action")
@@ -1292,7 +1399,9 @@ impl Bluefin {
                         .text_color(rgb(SILVER))
                         .child(t.action.label())
                 };
-                if !self.television || self.rail_focus.as_ref().is_some_and(|f| f.matches(t)) {
+                if !direct && !self.television
+                    || self.television && self.rail_focus.as_ref().is_some_and(|f| f.matches(t))
+                {
                     cover = cover.child(
                         control
                             .absolute()
@@ -1317,7 +1426,7 @@ impl Bluefin {
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded_xl()
+                            .rounded(px(17.))
                             .when(artist, |d| d.rounded_full())
                             .border(px(3.))
                             .border_color(rgb(PERIWINKLE)),
@@ -1328,6 +1437,7 @@ impl Bluefin {
                         .id(action.element_id())
                         .relative()
                         .when(focused, |d| d.font_weight(FontWeight::BOLD))
+                        .hover(|d| d.opacity(0.87))
                         .flex()
                         .flex_col()
                         .flex_none()
@@ -1337,25 +1447,59 @@ impl Bluefin {
                         .child(cover)
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
                                 .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .line_height(px(22.))
-                                .child(t.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_sm()
-                                .child(if t.shelf == Shelf::Live {
-                                    t.category.clone()
-                                } else {
-                                    t.subtitle.clone()
+                                .gap_1()
+                                .min_h(px(42.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .when(print, |d| d.line_clamp(2).text_ellipsis())
+                                                .when(!print, |d| d.truncate())
+                                                .text_size(px(if compact { 15. } else { 17. }))
+                                                .line_height(px(21.))
+                                                .child(t.title.clone()),
+                                        )
+                                        .when(!t.subtitle.is_empty() && !print, |d| {
+                                            d.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(13.))
+                                                    .text_color(rgba((ink << 8) | 203))
+                                                    .child(if t.shelf == Shelf::Live {
+                                                        t.category.clone()
+                                                    } else {
+                                                        t.subtitle.clone()
+                                                    }),
+                                            )
+                                        }),
+                                )
+                                .when(direct && !self.television, |d| {
+                                    d.child(
+                                        div()
+                                            .id("card-info")
+                                            .w(px(44.))
+                                            .h(px(44.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .hover(|d| d.bg(rgba((ink << 8) | 22)))
+                                            .child(info_icon().size(px(21.)).text_color(rgb(ink)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select_target(&details, true, cx);
+                                                this.changed(cx);
+                                            })),
+                                    )
                                 }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1367,15 +1511,29 @@ impl Bluefin {
             if remaining > 0 {
                 row = row.child(surface::spacer(remaining, ideal));
             }
-            page = page
-                .child(
-                    div()
-                        .text_xl()
-                        .line_height(px(30.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(title),
-                )
+            let section = div().flex().flex_col().w_full().min_w_0().flex_none().gap(px(11.))
+                .child(div().id(("section",index)).flex().items_center().gap(px(6.))
+                    .text_size(px(if compact {22.} else {26.})).line_height(px(32.)).font_weight(FontWeight::BOLD)
+                    .child(title)
+                    .when_some(destination, |d,shelf| d.cursor_pointer().hover(|d| d.opacity(0.78))
+                        .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#).size(px(18.)).text_color(rgb(ink)))
+                        .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.changed(cx);}))))
                 .child(row);
+            if columns && index == 0 {
+                leading = Some(section.flex_1());
+            } else if let Some(first) = leading.take() {
+                page = page.child(
+                    div()
+                        .flex()
+                        .gap(px(32.))
+                        .w_full()
+                        .flex_none()
+                        .child(first)
+                        .child(section.flex_1()),
+                );
+            } else {
+                page = page.child(section);
+            }
         }
         page
     }
@@ -1387,6 +1545,135 @@ impl Bluefin {
         self.on_device.next();
         self.attached.next();
         self.changed(cx);
+    }
+    fn home_bar(
+        &self,
+        stage: cinema::Stage,
+        portrait: bool,
+        ink: u32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        // One coherent group, with a separate 44pt hit region for each action.
+        let wide = stage.width >= 710.;
+        let mut tools = div()
+            .relative()
+            .flex()
+            .items_center()
+            .rounded_full()
+            .p(px(3.))
+            .bg(rgba((ink << 8) | 15))
+            .when(self.preferences.glass, |d| {
+                d.child(material::glass(1000., ink, false))
+            });
+        let tool = |id| {
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .min_w(px(44.))
+                .h(px(44.))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba((ink << 8) | 34)))
+                .active(|d| d.opacity(0.72))
+        };
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        {
+            tools = tools.child(tool("choose-files")
+                .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" stroke="black" stroke-width="2.5" stroke-linecap="round"/></svg>"#)
+                    .size(px(23.)).text_color(rgb(ink)))
+                .on_click(cx.listener(|this,_,_,cx|{this.add_files();this.changed(cx);})));
+        }
+        tools = tools
+            .child(
+                tool("search")
+                    .child(nav_icon(Shelf::Search).size(px(23.)).text_color(rgb(ink)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.browse(Shelf::Search);
+                        this.changed(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(22.))
+                    .mx(px(4.))
+                    .bg(rgba((ink << 8) | 61)),
+            )
+            .child(
+                tool("local-setup")
+                    .gap_2()
+                    .child(fin().size(px(26.)).text_color(rgb(ink)))
+                    .when(wide || stage.width > 345. && portrait, |d| {
+                        d.px_3().child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(15.))
+                                .child("Connect"),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_instance();
+                        this.changed(cx);
+                    })),
+            );
+        div()
+            .flex()
+            .relative()
+            .items_center()
+            .justify_between()
+            .min_h(px(50.))
+            .when(portrait, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(23.))
+                        .child(fin().size(px(33.)).text_color(rgb(ink)))
+                        .child("Bluefin"),
+                )
+            })
+            .when(!portrait, |d| {
+                d.child(
+                    self.button(
+                        "home-layout",
+                        if self.all_titles {
+                            "Discover"
+                        } else {
+                            "All titles"
+                        },
+                        ink,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.all_titles = !this.all_titles;
+                        if !this.all_titles {
+                            this.sort = Sort::Featured;
+                            this.source.clear();
+                            this.category.clear();
+                        }
+                        this.selected = 0;
+                        this.reset_scroll();
+                        this.changed(cx);
+                    })),
+                )
+            })
+            .when(!portrait && stage.width > 440., |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .text_center()
+                        .text_size(px(if wide { 24. } else { 21. }))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Home"),
+                )
+            })
+            .child(tools)
     }
     fn library(
         &self,
@@ -1424,78 +1711,51 @@ impl Bluefin {
             || self.parent.is_some()
             || matches!(self.shelf, Shelf::Settings | Shelf::Sources | Shelf::More)
         {
-            header = header.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(if compact { 28. } else { 36. }))
-                            .line_height(px(if compact { 38. } else { 46. }))
-                            .font_weight(FontWeight::BOLD)
-                            .child(title.to_owned()),
-                    )
-                    .when(home && !top, |d| {
-                        d.child(
-                            self.button("local-setup", "Connect", ink)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_instance();
-                                    this.changed(cx);
-                                })),
+            if home && !top {
+                header = header.child(self.home_bar(stage, portrait, ink, cx));
+            } else {
+                let search = !top
+                    && !matches!(
+                        self.shelf,
+                        Shelf::Search
+                            | Shelf::YouTube
+                            | Shelf::Podcasts
+                            | Shelf::Books
+                            | Shelf::Audiobooks
+                            | Shelf::More
+                            | Shelf::Settings
+                            | Shelf::Sources
+                            | Shelf::Guide
+                    );
+                header = header.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_h(px(44.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(if compact { 27. } else { 34. }))
+                                .line_height(px(if compact { 38. } else { 46. }))
+                                .font_weight(FontWeight::BOLD)
+                                .child(title.to_owned()),
                         )
-                    })
-                    .when(home && !portrait, |d| {
-                        d.child(
-                            self.button(
-                                "home-layout",
-                                if self.all_titles {
-                                    "Discover"
-                                } else {
-                                    "All titles"
-                                },
-                                ink,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.all_titles = !this.all_titles;
-                                if !this.all_titles {
-                                    this.sort = Sort::Featured;
-                                    this.source.clear();
-                                    this.category.clear();
-                                }
-                                this.selected = 0;
-                                this.reset_scroll();
-                                this.changed(cx);
-                            })),
-                        )
-                    })
-                    .when(
-                        !top && !matches!(
-                            self.shelf,
-                            Shelf::Search
-                                | Shelf::YouTube
-                                | Shelf::Podcasts
-                                | Shelf::Books
-                                | Shelf::Audiobooks
-                        ) && self.shelf != Shelf::More
-                            && self.shelf != Shelf::Settings
-                            && self.shelf != Shelf::Sources
-                            && self.shelf != Shelf::Guide,
-                        |d| {
-                            d.child(self.button("search", "Search", ink).on_click(cx.listener(
+                        .when(search, |d| {
+                            d.child(self.button("search", "", ink).on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.browse(Shelf::Search);
                                     this.changed(cx);
                                 },
                             )))
-                        },
-                    ),
-            );
+                        }),
+                );
+            }
         }
         if self.shelf == Shelf::Settings {
-            return list.child(header).child(self.settings_view(ink, cx));
+            return list.child(header).child(self.settings_view(stage, ink, cx));
         }
         if self.shelf == Shelf::More {
             return list
@@ -1511,7 +1771,7 @@ impl Bluefin {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .child(self.guide_view(portrait, ink, cx));
+                .child(self.guide_view(stage, ink, cx));
         }
         if self.shelf == Shelf::Sources {
             return list
@@ -1657,34 +1917,55 @@ impl Bluefin {
             && self.shelf != Shelf::Search
             && !(self.television && self.feature(&filtered).is_some())
         {
-            header = header.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        self.button("discover-mode", "Discover", ink)
-                            .when(!self.all_titles, |d| {
-                                d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.all_titles = false;
+            let mut modes = div()
+                .flex()
+                .w_full()
+                .gap(px(3.))
+                .p(px(4.))
+                .rounded(px(23.))
+                .bg(rgba((ink << 8) | 17));
+            for (all, title) in [(false, "Discover"), (true, "All titles")] {
+                modes = modes.child(
+                    div()
+                        .id(if all {
+                            "all-titles-mode"
+                        } else {
+                            "discover-mode"
+                        })
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .h(px(40.))
+                        .rounded(px(19.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(self.all_titles == all, |d| {
+                            d.bg(rgb(PERIWINKLE))
+                                .text_color(rgb(NAVY))
+                                .child(texture::layer(&self.selection, 19.))
+                                .when(self.preferences.glass, |d| {
+                                    d.child(material::glass(19., ink, true))
+                                })
+                        })
+                        .when(self.all_titles != all, |d| d.hover(|d| d.bg(wash)))
+                        .child(div().relative().child(title))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.all_titles = all;
+                            this.selected = 0;
+                            if !all {
                                 this.sort = Sort::Featured;
-                                this.selected = 0;
-                                this.changed(cx);
-                            })),
-                    )
-                    .child(
-                        self.button("all-titles-mode", "All titles", ink)
-                            .when(self.all_titles, |d| {
-                                d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.all_titles = true;
-                                this.selected = 0;
-                                this.changed(cx);
-                            })),
-                    ),
-            );
+                                this.category.clear();
+                                this.source.clear();
+                            }
+                            this.reset_scroll();
+                            this.changed(cx);
+                        })),
+                );
+            }
+            header = header.child(div().flex().max_w(px(430.)).w_full().child(modes));
         }
         if self.shelf == Shelf::Podcasts && self.parent.is_some() {
             header = header.child(self.podcast_controls(ink, cx));
@@ -1946,7 +2227,7 @@ impl Bluefin {
                         .flex_none()
                         .w_full()
                         .when(stage.full_screen, |d| d.px_10())
-                        .child(self.discovery(&filtered, compact, portrait, ink, cx)),
+                        .child(self.discovery(&filtered, compact, portrait, ink, stage.width, cx)),
                 )
                 .children(more_library)
                 .children(more_editions);
@@ -1993,12 +2274,10 @@ impl Bluefin {
                 .flex()
                 .items_center()
                 .gap_3()
-                .rounded_xl()
+                .rounded(px(23.))
                 .p_3()
                 .bg(wash)
-                .when(selected, |d| {
-                    d.bg(rgba((PERIWINKLE << 8) | 190)).text_color(rgb(NAVY))
-                })
+                .when(selected, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
                 .when(!selected, |d| d.hover(|d| d.bg(rgba((ink << 8) | 28))));
             if item.shelf == Shelf::Podcasts && item.parent.is_some() {
                 row = row.child(
@@ -2069,14 +2348,21 @@ impl Bluefin {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(item.title.clone()),
                         )
-                        .child(div().text_sm().child(if item.shelf == Shelf::Live {
-                            item.category.clone()
-                        } else {
-                            item.subtitle.clone()
-                        }))
-                        .when(!portrait || item.action == Action::Open, |d| {
-                            d.child(div().text_xs().child(item.source_title.clone()))
-                        }),
+                        .when(
+                            !item.subtitle.is_empty() || item.shelf == Shelf::Live,
+                            |d| {
+                                d.child(div().text_sm().child(if item.shelf == Shelf::Live {
+                                    item.category.clone()
+                                } else {
+                                    item.subtitle.clone()
+                                }))
+                            },
+                        )
+                        .when(
+                            (!portrait || item.action == Action::Open)
+                                && item.source_title != item.subtitle,
+                            |d| d.child(div().text_xs().child(item.source_title.clone())),
+                        ),
                 )
                 .child(
                     self.button(
@@ -2291,7 +2577,7 @@ impl Render for Bluefin {
             } else {
                 22.
             }))
-            .when(cfg!(target_family = "wasm"), |d| d.font_family("Ubuntu"));
+            .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"));
         if self.player.is_some() {
             return root.child(self.playback(w, cx));
         }
@@ -2405,9 +2691,9 @@ pub fn run() {
     app.run(|cx: &mut App| {
         #[cfg(target_family = "wasm")]
         cx.text_system()
-            .add_fonts(vec![std::borrow::Cow::Borrowed(
-                epaint_default_fonts::UBUNTU_LIGHT,
-            )])
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/inter/Inter[opsz,wght].ttf"
+            ))])
             .unwrap();
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(

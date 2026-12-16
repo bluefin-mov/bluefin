@@ -12,6 +12,68 @@ pub fn is_public(id: &str) -> bool {
 fn request(p: &Availability, operation: &str) -> Value {
     json!({"operation":operation,"providerId":SOURCE,"country":p.region,"enabled":p.directory,"freeTVEnabled":p.live})
 }
+// The directory can contain arbitrary broadcaster URLs. Only static raster
+// objects on these reviewed CDNs are eligible for the anonymous image cache.
+// Matching the original bytes also rejects URL normalization, ports and queries.
+fn logo_url(url: &str) -> Option<&str> {
+    if url.len() > 512 || !url.is_ascii() {
+        return None;
+    }
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    let (key, extension) = path.rsplit_once('.')?;
+    if !matches!(extension, "png" | "jpg" | "jpeg")
+        || !key.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part.bytes().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'(' | b')')
+                })
+        })
+    {
+        return None;
+    }
+    match host {
+        "i.imgur.com"
+            if (5..=8).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            Some(url)
+        }
+        "upload.wikimedia.org" if key.starts_with("wikipedia/commons/") => Some(url),
+        "provider-static.plex.tv"
+            if key.starts_with("epg/cms/production/")
+                || key
+                    .get(1..)
+                    .is_some_and(|path| path.starts_with("/epg/channels/logos/gracenote/")) =>
+        {
+            Some(url)
+        }
+        "images.pluto.tv"
+            if key
+                .strip_prefix("channels/")
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(id, file)| {
+                    id.len() == 24
+                        && id.bytes().all(|c| c.is_ascii_hexdigit())
+                        && !file.contains('/')
+                        && file.starts_with("colorLogoPNG")
+                }) =>
+        {
+            Some(url)
+        }
+        _ => None,
+    }
+}
+
+// The two built-in EC stations have fixed identities, independent of an
+// optional country filter. These are IPTV.org's EbS.be and EbSPlus.be logos.
+pub(super) fn station_logo(tile: &Tile) -> Option<&str> {
+    match (tile.source.as_str(), tile.id.as_str()) {
+        (SOURCE, _) => tile.preview.as_deref(),
+        ("public-live", "public-live-ebs") => Some("https://i.imgur.com/DIIRPNN.png"),
+        ("public-live", "public-live-ebsplus") => Some("https://i.imgur.com/7V012zQ.png"),
+        _ => None,
+    }
+}
+
 fn row(v: &Value, region: &str) -> Result<Tile, String> {
     let err = "Invalid public channel.";
     let field = |key: &str, max: usize| {
@@ -30,7 +92,10 @@ fn row(v: &Value, region: &str) -> Result<Tile, String> {
         return Err(err.into());
     }
     Ok(Tile {
-        preview: None,
+        preview: v["artworkUrl"]
+            .as_str()
+            .and_then(logo_url)
+            .map(str::to_owned),
         id: id.into(),
         title: field("name", 512)?.into(),
         credit: field("credit", 2048)?.into(),
@@ -205,7 +270,11 @@ impl Directory {
             if let Some(res) = job.poll() {
                 self.schedule = None;
                 match res.and_then(|v| catalog::directory_guide(&v, &self.batch)) {
-                    Ok((programs, _)) => {
+                    Ok((programs, unavailable)) => {
+                        if programs.is_empty() && unavailable {
+                            self.message =
+                                "Public listings are unavailable. Channels can still play.".into();
+                        }
                         for p in programs {
                             self.programs
                                 .entry(p.channel_id.clone())
@@ -240,11 +309,24 @@ impl Directory {
     pub fn cancel_tuning(&mut self) {
         self.plan = None
     }
+    pub fn listing_pending(&self, id: &str) -> bool {
+        self.schedule.is_some() && self.batch.iter().any(|channel| channel == id)
+    }
     pub fn loading(&self) -> bool {
-        self.page.is_some() || self.plan.is_some()
+        self.delay.is_some() || self.page.is_some() || self.plan.is_some()
     }
 }
 impl Bluefin {
+    pub(super) fn allows_channel_preview(&self, url: &str) -> bool {
+        self.preferences.live
+            && self.preferences.directory
+            && (matches!(self.shelf, Shelf::Live | Shelf::Guide) || self.search_live())
+            && logo_url(url).is_some()
+            && self
+                .live_channels()
+                .any(|tile| station_logo(tile) == Some(url) && self.preferences.permits(tile))
+    }
+
     pub(super) fn public_channels_tick(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.shelf, Shelf::Guide | Shelf::Live) && !self.search_live() {
             self.guide.directory = Directory::default();
@@ -279,6 +361,83 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_art_is_optional_and_restricted_to_static_objects() {
+        let mut value = json!({"id":"public-live-iptv-111111111111111111111111","country":"US","name":"News","credit":"Broadcaster","licenseUrl":directory::RIGHTS_URL});
+        for url in [
+            "https://i.imgur.com/JZt2qh5.png",
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b9/Fox_Weather_logo.svg/960px-Fox_Weather_logo.svg.png",
+            "https://provider-static.plex.tv/7/epg/channels/logos/gracenote/713ea11a46bcb609bc91c386c29076e6.png",
+            "https://images.pluto.tv/channels/66e06576abec540008cc17a9/colorLogoPNG.png",
+        ] {
+            value["artworkUrl"] = json!(url);
+            let tile = row(&value, "US").unwrap();
+            assert_eq!(station_logo(&tile), Some(url));
+            assert!(tile.plan.is_null());
+        }
+        for url in [
+            "http://i.imgur.com/JZt2qh5.png",
+            "https://i.imgur.com@evil.org/JZt2qh5.png",
+            "https://i.imgur.com.evil.org/JZt2qh5.png",
+            "https://i.imgur.com/JZt2qh5.png?token=abc",
+            "https://i.imgur.com/abc/a.png",
+            "https://i.imgur.com/JZt2qh5.svg",
+            "https://upload.wikimedia.org/wikipedia/commons/../logo.png",
+            "https://provider-static.plex.tv/epg/cms/production/%2f.png",
+            "https://127.0.0.1/logo.png",
+            "https://example.org/logo.jpg",
+        ] {
+            value["artworkUrl"] = json!(url);
+            assert!(row(&value, "US").unwrap().preview.is_none());
+        }
+    }
+
+    #[cfg(feature = "render-tests")]
+    #[test]
+    fn queued_logo_requires_the_current_channel_and_live_screen() {
+        let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+        let window = app
+            .open_window(size(px(390.), px(844.)), |w, cx| {
+                cx.new(|cx| Bluefin::new(w, cx))
+            })
+            .unwrap();
+        window
+            .update(&mut app, |ui, _, _| {
+                let url = "https://i.imgur.com/JZt2qh5.png";
+                let channel = row(
+                    &json!({
+                        "id":"public-live-iptv-111111111111111111111111","country":"US",
+                        "name":"News","credit":"Broadcaster","licenseUrl":directory::RIGHTS_URL,
+                        "artworkUrl":url
+                    }),
+                    "US",
+                )
+                .unwrap();
+                ui.preferences = Availability {
+                    live: true,
+                    directory: true,
+                    ..Default::default()
+                };
+                ui.shelf = Shelf::Guide;
+                assert!(!ui.allows_channel_preview(url));
+                ui.guide.directory.rows.push(channel.clone());
+                assert!(ui.allows_channel_preview(url));
+                assert!(!ui.allows_channel_preview("https://i.imgur.com/DExbVa9.png"));
+                for shelf in [Shelf::Home, Shelf::Movies, Shelf::Search, Shelf::Books] {
+                    ui.shelf = shelf;
+                    assert!(!ui.allows_channel_preview(url));
+                }
+                ui.shelf = Shelf::Live;
+                assert!(ui.allows_channel_preview(url));
+                ui.preferences.directory = false;
+                assert!(!ui.allows_channel_preview(url));
+                ui.preferences.directory = true;
+                ui.preferences.hidden.push(channel.id);
+                assert!(!ui.allows_channel_preview(url));
+            })
+            .unwrap();
+    }
+
     #[test]
     fn exact_identity_and_current_policy_are_required_at_playback() {
         let mut p = Availability {

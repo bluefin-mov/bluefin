@@ -114,7 +114,7 @@ impl Reader {
             return;
         }
         let font = if cfg!(target_family = "wasm") {
-            gpui::font("Ubuntu")
+            gpui::font("Inter")
         } else {
             w.text_style().font()
         };
