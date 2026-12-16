@@ -4,6 +4,7 @@ mod channels;
 mod editions;
 mod guide;
 use guide::Guide;
+mod data_flow;
 #[cfg(target_family = "wasm")]
 #[path = "browser.rs"]
 mod host;
@@ -12,6 +13,7 @@ mod host;
 mod host;
 mod instance;
 mod navigation;
+mod surface;
 use navigation::{Entry, Layout};
 #[cfg(not(target_family = "wasm"))]
 mod local_owner;
@@ -73,8 +75,13 @@ struct Reader {
     page: usize,
 }
 struct Bluefin {
+    data_pending: bool,
+    #[cfg(test)]
+    data_passes: usize,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    rails: surface::Rails,
+    rail_focus: Option<surface::Target>,
     items: Vec<Tile>,
     preferences: Availability,
     order: Vec<Shelf>,
@@ -126,6 +133,9 @@ impl Bluefin {
             Err(e) => (Availability::default(), e),
         };
         let mut root = Self {
+            data_pending: true,
+            #[cfg(test)]
+            data_passes: 0,
             items: catalog::load(&preferences),
             order: catalog::ordered(&preferences.order),
             television: preferences.top_bar,
@@ -152,6 +162,8 @@ impl Bluefin {
             in_menu: false,
             menu_slot: None,
             scroll: ScrollHandle::new(),
+            rails: Default::default(),
+            rail_focus: None,
             settings: settings::Settings::startup(),
             library: Default::default(),
             on_device: Default::default(),
@@ -189,8 +201,11 @@ impl Bluefin {
     }
     fn reset_scroll(&mut self) {
         self.scroll = ScrollHandle::new();
+        self.rails.clear();
+        self.rail_focus = None;
     }
     fn browse(&mut self, shelf: Shelf) {
+        self.data_pending = true;
         self.previews.leave();
         self.guide.directory.cancel_tuning();
         if let Some(i) = editions::index(self.shelf) {
@@ -222,56 +237,6 @@ impl Bluefin {
         self.marked = None;
         self.searching = shelf == Shelf::Search;
         self.reset_scroll();
-    }
-    fn results(&self) -> Vec<&Tile> {
-        let local = self
-            .on_device
-            .rows
-            .iter()
-            .chain(&self.library.rows)
-            .chain(&self.plex.rows)
-            .chain(
-                self.guide
-                    .directory
-                    .rows
-                    .iter()
-                    .filter(|_| self.shelf == Shelf::Live),
-            )
-            .filter(|t| {
-                (self.category.is_empty() || self.category == t.category)
-                    && (self.source.is_empty() || self.source == t.source)
-                    && self.parent.as_ref().is_none_or(|p| p.source == t.source)
-            });
-        let public = catalog::results(
-            &self.items,
-            self.shelf,
-            &self.query,
-            &self.category,
-            &self.source,
-            self.parent
-                .as_ref()
-                .map(|t| (t.source.as_str(), t.id.as_str())),
-            self.sort,
-        )
-        .into_iter();
-        let mut rows: Vec<_> = local
-            .chain(public)
-            .filter(|t| self.creator.is_empty() || t.subtitle == self.creator)
-            .filter(|t| {
-                self.parent.is_some()
-                    || editions::index(self.shelf).is_none_or(|i| {
-                        self.editions[i].topic.is_empty() || t.source == "internet-archive"
-                    })
-            })
-            .collect();
-        match self.sort {
-            Sort::Featured => (),
-            Sort::Title => rows.sort_by_cached_key(|t| t.title.to_lowercase()),
-            Sort::Creator => {
-                rows.sort_by_cached_key(|t| (t.subtitle.to_lowercase(), t.title.to_lowercase()))
-            }
-        }
-        rows
     }
     fn up_folder(&mut self) {
         self.parent = self.library.ancestors.pop();
@@ -578,7 +543,7 @@ impl Bluefin {
                         }
                         _ => {
                             self.reload();
-                            cx.notify();
+                            self.changed(cx);
                             return;
                         }
                     }
@@ -592,11 +557,14 @@ impl Bluefin {
         } else if self.shelf == Shelf::Guide {
             self.guide_key(key, bounds.width < px(580.), cx);
         } else {
-            if (key == "down" || (key == "up" && self.selected > 0))
-                && self.parent.is_none()
-                && self.shelf != Shelf::Search
-            {
-                self.all_titles = true;
+            if self.rail_key(key, nav.compact, bounds.width < px(580.), cx) {
+                cx.stop_propagation();
+                if matches!(key, "enter" | "space") {
+                    self.changed(cx);
+                } else {
+                    cx.notify();
+                }
+                return;
             }
             let count = self.results().len();
             match key {
@@ -633,7 +601,7 @@ impl Bluefin {
             self.scroll.scroll_to_item(self.selected + 1);
         }
         cx.stop_propagation();
-        cx.notify();
+        self.changed(cx);
     }
     fn button(
         &self,
@@ -665,6 +633,11 @@ impl Bluefin {
             )
             .cursor_pointer()
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_h(px(44.))
+            .min_w(px(44.))
             .rounded_full()
             .px_4()
             .py_2()
@@ -795,7 +768,7 @@ impl Bluefin {
                     .on_click(cx.listener(move |this, _, w, cx| {
                         w.focus(&this.focus, cx);
                         this.go_to(entry);
-                        cx.notify();
+                        this.changed(cx);
                     })),
             );
         }
@@ -872,7 +845,7 @@ impl Bluefin {
             .on_click(cx.listener(|this, _, w, cx| {
                 this.searching = true;
                 w.focus(&this.focus, cx);
-                cx.notify();
+                this.changed(cx);
             }))
     }
     fn more(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -888,14 +861,14 @@ impl Bluefin {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(42.))
+                    .size(px(44.))
                     .rounded_full()
                     .bg(rgba((color << 8) | 20))
                     .hover(|d| d.bg(rgba((color << 8) | 44)))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.reorder(i, delta);
-                        cx.notify();
+                        this.changed(cx);
                     }))
             };
             page = page.child(
@@ -928,7 +901,7 @@ impl Bluefin {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.go_to(Entry::Page(shelf));
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     )
                     .when(i > 0, |d| d.child(step(-1, "↑")))
@@ -941,13 +914,13 @@ impl Bluefin {
         let p = &self.preferences;
         let mut page = div().flex().flex_col().gap_3()
             .child(div().text_sm().child("Source choices are stored on this device and apply to every title you open."))
-            .child(self.button("libraries-enabled", if p.enabled { "Public libraries · On" } else { "Public libraries · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.enabled = !p.enabled; this.save_sources(p); cx.notify(); })))
-            .child(self.button("live-enabled", if p.live { "Free live TV & radio · On" } else { "Free live TV & radio · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.live = !p.live; this.save_sources(p); cx.notify(); })))
+            .child(self.button("libraries-enabled", if p.enabled { "Public libraries · On" } else { "Public libraries · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.enabled = !p.enabled; this.save_sources(p); this.changed(cx); })))
+            .child(self.button("live-enabled", if p.live { "Free live TV & radio · On" } else { "Free live TV & radio · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.live = !p.live; this.save_sources(p); this.changed(cx); })))
             .child(div().pt_3().text_xl().font_weight(FontWeight::BOLD).child("Content country"))
             .child(div().text_sm().child("Public-domain book and audiobook sources require a United States content-country selection. Choose the country where you use Bluefin."))
             .child(div().flex().flex_wrap().gap_2()
-                .child(self.button("country-none", if p.country == "unselected" { "✓ Not selected" } else { "Not selected" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "unselected".into(); this.save_sources(p); cx.notify(); })))
-                .child(self.button("country-us", if p.country == "US" { "✓ United States" } else { "United States" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "US".into(); this.save_sources(p); cx.notify(); })))
+                .child(self.button("country-none", if p.country == "unselected" { "✓ Not selected" } else { "Not selected" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "unselected".into(); this.save_sources(p); this.changed(cx); })))
+                .child(self.button("country-us", if p.country == "US" { "✓ United States" } else { "United States" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "US".into(); this.save_sources(p); this.changed(cx); })))
                 .when(p.country != "unselected" && p.country != "US", |d| d.child(div().px_4().py_2().child(format!("Current: {}", p.country)))))
             .child(div().pt_3().text_xl().font_weight(FontWeight::BOLD).child("Libraries"));
         for (i, source) in bluefin_catalog::free_libraries::sources(Some(&p.country))
@@ -992,7 +965,7 @@ impl Bluefin {
                                         let mut p = this.preferences.clone();
                                         p.sources.insert(id.clone(), !on);
                                         this.save_sources(p);
-                                        cx.notify();
+                                        this.changed(cx);
                                     })),
                             ),
                     )
@@ -1011,7 +984,7 @@ impl Bluefin {
             self.button("reload", "Refresh source choices", ink)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.reload();
-                    cx.notify();
+                    this.changed(cx);
                 })),
         )
     }
@@ -1023,7 +996,14 @@ impl Bluefin {
         _ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut page = div().flex().flex_col().gap_4().pb_4();
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap_4()
+            .pb_4();
         if self.shelf == Shelf::Music && self.creator.is_empty() {
             let mut artists: Vec<(String, usize)> = Vec::new();
             for tile in tiles {
@@ -1040,7 +1020,11 @@ impl Bluefin {
                 .flex()
                 .w_full()
                 .gap_3()
-                .overflow_x_scroll();
+                .flex_none()
+                .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.rails.handle("artists"));
             for (i, (artist, count)) in artists.into_iter().enumerate() {
                 let label = artist.clone();
                 let initials: String = artist
@@ -1093,7 +1077,7 @@ impl Bluefin {
                             this.all_titles = false;
                             this.selected = 0;
                             this.reset_scroll();
-                            cx.notify();
+                            this.changed(cx);
                         })),
                 );
             }
@@ -1106,39 +1090,30 @@ impl Bluefin {
                 )
                 .child(row);
         }
-        for (group, (title, mut rows)) in
-            catalog::shelves(tiles, self.shelf).into_iter().enumerate()
-        {
-            // Image arrivals never change focus order. Preserve the library's
-            // ranking even when an adjacent provider completes first.
-            if self.sort == Sort::Featured
-                && editions::index(self.shelf).is_some()
-                && let Some(featured) = tiles.first().filter(|t| t.action != Action::Open)
-            {
-                rows.sort_by_key(|t| {
-                    t.title.starts_with(&featured.title) && t.subtitle == featured.subtitle
-                });
-            }
+        for (title, rows) in self.grouped(tiles) {
+            let rail = self.rails.handle(&title);
             let mut row = div()
-                .id(("artwork-shelf", group))
+                .id(format!("artwork-shelf-{title}"))
                 .flex()
                 .w_full()
-                .gap_3()
-                .overflow_x_scroll();
-            for (i, tile) in rows.into_iter().enumerate() {
-                let t = tile.clone();
-                let detail = t.clone();
-                let action = t.clone();
-                let book = matches!(t.shelf, Shelf::Books | Shelf::Audiobooks);
-                let width = if book {
-                    if portrait { 144. } else { 164. }
-                } else if portrait {
-                    202.
-                } else if compact {
-                    214.
-                } else {
-                    252.
-                };
+                .gap(px(surface::GAP))
+                .flex_none()
+                .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&rail);
+            let book = surface::is_book(&rows);
+            let ideal = surface::card_width(book, compact, portrait);
+            let range = surface::visible_range(&rail, rows.len(), ideal);
+            let remaining = rows.len() - range.end;
+            if range.start > 0 {
+                row = row.child(surface::spacer(range.start, ideal));
+            }
+            for t in &rows[range] {
+                let t = *t;
+                let action = surface::Target::from(t);
+                let secondary = action.clone();
+                let width = ideal;
                 let height = if book { width } else { width * 0.59 };
                 let mut cover = div()
                     .relative()
@@ -1151,7 +1126,7 @@ impl Bluefin {
                     .overflow_hidden()
                     .bg(rgb(PERIWINKLE))
                     .text_color(rgb(NAVY));
-                if let Some(art) = self.artwork(&t) {
+                if let Some(art) = self.artwork(t) {
                     cover = cover.child(img(art).size_full().rounded_xl().object_fit(if book {
                         ObjectFit::Contain
                     } else {
@@ -1159,7 +1134,7 @@ impl Bluefin {
                     }));
                 } else {
                     cover = cover
-                        .when_some(self.previews.visible(&t, cx), |d, layer| d.child(layer))
+                        .when_some(self.previews.visible(t, cx), |d, layer| d.child(layer))
                         .child(texture::layer(&self.selection, 12.))
                         .child(
                             div()
@@ -1190,13 +1165,8 @@ impl Bluefin {
                     t.action,
                     Action::Play | Action::Browse | Action::Chapters | Action::Read
                 );
-                let secondary = if direct {
-                    detail.clone()
-                } else {
-                    action.clone()
-                };
                 let control = if direct {
-                    div().id("shelf-info").size(px(36.)).flex().items_center().justify_center().rounded_full()
+                    div().id("shelf-info").size(px(44.)).flex().items_center().justify_center().rounded_full()
                         .child(gpui::svg()
                             .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="black" stroke-width="1.8"/><path d="M12 11v6M12 7v.3" stroke="black" stroke-width="2.2" stroke-linecap="round"/></svg>"#)
                             .size(px(23.)).text_color(rgb(SILVER)))
@@ -1218,18 +1188,18 @@ impl Bluefin {
                         .bg(rgba((NAVY << 8) | 215))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if direct {
-                                this.detail = Some(secondary.clone());
-                                this.searching = false;
-                            } else {
-                                this.activate(secondary.clone(), cx);
-                            }
-                            cx.notify();
+                            this.select_target(&secondary, direct, cx);
+                            this.changed(cx);
                         })),
                 );
                 row = row.child(
                     div()
-                        .id(("artwork-card", i))
+                        .id(action.element_id())
+                        .relative()
+                        .when(
+                            !self.in_menu && self.rail_focus.as_ref().is_some_and(|f| f.matches(t)),
+                            |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)).rounded_xl(),
+                        )
                         .flex()
                         .flex_col()
                         .flex_none()
@@ -1261,15 +1231,13 @@ impl Bluefin {
                                 }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if direct {
-                                this.activate(action.clone(), cx);
-                            } else {
-                                this.detail = Some(detail.clone());
-                                this.searching = false;
-                            }
-                            cx.notify();
+                            this.select_target(&action, !direct, cx);
+                            this.changed(cx);
                         })),
                 );
+            }
+            if remaining > 0 {
+                row = row.child(surface::spacer(remaining, ideal));
             }
             page = page
                 .child(
@@ -1291,17 +1259,17 @@ impl Bluefin {
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let filtered = self.results();
         let mut more_editions = None;
         let wash = rgba((ink << 8) | 16);
         let mut list = div()
-            .id("shelf")
+            .id(("shelf", self.shelf as usize))
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.scroll)
             .gap_3()
             .px_2();
@@ -1316,69 +1284,75 @@ impl Bluefin {
                 .map_or(self.shelf.title(), |t| t.title.as_str())
         };
         let home = self.shelf == Shelf::Home && self.parent.is_none();
-        header = header.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(if compact { 28. } else { 36. }))
-                        .line_height(px(if compact { 38. } else { 46. }))
-                        .font_weight(FontWeight::BOLD)
-                        .child(title.to_owned()),
-                )
-                .when(home && !top, |d| {
-                    d.child(
-                        self.button("local-setup", "Connect", ink)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_instance();
-                                cx.notify();
-                            })),
+        if !top
+            || self.parent.is_some()
+            || !self.creator.is_empty()
+            || matches!(self.shelf, Shelf::Settings | Shelf::Sources | Shelf::More)
+        {
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(if compact { 28. } else { 36. }))
+                            .line_height(px(if compact { 38. } else { 46. }))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title.to_owned()),
                     )
-                })
-                .when(home && !portrait, |d| {
-                    d.child(
-                        self.button(
-                            "home-layout",
-                            if self.all_titles {
-                                "Discover"
-                            } else {
-                                "All titles"
-                            },
-                            ink,
+                    .when(home && !top, |d| {
+                        d.child(
+                            self.button("local-setup", "Connect", ink)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_instance();
+                                    this.changed(cx);
+                                })),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.all_titles = !this.all_titles;
-                            if !this.all_titles {
-                                this.sort = Sort::Featured;
-                                this.source.clear();
-                                this.category.clear();
-                            }
-                            this.selected = 0;
-                            this.reset_scroll();
-                            cx.notify();
-                        })),
-                    )
-                })
-                .when(
-                    !top && self.shelf != Shelf::Search
-                        && self.shelf != Shelf::More
-                        && self.shelf != Shelf::Settings
-                        && self.shelf != Shelf::Sources
-                        && self.shelf != Shelf::Guide,
-                    |d| {
-                        d.child(self.button("search", "Search", ink).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.browse(Shelf::Search);
-                                cx.notify();
-                            },
-                        )))
-                    },
-                ),
-        );
+                    })
+                    .when(home && !portrait, |d| {
+                        d.child(
+                            self.button(
+                                "home-layout",
+                                if self.all_titles {
+                                    "Discover"
+                                } else {
+                                    "All titles"
+                                },
+                                ink,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.all_titles = !this.all_titles;
+                                if !this.all_titles {
+                                    this.sort = Sort::Featured;
+                                    this.source.clear();
+                                    this.category.clear();
+                                }
+                                this.selected = 0;
+                                this.reset_scroll();
+                                this.changed(cx);
+                            })),
+                        )
+                    })
+                    .when(
+                        !top && self.shelf != Shelf::Search
+                            && self.shelf != Shelf::More
+                            && self.shelf != Shelf::Settings
+                            && self.shelf != Shelf::Sources
+                            && self.shelf != Shelf::Guide,
+                        |d| {
+                            d.child(self.button("search", "Search", ink).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.browse(Shelf::Search);
+                                    this.changed(cx);
+                                },
+                            )))
+                        },
+                    ),
+            );
+        }
         if self.shelf == Shelf::Settings {
             return list.child(header).child(self.settings_view(ink, cx));
         }
@@ -1404,6 +1378,7 @@ impl Bluefin {
                 .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
                 .child(self.sources(ink, cx));
         }
+        let filtered = self.results();
         if self.shelf == Shelf::Search && self.parent.is_none() {
             header = header.child(self.search_field(ink, cx));
         }
@@ -1412,7 +1387,7 @@ impl Bluefin {
                 self.button("more-live", "More public channels", ink)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.guide.directory.load(&this.preferences);
-                        cx.notify()
+                        this.changed(cx)
                     })),
             );
         }
@@ -1438,7 +1413,7 @@ impl Bluefin {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.library.refresh();
                                 this.on_device.refresh();
-                                cx.notify()
+                                this.changed(cx)
                             })),
                     ),
             );
@@ -1450,7 +1425,7 @@ impl Bluefin {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.library.next();
                             this.on_device.next();
-                            cx.notify()
+                            this.changed(cx)
                         })),
                 ),
             );
@@ -1468,7 +1443,7 @@ impl Bluefin {
                     .child(self.button("add-library", "Bluefin Connect", ink).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.open_instance();
-                            cx.notify()
+                            this.changed(cx)
                         }),
                     )),
             );
@@ -1479,7 +1454,7 @@ impl Bluefin {
                     this.creator.clear();
                     this.all_titles = false;
                     this.selected = 0;
-                    cx.notify();
+                    this.changed(cx);
                 }),
             ));
         }
@@ -1497,7 +1472,7 @@ impl Bluefin {
                                 this.all_titles = false;
                                 this.sort = Sort::Featured;
                                 this.selected = 0;
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     )
                     .child(
@@ -1508,7 +1483,7 @@ impl Bluefin {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.all_titles = true;
                                 this.selected = 0;
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     ),
             );
@@ -1519,7 +1494,7 @@ impl Bluefin {
                     self.button("back-books", "‹ Back", ink)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.up_folder();
-                            cx.notify();
+                            this.changed(cx);
                         })),
                 )
                 .child(
@@ -1566,7 +1541,7 @@ impl Bluefin {
                                 this.category = category.clone();
                                 this.selected = 0;
                                 this.reset_scroll();
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     );
                 }
@@ -1613,7 +1588,7 @@ impl Bluefin {
                                     sources.iter().position(|s| *s == this.source).unwrap_or(0);
                                 this.source = sources[(index + 1) % sources.len()].clone();
                                 this.selected = 0;
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     )
                     .child(
@@ -1623,7 +1598,7 @@ impl Bluefin {
                                 this.sort = this.sort.next();
                                 this.selected = 0;
                                 this.reset_scroll();
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     ),
             );
@@ -1635,7 +1610,7 @@ impl Bluefin {
             header = header.child(self.button("back-guide", "‹ Live TV guide", ink).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.browse(Shelf::Guide);
-                    cx.notify();
+                    this.changed(cx);
                 }),
             ));
         }
@@ -1649,7 +1624,11 @@ impl Bluefin {
                 .w_full()
                 .flex()
                 .gap_2()
-                .overflow_x_scroll();
+                .flex_none()
+                .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.rails.handle("subjects"));
             for (n, topic) in editions::TOPICS.into_iter().enumerate() {
                 let active = page.topic == topic;
                 topics = topics.child(
@@ -1680,7 +1659,7 @@ impl Bluefin {
                             this.selected = 0;
                             this.source.clear();
                             this.reset_scroll();
-                            cx.notify();
+                            this.changed(cx);
                         })),
                 );
             }
@@ -1705,7 +1684,7 @@ impl Bluefin {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.editions[i].fetch(&this.preferences, this.shelf);
-                            cx.notify();
+                            this.changed(cx);
                         })),
                     ),
                 );
@@ -1724,8 +1703,8 @@ impl Bluefin {
         if hero {
             if let Some(first) = filtered.first().filter(|t| t.action != Action::Open) {
                 let edition = editions::index(first.shelf).is_some();
-                if let Some(art) = self.artwork(first) {
-                    let tile = (*first).clone();
+                {
+                    let tile = surface::Target::from(*first);
                     let detail = tile.clone();
                     header = header.child(
                         div()
@@ -1779,8 +1758,8 @@ impl Bluefin {
                                                     .text_color(rgb(NAVY))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            this.activate(tile.clone(), cx);
-                                                            cx.notify();
+                                                            this.select_target(&tile, false, cx);
+                                                            this.changed(cx);
                                                         },
                                                     )),
                                             )
@@ -1788,15 +1767,17 @@ impl Bluefin {
                                                 self.button("hero-details", "Details", ink)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            this.detail = Some(detail.clone());
-                                                            cx.notify();
+                                                            this.select_target(&detail, true, cx);
+                                                            this.changed(cx);
                                                         },
                                                     )),
                                             ),
                                     ),
                             )
                             .child(
-                                img(art)
+                                div()
+                                    .relative()
+                                    .overflow_hidden()
                                     .rounded(px(22.))
                                     .when(portrait, |d| d.w_full())
                                     .when(!portrait, |d| d.w(gpui::relative(0.49)))
@@ -1810,13 +1791,31 @@ impl Bluefin {
                                         280.
                                     }))
                                     .flex_none()
-                                    .object_fit(
-                                        if matches!(first.shelf, Shelf::Books | Shelf::Audiobooks) {
-                                            ObjectFit::Contain
-                                        } else {
-                                            ObjectFit::Cover
-                                        },
-                                    ),
+                                    .map(|box_| match self.artwork(first) {
+                                        Some(art) => box_.child(
+                                            img(art).rounded(px(22.)).size_full().object_fit(
+                                                if edition {
+                                                    ObjectFit::Contain
+                                                } else {
+                                                    ObjectFit::Cover
+                                                },
+                                            ),
+                                        ),
+                                        None => box_
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(wash)
+                                            .when_some(
+                                                self.previews.visible(first, cx),
+                                                |d, layer| d.child(layer),
+                                            )
+                                            .child(
+                                                nav_icon(first.shelf)
+                                                    .size(px(52.))
+                                                    .text_color(rgb(ink)),
+                                            ),
+                                    }),
                             ),
                     );
                 }
@@ -1847,7 +1846,7 @@ impl Bluefin {
                     self.button("empty-sources", "Manage sources", ink)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.browse(Shelf::Sources);
-                            cx.notify();
+                            this.changed(cx);
                         })),
                 );
         }
@@ -1859,9 +1858,6 @@ impl Bluefin {
         }
         let mut previous = None;
         for (index, item) in filtered.iter().enumerate() {
-            if hero && index == 0 && self.artwork(item).is_some() {
-                continue;
-            }
             let selected = index == self.selected && !self.in_menu && !self.searching;
             let mut block = div()
                 .id(("block", index))
@@ -1882,7 +1878,7 @@ impl Bluefin {
                 );
             }
             previous = Some(item.shelf);
-            let tile = (*item).clone();
+            let tile = surface::Target::from(*item);
             let action_tile = tile.clone();
             let mut row = div()
                 .id(("title", index))
@@ -1911,7 +1907,8 @@ impl Bluefin {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(48.))
+                        .w(px(if portrait { 58. } else { 84. }))
+                        .h(px(54.))
                         .relative()
                         .when_some(self.previews.visible(item, cx), |d, layer| d.child(layer))
                         .flex_none()
@@ -1952,16 +1949,16 @@ impl Bluefin {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.selected = index;
-                            this.activate(action_tile.clone(), cx);
-                            cx.notify();
+                            this.select_target(&action_tile, false, cx);
+                            this.changed(cx);
                         })),
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
                     w.focus(&this.focus, cx);
                     this.searching = false;
                     this.selected = index;
-                    this.detail = Some(tile.clone());
-                    cx.notify();
+                    this.select_target(&tile, true, cx);
+                    this.changed(cx);
                 }));
             list = list.child(block.child(row));
         }
@@ -2003,6 +2000,7 @@ impl Bluefin {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .gap_4()
             .p_3()
             .child(
@@ -2010,7 +2008,7 @@ impl Bluefin {
                     self.button("close-detail", "‹ Back to library", ink)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.detail = None;
-                            cx.notify();
+                            this.changed(cx);
                         })),
                 ),
             )
@@ -2051,7 +2049,7 @@ impl Bluefin {
                                 .text_color(rgb(NAVY))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.activate(tile.clone(), cx);
-                                    cx.notify();
+                                    this.changed(cx);
                                 })),
                         )
                     })
@@ -2085,7 +2083,7 @@ impl Bluefin {
                     self.button("close-reader", "‹ Library", ink)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.reader = None;
-                            cx.notify();
+                            this.changed(cx);
                         })),
                 )
                 .child(
@@ -2113,6 +2111,7 @@ impl Bluefin {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .track_scroll(&self.scroll)
                         .px_4()
                         .py_3()
@@ -2133,7 +2132,7 @@ impl Bluefin {
                                     let r = this.reader.as_mut().unwrap();
                                     r.page = r.page.saturating_sub(1);
                                     this.reset_scroll();
-                                    cx.notify();
+                                    this.changed(cx);
                                 })),
                         )
                         .child(div().text_sm().child(format!(
@@ -2148,7 +2147,7 @@ impl Bluefin {
                                     let r = this.reader.as_mut().unwrap();
                                     r.page = (r.page + 1).min(r.pages.len() - 1);
                                     this.reset_scroll();
-                                    cx.notify();
+                                    this.changed(cx);
                                 })),
                         ),
                 )
@@ -2185,7 +2184,7 @@ impl Bluefin {
                         .child("Back")
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.stop(w);
-                            cx.notify();
+                            this.changed(cx);
                         })),
                 )
                 .child(tile.title.clone()),
@@ -2218,7 +2217,7 @@ impl Bluefin {
                         if let Some(p) = &this.player {
                             p.toggle();
                         }
-                        cx.notify();
+                        this.changed(cx);
                     })),
             );
         }
@@ -2238,7 +2237,7 @@ impl Bluefin {
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.stop(w);
                                 this.activate(previous.clone(), cx);
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     );
                 }
@@ -2254,7 +2253,7 @@ impl Bluefin {
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.stop(w);
                                 this.activate(next.clone(), cx);
-                                cx.notify();
+                                this.changed(cx);
                             })),
                     );
                 }
@@ -2266,74 +2265,8 @@ impl Bluefin {
 }
 impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.previews.update(cx);
-        self.settings_tick(cx);
+        self.synchronize(cx);
         self.pairing_tick(w, cx);
-        if self
-            .parent
-            .as_ref()
-            .is_none_or(|p| p.source == plex_source::SOURCE)
-            && self
-                .plex
-                .update(self.shelf, &self.query, self.parent.as_ref())
-        {
-            self.plex.notify_on_completion(cx);
-        }
-        for (source, library) in [
-            (instance::LIBRARY, &mut self.library),
-            (instance::DEVICE, &mut self.on_device),
-        ] {
-            if self.parent.as_ref().is_none_or(|t| t.source == source)
-                && library.update(self.shelf, &self.query, self.parent.as_ref())
-            {
-                library.notify_on_completion(cx);
-            }
-        }
-        if let Some(i) = editions::index(self.shelf)
-            && self.editions[i].poll(&self.preferences, self.shelf, &mut self.items)
-        {
-            self.editions[i].notify_on_completion(cx);
-        }
-        self.public_channels_tick(cx);
-        self.guide_tick(cx);
-        if self.shelf == Shelf::Guide && self.preferences.live && !self.guide.loaded {
-            self.request_guide();
-        }
-        if let Some(result) = self.guide.pending.as_ref().and_then(host::Pending::poll) {
-            self.guide.pending = None;
-            match result.and_then(|value| catalog::guide_response(&value)) {
-                Ok((programs, unavailable)) => {
-                    self.guide.programs = programs;
-                    if unavailable {
-                        self.guide.error =
-                            "Some broadcaster schedules are temporarily unavailable.".into();
-                    }
-                }
-                Err(e) => self.guide.error = e,
-            }
-        }
-        if let Some(job) = &mut self.guide.pending {
-            job.notify_on_completion(cx);
-        }
-        if let Some(reader) = &mut self.reader {
-            if let Some(result) = reader.pending.as_ref().and_then(host::Pending::poll) {
-                reader.pending = None;
-                let result = result.and_then(|response| {
-                    let input = host::preferences()?.book_request(&reader.tile)?;
-                    bluefin_catalog::free_books::complete_response(&input, &response)
-                        .map_err(str::to_owned)
-                });
-                match result {
-                    Ok(value) => {
-                        reader.pages = catalog::book_pages(value["text"].as_str().unwrap_or(""));
-                    }
-                    Err(e) => self.error = e,
-                }
-            }
-            if let Some(job) = &mut reader.pending {
-                job.notify_on_completion(cx);
-            }
-        }
         let dark = matches!(
             self.appearance.unwrap_or_else(|| w.appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -2352,11 +2285,18 @@ impl Render for Bluefin {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .size_full()
+            .overflow_hidden()
             .flex()
             .bg(rgb(canvas))
             .text_color(rgb(ink))
             .gap_3()
-            .p(px(if compact { 10. } else { 22. }))
+            .p(px(if compact {
+                10.
+            } else if nav.top {
+                32.
+            } else {
+                22.
+            }))
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Ubuntu"));
         if self.player.is_some() {
             return root.child(self.playback(w, cx));
@@ -2397,6 +2337,10 @@ fn announce_device() {
     }
 }
 
+#[cfg(target_os = "tvos")]
+mod television;
+
+#[cfg(not(target_os = "tvos"))]
 pub fn run() {
     #[cfg(not(target_family = "wasm"))]
     announce_device();
@@ -2778,3 +2722,6 @@ fn remote_navigation_and_unicode_input_are_usable() {
         })
         .unwrap();
 }
+
+#[cfg(all(test, feature = "render-tests"))]
+mod touch_tests;

@@ -1,0 +1,1028 @@
+--- original/gpui-0.3.0/Cargo.toml
++++ patched/gpui-0.3.0/Cargo.toml
+@@ -614,11 +614,11 @@
+ default-features = false
+ package = "zed-scap"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-core-foundation]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-core-foundation]
+ version = "=0.3.2"
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-core-video]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-core-video]
+ version = "=0.3.2"
+ features = [
+     "CVBuffer",
+@@ -627,23 +627,23 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.async-tungstenite]
++[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "tvos"))'.dependencies.async-tungstenite]
+ version = "0.33"
+ optional = true
+
+-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.dioxus-cli-config]
++[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "tvos"))'.dependencies.dioxus-cli-config]
+ version = "=0.7.10"
+ optional = true
+
+-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.dioxus-devtools-types]
++[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "tvos"))'.dependencies.dioxus-devtools-types]
+ version = "=0.7.10"
+ optional = true
+
+-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.smol]
++[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "tvos"))'.dependencies.smol]
+ version = "2.0"
+ optional = true
+
+-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.subsecond]
++[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "tvos"))'.dependencies.subsecond]
+ version = "=0.7.10"
+ optional = true
+
+--- original/gpui-0.3.0/src/elements/surface.rs
++++ patched/gpui-0.3.0/src/elements/surface.rs
+@@ -2,9 +2,9 @@
+     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, ObjectFit,
+     Pixels, Style, StyleRefinement, Styled, Window,
+ };
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ use objc2_core_foundation::CFRetained;
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
+ use refineable::Refineable;
+
+@@ -12,11 +12,11 @@
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum SurfaceSource {
+     /// A CoreVideo image buffer
+-    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    #[cfg(any(target_os = "macos", target_os = "tvos"))]
+     Surface(CFRetained<CVPixelBuffer>),
+ }
+
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
+     fn from(value: CFRetained<CVPixelBuffer>) -> Self {
+         SurfaceSource::Surface(value)
+@@ -31,7 +31,7 @@
+ }
+
+ /// Create a new surface element.
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
+     Surface {
+         source: source.into(),
+@@ -89,21 +89,21 @@
+         _global_id: Option<&GlobalElementId>,
+         _inspector_id: Option<&InspectorElementId>,
+         #[cfg_attr(
+-            not(any(target_os = "macos", target_os = "ios")),
++            not(any(target_os = "macos", target_os = "tvos")),
+             allow(unused_variables)
+         )]
+         bounds: Bounds<Pixels>,
+         _: &mut Self::RequestLayoutState,
+         _: &mut Self::PrepaintState,
+         #[cfg_attr(
+-            not(any(target_os = "macos", target_os = "ios")),
++            not(any(target_os = "macos", target_os = "tvos")),
+             allow(unused_variables)
+         )]
+         window: &mut Window,
+         _: &mut App,
+     ) {
+         match &self.source {
+-            #[cfg(any(target_os = "macos", target_os = "ios"))]
++            #[cfg(any(target_os = "macos", target_os = "tvos"))]
+             SurfaceSource::Surface(surface) => {
+                 let size = crate::size(
+                     CVPixelBufferGetWidth(surface).into(),
+--- original/gpui-0.3.0/src/gpui.rs
++++ patched/gpui-0.3.0/src/gpui.rs
+@@ -13,7 +13,7 @@
+         target_os = "macos",
+         target_os = "linux",
+         target_os = "windows",
+-        target_os = "ios"
++        target_os = "tvos"
+     )
+ ))]
+ pub extern crate subsecond;
+--- original/gpui-0.3.0/src/scene.rs
++++ patched/gpui-0.3.0/src/scene.rs
+@@ -1170,7 +1170,7 @@
+     pub order: DrawOrder,
+     pub bounds: Bounds<ScaledPixels>,
+     pub content_mask: ContentMask<ScaledPixels>,
+-    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    #[cfg(any(target_os = "macos", target_os = "tvos"))]
+     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+ }
+
+--- original/gpui-0.3.0/src/window.rs
++++ patched/gpui-0.3.0/src/window.rs
+@@ -41,9 +41,9 @@
+ };
+ use itertools::FoldWhile::{Continue, Done};
+ use itertools::Itertools;
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ use objc2_core_foundation::CFRetained;
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ use objc2_core_video::CVPixelBuffer;
+ use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+ use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
+@@ -6031,7 +6031,7 @@
+     /// Paint a surface into the scene for the next frame at the current z-index.
+     ///
+     /// This method should only be called as part of the paint phase of element drawing.
+-    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    #[cfg(any(target_os = "macos", target_os = "tvos"))]
+     pub fn paint_surface(
+         &mut self,
+         bounds: Bounds<Pixels>,
+--- original/gpui_platform_apple-0.3.0/Cargo.toml
++++ patched/gpui_platform_apple-0.3.0/Cargo.toml
+@@ -48,29 +48,29 @@
+ default-features = false
+ package = "gpui"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.anyhow]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.anyhow]
+ version = "1.0.86"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.async-task]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.async-task]
+ version = "4.8.0"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.block2]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.block2]
+ version = "0.6"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-foundation]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.core-foundation]
+ version = "0.10"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-foundation-sys]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.core-foundation-sys]
+ version = "0.8.6"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-graphics]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.core-graphics]
+ version = "0.24"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-text]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.core-text]
+ version = "21"
+ optional = true
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.dispatch2]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.dispatch2]
+ version = "0.3"
+ features = [
+     "std",
+@@ -78,24 +78,24 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.etagere]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.etagere]
+ version = "0.2"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.font-kit]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.font-kit]
+ version = "=0.3.0"
+ features = ["source"]
+ optional = true
+ default-features = false
+ package = "zed-font-kit"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.futures]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.futures]
+ version = "0.3.34"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.gpui_util]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.gpui_util]
+ version = "=0.3.0"
+ package = "gpui_util"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.image]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.image]
+ version = "0.25.1"
+ features = [
+     "bmp",
+@@ -116,21 +116,21 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.libc]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.libc]
+ version = "0.2"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.log]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.log]
+ version = "0.4"
+ features = ["std"]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.mach2]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.mach2]
+ version = "0.6"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2]
+ version = "0.6"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-core-foundation]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-core-foundation]
+ version = "=0.3.2"
+ features = [
+     "std",
+@@ -143,7 +143,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-core-graphics]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-core-graphics]
+ version = "=0.3.2"
+ features = [
+     "CGDirectDisplay",
+@@ -151,7 +151,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-core-text]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-core-text]
+ version = "0.3.2"
+ features = [
+     "std",
+@@ -162,7 +162,7 @@
+ optional = true
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-core-video]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-core-video]
+ version = "=0.3.2"
+ features = [
+     "CVBuffer",
+@@ -176,7 +176,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-foundation]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-foundation]
+ version = "=0.3.2"
+ features = [
+     "NSArray",
+@@ -209,7 +209,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-metal]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-metal]
+ version = "0.3.2"
+ features = [
+     "std",
+@@ -236,7 +236,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-quartz-core]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-quartz-core]
+ version = "=0.3.2"
+ features = [
+     "std",
+@@ -250,7 +250,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2-security]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.objc2-security]
+ version = "0.3.2"
+ features = [
+     "std",
+@@ -259,35 +259,35 @@
+ ]
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.parking_lot]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.parking_lot]
+ version = "0.12.1"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.pathfinder_geometry]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.pathfinder_geometry]
+ version = "0.5"
+ optional = true
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.smallvec]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.smallvec]
+ version = "1.6"
+ features = [
+     "union",
+     "const_new",
+ ]
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.thiserror]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.thiserror]
+ version = "2.0.12"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.build-dependencies.cbindgen]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.build-dependencies.cbindgen]
+ version = "0.28.0"
+ default-features = false
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.build-dependencies.serde_json]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.build-dependencies.serde_json]
+ version = "1.0.144"
+ features = [
+     "preserve_order",
+     "raw_value",
+ ]
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies.objc2-core-video]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dev-dependencies.objc2-core-video]
+ version = "=0.3.2"
+ features = [
+     "CVBuffer",
+--- original/gpui_platform_apple-0.3.0/build.rs
++++ patched/gpui_platform_apple-0.3.0/build.rs
+@@ -1,11 +1,11 @@
+ #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
+
+ fn main() {
+-    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    #[cfg(any(target_os = "macos", target_os = "tvos"))]
+     apple_build::run();
+ }
+
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ mod apple_build {
+     #[cfg(not(feature = "runtime_shaders"))]
+     use std::ffi::OsString;
+@@ -169,8 +169,8 @@
+             .expect("Cargo sets CARGO_CFG_TARGET_ENV for build scripts");
+         let (sdk, minimum_version_argument) = match (target_os.as_str(), target_env.as_str()) {
+             ("macos", _) => ("macosx", "-mmacosx-version-min=12.0"),
+-            ("ios", "sim") => ("iphonesimulator", "-mios-simulator-version-min=15.0"),
+-            ("ios", "") => ("iphoneos", "-mios-version-min=15.0"),
++            ("tvos", "sim") => ("appletvsimulator", "-mtvos-simulator-version-min=16.0"),
++            ("tvos", "") => ("appletvos", "-mtvos-version-min=16.0"),
+             _ => {
+                 println!(
+                     "cargo::error=unsupported Metal shader target: target_os={target_os}, target_env={target_env}"
+--- original/gpui_platform_apple-0.3.0/src/display_link.rs
++++ patched/gpui_platform_apple-0.3.0/src/display_link.rs
+@@ -117,7 +117,7 @@
+     }
+
+     /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
+-    #[cfg(target_os = "ios")]
++    #[cfg(target_os = "tvos")]
+     pub fn for_main_display(main_thread: MainThreadMarker, callback: impl Fn() + 'static) -> Self {
+         Self::new(
+             main_thread,
+--- original/gpui_platform_apple-0.3.0/src/gpui_platform_apple.rs
++++ patched/gpui_platform_apple-0.3.0/src/gpui_platform_apple.rs
+@@ -1,4 +1,4 @@
+-#![cfg(any(target_os = "macos", target_os = "ios"))]
++#![cfg(any(target_os = "macos", target_os = "tvos"))]
+ //! Shared Apple rendering, task dispatch, and system services for GPUI.
+ //!
+ //! This crate renders GPUI scenes directly with Metal on Apple platforms. It
+--- original/gpui_platform_apple-0.3.0/src/metal_atlas.rs
++++ patched/gpui_platform_apple-0.3.0/src/metal_atlas.rs
+@@ -930,7 +930,7 @@
+     fn create_atlas() -> Option<MetalAtlas> {
+         let device = MTLCreateSystemDefaultDevice()?;
+         let supports_shared_storage =
+-            cfg!(target_os = "ios") || device.supportsFamily(MTLGPUFamily::Apple1);
++            cfg!(target_os = "tvos") || device.supportsFamily(MTLGPUFamily::Apple1);
+         Some(MetalAtlas::new(device, supports_shared_storage))
+     }
+
+--- original/gpui_platform_apple-0.3.0/src/metal_renderer.rs
++++ patched/gpui_platform_apple-0.3.0/src/metal_renderer.rs
+@@ -242,7 +242,7 @@
+         }
+     }
+
+-    #[cfg(target_os = "ios")]
++    #[cfg(target_os = "tvos")]
+     fn create_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
+         Self::system_default_device()
+     }
+@@ -275,7 +275,7 @@
+         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
+         // iOS does not support managed resources. Its simulator may report a
+         // non-unified host GPU even though resources must still use shared storage.
+-        let is_unified_memory = cfg!(target_os = "ios") || device.hasUnifiedMemory();
++        let is_unified_memory = cfg!(target_os = "tvos") || device.hasUnifiedMemory();
+         // Only Apple GPUs can create shared-storage textures on macOS.
+         // https://developer.apple.com/documentation/metal/mtlgpufamily
+         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+@@ -367,7 +367,7 @@
+         let depth_test_state = build_depth_stencil_state(&device, false)?;
+
+         let command_queue = device.newCommandQueue().context("creating command queue")?;
+-        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
++        let supports_shared_storage = cfg!(target_os = "tvos") || is_apple_gpu;
+         #[expect(
+             clippy::arc_with_non_send_sync,
+             reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+@@ -621,7 +621,7 @@
+         texture_descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+         // Like the atlas, only Apple GPUs can create shared textures on macOS;
+         // Intel Macs cannot, even with unified memory. iOS has no managed storage.
+-        let uses_shared_storage = cfg!(target_os = "ios") || self.is_apple_gpu;
++        let uses_shared_storage = cfg!(target_os = "tvos") || self.is_apple_gpu;
+         texture_descriptor.setStorageMode(if uses_shared_storage {
+             MTLStorageMode::Shared
+         } else {
+@@ -1865,7 +1865,7 @@
+         }
+         descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+         descriptor.setUsage(MTLTextureUsage::RenderTarget);
+-        let uses_shared_storage = cfg!(target_os = "ios") || renderer.is_apple_gpu;
++        let uses_shared_storage = cfg!(target_os = "tvos") || renderer.is_apple_gpu;
+         descriptor.setStorageMode(if uses_shared_storage {
+             MTLStorageMode::Shared
+         } else {
+--- original/gpui_platform_ios-0.3.0/Cargo.toml
++++ patched/gpui_platform_ios-0.3.0/Cargo.toml
+@@ -49,38 +49,38 @@
+ path = "tests/text_input.rs"
+ harness = false
+
+-[target.'cfg(target_os = "ios")'.dependencies.anyhow]
++[target.'cfg(target_os = "tvos")'.dependencies.anyhow]
+ version = "1.0.86"
+
+-[target.'cfg(target_os = "ios")'.dependencies.block2]
++[target.'cfg(target_os = "tvos")'.dependencies.block2]
+ version = "0.6"
+
+-[target.'cfg(target_os = "ios")'.dependencies.futures]
++[target.'cfg(target_os = "tvos")'.dependencies.futures]
+ version = "0.3.34"
+
+-[target.'cfg(target_os = "ios")'.dependencies.gpui]
++[target.'cfg(target_os = "tvos")'.dependencies.gpui]
+ version = "=0.3.0"
+ default-features = false
+ package = "gpui"
+
+-[target.'cfg(target_os = "ios")'.dependencies.gpui_platform_apple]
++[target.'cfg(target_os = "tvos")'.dependencies.gpui_platform_apple]
+ version = "=0.3.0"
+ features = ["font-kit"]
+ package = "gpui_platform_apple"
+
+-[target.'cfg(target_os = "ios")'.dependencies.log]
++[target.'cfg(target_os = "tvos")'.dependencies.log]
+ version = "0.4"
+ features = ["std"]
+ default-features = false
+
+-[target.'cfg(target_os = "ios")'.dependencies.objc2]
++[target.'cfg(target_os = "tvos")'.dependencies.objc2]
+ version = "0.6"
+
+-[target.'cfg(target_os = "ios")'.dependencies.objc2-core-foundation]
++[target.'cfg(target_os = "tvos")'.dependencies.objc2-core-foundation]
+ version = "=0.3.2"
+ default-features = true
+
+-[target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
++[target.'cfg(target_os = "tvos")'.dependencies.objc2-foundation]
+ version = "=0.3.2"
+ features = [
+     "NSArray",
+@@ -112,7 +112,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(target_os = "ios")'.dependencies.objc2-quartz-core]
++[target.'cfg(target_os = "tvos")'.dependencies.objc2-quartz-core]
+ version = "=0.3.2"
+ features = [
+     "std",
+@@ -123,7 +123,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(target_os = "ios")'.dependencies.objc2-ui-kit]
++[target.'cfg(target_os = "tvos")'.dependencies.objc2-ui-kit]
+ version = "0.3.2"
+ features = [
+     "std",
+@@ -161,20 +161,20 @@
+ ]
+ default-features = false
+
+-[target.'cfg(target_os = "ios")'.dependencies.parking_lot]
++[target.'cfg(target_os = "tvos")'.dependencies.parking_lot]
+ version = "0.12.1"
+
+-[target.'cfg(target_os = "ios")'.dependencies.raw-window-handle]
++[target.'cfg(target_os = "tvos")'.dependencies.raw-window-handle]
+ version = "0.6"
+
+-[target.'cfg(target_os = "ios")'.dependencies.uuid]
++[target.'cfg(target_os = "tvos")'.dependencies.uuid]
+ version = "1.1"
+ features = [
+     "serde",
+     "v5",
+ ]
+
+-[target.'cfg(target_os = "ios")'.dev-dependencies.objc2-ui-kit]
++[target.'cfg(target_os = "tvos")'.dev-dependencies.objc2-ui-kit]
+ version = "0.3.2"
+ features = [
+     "std",
+@@ -213,7 +213,7 @@
+ ]
+ default-features = false
+
+-[target.'cfg(target_os = "ios")'.dev-dependencies.slotmap]
++[target.'cfg(target_os = "tvos")'.dev-dependencies.slotmap]
+ version = "1.0.6"
+
+ [lints.cargo]
+@@ -239,3 +239,10 @@
+ [lints.rust.unexpected_cfgs]
+ level = "allow"
+ priority = 0
++
++[patch.crates-io]
++gpui = { path="../gpui-tvos" }
++zed-font-kit = { path="../zed-font-kit-0.3.0" }
++gpui_platform_apple = { path="../gpui_platform_apple-0.3.0" }
++
++[workspace]
+--- original/gpui_platform_ios-0.3.0/src/gpui_platform_ios.rs
++++ patched/gpui_platform_ios-0.3.0/src/gpui_platform_ios.rs
+@@ -1,4 +1,4 @@
+-#![cfg(target_os = "ios")]
++#![cfg(target_os = "tvos")]
+ //! Native iOS platform support for GPUI.
+ //!
+ //! This crate connects GPUI to UIKit, CoreText, and Metal through the shared
+--- original/gpui_platform_ios-0.3.0/src/ios/application.rs
++++ patched/gpui_platform_ios-0.3.0/src/ios/application.rs
+@@ -60,14 +60,28 @@
+         !platform.application.running.replace(true),
+         "the iOS application is already running"
+     );
+-    platform
+-        .application
+-        .finish_launching
+-        .set(on_finish_launching);
+-    // UIKit can restore a scene delegate by class name without asking for a new configuration.
+-    SceneDelegate::class();
+-    let delegate_class = NSString::from_class(AppDelegate::class());
+-    UIApplication::main(None, Some(&delegate_class), main_thread);
++    let scene = UIApplication::sharedApplication(main_thread)
++        .connectedScenes().iter()
++        .find_map(|scene| scene.downcast_ref::<UIWindowScene>().map(|scene| scene.retain()));
++    *platform.application.scene.borrow_mut() = scene;
++    on_finish_launching();
++    platform.application.notify_app_lifecycle(AppLifecyclePhase::Active);
++}
++
++pub fn draw_embedded() {
++    if let Some(platform) = current_platform() {
++        platform.application.with_windows(IosWindowState::request_frame);
++    }
++}
++
++pub fn embedded_window() -> *mut std::ffi::c_void {
++    let mut ptr = std::ptr::null_mut();
++    if let Some(platform) = current_platform() {
++        platform.application.with_windows(|window| {
++            ptr = Retained::as_ptr(&window.window) as *mut std::ffi::c_void;
++        });
++    }
++    ptr
+ }
+
+ impl IosApplicationState {
+--- original/gpui_platform_ios-0.3.0/src/ios/platform.rs
++++ patched/gpui_platform_ios-0.3.0/src/ios/platform.rs
+@@ -140,26 +140,7 @@
+         Some(view_controller)
+     }
+
+-    fn dismiss_presented_browser(&self) {
+-        let mut view_controller = match self.root_view_controller() {
+-            Some(view_controller) => view_controller,
+-            None => return,
+-        };
+-
+-        loop {
+-            let Some(presented) = view_controller.presentedViewController() else {
+-                return;
+-            };
+-
+-            if presented.downcast_ref::<SFSafariViewController>().is_some() {
+-                presented.dismissViewControllerAnimated_completion(true, None);
+-                return;
+-            }
+-
+-            view_controller = presented;
+-        }
+-    }
+-
++    fn dismiss_presented_browser(&self) {}
+     fn open_url_with_system(url: &NSURL) {
+         unsafe {
+             let app = UIApplication::sharedApplication(
+@@ -283,17 +264,6 @@
+                 return;
+             };
+
+-            if url.starts_with("https://") || url.starts_with("http://") {
+-                if let Some(view_controller) = self.presented_view_controller() {
+-                    let browser = SFSafariViewController::init_with_url(
+-                        SFSafariViewController::alloc(view_controller.mtm()),
+-                        &native_url,
+-                    );
+-                    view_controller.presentViewController_animated_completion(&browser, true, None);
+-                    return;
+-                }
+-            }
+-
+             Self::open_url_with_system(&native_url);
+         }
+     }
+@@ -423,20 +393,9 @@
+         true // iOS always auto-hides scrollbars
+     }
+
+-    fn write_to_clipboard(&self, item: ClipboardItem) {
+-        let pasteboard = UIPasteboard::generalPasteboard();
+-        if let Some(text) = item.text() {
+-            unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
+-        }
+-    }
++    fn write_to_clipboard(&self, _: ClipboardItem) {}
++    fn read_from_clipboard(&self) -> Option<ClipboardItem> { None }
+
+-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+-        let pasteboard = UIPasteboard::generalPasteboard();
+-        Some(ClipboardItem::new_string(
+-            unsafe { pasteboard.string() }?.to_string(),
+-        ))
+-    }
+-
+     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+         let url = url.to_string();
+         let username = username.to_string();
+@@ -496,25 +455,3 @@
+     }
+ }
+
+-// objc2-safari-services 0.3.2 only includes the macOS SafariServices API.
+-// Keep the missing iOS initializer typed here until the generated crate includes it.
+-#[link(name = "SafariServices", kind = "framework")]
+-unsafe extern "C" {}
+-
+-objc2::extern_class!(
+-    #[unsafe(super(
+-        UIViewController,
+-        objc2_ui_kit::UIResponder,
+-        objc2_foundation::NSObject
+-    ))]
+-    #[thread_kind = MainThreadOnly]
+-    struct SFSafariViewController;
+-);
+-
+-impl SFSafariViewController {
+-    objc2::extern_methods!(
+-        #[unsafe(method(initWithURL:))]
+-        #[unsafe(method_family = init)]
+-        unsafe fn init_with_url(this: objc2::rc::Allocated<Self>, url: &NSURL) -> Retained<Self>;
+-    );
+-}
+--- original/gpui_platform_ios-0.3.0/src/ios/window.rs
++++ patched/gpui_platform_ios-0.3.0/src/ios/window.rs
+@@ -132,7 +132,7 @@
+     // Keep its single-application behavior without making runtime events global.
+     if let Some(platform) = super::application::current_platform() {
+         platform.application.with_windows(|window| {
+-            window.view_controller.setNeedsStatusBarAppearanceUpdate();
++            let _ = window;
+         });
+     }
+ }
+@@ -242,7 +242,7 @@
+     keyboard_observers:
+         RefCell<Vec<Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>>>,
+     /// The UIWindow object
+-    window: Retained<UIWindow>,
++    pub(super) window: Retained<UIWindow>,
+     /// The UIViewController
+     view_controller: Retained<ViewController>,
+     /// The Metal-backed UIView
+@@ -344,61 +344,6 @@
+
+         // Enable user interaction on the Metal view for touch handling
+         view.setUserInteractionEnabled(true);
+-        view.setMultipleTouchEnabled(true);
+-
+-        // UIKit has no public API for the display's corner radius, but since
+-        // iOS 26 a view filling the window with a container-concentric corner
+-        // configuration resolves its radii to the display's. This only sets the
+-        // layer's corner radius; without `masksToBounds` the Metal drawable is
+-        // not clipped.
+-        if reports_corner_radii(&view) {
+-            view.setCornerConfiguration(&UICornerConfiguration::configurationWithRadius(
+-                &UICornerRadius::containerConcentricRadius(),
+-            ));
+-        }
+-
+-        // Trackpad and mouse-wheel scrolling reaches UIKit apps only through a
+-        // pan recognizer that accepts scroll types. With no allowed touch types
+-        // it never claims finger touches, so those keep reaching `touchesBegan`
+-        // and GPUI's own recognizer.
+-        let scroll_target: &AnyObject = &view;
+-        // SAFETY: `MetalView` implements `handleScroll:` and owns the recognizer.
+-        let scroll_recognizer = unsafe {
+-            UIPanGestureRecognizer::initWithTarget_action(
+-                UIPanGestureRecognizer::alloc(main_thread),
+-                Some(scroll_target),
+-                Some(sel!(handleScroll:)),
+-            )
+-        };
+-        scroll_recognizer.setAllowedScrollTypesMask(UIScrollTypeMask::All);
+-        scroll_recognizer.setAllowedTouchTypes(&NSArray::new());
+-        scroll_recognizer.setCancelsTouchesInView(false);
+-        view.addGestureRecognizer(&scroll_recognizer);
+-
+-        // The leading-edge swipe is iOS's back gesture. The delegate lets it
+-        // begin only when an element claims it; it then cancels the touches it
+-        // took over, so GPUI's own recognizer abandons any pan it had started.
+-        let back_target: &AnyObject = &view;
+-        // SAFETY: `MetalView` implements `handleBackGesture:` and owns the recognizer.
+-        let back_recognizer = unsafe {
+-            UIScreenEdgePanGestureRecognizer::initWithTarget_action(
+-                UIScreenEdgePanGestureRecognizer::alloc(main_thread),
+-                Some(back_target),
+-                Some(sel!(handleBackGesture:)),
+-            )
+-        };
+-        back_recognizer.setEdges(
+-            if view.effectiveUserInterfaceLayoutDirection()
+-                == UIUserInterfaceLayoutDirection::RightToLeft
+-            {
+-                UIRectEdge::Right
+-            } else {
+-                UIRectEdge::Left
+-            },
+-        );
+-        back_recognizer.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+-        view.addGestureRecognizer(&back_recognizer);
+-
+         let view_controller = ViewController::new(main_thread);
+         view_controller.setView(Some(&view));
+         window.setRootViewController(Some(&view_controller));
+@@ -464,7 +409,7 @@
+         *self.view.ivars().0.borrow_mut() = window.clone();
+         self.text_input_view.set_window(window);
+
+-        self.state.register_keyboard_observers();
++
+     }
+ }
+
+@@ -475,55 +420,6 @@
+         self.handle_layout_change();
+     }
+
+-    fn register_keyboard_observers(self: &Rc<Self>) {
+-        unsafe {
+-            let notification_center = NSNotificationCenter::defaultCenter();
+-
+-            let window = Rc::downgrade(self);
+-            let frame_change_block =
+-                block2::RcBlock::new(move |notification: NonNull<NSNotification>| {
+-                    let Some(user_info) = notification.as_ref().userInfo() else {
+-                        return;
+-                    };
+-                    let Some(frame_value) = user_info.objectForKey(UIKeyboardFrameEndUserInfoKey)
+-                    else {
+-                        return;
+-                    };
+-                    let Some(frame_value) = frame_value.downcast_ref::<NSValue>() else {
+-                        return;
+-                    };
+-                    let frame = frame_value.CGRectValue();
+-                    if let Some(window) = window.upgrade() {
+-                        window.set_keyboard_height(frame.size.height as f32);
+-                    }
+-                });
+-
+-            let window = Rc::downgrade(self);
+-            let hide_block = block2::RcBlock::new(move |_notification: NonNull<NSNotification>| {
+-                if let Some(window) = window.upgrade() {
+-                    window.set_keyboard_height(0.);
+-                }
+-            });
+-
+-            let frame_observer = notification_center.addObserverForName_object_queue_usingBlock(
+-                Some(UIKeyboardWillChangeFrameNotification),
+-                None,
+-                None,
+-                &frame_change_block,
+-            );
+-            let hide_observer = notification_center.addObserverForName_object_queue_usingBlock(
+-                Some(UIKeyboardWillHideNotification),
+-                None,
+-                None,
+-                &hide_block,
+-            );
+-            self.keyboard_observers
+-                .borrow_mut()
+-                .extend([frame_observer, hide_observer]);
+-        }
+-    }
+-
+-    /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
+     pub fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
+         // GPUI timestamps delivery itself. Replaying UIKit's historical coalesced
+         // samples here would make them appear simultaneous and distort fling velocity.
+--- original/gpui_platform_ios-0.3.0/src/ios.rs
++++ patched/gpui_platform_ios-0.3.0/src/ios.rs
+@@ -56,3 +56,5 @@
+ pub fn current_platform(_headless: bool) -> std::rc::Rc<dyn gpui::Platform> {
+     std::rc::Rc::new(IosPlatform::new())
+ }
++
++pub use application::{embedded_window, draw_embedded};
+--- original/zed-font-kit-0.3.0/Cargo.toml
++++ patched/zed-font-kit-0.3.0/Cargo.toml
+@@ -110,22 +110,22 @@
+ [dev-dependencies.prettytable-rs]
+ version = "0.10"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-foundation]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.core-foundation]
+ version = "0.10"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-graphics]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.core-graphics]
+ version = "0.24"
+
+-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-text]
++[target.'cfg(any(target_os = "macos", target_os = "tvos"))'.dependencies.core-text]
+ version = "21.0.0"
+
+ [target.'cfg(not(any(target_arch = "wasm32", target_family = "windows", target_os = "android", target_env = "ohos")))'.dependencies.dirs]
+ version = "6.0"
+
+-[target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios")))'.dependencies.freetype-sys]
++[target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "tvos")))'.dependencies.freetype-sys]
+ version = "0.20"
+
+-[target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32", target_env = "ohos")))'.dependencies.yeslogic-fontconfig-sys]
++[target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "tvos", target_arch = "wasm32", target_env = "ohos")))'.dependencies.yeslogic-fontconfig-sys]
+ version = "6.0"
+
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies.walkdir]
+--- original/zed-font-kit-0.3.0/src/loaders/mod.rs
++++ patched/zed-font-kit-0.3.0/src/loaders/mod.rs
+@@ -11,7 +11,7 @@
+ //! The different system services that can load and rasterize fonts.
+
+ #[cfg(all(
+-    any(target_os = "macos", target_os = "ios"),
++    any(target_os = "macos", target_os = "tvos"),
+     not(feature = "loader-freetype-default")
+ ))]
+ pub use crate::loaders::core_text as default;
+@@ -20,19 +20,19 @@
+ pub use crate::loaders::directwrite as default;
+
+ #[cfg(any(
+-    not(any(target_os = "macos", target_os = "ios", target_family = "windows")),
++    not(any(target_os = "macos", target_os = "tvos", target_family = "windows")),
+     feature = "loader-freetype-default"
+ ))]
+ pub use crate::loaders::freetype as default;
+
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ pub mod core_text;
+
+ #[cfg(target_family = "windows")]
+ pub mod directwrite;
+
+ #[cfg(any(
+-    not(any(target_os = "macos", target_os = "ios", target_family = "windows")),
++    not(any(target_os = "macos", target_os = "tvos", target_family = "windows")),
+     feature = "loader-freetype"
+ ))]
+ pub mod freetype;
+--- original/zed-font-kit-0.3.0/src/source.rs
++++ patched/zed-font-kit-0.3.0/src/source.rs
+@@ -21,7 +21,7 @@
+ use std::any::Any;
+
+ #[cfg(all(
+-    any(target_os = "macos", target_os = "ios"),
++    any(target_os = "macos", target_os = "tvos"),
+     not(feature = "loader-freetype-default")
+ ))]
+ pub use crate::sources::core_text::CoreTextSource as SystemSource;
+@@ -32,7 +32,7 @@
+         not(any(
+             target_os = "android",
+             target_os = "macos",
+-            target_os = "ios",
++            target_os = "tvos",
+             target_family = "windows",
+             target_arch = "wasm32",
+         )),
+@@ -48,42 +48,42 @@
+ pub use crate::sources::fs::FsSource as SystemSource;
+
+ // FIXME(pcwalton): These could expand to multiple fonts, and they could be language-specific.
+-#[cfg(any(target_family = "windows", target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_family = "windows", target_os = "macos", target_os = "tvos"))]
+ const DEFAULT_FONT_FAMILY_SERIF: &'static str = "Times New Roman";
+-#[cfg(any(target_family = "windows", target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_family = "windows", target_os = "macos", target_os = "tvos"))]
+ const DEFAULT_FONT_FAMILY_SANS_SERIF: &'static str = "Arial";
+ #[cfg(target_env = "ohos")]
+ const DEFAULT_FONT_FAMILY_SANS_SERIF: &str = "HarmonyOS Sans";
+-#[cfg(any(target_family = "windows", target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_family = "windows", target_os = "macos", target_os = "tvos"))]
+ const DEFAULT_FONT_FAMILY_MONOSPACE: &'static str = "Courier New";
+ #[cfg(target_env = "ohos")]
+ const DEFAULT_FONT_FAMILY_MONOSPACE: &str = "HarmonyOS Sans";
+-#[cfg(any(target_family = "windows", target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_family = "windows", target_os = "macos", target_os = "tvos"))]
+ const DEFAULT_FONT_FAMILY_CURSIVE: &'static str = "Comic Sans MS";
+ #[cfg(target_family = "windows")]
+ const DEFAULT_FONT_FAMILY_FANTASY: &'static str = "Impact";
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ const DEFAULT_FONT_FAMILY_FANTASY: &'static str = "Papyrus";
+
+-#[cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios")))]
++#[cfg(not(any(target_family = "windows", target_os = "macos", target_os = "tvos")))]
+ const DEFAULT_FONT_FAMILY_SERIF: &str = "serif";
+ #[cfg(not(any(
+     target_family = "windows",
+     target_os = "macos",
+-    target_os = "ios",
++    target_os = "tvos",
+     target_env = "ohos"
+ )))]
+ const DEFAULT_FONT_FAMILY_SANS_SERIF: &str = "sans-serif";
+ #[cfg(not(any(
+     target_family = "windows",
+     target_os = "macos",
+-    target_os = "ios",
++    target_os = "tvos",
+     target_env = "ohos"
+ )))]
+ const DEFAULT_FONT_FAMILY_MONOSPACE: &str = "monospace";
+-#[cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios")))]
++#[cfg(not(any(target_family = "windows", target_os = "macos", target_os = "tvos")))]
+ const DEFAULT_FONT_FAMILY_CURSIVE: &str = "cursive";
+-#[cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios")))]
++#[cfg(not(any(target_family = "windows", target_os = "macos", target_os = "tvos")))]
+ const DEFAULT_FONT_FAMILY_FANTASY: &str = "fantasy";
+
+ /// A database of installed fonts that can be queried.
+--- original/zed-font-kit-0.3.0/src/sources/mod.rs
++++ patched/zed-font-kit-0.3.0/src/sources/mod.rs
+@@ -14,7 +14,7 @@
+ //! installed on the system. The remaining databases (`fs`, `mem`, and `multi`) allow `font-kit` to
+ //! query fonts not installed on the system.
+
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "tvos"))]
+ pub mod core_text;
+
+ #[cfg(target_family = "windows")]
+@@ -23,7 +23,7 @@
+ #[cfg(any(
+     not(any(
+         target_os = "macos",
+-        target_os = "ios",
++        target_os = "tvos",
+         target_family = "windows",
+         target_arch = "wasm32",
+         target_env = "ohos",

@@ -1,0 +1,50 @@
+# Bluefin GPUI on Apple TV
+
+This development target shares the Rust view with the other GPUI builds.
+UIKit supplies a window, Metal surface and remote input. The standard TV
+app opens first so existing library and account features remain available.
+Choose **Settings → Experimental → Open Bluefin GPUI** or pass `--gpui` at
+launch. Back from the navigation bar returns to the Apple interface.
+
+The port uses the Apache-2.0 GPUI 0.3 UIKit backend from Zed. The build
+script checks the SHA-256 of each downloaded crate, then applies the patches
+in an isolated directory. The changes adapt the Apple target guards, embed
+the event loop in the existing scene, remove unsupported mobile-only APIs,
+and scale logical layout units for a TV while keeping native drawable size.
+Remote gestures are translated once. The Metal view ignores indirect touches.
+
+## Build on an Apple silicon Mac
+
+Start with the Apple app prerequisites, including XcodeGen, the matching
+Bluefin Apple core, and the legal resources build tool. Use Python 3.12 or
+later. The Rust targets require building the standard library from source.
+The script scopes the unstable build-std switch to its Cargo invocation.
+
+```sh
+rustup component add rust-src --toolchain 1.100.1
+cd apps/bluefin-gpui
+target=aarch64-apple-tvos-sim
+export BLUEFIN_TV_GPUI_LIB="$(python3 tvos/build.py --target "$target" --output "$HOME/Library/Caches/BluefinTV" | tail -1)"
+test -f "$BLUEFIN_TV_GPUI_LIB"
+cd ../bluefin-apple
+xcodegen generate --spec project-gpui-tv.yml
+xcodebuild -project BluefinGPUITV.xcodeproj -scheme BluefinTV \
+  -destination 'platform=tvOS Simulator,name=Apple TV' \
+  BLUEFIN_TV_GPUI_LIB="$BLUEFIN_TV_GPUI_LIB" \
+  BLUEFIN_RUST_LIB_DIR="$BLUEFIN_RUST_LIB_DIR" \
+  BLUEFIN_LEGAL_RESOURCES_TOOL="$BLUEFIN_LEGAL_RESOURCES_TOOL" \
+  BLUEFIN_LEGAL_FILELIST_DIR="$BLUEFIN_LEGAL_FILELIST_DIR" \
+  test -only-testing:BluefinTVUITests/GPUIRemoteTests
+```
+
+Choose an installed simulator name. For hardware use `aarch64-apple-tvos`,
+the device core, a physical destination and a signing team. The XCTest runner
+has its own signing identity requirement. A debug build also accepts
+`--gpui --gpui-navigation-check` for a deterministic sequence through the key
+dispatcher. That sequence avoids playback and changes no saved preferences.
+
+The port is experimental. AVKit accepts HTTPS streams validated by the public
+catalog. Connected library playback, persistent Apple credentials, native
+Connect and other Apple integrations remain in the Apple interface. This
+target does not bundle a local Ferrofin service. The TV uses a different
+GPUI platform version from desktop and web, with an independent lockfile.

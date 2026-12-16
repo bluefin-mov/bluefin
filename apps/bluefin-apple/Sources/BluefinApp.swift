@@ -13,9 +13,6 @@ import UIKit
 
 @main struct BluefinApp: App {
     @StateObject private var store = LibraryStore()
-    #if os(iOS) && BLUEFIN_GPUI_FIRST
-    @State private var presentSharedUI = GPUIWebSession.isBundled
-    #endif
     @AppStorage("bluefin.appearance") private var appearance = 0
     init() {
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
@@ -65,9 +62,6 @@ import UIKit
     private var normalEntry: some View {
         RootView().environmentObject(store)
             .safeAreaInset(edge: .top) { BluefinConnectProgressBanner() }
-            #if os(iOS) && BLUEFIN_GPUI_FIRST
-            .fullScreenCover(isPresented: $presentSharedUI) { GPUIHost().environmentObject(store) }
-            #endif
             .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent).preferredColorScheme(appearance == 1 ? .light : appearance == 2 ? .dark : nil)
             #if targetEnvironment(macCatalyst)
             .frame(minWidth: 680, minHeight: 480)
@@ -76,6 +70,9 @@ import UIKit
 }
 
 struct RootView: View {
+    #if os(iOS) && BLUEFIN_GPUI_FIRST
+    @State private var presentSharedUI = GPUIWebSession.isBundled
+    #endif
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var nearby = MeshNearbyBrowser()
@@ -86,8 +83,23 @@ struct RootView: View {
         let accountContext = store.accountContext
         let chartMarket = scenePhase == .active ? AppleMusicCharts.market(for: musicChartCountry) : nil
         return Group {
+            #if os(iOS) && BLUEFIN_GPUI_FIRST
+            // Mount one catalog at a time. Account and Connect lifecycle
+            // handlers remain shared by both presentations.
+            if presentSharedUI {
+                GPUIHost(onDone: { presentSharedUI = false })
+            } else {
+                LibraryTabs()
+            }
+            #else
             LibraryTabs()
+            #endif
         }
+        #if os(tvOS) && BLUEFIN_GPUI_TV
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("--gpui") { GPUITelevision.shared.open() }
+        }
+        #endif
         .bluefinScreenSurface()
         #if os(iOS) && !targetEnvironment(macCatalyst)
         .background {
@@ -3892,6 +3904,11 @@ struct SettingsView: View {
             }
             #if os(iOS)
             if GPUIWebSession.isBundled { GPUISettingsSection() }
+            #elseif os(tvOS) && BLUEFIN_GPUI_TV
+            Section("Experimental") {
+                Button("Open Bluefin GPUI") { GPUITelevision.shared.open() }
+                Text("Browse public media. Press Back from the main menu to return to your connected library.")
+            }
             #endif
             Section("Bluefin") {
                 NavigationLink(destination: AuthorizedUseView()) { Label("Libraries and rights", systemImage: "checkmark.shield") }

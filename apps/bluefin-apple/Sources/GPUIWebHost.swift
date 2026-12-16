@@ -22,6 +22,7 @@ struct GPUISettingsSection: View {
 }
 
 struct GPUIHost: View {
+    var onDone: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var store: LibraryStore
@@ -34,8 +35,11 @@ struct GPUIHost: View {
             HStack {
                 Text("Bluefin GPUI").font(.headline)
                 Spacer()
-                Button("Done") { dismiss() }.accessibilityIdentifier("closeGPUI")
-            }.padding()
+                Button("Done") {
+                    if let onDone { onDone() } else { dismiss() }
+                }.frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier("closeGPUI")
+            }.padding(.horizontal)
             if failed {
                 Spacer()
                 Text("Bluefin GPUI couldn’t start. This view needs WebAssembly and accelerated graphics.")
@@ -188,6 +192,10 @@ private struct GPUIWebView: UIViewRepresentable {
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsLinkPreview = false
+        // The Metal-backed GPUI canvas owns panning. UIKit must not add a
+        // second viewport translation when the keyboard or safe area changes.
+        view.scrollView.contentInsetAdjustmentBehavior = .never
+        view.scrollView.bounces = false
         view.scrollView.isScrollEnabled = false
         view.accessibilityIdentifier = "bluefinGPUI"
         view.load(URLRequest(url: entry))

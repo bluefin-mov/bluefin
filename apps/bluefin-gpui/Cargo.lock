@@ -4571,8 +4571,6 @@ dependencies = [
 [[package]]
 name = "mhr-gpui"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e169844515392e9b0ad7c237f97db6790122a56c1222c0f07dd0c36be3a7b440"
 dependencies = [
  "accesskit",
  "anyhow",

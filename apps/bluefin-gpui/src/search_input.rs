@@ -91,7 +91,7 @@ impl EntityInputHandler for Bluefin {
             }
             self.reset_scroll();
         }
-        cx.notify();
+        self.changed(cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,

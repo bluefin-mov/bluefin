@@ -1,9 +1,7 @@
 use super::catalog::{Availability, Shelf, Tile};
-use bluefin_universal::{
-    public_playback::{Service, Source},
-    public_preferences::Preferences,
-    service::Command,
-};
+#[cfg(not(target_os = "tvos"))]
+use bluefin_universal::{public_playback::Service, service::Command};
+use bluefin_universal::{public_playback::Source, public_preferences::Preferences};
 pub fn preferences() -> Result<Availability, String> {
     let p = Preferences::load()?;
     Ok(Availability {
@@ -16,9 +14,9 @@ pub fn preferences() -> Result<Availability, String> {
         hidden: p.removed.into_iter().collect(),
         order: p.tab_order,
         favorites: p.public_channel_favorites,
-        top_bar: p
-            .gpui_top_bar
-            .unwrap_or_else(|| std::env::args().any(|a| a == "--television")),
+        top_bar: p.gpui_top_bar.unwrap_or_else(|| {
+            cfg!(target_os = "tvos") || std::env::args().any(|a| a == "--television")
+        }),
     })
 }
 pub fn save_sources(
@@ -50,7 +48,10 @@ pub fn read_book(item: &Tile) -> Result<Pending, String> {
     }))
 }
 
+#[cfg(not(target_os = "tvos"))]
 pub struct Player(Service);
+#[cfg(target_os = "tvos")]
+pub struct Player;
 impl Player {
     pub fn new(item: &Tile) -> Result<Self, String> {
         let source = if item.source == "iptv-org" {
@@ -60,11 +61,32 @@ impl Player {
         } else {
             Source::library(&item.plan)
         };
+        #[cfg(target_os = "tvos")]
+        {
+            let source = source.map_err(|e| e.to_string())?;
+            super::television::play(source.public_stream().ok_or("No public stream available")?)?;
+            Ok(Self)
+        }
+        #[cfg(not(target_os = "tvos"))]
         source
             .and_then(|src| Service::start(src, None))
             .map(Self)
             .map_err(|e| e.to_string())
     }
+}
+#[cfg(target_os = "tvos")]
+impl Player {
+    // AVKit owns input and rendering until it dismisses the presentation.
+    pub fn toggle(&self) {}
+    pub fn state(&self) -> (bool, bool, String) {
+        (true, false, String::new())
+    }
+    pub fn frame(&self) -> Option<image::RgbaImage> {
+        None
+    }
+}
+#[cfg(not(target_os = "tvos"))]
+impl Player {
     pub fn toggle(&self) {
         self.0.send(Command::Pause(!self.0.snapshot().paused))
     }
