@@ -6197,6 +6197,10 @@ impl Window {
         {
             self.touch_gestures.stop_momentum();
         }
+        // A specialized surface may own a contact from start through cancel
+        // (e.g. two-finger text zoom). Leave all other contacts to GPUI.
+        self.dispatch_mouse_event(&event, cx);
+        if self.default_prevented { return; }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)

@@ -1,3 +1,4 @@
+import './install.js'
 import { openProfile, profileExists } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
@@ -39,9 +40,9 @@ function ready() {
   const saved = profileExists()
   existing.hidden = Boolean(saved || draft)
   label.textContent = draft || saved ? 'Unlock with passkey' : 'Create a passkey'
-  hint.textContent = saved ? 'Welcome back. Unlock your profile on this browser.' :
+  hint.textContent = saved ? 'Welcome back.' :
     draft ? 'Use the passkey you just created to finish setup.' :
-      'Bluefin is a private media player for movies, music, books, podcasts and live TV. Add your own files or connect a library with Bluefin Connect.'
+      'A private player for your movies, music, books, podcasts and live TV.'
   button.disabled = false
   existing.disabled = false
 }

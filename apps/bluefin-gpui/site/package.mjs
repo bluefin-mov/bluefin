@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { gzipSync, gunzipSync } from 'node:zlib'
 
-import { coast } from './coast.mjs'
+import { favicon, signature, tide } from './identity.mjs'
 
 const stage = process.argv[2]
 const build = join(stage, 'assets', 'build')
@@ -20,12 +20,19 @@ writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)
 rmSync(raw)
 rmSync(join(stage, 'README.md'))
 for (const name of ['snippets', 'bluefin_gpui.js']) renameSync(join(stage, name), join(build, name))
-for (const name of ['vault.js', 'style.css', 'streams.js']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['vault.js', 'style.css', 'streams.js', 'install.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }
-copyFileSync('../bluefin-universal/assets/bluefin-connect-dark.svg', join(build, 'mark.svg'))
-writeFileSync(join(build, 'coast.svg'), coast())
+copyFileSync('assets/inter/inter-latin.woff2', join(build, 'inter-latin.woff2'))
+writeFileSync(join(build, 'bluefin.svg'), signature)
+writeFileSync(join(build, 'tide.svg'), tide())
+writeFileSync(join(build, 'favicon.svg'), favicon)
+writeFileSync(join(stage, 'favicon.svg'), favicon)
+for (const mode of ['dark', 'light']) {
+  copyFileSync('../bluefin-universal/assets/bluefin-connect-' + mode + '.png', join(build, 'bluefin-' + mode + '.png'))
+}
+copyFileSync(join(build, 'bluefin-dark.png'), join(stage, 'apple-touch-icon.png'))
 copyFileSync('../bluefin-universal/assets/bluefin-app-512.png', join(build, 'icon.png'))
 for (const name of ['hls.light.min.js', 'hls.LICENSE']) {
   copyFileSync(join('../bluefin-universal/vendor', name), join(build, name))
@@ -42,6 +49,14 @@ const id = hash.digest('hex').slice(0, 24)
 renameSync(build, join(stage, 'assets', id))
 writeFileSync(join(stage, 'index.html'), readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id))
 copyFileSync('site/_headers', join(stage, '_headers'))
+writeFileSync(join(stage, 'manifest.webmanifest'), JSON.stringify({
+  id: '/', name: 'Bluefin', short_name: 'Bluefin', start_url: '/', scope: '/',
+  display: 'standalone', background_color: '#071828', theme_color: '#071828',
+  icons: [
+    { src: '/assets/' + id + '/icon.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
+    { src: '/assets/' + id + '/favicon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' }
+  ]
+}))
 writeFileSync(join(stage, '404.html'), '<!doctype html><title>Bluefin</title><a href="/">Open Bluefin</a>')
 for (const file of readdirSync(stage, { recursive: true })) {
   if (statSync(join(stage, file)).size > 25 * 1024 * 1024) throw Error('Cloudflare file limit exceeded by ' + file)

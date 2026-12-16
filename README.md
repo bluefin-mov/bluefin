@@ -1,10 +1,20 @@
 # Bluefin
 
-Bluefin brings movies, shows, music, live channels and sports together.
-Start with free sources, then add your own library when you want it. The
-library host is a Rust fork of [Ferrofin](https://github.com/mangoleaf/ferrofin)
-with a Jellyfin-compatible API. Report Bluefin issues in
-[this repository](https://github.com/bluefin-mov/bluefin).
+[Open Bluefin](https://bluefin.mov/) · [Build the app](apps/bluefin-gpui/README.md) · [Report an issue](https://github.com/bluefin-mov/bluefin/issues)
+
+Bluefin is a private media player for films, shows, music, sports, live TV,
+podcasts, audiobooks and books. Start with the included public collections,
+open a file on your device or link a library with Bluefin Connect.
+
+The [web app](apps/bluefin-gpui/site/README.md) runs Rust and WebAssembly in
+your browser. A passkey unlocks an encrypted local profile. Bluefin has no
+central account directory. Your browser contacts publishers when you use
+their catalogs. A synced passkey alone does not transfer library permissions
+or recover a deleted profile.
+
+The [standalone desktop build](apps/bluefin-runtime/README.md) combines the
+GPUI app and a local media server. A browser session needs a connected host
+for library administration, transcoding and recording.
 
 ## Using Bluefin
 
@@ -85,6 +95,8 @@ Database adoption is one-way. Back up the entire data and configuration state, i
 
 | Path | Role |
 | --- | --- |
+| [apps/bluefin-gpui](apps/bluefin-gpui) | Adaptive Rust interface, browser builds and navigation tests |
+| [apps/bluefin-runtime](apps/bluefin-runtime) | Desktop launcher and private local library |
 | [apps/bluefin-apple](apps/bluefin-apple) | Apple apps and native playback |
 | [apps/bluefin-android](apps/bluefin-android) | Android and Android TV |
 | [apps/bluefin-universal](apps/bluefin-universal) | Desktop, web and shared browser player |
@@ -102,9 +114,8 @@ Database adoption is one-way. Back up the entire data and configuration state, i
 
 Workspace tests use `cargo test --locked`; formatting uses `cargo fmt --all --check`. The [CI workflow](.github/workflows/ci.yml) defines additional checks. Gates that launch servers, containers, or adoption tests require their documented fixtures and isolated state. A documentation change does not qualify those paths.
 
-## Results
-
-The generated block is preserved for the existing results publisher. Its Ferrofin names and source commits identify historical evidence. It must not be relabeled as a Bluefin benchmark.
+<details>
+<summary>Historical compatibility and benchmark results</summary>
 
 <!-- BEGIN GENERATED RESULTS — do not edit by hand. Regenerate with: make publish-results (gates/publish.py) -->
 ### Speed and memory against Jellyfin
@@ -151,7 +162,13 @@ The same headline numbers for every release published so far (v1.4.0, v1.5.0), e
 
 <!-- END GENERATED RESULTS -->
 
+</details>
+
 ## Development and provenance
+
+The library host is a Rust fork of [Ferrofin](https://github.com/mangoleaf/ferrofin)
+with a Jellyfin-compatible API. The historical results above identify the
+implementations and commits measured at the time.
 
 Read the [architecture](docs/ARCHITECTURE.md), [extension model](docs/EXTENSIONS.md), and [design and divergence record](docs/DIVERGENCE.md). Existing contributor and release documents describe inherited workflows; Bluefin changes should target this repository. The former upstream project pitch and personal release narrative have been replaced by this source map and current-state description; their originals remain in Git history.
 

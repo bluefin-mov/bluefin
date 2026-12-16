@@ -432,8 +432,8 @@ impl Bluefin {
     ) -> Option<gpui::Div> {
         let (tile, player) = (self.playing.as_ref()?, self.player.as_ref()?);
         let state = player.music(tile)?;
-        let compact = w.viewport_size().width < px(650.);
-        let short = w.viewport_size().height < px(480.);
+        let compact = crate::visible_area(w).size.width < px(650.);
+        let short = crate::visible_area(w).size.height < px(480.);
         let cover = self.artwork(tile);
         let panel = &mut self.sing;
         let status = &state.status;
@@ -545,7 +545,8 @@ impl Bluefin {
             .justify_center()
             .gap_4();
         if !panel.open || (!compact && !short) {
-            let side = f32::from(w.viewport_size().height).min(f32::from(w.viewport_size().width))
+            let side = f32::from(crate::visible_area(w).size.height)
+                .min(f32::from(crate::visible_area(w).size.width))
                 * if panel.open { 0.31 } else { 0.51 };
             if let Some(cover) = cover {
                 body = body.child(

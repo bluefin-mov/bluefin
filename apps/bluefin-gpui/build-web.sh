@@ -32,10 +32,14 @@ wasm-bindgen --target web --no-typescript --out-dir "$stage" \
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
 printf '\nInter variable font\n' >> "$stage/font-notices.txt"
 cat assets/inter/OFL.txt >> "$stage/font-notices.txt"
+printf '\nLora variable font\n' >> "$stage/font-notices.txt"
+cat assets/lora/OFL.txt >> "$stage/font-notices.txt"
 if [[ ${2:-} == --web-admin ]]; then
     printf '%s\n' 'Server dashboard only' > "$stage/web-admin.txt"
 fi
 if [[ ${2:-} == --static-site ]]; then
+    printf '\nInter variable font (Latin web subset)\n' >> "$stage/font-notices.txt"
+    cat assets/inter/Web-OFL.txt >> "$stage/font-notices.txt"
     node site/package.mjs "$stage"
 fi
 mv "$stage" "$dest"

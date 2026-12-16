@@ -1,0 +1,566 @@
+//! The rail has one source of truth for hit tests, drag previews and saved order.
+//! The ellipsis stays put while the destinations slide underneath the viewport.
+use super::*;
+use crate::motion;
+use gpui::{DispatchPhase, MouseButton, Pixels, Point, TouchPhase};
+
+#[derive(Default)]
+pub(super) struct Strip {
+    offset: f32,
+    wheel: f32,
+    snap: Option<(f64, f32)>,
+    press: Option<Press>,
+    stride: f32,
+    measured: f32,
+    slots: usize,
+    side: bool,
+    shift: Option<(f64, usize, usize)>,
+    last: Option<Entry>,
+    focus: Option<(f64, f32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    cross: f32,
+    cancelled: bool,
+    contact: Option<u64>,
+    start: f32,
+    last: f32,
+    down: f64,
+    origin: f32,
+    index: usize,
+    destination: usize,
+    sliding: bool,
+    lifted: bool,
+    edge_at: f64,
+}
+
+fn position(point: Point<Pixels>, side: bool) -> f32 {
+    if side { point.y.into() } else { point.x.into() }
+}
+
+impl Strip {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default()
+    }
+    fn align(&mut self, slots: usize, side: bool, count: usize, active: usize) {
+        if self.slots != slots || self.side != side {
+            self.reset();
+            self.slots = slots;
+            self.offset = active.saturating_sub(slots.saturating_sub(1)) as f32;
+            self.side = side;
+        }
+        self.offset = self.offset.clamp(0., count.saturating_sub(slots) as f32);
+    }
+    pub(super) fn apply(&self, nav: &mut Layout, order: &[Shelf]) {
+        if !nav.top && self.side == nav.side && self.slots + 1 == nav.entries.len() {
+            for (slot, tab) in nav.entries[..self.slots]
+                .iter_mut()
+                .zip(order.iter().skip(self.offset.round() as usize))
+            {
+                *slot = Entry::Page(*tab)
+            }
+        }
+    }
+    pub(super) fn scroll(&mut self, delta: isize, count: usize) -> bool {
+        let from = self.offset;
+        let to =
+            ((from as isize) + delta).clamp(0, count.saturating_sub(self.slots) as isize) as f32;
+        self.offset = to;
+        if to != from {
+            self.snap = Some((motion::now(), from - to));
+            true
+        } else {
+            false
+        }
+    }
+    fn tween(&mut self, w: &mut Window, reduce: bool) -> f32 {
+        if let Some((start, offset)) = self.snap {
+            let t = (motion::now() - start) as f32 / 195.;
+            if !reduce && t < 1. {
+                w.request_animation_frame();
+                return self.offset + offset * (1. - motion::ease(t));
+            }
+            self.snap = None;
+        }
+        self.offset
+    }
+    fn lift(&mut self) {
+        if let Some(p) = &mut self.press
+            && !p.sliding
+            && !p.cancelled
+            && motion::now() - p.down >= 350.
+        {
+            p.lifted = true;
+        }
+    }
+    fn update(&mut self, point: f32, stride: f32, count: usize) {
+        self.lift();
+        let Some(p) = &mut self.press else { return };
+        let max = count.saturating_sub(self.slots) as f32;
+        let delta = point - p.start;
+        p.last = point;
+        if p.lifted {
+            let now = motion::now();
+            let end = stride * self.slots as f32;
+            let direction = if point < stride * 0.22 {
+                -1.
+            } else if point > end - stride * 0.22 {
+                1.
+            } else {
+                0.
+            };
+            if direction == 0. {
+                p.edge_at = now + 285.;
+            } else if now >= p.edge_at {
+                self.offset = (self.offset + direction).clamp(0., max);
+                p.edge_at = now + 305.;
+            }
+            let to = (point / stride + self.offset)
+                .floor()
+                .clamp(0., (count - 1) as f32) as usize;
+            if p.destination != to {
+                self.shift = Some((now, p.destination, to));
+                p.destination = to;
+            }
+        } else if delta.abs() > 7. || p.sliding {
+            p.sliding = true;
+            self.offset = (p.origin - delta / stride).clamp(0., max);
+        }
+    }
+}
+
+impl Bluefin {
+    #[cfg(not(target_os = "tvos"))]
+    fn rail_contact(
+        &mut self,
+        contact: Option<u64>,
+        phase: TouchPhase,
+        point: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let strip = &mut self.strip;
+        let local = position(point - bounds.origin, strip.side);
+        let stride = if strip.side {
+            strip.stride
+        } else {
+            f32::from(bounds.size.width) / strip.slots.max(1) as f32
+        };
+        strip.measured = stride;
+        if phase == TouchPhase::Started {
+            if !bounds.contains(&point) || strip.slots == 0 {
+                return false;
+            }
+            if let Some(p) = &mut strip.press {
+                if p.contact.is_some() {
+                    p.cancelled = true;
+                    return true;
+                }
+                // A mouse-up outside this window may never arrive.
+                strip.offset = p.origin;
+                strip.press = None;
+            }
+            let index = (strip.offset.round() + (local / stride).floor()) as usize;
+            if index >= self.order.len() {
+                return false;
+            }
+            let down = motion::now();
+            strip.snap = None;
+            strip.wheel = 0.;
+            strip.press = Some(Press {
+                cross: position(point, !strip.side),
+                cancelled: false,
+                contact,
+                start: local,
+                last: local,
+                down,
+                origin: strip.offset,
+                index,
+                destination: index,
+                lifted: false,
+                sliding: false,
+                edge_at: down + 665.,
+            });
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(365));
+            cx.spawn(async move |owner, cx| {
+                delay.await;
+                let _ = owner.update(cx, |this, cx| {
+                    if this
+                        .strip
+                        .press
+                        .is_some_and(|p| p.down == down && !p.sliding)
+                    {
+                        this.strip.lift();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            w.focus(&self.focus, cx);
+        } else {
+            if strip.press.is_none_or(|p| p.contact != contact) {
+                return false;
+            }
+            if let Some(p) = strip.press.as_mut()
+                && !p.sliding
+                && !p.lifted
+                && (position(point, !strip.side) - p.cross).abs() > 13.
+                && (local - p.start).abs() < 9.
+            {
+                p.cancelled = true;
+            }
+            if phase != TouchPhase::Cancelled && !strip.press.is_some_and(|p| p.cancelled) {
+                strip.update(local, stride, self.order.len());
+            }
+            if phase != TouchPhase::Moved {
+                let p = strip.press.take().unwrap();
+                strip.shift = None;
+                if phase == TouchPhase::Cancelled || p.cancelled {
+                    strip.offset = p.origin;
+                } else if p.lifted {
+                    if p.destination != p.index {
+                        let saved = self.selected;
+                        self.reorder(p.index, p.destination as isize - p.index as isize);
+                        if self.shelf != Shelf::More {
+                            self.selected = saved;
+                        }
+                    }
+                } else if p.sliding {
+                    let from = strip.offset;
+                    let mut destination = from.round();
+                    if destination == p.origin && (from - p.origin).abs() > 0.28 {
+                        destination = p.origin + (from - p.origin).signum();
+                    }
+                    strip.offset = destination;
+                    strip.snap = Some((motion::now(), from - destination));
+                    self.menu_slot = None;
+                } else if bounds.contains(&point) {
+                    self.go_to(Entry::Page(self.order[p.index]));
+                }
+            }
+        }
+        if phase == TouchPhase::Ended {
+            self.changed(cx);
+        } else {
+            cx.notify()
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "tvos"))]
+    pub(super) fn strip_control(
+        &mut self,
+        nav: &Layout,
+        ink: u32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let side = nav.side;
+        let slots = nav.entries.len() - 1;
+        let count = self.order.len();
+        let stride = if side {
+            if nav.compact { 47. } else { 53. }
+        } else {
+            0.
+        };
+        let reduce = motion::reduced(cx);
+        let strip = &mut self.strip;
+        strip.align(
+            slots,
+            side,
+            count,
+            self.order
+                .iter()
+                .position(|s| *s == self.shelf)
+                .unwrap_or_default(),
+        );
+        strip.stride = stride;
+        if let Some(p) = strip.press.filter(|p| p.lifted) {
+            if strip.measured > 0. {
+                strip.update(p.last, strip.measured, count);
+                if (p.last < strip.measured * 0.22 && strip.offset > 0.)
+                    || (p.last > strip.measured * (slots as f32 - 0.22)
+                        && strip.offset < (count - slots) as f32)
+                {
+                    w.request_animation_frame();
+                }
+            }
+        }
+        let origin = strip.tween(w, reduce);
+        let lifted = strip.press.filter(|p| p.lifted);
+        let mut tabs = self.order.clone();
+        if let Some(p) = lifted {
+            let tab = tabs.remove(p.index);
+            tabs.insert(p.destination, tab);
+        }
+        let mut viewport = div()
+            .relative()
+            .overflow_hidden()
+            .when(side, |d| d.w_full().h(px(stride * slots as f32)))
+            .when(!side, |d| d.flex_1().min_w_0().h(px(50.)));
+        let current = if self.in_menu {
+            nav.entries[self
+                .menu_slot
+                .unwrap_or_else(|| nav.current(self.shelf))
+                .min(nav.entries.len() - 1)]
+        } else {
+            Entry::Page(if self.shelf == Shelf::Live {
+                Shelf::Guide
+            } else {
+                self.shelf
+            })
+        };
+        if strip.last != Some(current) {
+            strip.focus = strip
+                .last
+                .and_then(|old| tabs.iter().position(|s| Entry::Page(*s) == old))
+                .map(|i| (motion::now(), i as f32));
+            strip.last = Some(current);
+        }
+        let place = move |d: gpui::Div, at: f32| {
+            if side {
+                d.left_0().top(px(stride * at)).w_full().h(px(stride - 3.))
+            } else {
+                d.top_0()
+                    .left(gpui::relative(at / slots as f32))
+                    .w(gpui::relative(1. / slots as f32))
+                    .h_full()
+            }
+        };
+        if let Some(active) = tabs.iter().position(|s| Entry::Page(*s) == current) {
+            let mut at = active as f32;
+            if let Some((start, from)) = strip.focus {
+                let t = (motion::now() - start) as f32 / 202.;
+                if !reduce && t < 1. && (at - from).abs() < slots as f32 && lifted.is_none() {
+                    at = from + (at - from) * motion::ease(t);
+                    w.request_animation_frame();
+                } else {
+                    strip.focus = None;
+                }
+            }
+            viewport = viewport.child(
+                place(div().absolute().px(px(1.5)), at - origin).child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(PERIWINKLE))
+                        .child(texture::layer(&self.selection, 1000.))
+                        .when(self.preferences.glass, |d| {
+                            d.child(material::glass(1000., ink, true))
+                        }),
+                ),
+            );
+        }
+        let mut indices: Vec<_> = (0..tabs.len()).collect();
+        if let Some(p) = lifted {
+            indices.retain(|i| *i != p.destination);
+            indices.push(p.destination);
+        }
+        for i in indices {
+            let tab = tabs[i];
+            let mut at = i as f32 - origin;
+            let dragging = lifted.is_some_and(|p| p.destination == i);
+            if dragging {
+                if let Some(p) = lifted
+                    && strip.measured > 0.
+                {
+                    at = (p.last / strip.measured - 0.5).clamp(0., slots as f32 - 1.);
+                }
+            } else if !reduce && let Some((time, from, to)) = strip.shift {
+                let t = (motion::now() - time) as f32 / 155.;
+                if t < 1. {
+                    if (from..to).contains(&i) {
+                        at += 1. - motion::ease(t)
+                    }
+                    if (to..from).contains(&i) {
+                        at -= 1. - motion::ease(t)
+                    }
+                    w.request_animation_frame();
+                }
+            }
+            if at <= -1. || at >= slots as f32 {
+                continue;
+            }
+            let selected = Entry::Page(tab) == current;
+            let color = if selected || dragging { NAVY } else { ink };
+            let item = div()
+                .id(("destination", i))
+                .cursor_pointer()
+                .relative()
+                .size_full()
+                .flex()
+                .items_center()
+                .rounded_full()
+                .overflow_hidden()
+                .when(side, |d| {
+                    d.px(px(if nav.compact { 12. } else { 17. }))
+                        .gap(px(if nav.compact { 10. } else { 14. }))
+                })
+                .when(!side, |d| d.flex_col().justify_center().gap_1())
+                .when(dragging, |d| {
+                    d.bg(rgb(SILVER)).border_2().border_color(rgb(PERIWINKLE))
+                })
+                .when(!selected && !dragging, |d| {
+                    d.hover(|d| d.bg(rgba((ink << 8) | 24)))
+                })
+                .text_color(rgb(color))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(if !side {
+                    11.
+                } else if nav.compact {
+                    16.
+                } else {
+                    17.
+                }))
+                .child(
+                    nav_icon(tab)
+                        .size(px(if side { 22. } else { 23. }))
+                        .text_color(rgb(color)),
+                )
+                .child(div().min_w_0().truncate().child(nav.label(tab)));
+            viewport = viewport.child(place(div().absolute().px(px(1.5)), at).child(item));
+        }
+        let owner = cx.weak_entity();
+        viewport.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, w, _| {
+                    let wheel = owner.clone();
+                    w.on_mouse_event(move |e: &gpui::ScrollWheelEvent, phase, w, cx| {
+                        if phase != DispatchPhase::Capture || !bounds.contains(&e.position) {
+                            return;
+                        }
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        let _ = wheel.update(cx, |this, cx| {
+                            let strip = &mut this.strip;
+                            if strip.press.is_some() {
+                                return;
+                            }
+                            let delta = e.delta.pixel_delta(px(28.));
+                            let d = if delta.x.abs() > delta.y.abs() {
+                                delta.x
+                            } else {
+                                delta.y
+                            };
+                            strip.wheel -= f32::from(d);
+                            let steps = (strip.wheel / 48.).trunc() as isize;
+                            if steps != 0 {
+                                strip.wheel -= steps as f32 * 48.;
+                                if strip.scroll(steps.clamp(-3, 3), this.order.len()) {
+                                    this.menu_slot = None;
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    });
+                    let pointer = move |id: Option<u64>,
+                                        phase: TouchPhase,
+                                        point: Point<Pixels>,
+                                        w: &mut Window,
+                                        cx: &mut App| {
+                        let done = owner
+                            .update(cx, |this, cx| {
+                                this.rail_contact(id, phase, point, bounds, w, cx)
+                            })
+                            .unwrap_or(false);
+                        if done {
+                            w.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    };
+                    let touch = pointer.clone();
+                    w.on_mouse_event(move |e: &gpui::TouchEvent, phase, w, cx| {
+                        if phase == DispatchPhase::Capture {
+                            touch(Some(e.id.0), e.phase, e.position, w, cx)
+                        }
+                    });
+                    let down = pointer.clone();
+                    w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, w, cx| {
+                        if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                            down(None, TouchPhase::Started, e.position, w, cx)
+                        }
+                    });
+                    let up = pointer.clone();
+                    w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, w, cx| {
+                        if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                            up(None, TouchPhase::Ended, e.position, w, cx)
+                        }
+                    });
+                    w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
+                        if phase == DispatchPhase::Capture
+                            && e.pressed_button == Some(MouseButton::Left)
+                        {
+                            pointer(None, TouchPhase::Moved, e.position, w, cx)
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn started() -> Strip {
+        let now = motion::now();
+        Strip {
+            slots: 4,
+            press: Some(Press {
+                cross: 0.,
+                cancelled: false,
+                contact: Some(1),
+                start: 120.,
+                last: 120.,
+                down: now,
+                origin: 0.,
+                index: 1,
+                destination: 1,
+                lifted: false,
+                sliding: false,
+                edge_at: now + 665.,
+            }),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn slow_swipe_never_becomes_an_edit_after_moving() {
+        let mut strip = started();
+        strip.update(90., 80., 14);
+        strip.press.as_mut().unwrap().down -= 1000.;
+        strip.update(40., 80., 14);
+        let press = strip.press.unwrap();
+        assert!(press.sliding && !press.lifted);
+        assert_eq!(strip.offset, 1.);
+        assert_eq!(press.destination, 1);
+    }
+    #[test]
+    fn dragging_to_either_end_cannot_escape_the_order() {
+        let mut strip = started();
+        strip.press.as_mut().unwrap().down -= 1000.;
+        for (x, index) in [(325., 13), (-10., 0)] {
+            for _ in 0..20 {
+                strip.press.as_mut().unwrap().edge_at = 0.;
+                strip.update(x, 80., 14);
+            }
+            assert!(strip.press.unwrap().lifted);
+            assert_eq!(strip.press.unwrap().destination, index);
+        }
+    }
+    #[test]
+    fn release_after_rotation_cannot_commit_a_stale_drop() {
+        let mut strip = started();
+        strip.align(6, true, 14, 12);
+        assert!(strip.press.is_none());
+        assert_eq!(strip.offset, 7.);
+    }
+}

@@ -22,6 +22,7 @@ pub struct Pairing {
     pub qr: Option<Arc<RenderImage>>,
     rendered: Option<([u8; 32], bool, bool)>,
     pub expanded: bool,
+    pub preparing: bool,
     refresh_scheduled: bool,
     refresh: bool,
 }
@@ -69,6 +70,7 @@ impl Pairing {
     pub fn action(&mut self, action: Action) {
         self.error.clear();
         if matches!(action, Action::Show | Action::Hide) {
+            self.preparing = cfg!(target_family = "wasm") && matches!(action, Action::Show);
             self.expanded = false;
         }
         #[cfg(not(target_family = "wasm"))]
@@ -103,6 +105,7 @@ impl Pairing {
             self.after_status = None;
         }
         self.qr = None;
+        self.preparing = false;
         self.rendered = None;
         self.expanded = false;
         self.view = View::default();
@@ -114,6 +117,7 @@ impl Pairing {
         if let Some(result) = self.job.as_ref().and_then(instance::Job::poll) {
             self.job = None;
             self.view.busy = false;
+            self.preparing = false;
             match result {
                 Ok(view) => self.view = view,
                 Err(err) => self.error = err,
@@ -136,9 +140,28 @@ impl Pairing {
                 .view
                 .invitation
                 .as_ref()
-                .and_then(|invite| connect::render_invitation(invite, dark, self.expanded).ok())
+                .and_then(|invite| {
+                    connect::render_invitation(invite, dark && self.expanded, self.expanded).ok()
+                })
                 .and_then(|png| image::load_from_memory(&png).ok())
-                .map(|img| image_for(img.to_rgba8()));
+                .map(|img| {
+                    let mut pixels = img.to_rgba8();
+                    // The light export has one uniform paper color inside and
+                    // outside the mark. Retain only its dark data modules. The
+                    // stationary SVG underneath supplies the fin and both waves
+                    // at the display's native resolution, even in dark mode.
+                    if !self.expanded {
+                        for p in pixels.pixels_mut() {
+                            p.0 = if p.0[..3] == [6, 23, 39] {
+                                let [_, r, g, b] = super::NAVY.to_be_bytes();
+                                [r, g, b, 255]
+                            } else {
+                                [0; 4]
+                            };
+                        }
+                    }
+                    image_for(pixels)
+                });
             if key.is_some() && self.qr.is_none() {
                 self.error = "This QR could not be drawn. Try a new invitation.".into();
             }
