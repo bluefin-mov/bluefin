@@ -3,6 +3,25 @@ import SwiftUI
 import UIKit
 import AVKit
 
+// tvOS allows UserDefaults for persistent preferences. Keep this domain
+// independent of Apple sign-in, pairing and library credentials.
+private let settingsKey = "bluefin.gpui.publicPreferences.v1"
+
+@_cdecl("bluefin_tv_preferences")
+func readPublicPreferences(_ buffer: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
+    guard let data = UserDefaults.standard.data(forKey: settingsKey) else { return 0 }
+    guard !data.isEmpty, data.count <= capacity else { return -1 }
+    data.copyBytes(to: buffer, count: data.count)
+    return data.count
+}
+
+@_cdecl("bluefin_tv_save_preferences")
+func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Bool {
+    guard (1...65_536).contains(count) else { return false }
+    UserDefaults.standard.set(Data(bytes: buffer, count: count), forKey: settingsKey)
+    return true
+}
+
 @_cdecl("bluefin_tv_play")
 @MainActor func playPublicStream(_ raw: UnsafePointer<CChar>) -> Bool {
     guard let url = URL(string: String(cString: raw)), url.scheme == "https",
@@ -86,7 +105,7 @@ import AVKit
         // device without installing a separately signed XCTest runner.
         if ProcessInfo.processInfo.arguments.contains("--gpui-navigation-check") {
             Task { @MainActor in
-                for key: Int32 in [3, 4, 1, 3, 1, 0, 0, 1, 3, 7] {
+                for key: Int32 in [3, 4, 1, 3, 1, 0, 0, 1, 1, 3, 7] {
                     try? await Task.sleep(nanoseconds: 400_000_000)
                     guard self.clock === link, self.playback == nil else { return }
                     _ = pressKey(key)

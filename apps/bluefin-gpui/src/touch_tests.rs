@@ -197,3 +197,27 @@ fn remote_moves_across_rows_without_replacing_the_page() {
     assert!(p.read(|r| r.in_menu && !r.all_titles && r.rail_focus.is_none()));
     assert_eq!(p.offsets().1, 0.);
 }
+
+#[test]
+fn select_activates_the_primary_action_on_details() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |root, w, cx| {
+            let mut series = root.items[0].clone();
+            series.source = crate::instance::LIBRARY.into();
+            series.action = Action::Browse;
+            root.detail = Some(series.clone());
+            root.key(
+                &KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                w,
+                cx,
+            );
+            assert!(root.detail.is_none());
+            assert_eq!(root.parent.as_ref().map(|t| &t.id), Some(&series.id));
+        })
+        .unwrap();
+}

@@ -407,8 +407,14 @@ impl Bluefin {
                     self.reader = None;
                     self.detail = None;
                 }
-                "enter" | "space" if self.detail.as_ref().is_some_and(|v| self.tv_details(v)) => {
-                    self.record_detail()
+                "enter" | "space" if self.detail.is_some() => {
+                    if let Some(item) = self.detail.clone() {
+                        if self.tv_details(&item) && !self.airing_now(&item) {
+                            self.record_detail();
+                        } else {
+                            self.activate(item, cx);
+                        }
+                    }
                 }
                 "right" if self.reader.is_some() => {
                     let r = self.reader.as_mut().unwrap();

@@ -7,6 +7,9 @@ targets:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: ["$(inherited)", BLUEFIN_GPUI_TV]
         OTHER_LDFLAGS: ["$(inherited)", "$(BLUEFIN_TV_GPUI_LIB)", "-framework", Metal, "-framework", MetalKit]
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: [DEBUG, BLUEFIN_GPUI_TV]
   BluefinTVUITests:
     settings:
       base:

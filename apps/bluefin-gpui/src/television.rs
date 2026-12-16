@@ -96,3 +96,39 @@ pub(super) fn play(url: &str) -> Result<(), String> {
         Err("This video could not be opened in the TV player.".into())
     }
 }
+
+use bluefin_universal::public_preferences::Preferences;
+
+const MAX_PREFS: usize = 65_536;
+
+pub(super) fn load_preferences() -> Result<Preferences, String> {
+    unsafe extern "C" {
+        fn bluefin_tv_preferences(buffer: *mut u8, limit: usize) -> isize;
+    }
+    let mut bytes = Vec::<u8>::with_capacity(MAX_PREFS);
+    // The host writes a bounded byte slice synchronously. No data is read on error.
+    let size = unsafe { bluefin_tv_preferences(bytes.as_mut_ptr(), MAX_PREFS) };
+    if size == 0 {
+        return Ok(Preferences::default());
+    }
+    if !(1..=MAX_PREFS as isize).contains(&size) {
+        return Err("Public source settings are invalid".into());
+    }
+    // The positive byte count is the number of initialized bytes the host copied.
+    unsafe { bytes.set_len(size as usize) };
+    Preferences::from_bytes(&bytes)
+}
+
+pub(super) fn save_preferences(prefs: &Preferences) -> Result<(), String> {
+    unsafe extern "C" {
+        fn bluefin_tv_save_preferences(buffer: *const u8, size: usize) -> bool;
+    }
+    let bytes = serde_json::to_vec(prefs).map_err(|_| "Invalid public preferences")?;
+    Preferences::from_bytes(&bytes)?;
+    // The host copies these non-secret settings into its own defaults domain.
+    if unsafe { bluefin_tv_save_preferences(bytes.as_ptr(), bytes.len()) } {
+        Ok(())
+    } else {
+        Err("Public source settings could not be saved".into())
+    }
+}

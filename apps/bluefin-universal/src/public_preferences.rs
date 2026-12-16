@@ -176,8 +176,16 @@ impl Preferences {
             Ok(_) => {}
         }
         let bytes = std::fs::read(file).map_err(|_| "Public source settings could not be read")?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Hosts with platform storage apply the same validation as file-backed profiles.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > 65536 {
+            return Err("Public source settings limit".into());
+        }
         let value: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "Public source settings are invalid")?;
+            serde_json::from_slice(bytes).map_err(|_| "Public source settings are invalid")?;
         if value.country != "unselected"
             && (value.country.len() != 2
                 || !value.country.bytes().all(|ch| ch.is_ascii_uppercase()))
