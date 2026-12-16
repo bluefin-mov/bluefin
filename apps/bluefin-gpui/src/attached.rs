@@ -100,6 +100,7 @@ pub struct Library {
     pub schedule: super::guide::Schedule,
     pub favorites: HashSet<String>,
     pub connected: bool,
+    settling: bool,
     pub error: String,
     view: Option<(Shelf, String, Option<String>)>,
     loading: Option<instance::Job<Value>>,
@@ -144,6 +145,25 @@ fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
     })
 }
 impl Library {
+    // The final Home projection may have late rows before the shelf the
+    // viewer already selected. Keep surviving cards in place, retire removed
+    // items and let the normal page merge append the remaining work.
+    fn reconcile_home(&mut self, items: &[Value]) {
+        let mut fresh: std::collections::HashMap<_, _> = items
+            .iter()
+            .take(160)
+            .filter_map(|r| decode(r, &None))
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        self.rows.retain_mut(|t| {
+            let Some(updated) = fresh.remove(&t.id) else {
+                return false;
+            };
+            *t = updated;
+            true
+        });
+    }
+
     pub fn has_more(&self) -> bool {
         self.next.is_some() && self.loading.is_none()
     }
@@ -176,11 +196,18 @@ impl Library {
         self.error.clear();
     }
     fn load(&mut self, start: usize) {
+        self.load_page(start, false)
+    }
+    fn load_page(&mut self, start: usize, settled: bool) {
         let Some((shelf, term, parent)) = &self.view else {
             return;
         };
-        let input =
+        let mut input =
             json!({"op":"page","shelf":shelf.title(),"query":term,"parent":parent,"start":start});
+        if settled {
+            input["settled"] = Value::Bool(true);
+        }
+        self.settling = settled;
         let debounce = !term.is_empty() && start == 0 && parent.is_none();
         self.start = start;
         self.loading = Some(instance::run(async move {
@@ -243,6 +270,9 @@ impl Library {
                 if !self.connected {
                     self.rows.clear();
                 } else {
+                    if self.settling {
+                        self.reconcile_home(items);
+                    }
                     let mut known: HashSet<_> = self.rows.iter().map(|t| t.id.clone()).collect();
                     let parent = self.view.as_ref().and_then(|v| v.2.clone());
                     for item in items {
@@ -266,6 +296,9 @@ impl Library {
                         .as_u64()
                         .and_then(|n| usize::try_from(n).ok())
                         .filter(|n| *n > self.start && *n <= 100_000);
+                    if !self.settling && shelf == Shelf::Home && page["refreshing"] == true {
+                        self.load_page(0, true);
+                    }
                 }
             } else {
                 self.error = "Couldn’t refresh your connected library.".into();
@@ -280,6 +313,26 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn final_home_preserves_visible_identity_and_removes_retired_cards() {
+        let record = |title: &str| json!({"kind":"Episode","key":uuid::Uuid::new_v4().to_string(),"title":title});
+        let mut first = record("One");
+        let last = record("Two");
+        let mut page = Library::default();
+        page.rows = [&first, &record("Removed"), &last]
+            .into_iter()
+            .filter_map(|r| decode(r, &None))
+            .collect();
+        first["title"] = json!("Updated");
+        page.reconcile_home(&[record("Late"), last, first]);
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(|t| t.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Updated", "Two"]
+        );
+    }
     #[test]
     fn native_items_have_opaque_identity_and_no_playback_credentials() {
         let id = uuid::Uuid::new_v4().to_string();

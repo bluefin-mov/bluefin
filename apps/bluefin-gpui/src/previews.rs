@@ -22,14 +22,16 @@ pub fn approved(source: &str, id: &str, art: Option<&str>) -> Option<String> {
             return Some(url.into());
         }
     }
-    // Only the native HTTP client can read this publisher's non-CORS covers.
-    #[cfg(not(target_family = "wasm"))]
     if source == "gutenberg" {
         let n = id
             .strip_prefix("ebook-")
             .or_else(|| id.strip_prefix("book-"))?;
         let number = n.parse::<u32>().ok()?;
-        if number > 0 && number.to_string() == n {
+        if (1..=999_999_999).contains(&number) && number.to_string() == n {
+            // The browser needs the anonymous read bridge for non-CORS covers.
+            #[cfg(target_family = "wasm")]
+            return Some(format!("bluefin-gutenberg:ebook-{n}"));
+            #[cfg(not(target_family = "wasm"))]
             return Some(format!(
                 "https://www.gutenberg.org/cache/epub/{n}/pg{n}.cover.medium.jpg"
             ));
@@ -69,6 +71,13 @@ async fn read(url: String) -> Result<Vec<u8>, String> {
 #[cfg(target_family = "wasm")]
 async fn read(url: String) -> Result<Vec<u8>, String> {
     use wasm_bindgen::prelude::*;
+    if let Some(id) = url.strip_prefix("bluefin-gutenberg:") {
+        let input = serde_json::json!({"operation":"freeLibraryCover","sourceId":"gutenberg","itemId":id,"enabled":true,"freeLibrariesEnabled":true});
+        bluefin_catalog::archive_cover::work(&input)?;
+        let controller = web_sys::AbortController::new().map_err(|_| "Browser unavailable")?;
+        let response = super::host::public_read(&input, &controller.signal()).await?;
+        return bluefin_catalog::archive_cover::decode(&input, &response).map_err(str::to_owned);
+    }
     #[wasm_bindgen(inline_js = r#"
         export async function publicPreview(url, limit) {
             const controller = new AbortController()
@@ -129,7 +138,7 @@ impl Cache {
         self.pending.clear();
     }
     fn pump(&mut self, cx: &mut Context<Bluefin>) {
-        while self.pending.len() < 2 {
+        while self.pending.len() < 4 {
             let Some(url) = self.queue.pop_front() else {
                 break;
             };

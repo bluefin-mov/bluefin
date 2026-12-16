@@ -567,7 +567,11 @@ struct PublicPlaybackProgress {
 
     private func prefetchHomeArtwork() {
         guard let session, !preview else { return }
+        #if BLUEFIN_GPUI_FIRST
+        let items = Array((home.resume + home.nextUp + home.recommendations.flatMap(\.items) + home.latest).prefix(24))
+        #else
         let items = Array((home.resume + home.recommendations.flatMap(\.items) + home.nextUp + home.latest).prefix(24))
+        #endif
         artworkPrefetch?.cancel()
         artworkPrefetch = Task {
             // Coalesce a burst of Home updates so they don't repeatedly queue the same images.

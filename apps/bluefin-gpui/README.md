@@ -24,7 +24,7 @@ exercises touch input against the packaged WebAssembly release.
 The shared surface reads the production device source preferences and reviewed
 public catalog. Home, Movies, Music, Books, Audiobooks, Live TV, Search and
 Sources use real catalog identities. Discover presents artwork-led shelves grouped
-by source, artist or book format. Artist cards open the artist's tracks; audiobook
+by collection, artist or genre. Artist cards open the artist's tracks; audiobook
 cards open their complete chapter list. All titles keeps the sorted, filterable
 list available on every media page. Portrait layouts pin four sections. The landscape sidebar and TV top bar
 fit additional sections to the available space. The TV bar keeps Search and
@@ -42,9 +42,11 @@ Books and Audiobooks have separate destinations. Search covers both formats and 
 loads Internet Archive editions, with subject filters and paging up to 120
 works per format. Selecting a remote work opens its publisher page. The GPUI
 app fetches up to three covers at a time and cancels pending loads when leaving
-the shelf. The cover service accepts only an exact Archive work identifier.
-It requests the publisher's thumbnail from a fixed host and limits JPEGs to
-256 KiB. The browser needs the corresponding Bluefin public service.
+the shelf. The reviewed books are arranged in genre shelves. A cover request accepts an
+Archive work identifier or a numeric Gutenberg edition. The browser uses
+the Bluefin public read service. Apple and Android hosts can request those
+JPEGs directly. Both paths use fixed publisher hosts and a 256 KiB limit.
+Select All titles to browse the same works alphabetically.
 
 Live TV opens the guide in local time. Left and Right move through the schedule
 in half-hour steps. Choose Now or press Home to return. Up from the first row
@@ -244,9 +246,10 @@ The web build embeds Ubuntu Light. See the [font notices](../bluefin-universal/a
   and [solo recording](https://archive.org/download/solo_pride_librivox/Pride_Prejudice_Solo_1108.jpg).
 
 Visible Blender Studio catalog cards fetch their own preview from
-video.blender.org. The desktop also fetches covers from www.gutenberg.org for
-visible Project Gutenberg editions. These requests reach the publisher and
+video.blender.org. Visible Project Gutenberg editions use covers from
+www.gutenberg.org. These requests reach the publisher and
 can reveal the viewer’s network address. They carry no library credentials.
-The in-memory cache permits two simultaneous requests, limits each response
-to 1 MiB and clears when source preferences change. Cards without a usable
+The preview cache permits four simultaneous requests and clears when source
+preferences change. Direct previews are limited to 1 MiB each. The browser
+cover service and mobile bridges have the lower limit described above. Cards without a usable
 image retain their source or artist label.

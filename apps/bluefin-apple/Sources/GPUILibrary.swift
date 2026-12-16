@@ -105,13 +105,23 @@ import UIKit
                               "start":start,"end":end])
             }
         } else if shelf == "Home" && parent == nil {
-            if !store.preview && store.home.featured == nil {
+            // The five Home requests finish independently. Show the first
+            // useful shelf immediately, then service one completion request.
+            if input["settled"] as? Bool == true {
+                for _ in 0..<300 {
+                    guard current else { throw CancellationError() }
+                    if !store.loading { break }
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+            } else if !store.preview && store.home.featured == nil {
                 if !store.loading && !loadingHome {
                     loadingHome = true
                     await store.refresh()
                     loadingHome = false
                 } else {
-                    for _ in 0..<120 where store.home.featured == nil && store.loading && current {
+                    for _ in 0..<120 {
+                        guard current else { throw CancellationError() }
+                        if store.home.featured != nil || !store.loading { break }
                         try await Task.sleep(nanoseconds: 50_000_000)
                     }
                 }
@@ -169,6 +179,9 @@ import UIKit
             }
         }
         var output: [String:Any] = ["connected":true,"items":items]
+        if shelf == "Home", parent == nil, store.loading, input["settled"] as? Bool != true {
+            output["refreshing"] = true
+        }
         if let next { output["next"] = next }
         return try JSONSerialization.data(withJSONObject: output)
     }
@@ -298,6 +311,8 @@ import UIKit
         }
         let value: MeshJSON
         switch op {
+        case "freeLibraryCover":
+            return try await GPUIPublisherCover.read(fields)
         case "publicSportsDirectory","publicSportsCompetitionInfo","publicSportsCompetition",
              "publicSportsEventContests","publicSportsContest","publicSportsEvent","publicSportsScoreboard":
             value = try await RustBridge.call(op, fields:fields)
@@ -368,6 +383,66 @@ import UIKit
         try Task.checkCancellation()
         guard current, response.count <= 3_145_728 else { throw CancellationError() }
         return (response,operation == "art")
+    }
+}
+
+/// Both publishers serve JPEGs without cross-origin browser access. Accept
+/// catalog identities only. Never forward the paired library's URL or session.
+enum GPUIPublisherCover {
+    static func url(_ fields: [String: Any]) -> URL? {
+        guard fields.count == 4, let source = fields["sourceId"] as? String,
+              let id = fields["itemId"] as? String,
+              ["enabled", "freeLibrariesEnabled"].allSatisfy({ name in
+                  guard let flag = fields[name] as? NSNumber else { return false }
+                  return CFGetTypeID(flag) == CFBooleanGetTypeID() && flag.boolValue
+              }) else { return nil }
+        switch source {
+        case "internet-archive":
+            guard id.hasPrefix("archive-") else { return nil }
+            let slug = String(id.dropFirst(8))
+            guard (1...100).contains(slug.utf8.count), slug != ".", !slug.contains(".."),
+                  slug.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
+                      || (97...122).contains($0) || [45,46,95].contains($0) }) else { return nil }
+            return URL(string:"https://archive.org/services/img/\(slug)")
+        case "gutenberg":
+            guard id.hasPrefix("ebook-") else { return nil }
+            let n = id.dropFirst(6)
+            guard (1...9).contains(n.utf8.count), n.first != "0",
+                  n.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return URL(string:"https://www.gutenberg.org/cache/epub/\(n)/pg\(n).cover.medium.jpg")
+        default: return nil
+        }
+    }
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+    private static let client: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieStorage = nil
+        c.urlCredentialStorage = nil
+        c.urlCache = nil
+        c.timeoutIntervalForResource = 7
+        c.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration:c,delegate:NoRedirects(),delegateQueue:nil)
+    }()
+    static func read(_ fields: [String: Any]) async throws -> Data {
+        let limit = 256 * 1024
+        guard let url = url(fields), let id = fields["itemId"] as? String else { throw CancellationError() }
+        let (stream, response) = try await client.bytes(from:url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url == url, http.mimeType == "image/jpeg",
+              http.expectedContentLength <= limit else { throw CancellationError() }
+        var bytes = Data()
+        for try await byte in stream {
+            guard bytes.count < limit else { throw CancellationError() }
+            bytes.append(byte)
+        }
+        guard bytes.starts(with:[0xff,0xd8,0xff]) else { throw CancellationError() }
+        return try JSONSerialization.data(withJSONObject:["schema":1, "itemId":id, "jpeg":bytes.base64EncodedString()])
     }
 }
 #endif

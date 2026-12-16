@@ -73,6 +73,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', choices=['aarch64-apple-tvos', 'aarch64-apple-tvos-sim'], required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--release', action='store_true',
+                        help='Optimize the renderer and image decoders for device builds')
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -81,7 +83,8 @@ if __name__ == '__main__':
         sources(work)
         project = stage(work)
         subprocess.run(['cargo', '+1.100.1', 'build', '--locked', '--lib', '--target',
-                        args.target, '-Zbuild-std=std,panic_abort'], check=True, cwd=project,
+                        args.target, '-Zbuild-std=std,panic_abort',
+                        *(['--release'] if args.release else [])], check=True, cwd=project,
                        env=dict(os.environ, CARGO_TARGET_DIR=str(out), RUSTC_BOOTSTRAP='1',
                                 CARGO_PROFILE_DEV_DEBUG='0', TVOS_DEPLOYMENT_TARGET='16.0'))
-        print(out / args.target / 'debug/libbluefin_gpui.a')
+        print(out / args.target / ('release' if args.release else 'debug') / 'libbluefin_gpui.a')

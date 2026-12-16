@@ -562,5 +562,8 @@ pub fn thumbnail(bytes: Vec<u8>) -> Reply<image::RgbaImage> {
     limits.max_alloc = Some(32 * 1024 * 1024);
     r.limits(limits);
     let picture = r.decode().map_err(|_| "Unsupported artwork")?;
-    Ok(picture.thumbnail(512, 320).to_rgba8())
+    if picture.width() <= 512 && picture.height() <= 320 {
+        return Ok(picture.into_rgba8());
+    }
+    Ok(picture.thumbnail(512, 320).into_rgba8())
 }
