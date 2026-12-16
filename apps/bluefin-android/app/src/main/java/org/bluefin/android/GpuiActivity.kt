@@ -26,6 +26,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.addCallback
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -49,6 +50,16 @@ class GpuiActivity : ComponentActivity() {
     private var lease: VideoReaders.Lease? = null
     private var ready = false
     private var exitUntil = 0L
+    private var connecting = false
+    private val connect = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        connecting = false
+        // A signed-in library or explicit Sources request needs the native
+        // player. Otherwise keep the viewport, filters and compiled GPU state.
+        if (result.data == null && (result.resultCode == RESULT_OK || result.resultCode == RESULT_FIRST_USER)) {
+            setResult(result.resultCode)
+            finish()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -72,7 +83,8 @@ class GpuiActivity : ComponentActivity() {
                 val seed = gpuiSourceSeed(FreeLibraryPreferences.read(this@GpuiActivity),
                     PublicLivePreference.enabled(this@GpuiActivity))
                 val index = assets.open("gpui/index.html").bufferedReader().use { it.readText() }
-                val document = GpuiDocument(index, seed, policy)
+                val television = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
+                val document = GpuiDocument(index, seed, policy, television)
                 val view = WebView(this@GpuiActivity)
                 web = view
                 configure(view, document)
@@ -119,11 +131,11 @@ class GpuiActivity : ComponentActivity() {
         connectPort = receiver
         receiver.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
             override fun onMessage(port: WebMessagePort, message: WebMessage) {
-                if (web !== view || isFinishing || fullscreen != null ||
+                if (web !== view || isFinishing || connecting || fullscreen != null ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
                     !policy.acceptsConnect(view.url, message.data, !message.ports.isNullOrEmpty())) return
-                setResult(RESULT_OK)
-                finish()
+                connecting = true
+                connect.launch(Intent(this@GpuiActivity, GpuiConnectActivity::class.java))
             }
         })
         view.postWebMessage(WebMessage("", arrayOf(sender)), Uri.parse(policy.origin))

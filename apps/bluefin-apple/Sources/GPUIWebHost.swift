@@ -155,7 +155,7 @@ private struct GPUIWebView: UIViewRepresentable {
         let media = mediaHosts.map { "https://\($0)" }.joined(separator: " ")
         return "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
             + "script-src 'self' 'sha256-\(hash)' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; "
-            + "connect-src 'self'; worker-src 'none'; media-src \(media)"
+            + "connect-src 'self' https://video.blender.org/lazy-static/thumbnails/; worker-src 'none'; media-src \(media)"
     }
 
     private let root = URL(string: "\(scheme)://\(UUID().uuidString.lowercased())/")!

@@ -46,15 +46,15 @@ impl Shelf {
 pub const TABS: [Shelf; 12] = [
     Shelf::Home,
     Shelf::Movies,
-    Shelf::Music,
+    Shelf::Series,
     Shelf::Guide,
+    Shelf::Music,
+    Shelf::Sports,
     Shelf::Books,
     Shelf::Audiobooks,
+    Shelf::Collections,
     Shelf::Search,
     Shelf::Sources,
-    Shelf::Series,
-    Shelf::Collections,
-    Shelf::Sports,
     Shelf::Settings,
 ];
 pub fn ordered(saved: &[String]) -> Vec<Shelf> {
@@ -95,6 +95,7 @@ impl Action {
 }
 #[derive(Clone)]
 pub struct Tile {
+    pub preview: Option<String>,
     pub id: String,
     pub title: String,
     pub credit: String,
@@ -118,6 +119,7 @@ pub struct Availability {
     pub sources: BTreeMap<String, bool>,
     pub hidden: Vec<String>,
     pub order: Vec<String>,
+    pub top_bar: bool,
 }
 impl Availability {
     pub fn source_enabled(&self, id: &str) -> bool {
@@ -188,6 +190,11 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
                 continue;
             };
             let tile = Tile {
+                preview: super::previews::approved(
+                    &source.id,
+                    &item.id,
+                    item.artwork.as_ref().map(|art| art.url.as_str()),
+                ),
                 id: item.id.clone(),
                 title: item.title.clone(),
                 credit: item.artwork.as_ref().map_or_else(
@@ -227,6 +234,7 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
     if settings.live {
         for s in public_live::CHANNELS {
             let tile = Tile {
+                preview: None,
                 id: s.id.into(),
                 title: s.name.into(),
                 credit: s.credit.into(),

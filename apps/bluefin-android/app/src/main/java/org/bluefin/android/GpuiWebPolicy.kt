@@ -8,7 +8,7 @@ import org.json.JSONObject
 
 private const val ASSETS_ORIGIN = "https://appassets.androidplatform.net"
 
-// Only media elements can reach these reviewed catalog hosts. The Rust catalog
+// Media elements use these hosts. Fetch also accepts Blender's public thumbnail path. The Rust catalog
 // still owns the item, country, source and exact stream selection.
 private val mediaHosts = setOf(
     "video.blender.org", "test-streams.mux.dev", "www.peach.themazzone.com",
@@ -81,7 +81,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val media = mediaHosts.joinToString(" ") { "https://$it" }
         return "default-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; " +
             "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; " +
-            "worker-src $worker; connect-src 'self'; media-src ${base}bluefin-media/ $media https://*.archive.org"
+            "worker-src $worker; connect-src 'self' https://video.blender.org/lazy-static/thumbnails/; media-src ${base}bluefin-media/ $media https://*.archive.org"
     }
 
     private val privateHeaders = setOf("authorization", "proxy-authorization", "cookie", "x-emby-token",
@@ -134,12 +134,13 @@ private fun connectHandler(policy: GpuiWebPolicy) = """
 
 // Prepend the seed and handler before Rust reads localStorage and host flags.
 // Bind the CSP hash to the exact script the WebView will receive.
-internal class GpuiDocument(index: String, seed: String, policy: GpuiWebPolicy) {
+internal class GpuiDocument(index: String, seed: String, policy: GpuiWebPolicy, television: Boolean = false) {
     private val tag = "<script type=\"module\">"
     private val normalized = index.replace("\r\n", "\n").replace('\r', '\n')
     private val script = normalized.substringAfter(tag, "").substringBefore("</script>", "")
     init { require("bluefin_gpui.js" in script) }
-    private val prefix = seed + "\n" + connectHandler(policy) + "\n"
+    private val layout = if (television) "document.documentElement.dataset.bluefinTv = 'true';\n" else ""
+    private val prefix = layout + seed + "\n" + connectHandler(policy) + "\n"
     val html = normalized.replaceFirst(tag, tag + prefix)
     val csp = policy.contentPolicy(prefix + script)
 }

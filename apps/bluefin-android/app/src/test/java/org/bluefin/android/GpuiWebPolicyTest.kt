@@ -157,6 +157,15 @@ class GpuiWebPolicyTest {
         assertThrows(IllegalArgumentException::class.java) { gpuiSourceSeed(tooMany, true) }
     }
 
+    @Test fun tvLayoutOnlyComesFromThePackagedDocumentAndIsCoveredByItsScriptPolicy() {
+        val html = """<script type="module">await import('./bluefin_gpui.js')</script>"""
+        val tv = GpuiDocument(html,"",policy,television = true)
+        val phone = GpuiDocument(html,"",policy)
+        assertTrue(tv.html.contains("dataset.bluefinTv = 'true'"))
+        assertFalse(phone.html.contains("bluefinTv"))
+        assertFalse(tv.csp == phone.csp)
+    }
+
     @Test fun scriptHashCoversTheExactModuleAndNoNetworkScriptSourceIsAdded() {
         val index = "<script type=\"module\">\r\nawait import('./bluefin_gpui.js')\r\n</script>"
         val seed = gpuiSourceSeed(FreeLibraryAccess(true, emptySet(), "US"), true)
@@ -165,7 +174,7 @@ class GpuiWebPolicyTest {
         assertTrue(module.startsWith(seed))
         val hash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(module.toByteArray()))
         assertTrue("script-src 'self' 'wasm-unsafe-eval' 'sha256-$hash';" in document.csp)
-        assertTrue("connect-src 'self';" in document.csp)
+        assertTrue("connect-src 'self' https://video.blender.org/lazy-static/thumbnails/;" in document.csp)
         assertTrue("default-src 'none';" in document.csp)
         assertThrows(IllegalArgumentException::class.java) { GpuiDocument("<html/>", seed, policy) }
     }

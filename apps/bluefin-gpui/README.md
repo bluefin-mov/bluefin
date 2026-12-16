@@ -11,16 +11,17 @@ public catalog. Home, Movies, Music, Books, Audiobooks, Live TV, Search and
 Sources use real catalog identities. Discover presents artwork-led shelves grouped
 by source, artist or book format. Artist cards open the artist's tracks; audiobook
 cards open their complete chapter list. All titles keeps the sorted, filterable
-list available on every media page. The first four navigation destinations are
-pinned; More opens every destination and saves a new order with its arrow
-controls. Keyboard users can select a destination with arrows and Enter, and
-reorder More with Alt–Up/Down.
+list available on every media page. Portrait layouts pin four sections. The landscape sidebar and TV top bar
+fit additional sections to the available space. The TV bar keeps Search and
+Connect on the right. Choose **More → Settings → Navigation** to switch
+landscape styles. Select a row in More and use Left or Right on a remote to
+move it, or use its arrow buttons. The order is saved on this device.
 
 Search accepts platform text input, IME composition and paste. Results match
 titles, creators, categories, descriptions and sources, with category/source
-filters and featured, title or creator sorting. Selecting a row opens its credits
-and publisher page; its action button plays, reads, opens every supplied
-chapter, or visits the source as permitted by that exact catalog entry.
+filters and featured, title or creator sorting. On discovery shelves, select the cover to play, read, or
+open a title. Use the information button for details, or press I on a keyboard.
+Publisher-only entries open their details first and have a separate source link.
 
 Books and Audiobooks have separate destinations. Search covers both formats and includes loaded titles. Opening either destination
 loads Internet Archive editions, with subject filters and paging up to 120
@@ -180,5 +181,10 @@ The web build embeds Ubuntu Light. See the [font notices](../bluefin-universal/a
   [collaborative recording](https://archive.org/download/pride_and_prejudice_librivox/Pride_Prejudice_1104.jpg)
   and [solo recording](https://archive.org/download/solo_pride_librivox/Pride_Prejudice_Solo_1108.jpg).
 
-Items without reviewed artwork use a typographic source or artist tile. They do
-not acquire invented covers, album identities or media permissions.
+Visible Blender Studio catalog cards fetch their own preview from
+video.blender.org. The desktop also fetches covers from www.gutenberg.org for
+visible Project Gutenberg editions. These requests reach the publisher and
+can reveal the viewer’s network address. They carry no library credentials.
+The in-memory cache permits two simultaneous requests, limits each response
+to 1 MiB and clears when source preferences change. Cards without a usable
+image retain their source or artist label.

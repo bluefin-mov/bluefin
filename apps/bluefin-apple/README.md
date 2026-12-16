@@ -65,7 +65,9 @@ images, codes and account credentials stay in the Apple app.
 WebKit runs the bundled client on a fresh app-only origin with temporary
 storage for each presentation. Source choices
 and navigation order are independent of Apple settings. Only reviewed
-HTTPS media hosts can supply playback. Publisher links require confirmation.
+HTTPS media hosts can supply playback. Visible Blender movie cards may fetch
+credentialless preview images from the publisher’s thumbnail path.
+Publisher links require confirmation.
 Some media may fail if the provider redirects to a different host.
 
 The adapter exposes no network listener or server proxy.

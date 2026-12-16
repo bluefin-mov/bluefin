@@ -16,3 +16,5 @@ The blender.json, incompetech.json and loc.json files retain minimal consumed me
 ## Fixed complete-text editions
 
 The gutenberg-reviewed.json file preserves provenance for the complete Alice's Adventures in Wonderland and Pride and Prejudice text editions, including exact bytes, SHA-256, publisher markers and source credits. Their book-11 and book-1342 identities retain the separately verified XMission text plans used by the bounded complete-text service. The full catalog's ebook-11 and ebook-1342 plans remain valid, while browse/search presents one tile per publisher work. These fixed editions do not limit remote catalog discovery.
+
+The 18 Blender channel records also include the publisher’s previewPath as observed on 2026-12-16. Each path was matched to the exact public video UUID and channel through the official PeerTube video API. These are thumbnail references only.

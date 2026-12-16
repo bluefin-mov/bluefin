@@ -88,6 +88,7 @@ fn convert(
             continue;
         }
         let tile = Tile {
+            preview: None,
             id: item.id,
             title: item.title,
             credit: item.attribution,

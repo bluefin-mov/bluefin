@@ -3,6 +3,7 @@
   "data": [
     {
       "uuid": "7ad3cbee-fe5f-41c2-93ea-b108986939f4",
+      "previewPath": "/lazy-static/thumbnails/4e67c427-2dd4-4d4f-9ba4-bdef6166e044.jpg",
       "url": "https://video.blender.org/videos/watch/7ad3cbee-fe5f-41c2-93ea-b108986939f4",
       "name": "OVERGROWN - Blender Feature Film (Teaser)",
       "licence": {
@@ -23,6 +24,7 @@
     },
     {
       "uuid": "6a12c7a4-6c0f-46db-a5fd-e212a83661f8",
+      "previewPath": "/lazy-static/thumbnails/5d708ea4-8c6c-4c34-ad46-424b222d8066.jpg",
       "url": "https://video.blender.org/videos/watch/6a12c7a4-6c0f-46db-a5fd-e212a83661f8",
       "name": "Making Of Sintel - Blender Open Movie",
       "licence": {
@@ -43,6 +45,7 @@
     },
     {
       "uuid": "515fa4ff-7038-42a3-9e1b-ef7154bd7398",
+      "previewPath": "/lazy-static/thumbnails/29c76d57-bd70-4c41-aa81-8da6fe5f96f7.jpg",
       "url": "https://video.blender.org/videos/watch/515fa4ff-7038-42a3-9e1b-ef7154bd7398",
       "name": "Making of Caminandes: Llamigos - Blender Open Movie",
       "licence": {
@@ -63,6 +66,7 @@
     },
     {
       "uuid": "3eb93cab-79a2-4fd5-a636-d42e5c59ddea",
+      "previewPath": "/lazy-static/thumbnails/f5029ea5-c867-46ff-bcc5-d2a3478689bf.jpg",
       "url": "https://video.blender.org/videos/watch/3eb93cab-79a2-4fd5-a636-d42e5c59ddea",
       "name": "HERO – Blender Grease Pencil Showcase",
       "licence": {
@@ -83,6 +87,7 @@
     },
     {
       "uuid": "bd0084a5-1d26-4816-ab5e-1bad9e2fb990",
+      "previewPath": "/lazy-static/thumbnails/87971309-dcb1-4583-b4f5-f4521dad2fc8.jpg",
       "url": "https://video.blender.org/videos/watch/bd0084a5-1d26-4816-ab5e-1bad9e2fb990",
       "name": "WING IT! - Blender Open Movie",
       "licence": {
@@ -103,6 +108,7 @@
     },
     {
       "uuid": "c163ae1a-0bb4-4a91-bd66-e14e131e07bb",
+      "previewPath": "/lazy-static/thumbnails/20e30370-6e80-4b08-9eb3-55c436221ed2.jpg",
       "url": "https://video.blender.org/videos/watch/c163ae1a-0bb4-4a91-bd66-e14e131e07bb",
       "name": "The Making of SINGULARITY - Blender Open Movie",
       "licence": {
@@ -123,6 +129,7 @@
     },
     {
       "uuid": "1ba07bbb-1456-4293-99a6-833fa450eda0",
+      "previewPath": "/lazy-static/thumbnails/54d3fc9c-96ba-4108-bb2f-ba27f5c71ae9.jpg",
       "url": "https://video.blender.org/videos/watch/1ba07bbb-1456-4293-99a6-833fa450eda0",
       "name": "SINGULARITY - Painterly Space Adventure",
       "licence": {
@@ -143,6 +150,7 @@
     },
     {
       "uuid": "d06afb85-ecea-4df6-be75-005a7954a93c",
+      "previewPath": "/lazy-static/thumbnails/2a7f219f-6db8-46ff-8ef2-694738d5f46e.jpg",
       "url": "https://video.blender.org/videos/watch/d06afb85-ecea-4df6-be75-005a7954a93c",
       "name": "Making of CHARGE - Blender Open Movie",
       "licence": {
@@ -163,6 +171,7 @@
     },
     {
       "uuid": "04da454b-9893-4184-98f3-248d00625efe",
+      "previewPath": "/lazy-static/thumbnails/ffd458f8-adaf-4d95-8e09-8cbef33fd9b4.jpg",
       "url": "https://video.blender.org/videos/watch/04da454b-9893-4184-98f3-248d00625efe",
       "name": "Charge - Blender Open Movie",
       "licence": {
@@ -183,6 +192,7 @@
     },
     {
       "uuid": "a69d68a5-a0e0-4a80-9d66-49f093c97aaf",
+      "previewPath": "/lazy-static/thumbnails/ff105d09-ca07-4128-b5f7-6e25351bb899.jpg",
       "url": "https://video.blender.org/videos/watch/a69d68a5-a0e0-4a80-9d66-49f093c97aaf",
       "name": "Sprite Fright - Open Movie by Blender Studio",
       "licence": {
@@ -203,6 +213,7 @@
     },
     {
       "uuid": "ff8fe61b-026f-4f07-b66b-2a790d6f6ab1",
+      "previewPath": "/lazy-static/thumbnails/ff8fe61b-026f-4f07-b66b-2a790d6f6ab1.jpg",
       "url": "https://video.blender.org/videos/watch/ff8fe61b-026f-4f07-b66b-2a790d6f6ab1",
       "name": "Coffee Run - Blender Open Movie",
       "licence": {
@@ -223,6 +234,7 @@
     },
     {
       "uuid": "3d95fb3d-c866-42c8-9db1-fe82f48ccb95",
+      "previewPath": "/lazy-static/thumbnails/3d95fb3d-c866-42c8-9db1-fe82f48ccb95.jpg",
       "url": "https://video.blender.org/videos/watch/3d95fb3d-c866-42c8-9db1-fe82f48ccb95",
       "name": "Spring - Blender Open Movie",
       "licence": {
@@ -243,6 +255,7 @@
     },
     {
       "uuid": "6402b77c-b61f-4a06-96ca-c8420a2becf4",
+      "previewPath": "/lazy-static/thumbnails/6402b77c-b61f-4a06-96ca-c8420a2becf4.jpg",
       "url": "https://video.blender.org/videos/watch/6402b77c-b61f-4a06-96ca-c8420a2becf4",
       "name": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
       "licence": {
@@ -263,6 +276,7 @@
     },
     {
       "uuid": "cccc3e60-0291-4ecc-aa56-39b2e2c7d0d5",
+      "previewPath": "/lazy-static/thumbnails/cccc3e60-0291-4ecc-aa56-39b2e2c7d0d5.jpg",
       "url": "https://video.blender.org/videos/watch/cccc3e60-0291-4ecc-aa56-39b2e2c7d0d5",
       "name": "Elephants Dream",
       "licence": {
@@ -283,6 +297,7 @@
     },
     {
       "uuid": "bf1f3fb5-b119-4f9f-9930-8e20e892b898",
+      "previewPath": "/lazy-static/thumbnails/bf1f3fb5-b119-4f9f-9930-8e20e892b898.jpg",
       "url": "https://video.blender.org/videos/watch/bf1f3fb5-b119-4f9f-9930-8e20e892b898",
       "name": "Big Buck Bunny",
       "licence": {
@@ -303,6 +318,7 @@
     },
     {
       "uuid": "8533ea43-4271-4a57-9694-e9d0b35e1aa1",
+      "previewPath": "/lazy-static/thumbnails/8533ea43-4271-4a57-9694-e9d0b35e1aa1.jpg",
       "url": "https://video.blender.org/videos/watch/8533ea43-4271-4a57-9694-e9d0b35e1aa1",
       "name": "Tears of Steel - Blender VFX Open Movie",
       "licence": {
@@ -323,6 +339,7 @@
     },
     {
       "uuid": "0eb052d0-fd51-43e6-aa33-ecdbf77a5d40",
+      "previewPath": "/lazy-static/thumbnails/0eb052d0-fd51-43e6-aa33-ecdbf77a5d40.jpg",
       "url": "https://video.blender.org/videos/watch/0eb052d0-fd51-43e6-aa33-ecdbf77a5d40",
       "name": "Sintel - Third Open Movie by Blender Foundation",
       "licence": {
@@ -343,6 +360,7 @@
     },
     {
       "uuid": "fb70d459-48d2-4db5-adba-813c84f9200a",
+      "previewPath": "/lazy-static/thumbnails/fb70d459-48d2-4db5-adba-813c84f9200a.jpg",
       "url": "https://video.blender.org/videos/watch/fb70d459-48d2-4db5-adba-813c84f9200a",
       "name": "\"Caminandes 2: Gran Dillama\" - Blender Animated Short",
       "licence": {

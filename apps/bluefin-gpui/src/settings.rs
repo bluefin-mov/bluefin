@@ -436,7 +436,11 @@ impl Settings {
                 }
                 rows.push(Row::action(
                     "Navigation",
-                    if tv { "Top bar" } else { "Adaptive" },
+                    if tv {
+                        "Landscape · Top bar"
+                    } else {
+                        "Landscape · Sidebar"
+                    },
                     Op::ToggleNav,
                 ));
                 if self.admin && connected {
@@ -996,7 +1000,12 @@ impl Bluefin {
                 self.reset_scroll();
             }
             Op::PublicSources => self.browse(Shelf::Sources),
-            Op::ToggleNav => self.television = !self.television,
+            Op::ToggleNav => {
+                self.television = !self.television;
+                self.settings.note = super::host::save_top_bar(self.television)
+                    .err()
+                    .unwrap_or_default();
+            }
             Op::Refresh => {
                 self.library.refresh();
                 self.on_device.refresh();
