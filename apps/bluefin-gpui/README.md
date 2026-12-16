@@ -180,6 +180,12 @@ platform icons on macOS with `swift ../bluefin-apple/tools/DrawIcon.swift --all`
 followed by the path to a staging directory. Review the generated assets
 before replacing the checked-in icons.
 
+## Standalone browser app
+
+The [static-site build](site/README.md) runs the shared GPUI client in WebAssembly
+and protects local preferences with a passkey. It requires no Bluefin account
+service or server-side application code.
+
 ## Build for the web
 
 Install the wasm32-unknown-unknown target for nightly and wasm-bindgen-cli 0.2.126.

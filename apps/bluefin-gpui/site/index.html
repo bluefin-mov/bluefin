@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Bluefin</title>
+  <link rel="icon" href="/assets/BUILD_ID/icon.png">
+  <link rel="stylesheet" href="/assets/BUILD_ID/style.css">
+  <script type="module" src="/assets/BUILD_ID/boot.js"></script>
+</head>
+<body>
+  <video id="media" controls playsinline hidden></video>
+  <div id="media-status" role="status"></div>
+  <main id="gate">
+    <section>
+      <img class="mark" src="/assets/BUILD_ID/icon.png" width="96" height="96" alt="">
+      <h1>Bluefin</h1>
+      <p id="hint">Open your private media profile in this browser.</p>
+      <button id="unlock" disabled>
+        <svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="8" cy="14" r="5"/><path d="M12 11 21 2m-4 4 3 3m-6 0 2 2"/></svg>
+        <span>Checking passkey support…</span>
+      </button>
+      <p role="status" id="notice"></p>
+      <details>
+        <summary>Where is my data stored?</summary>
+        <p>Your encrypted preferences stay in this browser. Clearing site data removes them. Your passkey manager may sync your passkey, but your profile stays here.</p>
+        <p>Bluefin has no central account or analytics service. Cloudflare receives site requests. Media providers and connected libraries receive requests for their content.</p>
+        <p><a href="/LICENSE">License</a> · <a href="/font-notices.txt">Fonts</a> · <a rel="noopener noreferrer" href="https://github.com/glopyglerky/bluefin/tree/SOURCE_REF">Source code</a></p>
+      </details>
+      <noscript>Bluefin requires JavaScript and WebAssembly.</noscript>
+    </section>
+  </main>
+</body>
+</html>

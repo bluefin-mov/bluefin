@@ -4,11 +4,7 @@ use wasm_bindgen::JsCast;
 use web_sys::HtmlVideoElement;
 pub fn preferences() -> Result<Availability, String> {
     let err = "Can't read source preferences";
-    let store = web_sys::window()
-        .ok_or(err)?
-        .local_storage()
-        .map_err(|_| err)?
-        .ok_or(err)?;
+    let store = store()?;
     let raw = store
         .get_item("bluefin.freeLibraries.v1")
         .map_err(|_| err)?;
@@ -152,6 +148,17 @@ impl Drop for Player {
     }
 }
 
+#[cfg(feature = "static-site")]
+fn store() -> Result<web_sys::Storage, String> {
+    // The site provides the synchronous Storage methods over an unlocked, encrypted profile.
+    js_sys::Reflect::get(&js_sys::global(), &"bluefinPreferences".into())
+        .ok()
+        .filter(|v| v.is_object())
+        .map(JsCast::unchecked_into)
+        .ok_or_else(|| "Unlock your Bluefin profile first.".into())
+}
+
+#[cfg(not(feature = "static-site"))]
 fn store() -> Result<web_sys::Storage, String> {
     web_sys::window()
         .ok_or("Browser unavailable")?
@@ -232,6 +239,13 @@ impl Drop for RequestGuard {
         self.0.abort();
     }
 }
+#[cfg(feature = "static-site")]
+#[path = "static_catalog.rs"]
+mod standalone;
+#[cfg(feature = "static-site")]
+pub(super) use standalone::public_read;
+
+#[cfg(not(feature = "static-site"))]
 pub(super) async fn public_read(
     input: &Value,
     signal: &web_sys::AbortSignal,
@@ -320,7 +334,9 @@ pub(super) async fn public_read(
 }
 pub fn read_book(item: &Tile) -> Result<Pending, String> {
     let input = preferences()?.book_request(item)?;
-    if super::pairing::native_handoff() && input["operation"] == "freeLibraryReadText" {
+    if (cfg!(feature = "static-site") || super::pairing::native_handoff())
+        && input["operation"] == "freeLibraryReadText"
+    {
         return edition(super::catalog::book_resource(input));
     }
     edition(input)
