@@ -7,12 +7,17 @@ import { extname, join, resolve } from 'node:path'
 const { chromium } = createRequire(import.meta.url)('playwright')
 const root = resolve(process.argv[2])
 const rules = readFileSync(join(root,'_headers'),'utf8').split('\n')
+// A missing URL uses the fallback document. Rules limited to / and
+// /index.html still allow the host to rewrite that response.
+assert.equal(rules[0], '/*')
 const headers = {}
 for (const rule of rules.slice(1)) {
   if (!rule.startsWith('  ')) break
   const key = rule.indexOf(':')
   headers[rule.slice(2,key)] = rule.slice(key+1).trim()
 }
+assert.match(headers['Cache-Control'], /\bno-transform\b/)
+assert.match(headers['Content-Security-Policy'], /script-src 'self' 'wasm-unsafe-eval';/)
 const origin = 'https://bluefin.mov'
 const mime = { '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
 const browser = await chromium.launch({ args: [

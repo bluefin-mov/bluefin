@@ -18,6 +18,9 @@ private val mediaHosts = setOf(
 private val publisherHosts = freeLibrarySourceIds.flatMap(::sourceHosts).toSet() +
     setOf("audiovisual.ec.europa.eu", "radioparadise.com")
 
+private val wikiFields = setOf("action", "format", "formatversion", "origin", "prop", "ppprop",
+    "pithumbsize", "pilimit", "pilicense", "generator", "gsrsearch", "gsrlimit", "gsroffset",
+    "pageids", "exintro", "explaintext", "exchars", "titles")
 private val podcastPage = Regex("""https://podcasts\.apple\.com/us/podcast/[A-Za-z0-9%_-]+/id[0-9]{1,12}(\?i=[0-9]{1,16})?""")
 private val storeLink = Regex("""https://(?:books\.apple\.com/[a-z]{2}/(?:audio)?book|podcasts\.apple\.com/[a-z]{2}/podcast)/id[1-9][0-9]{0,15}""")
 private val podcastReads = listOf(
@@ -86,6 +89,18 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         if (url.length <= 256 && url.matches(Regex("""https://a\.espncdn\.com/i/teamlogos/[A-Za-z0-9_./-]+\.png""")) &&
             ".." !in url && "//" !in url.removePrefix("https://")) return GpuiRoute.NETWORK
         val uri = URI(url)
+        if (url.length <= 8192 && uri.fragment == null && uri.port == -1 && uri.rawUserInfo == null) {
+            val query = uri.rawQuery.orEmpty()
+            if (uri.host == "en.wikipedia.org" && uri.rawPath == "/w/api.php" &&
+                query.startsWith("action=query&format=json&formatversion=2&origin=*&") &&
+                query.split('&').all { it.substringBefore('=') in wikiFields }) return GpuiRoute.NETWORK
+            if (uri.host == "query.wikidata.org" && uri.rawPath == "/sparql" &&
+                query.startsWith("format=json&query=SELECT+DISTINCT+") &&
+                '&' !in query.substringAfter('&')) return GpuiRoute.NETWORK
+            if (uri.host in setOf("upload.wikimedia.org", "thumb.wikimedia.org") &&
+                uri.rawQuery == null && ".." !in uri.path && "//" !in uri.path &&
+                uri.path.matches(Regex("""/wikipedia/(commons|en)/.+\.(?i:png|jpe?g)"""))) return GpuiRoute.NETWORK
+        }
         if (url.length <= 1024 && ".." !in uri.path && "//" !in uri.path &&
             podcastReads.any { it.matches(url) }) return GpuiRoute.NETWORK
         if (uri.host?.matches(Regex("""[a-z0-9-]+(?:\.[a-z0-9-]+)*\.archive\.org""")) == true &&
@@ -97,6 +112,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
     fun publisher(url: String, mainFrame: Boolean, gesture: Boolean): Boolean {
         if (!mainFrame || !gesture || !catalogPublicHttps(url)) return false
         val uri = URI(url)
+        if (url.matches(Regex("""https://en\.wikipedia\.org/\?curid=[1-9][0-9]{0,11}"""))) return true
         if (podcastPage.matches(url) || storeLink.matches(url)) return true
         if (url.length <= 2048 && uri.rawQuery == null && uri.fragment == null &&
             !uri.path.contains("..") && !uri.path.contains('\\') && url.matches(Regex(
@@ -111,7 +127,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val media = mediaHosts.joinToString(" ") { "https://$it" }
         return "default-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; " +
             "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; " +
-            "worker-src $worker; connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ " +
+            "worker-src $worker; connect-src 'self' https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ " +
             "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; media-src ${base}bluefin-media/ $media https://*.archive.org " +
             "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }

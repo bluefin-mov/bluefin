@@ -26,7 +26,7 @@ pub fn preferences() -> Result<Availability, String> {
         order: p.tab_order,
         favorites: p.public_channel_favorites,
         podcast_follows: p.gpui_podcast_follows,
-        glass: p.gpui_glass.unwrap_or(false),
+        glass: p.gpui_glass.unwrap_or(true),
         skip_holidays: p.gpui_skip_holidays.unwrap_or(false),
         top_bar: p.gpui_top_bar.unwrap_or_else(|| {
             cfg!(target_os = "tvos") || std::env::args().any(|a| a == "--television")

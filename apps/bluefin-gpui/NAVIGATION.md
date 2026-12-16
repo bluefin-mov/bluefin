@@ -44,7 +44,7 @@ This inventory covers the shared view in this app, its two web entry points and 
 | 9 | Collections · Collections | Connected box sets and folders → child folders or titles. Connect when unlinked. |
 | 10 | YouTube · YouTube | Recent uploads by topic, Your YouTube, search, pages and official playback or handoff. |
 | 11 | Podcasts · Podcasts | Following, Science & nature, News & society, Video podcasts, Stories & culture and Language lessons. Show → episode list → playback. |
-| 12 | Search · Search | Opens in text entry. Scopes, results, Details, credits, provider links and permitted requests. |
+| 12 | Search · Search | Opens in text entry with category shortcuts. Typing filters locally. Search all catalogs or Return submits to the displayed providers. A connected library can also match titles as you type and authorize requests. Open a result, choose a credit, open a project and use Back to retrace the path. |
 | 13 | Sources · Sources | Device public-library and live-TV choices. Also reached from Settings → Sources → Public libraries and live TV. |
 | 14 | Settings · Settings | Device appearance, Connect, Sources, account, catalog access and conditional administration. |
 

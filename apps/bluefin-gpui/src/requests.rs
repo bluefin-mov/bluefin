@@ -2,6 +2,7 @@
 //! never has playback authority. Only its issuing account may fetch a form.
 use super::*;
 pub(super) mod catalog;
+mod open;
 use bluefin_contract::discovery::{ActionForm, ActionReceipt, DiscoveryPage, SubmitAction};
 use bluefin_contract::public_catalog::{CatalogId, CatalogRecord};
 use bluefin_universal::protocol::{self, Session};
@@ -207,6 +208,7 @@ pub struct Directory {
     metadata: Option<instance::Job<catalog::Page>>,
     next: Option<u32>,
     meta_next: Option<u32>,
+    open_next: Option<u32>,
     scope: search::Scope,
     history: Vec<Tile>,
     panel: Option<Panel>,
@@ -215,6 +217,8 @@ pub struct Directory {
 struct Panel {
     id: String,
     detail: Option<instance::Job<CatalogRecord>>,
+    article: Option<instance::Job<String>>,
+    related: Option<instance::Job<Vec<Tile>>>,
     access: Option<instance::Job<Vec<catalog::Offer>>>,
     offers: Vec<catalog::Offer>,
     links: Vec<Tile>,
@@ -349,12 +353,7 @@ impl Bluefin {
         };
         let state = &mut self.requests;
         let Some(owner) = owner else {
-            if state.owner.is_some() {
-                *state = Directory::default();
-            }
-            if self.detail.as_ref().is_some_and(|t| t.source == SOURCE) {
-                self.detail = None;
-            }
+            self.anonymous_tick(cx);
             return;
         };
         if state.scope != self.finder.scope
@@ -592,10 +591,9 @@ impl Bluefin {
             let count = panel.links.len().min(panel.limit);
             if offset < count {
                 let mut next = panel.links[offset].clone();
-                if let Some(owned) = state
-                    .rows
-                    .iter()
-                    .find(|t| catalog::identity(t) == catalog::identity(&next))
+                if let Some(id) = catalog::identity(&next)
+                    && let Some(owned) =
+                        state.rows.iter().find(|t| catalog::identity(t) == Some(id))
                 {
                     next = owned.clone()
                 }
@@ -704,7 +702,8 @@ impl Bluefin {
         };
         view = view.track_scroll(&p.scroll);
         let compact = width < 680.;
-        let person = matches!(catalog::identity(item), Some(CatalogId::TmdbPerson(_)));
+        let person = item.category == "People"
+            || matches!(catalog::identity(item), Some(CatalogId::TmdbPerson(_)));
         let wide = p.backdrop.as_ref().filter(|url| !self.previews.failed(url));
         let art = wide.or(p.preview.as_ref());
         let square = item.shelf == Shelf::Music;
@@ -790,7 +789,21 @@ impl Bluefin {
                 .when_some(p.form.as_ref().filter(|_| p.choosing), |d, f| {
                     d.child(f.notice.clone())
                 })
-                .when(p.detail.is_some(), |d| d.child("Loading credits…"))
+                .when(p.article.is_some(), |d| d.child("Loading overview…"))
+                .when(p.detail.is_some() || p.related.is_some(), |d| {
+                    d.child("Loading credits…")
+                })
+                .when(item.plan["article"].is_u64(), |d| {
+                    let url = item.source_url.clone();
+                    d.child(
+                        div()
+                            .id("wiki-source")
+                            .text_xs()
+                            .cursor_pointer()
+                            .child(item.credit.clone())
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                })
                 .when(p.loading.is_some(), |d| d.child("Loading options…"))
                 .when(p.sending.is_some(), |d| d.child("Sending request…"))
                 .when(!p.note.is_empty(), |d| d.child(p.note.clone())),
@@ -891,6 +904,8 @@ impl Bluefin {
             } else if credit.is_some() && i == credits_start {
                 Some(if person {
                     "Filmography"
+                } else if item.category == "Franchises" {
+                    "In this collection"
                 } else if item.shelf == Shelf::Music {
                     "Related music"
                 } else {

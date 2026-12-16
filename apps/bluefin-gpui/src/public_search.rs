@@ -155,6 +155,19 @@ pub(super) struct Directory {
 }
 
 impl Directory {
+    #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+    pub(super) fn podcast(&self, key: &str) -> Option<(&Tile, String)> {
+        let search = self.search.as_ref().filter(|s| s.podcasts)?;
+        let row = self.rows.iter().find(|row| {
+            row.id == key
+                && row.source == podcasts::SOURCE
+                && row.shelf == Shelf::Podcasts
+                && row.parent.is_none()
+                && row.action == Action::Browse
+        })?;
+        Some((row, search.storefront()))
+    }
+
     pub fn allows_preview(&self, url: &str) -> bool {
         self.rows
             .iter()
@@ -352,9 +365,11 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> bool {
         let listing = selected.source == apple::BOOKS
-            || (selected.source == podcasts::SOURCE && selected.action == Action::Open);
+            || (!podcasts::BROWSE_DIRECTORY
+                && selected.source == podcasts::SOURCE
+                && selected.action == Action::Open);
         if !listing && selected.source != editions::ARCHIVE {
-            // A reviewed show goes through the existing episode directory.
+            // In-app shows go through the episode directory.
             return false;
         }
         self.close_detail();

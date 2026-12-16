@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {providerBytes, jpegText} from '../site/provider.js'
+import {providerBytes, jpegText} from '../provider.js'
 
 test('static catalog bounds streams and never sends credentials or follows redirects', async t => {
   const original = globalThis.location

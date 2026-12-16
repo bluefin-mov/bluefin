@@ -23,6 +23,21 @@ fn response(entries: Vec<Value>) -> Value {
     json!({"resultCount":entries.len(), "results":entries})
 }
 
+impl Directory {
+    pub(crate) fn browser_podcast_fixture() -> Self {
+        let p = Availability {
+            country: "CA".into(),
+            ..prefs()
+        };
+        Self {
+            search: Search::new(Shelf::Search, Shelf::Search, "Ocean", &p),
+            // Exercise the standalone browser's Apple mapping on the native test harness.
+            rows: vec![apple::tile(Shelf::Podcasts, &p.country, &show(42), true).unwrap()],
+            ..Default::default()
+        }
+    }
+}
+
 #[test]
 fn eligibility_and_query_changes_never_start_requests() {
     let mut p = prefs();
@@ -103,7 +118,7 @@ fn pauses_preserve_rows_and_defer_incomplete_pages_until_the_next_action() {
 }
 
 #[test]
-fn apple_entities_are_distinct_and_only_curated_shows_gain_browse() {
+fn apple_entities_are_distinct_and_only_static_browsers_expand_the_reviewed_directory() {
     let term = "L'été & author=Ocean?limit=1";
     let q = apple::url(Shelf::Audiobooks, term, "CA", 30).unwrap();
     assert_eq!(q.host_str(), Some("itunes.apple.com"));
@@ -141,7 +156,12 @@ fn apple_entities_are_distinct_and_only_curated_shows_gain_browse() {
         shows[0].source_url,
         "https://podcasts.apple.com/ca/podcast/id42"
     );
-    assert_eq!(shows[0].action, Action::Open);
+    let action = if cfg!(all(target_family = "wasm", feature = "static-site")) {
+        Action::Browse
+    } else {
+        Action::Open
+    };
+    assert_eq!(shows[0].action, action);
     assert_eq!(shows[1].title, "ESOcast HD");
     assert_eq!(shows[1].action, Action::Browse);
     assert_ne!(shows[1].preview.as_deref(), Some(ART));
