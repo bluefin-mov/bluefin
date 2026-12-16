@@ -79,7 +79,7 @@ The installation reference and Helm chart retain upstream artifact locations. Im
 
 ## Migrating from Jellyfin
 
-Database adoption is one-way. Back up the entire data and configuration state, including database WAL/SHM companions, before attempting it. Never run two servers against the same database. Read the [migration procedure](docs/INSTALL.md#migrate-an-existing-jellyfin-installation), [adoption matrix](gates/adoption/README.md), and [upgrade notes](docs/UPGRADING.md). Rollback requires the original backup; it cannot recover new activity recorded after adoption.
+Database adoption is one-way. Back up the entire data and configuration state, including database WAL/SHM companions, before attempting it. Never run two servers against the same database. Read the [migration procedure](docs/INSTALL.md#migrate-an-existing-jellyfin-installation), [adoption matrix](gates/adoption/README.md), [upgrade notes](docs/UPGRADING.md), and [Jellyfin export guide](docs/EXPORT.md). Rollback requires the original backup; it cannot recover new activity recorded after adoption.
 
 ## Source map
 
