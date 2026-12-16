@@ -42,6 +42,50 @@ async fn anonymous_nonadmin_and_api_key_cannot_use_viewer_discovery_or_admin_con
 }
 
 #[tokio::test]
+async fn session_catalog_capabilities_follow_the_current_request_and_viewer_grant() {
+    use ferrofin_api::test_support::{
+        authed_fake_state, authenticated_user_info, user_session_state_with_plugins,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let service = DiscoveryService::open(&root.path().join("private.json")).unwrap();
+    let viewer_id = authenticated_user_info().user_id();
+    let session = "fixture-current-catalog-session";
+    // Capabilities are local. A reachable provider is neither required nor contacted.
+    let settings = serde_json::from_value(json!({
+        "expectedRevision": 0, "enabled": true, "exposeToClients": true,
+        "baseUrl": "http://127.0.0.1:9876", "allowLocalHttp": true, "sessionCatalog": true,
+        "viewers": [{"userId": viewer_id, "upstreamUserId": 7, "search": true, "requests": false}]
+    }))
+    .unwrap();
+    service.save(settings).await.unwrap();
+    let signed_in = user_session_state_with_plugins(fake_state().plugins.clone(), session);
+    // The two requests have the same user ID. A previous successful lookup
+    // must not authorize the next request when it has no session token.
+    for (state, current) in [(signed_in, true), (authed_fake_state(), false)] {
+        let response = create_router(state.with_discovery(service.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri("/Bluefin/Capabilities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(session));
+        let caps: Value = serde_json::from_slice(&bytes).unwrap();
+        if current {
+            assert_eq!(caps["discovery"]["search"], true);
+            assert_eq!(caps["discovery"]["requests"], false);
+        } else {
+            assert!(caps["discovery"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
 async fn admin_write_is_cas_write_only_and_unknown_request_fields_cannot_elevate() {
     let root = tempfile::tempdir().unwrap();
     let service = DiscoveryService::open(&root.path().join("private.json")).unwrap();
