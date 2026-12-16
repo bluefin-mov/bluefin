@@ -1,0 +1,42 @@
+// Assemble a static-only upload. Precompress the module once. A .bin extension
+// avoids implicit Content-Encoding and allows the client to stream the decode.
+import { createHash } from 'node:crypto'
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { gzipSync, gunzipSync } from 'node:zlib'
+
+const stage = process.argv[2]
+const build = join(stage, 'assets', 'build')
+const raw = join(stage, 'bluefin_gpui_bg.wasm')
+const wasm = readFileSync(raw)
+if (!WebAssembly.validate(wasm)) throw Error('Invalid WebAssembly')
+const compressed = gzipSync(wasm, { level: 9 })
+if (!gunzipSync(compressed).equals(wasm)) throw Error('Compressed module mismatch')
+mkdirSync(build, { recursive: true })
+writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)
+rmSync(raw)
+rmSync(join(stage, 'README.md'))
+for (const name of ['snippets', 'bluefin_gpui.js']) renameSync(join(stage, name), join(build, name))
+for (const name of ['vault.js', 'style.css']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['navy', 'silver', 'periwinkle']) {
+  copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
+}
+copyFileSync('../bluefin-universal/assets/bluefin-app-512.png', join(build, 'icon.png'))
+const digest = 'sha256-' + createHash('sha256').update(compressed).digest('base64')
+writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest))
+const hash = createHash('sha256')
+for (const name of readdirSync(build, { recursive: true }).sort()) {
+  const file = join(build, name)
+  if (statSync(file).isFile()) hash.update(name).update('\0').update(createHash('sha256').update(readFileSync(file)).digest())
+}
+const id = hash.digest('hex').slice(0, 24)
+renameSync(build, join(stage, 'assets', id))
+const ref = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+writeFileSync(join(stage, 'index.html'), readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id).replace('SOURCE_REF', ref))
+copyFileSync('site/_headers', join(stage, '_headers'))
+writeFileSync(join(stage, '404.html'), '<!doctype html><title>Bluefin</title><a href="/">Open Bluefin</a>')
+for (const file of readdirSync(stage, { recursive: true })) {
+  if (statSync(join(stage, file)).size > 25 * 1024 * 1024) throw Error('Cloudflare file limit exceeded by ' + file)
+}
+console.log('Bluefin static build', id, wasm.length, 'bytes compressed to', compressed.length)

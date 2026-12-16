@@ -94,6 +94,8 @@ enum Op {
     Refresh,
     StartTask(String),
     ToggleNav,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    LockBrowser,
     ToggleGlass,
     #[cfg(target_family = "wasm")]
     NativeView,
@@ -486,6 +488,12 @@ impl Settings {
                     "Liquid Glass",
                     if glass { "On" } else { "Off" },
                     Op::ToggleGlass,
+                ));
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                rows.push(Row::action(
+                    "Lock Bluefin",
+                    "Require your passkey to reopen this profile",
+                    Op::LockBrowser,
                 ));
                 #[cfg(target_family = "wasm")]
                 if attached::available() {
@@ -1094,6 +1102,14 @@ impl Bluefin {
             Op::PublicSources => self.browse(Shelf::Sources),
             #[cfg(target_family = "wasm")]
             Op::NativeView => host::notify_host("bluefin-native"),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::LockBrowser => {
+                if let (Some(w), Ok(event)) =
+                    (web_sys::window(), web_sys::Event::new("bluefin-lock"))
+                {
+                    let _ = w.dispatch_event(&event);
+                }
+            }
             Op::ToggleGlass => {
                 let enabled = !self.preferences.glass;
                 match super::host::save_glass(enabled) {

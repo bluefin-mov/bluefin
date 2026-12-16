@@ -1,4 +1,6 @@
 //! Shared GPUI surface. Source policy, identities and playback stay in Bluefin's shared core.
+#[cfg(all(target_family = "wasm", feature = "static-site", feature = "web-admin"))]
+compile_error!("The static site must never include the server administration editor.");
 mod attached;
 mod catalog;
 mod channels;

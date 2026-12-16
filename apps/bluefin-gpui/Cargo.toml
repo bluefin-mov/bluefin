@@ -11,6 +11,7 @@ publish = false
 render-tests = ["gpui_platform/bench-support","gpui/test-support"]
 # Server-hosted web distribution only. Leave off for every packaged client.
 web-admin = []
+static-site = []
 
 [lib]
 crate-type = ["rlib", "cdylib"]

@@ -40,6 +40,9 @@ impl Drop for Guard {
 }
 
 pub(super) fn base() -> Option<Url> {
+    if cfg!(feature = "static-site") {
+        return None;
+    }
     instance::origin().or_else(|| {
         let origin = web_sys::window()?.location().origin().ok()?;
         if origin == "https://appassets.androidplatform.net" {

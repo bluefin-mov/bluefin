@@ -17,8 +17,9 @@ export BLUEFIN_MESH_POLICY_JSON=${BLUEFIN_MESH_POLICY_JSON:-$(cat ../bluefin-uni
 features=()
 case "${2:-}" in
     "") ;;
+    --static-site) features+=(--features static-site) ;;
     --web-admin) features+=(--features web-admin) ;;
-    *) echo "Usage: $0 [destination] [--web-admin]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [destination] [--web-admin|--static-site]" >&2; exit 2 ;;
 esac
 cargo +nightly build "${features[@]}" --profile web-release --locked --lib --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir "$stage" \
@@ -26,5 +27,8 @@ wasm-bindgen --target web --no-typescript --out-dir "$stage" \
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
 if [[ ${2:-} == --web-admin ]]; then
     printf '%s\n' 'Server dashboard only' > "$stage/web-admin.txt"
+fi
+if [[ ${2:-} == --static-site ]]; then
+    node site/package.mjs "$stage"
 fi
 mv "$stage" "$dest"
