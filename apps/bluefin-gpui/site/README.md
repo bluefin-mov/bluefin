@@ -17,6 +17,12 @@ The test rejects third-party traffic at startup, exercises cancellation, creates
 passkey, renders the GPUI canvas, saves a preference, locks and reopens the
 profile, and verifies rejection of tampered ciphertext.
 
+The entry screen supports an install prompt when the browser provides one.
+On iPhone and iPad, Add to Home Screen explains the Safari Share action.
+The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector
+outline. Home-screen caches can keep the icon selected at installation.
+The browser follows changes to the system motion preference during a session.
+
 ## Hosting
 
 Upload the **contents** of the generated directory as Cloudflare Workers Static

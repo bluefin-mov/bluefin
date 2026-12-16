@@ -4,9 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#071828" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#a2acb0" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-title" content="Bluefin">
+  <meta name="mobile-web-app-capable" content="yes">
   <title>Bluefin</title>
-  <link rel="icon" href="/assets/BUILD_ID/mark.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/assets/BUILD_ID/icon.png">
+  <link rel="icon" sizes="any" href="/assets/BUILD_ID/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="1024x1024" href="/assets/BUILD_ID/bluefin-dark.png">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/assets/BUILD_ID/style.css">
   <script type="module" src="/assets/BUILD_ID/boot.js"></script>
 </head>
@@ -14,31 +20,34 @@
   <video id="media" controls playsinline hidden></video>
   <div id="media-status" role="status"></div>
   <main id="gate">
-    <div class="sea" aria-hidden="true"></div>
-    <div class="mast">
-      <button id="about" class="subtle" aria-haspopup="dialog">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.8 5.3V11Q4 18 12 22q8-4 8.2-11V5.3L12 2ZM8.7 11.6l2.4 2.5 4.6-5"/></svg>
-        Privacy
-      </button>
-    </div>
-    <section>
-      <h1>
-        <svg viewBox="200 210 610 610" aria-hidden="true"><path fill="currentColor" stroke="none" d="M225 604C388 534 410 344 620 239C580 399 670 554 790 604C560 554 420 687 225 604Z"/><path class="wake" stroke-width="22" d="M235 724C430 789 575 644 790 712M235 784C430 849 575 704 790 772"/></svg>
-        Bluefin
-      </h1>
-      <p id="hint">Bluefin is a private media player for movies, music, books, podcasts and live TV.</p>
-      <div class="actions">
-        <button id="unlock" disabled>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.8" cy="16.2" r="5.1"/><path d="M11.5 12.5 21 3m-4 4 3 3m-6 0 2 2"/></svg>
-          <span>Checking passkey support…</span>
-        </button>
-        <button id="existing" hidden>
-          Use existing passkey
-        </button>
+    <div class="welcome">
+      <div class="identity" aria-hidden="true">
+        <img class="signature" alt="" src="/assets/BUILD_ID/bluefin.svg" width="128" height="128">
       </div>
-      <p role="status" id="notice"></p>
-      <noscript>Bluefin requires JavaScript and WebAssembly.</noscript>
-    </section>
+      <section aria-labelledby="title">
+        <h1 id="title">Bluefin</h1>
+        <p id="hint">A private player for your movies, music, books, podcasts and live TV.</p>
+        <div class="actions">
+          <button id="unlock" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8.6" cy="6.5" r="3.6"/><path d="M13 14.2a11 11 0 0 0-4.4-1C4.5 13.2 1.5 15.5 1.5 19v1h10.8"/><circle cx="18.5" cy="11.6" r="3.2"/><path d="M18.5 15v6.4l1.7-1.8-1.7-1.8 1.6-1.7"/></svg>
+            <span>Checking passkey support…</span>
+          </button>
+          <button id="existing" hidden>Use existing passkey</button>
+        </div>
+        <p role="status" id="notice"></p>
+        <noscript>Bluefin requires JavaScript and WebAssembly.</noscript>
+        <nav aria-label="More options">
+          <button id="install">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M12 7.8v8.4M7.8 12h8.4"/></svg>
+            Add to Home Screen
+          </button>
+          <button id="about" aria-haspopup="dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5.4v5.5Q4 18 12 22q8-4 8-11.1V5.4L12 2ZM8.7 11.6l2.4 2.5 4.6-5"/></svg>
+            Privacy
+          </button>
+        </nav>
+      </section>
+    </div>
     <dialog id="privacy" aria-labelledby="privacy-title">
       <form method="dialog"><button class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button></form>
       <h2 id="privacy-title">Privacy in Bluefin</h2>
@@ -48,5 +57,12 @@
       <footer><a href="/LICENSE" download>License</a><a href="/font-notices.txt" download>Fonts</a><a href="/assets/BUILD_ID/source.tar.gz" download>Source code</a></footer>
     </dialog>
   </main>
+  <dialog id="install-guide" aria-labelledby="install-title">
+    <form method="dialog"><button class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button></form>
+    <h2 id="install-title">Add to Home Screen</h2>
+    <ol id="steps"></ol>
+    <p>Choose <strong>Use existing passkey</strong> if the app opens with a new profile. Connected libraries stay in the browser where you linked them.</p>
+    <form method="dialog"><button class="done">Got it</button></form>
+  </dialog>
 </body>
 </html>

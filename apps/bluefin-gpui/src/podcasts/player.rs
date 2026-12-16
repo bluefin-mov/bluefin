@@ -83,7 +83,7 @@ impl Bluefin {
                 });
             }));
         }
-        let size = w.viewport_size();
+        let size = crate::visible_area(w).size;
         let short = size.height < px(475.);
         let edge = f32::from(size.height).min(size.width.into()) * if short { 0.34 } else { 0.54 };
         let mut page = div().flex().flex_col().size_full().gap_2().child(

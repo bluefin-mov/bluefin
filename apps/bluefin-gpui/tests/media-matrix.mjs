@@ -16,7 +16,7 @@ for (const line of readFileSync(join(root, '_headers'), 'utf8').split('\n').slic
   const colon = line.indexOf(':')
   headers[line.slice(2, colon)] = line.slice(colon + 1).trim()
 }
-const mime = { '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
+const mime = { '.woff2':'font/woff2', '.webmanifest':'application/manifest+json', '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
 
 async function openApp(page) {
   // Use the release's own CSP and browser CORS. Only the static origin is served from disk.
@@ -115,6 +115,18 @@ async function exercise(page, name, shot) {
     }
     await afterResponse(/\.txt(?:\?|$)/, () => tap(136, 604))
     const body = () => page.screenshot({clip:{x:20,y:65,width:350,height:675}})
+    await shot('cover')
+    const input = await page.context().newCDPSession(page)
+    const fingers = (type, points) => input.send('Input.dispatchTouchEvent', {
+      type: 'touch'+type, touchPoints: points.map((x,id) => ({ x, y:375, id }))
+    })
+    const gesture = async (start, end, cancel = false) => {
+      await fingers('Start', start)
+      for (let i=1; i<=5; ++i) await fingers('Move', start.map((x,j) => x+(end[j]-x)*i/5))
+      await fingers(cancel?'Cancel':'End', [])
+      await page.waitForTimeout(650)
+    }
+    await gesture([300],[60])
     await shot('read')
     const one = await body()
     await tap(331, 810)
@@ -123,6 +135,19 @@ async function exercise(page, name, shot) {
     assert(!two.equals(one), 'Next did not change the text')
     await tap(55, 810)
     assert((await body()).equals(one), 'Prev did not restore the first page')
+    await gesture([300],[100],true)
+    assert((await body()).equals(one), 'Cancelled swipe turned the page')
+    await gesture([135,245],[104,276])
+    const zoomed = await body()
+    await shot('zoom')
+    assert(!zoomed.equals(one), 'Pinch did not resize the page')
+    await gesture([104,276],[135,245])
+    assert((await body()).equals(one), 'Reverse pinch lost the reading position')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await gesture([310],[80])
+    assert((await body()).equals(two), 'Reduced motion forward swipe skipped a page')
+    await gesture([80],[310])
+    assert((await body()).equals(one), 'Reduced motion backward swipe lost the page')
     await tap(62, 32)
     assert(!(await body()).equals(one), 'Library did not exit the reader')
     return shot('back')

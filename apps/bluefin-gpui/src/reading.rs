@@ -1,17 +1,27 @@
 //! Complete public texts. Keep one verified copy and index the pages into it.
 use super::*;
+mod leaf;
 use gpui::{IndentAdjustment, LineFragment, LineWrapper, Pixels};
+use leaf::{Gesture, Turn};
 
 pub(super) struct Reader {
     tile: Tile,
     pending: Option<host::Pending>,
     error: String,
     text: String,
+    original: Option<String>,
+    plain: bool,
     pages: Vec<Range<usize>>,
     page: usize,
     layout: Option<PageLayout>,
     scroll: ScrollHandle,
     credits: bool,
+    cover: Option<Arc<RenderImage>>,
+    closed: bool,
+    zoom: f32,
+    turn_animation: Option<Turn>,
+    touch: Gesture,
+    anchor: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -23,8 +33,8 @@ struct PageLayout {
 }
 
 impl PageLayout {
-    fn new(w: &Window, tv: bool) -> Self {
-        let size = w.viewport_size();
+    fn new(w: &Window, tv: bool, zoom: f32) -> Self {
+        let size = crate::visible_area(w).size;
         let compact = size.width < px(940.) || size.height < px(540.);
         let (margin, max_width, font, line) = if compact {
             (10., 720., 18., 27.)
@@ -34,8 +44,10 @@ impl PageLayout {
             (22., 760., 20., 31.)
         };
         // Reserve the header, page controls and their spacing on both axes.
-        let width = (size.width - px(2. * margin + 24.)).clamp(px(80.), px(max_width));
-        let height = size.height - px(2. * margin + 120.);
+        let font = (font * zoom).round();
+        let line = (line * zoom).round();
+        let width = (size.width - px(2. * margin + 48.)).clamp(px(80.), px(max_width));
+        let height = size.height - px(2. * margin + 166.);
         Self {
             width,
             font: px(font),
@@ -80,11 +92,47 @@ impl PageLayout {
     }
 }
 
+// The OCR export of Standard Ebooks includes the scanned jacket and
+// boilerplate as body text. Keep the verified original available under Info.
+// Never guess where the introduction ends in an unfamiliar transcription.
+fn reading_copy(raw: &str) -> Option<String> {
+    let (notice, body) = raw.split_once("standardebooks.org.")?;
+    if notice.len() > 4096
+        || !notice.contains("This ebook is the product of many hours")
+        || !notice.contains("Standard Ebooks is a volunteer-driven project")
+        || body.trim().is_empty()
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut previous = 0;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            previous = 0;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if previous == 0 {
+                "\n\n"
+            } else if previous >= 42 {
+                " "
+            } else {
+                "\n"
+            });
+        }
+        previous = line.chars().count();
+        out.push_str(line);
+    }
+    Some(out)
+}
+
 impl Reader {
     pub(super) fn synchronize(&mut self, prefs: &Availability, cx: &mut Context<Bluefin>) {
         if !prefs.permits(&self.tile) {
             self.pending = None;
             self.text.clear();
+            self.original = None;
             self.pages.clear();
             self.error = "This edition is unavailable with the current source choices.".into();
             return;
@@ -98,6 +146,11 @@ impl Reader {
                     self.tile = file;
                 } else {
                     self.text = host::preferences()?.book_text(&self.tile, &response)?;
+                    if self.tile.source == editions::ARCHIVE
+                        && let Some(prose) = reading_copy(&self.text)
+                    {
+                        self.original = Some(std::mem::replace(&mut self.text, prose));
+                    }
                 }
                 Ok(())
             }) {
@@ -113,20 +166,34 @@ impl Reader {
         if self.text.is_empty() || self.layout == Some(layout) {
             return;
         }
-        let font = if cfg!(target_family = "wasm") {
-            gpui::font("Inter")
-        } else {
+        let font = if cfg!(target_os = "tvos") {
             w.text_style().font()
+        } else {
+            gpui::font("Lora")
         };
         let mut wrapper = cx.text_system().line_wrapper(font, layout.font);
-        let anchor = self.pages.get(self.page).map_or(0, |r| r.start);
+        // Pin the reading position across several consecutive zoom steps.
+        let anchor = self.anchor;
+        self.turn_animation = None;
         self.pages = layout.pages(&self.text, &mut wrapper);
-        self.page = self.pages.partition_point(|p| p.end <= anchor);
+        self.page = self
+            .pages
+            .partition_point(|p| p.end <= anchor)
+            .min(self.pages.len().saturating_sub(1));
         self.scroll.set_offset(Default::default());
         self.layout = Some(layout);
     }
 
     fn turn(&mut self, forward: bool) {
+        if self.closed && !self.credits {
+            if forward && !self.pages.is_empty() {
+                self.closed = false;
+                self.turn_animation = Some(Turn::new(None, true));
+            }
+            return;
+        }
+        let old = self.page;
+        let before = self.scroll.offset().y;
         // A fallback font or a small window can add an extra line. Never
         // jump past it, including on a remote with no touch scrolling.
         let mut offset = self.scroll.offset();
@@ -144,6 +211,15 @@ impl Reader {
         } else if !self.credits && !forward && self.page > 0 {
             self.page -= 1;
             self.scroll.scroll_to_bottom();
+        } else if !forward && self.page == 0 && !self.credits && !self.pages.is_empty() {
+            self.closed = true;
+        }
+        if self.closed || self.page != old {
+            self.anchor = self.pages.get(self.page).map_or(0, |r| r.start);
+            self.turn_animation = Some(Turn {
+                offset: before,
+                ..Turn::new(Some(old), forward)
+            });
         }
         self.scroll.set_offset(offset);
     }
@@ -155,11 +231,20 @@ impl Bluefin {
             Ok(job) => (Some(job), String::new()),
             Err(e) => (None, e),
         };
+        let cover = self.artwork(&tile);
         self.reader = Some(Reader {
+            cover,
+            closed: true,
+            zoom: 1.,
+            turn_animation: None,
+            touch: Default::default(),
+            anchor: 0,
             tile,
             pending,
             error,
             text: String::new(),
+            original: None,
+            plain: false,
             pages: vec![],
             page: 0,
             layout: None,
@@ -172,7 +257,27 @@ impl Bluefin {
         let Some(reader) = &mut self.reader else {
             return;
         };
+        reader.turn_animation = None;
         match key {
+            "+" | "=" | "-" | "0" if !reader.credits => {
+                reader.zoom = match key {
+                    "0" => 1.,
+                    "-" => reader.zoom - 0.12,
+                    _ => reader.zoom + 0.12,
+                }
+                .clamp(0.78, 1.85);
+            }
+            "f" if reader.credits && reader.original.is_some() => {
+                let Some(original) = reader.original.as_mut() else {
+                    return;
+                };
+                reader.anchor = ((reader.anchor as f64 / reader.text.len().max(1) as f64)
+                    * original.len() as f64) as usize;
+                std::mem::swap(&mut reader.text, original);
+                reader.plain = !reader.plain;
+                reader.credits = false;
+                reader.layout = None;
+            }
             "escape" | "back" if !reader.credits => self.reader = None,
             "escape" | "back" | "i" | "info" => {
                 reader.credits = !reader.credits;
@@ -186,11 +291,13 @@ impl Bluefin {
             "enter" | "space" | "right" | "down" | "pagedown" => reader.turn(true),
             "left" | "up" | "pageup" => reader.turn(false),
             "home" | "end" if !reader.credits => {
+                reader.closed = false;
                 reader.page = if key == "home" {
                     0
                 } else {
                     reader.pages.len().saturating_sub(1)
                 };
+                reader.anchor = reader.pages.get(reader.page).map_or(0, |r| r.start);
                 reader.scroll.set_offset(Default::default());
             }
             _ => {}
@@ -199,16 +306,35 @@ impl Bluefin {
 
     pub(super) fn reader(
         &mut self,
-        w: &Window,
+        w: &mut Window,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let layout = PageLayout::new(w, cfg!(target_os = "tvos") || self.television);
+        let tv = cfg!(target_os = "tvos") || self.television;
+        let layout = PageLayout::new(w, tv, self.reader.as_ref().unwrap().zoom);
+        let size = crate::visible_area(w).size;
+        let margin = if size.width < px(940.) || size.height < px(540.) {
+            10.
+        } else if tv {
+            32.
+        } else {
+            22.
+        };
+        let width = layout.width + px(48.);
+        let height = (size.height - px(2. * margin + 116.)).max(px(48.));
         self.reader.as_mut().unwrap().reflow(layout, w, cx);
         let reader = self.reader.as_ref().unwrap();
         let url = reader.tile.source_url.clone();
         let control = |id, label, key| {
             self.button(id, label, ink)
+                .when(
+                    matches!(id, "next-page" | "previous-page" | "smaller" | "larger"),
+                    |d| {
+                        d.px_0()
+                            .w(px(if size.width >= px(360.) { 58. } else { 44. }))
+                            .text_lg()
+                    },
+                )
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.reader_key(key, w, cx);
                     this.changed(cx);
@@ -240,7 +366,14 @@ impl Bluefin {
                     .overflow_hidden()
                     .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(reader.tile.title.clone()),
+                    .child(
+                        reader
+                            .tile
+                            .title
+                            .split_once(" by ")
+                            .map_or(reader.tile.title.as_str(), |p| p.0)
+                            .to_owned(),
+                    ),
             )
             .when(!reader.credits, |d| {
                 d.child(control("book-info", "Info", "i"))
@@ -263,6 +396,17 @@ impl Bluefin {
             .justify_between();
         if reader.credits {
             body = body.child(reader.tile.credit.clone());
+            if reader.original.is_some() {
+                footer = footer.child(control(
+                    "format-reader",
+                    if reader.plain {
+                        "Reading view"
+                    } else {
+                        "Original text"
+                    },
+                    "f",
+                ));
+            }
             footer = footer.child(source());
         } else if reader.pending.is_some() {
             body = body.child("Loading the complete book…");
@@ -271,36 +415,71 @@ impl Bluefin {
             footer = footer
                 .child(control("retry-reader", "Try again", "enter"))
                 .child(source());
-        } else if let Some(range) = reader.pages.get(reader.page) {
-            // Keep CRLF in the verified backing text. GPUI breaks on LF.
-            body = body.child(
-                reader.text[range.clone()]
-                    .trim_start_matches(['\r', '\n'])
-                    .trim_end()
-                    .replace('\r', ""),
-            );
-            footer = footer
-                .child(
-                    control("previous-page", "‹ Prev", "left")
-                        .when(reader.page == 0, |d| d.opacity(0.45)),
-                )
-                .child(div().text_sm().child(format!(
-                    "{} / {}",
-                    reader.page + 1,
-                    reader.pages.len()
-                )))
-                .child(
-                    control("next-page", "Next ›", "right")
-                        .when(reader.page + 1 == reader.pages.len(), |d| d.opacity(0.45)),
-                );
+        } else if !reader.pages.is_empty() {
+            let total = reader.pages.len();
+            let mut scene = reader.spread(width, height, ink, w, cx).id("reading-stage");
+            #[cfg(not(target_os = "tvos"))]
+            {
+                scene = scene.on_pinch(cx.listener(|this, e: &gpui::PinchEvent, _, cx| {
+                    if let Some(r) = &mut this.reader {
+                        let next =
+                            (r.touch.wheel.unwrap_or(r.zoom) * (1. + e.delta)).clamp(0.78, 1.85);
+                        match e.phase {
+                            gpui::TouchPhase::Ended => {
+                                r.zoom = next;
+                                r.touch.wheel = None;
+                            }
+                            gpui::TouchPhase::Cancelled => r.touch.wheel = None,
+                            _ => r.touch.wheel = Some(next),
+                        }
+                        cx.notify()
+                    }
+                }));
+            }
+            if reader.closed {
+                scene = scene
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.reader_key("right", w, cx);
+                        this.changed(cx);
+                    }));
+                footer = footer
+                    .child(div().text_sm().child(if tv {
+                        "Select to open"
+                    } else {
+                        "Swipe to open"
+                    }))
+                    .child(control("open-cover", "Open ›", "right"));
+            } else {
+                let counter = div()
+                    .text_sm()
+                    .child(format!("{} / {}", reader.page + 1, total));
+                footer = footer
+                    .child(control("previous-page", "‹", "left"))
+                    .child(control("smaller", "A−", "-"))
+                    .child(counter)
+                    .child(control("larger", "A+", "+"))
+                    .child(
+                        control("next-page", "›", "right")
+                            .when(reader.page + 1 == total, |d| d.opacity(0.45)),
+                    );
+            }
+            body = div()
+                .id("reader-content")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(scene);
         }
         div().size_full().flex().justify_center().child(
             div()
-                .w(layout.width)
+                .w(width)
                 .h_full()
                 .flex()
                 .flex_col()
-                .gap(px(12.))
+                .gap(px(8.))
                 .child(header)
                 .child(body)
                 .child(footer),
@@ -315,6 +494,17 @@ mod tests {
         HeadlessAppContext, PlatformInput, TouchEvent, TouchId, TouchPhase, WindowHandle, point,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn optional_reading_view_only_recognizes_marked_front_matter() {
+        let text = "Title\n\nThis ebook is the product of many hours\nStandard Ebooks is a volunteer-driven project\nstandardebooks.org.\n\nA chapter\n\n\nFirst paragraph.\n\nAnother paragraph.";
+        assert_eq!(
+            reading_copy(text).as_deref(),
+            Some("A chapter\n\nFirst paragraph.\n\nAnother paragraph.")
+        );
+        assert!(reading_copy("An introduction. See standardebooks.org.\nForeword").is_none());
+        assert!(reading_copy(text.split_once("standardebooks.org.").unwrap().0).is_none());
+    }
 
     #[test]
     fn pagination_preserves_every_utf8_byte_and_never_stalls() {
@@ -451,6 +641,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(70));
             std::thread::sleep(Duration::from_millis(20));
         }
+        key(&mut app, window, "right"); // open the cover
         key(&mut app, window, "right");
         window
             .update(&mut app, |root, _, _| {
@@ -528,7 +719,7 @@ mod tests {
                 let pages = window
                     .update(&mut app, |root, _, _| {
                         let r = root.reader.as_ref().unwrap();
-                        assert!(r.scroll.bounds().size.height > px(400.));
+                        assert!(r.closed);
                         assert!(r.pages.len() > 10);
                         assert_eq!(r.page, 0);
                         assert_eq!(
@@ -552,6 +743,14 @@ mod tests {
                         .update(app, |root, _, _| root.reader.as_ref().unwrap().page)
                         .unwrap()
                 };
+                key(&mut app, window, "right"); // open the cover
+                window
+                    .update(&mut app, |root, _, _| {
+                        assert!(
+                            root.reader.as_ref().unwrap().scroll.bounds().size.height > px(400.)
+                        )
+                    })
+                    .unwrap();
                 if tv {
                     key(&mut app, window, "right");
                 } else {

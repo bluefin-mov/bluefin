@@ -33,3 +33,9 @@ and circles retain circular ends. The glass pass samples a bounded copy of the
 scene. Solid tints remain available on other renderers. An additional local
 shadow protects title contrast on wide art without dimming the entire image.
 An empty SVG layout skips atlas allocation until the next measured frame.
+
+Raw contact listeners run before gesture recognition. The reader and the
+sliding navigation strip claim only contacts beginning inside their bounds
+and track the original pointer IDs through release or cancellation. Unclaimed
+contacts continue to the existing recognizer. Keep this hook together with
+the MouseEvent implementation for TouchEvent when rebasing the GPUI fork.

@@ -28,9 +28,11 @@ mod host;
 mod instance;
 mod jacket;
 mod material;
+mod motion;
 mod navigation;
 #[cfg(all(test, feature = "render-tests"))]
 mod navigation_audit;
+mod strip;
 mod surface;
 use navigation::{Entry, Layout};
 #[cfg(not(target_family = "wasm"))]
@@ -65,8 +67,32 @@ fn decode(bytes: &[u8]) -> Arc<RenderImage> {
             .to_rgba8(),
     )
 }
-fn fin() -> gpui::Svg {
-    gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="195 190 630 650"><path d="M225 604C388 534 410 344 620 239C580 399 670 554 790 604C560 554 420 687 225 604Z"/><path d="M235 724C430 789 575 644 790 712M235 784C430 849 575 704 790 772" stroke="black" stroke-width="29" stroke-linecap="round" fill="none"/></svg>"#)
+// Use the same coordinates for layout, focus movement and hit testing. The
+// canvas itself can extend under browser chrome, cutouts and the home indicator.
+fn visible_area(w: &Window) -> Bounds<gpui::Pixels> {
+    #[cfg(target_family = "wasm")]
+    {
+        let frame = w.fully_visible_bounds();
+        if frame.size.width > px(0.) && frame.size.height > px(0.) {
+            return frame;
+        }
+    }
+    Bounds::new(Default::default(), w.viewport_size())
+}
+// GPUI tints each SVG as one mask. The two strokes must keep their own
+// pigment even when the surrounding text changes with the system appearance.
+fn fin(size: f32, ink: u32) -> gpui::Div {
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 210 610 610"><path d="M225 604C388 534 410 344 620 239C580 399 670 554 790 604C560 554 420 687 225 604Z"/></svg>"#)
+            .absolute().inset_0().size_full().text_color(rgb(ink)))
+        .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 210 610 610"><path d="M235 724C430 789 575 644 790 712M235 784C430 849 575 704 790 772" fill="none" stroke="black" stroke-width="20" stroke-linecap="round"/></svg>"#)
+            .absolute().inset_0().size_full().text_color(rgb(PERIWINKLE)))
+}
+fn connect_icon() -> gpui::Svg {
+    gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3M7 7h3v3H7zM14 7h3v3h-3zM7 14h3v3H7zM14 14h.2M17 14v3h-3" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#)
 }
 fn info_icon() -> gpui::Svg {
     gpui::svg()
@@ -96,8 +122,10 @@ fn nav_icon(shelf: Shelf) -> gpui::Svg {
             "M11.95 12h.1M8.7 8.6a4.8 4.8 0 0 0 0 6.8M15.3 8.6a4.8 4.8 0 0 1 0 6.8M5.4 5.3a9.4 9.4 0 0 0 0 13.4M18.6 5.3a9.4 9.4 0 0 1 0 13.4"
         }
         Shelf::Search => "M16.2 16.2 21 21M18.2 10.6a7.6 7.6 0 1 1-15.2 0 7.6 7.6 0 1 1 15.2 0",
-        Shelf::Sources => "M4 5h16M4 12h16M4 19h16M8 2v6M16 9v6M10 16v6",
-        Shelf::Settings => "M4 6h16M4 12h16M4 18h16M9 3v6M15 9v6M9 15v6",
+        Shelf::Sources => "M3 7c0-5 18-5 18 0s-18 5-18 0v10c0 5 18 5 18 0V7M3 12c0 5 18 5 18 0",
+        Shelf::Settings => {
+            "M10 2h4l.8 2.4 2 .9 2.4-.9 2.1 3.5-1.7 2 .1 2.2 1.8 1.9-1.9 3.6-2.6-.6-1.9 1.4-.6 2.6h-4.9l-.7-2.6L7 17l-2.6.6L2.5 14l1.8-1.9.1-2.2-1.7-2 2.1-3.5 2.4.9 2-.9ZM15.5 11.6a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0"
+        }
         Shelf::Series => {
             "M4.8 4h14.4A2.8 2.8 0 0 1 22 6.8v8.4a2.8 2.8 0 0 1-2.8 2.8H4.8A2.8 2.8 0 0 1 2 15.2V6.8A2.8 2.8 0 0 1 4.8 4ZM8 21h8"
         }
@@ -115,6 +143,7 @@ struct SectionDrag(Shelf);
 impl Render for SectionDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"))
             .flex()
             .gap_3()
             .items_center()
@@ -144,6 +173,8 @@ struct Bluefin {
     items: Vec<Tile>,
     preferences: Availability,
     order: Vec<Shelf>,
+    strip: strip::Strip,
+    transition: motion::Transition,
     editing_menu: bool,
     shelf: Shelf,
     query: String,
@@ -207,6 +238,8 @@ impl Bluefin {
             data_passes: 0,
             items: catalog::load(&preferences),
             order: catalog::ordered(&preferences.order),
+            strip: Default::default(),
+            transition: Default::default(),
             editing_menu: false,
             television: preferences.top_bar,
             preferences,
@@ -516,13 +549,14 @@ impl Bluefin {
             cx.stop_propagation();
             return;
         }
-        let bounds = w.viewport_size();
-        let nav = Layout::new(
+        let bounds = visible_area(w).size;
+        let mut nav = Layout::new(
             &self.order,
             bounds.width.into(),
             bounds.height.into(),
             self.television,
         );
+        self.strip.apply(&mut nav, &self.order);
         let side = nav.side;
         if self.sing_key(key, cx) {
             cx.stop_propagation();
@@ -655,7 +689,15 @@ impl Bluefin {
                 }
                 _ => return,
             };
-            if delta != 0 {
+            if delta != 0
+                && e.keystroke.modifiers.alt
+                && !nav.top
+                && !cfg!(target_os = "tvos")
+                && current + 1 < nav.entries.len()
+                && self.strip.scroll(delta as isize, self.order.len())
+            {
+                self.menu_slot = Some(current);
+            } else if delta != 0 {
                 self.menu_slot =
                     Some((current as i32 + delta).rem_euclid(nav.entries.len() as i32) as usize);
             }
@@ -787,7 +829,6 @@ impl Bluefin {
         let icon = match id {
             "choose-files" => Some(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" fill="none" stroke="black" stroke-linecap="round" stroke-width="2.3"/></svg>"#)),
             "search" => Some(nav_icon(Shelf::Search)),
-            "local-setup" => Some(fin()),
             _ => None,
         };
         let radius = if label.is_empty() { 22. } else { 19. };
@@ -845,6 +886,7 @@ impl Bluefin {
                 d.child(material::glass(radius, ink, false))
             })
             .when(label.is_empty(), |d| d.px_0())
+            .when(id == "local-setup", |d| d.gap(px(7.)).child(fin(21., ink)))
             .when_some(icon, |d, icon| {
                 d.gap(px(7.)).child(icon.size(px(21.)).text_color(rgb(ink)))
             })
@@ -852,7 +894,13 @@ impl Bluefin {
                 d.child(div().relative().child(label))
             })
     }
-    fn nav(&self, nav: &Layout, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn nav(
+        &mut self,
+        nav: &Layout,
+        ink: u32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tint = |alpha| rgba((ink << 8) | alpha);
         let radius = if nav.side { 32. } else { 34. };
         let mut rail = div()
@@ -881,23 +929,27 @@ impl Bluefin {
                         .py_3()
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(if nav.compact { 21. } else { 26. }))
-                        .child(
-                            fin()
-                                .size(px(if nav.compact { 32. } else { 40. }))
-                                .text_color(rgb(ink)),
-                        )
+                        .child(fin(if nav.compact { 32. } else { 40. }, ink))
                         .child("Bluefin"),
                 );
         } else {
             rail = rail.flex_row().items_center().justify_between().w_full();
         }
+        let sliding = !nav.top && !cfg!(target_os = "tvos");
+        #[cfg(not(target_os = "tvos"))]
+        if sliding {
+            rail = rail.child(self.strip_control(nav, ink, w, cx));
+        }
         let active = nav.current(self.shelf);
         let focus = self.menu_slot.unwrap_or(active).min(nav.entries.len() - 1);
         for (i, entry) in nav.entries.iter().copied().enumerate() {
+            if sliding && entry != Entry::Page(Shelf::More) {
+                continue;
+            }
             let selected = if self.in_menu {
                 i == focus
             } else {
-                i == active
+                i == active && (!sliding || self.shelf == Shelf::More)
             };
             let color = if selected { NAVY } else { ink };
             let (icon, label) = match entry {
@@ -906,15 +958,13 @@ impl Bluefin {
                         .size(px(if nav.side || nav.top { 22. } else { 23. }))
                         .text_color(rgb(color))
                         .into_any_element(),
-                    shelf.title(),
+                    if sliding && shelf == Shelf::More {
+                        if nav.side { "All sections" } else { "" }
+                    } else {
+                        nav.label(shelf)
+                    },
                 ),
-                Entry::Connect => (
-                    fin()
-                        .text_color(rgb(color))
-                        .size(px(24.))
-                        .into_any_element(),
-                    "Connect",
-                ),
+                Entry::Connect => (fin(24., color).into_any_element(), "Connect"),
             };
             if nav.side && matches!(entry, Entry::Page(Shelf::More)) {
                 rail = rail.child(div().flex_1().min_h_0());
@@ -935,7 +985,11 @@ impl Bluefin {
                     })
                     .when(nav.top, |d| d.flex_grow(1.).justify_center().gap_2().px_2())
                     .when(!nav.top && !nav.side, |d| {
-                        d.flex_1().flex_col().justify_center().gap_1().px_1()
+                        d.w(px(51.))
+                            .flex_none()
+                            .flex_col()
+                            .justify_center()
+                            .px(px(1.))
                     })
                     .text_size(px(if nav.top {
                         if nav.compact { 15. } else { 18. }
@@ -960,7 +1014,9 @@ impl Bluefin {
                     })
                     .when(!selected, |d| d.hover(|d| d.bg(tint(24))))
                     .child(icon)
-                    .child(div().relative().whitespace_nowrap().child(label))
+                    .when(!label.is_empty(), |d| {
+                        d.child(div().relative().min_w_0().truncate().child(label))
+                    })
                     .on_click(cx.listener(move |this, _, w, cx| {
                         w.focus(&this.focus, cx);
                         this.go_to(entry);
@@ -1091,7 +1147,7 @@ impl Bluefin {
                     } else if editing {
                         "Drag or use the arrows"
                     } else {
-                        "Navigation"
+                        "Hold and drag a tab"
                     },
                 ))
                 .when(!self.television, |d| {
@@ -1605,8 +1661,8 @@ impl Bluefin {
             .child(
                 tool("local-setup")
                     .gap_2()
-                    .child(fin().size(px(26.)).text_color(rgb(ink)))
-                    .when(wide || stage.width > 345. && portrait, |d| {
+                    .child(connect_icon().size(px(24.)).text_color(rgb(ink)))
+                    .when(wide || stage.width >= 346. && portrait, |d| {
                         d.px_3().child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1633,7 +1689,7 @@ impl Bluefin {
                         .items_center()
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(23.))
-                        .child(fin().size(px(33.)).text_color(rgb(ink)))
+                        .child(fin(33., ink))
                         .child("Bluefin"),
                 )
             })
@@ -1682,6 +1738,7 @@ impl Bluefin {
         portrait: bool,
         top: bool,
         ink: u32,
+        scroll_insets: Option<(gpui::Pixels, gpui::Pixels)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut more_editions = None;
@@ -1696,11 +1753,14 @@ impl Bluefin {
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.scroll)
+            .when_some(scroll_insets, |d, (start, end)| d.pt(start).pb(end))
             .gap_3()
             .when(!stage.full_screen, |d| d.px_2());
         let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
         let title = if self.shelf == Shelf::Settings {
             self.settings.title()
+        } else if self.shelf == Shelf::More && !self.television {
+            "All sections"
         } else {
             self.parent
                 .as_ref()
@@ -1755,6 +1815,14 @@ impl Bluefin {
             }
         }
         if self.shelf == Shelf::Settings {
+            if self.settings.overview() {
+                header = div()
+                    .flex()
+                    .justify_center()
+                    .flex_none()
+                    .w_full()
+                    .child(header.w_full().max_w(px(740.)));
+            }
             return list.child(header).child(self.settings_view(stage, ink, cx));
         }
         if self.shelf == Shelf::More {
@@ -2552,15 +2620,31 @@ impl Render for Bluefin {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let (canvas, ink) = if dark { (NAVY, SILVER) } else { (SILVER, NAVY) };
-        let size = w.viewport_size();
-        let nav = Layout::new(
+        let area = visible_area(w);
+        let size = area.size;
+        let bottom = w.viewport_size().height - area.bottom();
+        let mut nav = Layout::new(
             &self.order,
             size.width.into(),
             size.height.into(),
             self.television,
         );
+        self.strip.apply(&mut nav, &self.order);
         let side = nav.side;
         let compact = nav.compact;
+        let padding = px(if compact {
+            10.
+        } else if nav.top {
+            32.
+        } else {
+            22.
+        });
+        let floating = !side
+            && !nav.top
+            && self.detail.is_none()
+            && !matches!(self.shelf, Shelf::Guide | Shelf::Sports)
+            && self.player.is_none()
+            && self.reader.is_none();
         let root = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -2570,13 +2654,11 @@ impl Render for Bluefin {
             .bg(rgb(canvas))
             .text_color(rgb(ink))
             .gap_3()
-            .p(px(if compact {
-                10.
-            } else if nav.top {
-                32.
-            } else {
-                22.
-            }))
+            .pl(padding + area.origin.x)
+            .pr(padding + w.viewport_size().width - area.right())
+            .when(!floating, |d| {
+                d.pt(padding + area.origin.y).pb(padding + bottom)
+            })
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"));
         if self.player.is_some() {
             return root.child(self.playback(w, cx));
@@ -2599,7 +2681,7 @@ impl Render for Bluefin {
             stage
         };
         let menu = self
-            .nav(&nav, if full { SILVER } else { ink }, cx)
+            .nav(&nav, if full { SILVER } else { ink }, w, cx)
             .into_any_element();
         let page = if self
             .detail
@@ -2613,9 +2695,25 @@ impl Render for Bluefin {
             self.sports_page(size.width.into(), ink, cx)
                 .into_any_element()
         } else {
-            self.library(stage, compact, size.width < px(580.), nav.top, ink, cx)
-                .into_any_element()
+            self.library(
+                stage,
+                compact,
+                size.width < px(580.),
+                nav.top,
+                ink,
+                floating.then_some((padding + area.origin.y, bottom + padding + px(78.))),
+                cx,
+            )
+            .into_any_element()
         };
+        let change = (
+            self.shelf,
+            self.settings.title(),
+            self.detail.is_some(),
+            self.parent.is_some(),
+            self.feature_index,
+        );
+        let shade = self.transition.alpha(change, w, cx);
         let root = if full {
             root.p_0().gap_0().flex_col().child(page).when(
                 self.detail.is_none() && (self.in_menu || self.rail_focus.is_none()),
@@ -2636,10 +2734,30 @@ impl Render for Bluefin {
             root.flex_row().child(menu).child(page)
         } else if nav.top {
             root.flex_col().child(menu).child(page)
+        } else if floating {
+            // Scroll to the canvas edge. The bar floats above the content but
+            // reserves enough trailing space to reach the very last control.
+            let x = padding + ((size.width - padding * 2. - px(580.)) * 0.5).max(px(0.));
+            root.flex_col().child(page).child(
+                div()
+                    .absolute()
+                    .left(x + area.origin.x)
+                    .right(x + w.viewport_size().width - area.right())
+                    .bottom(bottom + padding)
+                    .rounded_full()
+                    .bg(rgba(
+                        (canvas << 8) | if self.preferences.glass { 225 } else { 255 },
+                    ))
+                    .occlude()
+                    .child(menu),
+            )
         } else {
             root.flex_col().child(page).child(menu)
         };
-        root.when(self.attached.starting(), |d| {
+        root.when(shade > 0, |d| {
+            d.child(div().absolute().inset_0().bg(rgba((canvas << 8) | shade)))
+        })
+        .when(self.attached.starting(), |d| {
             d.child(
                 div()
                     .absolute()
@@ -2689,6 +2807,12 @@ pub fn run() {
     #[cfg(not(target_family = "wasm"))]
     let app = gpui_platform::application();
     app.run(|cx: &mut App| {
+        motion::observe(cx);
+        let _ = cx
+            .text_system()
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/lora/Lora.ttf"
+            ))]);
         #[cfg(target_family = "wasm")]
         cx.text_system()
             .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
@@ -2790,6 +2914,12 @@ fn capture_layouts() {
                     root.items = catalog::load(&root.preferences);
                     root.error.clear();
                     root.browse(shelf);
+                    // Home rotates on entry. The TV edge assertion below is
+                    // specifically for the 1279×720 still, not a scope film.
+                    if tv && shelf == Shelf::Home {
+                        root.feature_index = 0;
+                        assert_eq!(root.feature(&root.results()).unwrap().id, "sample-bunny");
+                    }
                     root.preferences.glass = name.contains("glass");
                     if name.starts_with("title-") {
                         root.detail = root.results().first().map(|t| (*t).clone());

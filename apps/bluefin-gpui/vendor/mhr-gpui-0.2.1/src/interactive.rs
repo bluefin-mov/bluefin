@@ -137,6 +137,8 @@ pub struct TouchEvent {
 }
 
 impl Sealed for TouchEvent {}
+// Opt-in raw listeners share the pointer listener list, without synthesizing clicks.
+impl MouseEvent for TouchEvent {}
 impl InputEvent for TouchEvent {
     fn to_platform_input(self) -> PlatformInput {
         PlatformInput::Touch(self)

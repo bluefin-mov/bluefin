@@ -10,6 +10,7 @@ pub struct Layout {
     pub side: bool,
     pub top: bool,
     pub compact: bool,
+    label_width: f32,
     pub entries: Vec<Entry>,
 }
 
@@ -45,8 +46,23 @@ impl Layout {
             side,
             top,
             compact,
+            label_width: (width.min(600.) - 32.) / entries.len() as f32 - 4.,
             entries,
         }
+    }
+
+    pub fn label(&self, shelf: Shelf) -> &'static str {
+        if !self.side && !self.top {
+            match shelf {
+                Shelf::Series if self.label_width < 58. => return "Shows",
+                Shelf::Audiobooks if self.label_width < 72. => return "Audio",
+                Shelf::Collections if self.label_width < 69. => return "Sets",
+                Shelf::Podcasts if self.label_width < 55. => return "Pods",
+                Shelf::YouTube if self.label_width < 51. => return "Videos",
+                _ => {}
+            }
+        }
+        shelf.title()
     }
 
     pub fn current(&self, shelf: Shelf) -> usize {

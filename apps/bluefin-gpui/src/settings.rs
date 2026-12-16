@@ -102,6 +102,8 @@ enum Op {
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     LockBrowser,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    InstallBrowser,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
     AddFiles,
     ToggleGlass,
     #[cfg(target_family = "wasm")]
@@ -418,6 +420,9 @@ impl Settings {
         }
         protocol::server(self.address.trim())
     }
+    pub(super) fn overview(&self) -> bool {
+        self.page == Page::Overview
+    }
     pub fn title(&self) -> &'static str {
         match self.page {
             Page::Pair => "Bluefin Connect",
@@ -500,6 +505,18 @@ impl Settings {
                     if glass { "On" } else { "Off" },
                     Op::ToggleGlass,
                 ));
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                if web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.document_element())
+                    .is_some_and(|e| e.has_attribute("data-installable"))
+                {
+                    rows.push(Row::action(
+                        "Add to Home Screen",
+                        "Open Bluefin as an app",
+                        Op::InstallBrowser,
+                    ));
+                }
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
                     "Lock Bluefin",
@@ -614,7 +631,7 @@ impl Settings {
                             if self.pairing.expanded {
                                 "Show fin"
                             } else {
-                                "Enlarge QR for scanning"
+                                "Full-size QR"
                             },
                             "",
                             Op::ToggleQr,
@@ -649,7 +666,9 @@ impl Settings {
                         },
                         Op::Edit(Field::Code),
                     ));
-                    rows.push(Row::action("Connect", "", Op::Claim));
+                    if !code.is_empty() {
+                        rows.push(Row::action("Connect", "", Op::Claim));
+                    }
                     #[cfg(all(target_family = "wasm", feature = "static-site"))]
                     rows.push(Row::action(
                         "Open QR image",
@@ -658,7 +677,11 @@ impl Settings {
                     ));
                     rows.insert(
                         1,
-                        Row::action("Show my QR code", "Single use · 30 min", Op::Issue),
+                        if self.pairing.preparing {
+                            Row::text("Creating your code…", "")
+                        } else {
+                            Row::action("Show my QR code", "Single use · 30 min", Op::Issue)
+                        },
                     );
                 }
                 if v.busy {
@@ -1121,6 +1144,7 @@ impl Bluefin {
                 {
                     model.auto_connect = true;
                 }
+                self.scroll.set_offset(Default::default());
                 model.pairing.action(DeviceAction::Show)
             }
             Op::ToggleQr => model.pairing.expanded = !model.pairing.expanded,
@@ -1296,10 +1320,13 @@ impl Bluefin {
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Op::AddFiles => self.add_files(),
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
-            Op::LockBrowser => {
-                if let (Some(w), Ok(event)) =
-                    (web_sys::window(), web_sys::Event::new("bluefin-lock"))
-                {
+            Op::LockBrowser | Op::InstallBrowser => {
+                let name = if matches!(op, Op::LockBrowser) {
+                    "bluefin-lock"
+                } else {
+                    "bluefin-install"
+                };
+                if let (Some(w), Ok(event)) = (web_sys::window(), web_sys::Event::new(name)) {
                     let _ = w.dispatch_event(&event);
                 }
             }
@@ -1466,17 +1493,21 @@ impl Bluefin {
                         "Device linked. Your library opens when its owner approves access.",
                     ));
             } else if !pairing.view.pending && pairing.qr.is_none() {
-                page = page.child(div().text_sm().line_height(px(21.)).child(if cfg!(all(target_family = "wasm", feature = "static-site")) {
-                    "Scan the fin with Bluefin on your phone to share a library. Connections are saved with your passkey in this browser."
+                page = page.child(div().text_sm().when(stage.width < 734., |d| d.text_center()).line_height(px(21.)).child(if cfg!(all(target_family = "wasm", feature = "static-site")) {
+                    "Show a code here, then scan it in Bluefin on your other device."
                 } else { "Enter the eight characters shown on your other device, or paste its invitation link." }));
             } else if pairing.qr.is_some() {
                 page = page
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Scan in Bluefin on your other device"),
+                            .child("Scan with Bluefin on your other device"),
                     )
-                    .child(div().text_sm().child("Single use · Expires in 30 minutes"));
+                    .child(div().text_sm().child(if pairing.expanded {
+                        "Single use · Expires in 30 minutes"
+                    } else {
+                        "Tap the fin for a larger code · Single use"
+                    }));
             }
             for message in [&pairing.error, &pairing.view.message] {
                 if !message.is_empty() {
@@ -1548,25 +1579,34 @@ impl Bluefin {
                     } else {
                         matches!(&row.op, Some(Op::Claim))
                     });
+            let overview = self.settings.page == Page::Overview;
+            let back = matches!(row.op, Some(Op::Back));
             let mut cell = div()
                 .id(("setting", i))
                 .relative()
                 .flex()
-                .when(discovery, |d| d.flex_none())
-                .items_center()
-                .flex_wrap()
-                .justify_between()
-                .gap_2()
-                .rounded_xl()
+                .flex_none()
+                .when(!overview, |d| {
+                    d.items_center().flex_wrap().justify_between().gap_2()
+                })
+                .when(overview, |d| {
+                    d.flex_col()
+                        .items_start()
+                        .justify_center()
+                        .gap(px(4.))
+                        .min_h(px(65.))
+                        .pr(px(48.))
+                })
+                .rounded(px(17.))
                 .px_4()
                 .py_3()
-                .bg(rgba((ink << 8) | 14))
+                .bg(rgba((ink << 8) | if back { 0 } else { 15 }))
                 .when(primary || active, |d| {
                     d.bg(rgb(PERIWINKLE))
                         .text_color(rgb(NAVY))
-                        .child(texture::layer(&self.selection, 12.))
+                        .child(texture::layer(&self.selection, 17.))
                         .when(self.preferences.glass, |d| {
-                            d.child(material::glass(12., ink, true))
+                            d.child(material::glass(17., ink, true))
                         })
                 })
                 .child(
@@ -1611,6 +1651,28 @@ impl Bluefin {
                         .child(row.value),
                 )
             }
+            if overview && row.op.is_some() {
+                let icon = match &row.op {
+                    Some(Op::Pair) => connect_icon(),
+                    Some(Op::Sources) => nav_icon(Shelf::Sources),
+                    Some(Op::ToggleGlass) => gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="black" stroke-width="1.8"/><path d="M12 3a9 9 0 0 1 0 18z"/></svg>"#),
+                    Some(Op::ToggleNav) => gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v10q0 3-3 3H6q-3 0-3-3V7q0-3 3-3ZM9 4v16" stroke="black" fill="none" stroke-width="1.8"/></svg>"#),
+                    _ => gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
+                };
+                cell = cell.child(
+                    div()
+                        .absolute()
+                        .right_4()
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(
+                            icon.size(px(22.))
+                                .text_color(rgb(if active { NAVY } else { ink })),
+                        ),
+                );
+            }
             if let Some(op) = row.op {
                 cell = cell
                     .cursor_pointer()
@@ -1633,7 +1695,7 @@ impl Bluefin {
                     .min(stage.height - 142.)
                     .clamp(248., 820.)
             } else {
-                stage.width.min(448.).min((stage.height * 0.45).max(224.))
+                stage.width.min(428.).min((stage.height * 0.36).max(218.))
             };
             // The two states occupy the same square and use exactly the same
             // viewBox, silhouette and wave strokes as mesh_connect::qr.
@@ -1641,17 +1703,36 @@ impl Bluefin {
                 .id("connect-fin")
                 .relative()
                 .flex_none()
-                .size(px(side));
+                .size(px(side))
+                .when(!self.settings.pairing.expanded, |d| {
+                    let pigment = if self.settings.pairing.qr.is_some() {
+                        SILVER
+                    } else {
+                        ink
+                    };
+                    d.child(crate::fin(side, pigment).absolute().left_0().top_0())
+                });
             if let Some(qr) = &self.settings.pairing.qr {
-                mark = mark.child(img(qr.clone()).size_full().object_fit(ObjectFit::Contain));
+                mark = mark
+                    .cursor_pointer()
+                    .child(
+                        img(qr.clone())
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w(px(side))
+                            .h(px(side))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_op(Op::ToggleQr);
+                        this.changed(cx);
+                    }));
             } else {
-                mark = mark.cursor_pointer()
-                    .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 210 610 610"><path d="M225 604C388 534 410 344 620 239C580 399 670 554 790 604C560 554 420 687 225 604Z"/></svg>"#)
-                        .absolute().inset_0().size_full().text_color(rgb(ink)))
-                    .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 210 610 610"><path d="M235 724C430 789 575 644 790 712M235 784C430 849 575 704 790 772" fill="none" stroke="black" stroke-width="20" stroke-linecap="round"/></svg>"#)
-                        .absolute().inset_0().size_full().text_color(rgb(PERIWINKLE)))
-                    .on_click(cx.listener(|this,_,_,cx| {
-                        if !this.settings.pairing.view.issuing {
+                mark = mark
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.settings.pairing.view.issuing && !this.settings.pairing.preparing {
                             this.settings_op(Op::Issue);
                             this.changed(cx);
                         }
@@ -1664,12 +1745,22 @@ impl Bluefin {
                 .gap_4()
                 .items_center()
                 .justify_center()
-                .when(!split, |d| d.flex_col())
+                .when(!split, |d| d.flex_col().justify_start())
+                .when(split, |d| d.items_start())
                 .child(mark)
                 .child(
                     page.when(split, |p| p.flex_1().min_w_0().max_w(px(438.)))
                         .when(!split, |p| p.w_full()),
                 );
+        }
+        if self.settings.page == Page::Overview {
+            return div()
+                .id("settings-overview")
+                .flex()
+                .justify_center()
+                .flex_none()
+                .w_full()
+                .child(page.w_full().max_w(px(740.)));
         }
         page
     }

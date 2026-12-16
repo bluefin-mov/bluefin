@@ -14,7 +14,7 @@ for (const rule of rules.slice(1)) {
   headers[rule.slice(2,key)] = rule.slice(key+1).trim()
 }
 const origin = 'https://bluefin.mov'
-const mime = { '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
+const mime = { '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
 const browser = await chromium.launch({ args: [
   '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
@@ -69,6 +69,45 @@ try {
     const capture = async name => {
       if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path: join(process.env.BLUEFIN_QA_CAPTURE, name + '.png'), scale:'css'})
     }
+    const checkGate = async () => {
+      await page.emulateMedia({reducedMotion:'reduce'})
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.identity'),'::after').animationName === 'none')
+      await page.evaluate(() => document.fonts.ready)
+      for (const [width,height] of [[320,490],[390,844],[462,822],[844,350],[1200,820]]) {
+        await page.setViewportSize({width,height})
+        const ok = await page.evaluate(() => {
+          const gate = document.querySelector('#gate')
+          const logo = document.querySelector('.signature').getBoundingClientRect()
+          const nav = document.querySelector('nav').getBoundingClientRect()
+          const mid = Math.abs(logo.top+nav.bottom-gate.clientHeight)
+          return gate.scrollWidth <= gate.clientWidth && (mid < 3 || gate.scrollHeight > gate.clientHeight)
+            && Math.abs(logo.left+logo.right-gate.clientWidth) < 2
+        })
+        assert(ok, 'Misaligned passkey screen at '+width+'×'+height)
+      }
+      await page.setViewportSize({width:390,height:844})
+      await page.emulateMedia({reducedMotion:'no-preference'})
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.identity'),'::after').animationName === 'tide')
+    }
+    await checkGate()
+    assert.match(await page.locator('link[rel="icon"][type="image/svg+xml"]').first().getAttribute('href'),/favicon\.svg$/)
+    const manifest = await page.evaluate(async () => (await fetch(document.querySelector('link[rel=manifest]').href)).json())
+    assert.equal(manifest.display,'standalone')
+    assert(manifest.icons.some(icon=>icon.type==='image/svg+xml'))
+    for (const scheme of ['dark','light']) {
+      await page.emulateMedia({colorScheme:scheme})
+      await page.waitForFunction(s=>document.querySelector('link[rel="apple-touch-icon"]').href.endsWith('bluefin-'+s+'.png'),scheme)
+    }
+    await page.locator('#install').click()
+    assert(await page.locator('#install-guide').isVisible())
+    await page.keyboard.press('Escape')
+    await page.evaluate(() => {
+      const offer=new Event('beforeinstallprompt',{cancelable:true})
+      offer.prompt=async()=>{window.prompted=true}
+      window.dispatchEvent(offer)
+    })
+    await page.locator('#install').click()
+    assert(await page.evaluate(()=>window.prompted))
     await page.locator('#about').click()
     assert(await page.locator('#privacy').isVisible())
     await page.keyboard.press('Escape')
@@ -131,12 +170,43 @@ try {
     await page.waitForTimeout(2000)
     await capture('client-phone')
     if (file) await localPlayback(() => page.touchscreen.tap(169, 32))
+    const drag = async (x,y,dx,dy,hold=false,cancel=false) => {
+      const finger=(type,x,y)=>cdp.send('Input.dispatchTouchEvent',{
+        type:'touch'+type, touchPoints:type==='End'||type==='Cancel'?[]:[{x,y,id:1}]
+      })
+      await finger('Start',x,y)
+      if (hold) await page.waitForTimeout(510)
+      for(let i=1;i<=5;i++) await finger('Move',x+i*dx/5,y+i*dy/5)
+      await finger(cancel?'Cancel':'End')
+      await page.waitForTimeout(390)
+    }
+    const order = () => page.evaluate(()=>JSON.parse(bluefinPreferences.getItem('bluefin.gpui.navigation.v1')||'[]'))
+    const strip = () => page.screenshot({clip:{x:17,y:781,width:300,height:40}})
+    const before=await strip()
+    await drag(260,803,-204,0)
+    assert(!(await strip()).equals(before),'A bar swipe did not move the destinations')
+    await drag(50,803,204,0)
+    assert((await strip()).equals(before),'The return swipe changed the selected destination')
+    await drag(123,803,145,0,true,true)
+    assert.deepEqual(await order(),[],'Cancelled drag persisted')
+    await drag(123,803,145,0,true)
+    const changed=await order()
+    assert.deepEqual(changed.slice(0,4),['Home','TV Shows','Live TV','Movies'])
+    assert.equal(new Set(changed).size,14)
+    await page.emulateMedia({reducedMotion:'reduce'})
+    await page.setViewportSize({width:844,height:390})
+    await page.waitForTimeout(650)
+    await drag(96,141,0,94,true)
+    assert.deepEqual((await order()).slice(0,4),['Home','Live TV','Movies','TV Shows'])
+    await page.emulateMedia({reducedMotion:'no-preference'})
     await page.setViewportSize({width: 1200, height: 820})
     await page.waitForTimeout(1000)
     if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path: join(process.env.BLUEFIN_QA_CAPTURE,'opened.png')})
     await Promise.all([page.waitForEvent('load'), page.evaluate(() => window.dispatchEvent(new Event('bluefin-lock')))])
     assert.equal(await page.evaluate(() => typeof globalThis.bluefinPreferences),'undefined')
+    await checkGate()
     await unlock()
+    assert.deepEqual((await order()).slice(0,4),['Home','Live TV','Movies','TV Shows'])
     assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.test')),'private-value')
     const tampered = await page.evaluate(() => {
       const value = JSON.parse(localStorage.getItem('bluefin.browser.v1'))
