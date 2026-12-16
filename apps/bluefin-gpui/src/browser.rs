@@ -60,7 +60,7 @@ pub fn preferences() -> Result<Availability, String> {
         .ok()
         .flatten()
         .as_deref()
-        == Some("true");
+        != Some("false");
     prefs.top_bar = match store
         .get_item("bluefin.gpui.topBar")
         .ok()
@@ -77,9 +77,59 @@ pub fn preferences() -> Result<Availability, String> {
     Ok(prefs)
 }
 
+#[cfg(feature = "static-site")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = bluefinStartStream)]
+    fn start_stream(video: &HtmlVideoElement, url: &str);
+    #[wasm_bindgen(js_name = bluefinStopStream)]
+    fn stop_stream(video: &HtmlVideoElement);
+}
+// No viewing record or per-title data. Advance once per successful unlock.
+#[cfg(feature = "static-site")]
+pub fn restore_connect() -> bool {
+    store()
+        .ok()
+        .and_then(|s| s.get_item("bluefin.gpui.rememberLinks").ok().flatten())
+        .as_deref()
+        == Some("true")
+}
+#[cfg(feature = "static-site")]
+pub fn remember_connect(value: bool) -> Result<(), String> {
+    remember(
+        "bluefin.gpui.rememberLinks",
+        if value { "true" } else { "false" },
+        "Could not remember this connection.",
+    )
+}
+#[cfg(feature = "static-site")]
+pub fn home_turn() -> usize {
+    let key = "bluefin.gpui.feature";
+    let index = store()
+        .ok()
+        .and_then(|s| s.get_item(key).ok().flatten())
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_else(|| (js_sys::Math::random() * 65536.) as u32);
+    let _ = remember(
+        key,
+        &index.wrapping_add(1).to_string(),
+        "Could not remember Home position",
+    );
+    index as usize
+}
 pub struct Player(pub(super) HtmlVideoElement);
 impl Player {
     pub fn new(item: &Tile) -> Result<Self, String> {
+        #[cfg(feature = "static-site")]
+        if item.source == super::browser_files::SOURCE {
+            let url = super::browser_files::open_file(&item.id)
+                .map_err(|_| "Choose this file again to play it.")?;
+            let player = Self::with_source(item, &url);
+            if player.is_err() {
+                super::browser_files::release_file(&url);
+            }
+            return player;
+        }
         let src = if item.source == "iptv-org" {
             item.plan["streamUrl"].as_str()
         } else if item.shelf == Shelf::Live {
@@ -89,6 +139,9 @@ impl Player {
         }
         .filter(|s| s.starts_with("https://"))
         .ok_or("No playable stream")?;
+        Self::with_source(item, src)
+    }
+    fn with_source(item: &Tile, src: &str) -> Result<Self, String> {
         let err = "Video playback unavailable";
         let doc = web_sys::window().and_then(|w| w.document()).ok_or(err)?;
         let video: HtmlVideoElement = doc
@@ -96,11 +149,12 @@ impl Player {
             .map_err(|_| err)?
             .dyn_into()
             .map_err(|_| err)?;
-        if src.contains(".m3u8")
+        let needs_hls = src.split('?').next().is_some_and(|s| s.ends_with(".m3u8"))
             && video
                 .can_play_type("application/vnd.apple.mpegurl")
-                .is_empty()
-        {
+                .is_empty();
+        #[cfg(not(feature = "static-site"))]
+        if needs_hls {
             return Err("This browser needs native HLS playback for this channel.".into());
         }
         video
@@ -118,11 +172,16 @@ impl Player {
         if item.plan["item"]["kind"] == "audio" {
             video.set_attribute("hidden", "").map_err(|_| err)?;
         }
-        video.set_src(src);
         doc.body()
             .ok_or(err)?
             .append_child(&video)
             .map_err(|_| err)?;
+        #[cfg(feature = "static-site")]
+        if needs_hls {
+            start_stream(&video, src);
+            return Ok(Self(video));
+        }
+        video.set_src(src);
         Ok(Self(video))
     }
     pub fn toggle(&self) {
@@ -133,7 +192,16 @@ impl Player {
         }
     }
     pub fn state(&self) -> (bool, bool, String) {
-        (self.0.paused(), self.0.ended(), String::new())
+        let failed = self.0.error().is_some();
+        (
+            self.0.paused(),
+            self.0.ended() || failed,
+            if failed {
+                "This stream is unavailable. Go back to choose another title.".into()
+            } else {
+                String::new()
+            },
+        )
     }
     pub fn frame(&self) -> Option<image::RgbaImage> {
         None
@@ -142,6 +210,11 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         let _ = self.0.pause();
+        #[cfg(feature = "static-site")]
+        {
+            stop_stream(&self.0);
+            super::browser_files::release_file(&self.0.src());
+        }
         let _ = self.0.remove_attribute("src");
         self.0.load();
         self.0.remove();

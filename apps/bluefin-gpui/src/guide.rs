@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+mod view;
+
 const STEP: i64 = 30 * 60;
 fn stamp(text: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(text)
@@ -552,7 +554,15 @@ impl Bluefin {
         }
     }
     fn channels(&self) -> impl Iterator<Item = &Tile> {
+        // Leave owned stations first. The optional directory has a curated
+        // lineup, while the two built-in EC feeds often run only during events.
         self.live_channels()
+            .filter(|t| t.source != "public-live")
+            .chain(
+                self.items
+                    .iter()
+                    .filter(|t| t.source == "public-live" && t.category == "Television"),
+            )
             .filter(|t| {
                 t.source == "iptv-org"
                     || catalog::matches(t, Shelf::Live, &self.query)
@@ -701,11 +711,11 @@ impl Bluefin {
         self.library.refresh();
         self.on_device.refresh();
     }
-    pub(super) fn guide_key(&mut self, key: &str, portrait: bool, cx: &mut Context<Self>) {
+    pub(super) fn guide_key(&mut self, key: &str, _portrait: bool, cx: &mut Context<Self>) {
         if let Some(index) = self.guide.toolbar {
             match key {
                 "left" => self.guide.toolbar = Some(index.saturating_sub(1)),
-                "right" => self.guide.toolbar = Some((index + 1).min(if portrait { 5 } else { 6 })),
+                "right" => self.guide.toolbar = Some((index + 1).min(6)),
                 "up" | "tab" | "back" | "escape" => {
                     self.guide.toolbar = None;
                     self.in_menu = true
@@ -794,371 +804,6 @@ impl Bluefin {
         if matches!(key, "up" | "down") {
             self.guide.scroll.scroll_to_item(self.selected)
         }
-    }
-    pub(super) fn guide_view(
-        &self,
-        portrait: bool,
-        ink: u32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut page = div().flex().flex_col().flex_1().min_h_0().gap_2().px_2();
-        if !self.guide_enabled() {
-            return page
-                .child("Turn on public live TV in Sources to see the guide.")
-                .child(
-                    self.button("live-settings", "Sources", ink)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.browse(Shelf::Sources);
-                            this.changed(cx)
-                        })),
-                );
-        }
-        let now = Utc::now().timestamp();
-        let start = self.guide.start(now);
-        let slots = if portrait { 2 } else { 4 };
-        let span = slots * STEP;
-        let name_width = if portrait { 125. } else { 210. };
-        let wash = rgba((ink << 8) | 18);
-        let forward = |delta| {
-            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
-                this.guide.advance(delta);
-                this.changed(cx)
-            })
-        };
-        let controls = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .child(self.button("earlier", "‹", ink).on_click(forward(-1)))
-            .child(self.button("now", "Now", ink).on_click(forward(0)))
-            .child(self.button("later", "›", ink).on_click(forward(1)))
-            .child(
-                self.button(
-                    "guide-favorites",
-                    if self.guide.favorites {
-                        "All channels"
-                    } else {
-                        "Favorites"
-                    },
-                    ink,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.flip_favorites();
-                    this.changed(cx)
-                })),
-            )
-            .child(
-                self.button("guide-explore", "Explore", ink)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.browse(Shelf::Live);
-                        this.changed(cx)
-                    })),
-            )
-            .when(!portrait, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(205.))
-                        .child(self.search_field(ink, cx)),
-                )
-            })
-            .when(
-                !portrait
-                    || !self.guide.error.is_empty()
-                    || !self.guide.directory.message.is_empty(),
-                |d| {
-                    d.child(
-                        self.button("guide-refresh", "Refresh", ink)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_guide();
-                                this.changed(cx)
-                            })),
-                    )
-                },
-            );
-        page = page.child(controls);
-        if portrait {
-            page = page.child(self.search_field(ink, cx));
-        }
-        let mut messages = Vec::new();
-        for lib in [&self.on_device, &self.library] {
-            for text in [&lib.error, &lib.schedule.error, &lib.schedule.message] {
-                if !text.is_empty() {
-                    messages.push(text.as_str());
-                }
-            }
-        }
-        for text in [
-            &self.attached.error,
-            &self.attached.schedule.message,
-            &self.attached.schedule.error,
-        ] {
-            if !text.is_empty() {
-                messages.push(text.as_str());
-            }
-        }
-        if !self.guide.error.is_empty() {
-            messages.push(&self.guide.error);
-        }
-        if !self.guide.directory.message.is_empty() {
-            messages.push(&self.guide.directory.message)
-        }
-        if self.guide.directory.loading() {
-            messages.push("Loading public channels…")
-        }
-        if !self.error.is_empty() {
-            messages.push(&self.error)
-        }
-        if let Some(msg) = messages.last() {
-            page = page.child(div().text_sm().child(msg.to_string()))
-        }
-        let mut ruler = div().flex().flex_1().min_w_0();
-        for i in 0..slots {
-            ruler = ruler.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_1()
-                    .child(label(start + i * STEP, "%-I:%M %p")),
-            );
-        }
-        page = page.child(
-            div()
-                .flex()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(name_width))
-                        .child(label(start, "%a, %b %-d")),
-                )
-                .child(ruler),
-        );
-        let mut list = div()
-            .id("guide-rows")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(&self.guide.scroll)
-            .gap_1();
-        let progress = ((now - start) as f32 / span as f32).clamp(0., 1.);
-        let mut empty = true;
-        for (i, channel) in self.channels().enumerate() {
-            empty = false;
-            let favorite = self.is_favorite(channel);
-            let tile = channel.clone();
-            let watch = channel.clone();
-            let active = i == self.selected
-                && !self.in_menu
-                && self.guide.toolbar.is_none()
-                && !self.searching;
-            let name = div()
-                .w(px(name_width))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .pr_1()
-                .child(
-                    div()
-                        .id("star")
-                        .flex_none()
-                        .cursor_pointer()
-                        .text_xl()
-                        .text_color(rgb(if favorite { PERIWINKLE } else { ink }))
-                        .p_1()
-                        .when(active && self.guide.star, |d| {
-                            d.rounded_full().bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
-                        })
-                        .child(if favorite { "★" } else { "☆" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_favorite(&tile);
-                            this.changed(cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .id("channel")
-                        .flex_1()
-                        .min_w_0()
-                        .cursor_pointer()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .overflow_hidden()
-                        .max_h(px(62.))
-                        .child(channel.title.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.activate(watch.clone(), cx);
-                            this.changed(cx)
-                        })),
-                );
-            let mut lane = div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .rounded_lg()
-                .overflow_hidden()
-                .bg(wash);
-            if progress > 0. && now < start + span {
-                lane = lane.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .w(gpui::relative(progress))
-                        .bg(rgba((PERIWINKLE << 8) | 112)),
-                );
-            }
-            let mut covered = start;
-            let mut any = false;
-            for (j, p) in self.listings(channel).enumerate() {
-                let Some((a, b)) = bounds(p) else { continue };
-                let Some((left, width)) = segment(start, span, covered, a, b) else {
-                    continue;
-                };
-                covered = b;
-                any = true;
-                let tile = channel.clone();
-                let listing = p.clone();
-                let selected = active
-                    && !self.guide.star
-                    && (a..b).contains(&self.guide.cursor.unwrap_or(now));
-                lane = lane.child(
-                    div()
-                        .absolute()
-                        .h_full()
-                        .left(gpui::relative(left))
-                        .w(gpui::relative(width))
-                        .pr_1()
-                        .child(
-                            div()
-                                .id(("program", j))
-                                .size_full()
-                                .cursor_pointer()
-                                .rounded_lg()
-                                .px_2()
-                                .py_1()
-                                .overflow_hidden()
-                                .bg(wash)
-                                .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 105)))
-                                .when(selected, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(p.title.clone()),
-                                )
-                                .child(div().text_xs().truncate().child(format!(
-                                    "{} – {}",
-                                    label(a, "%-I:%M"),
-                                    label(b, "%-I:%M %p")
-                                )))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected = i;
-                                    this.open_listing(tile.clone(), listing.clone(), cx);
-                                    this.changed(cx)
-                                })),
-                        ),
-                );
-            }
-            if !any {
-                let pending = self.owner(&channel.source).map_or(
-                    if channel.source == "iptv-org" {
-                        self.guide.directory.schedule.is_some()
-                    } else {
-                        self.guide.pending.is_some()
-                    },
-                    |lib| lib.schedule.pending.is_some(),
-                );
-                let t = channel.clone();
-                let live = self.guide.cursor.is_none();
-                lane = lane.child(
-                    div()
-                        .id("no-program")
-                        .relative()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .text_sm()
-                        .child(if pending {
-                            "Loading schedule…"
-                        } else if live {
-                            "Watch live · No listing"
-                        } else {
-                            "No listing at this time"
-                        })
-                        .when(live, |d| {
-                            d.cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.activate(t.clone(), cx);
-                                    this.changed(cx)
-                                }))
-                        }),
-                );
-            }
-            list = list.child(
-                div()
-                    .id(("guide-channel", i))
-                    .flex()
-                    .items_center()
-                    .h(px(70.))
-                    .flex_none()
-                    .when(active, |d| d.rounded_lg().bg(rgba((PERIWINKLE << 8) | 55)))
-                    .child(name)
-                    .child(lane),
-            );
-        }
-        if empty {
-            list = list.child(div().py_3().child(
-                if self.library.busy() || self.on_device.busy() {
-                    "Loading channels…"
-                } else if self.guide.favorites {
-                    "Select the star next to a channel to add it to Favorites."
-                } else if !self.query.is_empty() {
-                    "No matching channels."
-                } else {
-                    "No channels here yet. Add live TV in Sources."
-                },
-            ));
-        }
-        if self.guide.directory.more() {
-            list = list.child(
-                self.button(
-                    "more-public",
-                    format!(
-                        "More public channels · {} of {}",
-                        self.guide.directory.rows.len(),
-                        self.guide.directory.total
-                    ),
-                    ink,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.guide.directory.load(&this.preferences);
-                    this.changed(cx)
-                })),
-            );
-        }
-        if self.library.has_more() || self.on_device.has_more() || self.attached.has_more() {
-            list = list.child(
-                self.button("more-guide", "Load more channels", ink)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.attached.next();
-                        this.library.next();
-                        this.on_device.next();
-                        this.changed(cx)
-                    })),
-            );
-        }
-        page.child(list)
     }
 }
 

@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { gzipSync, gunzipSync } from 'node:zlib'
 
+import { coast } from './coast.mjs'
+
 const stage = process.argv[2]
 const build = join(stage, 'assets', 'build')
 const raw = join(stage, 'bluefin_gpui_bg.wasm')
@@ -18,13 +20,19 @@ writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)
 rmSync(raw)
 rmSync(join(stage, 'README.md'))
 for (const name of ['snippets', 'bluefin_gpui.js']) renameSync(join(stage, name), join(build, name))
-for (const name of ['vault.js', 'style.css']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['vault.js', 'style.css', 'streams.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }
+copyFileSync('../bluefin-universal/assets/bluefin-connect-dark.svg', join(build, 'mark.svg'))
+writeFileSync(join(build, 'coast.svg'), coast())
 copyFileSync('../bluefin-universal/assets/bluefin-app-512.png', join(build, 'icon.png'))
+for (const name of ['hls.light.min.js', 'hls.LICENSE']) {
+  copyFileSync(join('../bluefin-universal/vendor', name), join(build, name))
+}
 const digest = 'sha256-' + createHash('sha256').update(compressed).digest('base64')
 writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest))
+execFileSync('python3', ['site/source.py', join(build, 'source.tar.gz')])
 const hash = createHash('sha256')
 for (const name of readdirSync(build, { recursive: true }).sort()) {
   const file = join(build, name)
@@ -32,8 +40,7 @@ for (const name of readdirSync(build, { recursive: true }).sort()) {
 }
 const id = hash.digest('hex').slice(0, 24)
 renameSync(build, join(stage, 'assets', id))
-const ref = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
-writeFileSync(join(stage, 'index.html'), readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id).replace('SOURCE_REF', ref))
+writeFileSync(join(stage, 'index.html'), readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id))
 copyFileSync('site/_headers', join(stage, '_headers'))
 writeFileSync(join(stage, '404.html'), '<!doctype html><title>Bluefin</title><a href="/">Open Bluefin</a>')
 for (const file of readdirSync(stage, { recursive: true })) {

@@ -4809,8 +4809,6 @@ dependencies = [
 [[package]]
 name = "mhr-gpui-web"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a0ace3af59a39260c636277d8271ac49354b8198c5e5bc8f6f3edd73935fe49"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -4838,8 +4836,6 @@ dependencies = [
 [[package]]
 name = "mhr-gpui-wgpu"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08225d7d6dea3c26726b1a575007f0ca79820b9e2fc0fb116d50301344931ba9"
 dependencies = [
  "anyhow",
  "bytemuck",

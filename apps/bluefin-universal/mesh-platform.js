@@ -1,6 +1,7 @@
 // Browser APIs only. Invitation validation, PQ transport, retries, account
 // authority and media routes are implemented in Rust.
 const journalLimit = 131072;
+const bluefinProfile = globalThis.bluefinConnectStorage;
 let databasePromise;
 // A scanned invitation creates a temporary browser device by default. Opening
 // the page never touches IndexedDB or asks for storage permissions.
@@ -101,7 +102,7 @@ function database() {
     try {
       const storage=globalThis.indexedDB;
       if (!storage || typeof storage.open !== 'function') throw Error('Unavailable');
-      open=storage.open('bluefin-mesh-v1',1);
+      open=storage.open('bluefin-mesh-v1' + (bluefinProfile ? '-' + bluefinProfile.namespace : ''),1);
     } catch (_) {
       reject(Error('Protected connection storage unavailable. Leave Remember this device off to use a temporary connection.'));
       return;
@@ -115,6 +116,7 @@ function database() {
   }).catch(error=>{databasePromise=undefined;throw error;});
 }
 async function key(db) {
+  if (bluefinProfile) return bluefinProfile.libraryKey;
   const found = await request(db.transaction('vault').objectStore('vault').get('key'));
   if (found) return found;
   const generated = await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);

@@ -1,0 +1,46 @@
+// Public, user-initiated HLS only. Native playback and authenticated library
+// leases have their own transport. Never load a player from an outside CDN.
+const players = new WeakMap()
+
+export async function startStream(video, source) {
+  const owner = {}
+  players.set(video, owner)
+  const status = document.querySelector('#media-status')
+  function failed() {
+    if (players.get(video) !== owner) return
+    owner.hls?.destroy()
+    owner.hls = undefined
+    status.textContent = 'This stream is unavailable. Go back to try another title.'
+  }
+  try {
+    const root = new URL(source)
+    if (root.protocol !== 'https:' || root.username || root.password || root.origin === location.origin) return failed()
+    await import('./hls.light.min.js')
+    if (players.get(video) !== owner) return
+    const Hls = globalThis.Hls
+    if (!Hls?.isSupported()) return failed()
+    const hls = owner.hls = new Hls({
+      enableWorker: false, maxBufferLength: 18, maxMaxBufferLength: 32, backBufferLength: 8,
+      maxBufferSize: 24 * 1024 * 1024, capLevelToPlayerSize: true,
+      xhrSetup(xhr, url) {
+        const target = new URL(url)
+        if (target.origin !== root.origin || target.username || target.password) throw Error('Unexpected playlist destination')
+        xhr.withCredentials = false
+      }
+    })
+    hls.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) failed() })
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (players.get(video) === owner) video.play().catch(() => {}) // Native controls stay available.
+    })
+    hls.loadSource(source)
+    hls.attachMedia(video)
+  } catch { failed() }
+}
+
+export function stopStream(video) {
+  const owner = players.get(video)
+  if (!owner) { document.querySelector('#media-status').textContent = ''; return }
+  players.delete(video)
+  owner.hls?.destroy()
+  document.querySelector('#media-status').textContent = ''
+}

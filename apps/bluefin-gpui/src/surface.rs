@@ -82,6 +82,22 @@ impl Bluefin {
     pub(super) fn grouped<'a>(&self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
         let mut groups = crate::catalog::shelves(tiles, self.shelf);
         self.podcast_groups(&mut groups);
+        if self.shelf == crate::Shelf::Home
+            && self.sort == crate::Sort::Featured
+            && !self.all_titles
+        {
+            // Keep resume and user library rows in their original order.
+            for (_, row) in &mut groups {
+                if row.len() > 1
+                    && row
+                        .iter()
+                        .all(|t| t.source == "incompetech" || bundled_film(t).is_some())
+                {
+                    let count = row.len();
+                    row.rotate_left(self.feature_index % count);
+                }
+            }
+        }
         if self.sort == crate::Sort::Featured
             && crate::editions::index(self.shelf).is_some()
             && let Some(featured) = tiles.first().filter(|t| t.action != crate::Action::Open)
@@ -145,7 +161,11 @@ impl Bluefin {
                     } else {
                         1
                     };
-                    self.feature_choice = (self.feature_choice + 1).min(last);
+                    if self.feature_choice == last && self.shelf == crate::Shelf::Home {
+                        self.rotate_feature(true);
+                    } else {
+                        self.feature_choice = (self.feature_choice + 1).min(last);
+                    }
                     return true;
                 }
                 (None, "left") if self.feature_choice > 0 => {
@@ -219,10 +239,19 @@ impl Bluefin {
         let col = col.min(items.len() - 1);
         let focus = Target::from(items[col]);
         let rail = self.rails.handle(title);
-        let width = card_width(is_book(items), compact, portrait);
+        let viewport = f32::from(rail.bounds().size.width);
+        let page_width = f32::from(self.scroll.bounds().size.width);
+        let width = if self.shelf == crate::Shelf::Home
+            && row < 2
+            && viewport >= 460.
+            && viewport < page_width * 0.6
+        {
+            ((viewport - 2. * GAP) / 3.).floor()
+        } else {
+            card_width(is_book(items), compact, portrait)
+        };
         let x = col as f32 * (width + GAP);
         let mut offset = rail.offset();
-        let viewport = f32::from(rail.bounds().size.width);
         if viewport > 0. {
             offset.x = px(f32::from(offset.x)
                 .clamp(-x, (viewport - width).max(0.) - x)

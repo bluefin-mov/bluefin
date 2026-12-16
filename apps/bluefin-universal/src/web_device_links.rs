@@ -720,6 +720,19 @@ pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {
         return Err("Device request size limit.".into());
     }
     let command: Command = serde_json::from_str(input).map_err(|_| "Invalid device operation.")?;
+    // The receipt pump holds the same owner across transport awaits.
+    // A passive status refresh must not replace a valid pending claim with
+    // a transient busy error or stop future reconciliation. No retries of
+    // mutations; they retain the existing single-owner guard.
+    if matches!(command, Command::Status) {
+        for _ in 0..400 {
+            ensure_current()?;
+            if !BUSY.with(Cell::get) {
+                break;
+            }
+            n0_future::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     let _operation = Operation::enter()?;
     let existing = OWNER.with(|value| value.borrow_mut().take());
     let mut owner = match existing {

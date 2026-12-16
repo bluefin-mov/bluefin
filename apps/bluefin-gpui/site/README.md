@@ -1,7 +1,9 @@
 # Static Bluefin
 
-Build from a clean checkout using the GPUI web prerequisites and Node.js 22 or later.
-The output includes a link to the current Git revision for the corresponding source.
+Build from a clean checkout using the GPUI web prerequisites with Node.js 22 or later and Python 3.
+The output includes a same-origin source download with the client build inputs.
+Only tracked paths from the release checkout go in this archive. Check new files
+are tracked before packaging. A source download can also be rebuilt without Git.
 
 ```sh
 cd apps/bluefin-gpui
@@ -55,3 +57,20 @@ The build rejects any file above the 25 MiB asset limit.
   still apply. Filesystem indexing, DVR, transcoding, acquisition and other
   server functions require a connected host. The static build does not run a
   native server in the browser.
+
+## Checking the hosted app
+
+The static build has no preconfigured library or private invitation directory.
+After unlocking, use the plus button to open files in this tab. Use Connect to
+create a one-use invitation, paste a link, or scan a saved QR image. An
+approved peer and an approved library grant are separate. When a remembered
+grant is available, Bluefin verifies the selected account with its host.
+The local encrypted Connect stores are scoped to this browser profile.
+A synced passkey by itself cannot recover another device's private grants.
+
+The [navigation inventory](../NAVIGATION.md) maps shared screens and actions.
+Run `node tests/media-matrix.mjs /tmp/bluefin-static` with Playwright and
+Chromium for the opt-in publisher checks. This test contacts public services.
+Schedule gaps, geographic restrictions, codecs and catalog ordering can
+change independently of a release. Test the first program and the first
+station separately if a channel currently has no listing.

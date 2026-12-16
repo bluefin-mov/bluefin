@@ -1,0 +1,170 @@
+// Opt-in Chromium integration with live public publishers. No signed-in browser profile.
+// BLUEFIN_QA_CAPTURE=/existing/private/dir node tests/media-matrix.mjs <static build> [books audio podcasts video live sports]
+// GPUI draws a canvas. Tap positions below are CSS pixels at 390 x 844 in the default navigation order.
+// Publisher availability, featured titles, and broadcast schedules vary. Screenshots are optional.
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { existsSync, readFileSync } from 'node:fs'
+import { extname, join, resolve } from 'node:path'
+const { chromium } = createRequire(import.meta.url)('playwright')
+const root = resolve(process.argv[2])
+const capture = process.env.BLUEFIN_QA_CAPTURE
+const origin = 'https://bluefin.mov'
+const headers = {}
+for (const line of readFileSync(join(root, '_headers'), 'utf8').split('\n').slice(1)) {
+  if (!line.startsWith('  ')) break
+  const colon = line.indexOf(':')
+  headers[line.slice(2, colon)] = line.slice(colon + 1).trim()
+}
+const mime = { '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
+
+async function openApp(page) {
+  // Use the release's own CSP and browser CORS. Only the static origin is served from disk.
+  await page.route(origin + '/**', route => {
+    const req = route.request()
+    const url = new URL(req.url())
+    const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
+    if (req.method() !== 'GET' || url.search || req.postData() || req.headers().cookie ||
+        req.headers().authorization || !existsSync(join(root, path))) return route.abort()
+    return route.fulfill({ path: join(root, path), headers, contentType: mime[extname(path)] || 'application/octet-stream' })
+  })
+  await page.routeWebSocket('**/*', socket => socket.close())
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('WebAuthn.enable')
+  await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true, hasHmacSecret: true
+  } })
+  await page.goto(origin)
+  for (let i = 0; i < 2; i++) {
+    await page.locator('#unlock').click()
+    await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
+    if (!await page.locator('#gate').count()) break
+  }
+  await page.locator('canvas').first().waitFor({state:'visible'})
+  await page.waitForTimeout(2000)
+}
+
+async function exercise(page, name, shot) {
+  const tap = async (x, y) => {
+    await page.touchscreen.tap(x, y)
+    await page.waitForTimeout(650)
+  }
+  const afterResponse = async (pattern, action) => {
+    const [req] = await Promise.all([page.waitForRequest(r => pattern.test(r.url())), action()])
+    const res = await req.response()
+    assert(res, new URL(req.url()).host + ' ' + req.failure()?.errorText)
+    assert(res.ok(), name + ' HTTP ' + res.status())
+    assert.equal(await res.finished(), null)
+    if (name === 'sports') assert(Array.isArray((await res.json()).events), 'Invalid scoreboard')
+    await page.waitForTimeout(800)
+  }
+  const active = page.locator('video[src],audio[src]').last()
+  async function play(x, y, video) {
+    await tap(x, y)
+    await page.waitForFunction(video => [...document.querySelectorAll('video,audio')].some(m =>
+      m.currentSrc && !m.paused && m.readyState >= 2 && m.currentTime > 0.7 && (!video || m.videoWidth)), video)
+    const start = await active.evaluate(m => m.currentTime)
+    await page.waitForTimeout(1100)
+    const state = await active.evaluate(m => ({ time: m.currentTime, width: m.videoWidth, paused: m.paused, error: m.error?.code }))
+    console.log(name, { start, ...state })
+    assert(!state.error && !state.paused && state.time > start + 0.3)
+    assert.equal(Boolean(state.width), video, 'Unexpected media type')
+    await shot('playing')
+    let pauseWorked = true
+    if (!video) {
+      // A transient NETWORK_NO_SOURCE used to leave the canvas showing a false failure.
+      // The first tap must actually pause playback, not just make the controls appear.
+      await tap(193, name === 'audio' ? 765 : 785)
+      await shot('pause')
+      pauseWorked = await active.evaluate(m => m.paused)
+      if (pauseWorked) {
+        await tap(193, name === 'audio' ? 765 : 785)
+        assert(await active.evaluate(m => !m.paused), 'Resume did not restart playback')
+      }
+    }
+    await tap(44, 32)
+    await page.waitForFunction(() => ![...document.querySelectorAll('video,audio')].some(m => m.currentSrc))
+    await shot('back')
+    assert(pauseWorked, 'First Pause tap did not pause playing audio')
+  }
+
+  if (name === 'live') {
+    await afterResponse(/iptv-org\.github\.io\/api\/streams\.json/, () => tap(265, 798))
+    await tap(113, 85)
+    await page.keyboard.type('Estrella')
+    await page.waitForTimeout(1200)
+    await shot('guide')
+    return play(210, 193, true)
+  }
+  await tap(338, 803)
+  if (name === 'sports') {
+    await afterResponse(/\/hockey\/nhl\/scoreboard\?/, () => tap(117, 460))
+    await shot('nhl')
+    await afterResponse(/\/basketball\/nba\/scoreboard\?/, () => tap(173, 32))
+    await shot('nba')
+    await afterResponse(/\/basketball\/nba\/scoreboard\?/, () => tap(40, 85))
+    return shot('previous')
+  }
+  if (name === 'books' || name === 'audio') {
+    await afterResponse(/archive\.org\/advancedsearch\.php/, () => tap(120, name === 'books' ? 518 : 584))
+    if (name === 'audio') {
+      await afterResponse(/archive\.org\/metadata\//, () => tap(95, 595))
+      await shot('chapters')
+      return play(333, 220, false)
+    }
+    await afterResponse(/\.txt(?:\?|$)/, () => tap(136, 604))
+    const body = () => page.screenshot({clip:{x:20,y:65,width:350,height:675}})
+    await shot('read')
+    const one = await body()
+    await tap(331, 810)
+    await shot('next')
+    const two = await body()
+    assert(!two.equals(one), 'Next did not change the text')
+    await tap(55, 810)
+    assert((await body()).equals(one), 'Prev did not restore the first page')
+    await tap(62, 32)
+    assert(!(await body()).equals(one), 'Library did not exit the reader')
+    return shot('back')
+  }
+  await page.mouse.move(193, 541)
+  await page.mouse.wheel(0, 580)
+  await page.waitForTimeout(800)
+  await tap(128, 545)
+  const video = name === 'video'
+  await afterResponse(/itunes\.apple\.com\/lookup\?/, () => video ? tap(102, 546) : tap(232, 701))
+  await shot('episodes')
+  await play(140, video ? 259 : 234, video)
+  await tap(51, video ? 259 : 234)
+  await shot('discover')
+}
+
+const choices = ['books','audio','podcasts','video','live','sports']
+const runs = process.argv.length > 3 ? process.argv.slice(3) : choices
+assert(runs.every(n => choices.includes(n)), 'Unknown media category')
+const browser = await chromium.launch({args:[
+  '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
+  '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
+]})
+try {
+  for (const name of runs) {
+    const context = await browser.newContext({serviceWorkers:'block', viewport:{width:390,height:844}, isMobile:true, hasTouch:true, colorScheme:'dark'})
+    const page = await context.newPage()
+    page.setDefaultTimeout(12000)
+    const errors = []
+    page.on('pageerror', err => errors.push(err.message))
+    const shot = async label => {
+      if (capture) await page.screenshot({path:join(capture, 'media-check-' + name + '-' + label + '.png'), scale:'css'})
+    }
+    try {
+      await openApp(page)
+      await exercise(page, name, shot)
+      assert.deepEqual(errors, [])
+      console.log('PASS', name)
+    } catch (err) {
+      await shot('failure').catch(() => {})
+      console.error('FAIL', name, err.message, errors)
+      process.exitCode = 1
+    } finally { await context.close() }
+  }
+} finally { await browser.close() }

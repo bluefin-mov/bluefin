@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>Bluefin</title>
-  <link rel="icon" href="/assets/BUILD_ID/icon.png">
+  <link rel="icon" href="/assets/BUILD_ID/mark.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/assets/BUILD_ID/icon.png">
   <link rel="stylesheet" href="/assets/BUILD_ID/style.css">
   <script type="module" src="/assets/BUILD_ID/boot.js"></script>
 </head>
@@ -13,23 +14,39 @@
   <video id="media" controls playsinline hidden></video>
   <div id="media-status" role="status"></div>
   <main id="gate">
-    <section>
-      <img class="mark" src="/assets/BUILD_ID/icon.png" width="96" height="96" alt="">
-      <h1>Bluefin</h1>
-      <p id="hint">Open your private media profile in this browser.</p>
-      <button id="unlock" disabled>
-        <svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="8" cy="14" r="5"/><path d="M12 11 21 2m-4 4 3 3m-6 0 2 2"/></svg>
-        <span>Checking passkey support…</span>
+    <div class="sea" aria-hidden="true"></div>
+    <div class="mast">
+      <button id="about" class="subtle" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.8 5.3V11Q4 18 12 22q8-4 8.2-11V5.3L12 2ZM8.7 11.6l2.4 2.5 4.6-5"/></svg>
+        Privacy
       </button>
+    </div>
+    <section>
+      <h1>
+        <svg viewBox="200 210 610 610" aria-hidden="true"><path fill="currentColor" stroke="none" d="M225 604C388 534 410 344 620 239C580 399 670 554 790 604C560 554 420 687 225 604Z"/><path class="wake" stroke-width="22" d="M235 724C430 789 575 644 790 712M235 784C430 849 575 704 790 772"/></svg>
+        Bluefin
+      </h1>
+      <p id="hint">Bluefin is a private media player for movies, music, books, podcasts and live TV.</p>
+      <div class="actions">
+        <button id="unlock" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.8" cy="16.2" r="5.1"/><path d="M11.5 12.5 21 3m-4 4 3 3m-6 0 2 2"/></svg>
+          <span>Checking passkey support…</span>
+        </button>
+        <button id="existing" hidden>
+          Use existing passkey
+        </button>
+      </div>
       <p role="status" id="notice"></p>
-      <details>
-        <summary>Where is my data stored?</summary>
-        <p>Your encrypted preferences stay in this browser. Clearing site data removes them. Your passkey manager may sync your passkey, but your profile stays here.</p>
-        <p>Bluefin has no central account or analytics service. Cloudflare receives site requests. Media providers and connected libraries receive requests for their content.</p>
-        <p><a href="/LICENSE">License</a> · <a href="/font-notices.txt">Fonts</a> · <a rel="noopener noreferrer" href="https://github.com/glopyglerky/bluefin/tree/SOURCE_REF">Source code</a></p>
-      </details>
       <noscript>Bluefin requires JavaScript and WebAssembly.</noscript>
     </section>
+    <dialog id="privacy" aria-labelledby="privacy-title">
+      <form method="dialog"><button class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button></form>
+      <h2 id="privacy-title">Privacy in Bluefin</h2>
+      <p>Your passkey unlocks encrypted preferences in this browser. Your passkey manager may sync the key. Clearing site data removes the profile.</p>
+      <p>An existing Bluefin passkey can open a new profile here. Your preferences and connected libraries stay on the original device until you link them. Files you add stay in this tab.</p>
+      <p>Bluefin has no central account or tracking service. Cloudflare receives site requests. Media providers, Connect relays and connected libraries can receive requests when you use those features.</p>
+      <footer><a href="/LICENSE" download>License</a><a href="/font-notices.txt" download>Fonts</a><a href="/assets/BUILD_ID/source.tar.gz" download>Source code</a></footer>
+    </dialog>
   </main>
 </body>
 </html>

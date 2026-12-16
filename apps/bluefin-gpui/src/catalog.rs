@@ -893,6 +893,8 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
             {
                 tile.source_title.clone()
             }
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Shelf::Home if tile.source == super::browser_files::SOURCE => tile.source_title.clone(),
             Shelf::Home if tile.shelf == Shelf::Live => "Live TV & radio".into(),
             Shelf::Movies if tile.category == "Films" && tile.action == Action::Play => {
                 "Open movies".into()

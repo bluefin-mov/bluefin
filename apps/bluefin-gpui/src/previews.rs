@@ -43,6 +43,10 @@ pub fn approved(source: &str, id: &str, art: Option<&str>) -> Option<String> {
 async fn read(url: String) -> Result<Vec<u8>, String> {
     let mut res = bluefin_universal::protocol::client()
         .get(url)
+        .header(
+            "User-Agent",
+            "Bluefin/1.0 (https://github.com/bluefin-mov/bluefin)",
+        )
         .timeout(std::time::Duration::from_secs(7))
         .send()
         .await
@@ -236,6 +240,7 @@ impl Cache {
                                 return;
                             }
                             if !view.sports.allows_preview(&url)
+                                && !view.allows_channel_preview(&url)
                                 && !view.attached.allows_preview(&url)
                                 && !view.youtube.allows_preview(&url)
                                 && !view.podcasts.allows_preview(&url)

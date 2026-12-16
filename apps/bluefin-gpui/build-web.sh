@@ -17,7 +17,12 @@ export BLUEFIN_MESH_POLICY_JSON=${BLUEFIN_MESH_POLICY_JSON:-$(cat ../bluefin-uni
 features=()
 case "${2:-}" in
     "") ;;
-    --static-site) features+=(--features static-site) ;;
+    --static-site)
+        # This origin has no trusted server. Even a developer build must not
+        # inherit a local short-code service or operator routing preferences.
+        export BLUEFIN_CONNECT_DIRECTORY_JSON=""
+        export BLUEFIN_MESH_POLICY_JSON="$(cat ../bluefin-universal/mesh-policy.json)"
+        features+=(--features static-site) ;;
     --web-admin) features+=(--features web-admin) ;;
     *) echo "Usage: $0 [destination] [--web-admin|--static-site]" >&2; exit 2 ;;
 esac
@@ -25,6 +30,8 @@ cargo +nightly build "${features[@]}" --profile web-release --locked --lib --tar
 wasm-bindgen --target web --no-typescript --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
+printf '\nInter variable font\n' >> "$stage/font-notices.txt"
+cat assets/inter/OFL.txt >> "$stage/font-notices.txt"
 if [[ ${2:-} == --web-admin ]]; then
     printf '%s\n' 'Server dashboard only' > "$stage/web-admin.txt"
 fi

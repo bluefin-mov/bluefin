@@ -14,11 +14,14 @@ pub struct Pairing {
     owner: connect::Devices,
     #[cfg(target_family = "wasm")]
     job: Option<instance::Job<View>>,
+    #[cfg(target_family = "wasm")]
+    after_status: Option<Action>,
     pub view: View,
     pub code: Zeroizing<String>,
     pub error: String,
     pub qr: Option<Arc<RenderImage>>,
-    rendered: Option<([u8; 32], bool)>,
+    rendered: Option<([u8; 32], bool, bool)>,
+    pub expanded: bool,
     refresh_scheduled: bool,
     refresh: bool,
 }
@@ -65,6 +68,9 @@ pub fn handoff() -> bool {
 impl Pairing {
     pub fn action(&mut self, action: Action) {
         self.error.clear();
+        if matches!(action, Action::Show | Action::Hide) {
+            self.expanded = false;
+        }
         #[cfg(not(target_family = "wasm"))]
         match self.owner.update(action) {
             Ok(view) => self.view = view,
@@ -72,14 +78,33 @@ impl Pairing {
         }
         #[cfg(target_family = "wasm")]
         if self.job.is_none() {
-            self.job = Some(instance::run(connect::Devices::update(action)));
-        } else if !matches!(action, Action::Status) {
-            self.error = "Please wait for the connection check to finish.".into();
+            self.view.busy = !matches!(action, Action::Status);
+            #[cfg(feature = "static-site")]
+            let operation = connect::Devices::browser(action, true);
+            #[cfg(not(feature = "static-site"))]
+            let operation = connect::Devices::update(action);
+            self.job = Some(instance::run(operation));
+        } else if !matches!(action, Action::Status)
+            && !self.view.busy
+            && self.after_status.is_none()
+        {
+            // A background refresh must never eat an explicit tap. Retain one
+            // action only, never replaying duplicate approval presses.
+            self.after_status = Some(action);
         }
     }
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    pub fn checking(&self) -> bool {
+        self.job.is_some()
+    }
     pub fn close(&mut self) {
+        #[cfg(target_family = "wasm")]
+        {
+            self.after_status = None;
+        }
         self.qr = None;
         self.rendered = None;
+        self.expanded = false;
         self.view = View::default();
         self.error.clear();
         self.code = Zeroizing::default();
@@ -88,9 +113,13 @@ impl Pairing {
         #[cfg(target_family = "wasm")]
         if let Some(result) = self.job.as_ref().and_then(instance::Job::poll) {
             self.job = None;
+            self.view.busy = false;
             match result {
                 Ok(view) => self.view = view,
                 Err(err) => self.error = err,
+            }
+            if let Some(next) = self.after_status.take() {
+                self.action(next);
             }
         }
         if std::mem::take(&mut self.refresh) && self.error.is_empty() {
@@ -100,18 +129,18 @@ impl Pairing {
             .view
             .invitation
             .as_ref()
-            .map(|invite| (invite.invitation_id, dark));
+            .map(|invite| (invite.invitation_id, dark, self.expanded));
         if key != self.rendered {
             self.rendered = key;
             self.qr = self
                 .view
                 .invitation
                 .as_ref()
-                .and_then(|invite| connect::image(invite, dark).ok())
+                .and_then(|invite| connect::render_invitation(invite, dark, self.expanded).ok())
                 .and_then(|png| image::load_from_memory(&png).ok())
                 .map(|img| image_for(img.to_rgba8()));
             if key.is_some() && self.qr.is_none() {
-                self.error = "This QR code could not be drawn. Use the short code.".into();
+                self.error = "This QR could not be drawn. Try a new invitation.".into();
             }
         }
         if !self.refresh_scheduled && self.error.is_empty() {

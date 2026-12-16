@@ -24,6 +24,8 @@ impl Bluefin {
         self.podcasts_tick(cx);
         self.public_search_tick(cx);
         self.sports_tick(cx);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        self.files_tick(cx);
         self.settings_tick(cx);
         self.request_tick(cx);
         let term = self.library_term();
@@ -86,12 +88,11 @@ impl Bluefin {
         if let Some(result) = self.guide.pending.as_ref().and_then(host::Pending::poll) {
             self.guide.pending = None;
             match result.and_then(|value| catalog::guide_response(&value)) {
-                Ok((programs, unavailable)) => {
+                // Each gap has its own unavailable label. A partial feed must
+                // not shift the timeline while someone is selecting a channel.
+                Ok((programs, _)) => {
                     self.guide.programs = programs;
-                    if unavailable {
-                        self.guide.error =
-                            "Some broadcaster schedules are temporarily unavailable.".into();
-                    }
+                    self.guide.error.clear();
                 }
                 Err(e) => self.guide.error = e,
             }
@@ -132,6 +133,18 @@ impl Bluefin {
                     && (self.source.is_empty() || self.source == t.source)
                     && self.parent.as_ref().is_none_or(|p| p.source == t.source)
             });
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let local = self
+            .files
+            .rows
+            .iter()
+            .filter(|t| {
+                self.parent.is_none()
+                    && catalog::matches(t, self.shelf, &self.query)
+                    && (self.category.is_empty() || self.category == t.category)
+                    && (self.source.is_empty() || self.source == t.source)
+            })
+            .chain(local);
         let public = catalog::results(
             &self.items,
             self.shelf,

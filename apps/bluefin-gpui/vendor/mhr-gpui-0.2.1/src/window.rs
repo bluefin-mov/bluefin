@@ -5368,6 +5368,11 @@ impl Window {
             }),
         };
 
+        // A newly measured or collapsed rail can temporarily have zero
+        // device pixels. Skip the empty draw before entering the glyph atlas.
+        if params.size.width.0 <= 0 || params.size.height.0 <= 0 {
+            return Ok(());
+        }
         let Some(tile) =
             self.sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {

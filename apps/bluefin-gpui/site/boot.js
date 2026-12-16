@@ -1,4 +1,16 @@
 import { openProfile, profileExists } from './vault.js'
+import { startStream, stopStream } from './streams.js'
+
+globalThis.bluefinStartStream = startStream
+globalThis.bluefinStopStream = stopStream
+
+// Native video can fail after GPUI's last paint, including while still paused.
+document.addEventListener('error', event => {
+  const video = event.target
+  if (video instanceof HTMLVideoElement && !video.hidden && video.isConnected && video.error) {
+    document.querySelector('#media-status').textContent = 'This stream is unavailable. Go back to choose another title.'
+  }
+}, true)
 
 let invitation = ''
 if (location.hash.startsWith('#bluefin-connect=')) {
@@ -17,16 +29,21 @@ const button = document.querySelector('#unlock')
 const hint = document.querySelector('#hint')
 const notice = document.querySelector('#notice')
 const label = button.querySelector('span')
+const existing = document.querySelector('#existing')
+document.querySelector('#about').onclick = () => document.querySelector('#privacy').showModal()
+
 let draft
 let vault
 
 function ready() {
   const saved = profileExists()
+  existing.hidden = Boolean(saved || draft)
   label.textContent = draft || saved ? 'Unlock with passkey' : 'Create a passkey'
   hint.textContent = saved ? 'Welcome back. Unlock your profile on this browser.' :
     draft ? 'Use the passkey you just created to finish setup.' :
-      'Keep your profile in this browser. No email or password needed.'
+      'Bluefin is a private media player for movies, music, books, podcasts and live TV. Add your own files or connect a library with Bluefin Connect.'
   button.disabled = false
+  existing.disabled = false
 }
 
 async function start() {
@@ -63,23 +80,30 @@ window.addEventListener('pagehide', () => {
 })
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
 
-button.addEventListener('click', async () => {
+button.addEventListener('click', () => enter(false))
+existing.addEventListener('click', () => enter(true))
+
+async function enter(discover) {
   if (button.disabled) return
   if (vault) return lock()
   button.disabled = true
+  existing.disabled = true
   label.textContent = 'Waiting for passkey…'
   notice.textContent = ''
   try {
     const profile = await openProfile(draft, () => {
       document.querySelector('#media-status').textContent = 'Preferences could not be saved. Reload to reopen the saved profile.'
-    })
+    }, discover)
     if (profile.draft) {
       draft = profile.draft
       return ready()
     }
     vault = profile
     draft = undefined
-    Object.defineProperty(globalThis, 'bluefinPreferences', { value: vault.preferences })
+    Object.defineProperties(globalThis, {
+      bluefinPreferences: { value: vault.preferences },
+      bluefinConnectStorage: { value: vault.connect }
+    })
   } catch (error) {
     ready()
     notice.textContent = error.name === 'NotSupportedError' ?
@@ -88,6 +112,7 @@ button.addEventListener('click', async () => {
       'Couldn’t unlock this profile. Check your passkey and site storage, then try again.'
     return
   }
+  existing.hidden = true
   label.textContent = 'Opening Bluefin…'
   hint.textContent = 'The first download may take a moment.'
   try {
@@ -97,7 +122,7 @@ button.addEventListener('click', async () => {
     label.textContent = 'Reload'
     button.disabled = false
   }
-})
+}
 
 try {
   if (!isSecureContext || window.top !== window || !['bluefin.mov', 'localhost', '127.0.0.1'].includes(location.hostname)) {

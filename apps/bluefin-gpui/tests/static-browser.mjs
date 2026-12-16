@@ -14,7 +14,7 @@ for (const rule of rules.slice(1)) {
   headers[rule.slice(2,key)] = rule.slice(key+1).trim()
 }
 const origin = 'https://bluefin.mov'
-const mime = { '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
+const mime = { '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
 const browser = await chromium.launch({ args: [
   '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
@@ -66,6 +66,41 @@ try {
   }
   try {
     if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path: join(process.env.BLUEFIN_QA_CAPTURE,'gate.png')})
+    const capture = async name => {
+      if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path: join(process.env.BLUEFIN_QA_CAPTURE, name + '.png'), scale:'css'})
+    }
+    await page.locator('#about').click()
+    assert(await page.locator('#privacy').isVisible())
+    await page.keyboard.press('Escape')
+    const file = process.env.BLUEFIN_TEST_WEBM
+    const localPlayback = async (trigger) => {
+      const before = received.length
+      const choice = page.waitForEvent('filechooser', {timeout:5000})
+      await trigger()
+      await (await choice).setFiles(file)
+      if (await page.locator('canvas').count()) {
+        await page.waitForTimeout(1200)
+        await capture('files-in-app')
+        await page.touchscreen.tap(74,378)
+      }
+      await page.waitForFunction(() => [...document.querySelectorAll('video')].some(v =>
+        v.src.startsWith('blob:') && v.videoWidth && v.currentTime > 0.5),null,{timeout:7000})
+      assert.equal(received.length, before)
+      assert(!JSON.stringify(await ctx.storageState()).includes(file.split('/').pop().split('.')[0]))
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => !document.querySelector('video[src^="blob:"]'))
+    }
+    assert.equal(await page.locator('input[type=file], #open-file').count(), 0)
+    assert.equal(await page.locator('#existing').isVisible(), true)
+    if (process.env.BLUEFIN_QA_CAPTURE) {
+      for (const [width,height,mode] of [[1280,800,'dark'], [1280,800,'light'], [390,844,'dark'],[844,390,'dark'],[320,568,'light']]) {
+        await page.setViewportSize({width,height})
+        await page.emulateMedia({colorScheme:mode})
+        await capture('entry-'+width+'-'+mode)
+      }
+      await page.setViewportSize({width:390,height:844})
+      await page.emulateMedia({colorScheme:'dark'})
+    }
     // Cancelled enrollment must leave no saved profile or alternate entry path.
     await page.evaluate(() => Object.defineProperty(navigator.credentials, 'create', {
       configurable: true, value: async () => { throw new DOMException('Cancelled', 'NotAllowedError') }
@@ -75,12 +110,27 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem('bluefin.browser.v1')), null)
     await page.evaluate(() => delete navigator.credentials.create)
     await unlock()
+    // A second browser profile with the same discoverable credential creates
+    // fresh encrypted local state, without registering another passkey.
+    const first = await page.evaluate(() => {
+      const before = JSON.parse(localStorage.getItem('bluefin.browser.v1'))
+      localStorage.clear()
+      return before
+    })
+    await page.reload()
+    await page.locator('#existing').click()
+    await page.locator('canvas').first().waitFor({ state: 'visible' })
+    const second = await page.evaluate(() => JSON.parse(localStorage.getItem('bluefin.browser.v1')))
+    assert.equal(second.id, first.id)
+    assert.notEqual(second.salt, first.salt)
     assert.equal((await cdp.send('WebAuthn.getCredentials',{authenticatorId})).credentials.length,1)
     await page.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.test', 'private-value'))
     await page.waitForFunction(() => JSON.parse(localStorage.getItem('bluefin.browser.v1')).ciphertext.length > 64)
     const saved = await page.evaluate(() => localStorage.getItem('bluefin.browser.v1'))
     assert(!JSON.stringify(await ctx.storageState()).includes('private-value'))
     await page.waitForTimeout(2000)
+    await capture('client-phone')
+    if (file) await localPlayback(() => page.touchscreen.tap(169, 32))
     await page.setViewportSize({width: 1200, height: 820})
     await page.waitForTimeout(1000)
     if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path: join(process.env.BLUEFIN_QA_CAPTURE,'opened.png')})
