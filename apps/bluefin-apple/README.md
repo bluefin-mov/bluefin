@@ -47,7 +47,13 @@ paths intact. It uses the release README for credits or the adjacent GPUI
 source README if necessary. Generated files in `GPUIWeb/dist` are ignored by
 Git. A fresh checkout without staged assets retains the native app alone.
 
-In **Settings → Experimental**, choose **Open Bluefin GPUI**. In a release
+To open GPUI at launch on iPhone or iPad, append
+`'OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_GPUI_FIRST'` to the
+`xcodebuild` command after staging the release. **Done** returns to the
+native library for the rest of that session. If the bundle is absent,
+Bluefin opens the native library directly. This switch has no effect on tvOS.
+
+To reopen GPUI, choose **Settings → Experimental → Open Bluefin GPUI**. In a release
 with the **Bluefin Connect** action, tap it to open the native Connect sheet
 for the current account. Choose **Show my code** there to create an invitation,
 or scan or enter another device’s code. Scanning requires an iPhone or iPad.
