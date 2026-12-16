@@ -369,7 +369,8 @@ fn play_location(sport: &str, play: &Value) -> Option<[u16; 2]> {
     if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) || (x == 0.0 && y == 0.0) {
         return None;
     }
-    Some([(x * 1000.0).round() as u16, (y * 1000.0).round() as u16])
+    // Both coordinates are nonnegative. Keep rounding available in the no_std catalog.
+    Some([(x * 1000.0 + 0.5) as u16, (y * 1000.0 + 0.5) as u16])
 }
 
 #[test]

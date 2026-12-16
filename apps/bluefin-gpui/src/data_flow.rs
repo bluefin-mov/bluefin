@@ -16,21 +16,30 @@ impl Bluefin {
         {
             self.data_passes += 1;
         }
+        let term = self.library_term();
         self.attached
-            .update(self.shelf, &self.query, self.parent.as_ref(), cx);
+            .update(self.shelf, &term, self.parent.as_ref(), cx);
         self.previews.update(cx);
         self.youtube_tick(cx);
         self.podcasts_tick(cx);
+        self.public_search_tick(cx);
         self.sports_tick(cx);
         self.settings_tick(cx);
         self.request_tick(cx);
+        let term = self.library_term();
         if self
             .parent
             .as_ref()
             .is_none_or(|p| p.source == plex_source::SOURCE)
-            && self
-                .plex
-                .update(self.shelf, &self.query, self.parent.as_ref())
+            && self.plex.update(
+                self.shelf,
+                if self.finder.scope.facet().is_some() {
+                    ""
+                } else {
+                    &term
+                },
+                self.parent.as_ref(),
+            )
         {
             self.plex.notify_on_completion(cx);
         }
@@ -39,7 +48,7 @@ impl Bluefin {
             (instance::DEVICE, &mut self.on_device),
         ] {
             if self.parent.as_ref().is_none_or(|t| t.source == source)
-                && library.update(self.shelf, &self.query, self.parent.as_ref())
+                && library.update(self.shelf, &term, self.parent.as_ref())
             {
                 library.notify_on_completion(cx);
             }
@@ -105,12 +114,18 @@ impl Bluefin {
             .chain(&self.plex.rows)
             .chain(&self.youtube.rows)
             .chain(&self.podcasts.rows)
+            .chain(self.public_search.rows.iter().filter(|row| {
+                self.parent
+                    .as_ref()
+                    .is_none_or(|p| p.source == editions::ARCHIVE)
+                    && row.parent.as_ref() == self.parent.as_ref().map(|p| &p.id)
+            }))
             .chain(
                 self.guide
                     .directory
                     .rows
                     .iter()
-                    .filter(|_| self.shelf == Shelf::Live),
+                    .filter(|_| self.shelf == Shelf::Live || self.search_live()),
             )
             .filter(|t| {
                 (self.category.is_empty() || self.category == t.category)
@@ -136,11 +151,13 @@ impl Bluefin {
             }))
             .filter(|t| {
                 self.parent.is_some()
+                    || !self.query.trim().is_empty()
                     || editions::index(self.shelf).is_none_or(|i| {
                         self.editions[i].topic.is_empty() || t.source == "internet-archive"
                     })
             })
             .collect();
+        self.refine_results(&mut rows);
         match self.sort {
             Sort::Featured => (),
             Sort::Title => rows.sort_by_cached_key(|t| t.title.to_lowercase()),

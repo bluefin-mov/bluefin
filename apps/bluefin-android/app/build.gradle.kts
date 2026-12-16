@@ -62,6 +62,7 @@ android {
 // directory (which may contain source maps, private configuration or symlinks).
 if (gpuiWebDir != null) {
     val root = gpuiWebDir
+    check(!root.resolve("web-admin.txt").exists()) { "Use the app build, without --web-admin." }
     val bundle = mutableMapOf(
         "index.html" to 64 * 1024,
         "bluefin_gpui.js" to 4 * 1024 * 1024,

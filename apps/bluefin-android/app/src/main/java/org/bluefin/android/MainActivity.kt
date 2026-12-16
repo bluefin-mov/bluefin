@@ -55,6 +55,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import org.json.JSONObject
 
 // This private screen keeps the native passkey and invitation owners intact
@@ -67,6 +68,12 @@ open class MainActivity : ComponentActivity() {
     internal var passkeyAppearanceOwner: Any? = null
     internal lateinit var meshInbox: MeshIntentInbox
         private set
+    private var nativeStarted = false
+    private var waitingForGpui = false
+    private val initialGpui = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        waitingForGpui = false
+        showNative(result.resultCode == RESULT_FIRST_USER && result.data == null)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,6 +85,35 @@ open class MainActivity : ComponentActivity() {
         interfaceMode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
         nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         updateSystemAppearance(resources.configuration)
+        // A cold GPUI launch only needs the account decision. Constructing the
+        // whole Compose browser, its observers and WebView in a single main
+        // thread turn can time out Android's pending window focus event.
+        waitingForGpui = savedInstanceState?.getBoolean("waitingForGpui") == true
+        if (waitingForGpui) return
+        if (!openGpui) {
+            showNative()
+            return
+        }
+        lifecycleScope.launch {
+            val core = withContext(Dispatchers.IO) { BluefinRuntime.core(applicationContext) }
+            if (isFinishing || nativeStarted) return@launch
+            if (core.account != null || core.cleanupPending || MusicService.current() != null || meshInbox.openRequested) {
+                showNative()
+            } else {
+                waitingForGpui = true
+                initialGpui.launch(Intent(this@MainActivity, GpuiActivity::class.java))
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("waitingForGpui", waitingForGpui)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun showNative(openLibraries: Boolean = false) {
+        if (nativeStarted || isFinishing) return
+        nativeStarted = true
         setContent {
             MaterialTheme(colorScheme = bluefinColorScheme()) {
                 Surface(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), color = MaterialTheme.colorScheme.background) {
@@ -86,7 +122,7 @@ open class MainActivity : ComponentActivity() {
                         if (this@MainActivity is GpuiConnectActivity) {
                             ConnectPanel(wide)
                         } else {
-                            Bluefin(wide, startInGpui = openGpui)
+                            Bluefin(wide, initialLibraries = openLibraries)
                         }
                     }
                 }
@@ -120,6 +156,10 @@ open class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         receiveMeshIntent(intent)
+        if (meshInbox.openRequested) {
+            waitingForGpui = false
+            showNative()
+        }
     }
 
     private fun receiveMeshIntent(incoming: Intent) {
@@ -167,7 +207,7 @@ open class MainActivity : ComponentActivity() {
         .onFocusChanged { focused = it.isFocused }
         .border(if (focused) 3.dp else 0.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(24.dp))) { Text(label) }
 }
-@Composable fun Bluefin(television: Boolean, model: LibraryModel = viewModel(), startInGpui: Boolean = false) {
+@Composable fun Bluefin(television: Boolean, model: LibraryModel = viewModel(), initialLibraries: Boolean = false) {
     ObserveMeshConnection(model.core)
     ObserveDeviceMeshProtocols(model.core)
     val connectProgress by model.core.libraryLinks.progress.collectAsState()
@@ -181,7 +221,7 @@ open class MainActivity : ComponentActivity() {
     var playing by remember { mutableStateOf<LibraryItem?>(null) }
     var queueScreen by remember { mutableStateOf(false) }
     var mediaSection by rememberSaveable { mutableStateOf<String?>(null) }
-    var librariesScreen by rememberSaveable { mutableStateOf(false) }
+    var librariesScreen by rememberSaveable { mutableStateOf(initialLibraries) }
     var freePlayback by remember { mutableStateOf<FreeLibraryPlayback?>(null) }
     var livePlayback by remember { mutableStateOf<PublicLivePlayback?>(null) }
     var currentMusicOpen by remember { mutableStateOf(false) }
@@ -191,7 +231,7 @@ open class MainActivity : ComponentActivity() {
     val openConnection = { deviceLinkIssueRequest = 0; deviceLinkScreen = true; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false }
     // Keep Compose from laying out a second library or loading its artwork
     // behind the GPUI window. Restore native browsing on Back or startup failure.
-    var showGpui by rememberSaveable { mutableStateOf(startInGpui && model.core.account == null) }
+    var showGpui by rememberSaveable { mutableStateOf(false) }
     val gpui = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         showGpui = false
         if (result.resultCode == Activity.RESULT_FIRST_USER && result.data == null) {
@@ -202,9 +242,6 @@ open class MainActivity : ComponentActivity() {
     val launchGpui = {
         showGpui = true
         gpui.launch(Intent(fileContext, GpuiActivity::class.java))
-    }
-    if (startInGpui) LaunchedEffect(Unit) {
-        if (showGpui) launchGpui()
     }
     val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) fileScope.launch {

@@ -572,7 +572,13 @@ impl Bluefin {
             .as_ref()
             .or(self.on_device.session.as_ref());
         let scope = Scope::new(
-            self.shelf,
+            if self.shelf == Shelf::Search
+                && self.finder.scope == crate::search::Scope::Media(Shelf::YouTube)
+            {
+                Shelf::YouTube
+            } else {
+                self.shelf
+            },
             &self.query,
             &self.preferences,
             session,
@@ -601,7 +607,13 @@ impl Bluefin {
     pub(super) fn youtube_activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
         let session = self.youtube_session();
         let scope = Scope::new(
-            self.shelf,
+            if self.shelf == Shelf::Search
+                && self.finder.scope == crate::search::Scope::Media(Shelf::YouTube)
+            {
+                Shelf::YouTube
+            } else {
+                self.shelf
+            },
             &self.query,
             &self.preferences,
             session,

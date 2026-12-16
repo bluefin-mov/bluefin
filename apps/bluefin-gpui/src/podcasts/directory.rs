@@ -1,8 +1,16 @@
-//! Anonymous, bounded directory transport. The sole parameter is an ID
-//! from the bundled show index, never a search term, feed URL or account.
+//! Anonymous, bounded Apple directory transport. Episode lookup takes only
+//! a reviewed show ID. An explicitly submitted search uses the same limits.
 use super::{Episode, LIMIT, Show, UNAVAILABLE};
 
 const MAX_BYTES: usize = 1024 * 1024;
+
+pub(crate) async fn search(url: url::Url) -> Result<serde_json::Value, String> {
+    if !url.as_str().starts_with("https://itunes.apple.com/search?") {
+        return Err(UNAVAILABLE.into());
+    }
+    let bytes = read(url.as_str()).await?;
+    serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE.into())
+}
 
 pub(super) async fn load(show: &'static Show) -> Result<Vec<Episode>, String> {
     let url = format!(
@@ -55,7 +63,7 @@ async fn read(url: &str) -> Result<Vec<u8>, String> {
         export async function podcastDirectory(url, limit, controller) {
             const timer = setTimeout(() => controller.abort(), 10000)
             try {
-                const response = await fetch(url, {credentials:'omit', referrerPolicy:'no-referrer',
+                const response = await fetch(url, {credentials:'omit', referrerPolicy:'no-referrer', cache:'no-store',
                     redirect:'error', signal:controller.signal})
                 const mime = response.headers.get('Content-Type')?.split(';')[0]
                 if (!response.ok || !['application/json','text/javascript','application/javascript'].includes(mime)

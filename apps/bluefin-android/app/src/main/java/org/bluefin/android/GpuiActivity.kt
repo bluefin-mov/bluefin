@@ -42,6 +42,8 @@ import androidx.lifecycle.lifecycleScope
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 /** One private host for the packaged Rust view on touch and remote devices. */
@@ -88,11 +90,14 @@ class GpuiActivity : ComponentActivity() {
             try {
                 MusicService.stopAndJoin()
                 if (isFinishing) return@launch
-                val seed = gpuiSourceSeed(FreeLibraryPreferences.read(this@GpuiActivity),
-                    PublicLivePreference.enabled(this@GpuiActivity))
-                val index = assets.open("gpui/index.html").bufferedReader().use { it.readText() }
                 val television = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
-                val document = GpuiDocument(index, seed, policy, television)
+                val document = withContext(Dispatchers.IO) {
+                    val seed = gpuiSourceSeed(FreeLibraryPreferences.read(this@GpuiActivity),
+                        PublicLivePreference.enabled(this@GpuiActivity))
+                    val index = assets.open("gpui/index.html").bufferedReader().use { it.readText() }
+                    GpuiDocument(index, seed, policy, television)
+                }
+                if (isFinishing) return@launch
                 val view = WebView(this@GpuiActivity)
                 web = view
                 configure(view, document)

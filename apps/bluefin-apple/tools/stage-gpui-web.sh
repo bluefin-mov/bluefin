@@ -10,6 +10,7 @@ stage=$(mktemp -d "$root/.staging.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/dist"
 source_dir=$1
+if [ -e "$source_dir/web-admin.txt" ]; then echo "Use the app build, without --web-admin." >&2; exit 1; fi
 copy_asset() {
     name=$1
     if [ ! -f "$source_dir/$name" ] || [ ! -s "$source_dir/$name" ] || [ -L "$source_dir/$name" ]; then

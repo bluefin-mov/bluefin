@@ -25,6 +25,13 @@ import WebKit
         XCTAssertFalse(host.permitsConnect(isMainFrame: true, frameURL: entry, documentURL: entry))
     }
 
+    private final class TestPage: NSObject, WKNavigationDelegate {
+        let ready = XCTestExpectation(description: "Preferences test page committed")
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            ready.fulfill()
+        }
+    }
+
     func testOnlyDisplayAndPublicPreferencesSurviveReopening() async throws {
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.navigation.v1", #"["Music","Home"]"#))
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.sports.v1", "[]"))
@@ -40,14 +47,33 @@ import WebKit
         defer { prefs.removePersistentDomain(forName:suite) }
         prefs.set(#"["Music","Home"]"#, forKey:"bluefin.sharedUI.bluefin.gpui.navigation.v1")
         prefs.set("secret", forKey:"bluefin.sharedUI.session")
-        let view = WKWebView()
-        view.loadHTMLString("<!doctype html>",baseURL:URL(string:"https://example.invalid/"))
-        for _ in 0..<40 where view.isLoading { try await Task.sleep(nanoseconds:25_000_000) }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        let page = TestPage()
+        view.navigationDelegate = page
+        defer { withExtendedLifetime(page) { view.navigationDelegate = nil } }
+        view.loadHTMLString("<!doctype html>", baseURL: URL(string: "https://example.invalid/"))
+        await fulfillment(of: [page.ready], timeout: 15)
+        guard !view.isLoading else { return XCTFail("Test page still loading") }
         let values = try await view.callAsyncJavaScript(GPUIWebSession.preferenceScript(prefs) + """
 
             return [localStorage.getItem('bluefin.gpui.navigation.v1'), localStorage.getItem('session') ?? 'absent']
             """,arguments:[:],in:nil,contentWorld:.page)
         XCTAssertEqual(values as? [String],[#"["Music","Home"]"#,"absent"])
+    }
+
+    func testCatalogDestinationsRequireAnExactTitleWithoutCredentials() throws {
+        for path in ["https://books.apple.com/ca/book/id123", "https://books.apple.com/us/audiobook/id23",
+                     "https://podcasts.apple.com/gb/podcast/id123", "https://www.netflix.com/title/123",
+                     "https://tv.apple.com/us/movie/test/umc.cmc.abc"] {
+            XCTAssertTrue(GPUIWebSession.permitsPublisher(try XCTUnwrap(URL(string:path))), path)
+            XCTAssertFalse(GPUIWebSession.permitsPublisher(try XCTUnwrap(URL(string:path + "?token=value"))))
+        }
+        for path in ["https://www.netflix.com/login", "https://tv.apple.com/redirect",
+                     "https://books.apple.com.invalid/us/book/id123", "https://foo@books.apple.com/us/book/id123"] {
+            XCTAssertFalse(GPUIWebSession.permitsPublisher(try XCTUnwrap(URL(string:path))), path)
+        }
     }
 
     func testPodcastPublisherIsLimitedToShowAndEpisodeURLs() throws {

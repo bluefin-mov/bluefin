@@ -5,6 +5,23 @@ import UIKit
 /// An app presentation, never a session export. Only this object can turn
 /// the short-lived handles sent to the renderer back into native selections.
 @MainActor final class GPUILibrary {
+    static func publisherAllowed(_ url: URL) -> Bool {
+        guard url.absoluteString.utf8.count <= 2048, url.scheme == "https", url.user == nil,
+              url.password == nil, url.port == nil, url.fragment == nil, url.query == nil,
+              !url.path.contains(".."), !url.path.contains("\\") else { return false }
+        if url.absoluteString.range(of: #"^https://(?:books\.apple\.com/[a-z]{2}/(?:audio)?book|podcasts\.apple\.com/[a-z]{2}/podcast)/id[1-9][0-9]{0,15}\z"#, options:.regularExpression) != nil { return true }
+        guard let host = url.host, ProviderDestination.validated(name:host, rawURL:url.absoluteString) != nil else { return false }
+        let paths: [String: [String]] = [
+            "www.netflix.com":["/title/","/watch/"], "www.disneyplus.com":["/browse/","/movies/","/series/"],
+            "www.hulu.com":["/movie/","/series/","/watch/"], "play.max.com":["/movie/","/show/"],
+            "www.paramountplus.com":["/movies/","/shows/"], "www.peacocktv.com":["/watch/"],
+            "tv.youtube.com":["/browse/","/watch/"]
+        ]
+        if host == "tv.apple.com" {
+            return url.path.range(of: #"^/[a-z]{2}/(movie|show)/[^/]+/umc\.[A-Za-z0-9.]+$"#, options:.regularExpression) != nil
+        }
+        return paths[host]?.contains(where: { url.path.hasPrefix($0) && url.path.count > $0.count }) == true
+    }
     private weak var store: LibraryStore?
     private let generation: UUID
     #if DEBUG
@@ -19,6 +36,9 @@ import UIKit
     private var tickets: [UUID:String] = [:]
     private var forms: [UUID:ServerActionForm] = [:]
     private var discoveryGeneration = UUID()
+    private var discoveryQuery = ""
+    private var discoveryScope = "all"
+    private var nextDiscoveryPage: Int?
     private var active = true
     private var inFlight = 0
     private var playRequest: Task<Void, Never>?
@@ -73,7 +93,7 @@ import UIKit
         var next: Int?
         func add(_ rows: [MediaItem], label: String?) {
             for row in rows where items.count < 160 && seen.insert(row.Id).inserted {
-                guard row.isContainer || row.playsVideoOnSelection || row.Type == "Audio" else { continue }
+                guard row.isContainer || row.playsVideoOnSelection || row.Type == "Audio" || row.Type == "TvChannel" else { continue }
                 let section = label ?? row.Genres?.first ?? (row.Type == "MusicAlbum" ? "Albums" :
                     row.Type == "MusicArtist" ? "Artists" : shelf)
                 let subtitle = ["Movie","Series"].contains(row.Type ?? "") ? row.Genres?.prefix(2).joined(separator: " · ") ?? "" : row.displaySubtitle
@@ -81,6 +101,13 @@ import UIKit
                               "kind":row.Type ?? "", "section":String(section.prefix(80)),
                               "progress":String(Int(row.progress * 1000)),
                               "subtitle":String(subtitle.prefix(240)), "summary":String((row.Overview ?? "").prefix(1500))])
+                let i = items.count - 1
+                if let year = row.ProductionYear { items[i]["year"] = String(year) }
+                if let ref = CatalogOfferReference(item:row) {
+                    items[i]["provider"] = ref.source
+                    items[i]["providerId"] = ref.id
+                    items[i]["providerKind"] = ref.kind
+                }
             }
         }
         if ["Live TV","Explore live"].contains(shelf) && parent == nil {
@@ -166,12 +193,40 @@ import UIKit
                 default: throw CancellationError()
                 }
             }
-            let page = try await store.items(parent:folder, query:folder == nil ? query : "", start:start,
-                                             includeItemTypes:kinds, limit:64)
+            var term = folder == nil ? query : ""
+            var filters = UnifiedSearchFilters()
+            if shelf == "Search", folder == nil, let split = term.firstIndex(of: ":"),
+               ["year","genre","studio"].contains(String(term[..<split])) {
+                let value = String(term[term.index(after:split)...])
+                guard !value.isEmpty, value.utf8.count <= 96, !value.contains("|"), !value.contains(",") else { throw CancellationError() }
+                switch term[..<split] {
+                case "year":
+                    guard value.count == 4, let year = Int(value), (1000...9999).contains(year) else { throw CancellationError() }
+                    filters.year = year
+                case "genre": filters.genre = value
+                default:
+                    let facets: UnifiedSearchFacets = try await store.authenticated("searchFilters")
+                    guard current else { throw CancellationError() }
+                    let exact = facets.studios.first { $0.name.localizedCaseInsensitiveCompare(value) == .orderedSame }
+                    let matches = facets.studios.filter { $0.name.localizedCaseInsensitiveContains(value) }
+                    guard let studio = exact ?? (matches.count == 1 ? matches.first : nil) else {
+                        return Data(#"{"connected":true,"items":[]}"#.utf8)
+                    }
+                    filters.studioID = studio.id
+                }
+                term = ""
+            }
+            let page = try await store.items(parent:folder, query:term, start:start,
+                                             includeItemTypes:kinds, limit:64, filters:filters, includeProviderIDs:shelf == "Search")
             guard current else { throw CancellationError() }
             let end = start + page.Items.count
             if end > start && end < (page.TotalRecordCount ?? (page.Items.count == 64 ? end + 1 : end)) { next = end }
             if shelf == "Search" && folder == nil {
+                if start == 0, !term.isEmpty, let channels: ItemPage = try? await store.authenticated("liveChannels",
+                    fields:["searchTerm":String(query.prefix(64)), "startIndex":0, "limit":32]) {
+                    guard current else { throw CancellationError() }
+                    add(channels.Items, label:"Your channels")
+                }
                 let parents = Set(page.Items.filter { $0.isContainer }.map { MediaItem.identityKey($0.Id) })
                 let rows = page.Items.filter { item in
                     let parent = item.Type == "Episode" ? item.SeriesId : (item.Type == "Audio" ? item.AlbumId : nil)
@@ -198,20 +253,31 @@ import UIKit
         guard let query = input["query"] as? String, (2...160).contains(query.count),
               !query.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains),
               store.session != nil else { throw CancellationError() }
+        let number = input["page"] as? Int ?? 1
+        let scope = input["scope"] as? String ?? "all"
+        guard ["all","movies","tvShows","music"].contains(scope), (1...100).contains(number) else { throw CancellationError() }
+        if number == 1 {
+            discoveryScope = scope
+            discoveryQuery = query
+            tickets.removeAll()
+            forms.removeAll()
+        } else if discoveryQuery != query || scope != discoveryScope || nextDiscoveryPage != number {
+            throw CancellationError()
+        }
+        nextDiscoveryPage = nil
         let generation = UUID()
         discoveryGeneration = generation
-        tickets.removeAll()
-        forms.removeAll()
         let empty = Data(#"{"page":1,"totalPages":1,"results":[]}"#.utf8)
         guard let caps: BluefinCapabilities = try? await store.authenticated("bluefinCapabilities"),
               current, generation == discoveryGeneration, caps.protocolVersion == 1,
               caps.discovery?.search == true else { return empty }
-        let page: ServerDiscoveryPage = try await store.authenticated("serverDiscoverySearch",fields:["query":query,"page":1])
-        guard current, generation == discoveryGeneration, page.page == 1 else { throw CancellationError() }
+        let page: ServerDiscoveryPage = try await store.authenticated("serverDiscoverySearch",fields:["query":query,"page":number,"scope":scope])
+        guard current, generation == discoveryGeneration, page.page == number else { throw CancellationError() }
+        nextDiscoveryPage = number < min(100, page.totalPages) ? number + 1 : nil
         var results: [[String:Any]] = []
         for item in page.results.prefix(100) {
             var actions: [[String:String]] = []
-            if caps.discovery?.requests == true, item.availability != "requested", item.availability != "available",
+            if caps.discovery?.requests == true, ["movie","series"].contains(item.kind), item.availability != "requested", item.availability != "available",
                let action = item.actions.first, UUID(uuidString:action.id) != nil {
                 let handle = UUID()
                 tickets[handle] = action.id
@@ -219,8 +285,10 @@ import UIKit
             }
             results.append(["id":item.id, "title":item.title, "overview":item.overview,
                             "kind":item.kind,"availability":item.availability,"actions":actions])
+            if let id = item.tmdbId { results[results.count-1]["tmdbId"] = id }
+            if let year = item.year { results[results.count-1]["year"] = year }
         }
-        return try JSONSerialization.data(withJSONObject:["results":results,"page":1,"totalPages":page.totalPages])
+        return try JSONSerialization.data(withJSONObject:["results":results,"page":number,"totalPages":page.totalPages])
     }
 
     private func requestAction(_ input: [String:Any], _ store: LibraryStore, submit: Bool) async throws -> Data {
@@ -341,6 +409,43 @@ import UIKit
         let response: Data
         switch operation {
         case "page": response = try await page(input,store)
+        case "discoveryAccess":
+            let caps: BluefinCapabilities = try await store.authenticated("bluefinCapabilities")
+            guard current, caps.protocolVersion == 1 else { throw CancellationError() }
+            let search = caps.discovery?.search == true
+            response = try JSONSerialization.data(withJSONObject:["search":search,
+                "requests":search && caps.discovery?.requests == true])
+        case "catalogMatch":
+            guard store.signedIn, let kind = input["kind"] as? String, let id = input["id"] as? String,
+                  let source = input["source"] as? String, id.count <= 64,
+                  let ref = CatalogOfferReference(identity: .init(kind:kind,ids:[.init(source:source,id:id)])) else {
+                throw CancellationError()
+            }
+            let matches = try await store.catalogMatches(identity:ref.identity, limit:12)
+            guard current, let row = matches.Items.first(where: { CatalogOfferReference(item:$0) == ref }) else {
+                throw CancellationError()
+            }
+            response = try JSONSerialization.data(withJSONObject:["key":key(row),"title":String(row.displayTitle.prefix(300)),
+                "kind":row.Type ?? "", "provider":ref.source,"providerId":ref.id,"providerKind":ref.kind,
+                "section":"In your library","progress":String(Int(row.progress * 1000))])
+        case "catalogSearch", "catalogDetail", "catalogOffers":
+            guard store.signedIn else { throw CancellationError() }
+            let method: String
+            let keys: Set<String>
+            switch operation {
+            case "catalogSearch":
+                method = "publicHostedCatalogSearch"
+                keys = ["kind","query","page"]
+            case "catalogDetail":
+                method = "publicHostedCatalogDetail"
+                keys = ["identity"]
+            default:
+                method = "publicHostedCatalogOffers"
+                keys = ["kind","id","country","source"]
+            }
+            let value: MeshJSON = try await store.authenticated(method, fields:input.filter { keys.contains($0.key) })
+            guard current else { throw CancellationError() }
+            response = try JSONEncoder().encode(value)
         case "discover": response = try await discover(input,store)
         case "requestForm", "sendRequest":
             response = try await requestAction(input,store,submit:operation == "sendRequest")

@@ -12,6 +12,27 @@ class GpuiWebPolicyTest {
     private val policy = GpuiWebPolicy("")
     private val local = "https://appassets.androidplatform.net"
 
+    @Test fun storeMetadataReadsAndTitleHandoffsAreDistinct() {
+        val search = "https://itunes.apple.com/search?term=A&country=US&media=ebook&entity=ebook&limit=30"
+        for (url in listOf(search, "https://is5-ssl.mzstatic.com/image/thumb/Publication123/v4/ab/cd/600x600bb.jpg",
+            "https://image.tmdb.org/t/p/w342/example.jpg", "https://dn012345.us.archive.org/0/items/book/track.mp3")) {
+            assertSame(url, GpuiRoute.NETWORK, policy.route(url, "GET", false))
+            assertSame(GpuiRoute.DENY, policy.route(url, "GET", false, setOf("Authorization")))
+            assertSame(GpuiRoute.DENY, policy.route(url, "GET", true))
+            assertFalse(policy.publisher(url, true, true))
+        }
+        for (url in listOf("https://books.apple.com/gb/book/id234", "https://podcasts.apple.com/us/podcast/id123",
+            "https://www.netflix.com/title/123", "https://tv.apple.com/us/movie/example/umc.cmc.abc")) {
+            assertTrue(url, policy.publisher(url, true, true))
+            assertFalse(policy.publisher(url, true, false))
+            assertFalse(policy.publisher(url + "?token=abc", true, true))
+        }
+        for (invalid in listOf(search + "&extra=1", search.replace("entity=ebook", "entity=user"),
+            "https://image.tmdb.org/t/p/w342/../a.jpg", "https://archive.org.invalid/0/items/book/track.mp3")) {
+            assertSame(GpuiRoute.DENY, policy.route(invalid, "GET", false))
+        }
+    }
+
     @Test fun podcastReadsArePublicScopedAndSeparateFromPublisherNavigation() {
         val lookup = "https://itunes.apple.com/lookup?id=123&entity=podcastEpisode&limit=30"
         val art = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts123/v4/ab/cd/160x160bb.jpg"
@@ -236,9 +257,15 @@ class GpuiWebPolicyTest {
         assertTrue(module.startsWith(seed))
         val hash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(module.toByteArray()))
         assertTrue("script-src 'self' 'wasm-unsafe-eval' 'sha256-$hash';" in document.csp)
-        assertTrue("connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ " +
-            "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ " +
-            "https://itunes.apple.com/lookup https://is1-ssl.mzstatic.com/image/thumb/;" in document.csp)
+        val expectedConnections = setOf(
+            "'self'", "https://video.blender.org/lazy-static/thumbnails/",
+            "https://i.ytimg.com/vi/", "https://a.espncdn.com/i/teamlogos/",
+            "https://itunes.apple.com/lookup", "https://itunes.apple.com/search",
+            "https://image.tmdb.org/t/p/",
+        ) + (1..5).map { "https://is$it-ssl.mzstatic.com/image/thumb/" }
+        val connections = document.csp.substringAfter("connect-src ").substringBefore(";").split(" ").toSet()
+        assertEquals(expectedConnections, connections)
+        assertTrue("https://*.archive.org" in document.csp.substringAfter("media-src ").split(" "))
         assertTrue("default-src 'none';" in document.csp)
         assertThrows(IllegalArgumentException::class.java) { GpuiDocument("<html/>", seed, policy) }
     }

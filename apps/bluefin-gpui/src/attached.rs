@@ -146,7 +146,7 @@ pub struct Library {
     start: usize,
 }
 
-fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
+pub(super) fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
     let field = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
     let id = uuid::Uuid::parse_str(row["key"].as_str()?)
         .ok()?
@@ -172,14 +172,27 @@ fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
         source: SOURCE.into(),
         source_title: field("section"),
         source_url: String::new(),
-        category: kind,
+        category: kind.clone(),
         credit: String::new(),
         shelf,
         action,
         parent: parent.clone(),
-        plan: match field("progress").parse::<u16>() {
-            Ok(p @ 1..=999) => json!({"progress":p}),
-            _ => Value::Null,
+        plan: {
+            let mut plan = Value::Null;
+            if let Ok(p @ 1..=999) = field("progress").parse::<u16>() {
+                plan["progress"] = json!(p)
+            }
+            if let Some(id) = crate::requests::catalog::library_id(
+                &field("providerKind"),
+                &field("provider"),
+                &field("providerId"),
+            ) {
+                plan["identity"] = json!(id)
+            }
+            if let Ok(year) = field("year").parse::<u16>() {
+                plan["year"] = json!(year)
+            }
+            plan
         },
         countries: vec![],
     })

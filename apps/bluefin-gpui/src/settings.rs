@@ -1,5 +1,7 @@
 //! One set of controls for desktop, touch and remote. Server permissions are
 //! authoritative. Login details never enter the navigation preferences.
+mod discovery;
+
 use super::{
     instance::{self, Job},
     *,
@@ -35,6 +37,7 @@ pub(super) enum Page {
     Overview,
     Pair,
     Sources,
+    Discovery,
     Plex,
     Login,
     Folders,
@@ -49,6 +52,8 @@ enum Field {
     Password,
     Library,
     Path,
+    #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+    Connection(discovery::Input),
     Option(String),
 }
 #[derive(Clone)]
@@ -63,6 +68,8 @@ enum Op {
     Linked(String),
     Local,
     PublicSources,
+    Discovery,
+    Connection(discovery::Action),
     Plex,
     PlexStart,
     PlexCheck,
@@ -130,6 +137,8 @@ pub struct Settings {
     pub pairing: pairing::Pairing,
     local: bool,
     local_login: bool,
+    discovery_login: bool,
+    discovery: discovery::Panel,
     local_pending: bool,
     active_local: bool,
     local_admin: bool,
@@ -359,11 +368,25 @@ impl Settings {
         self.checked = None;
         self.note.clear();
         self.local_login = false;
+        self.discovery_login = false;
+        self.discovery = Default::default();
     }
     pub fn entering_code(&self) -> bool {
         self.field == Some(Field::Code)
     }
     pub fn input_mask(&self, text: &str) -> String {
+        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        match self.field {
+            Some(Field::Connection(discovery::Input::Address))
+                if text.contains(['@', '?', '#']) =>
+            {
+                return "Remove credentials, query or fragment".into();
+            }
+            Some(Field::Connection(discovery::Input::Key)) => {
+                return "•".repeat(text.chars().count().min(24));
+            }
+            _ => {}
+        }
         if self.entering_code() {
             if text.len() > 12 {
                 "Invitation ready".into()
@@ -387,6 +410,7 @@ impl Settings {
             Page::Pair => "Bluefin Connect",
             Page::Plex => "Plex",
             Page::Sources => "Sources",
+            Page::Discovery => "Search & requests",
             Page::Login => "Manual sign-in",
             Page::Folders => "Add a library",
             Page::Inventory(i) => INVENTORY[i].0,
@@ -400,6 +424,10 @@ impl Settings {
         self.field = None;
     }
     pub fn secret(&self) -> bool {
+        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        if matches!(self.field, Some(Field::Connection(discovery::Input::Key))) {
+            return true;
+        }
         matches!(self.field, Some(Field::Password | Field::Code))
     }
     fn value(&self, field: &Field) -> String {
@@ -410,6 +438,8 @@ impl Settings {
             Field::Password => self.password.to_string(),
             Field::Library => self.library.clone(),
             Field::Path => self.path.clone(),
+            #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+            Field::Connection(input) => self.discovery.value(*input),
             Field::Option(k) => self.draft[k]
                 .as_str()
                 .map(ToOwned::to_owned)
@@ -420,7 +450,9 @@ impl Settings {
         let mut rows = Vec::new();
         if self.page != Page::Overview {
             rows.push(Row::action(
-                if matches!(self.page, Page::Login | Page::Plex) {
+                if self.page == Page::Discovery {
+                    self.discovery.back_label()
+                } else if matches!(self.page, Page::Login | Page::Plex) {
                     "‹ Sources"
                 } else {
                     "‹ Settings"
@@ -432,7 +464,11 @@ impl Settings {
         match self.page {
             Page::Overview => {
                 rows.push(Row::action("Bluefin Connect", "Link a device", Op::Pair));
-                rows.push(Row::action("Sources", "Libraries and live TV", Op::Sources));
+                rows.push(Row::action(
+                    "Sources",
+                    "Libraries, search and live TV",
+                    Op::Sources,
+                ));
                 if connected {
                     rows.push(Row::text(&self.label, &self.name));
                     rows.push(Row::action("Refresh library", "", Op::Refresh));
@@ -492,6 +528,11 @@ impl Settings {
                     "Manage",
                     Op::PublicSources,
                 ));
+                rows.push(Row::action(
+                    "Search & requests",
+                    "Connected catalog",
+                    Op::Discovery,
+                ));
                 if !pairing::native_handoff() {
                     rows.push(Row::action(
                         "Plex",
@@ -516,6 +557,7 @@ impl Settings {
                     }
                 }
             }
+            Page::Discovery => self.discovery.rows(&mut rows),
             Page::Plex => {
                 if !self.plex_label.is_empty() {
                     rows.push(Row::action(
@@ -735,6 +777,13 @@ impl Bluefin {
                 }
                 Field::Library => self.settings.library = v,
                 Field::Path => self.settings.path = v,
+                #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+                Field::Connection(input) => {
+                    if let Err(error) = self.settings.discovery.finish(input, v) {
+                        self.settings.note = error.into();
+                        self.settings.discovery.scroll.scroll_to_top_of_item(0);
+                    }
+                }
                 Field::Option(k) => match parse(&self.settings.draft[&k], &v) {
                     Ok(value) => self.settings.draft[&k] = value,
                     Err(e) => self.settings.note = e,
@@ -747,6 +796,12 @@ impl Bluefin {
         self.text_selection = 0..0;
     }
     pub fn launch_invitation(&mut self) {
+        #[cfg(target_family = "wasm")]
+        if discovery::web_entry() {
+            self.browse(Shelf::Settings);
+            self.settings_op(Op::Discovery);
+            return;
+        }
         let code = mesh::launch_code();
         if let Ok(verified) = bluefin_universal::connect::device_code(&code) {
             self.open_instance();
@@ -765,6 +820,9 @@ impl Bluefin {
         self.settings.pairing.tick(dark, cx)
     }
     pub fn settings_tick(&mut self, cx: &mut Context<Self>) {
+        if self.settings.page == Page::Discovery {
+            self.discovery_tick(cx);
+        }
         if let Some(job) = &mut self.settings.job {
             job.notify_on_completion(cx);
         }
@@ -828,7 +886,15 @@ impl Bluefin {
                 self.settings.admin = admin;
                 self.settings.setup = false;
                 if self.shelf == Shelf::Settings && !opening_local {
-                    self.browse(Shelf::Home)
+                    if self.settings.discovery_login {
+                        self.settings.leave();
+                        self.settings_op(Op::Discovery);
+                        // This job started inside the completion handler. Arm
+                        // its wakeup before the current data pass finishes.
+                        self.discovery_tick(cx);
+                    } else {
+                        self.browse(Shelf::Home);
+                    }
                 }
             }
             Ok(Change::SignedOut(confirmed)) => {
@@ -871,13 +937,15 @@ impl Bluefin {
             return;
         }
         self.settings.note.clear();
-        self.finish_field(true);
+        self.finish_field(self.settings.page != Page::Discovery || !matches!(op, Op::Back));
         if !self.settings.note.is_empty() {
             return;
         }
         let s = self.library.session.clone();
         let model = &mut self.settings;
         match op {
+            Op::Discovery => self.open_discovery(),
+            Op::Connection(action) => self.discovery_action(action),
             Op::Plex => {
                 model.plex_label = self
                     .plex
@@ -949,6 +1017,9 @@ impl Bluefin {
             }
             Op::Local => model.open_local(),
             Op::Login | Op::LocalLogin => {
+                model.discovery_login =
+                    model.page == Page::Discovery && matches!(op, Op::LocalLogin);
+                model.discovery = Default::default();
                 model.page = Page::Login;
                 model.local_login = matches!(op, Op::LocalLogin);
                 model.checked = None;
@@ -965,7 +1036,12 @@ impl Bluefin {
                 }
             }
             Op::Back => {
-                let previous = if matches!(model.page, Page::Login | Page::Plex) {
+                if model.page == Page::Discovery && model.discovery.back() {
+                    self.selected = 0;
+                    model.discovery.scroll = ScrollHandle::new();
+                    return;
+                }
+                let previous = if matches!(model.page, Page::Login | Page::Plex | Page::Discovery) {
                     Page::Sources
                 } else {
                     Page::Overview
@@ -1138,10 +1214,33 @@ impl Bluefin {
             }
             _ => {}
         }
-        self.scroll.scroll_to_item(self.selected + 1);
+        if self.settings.page == Page::Discovery {
+            // Discovery rows are a nested list, including the review and
+            // account picker. Keep the selected control visible on a remote.
+            let note = usize::from(!self.settings.note.is_empty());
+            self.settings
+                .discovery
+                .scroll
+                .scroll_to_item(self.selected + note);
+        } else {
+            self.scroll.scroll_to_item(self.selected + 1);
+        }
     }
     pub fn settings_view(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut page = div().flex().flex_col().gap_2().pb_4().flex_none();
+        let discovery = self.settings.page == Page::Discovery;
+        let mut page = div()
+            .id("settings-page")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pb_4()
+            .when(!discovery, |d| d.flex_none())
+            .when(discovery, |d| {
+                d.flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings.discovery.scroll)
+            });
         if self.settings.page == Page::Pair {
             let pairing = &self.settings.pairing;
             if pairing.qr.is_none() && !pairing.view.pending {
@@ -1205,7 +1304,12 @@ impl Bluefin {
             );
         }
         if !self.settings.note.is_empty() {
-            page = page.child(div().text_sm().child(self.settings.note.clone()))
+            page = page.child(
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .child(self.settings.note.clone()),
+            )
         }
         if self.settings.job.is_some() {
             page = page.child(div().child("Working…"))
@@ -1227,6 +1331,7 @@ impl Bluefin {
                 .id(("setting", i))
                 .relative()
                 .flex()
+                .when(discovery, |d| d.flex_none())
                 .items_center()
                 .flex_wrap()
                 .justify_between()
@@ -1243,6 +1348,7 @@ impl Bluefin {
                 .child(
                     div()
                         .relative()
+                        .when(discovery, |d| d.min_w_0().max_w_full())
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(row.label),
                 );
@@ -1251,7 +1357,12 @@ impl Bluefin {
                 let entity = cx.entity();
                 let value = self.settings.input_mask(&self.query);
                 cell = cell
-                    .child(div().relative().child(format!("{value}|")))
+                    .child(
+                        div()
+                            .relative()
+                            .when(discovery, |d| d.min_w_0().max_w_full().overflow_hidden())
+                            .child(format!("{value}|")),
+                    )
                     .child(
                         gpui::canvas(
                             |_, _, _| (),
@@ -1268,7 +1379,13 @@ impl Bluefin {
                         .size_full(),
                     );
             } else if !row.value.is_empty() {
-                cell = cell.child(div().relative().text_sm().child(row.value))
+                cell = cell.child(
+                    div()
+                        .relative()
+                        .when(discovery, |d| d.min_w_0().max_w_full())
+                        .text_sm()
+                        .child(row.value),
+                )
             }
             if let Some(op) = row.op {
                 cell = cell
