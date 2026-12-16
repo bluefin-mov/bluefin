@@ -35,7 +35,7 @@ const MAX_ACQUISITION_TIME: Duration = Duration::from_secs(10);
 const MAX_MUSICBRAINZ_ATTEMPTS: u32 = 3;
 const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 64;
-const USER_AGENT: &str = "BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)";
+const USER_AGENT: &str = "BluefinCatalog/0.1 (https://github.com/bluefin-mov/bluefin)";
 
 /// Public music access acquisition with no paid credentials or implicit storefront.
 #[derive(Clone)]

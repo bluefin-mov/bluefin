@@ -56,7 +56,7 @@ async fn request(kind: ChartKind, market: &CountryCode, limit: usize) -> Result<
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("Bluefin catalog (https://github.com/glopyglerky/bluefin)")
+                .user_agent("Bluefin catalog (https://github.com/bluefin-mov/bluefin)")
                 .timeout(Duration::from_secs(5))
                 .pool_max_idle_per_host(1)
                 .build()

@@ -41,7 +41,7 @@ async fn bytes(url: url::Url, max: usize, ttl: Duration) -> Result<(Vec<u8>, Dur
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)")
+        .user_agent("BluefinCatalog/0.1 (https://github.com/bluefin-mov/bluefin)")
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(16))
         .resolve_to_addrs(host, &addresses)

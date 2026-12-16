@@ -143,7 +143,7 @@ version = "${FERROFIN_VERSION}"
 epoch = ""
 release = ""
 license = "GPL-3.0-only"
-homepage = "https://github.com/glopyglerky/bluefin"
+homepage = "https://github.com/bluefin-mov/bluefin"
 # First line is the synopsis; nfpm indents the rest into the extended description.
 description = """Jellyfin-compatible media server written in Rust
 Bluefin serves the Jellyfin HTTP API, so existing Jellyfin web, mobile and

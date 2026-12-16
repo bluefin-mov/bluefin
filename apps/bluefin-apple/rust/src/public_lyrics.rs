@@ -45,7 +45,7 @@ pub(super) fn lookup(input: &Value) -> Result<Value> {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(4))
                 .timeout(Duration::from_secs(12))
-                .user_agent("Bluefin/0.1.0 (https://github.com/glopyglerky/bluefin)")
+                .user_agent("Bluefin/0.1.0 (https://github.com/bluefin-mov/bluefin)")
                 .build()
                 .map_err(|_| err("Lyrics service unavailable"))
         })

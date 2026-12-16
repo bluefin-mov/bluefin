@@ -14,7 +14,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-macabi",
@@ -40,7 +40,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-macabi",
@@ -255,7 +255,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-macabi",
@@ -4548,7 +4548,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-macabi",
@@ -5738,7 +5738,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-macabi",
@@ -5764,7 +5764,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-macabi",
@@ -6650,7 +6650,7 @@
     "manifest_sha256": "5b64ed5954306a0f6121eecc46583344dd62dcf16fb5155f84a839f622c3874b",
     "package": "bluefin-android-jni",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-linux-android",
@@ -6676,7 +6676,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-linux-android",
@@ -6702,7 +6702,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-linux-android",
@@ -6917,7 +6917,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-linux-android",
@@ -11328,7 +11328,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-linux-android",
@@ -12431,7 +12431,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-linux-android",
@@ -12457,7 +12457,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-linux-android",
@@ -13514,7 +13514,7 @@
     "manifest_sha256": "5b64ed5954306a0f6121eecc46583344dd62dcf16fb5155f84a839f622c3874b",
     "package": "bluefin-android-jni",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "armv7-linux-androideabi",
@@ -13540,7 +13540,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "armv7-linux-androideabi",
@@ -13566,7 +13566,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "armv7-linux-androideabi",
@@ -13781,7 +13781,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "armv7-linux-androideabi",
@@ -18163,7 +18163,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "armv7-linux-androideabi",
@@ -19237,7 +19237,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "armv7-linux-androideabi",
@@ -19263,7 +19263,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "armv7-linux-androideabi",
@@ -20320,7 +20320,7 @@
     "manifest_sha256": "5b64ed5954306a0f6121eecc46583344dd62dcf16fb5155f84a839f622c3874b",
     "package": "bluefin-android-jni",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "x86_64-linux-android",
@@ -20346,7 +20346,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "x86_64-linux-android",
@@ -20372,7 +20372,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "x86_64-linux-android",
@@ -20587,7 +20587,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "x86_64-linux-android",
@@ -25021,7 +25021,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "x86_64-linux-android",
@@ -26124,7 +26124,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "x86_64-linux-android",
@@ -26150,7 +26150,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "android",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "x86_64-linux-android",
@@ -32240,7 +32240,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios",
@@ -32271,7 +32271,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -32291,7 +32291,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios",
@@ -32329,7 +32329,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios",
@@ -32363,7 +32363,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -32388,7 +32388,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -35764,7 +35764,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -36198,7 +36198,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios",
@@ -36229,7 +36229,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios",
@@ -36318,7 +36318,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios",
@@ -42587,7 +42587,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-sim",
@@ -42618,7 +42618,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -42638,7 +42638,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-sim",
@@ -42676,7 +42676,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-sim",
@@ -42710,7 +42710,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -42735,7 +42735,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -46111,7 +46111,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -46545,7 +46545,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-sim",
@@ -46576,7 +46576,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-sim",
@@ -46665,7 +46665,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-apple-ios-sim",
@@ -52934,7 +52934,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos",
@@ -52965,7 +52965,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -52985,7 +52985,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos",
@@ -53023,7 +53023,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos",
@@ -53057,7 +53057,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -53082,7 +53082,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -56458,7 +56458,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -56892,7 +56892,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos",
@@ -56923,7 +56923,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos",
@@ -57012,7 +57012,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos",
@@ -63281,7 +63281,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos-sim",
@@ -63312,7 +63312,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -63332,7 +63332,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos-sim",
@@ -63370,7 +63370,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos-sim",
@@ -63404,7 +63404,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -63429,7 +63429,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -66805,7 +66805,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -67239,7 +67239,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos-sim",
@@ -67270,7 +67270,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos-sim",
@@ -67359,7 +67359,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-apple-tvos-sim",
@@ -73129,7 +73129,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -73154,7 +73154,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -73179,7 +73179,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -74378,7 +74378,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -76505,7 +76505,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -76530,7 +76530,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -76555,7 +76555,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -77754,7 +77754,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -79881,7 +79881,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -79906,7 +79906,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -79931,7 +79931,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -81130,7 +81130,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -83292,7 +83292,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -83317,7 +83317,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -83342,7 +83342,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -84511,7 +84511,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -87233,7 +87233,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos-sim",
@@ -87264,7 +87264,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -87284,7 +87284,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos-sim",
@@ -87322,7 +87322,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos-sim",
@@ -87356,7 +87356,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -87381,7 +87381,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -90787,7 +90787,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -91221,7 +91221,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos-sim",
@@ -91252,7 +91252,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos-sim",
@@ -91341,7 +91341,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos-sim",
@@ -96422,7 +96422,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos",
@@ -96453,7 +96453,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -96473,7 +96473,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos",
@@ -96511,7 +96511,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos",
@@ -96545,7 +96545,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -96570,7 +96570,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -99976,7 +99976,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -100410,7 +100410,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos",
@@ -100441,7 +100441,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos",
@@ -100530,7 +100530,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "aarch64-apple-visionos",
@@ -105611,7 +105611,7 @@
     "manifest_sha256": "ac00e80504bb410eb1a5669ea34fca0a68f1570cb473413fa9cf34539a259b04",
     "package": "bluefin-apple-core",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "x86_64-apple-ios-macabi",
@@ -105642,7 +105642,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-catalog",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -105662,7 +105662,7 @@
     "manifest_sha256": "638b9542f238f25b44e6b1a72ff274a68db6a16dbd2b00960551474422b830bc",
     "package": "bluefin-contract",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "x86_64-apple-ios-macabi",
@@ -105700,7 +105700,7 @@
     "manifest_sha256": "a3a3a3e82224954aa92b221eb6a3457088f91a1c0b55fbe77a03e169fef53721",
     "package": "bluefin-iroh-modern",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": null,
     "scope": "normal-runtime",
     "target": "x86_64-apple-ios-macabi",
@@ -105734,7 +105734,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/local-assist",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -105759,7 +105759,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/bluefin-sync-play",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -109165,7 +109165,7 @@
     "scope": "normal-runtime",
     "metadata_evidence": "client-runtime-20261130.json",
     "source_path": "crates/mesh-connect",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "notice_resources": [
       "../first-party/LICENSE"
     ]
@@ -109599,7 +109599,7 @@
     "manifest_sha256": "22b5c895195ebac6d45a1cc1fca23961155668e2d9096a8dad7a469000ab41f5",
     "package": "netdev",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/shellrow/netdev",
     "scope": "normal-runtime",
     "target": "x86_64-apple-ios-macabi",
@@ -109630,7 +109630,7 @@
     "manifest_sha256": "40a16f57622261b29532144ca1237ada9b3847f4820e28588e6829443a93044f",
     "package": "netwatch",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/net-tools",
     "scope": "normal-runtime",
     "target": "x86_64-apple-ios-macabi",
@@ -109719,7 +109719,7 @@
     "manifest_sha256": "db336f696489dda6431e314aeffa81aa2ac5f9ec52b1271ad10ec48253f0a5ac",
     "package": "noq-proto",
     "platform": "apple",
-    "reference": "https://github.com/glopyglerky/bluefin",
+    "reference": "https://github.com/bluefin-mov/bluefin",
     "repository": "https://github.com/n0-computer/noq",
     "scope": "normal-runtime",
     "target": "x86_64-apple-ios-macabi",

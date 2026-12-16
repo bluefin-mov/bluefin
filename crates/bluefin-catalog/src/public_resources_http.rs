@@ -128,7 +128,7 @@ async fn acquire(request: Request) -> Result<Value> {
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)")
+        .user_agent("BluefinCatalog/0.1 (https://github.com/bluefin-mov/bluefin)")
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(18))
         .resolve_to_addrs(

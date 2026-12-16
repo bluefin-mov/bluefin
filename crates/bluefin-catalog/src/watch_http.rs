@@ -85,7 +85,7 @@ impl WatchPageClient {
             .user_agent(concat!(
                 "Bluefin-Catalog/",
                 env!("CARGO_PKG_VERSION"),
-                " (+https://github.com/glopyglerky/bluefin)"
+                " (+https://github.com/bluefin-mov/bluefin)"
             ))
             .build()?;
         Ok(Self { client })

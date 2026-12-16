@@ -3926,7 +3926,7 @@ struct SettingsView: View {
                 if !version.isEmpty { LabeledContentCompat("Version", value: version) }
                 Text("Bluefin works with your own media, free sources and connected Bluefin, Ferrofin and Jellyfin libraries.").font(.footnote).foregroundStyle(.secondary)
                 NavigationLink("Software licenses", destination: SoftwareLicensesView())
-                Link("Project source", destination: URL(string: "https://github.com/glopyglerky/bluefin")!)
+                Link("Project source", destination: URL(string: "https://github.com/bluefin-mov/bluefin")!)
             }
         }
         #if !os(tvOS)

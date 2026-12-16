@@ -159,7 +159,7 @@ async fn lookup(selected: &Selection) -> Option<(Url, Duration)> {
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)")
+        .user_agent("BluefinCatalog/0.1 (https://github.com/bluefin-mov/bluefin)")
         .connect_timeout(Duration::from_secs(2))
         .timeout(LOOKUP_DEADLINE)
         .resolve_to_addrs(HOST, &addresses)

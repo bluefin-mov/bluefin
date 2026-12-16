@@ -1678,7 +1678,7 @@ async function specialistSearch(kind,query,signal,page=1){
 function wikidataJSON(params,signal){
  const url=new URL('https://www.wikidata.org/w/api.php');
  for(const [key,value] of Object.entries({format:'json',formatversion:'2',origin:'*',...params}))url.searchParams.set(key,value);
- return publicCatalogJson(url,signal,1024*1024,{'Api-User-Agent':'Bluefin (https://github.com/glopyglerky/bluefin)'});
+ return publicCatalogJson(url,signal,1024*1024,{'Api-User-Agent':'Bluefin (https://github.com/bluefin-mov/bluefin)'});
 }
 async function publicFilmSearch(term,signal){
  // Only this adapter supplies a Wikidata predicate. User text is a literal title hint.

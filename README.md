@@ -4,7 +4,7 @@ Bluefin brings movies, shows, music, live channels and sports together.
 Start with free sources, then add your own library when you want it. The
 library host is a Rust fork of [Ferrofin](https://github.com/mangoleaf/ferrofin)
 with a Jellyfin-compatible API. Report Bluefin issues in
-[this repository](https://github.com/glopyglerky/bluefin).
+[this repository](https://github.com/bluefin-mov/bluefin).
 
 ## Using Bluefin
 

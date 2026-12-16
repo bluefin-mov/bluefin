@@ -38,7 +38,7 @@ fn client() -> Result<Client> {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Bluefin sports (https://github.com/glopyglerky/bluefin)")
+        .user_agent("Bluefin sports (https://github.com/bluefin-mov/bluefin)")
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(REQUEST_SECONDS))
         .pool_max_idle_per_host(1)

@@ -1,6 +1,6 @@
 # Bluefin Apple Rust core
 
-Standalone nested workspace for the native Apple client of [Bluefin](https://github.com/glopyglerky/bluefin), based on b7d124a22d49bacf19f6c3c940333f508d647fb6. Repository-root attribution and GPL license apply. Swift/Xcode integration belongs to the parent task.
+Standalone nested workspace for the native Apple client of [Bluefin](https://github.com/bluefin-mov/bluefin), based on b7d124a22d49bacf19f6c3c940333f508d647fb6. Repository-root attribution and GPL license apply. Swift/Xcode integration belongs to the parent task.
 
 `include/bluefin.h` is one directory above this workspace. Link `libbluefin_apple_core.a`, expose that header through the Swift bridging header, and use the Apple SDK system libraries required by the final link. The simulator build reports native link inputs `-liconv -lSystem -lc -lm`; see the private native-static-libs log. Xcode app linkage has not been qualified by this worker.
 

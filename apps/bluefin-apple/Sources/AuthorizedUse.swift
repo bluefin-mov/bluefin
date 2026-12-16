@@ -23,7 +23,7 @@ struct AuthorizedUseView: View {
                 Text("Bluefin does not bundle, install or require the arr applications. Optional integrations connect separate applications through supported interfaces.")
                 Text("Bluefin is provided as is, without warranty to the extent permitted by law. Third-party services can change or stop working. Your statutory rights still apply.")
                 NavigationLink("Software licenses", destination: SoftwareLicensesView())
-                Link("Project source", destination: URL(string: "https://github.com/glopyglerky/bluefin")!)
+                Link("Project source", destination: URL(string: "https://github.com/bluefin-mov/bluefin")!)
             }
         }.navigationTitle("Libraries and rights")
     }

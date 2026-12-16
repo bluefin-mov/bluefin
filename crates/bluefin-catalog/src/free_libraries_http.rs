@@ -127,7 +127,7 @@ async fn acquire(url: &Url) -> Result<Value> {
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)")
+        .user_agent("BluefinCatalog/0.1 (https://github.com/bluefin-mov/bluefin)")
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(
             if url.host_str() == Some("gutendex.com") {

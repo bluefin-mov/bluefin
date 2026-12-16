@@ -14,7 +14,7 @@
       "texts": [
         "../third-party/../first-party/LICENSE"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "bluefin-apple-core",
@@ -22,7 +22,7 @@
       "texts": [
         "../third-party/../first-party/LICENSE"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "bluefin-contract",
@@ -30,7 +30,7 @@
       "texts": [
         "../third-party/../first-party/LICENSE"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "serde",
@@ -59,7 +59,7 @@
         "../third-party/texts/9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0.txt",
         "../third-party/texts/a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15.txt"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "anyhow",
@@ -1207,7 +1207,7 @@
         "../third-party/texts/9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0.txt",
         "../third-party/texts/a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15.txt"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "aes-gcm",
@@ -1835,7 +1835,7 @@
       "texts": [
         "../first-party/LICENSE"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "bluefin-local-assist",
@@ -1843,7 +1843,7 @@
       "texts": [
         "../first-party/LICENSE"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "bluefin-sync-play",
@@ -1851,7 +1851,7 @@
       "texts": [
         "../first-party/LICENSE"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "bytemuck",
@@ -2147,7 +2147,7 @@
       "texts": [
         "../first-party/LICENSE"
       ],
-      "reference": "https://github.com/glopyglerky/bluefin"
+      "reference": "https://github.com/bluefin-mov/bluefin"
     },
     {
       "package": "minimal-lexical",

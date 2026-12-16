@@ -74,7 +74,7 @@ pub async fn fetch(input: &Value) -> Result<Value, &'static str> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(domain, &addresses)
-        .user_agent("BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)")
+        .user_agent("BluefinCatalog/0.1 (https://github.com/bluefin-mov/bluefin)")
         .timeout(Duration::from_secs(7))
         .build()
         .map_err(|_| err)?;
