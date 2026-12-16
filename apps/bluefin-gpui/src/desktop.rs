@@ -9,10 +9,13 @@ pub fn preferences() -> Result<Availability, String> {
     Ok(Availability {
         enabled: p.enabled,
         live: p.free_tv,
+        directory: p.tv_directory,
+        region: p.tv_country,
         country: p.country,
         sources: p.sources,
         hidden: p.removed.into_iter().collect(),
         order: p.tab_order,
+        favorites: p.public_channel_favorites,
         top_bar: p
             .gpui_top_bar
             .unwrap_or_else(|| std::env::args().any(|a| a == "--television")),
@@ -50,7 +53,9 @@ pub fn read_book(item: &Tile) -> Result<Pending, String> {
 pub struct Player(Service);
 impl Player {
     pub fn new(item: &Tile) -> Result<Self, String> {
-        let source = if item.shelf == Shelf::Live {
+        let source = if item.source == "iptv-org" {
+            Source::directory(&item.plan)
+        } else if item.shelf == Shelf::Live {
             Source::live(&item.id)
         } else {
             Source::library(&item.plan)
@@ -104,4 +109,24 @@ pub fn save_top_bar(top: bool) -> Result<(), String> {
     let mut prefs = Preferences::load()?;
     prefs.gpui_top_bar = Some(top);
     prefs.save()
+}
+
+pub fn save_favorites(favorites: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let mut prefs = Preferences::load()?;
+    prefs.public_channel_favorites = favorites.clone();
+    prefs.save()
+}
+
+pub fn directory(input: serde_json::Value) -> Result<Pending, String> {
+    Ok(super::instance::run(async move {
+        if input["operation"] == "publicLiveGuide" {
+            bluefin_catalog::public_live_guide_http::dispatch(&input)
+                .await
+                .map_err(str::to_owned)
+        } else {
+            bluefin_catalog::public_live_directory_http::dispatch(&input)
+                .await
+                .map_err(str::to_owned)
+        }
+    }))
 }

@@ -68,6 +68,8 @@ impl EntityInputHandler for Bluefin {
         let r = bytes(&self.query, range.clone());
         let limit = if self.shelf == super::Shelf::Settings && self.settings.entering_code() {
             3072
+        } else if self.shelf == super::Shelf::Guide {
+            256
         } else {
             1024
         };
@@ -84,6 +86,9 @@ impl EntityInputHandler for Bluefin {
         self.text_selection = cursor..cursor;
         if self.shelf != super::Shelf::Settings {
             self.selected = 0;
+            if self.shelf == super::Shelf::Guide {
+                self.guide.scroll = gpui::ScrollHandle::new();
+            }
             self.reset_scroll();
         }
         cx.notify();

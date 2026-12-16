@@ -194,7 +194,6 @@ struct Batch {
     rows: Vec<(String, Item)>,
     more: Option<(Request, usize)>,
     warning: String,
-    programs: Vec<super::catalog::Programme>,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct View {
@@ -202,66 +201,9 @@ struct View {
     term: String,
     parent: Option<Uuid>,
 }
-fn programme(item: Item, channels: &HashSet<Uuid>) -> Option<super::catalog::Programme> {
-    fn utc(value: Option<String>) -> Option<String> {
-        let v = value?;
-        let valid = v.is_ascii()
-            && v.len() >= 20
-            && (v.ends_with('Z') || v.ends_with("+00:00"))
-            && v.bytes().take(19).enumerate().all(|(i, c)| match i {
-                4 | 7 => c == b'-',
-                10 => c == b'T',
-                13 | 16 => c == b':',
-                _ => c.is_ascii_digit(),
-            });
-        valid.then_some(v)
-    }
-    let channel = item.channel_id.filter(|id| channels.contains(id))?;
-    let start = utc(item.start_date)?;
-    let end = utc(item.end_date)?;
-    if end[..19] <= start[..19] || item.name.trim().is_empty() {
-        return None;
-    }
-    Some(super::catalog::Programme {
-        channel_id: channel.to_string(),
-        title: item.name,
-        description: item.overview,
-        start,
-        end,
-    })
-}
 async fn load_page(s: &Session, req: Request, start: usize) -> Reply<Batch> {
     let page = catalog::page(s, &req, start).await?;
     let mut data = Batch::default();
-    if req.path == "LiveTv/Channels" && !page.items.is_empty() {
-        let channels: HashSet<_> = page.items.iter().map(|i| i.id).collect();
-        let ids = page
-            .items
-            .iter()
-            .map(|i| i.id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let args = [
-            ("ChannelIds", ids),
-            ("UserId", s.user.to_string()),
-            ("HasAired", "false".into()),
-            ("Fields", "Overview".into()),
-            ("Limit", "500".into()),
-        ];
-        match protocol::request(&s.base, &s.token, "GET", "LiveTv/Programs", &args, None)
-            .await
-            .and_then(protocol::items)
-        {
-            Ok(list) => {
-                data.programs = list
-                    .into_iter()
-                    .filter_map(|i| programme(i, &channels))
-                    .collect();
-                data.programs.sort_by(|a, b| a.start.cmp(&b.start));
-            }
-            Err(_) => data.warning = "Your library could not load the programme schedule.".into(),
-        }
-    }
     if page.more() && page.next > start {
         data.more = Some((req, page.next))
     }
@@ -412,9 +354,9 @@ pub struct Library {
     view: Option<View>,
     request: Option<Job<Batch>>,
     more: Option<(Request, usize)>,
-    objects: HashMap<Uuid, Item>,
+    pub(super) objects: HashMap<Uuid, Item>,
     pub rows: Vec<Tile>,
-    pub programs: Vec<super::catalog::Programme>,
+    pub schedule: super::guide::Schedule,
     pub error: String,
     pub ancestors: Vec<Tile>,
     queue: VecDeque<Uuid>,
@@ -512,7 +454,7 @@ impl Library {
             let session = s.clone();
             self.view = Some(view.clone());
             self.rows.clear();
-            self.programs.clear();
+            self.schedule.clear_rows();
             self.more = None;
             self.error.clear();
             self.queue.clear();
@@ -541,7 +483,6 @@ impl Library {
                 Err(e) => self.error = e,
                 Ok(batch) => {
                     self.more = batch.more;
-                    self.programs.extend(batch.programs);
                     self.error = batch.warning;
                     for (label, item) in batch.rows {
                         if item.id.is_nil() || self.objects.contains_key(&item.id) {
