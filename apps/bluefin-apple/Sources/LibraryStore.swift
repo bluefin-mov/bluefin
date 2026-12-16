@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import CryptoKit
 import Combine
+import AVFoundation
 
 struct PublicPlaybackProgress {
     let scope: String
@@ -808,7 +809,7 @@ struct PublicPlaybackProgress {
     func play(_ item: MediaItem, fromBeginning: Bool = false, startAtTicks: Int64? = nil,
               queueIndex: Int? = nil, videoOptions: VideoOptionSelection? = nil, publicSample: Bool = false,
               freeLibrary: FreeLibraryItem? = nil, freeAudioQueue: [FreeLibraryItem]? = nil,
-              freeAudioBook: FreeLibraryItem? = nil) async {
+              freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false) async {
         guard !startingPlayback, !signingOut else { return }
         playbackNotice = nil
         let freeLibrary = freeLibrary ?? freeAudioItems[item.Id]
@@ -831,6 +832,12 @@ struct PublicPlaybackProgress {
         playbackRevision = revision
         let generation = accountGeneration
         var preparation: PendingPlayback?
+        func publish(_ controller: PlaybackController) {
+            // GPUI has already acknowledged Play. Skip just the opening transition,
+            // keeping AVKit appearance and the saved-position seek as independent gates.
+            controller.immediateVideoPresentation = fromGPUI && item.playsVideoOnSelection
+            playback = controller
+        }
         defer {
             startingPlayback = false
             if pendingPreparation === preparation { pendingPreparation = nil }
@@ -940,7 +947,7 @@ struct PublicPlaybackProgress {
                 let ticks = item.Type == "Audio" ? 0 : startAtTicks ?? (fromBeginning ? 0 : item.resumeTicks)
                 let controller = try PlaybackController(item: item, url: local, plan: nil, session: nil,
                                                         localStartTicks: ticks)
-                playback = controller
+                publish(controller)
                 if item.Type == "Audio" { configureMusic(controller, item: item, queueIndex: queueIndex) }
             } else if let session {
                 let ticks: Int64 = startAtTicks ?? (fromBeginning ? 0 : item.resumeTicks)
@@ -961,10 +968,11 @@ struct PublicPlaybackProgress {
                 preparation = pending
                 pendingPreparation = pending
                 var plan = try await pending.resolve()
+                var admittedAsset: AVURLAsset?
                 if plan.nativeProbeRequired == true {
                     do {
                         guard let candidate = URL(string: plan.url) else { throw BluefinError.message("The source URL is invalid.") }
-                        try await NativeAssetAdmission.validate(candidate)
+                        admittedAsset = try await NativeAssetAdmission.validate(candidate)
                     } catch is CancellationError { throw CancellationError() }
                     catch {
                         // Drain this exact candidate before one conservative retry.
@@ -984,9 +992,10 @@ struct PublicPlaybackProgress {
                 if let playback { try await playback.stop().value }
                 try Task.checkCancellation()
                 guard accountGeneration == generation, playbackRevision == revision else { throw CancellationError() }
-                let controller = try PlaybackController(item: item, url: url, plan: plan, session: session)
+                let controller = try PlaybackController(item: item, url: url, plan: plan, session: session,
+                                                        nativeAsset: admittedAsset)
                 try pending.transfer()
-                playback = controller
+                publish(controller)
                 controller.loadSkipSegments(for: session)
                 controller.videoSelection = videoOptions ?? .init(mediaSourceID: plan.mediaSourceId, audioStreamIndex: plan.audioStreamIndex, subtitleStreamIndex: (plan.subtitleStreamIndex ?? -1) < 0 ? nil : plan.subtitleStreamIndex)
                 controller.onSeekOutsideWindow = { [weak self, weak controller] position in Task { await self?.play(item, startAtTicks: position, videoOptions: controller?.videoSelection) } }

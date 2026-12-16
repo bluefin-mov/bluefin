@@ -5,7 +5,31 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub const SOURCE: &str = "bluefin-attached";
-const ART: &str = "bluefin-thumbnail:";
+pub(super) const ART: &str = "bluefin-thumbnail:";
+pub(super) const WIDE: &str = "bluefin-wide:";
+pub(super) const LOGO: &str = "bluefin-title-logo:";
+pub(super) const BACKDROP: &str = "bluefin-backdrop:";
+
+pub(super) fn large_art(key: &str) -> bool {
+    key.starts_with(BACKDROP)
+}
+pub(super) fn backdrop(t: &Tile) -> Option<String> {
+    (t.source == SOURCE
+        && matches!(
+            t.category.as_str(),
+            "Movie" | "Episode" | "Series" | "Season" | "Video"
+        ))
+    .then(|| format!("{BACKDROP}{}", t.id))
+}
+
+pub(super) fn logo(t: &Tile) -> Option<String> {
+    (t.source == SOURCE
+        && matches!(
+            t.category.as_str(),
+            "Movie" | "Episode" | "Series" | "Season"
+        ))
+    .then(|| format!("{LOGO}{}", t.id))
+}
 
 pub fn available() -> bool {
     #[cfg(target_family = "wasm")]
@@ -89,9 +113,22 @@ pub async fn request(input: Value) -> Result<Value, String> {
     serde_json::from_slice(&send(input).await?).map_err(|_| "Invalid library response.".to_owned())
 }
 
+fn artwork_request(key: &str) -> Option<Value> {
+    let (id, variant) = if let Some(id) = key.strip_prefix(BACKDROP) {
+        (id, "backdrop")
+    } else if let Some(id) = key.strip_prefix(LOGO) {
+        (id, "logo")
+    } else if let Some(id) = key.strip_prefix(WIDE) {
+        (id, "wide")
+    } else {
+        (key.strip_prefix(ART)?, "thumbnail")
+    };
+    let id = uuid::Uuid::parse_str(id).ok()?.to_string();
+    Some(json!({"op":"art","key":id,"variant":variant}))
+}
+
 pub async fn image(key: &str) -> Option<Result<Vec<u8>, String>> {
-    let id = key.strip_prefix(ART)?;
-    Some(send(json!({"op":"art","key":id})).await)
+    Some(send(artwork_request(key)?).await)
 }
 
 #[derive(Default)]
@@ -140,7 +177,10 @@ fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
         shelf,
         action,
         parent: parent.clone(),
-        plan: Value::Null,
+        plan: match field("progress").parse::<u16>() {
+            Ok(p @ 1..=999) => json!({"progress":p}),
+            _ => Value::Null,
+        },
         countries: vec![],
     })
 }
@@ -168,7 +208,25 @@ impl Library {
         self.next.is_some() && self.loading.is_none()
     }
     pub fn allows_preview(&self, key: &str) -> bool {
+        if let Some(id) = key.strip_prefix(LOGO) {
+            return self.rows.iter().any(|t| t.id == id && logo(t).is_some());
+        }
+        if let Some(id) = key.strip_prefix(WIDE) {
+            return self
+                .rows
+                .iter()
+                .any(|t| t.id == id && matches!(t.category.as_str(), "Movie" | "Series"));
+        }
+        if let Some(id) = key.strip_prefix(BACKDROP) {
+            return self
+                .rows
+                .iter()
+                .any(|t| t.id == id && backdrop(t).is_some());
+        }
         key.starts_with(ART) && self.rows.iter().any(|t| t.preview.as_deref() == Some(key))
+    }
+    pub fn starting(&self) -> bool {
+        self.playing.is_some()
     }
     pub fn play(&mut self, item: &Tile) {
         if self.playing.is_none()
@@ -177,6 +235,7 @@ impl Library {
                 .iter()
                 .any(|t| t.id == item.id && t.action == Action::Play)
         {
+            self.error.clear();
             let input = json!({"op":"play","key":item.id});
             self.playing = Some(instance::run(request(input)));
         }
@@ -313,6 +372,28 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hero_thumbnail_and_resume_art_reach_the_native_bridge_for_the_same_movie() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let movie = decode(&json!({"kind":"Movie","key":id}), &None).unwrap();
+        let mut page = Library::default();
+        page.rows.push(movie.clone());
+        for (key, variant) in [
+            (backdrop(&movie).unwrap(), "backdrop"),
+            (logo(&movie).unwrap(), "logo"),
+            (movie.preview.unwrap(), "thumbnail"),
+            (format!("{WIDE}{id}"), "wide"),
+        ] {
+            assert!(page.allows_preview(&key));
+            assert_eq!(
+                artwork_request(&key).unwrap(),
+                json!({"op":"art","key":id,"variant":variant})
+            );
+            assert!(!Library::default().allows_preview(&key));
+        }
+        assert!(artwork_request("bluefin-backdrop:https://example.org").is_none());
+        assert!(artwork_request("https://example.org").is_none());
+    }
     #[test]
     fn final_home_preserves_visible_identity_and_removes_retired_cards() {
         let record = |title: &str| json!({"kind":"Episode","key":uuid::Uuid::new_v4().to_string(),"title":title});

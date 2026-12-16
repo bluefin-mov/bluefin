@@ -21,6 +21,7 @@ import UIKit
     private var discoveryGeneration = UUID()
     private var active = true
     private var inFlight = 0
+    private var playRequest: Task<Void, Never>?
     private var loadingHome = false
 
     init(_ store: LibraryStore) {
@@ -30,6 +31,7 @@ import UIKit
 
     func close() {
         active = false
+        playRequest?.cancel()
         ids.removeAll()
         issued.removeAll()
         programs.removeAll()
@@ -45,6 +47,9 @@ import UIKit
     }
 
     private func key(_ item: MediaItem) -> String {
+        if item.playsVideoOnSelection, item.Type != "TvChannel" {
+            VideoDeviceCapabilities.prepareDecoders()
+        }
         let id = ids[item.Id] ?? UUID()
         ids[item.Id] = id
         issued[id] = item
@@ -74,6 +79,7 @@ import UIKit
                 let subtitle = ["Movie","Series"].contains(row.Type ?? "") ? row.Genres?.prefix(2).joined(separator: " · ") ?? "" : row.displaySubtitle
                 items.append(["key":key(row), "title":String(row.displayTitle.prefix(300)),
                               "kind":row.Type ?? "", "section":String(section.prefix(80)),
+                              "progress":String(Int(row.progress * 1000)),
                               "subtitle":String(subtitle.prefix(240)), "summary":String((row.Overview ?? "").prefix(1500))])
             }
         }
@@ -324,9 +330,12 @@ import UIKit
     }
 
     func respond(_ data: Data) async throws -> (data: Data, image: Bool) {
-        guard current, let store, inFlight < 16, (1...16384).contains(data.count),
+        // Give explicit Play its own slot even if every read slot is serving
+        // covers or pages. Only one such request may own a preparation.
+        guard current, let store, (1...16384).contains(data.count),
               let input = try JSONSerialization.jsonObject(with:data) as? [String:Any],
-              let operation = input["op"] as? String else { throw CancellationError() }
+              let operation = input["op"] as? String,
+              operation == "play" ? playRequest == nil : inFlight < 16 else { throw CancellationError() }
         inFlight += 1
         defer { inFlight -= 1 }
         let response: Data
@@ -362,9 +371,14 @@ import UIKit
             if let raw = input["key"] as? String, let id = UUID(uuidString:raw), let p = programs[id], let channel = p.ChannelId {
                 media = p.artwork ?? MediaItem(Id:channel,Name:p.title,Type:"TvChannel")
             } else { media = try item(input) }
+            let wide = input["variant"] as? String == "wide" && ["Movie","Series"].contains(media.Type ?? "")
+            let hero = input["variant"] as? String == "backdrop" && ["Movie", "Video", "Series", "Episode", "Season"].contains(media.Type ?? "")
+            let logo = input["variant"] as? String == "logo"
+            let landscape = hero || wide || ["Episode", "Video", "Season", "BoxSet", "Trailer"].contains(media.Type ?? "")
             guard let session = store.session,
-                  let image = await Artwork.nativeImage(for: media, session: session, backdrop: media.Type == "Episode", thumbnailWidth: 512),
-                  let bytes = image.jpegData(compressionQuality: 0.87) else { throw CancellationError() }
+                  let image = await Artwork.nativeImage(for: media, session: session, backdrop: landscape,
+                    thumbnailWidth: logo ? 800 : (hero ? 1920 : 512), titleLogo: logo),
+                  let bytes = logo ? image.pngData() : image.jpegData(compressionQuality: 0.87) else { throw CancellationError() }
             response = bytes
         case "play":
             let media: MediaItem
@@ -374,8 +388,17 @@ import UIKit
             } else { media = try item(input) }
             guard store.signedIn, !media.isContainer, media.playsVideoOnSelection || media.Type == "Audio",
                   !store.startingPlayback else { throw CancellationError() }
-            await store.play(media)
-            let ok = store.playback.map { MediaItem.matchesID($0.item.Id, media.Id) } ?? false
+            let previous = store.playback?.id
+            let request = Task { @MainActor in
+                guard current, !Task.isCancelled else { return }
+                await store.play(media, fromGPUI: true)
+            }
+            playRequest = request
+            defer { playRequest = nil }
+            await withTaskCancellationHandler { await request.value } onCancel: { request.cancel() }
+            let ok = store.playback.map {
+                $0.id != previous && !$0.isStopped && MediaItem.matchesID($0.item.Id, media.Id)
+            } ?? false
             if ok && media.Type == "Audio" { store.musicExpanded = true }
             response = try JSONSerialization.data(withJSONObject:["playing":ok])
         default: throw CancellationError()

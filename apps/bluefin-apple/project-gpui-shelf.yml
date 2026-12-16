@@ -10,7 +10,14 @@ targets:
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: [DEBUG, BLUEFIN_GPUI_TV, BLUEFIN_SHELF_KEYCHAIN]
+  BluefinTVTests:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS:REPLACE: ["$(inherited)", BLUEFIN_GPUI_TV, BLUEFIN_SHELF_KEYCHAIN]
   BluefinTVUITests:
     settings:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS:REPLACE: ["$(inherited)", BLUEFIN_GPUI_TV, BLUEFIN_SHELF_KEYCHAIN]
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: [DEBUG, BLUEFIN_GPUI_TV, BLUEFIN_SHELF_KEYCHAIN]

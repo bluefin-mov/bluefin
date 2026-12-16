@@ -214,6 +214,189 @@ import CryptoKit
         try await store.drainRoomPlayback()
     }
 
+    #if os(iOS) || (os(tvOS) && BLUEFIN_GPUI_TV)
+    private struct LibraryPlayerHost: View {
+        @ObservedObject var store: LibraryStore
+        var body: some View {
+            #if os(tvOS)
+            Color.black.modifier(TVVideoPlaybackPresentation(active: true)).environmentObject(store)
+            #else
+            NativeVideoPresentation(playback: store.playback) { _ in }
+            #endif
+        }
+    }
+
+    private func issuedPlayRequest(_ library: GPUILibrary) async throws -> Data {
+        let home = try await library.respond(Data(#"{"op":"page","shelf":"Home","start":0,"query":""}"#.utf8))
+        let json = try JSONSerialization.jsonObject(with: home.data) as? [String: Any]
+        let key = try XCTUnwrap((json?["items"] as? [[String: String]])?.first?["key"])
+        return try JSONSerialization.data(withJSONObject: ["op":"play", "key":key])
+    }
+
+    private func frameReady(in host: UIViewController?) -> Bool {
+        guard let host else { return false }
+        if let player = host as? AVPlayerViewController { return player.isReadyForDisplay }
+        return frameReady(in: host.presentedViewController) || host.children.contains { frameReady(in: $0) }
+    }
+
+    func testGPUIPlayHasCapacityAndClosingCancelsUnpublishedVideo() async throws {
+        let server = try NativePlaybackHTTP(files: files)
+        let planHeld = expectation(description: "One video plan requested while reads are full")
+        server.holdPlaybackInfoFor = "video"
+        server.onHeldPlaybackInfo = { planHeld.fulfill() }
+        try await server.start()
+        let store = LibraryStore(loadSession: { nil })
+        var account = try XCTUnwrap(session)
+        account.server = server.origin
+        store.session = account
+        store.home.latest = [MediaItem(Id: "video", Name: "Test video", Type: "Movie")]
+        let library = GPUILibrary(store)
+        let play = try await issuedPlayRequest(library)
+        store.loading = true
+        let waiting = expectation(description: "All 16 Home reads have started")
+        waiting.expectedFulfillmentCount = 16
+        let reads = (0..<16).map { _ in
+            Task { @MainActor in
+                waiting.fulfill()
+                _ = try? await library.respond(Data(#"{"op":"page","shelf":"Home","start":0,"query":"","settled":true}"#.utf8))
+            }
+        }
+        await fulfillment(of: [waiting], timeout: 3)
+        do { _ = try await issuedPlayRequest(library); XCTFail("Read limit not enforced") }
+        catch is CancellationError {}
+        let playing = Task { try await library.respond(play) }
+        await fulfillment(of: [planHeld], timeout: 5)
+        do { _ = try await library.respond(play); XCTFail("A second Play should be rejected") }
+        catch is CancellationError {}
+        library.close()
+        await server.releaseHeldPlaybackInfo()
+        for read in reads { read.cancel(); await read.value }
+        do { _ = try await playing.value; XCTFail("Closed presentation returned a player") }
+        catch is CancellationError {}
+        XCTAssertNil(store.playback)
+        XCTAssertFalse(store.startingPlayback)
+        let requests = await server.requests()
+        XCTAssertEqual(requests.filter { $0.path.hasPrefix("/Items/video/PlaybackInfo") }.count, 1)
+        XCTAssertFalse(requests.contains { $0.path.hasPrefix("/Videos/") || $0.path.hasPrefix("/Sessions/Playing") })
+        await server.stop()
+    }
+
+    func testGPUITitleArtPreservesTransparencyAndSeriesIdentity() async throws {
+        let episode = MediaItem(Id: "episode", Type: "Episode", SeriesId: "series")
+        XCTAssertEqual(ArtworkPlan.sources(for: episode, backdrop: false, titleLogo: true),
+                       [ArtworkSource(id: "series", kind: "Logo", tag: nil)])
+        let orphan = MediaItem(Id: "episode", Type: "Episode")
+        XCTAssertTrue(ArtworkPlan.sources(for: orphan, backdrop: true, titleLogo: true).isEmpty)
+
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 210, height: 54)).image {
+            UIColor.systemIndigo.setFill()
+            $0.fill(CGRect(x: 14, y: 12, width: 183, height: 30))
+        }
+        let png = try XCTUnwrap(image.pngData())
+        let server = try NativePlaybackHTTP(files: files)
+        server.intercept = { request, respond in
+            guard request.path.hasPrefix("/Items/video/Images/Logo?") else { return false }
+            respond(.init(bytes: png, type: "image/png"))
+            return true
+        }
+        try await server.start()
+        let store = LibraryStore(loadSession: { nil })
+        var local = try XCTUnwrap(session)
+        local.server = server.origin
+        store.session = local
+        store.home.latest = [MediaItem(Id: "video", Name: "Test video", Type: "Movie", ImageTags: ["Logo":"v4"])]
+        let library = GPUILibrary(store)
+        defer { library.close() }
+        let issued = try await issuedPlayRequest(library)
+        let key = try XCTUnwrap((try JSONSerialization.jsonObject(with: issued) as? [String:String])?["key"])
+        let request = try JSONSerialization.data(withJSONObject: ["op":"art", "key":key, "variant":"logo"])
+        let reply = try await library.respond(request)
+        XCTAssertTrue(reply.image)
+        XCTAssertTrue(reply.data.starts(with: [0x89,0x50,0x4e,0x47]))
+        let rendered = try XCTUnwrap(UIImage(data: reply.data)?.cgImage)
+        XCTAssertTrue([CGImageAlphaInfo.premultipliedFirst, .premultipliedLast, .first, .last].contains(rendered.alphaInfo))
+        XCTAssertEqual(Double(rendered.width) / Double(rendered.height), 210.0 / 54.0, accuracy: 0.02)
+        let requests = await server.requests()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(requests.first?.path.contains("tag=v4") == true)
+        await server.stop()
+    }
+
+    func testGPUIPrivateVideoStartup() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = scene.windows.first(where: \.isKeyWindow)
+        defer { original?.makeKey() }
+        let store = LibraryStore(loadSession: { nil })
+        store.session = session
+        let library = GPUILibrary(store)
+        defer { library.close() }
+        for startTicks: Int64 in [0, 6_000_000, 0] {
+            let window = UIWindow(windowScene: scene)
+            defer { window.isHidden = true }
+            window.rootViewController = UIHostingController(rootView: LibraryPlayerHost(store: store))
+            window.makeKeyAndVisible()
+            store.home.latest = [MediaItem(Id: "video", Name: "Test video", Type: "Movie", RunTimeTicks: 30_000_000,
+                                           UserData: UserData(PlaybackPositionTicks: startTicks))]
+            let before = await api.requests().count
+            let play = try await issuedPlayRequest(library)
+            let browsed = await api.requests().count
+            XCTAssertEqual(browsed, before, "Browsing cached library items must not request media or a lease")
+            let tap = ProcessInfo.processInfo.systemUptime
+            _ = try await library.respond(play)
+            let playback = try XCTUnwrap(store.playback, store.error ?? "No player")
+            let handoff = ProcessInfo.processInfo.systemUptime
+            do {
+                try await waitForPlayback(playback) {
+                    playback.player.timeControlStatus == .playing && frameReady(in: window.rootViewController)
+                }
+                let playing = ProcessInfo.processInfo.systemUptime
+                print("GPUI loopback resumeTicks=\(startTicks) handoffMs=\(Int((handoff - tap) * 1000)) playingAndFrameReadyMs=\(Int((playing - tap) * 1000))")
+                XCTAssertGreaterThanOrEqual(playback.player.currentTime().seconds, Double(startTicks) / 10_000_000 - 0.01)
+                try await waitForPlayback(playback) { playback.player.currentTime().seconds > Double(startTicks) / 10_000_000 + 0.1 }
+                for _ in 0..<100 {
+                    let requests = await api.requests().dropFirst(before)
+                    if requests.contains(where: { $0.path == "/Sessions/Playing" }) { break }
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
+            } catch {
+                store.dismissPlayback()
+                try await store.drainRoomPlayback()
+                throw error
+            }
+            store.dismissPlayback()
+            try await store.drainRoomPlayback()
+            let requests = await api.requests().dropFirst(before)
+            XCTAssertEqual(requests.filter { $0.path.hasPrefix("/Items/video/PlaybackInfo") }.count, 1)
+            XCTAssertEqual(requests.filter { $0.path == "/Sessions/Playing" }.count, 1)
+        }
+    }
+    #endif
+
+    func testNativeTransportCannotStartVideoHistoryBeforePresentation() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        store.session = session
+        await store.play(MediaItem(Id: "video", Name: "Presentation gate", Type: "Movie"))
+        let playback = try XCTUnwrap(store.playback, store.error ?? "No player")
+        do {
+            try await waitForPlayback(playback) { playback.player.currentItem?.status == .readyToPlay }
+            // AVKit controls the native transport directly, even during transitions.
+            playback.player.play()
+            try await waitForPlayback(playback) { playback.player.currentTime().seconds > 0.1 }
+            let pending = await api.requests()
+            XCTAssertFalse(pending.contains { $0.path.hasPrefix("/Sessions/Playing") })
+            playback.videoPresentationDidAppear()
+            playback.videoPresentationDidAppear()
+            try await waitForPlayback(playback) { playback.player.currentTime().seconds > 0.3 }
+        } catch {
+            try await playback.stop().value
+            throw error
+        }
+        try await playback.stop().value
+        let requests = await api.requests()
+        XCTAssertEqual(requests.filter { $0.path == "/Sessions/Playing" }.count, 1)
+        XCTAssertEqual(requests.filter { $0.path == "/Sessions/Playing/Stopped" }.count, 1)
+    }
+
     func testNativePresentationStartsAndResumesVideoWithoutTransportInput() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let originalWindow = scene.windows.first(where: \.isKeyWindow)

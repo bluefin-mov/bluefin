@@ -81,6 +81,7 @@ impl Bluefin {
 impl Bluefin {
     pub(super) fn grouped<'a>(&self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
         let mut groups = crate::catalog::shelves(tiles, self.shelf);
+        self.podcast_groups(&mut groups);
         if self.sort == crate::Sort::Featured
             && crate::editions::index(self.shelf).is_some()
             && let Some(featured) = tiles.first().filter(|t| t.action != crate::Action::Open)
@@ -133,12 +134,51 @@ impl Bluefin {
                     .map(|column| (row, column))
             })
         });
+        let featured = self.feature(&tiles);
+        // A feature is a real focus stop. Never require a diagonal move or
+        // horizontal rewind to get from the end of a long row to navigation.
+        if featured.is_some() && !portrait {
+            match (current, key) {
+                (None, "right") => {
+                    let last = if self.television && self.shelf != crate::Shelf::Home {
+                        2
+                    } else {
+                        1
+                    };
+                    self.feature_choice = (self.feature_choice + 1).min(last);
+                    return true;
+                }
+                (None, "left") if self.feature_choice > 0 => {
+                    self.feature_choice -= 1;
+                    return true;
+                }
+                (None, "enter") if self.feature_choice == 2 => {
+                    self.all_titles = true;
+                    self.selected = 0;
+                    self.reset_scroll();
+                    return true;
+                }
+                (Some((0, _)), "up") => {
+                    self.feature_choice = 0;
+                    self.rail_focus = None;
+                    self.scroll.set_offset(Default::default());
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if matches!(key, "enter" | "space" | "i" | "info") {
             let tile = current
                 .map(|(r, c)| rows[r].1[c])
+                .or(featured)
                 .or_else(|| tiles.first().copied());
             if let Some(tile) = tile.cloned() {
-                if matches!(key, "i" | "info") {
+                if matches!(key, "i" | "info")
+                    || (current.is_none()
+                        && featured.is_some()
+                        && self.feature_choice == 1
+                        && key == "enter")
+                {
                     self.detail = Some(tile);
                 } else {
                     self.activate(tile, cx);
@@ -157,9 +197,20 @@ impl Bluefin {
             self.scroll.set_offset(Default::default());
             return true;
         }
+        // Reaching the last visible library shelf with a remote should never
+        // require navigating back to a button above the feature.
+        if let Some((r, c)) = current
+            && self.has_library_page()
+            && ((key == "down" && r + 1 == rows.len())
+                || (key == "right" && c + 1 == rows[r].1.len()))
+        {
+            self.next_library_page(cx);
+            return true;
+        }
         let (row, col) = match (current, key) {
-            (Some((r, c)), "down") => ((r + 1).min(rows.len() - 1), c),
-            (Some((r, c)), "up") => (r.saturating_sub(1), c),
+            (Some((r, _)), "down") => ((r + 1).min(rows.len() - 1), self.preferred_column),
+            (Some((r, _)), "up") => (r.saturating_sub(1), self.preferred_column),
+            (None, "down") => (0, self.preferred_column),
             (Some((r, c)), "right") => (r, c + 1),
             (Some((r, c)), "left") => (r, c.saturating_sub(1)),
             _ => (0, 0),
@@ -188,6 +239,9 @@ impl Bluefin {
             offset.y += px(50.) - top;
         }
         self.scroll.set_offset(offset);
+        if matches!(key, "left" | "right") {
+            self.preferred_column = col;
+        }
         self.rail_focus = Some(focus);
         true
     }
@@ -199,13 +253,33 @@ impl Target {
     }
 }
 
+// The aspect ratio is determined by the catalog, never by the first
+// thumbnail to finish. Continue Watching can mix episodes and films.
+pub(super) fn bundled_film(tile: &Tile) -> Option<usize> {
+    match (tile.source.as_str(), tile.id.as_str()) {
+        ("blender", "sample-bunny") => Some(0),
+        ("blender", "sintel") => Some(1),
+        ("commons", "commons-spring") => Some(2),
+        ("loc", "film-2023602025") => Some(3),
+        _ => None,
+    }
+}
+pub(super) fn poster_title(tile: &Tile) -> bool {
+    matches!(tile.category.as_str(), "Movie" | "Series")
+        || (tile.category == "Films" && tile.action == crate::Action::Play)
+}
 pub(super) fn is_book(items: &[&Tile]) -> bool {
-    items.first().is_some_and(|t| {
-        matches!(
-            t.shelf,
-            crate::Shelf::Books | crate::Shelf::Audiobooks | crate::Shelf::Podcasts
-        )
-    })
+    (!items.is_empty() && items.iter().all(|tile| poster_title(tile)))
+        || items.first().is_some_and(|t| {
+            t.category != "MusicVideo"
+                && matches!(
+                    t.shelf,
+                    crate::Shelf::Books
+                        | crate::Shelf::Audiobooks
+                        | crate::Shelf::Podcasts
+                        | crate::Shelf::Music
+                )
+        })
 }
 
 pub(super) fn card_width(book: bool, compact: bool, portrait: bool) -> f32 {

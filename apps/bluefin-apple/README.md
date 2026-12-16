@@ -165,6 +165,22 @@ Run the store executable with `--vault-failure` to check that failed Keychain
 deletion preserves the saved account, reports the failure and allows sign-out
 to succeed on retry. Its Keychain adapter never accesses a real saved account.
 
+## Updating a paired device
+
+Use the CoreDevice identifier from `xcrun devicectl list devices` to distinguish
+phones with the same name. Use a signed app for the matching platform.
+
+```sh
+python3 tools/install-device.py --recover-wireless "$DEVICE_ID" "$SIGNED_APP"
+```
+
+The optional recovery flag permits one restart of the current Mac login's
+Apple remote pairing service when Xcode reports a paired developer device
+unavailable without a transport. It can briefly interrupt other wireless
+developer connections on that Mac. Omit the flag while another install or
+debug session is running. The tool checks the trusted connection before
+installing. It never unpairs a phone, removes an app, or resets its data.
+
 ## Signing profiles
 
 The current [built-in-key Connect contract](../../docs/BLUEFIN_IDENTITY_CONNECT.md)

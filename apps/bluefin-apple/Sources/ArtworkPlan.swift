@@ -8,7 +8,7 @@ struct ArtworkSource: Hashable, Sendable {
 
 /// Selects art for the title represented by a card, retaining playback's item ID.
 enum ArtworkPlan {
-    static func sources(for item: MediaItem, backdrop: Bool) -> [ArtworkSource] {
+    static func sources(for item: MediaItem, backdrop: Bool, titleLogo: Bool = false) -> [ArtworkSource] {
         var result: [ArtworkSource] = []
         func append(_ id: String?, _ kind: String, _ tag: String?, allowUntagged: Bool = false) {
             guard let id, !id.isEmpty, id.utf8.count <= 128,
@@ -21,6 +21,17 @@ enum ArtworkPlan {
             // source without its version if the server rejects it.
             guard !result.contains(where: { $0.id == id && $0.kind == kind }) else { return }
             result.append(ArtworkSource(id: id, kind: kind, tag: tag))
+        }
+        if titleLogo {
+            // Clear logos are never substituted with a poster or a station logo.
+            switch item.Type {
+            case "Episode", "Season":
+                append(item.SeriesId, "Logo", nil, allowUntagged: true)
+            case "Movie", "Series":
+                append(item.Id, "Logo", item.ImageTags?["Logo"], allowUntagged: true)
+            default: break
+            }
+            return result
         }
         if item.Type == "Episode" || item.Type == "Season" {
             func belongsToSeries(_ parent: String?) -> Bool {

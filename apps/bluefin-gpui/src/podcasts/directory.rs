@@ -1,10 +1,10 @@
 //! Anonymous, bounded directory transport. The sole parameter is an ID
 //! from the bundled show index, never a search term, feed URL or account.
-use super::{LIMIT, Show, Tile, UNAVAILABLE};
+use super::{Episode, LIMIT, Show, UNAVAILABLE};
 
 const MAX_BYTES: usize = 1024 * 1024;
 
-pub(super) async fn load(show: &'static Show) -> Result<Vec<Tile>, String> {
+pub(super) async fn load(show: &'static Show) -> Result<Vec<Episode>, String> {
     let url = format!(
         "https://itunes.apple.com/lookup?id={}&entity=podcastEpisode&limit={LIMIT}",
         show.id

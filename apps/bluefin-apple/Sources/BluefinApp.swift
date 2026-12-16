@@ -1778,7 +1778,7 @@ private enum BluefinUtility: String, Identifiable {
 }
 
 #if os(tvOS)
-private struct TVVideoPlaybackPresentation: ViewModifier {
+struct TVVideoPlaybackPresentation: ViewModifier {
     @EnvironmentObject private var store: LibraryStore
     let active: Bool
 
@@ -1795,6 +1795,13 @@ private struct TVVideoPlaybackPresentation: ViewModifier {
     func body(content: Content) -> some View {
         content.fullScreenCover(item: video, onDismiss: { Task { await store.refresh() } }) { playback in
             PlaybackScreen(playback: playback).environmentObject(store)
+        }
+        .transaction { transaction in
+            // Scope this to presentation. The store can publish other changes
+            // before SwiftUI commits the full-screen cover.
+            if video.wrappedValue?.immediateVideoPresentation == true {
+                transaction.disablesAnimations = true
+            }
         }
     }
 }

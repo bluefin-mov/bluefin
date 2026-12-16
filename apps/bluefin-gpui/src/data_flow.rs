@@ -44,6 +44,26 @@ impl Bluefin {
                 library.notify_on_completion(cx);
             }
         }
+        if self.library.session.is_some() || self.on_device.session.is_some() {
+            let selected = self
+                .detail
+                .as_ref()
+                .or_else(|| self.feature(&self.results()))
+                .filter(|t| super::surface::poster_title(t) || t.category == "Episode")
+                .and_then(|t| {
+                    uuid::Uuid::parse_str(&t.id)
+                        .ok()
+                        .map(|id| (t.source.clone(), id))
+                });
+            let id = |source: &str| {
+                selected
+                    .as_ref()
+                    .filter(|(s, _)| s == source)
+                    .map(|(_, id)| *id)
+            };
+            self.library.prepare_feature(id(instance::LIBRARY), cx);
+            self.on_device.prepare_feature(id(instance::DEVICE), cx);
+        }
         if let Some(i) = editions::index(self.shelf)
             && self.editions[i].poll(&self.preferences, self.shelf, &mut self.items)
         {
@@ -71,23 +91,7 @@ impl Bluefin {
             job.notify_on_completion(cx);
         }
         if let Some(reader) = &mut self.reader {
-            if let Some(result) = reader.pending.as_ref().and_then(host::Pending::poll) {
-                reader.pending = None;
-                let result = result.and_then(|response| {
-                    let input = host::preferences()?.book_request(&reader.tile)?;
-                    bluefin_catalog::free_books::complete_response(&input, &response)
-                        .map_err(str::to_owned)
-                });
-                match result {
-                    Ok(value) => {
-                        reader.pages = catalog::book_pages(value["text"].as_str().unwrap_or(""));
-                    }
-                    Err(e) => self.error = e,
-                }
-            }
-            if let Some(job) = &mut reader.pending {
-                job.notify_on_completion(cx);
-            }
+            reader.synchronize(&self.preferences, cx);
         }
     }
 
@@ -130,7 +134,6 @@ impl Bluefin {
             .chain(self.requests.rows.iter().filter(|t| {
                 self.source.is_empty() && (self.category.is_empty() || self.category == t.category)
             }))
-            .filter(|t| self.creator.is_empty() || t.subtitle == self.creator)
             .filter(|t| {
                 self.parent.is_some()
                     || editions::index(self.shelf).is_none_or(|i| {

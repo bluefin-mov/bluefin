@@ -30,6 +30,9 @@ import WebKit
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.sports.v1", "[]"))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.navigation.v1", #"["https://example.com"]"#))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.topBar", "yes"))
+        XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.glass", "true"))
+        XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.glass", "false"))
+        XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.glass", "anything"))
         XCTAssertFalse(GPUIWebSession.validated("session", "[]"))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.freeLibraries.v1", #"{"enabled":true,"sourceOverrides":{},"country":"US","customSources":[]}"#))
         let suite = UUID().uuidString

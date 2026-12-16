@@ -40,6 +40,25 @@ pub fn preferences() -> Result<Availability, String> {
         }
         _ => {}
     }
+    if let Ok(Some(raw)) = store.get_item("bluefin.gpui.shows")
+        && raw.len() <= 4096
+        && let Ok(shows) = serde_json::from_str::<std::collections::BTreeSet<String>>(&raw)
+    {
+        prefs.podcast_follows = shows
+            .into_iter()
+            .filter(|s| {
+                s.strip_prefix("show-").is_some_and(|id| {
+                    !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .collect();
+    }
+    prefs.glass = store
+        .get_item("bluefin.gpui.glass")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true");
     prefs.top_bar = match store
         .get_item("bluefin.gpui.topBar")
         .ok()
@@ -282,7 +301,12 @@ pub(super) async fn public_read(
     .await
     .map_err(|_| "Can't read the source response")?;
     let bytes = js_sys::Uint8Array::new(&value);
-    if bytes.length() > 2 * 1024 * 1024 {
+    let limit = if input["operation"] == "freeLibraryResource" {
+        bluefin_catalog::public_resources::MAX_RESPONSE_BYTES
+    } else {
+        2 * 1024 * 1024
+    };
+    if bytes.length() as usize > limit {
         return Err("The source response is too large".into());
     }
     serde_json::from_slice(&bytes.to_vec())
@@ -290,7 +314,9 @@ pub(super) async fn public_read(
 }
 pub fn read_book(item: &Tile) -> Result<Pending, String> {
     let input = preferences()?.book_request(item)?;
-    // The reader validates the complete response against current preferences.
+    if super::pairing::native_handoff() && input["operation"] == "freeLibraryReadText" {
+        return edition(super::catalog::book_resource(input));
+    }
     edition(input)
 }
 pub fn guide() -> Result<Pending, String> {
@@ -325,6 +351,19 @@ pub async fn delay(ms: i32) {
         }
     });
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+pub fn save_podcast_follows(shows: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let data = serde_json::to_string(shows).map_err(|_| "Invalid show list.")?;
+    remember("bluefin.gpui.shows", &data, "Couldn’t save followed shows.")
+}
+
+pub fn save_glass(enabled: bool) -> Result<(), String> {
+    remember(
+        "bluefin.gpui.glass",
+        if enabled { "true" } else { "false" },
+        "Couldn’t save the glass preference.",
+    )
 }
 
 pub fn save_top_bar(top: bool) -> Result<(), String> {

@@ -3,11 +3,13 @@
 //! action can pass a reviewed publisher enclosure to the public player.
 use super::{Action, Availability, Bluefin, Context, Shelf, Tile, catalog, host, instance};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{cmp::Reverse, collections::HashSet, mem};
 
+mod controls;
 mod directory;
 mod player;
 mod shows;
+use controls::Control;
 use shows::SHOWS;
 
 pub(super) const SOURCE: &str = "podcasts";
@@ -31,6 +33,11 @@ struct Show {
     art: &'static str,
     directory: &'static str,
     format: Format,
+}
+
+struct Episode {
+    tile: Tile,
+    published: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
 impl Show {
@@ -100,7 +107,7 @@ impl Show {
         })
     }
 
-    fn episode(&self, entry: &Value) -> Option<Tile> {
+    fn episode(&self, entry: &Value) -> Option<Episode> {
         let (content, media, mime) = match self.format {
             Format::Mp3 => ("audio", "audio", "audio/mpeg"),
             _ => ("video", "movie", "video/mp4"),
@@ -127,10 +134,10 @@ impl Show {
         tile.source_title = self.title.into();
         tile.source_url.push_str(&format!("?i={track}"));
         tile.subtitle = if content == "audio" { "Audio" } else { "Video" }.into();
-        if let Some(date) = entry["releaseDate"]
+        let published = entry["releaseDate"]
             .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        {
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        if let Some(date) = published {
             tile.subtitle
                 .push_str(&format!(" · {}", date.format("%b %-d, %Y")));
         }
@@ -164,21 +171,21 @@ impl Show {
                 "attribution": tile.credit, "license": {"label": "Publisher terms apply", "url": self.listing()}
             }
         });
-        Some(tile)
+        Some(Episode { tile, published })
     }
 
-    fn episodes(&self, data: &Value) -> Result<Vec<Tile>, String> {
+    fn episodes(&self, data: &Value) -> Result<Vec<Episode>, String> {
         let entries = data["results"].as_array().ok_or(UNAVAILABLE)?;
         let (show, entries) = entries.split_first().ok_or(UNAVAILABLE)?;
         if show["kind"] != "podcast" || show["collectionId"] != self.id || entries.len() > LIMIT {
             return Err(UNAVAILABLE.into());
         }
         let mut seen = HashSet::new();
-        let rows: Vec<_> = entries
-            .iter()
-            .filter_map(|e| self.episode(e))
-            .filter(|row| seen.insert(row.id.clone()))
-            .collect();
+        let mut rows: Vec<_> = entries.iter().filter_map(|e| self.episode(e)).collect();
+        // Compare actual instants, keeping the publisher order for ties and
+        // placing undated episodes last. Only the dated rows can be Latest.
+        rows.sort_by_key(|episode| Reverse(episode.published));
+        rows.retain(|row| seen.insert(row.tile.id.clone()));
         if rows.is_empty() {
             return Err("No supported episodes are available for this show right now.".into());
         }
@@ -186,22 +193,41 @@ impl Show {
     }
 }
 
+// A show owns its search and ordering. Back returns to the same show
+// directory, including the horizontal rail position and the original query.
+struct DirectoryView {
+    query: String,
+    category: String,
+    sort: crate::Sort,
+    selected: usize,
+    scroll: gpui::ScrollHandle,
+    rails: crate::surface::Rails,
+    focus: Option<crate::surface::Target>,
+    preferred_column: usize,
+    feature_choice: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Library {
     pub rows: Vec<Tile>,
     pub status: String,
-    pending: Option<instance::Job<Vec<Tile>>>,
+    directory: Option<DirectoryView>,
+    show: Option<&'static Show>,
+    control: Option<Control>,
+    episodes: Vec<Episode>,
+    pending: Option<instance::Job<Vec<Episode>>>,
     #[cfg(not(target_os = "tvos"))]
     wake: Option<gpui::Task<()>>,
 }
 
 impl Library {
     pub fn allows_preview(&self, url: &str) -> bool {
-        SHOWS.iter().any(|show| show.art == url)
-            && self
-                .rows
-                .iter()
-                .any(|tile| tile.preview.as_deref() == Some(url))
+        self.show.is_some_and(|show| show.art == url)
+            || (SHOWS.iter().any(|show| show.art == url)
+                && self
+                    .rows
+                    .iter()
+                    .any(|tile| tile.preview.as_deref() == Some(url)))
     }
 
     fn update(&mut self, shelf: Shelf, query: &str, parent: Option<&Tile>, prefs: &Availability) {
@@ -213,12 +239,16 @@ impl Library {
             return;
         }
         let Some(show) = parent else {
-            self.pending = None;
+            *self = Self::default();
             self.rows = SHOWS
                 .iter()
                 .map(Show::tile)
                 .filter(|t| prefs.permits(t) && catalog::matches(t, shelf, query))
                 .collect();
+            // The featured show and the first Following card agree even
+            // before a remote user moves focus into the rails.
+            self.rows
+                .sort_by_key(|tile| !prefs.podcast_follows.contains(&tile.id));
             self.status = if self.rows.is_empty() {
                 "No matching shows. Try a different title, publisher or topic.".into()
             } else {
@@ -226,7 +256,10 @@ impl Library {
             };
             return;
         };
-        if show.source != SOURCE || !prefs.permits(show) {
+        if show.source != SOURCE
+            || self.show.is_none_or(|current| current.key() != show.id)
+            || !prefs.permits(show)
+        {
             *self = Self::default();
             self.status = "This show is unavailable with your current source choices.".into();
             return;
@@ -234,10 +267,7 @@ impl Library {
         if let Some(result) = self.pending.as_ref().and_then(instance::Job::poll) {
             self.pending = None;
             match result {
-                Ok(rows) => {
-                    self.rows = rows;
-                    self.status.clear();
-                }
+                Ok(episodes) => self.episodes = episodes,
                 Err(reason) => {
                     self.status = reason;
                     self.rows = vec![Tile {
@@ -249,15 +279,73 @@ impl Library {
                 }
             }
         }
-        self.rows
-            .retain(|t| t.parent.as_ref() == Some(&show.id) && prefs.permits(t));
-        if self.pending.is_none() && self.rows.is_empty() {
-            self.status = "No episodes are available with your current source choices.".into();
+        // Leave the retry action available even if the query matches nothing.
+        if self.episodes.is_empty() {
+            self.rows
+                .retain(|row| row.parent.as_ref() == Some(&show.id) && prefs.permits(row));
+            return;
         }
+        self.episodes.retain(|episode| {
+            episode.tile.parent.as_ref() == Some(&show.id) && prefs.permits(&episode.tile)
+        });
+        let matches = self
+            .episodes
+            .iter()
+            .map(|episode| &episode.tile)
+            .filter(|tile| catalog::matches(tile, shelf, query));
+        // Avoid copying a page of playback plans on every navigation event.
+        if !matches
+            .clone()
+            .map(|t| &t.id)
+            .eq(self.rows.iter().map(|t| &t.id))
+        {
+            self.rows = matches.cloned().collect();
+        }
+        self.status = if self.episodes.is_empty() {
+            "No episodes are available with your current source choices.".into()
+        } else if self.rows.is_empty() {
+            "No matching recent episodes. Try a different title or keyword.".into()
+        } else {
+            String::new()
+        };
     }
 }
 
 impl Bluefin {
+    fn finish_podcast_search(&mut self) {
+        self.searching = false;
+        self.marked = None;
+        let end = self.query.encode_utf16().count();
+        self.text_selection = end..end;
+    }
+
+    pub(super) fn podcast_back(&mut self) -> bool {
+        if self.shelf != Shelf::Podcasts || self.parent.as_ref().is_none_or(|t| t.source != SOURCE)
+        {
+            return false;
+        }
+        self.parent = None;
+        self.error.clear();
+        if let Some(view) = self.podcasts.directory.take() {
+            self.query = view.query;
+            self.category = view.category;
+            self.sort = view.sort;
+            self.selected = view.selected;
+            self.scroll = view.scroll;
+            self.rails = view.rails;
+            self.rail_focus = view.focus;
+            self.preferred_column = view.preferred_column;
+            self.feature_choice = view.feature_choice;
+        } else {
+            self.query.clear();
+            self.selected = 0;
+            self.reset_scroll();
+        }
+        self.finish_podcast_search();
+        self.podcasts = Library::default();
+        true
+    }
+
     pub(super) fn podcasts_tick(&mut self, cx: &mut Context<Self>) {
         self.podcasts.update(
             self.shelf,
@@ -277,6 +365,15 @@ impl Bluefin {
                 .any(|row| row.category == self.category)
         {
             self.category.clear();
+        }
+        if self.searching
+            || self.in_menu
+            || self
+                .podcasts
+                .control
+                .is_some_and(|c| !self.podcast_actions().contains(&c))
+        {
+            self.podcasts.control = None;
         }
         if let Some(job) = &mut self.podcasts.pending {
             job.notify_on_completion(cx);
@@ -307,10 +404,29 @@ impl Bluefin {
                 let Some(show) = SHOWS.iter().find(|show| show.key() == *key) else {
                     return;
                 };
+                let directory = if tile.parent.is_some() {
+                    // Retrying a lookup keeps the directory and episode query.
+                    self.podcasts.directory.take()
+                } else {
+                    Some(DirectoryView {
+                        query: mem::take(&mut self.query),
+                        category: mem::take(&mut self.category),
+                        sort: mem::take(&mut self.sort),
+                        selected: self.selected,
+                        scroll: mem::take(&mut self.scroll),
+                        rails: mem::take(&mut self.rails),
+                        focus: self.rail_focus.take(),
+                        preferred_column: self.preferred_column,
+                        feature_choice: self.feature_choice,
+                    })
+                };
                 self.parent = Some(show.tile());
                 self.selected = 0;
+                self.finish_podcast_search();
                 self.reset_scroll();
                 self.podcasts = Library {
+                    directory,
+                    show: Some(show),
                     status: "Loading episodes…".into(),
                     pending: Some(instance::run(directory::load(show))),
                     ..Default::default()
@@ -318,6 +434,7 @@ impl Bluefin {
             }
             Action::Play => match host::Player::new(&tile) {
                 Ok(player) => {
+                    self.podcasts.control = None;
                     self.player = Some(instance::Player::Public(player));
                     self.playing = Some(tile);
                 }

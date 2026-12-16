@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-const ARCHIVE: &str = "internet-archive";
+pub(super) const ARCHIVE: &str = "internet-archive";
 pub const TOPICS: [&str; 9] = [
     "",
     "Fiction",
@@ -87,6 +87,16 @@ fn convert(
         {
             continue;
         }
+        // Archive search grants access to a work, never directly to a file.
+        // Resolve the exact transcript and check its rights when Read is pressed.
+        let readable = shelf == Shelf::Books
+            && item.has_children
+            && item.permitted_actions.iter().any(|a| a == "browse")
+            && matches!(
+                item.license.url.trim_end_matches('/'),
+                "https://creativecommons.org/publicdomain/zero/1.0"
+                    | "https://creativecommons.org/publicdomain/mark/1.0"
+            );
         let tile = Tile {
             preview: None,
             id: item.id,
@@ -104,9 +114,13 @@ fn convert(
             }
             .into(),
             parent: None,
-            action: Action::Open,
+            action: if readable { Action::Read } else { Action::Open },
             shelf,
-            plan: Value::Null,
+            plan: if readable {
+                json!({"license":item.license})
+            } else {
+                Value::Null
+            },
             countries: item.allowed_countries,
         };
         if p.permits(&tile) {
@@ -126,6 +140,52 @@ fn convert(
     };
     Ok((tiles, next))
 }
+/// Only a single public DjVu transcript of this exact work can be selected.
+/// A PDF, a private/removed file or a changed grant keeps the source fallback.
+pub(super) fn transcript(work: &Tile, response: &Value) -> Result<Tile, String> {
+    let unavailable =
+        "No complete plain-text edition is available. Open the publisher’s copy instead.";
+    if response["schema"] != 1
+        || response["sourceId"] != ARCHIVE
+        || !response["nextCursor"].is_null()
+    {
+        return Err(unavailable.into());
+    }
+    let rows = response["items"]
+        .as_array()
+        .filter(|rows| rows.len() <= free::CHAPTER_PAGE_SIZE)
+        .ok_or(unavailable)?;
+    let mut matches = rows.iter().filter(|item| {
+        item["title"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("_djvu.txt"))
+    });
+    let selected = matches.next().ok_or(unavailable)?;
+    let file: free::Item = serde_json::from_value(selected.clone()).map_err(|_| unavailable)?;
+    if matches.next().is_some()
+        || file.source_id != ARCHIVE
+        || file.kind != "book"
+        || file.has_children
+        || !file.permitted_actions.iter().any(|a| a == "read")
+        || !free::valid_item_id(ARCHIVE, &file.id)
+        || !file
+            .id
+            .split_once(':')
+            .is_some_and(|(parent, _)| parent == work.id)
+        || file.source_url != work.source_url
+        || file.allowed_countries != work.countries
+        || selected["license"] != work.plan["license"]
+    {
+        return Err(unavailable.into());
+    }
+    let mut tile = work.clone();
+    tile.parent = Some(work.id.clone());
+    tile.id = file.id;
+    tile.credit = format!("{}\n{}", file.attribution, file.license.url);
+    tile.plan = json!({"item":selected});
+    Ok(tile)
+}
+
 fn cover_request(id: &str) -> Value {
     json!({"operation":"freeLibraryCover","sourceId":ARCHIVE,"itemId":id,"enabled":true,"freeLibrariesEnabled":true})
 }
@@ -265,6 +325,59 @@ mod tests {
         p.enabled = false;
         assert!(request(&p, Shelf::Books, "", None).is_err());
     }
+    #[test]
+    fn a_transcript_requires_the_original_work_license_and_an_exact_public_file() {
+        let mut p = prefs();
+        let source = free::Request::parse(&request(&p, Shelf::Books, "", None).unwrap()).unwrap();
+        let row = json!({"identifier":"one","title":"Book","mediatype":"texts",
+            "creator":"Author","licenseurl":"https://creativecommons.org/publicdomain/zero/1.0/"});
+        let page = free::remote_response(&source, &json!({"response":{"docs":[row]}})).unwrap();
+        let work = convert(&p, Shelf::Books, None, &page)
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+        assert_eq!(work.action, Action::Read);
+        let input = p.book_request(&work).unwrap();
+        assert_eq!(input["parentItemId"], work.id);
+        let files = free::Request::parse(&input).unwrap();
+        let contents = |items| {
+            free::remote_response(
+                &files,
+                &json!({"metadata":row,
+            "server":"ia800001.us.archive.org","dir":"/1/items/one","files":items}),
+            )
+            .unwrap()
+        };
+        let page = contents(json!([{"name":"book.pdf"},{"name":"one_djvu.txt"}]));
+        let file = transcript(&work, &page).unwrap();
+        assert_eq!(file.parent.as_deref(), Some(work.id.as_str()));
+        let input = p.book_request(&file).unwrap();
+        assert_eq!(input["itemId"], file.id);
+        assert_eq!(input["operation"], "freeLibraryResource");
+        assert_eq!(input["action"], "read");
+        assert!(input.get("url").is_none());
+        for rows in [
+            json!([{"name":"book.pdf"}]),
+            json!([{"name":"book_djvu.txt","private":true}]),
+            json!([{"name":"1_djvu.txt"},{"name":"2_djvu.txt"}]),
+            json!([{"name":"book_files.txt"}]),
+        ] {
+            assert!(transcript(&work, &contents(rows)).is_err());
+        }
+        let mut altered = page.clone();
+        altered["items"][1]["license"]["url"] = json!("https://example.invalid");
+        assert!(transcript(&work, &altered).is_err());
+        let mut altered = page;
+        altered["items"][1]["id"] = json!(file.id.replace("archive-one:", "archive-other:"));
+        assert!(transcript(&work, &altered).is_err());
+        p.hidden.push(format!("internet-archive|{}", work.id));
+        assert!(p.book_request(&file).is_err());
+        p.hidden.clear();
+        p.hidden.push(file.id.clone());
+        assert!(p.book_request(&file).is_err());
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     #[ignore = "reads the public publisher catalog and covers"]

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Install a signed Bluefin build on a paired Apple device by CoreDevice UUID."""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import signal
+import subprocess
+import tempfile
+import time
+import uuid
+
+SERVICE = "com.apple.CoreDevice.remotepairingd"
+
+
+def find_device(devices, identifier):
+    # iPhones can have the same name and their Bonjour names change.
+    for device in devices:
+        if device["identifier"].lower() == str(identifier) and device["hardwareProperties"].get("reality") == "physical":
+            return device
+    raise SystemExit("The specified physical device is missing from Xcode.")
+
+
+def paired_device(tool, identifier):
+    with tempfile.TemporaryDirectory(prefix="bluefin-devices-") as tmp:
+        output = Path(tmp) / "devices.json"
+        subprocess.run([*tool, "list", "devices", "--timeout", "30", "--json-output", output],
+                       check=True, stdout=subprocess.DEVNULL, timeout=50)
+        device = find_device(json.loads(output.read_bytes())["result"]["devices"], identifier)
+    p = device["connectionProperties"]
+    if p.get("pairingState") != "paired":
+        raise SystemExit("Use Xcode to trust this device first.")
+    return device
+
+
+def stale(device):
+    p = device["connectionProperties"]
+    return (p.get("tunnelState") == "unavailable" and p.get("pairingState") == "paired"
+            and p.get("authenticationType") == "manualPairing"
+            and device["deviceProperties"].get("developerModeStatus") == "enabled"
+            and not p.get("transportType"))
+
+
+def refresh_discovery():
+    # Only the current login's launchd service. Never remove a trust record,
+    # change network settings, or terminate a system-wide daemon.
+    if os.geteuid() == 0:
+        raise SystemExit("Run from the Mac user's graphical login without sudo.")
+    jobs = subprocess.check_output(["/bin/launchctl", "list"], text=True)
+    for row in jobs.splitlines():
+        parts = row.split()
+        if len(parts) != 3 or parts[-1] != SERVICE or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        process = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "comm="], text=True)
+        if pid > 1 and Path(process.strip()).name == "remotepairingd":
+            os.kill(pid, signal.SIGTERM)
+            return
+    raise SystemExit("The user's pairing service could not be identified safely.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("device", type=uuid.UUID, help="CoreDevice identifier from devicectl list devices")
+    parser.add_argument("app", type=Path)
+    parser.add_argument("--recover-wireless", action="store_true",
+                        help="Allow one refresh of this login's Apple pairing service if discovery is stale")
+    args = parser.parse_args()
+    app = args.app.resolve(strict=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+    info = plistlib.loads((app / "Info.plist").read_bytes())
+    tool = subprocess.check_output(["/usr/bin/xcrun", "--find", "devicectl"], text=True).strip()
+    # Some Xcode releases install a zsh shim that can hang while loading the
+    # login's shell customizations, before devicectl's own timeout starts.
+    with open(tool, "rb") as stream:
+        wrapper = stream.readline(32).strip() == b"#!/bin/zsh"
+    tool = ["/bin/zsh", "-f", tool] if wrapper else [tool]
+    device = paired_device(tool, args.device)
+    platform = device["hardwareProperties"]["platform"]
+    if platform.lower() not in {"ios", "tvos"} or info.get("CFBundleSupportedPlatforms") != [
+        "iPhoneOS" if platform.lower() == "ios" else "AppleTVOS"
+    ]:
+        raise SystemExit("Build and device platforms do not match.")
+    if args.recover_wireless and stale(device):
+        print("Refreshing wireless discovery once. Existing pairings are preserved.", flush=True)
+        refresh_discovery()
+        for _ in range(6):
+            time.sleep(2)
+            device = paired_device(tool, args.device)
+            if device["connectionProperties"].get("tunnelState") in {"connected", "disconnected"}:
+                break
+    # Requiring a trusted service connection catches stale records before a
+    # package is transferred. A failed install is never replayed automatically.
+    subprocess.run([*tool, "device", "info", "lockState", "--device", str(args.device),
+                    "--timeout", "30"], check=True, stdout=subprocess.DEVNULL, timeout=50)
+    print(f"Installing {info['CFBundleIdentifier']} build {info['CFBundleVersion']} on {platform}", flush=True)
+    subprocess.run([*tool, "device", "install", "app", "--device", str(args.device),
+                    "--timeout", "210", app], check=True)
+
+
+if __name__ == "__main__":
+    main()

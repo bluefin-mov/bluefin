@@ -107,12 +107,111 @@ private struct GPUIKeyboard: View {
 @_silgen_name("bluefin_gpui_draw") private func drawFrame()
 @_silgen_name("bluefin_gpui_press") private func pressKey(_ key: Int32) -> Bool
 
+// Keep these values in sync with bluefin_gpui_press in television.rs.
+enum GPUIRemoteKey: Int32 {
+    case up = 0, down = 1, left = 2, right = 3, select = 4, menu = 5, playPause = 6, details = 7
+}
+
+struct GPUIRemotePan {
+    private var tracking = false
+
+    mutating func update(_ phase: UIGestureRecognizer.State, translation: CGPoint, velocity: CGPoint) -> GPUIRemoteKey? {
+        switch phase {
+        case .began: tracking = true
+        case .changed, .ended: break
+        default:
+            tracking = false
+            return nil
+        }
+        guard tracking else { return nil }
+        if phase == .ended { tracking = false }
+
+        // Wait for a clear axis. A quick flick can travel less than a slow drag.
+        let horizontal = abs(translation.x) > abs(translation.y)
+        let travel = horizontal ? translation.x : translation.y
+        let drift = horizontal ? translation.y : translation.x
+        let speed = horizontal ? velocity.x : velocity.y
+        guard abs(travel) >= 1.2 * abs(drift),
+              abs(travel) >= 36 || (abs(travel) >= 12 && abs(speed) >= 450 && speed.sign == travel.sign)
+        else { return nil }
+        tracking = false
+        if horizontal { return travel < 0 ? .left : .right }
+        return travel < 0 ? .up : .down
+    }
+}
+
+// GPUI draws its own focus ring. Give UIKit one actual focus target inside
+// the Metal view so the Siri Remote's indirect touches have a destination.
+@MainActor final class GPUIRemoteView: UIView {
+    override var canBecomeFocused: Bool { isUserInteractionEnabled }
+    var onKey: ((GPUIRemoteKey) -> Void)?
+    private var pan = GPUIRemotePan()
+    private var buttons: [UIGestureRecognizer: GPUIRemoteKey] = [:]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backgroundColor = .clear
+        let motion = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
+        motion.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
+        motion.allowedPressTypes = []
+        addGestureRecognizer(motion)
+
+        func bind(_ input: UIGestureRecognizer, _ button: UIPress.PressType, _ key: GPUIRemoteKey) {
+            input.allowedTouchTypes = []
+            input.allowedPressTypes = [NSNumber(value: button.rawValue)]
+            input.addTarget(self, action: #selector(pressed(_:)))
+            buttons[input] = key
+            addGestureRecognizer(input)
+        }
+        // A tap recognizer can time out on a deliberate directional press.
+        // Start on button-down, and never repeat on hold or release.
+        let arrows: [(UIPress.PressType, GPUIRemoteKey)] = [
+            (.upArrow, .up), (.downArrow, .down), (.leftArrow, .left), (.rightArrow, .right)
+        ]
+        for (button, key) in arrows {
+            let arrow = UILongPressGestureRecognizer()
+            arrow.minimumPressDuration = 0
+            bind(arrow, button, key)
+        }
+        let select = UITapGestureRecognizer()
+        let hold = UILongPressGestureRecognizer()
+        bind(select, .select, .select)
+        bind(hold, .select, .details)
+        select.require(toFail: hold)
+        bind(UITapGestureRecognizer(), .menu, .menu)
+        bind(UITapGestureRecognizer(), .playPause, .playPause)
+    }
+
+    required init?(coder: NSCoder) { fatalError("GPUIRemoteView is created in code") }
+
+    func setActive(_ active: Bool) {
+        pan = GPUIRemotePan()
+        isUserInteractionEnabled = active
+        for input in gestureRecognizers ?? [] { input.isEnabled = active }
+        if active { window?.rootViewController?.setNeedsFocusUpdate() }
+    }
+
+    @objc private func moved(_ motion: UIPanGestureRecognizer) {
+        if let key = pan.update(motion.state, translation: motion.translation(in: self),
+                                velocity: motion.velocity(in: self)) {
+            onKey?(key)
+        }
+    }
+
+    @objc private func pressed(_ input: UIGestureRecognizer) {
+        guard input.state == (input is UILongPressGestureRecognizer ? .began : .ended),
+              let key = buttons[input] else { return }
+        onKey?(key)
+    }
+}
+
 @MainActor final class GPUITelevision: NSObject {
     static let shared = GPUITelevision()
     private weak var previous: UIWindow?
     private weak var surface: UIWindow?
     private var clock: CADisplayLink?
-    private var inputs: [UIGestureRecognizer: Int32] = [:]
+    private let remote = GPUIRemoteView(frame: .zero)
     private var opening = false
 
     fileprivate var library: GPUILibrary?
@@ -127,7 +226,7 @@ private struct GPUIKeyboard: View {
         let controller = UIHostingController(rootView: content().environmentObject(store)
             .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent))
         sheet = controller
-        for gesture in inputs.keys { gesture.isEnabled = false }
+        remote.setActive(false)
         root.present(controller, animated:true)
         return true
     }
@@ -166,42 +265,42 @@ private struct GPUIKeyboard: View {
     private func attach(_ window: UIWindow) {
         surface = window
         window.accessibilityIdentifier = "bluefinGPUI"
+        let content = window.rootViewController?.view ?? window
+        remote.frame = content.bounds
+        remote.onKey = { [weak self] key in self?.receive(key) }
+        #if DEBUG
+        // UI tests can count actual dispatches even as artwork animates.
+        if ProcessInfo.processInfo.arguments.contains("--gpui-remote-test") {
+            remote.isAccessibilityElement = true
+            remote.accessibilityIdentifier = "bluefinGPUIRemote"
+            remote.accessibilityValue = ""
+        }
+        #endif
+        content.addSubview(remote)
         window.makeKeyAndVisible()
-        let presses: [UIPress.PressType] = [.upArrow, .downArrow, .leftArrow, .rightArrow, .select, .menu, .playPause]
-        for (key, press) in presses.enumerated() {
-            let tap = UITapGestureRecognizer(target: self, action: #selector(receive(_:)))
-            tap.allowedPressTypes = [NSNumber(value: press.rawValue)]
-            tap.allowedTouchTypes = []
-            window.addGestureRecognizer(tap)
-            inputs[tap] = Int32(key)
-            if press == .select {
-                let hold = UILongPressGestureRecognizer(target: self, action: #selector(receive(_:)))
-                hold.allowedPressTypes = tap.allowedPressTypes
-                hold.allowedTouchTypes = []
-                window.addGestureRecognizer(hold)
-                tap.require(toFail: hold)
-                inputs[hold] = 7
-            }
-        }
-        let directions: [UISwipeGestureRecognizer.Direction] = [.up, .down, .left, .right]
-        for (key, direction) in directions.enumerated() {
-            let swipe = UISwipeGestureRecognizer(target: self, action: #selector(receive(_:)))
-            swipe.direction = direction
-            window.addGestureRecognizer(swipe)
-            inputs[swipe] = Int32(key)
-        }
+        remote.setActive(true)
         let link = CADisplayLink(target: self, selector: #selector(frame))
         link.add(to: .main, forMode: .common)
         clock = link
         #if DEBUG
         // A developer can exercise the same key dispatcher on a personal
         // device without installing a separately signed XCTest runner.
-        if ProcessInfo.processInfo.arguments.contains("--gpui-navigation-check") {
+        if ProcessInfo.processInfo.arguments.contains("--gpui-poster-check") {
             Task { @MainActor in
-                for key: Int32 in [3, 4, 1, 3, 1, 0, 0, 1, 1, 3, 7] {
+                let keys: [GPUIRemoteKey] = ProcessInfo.processInfo.arguments.contains("--gpui-feature-check")
+                    ? [.right, .select, .down, .details] : [.right, .select, .down, .right, .details]
+                for key in keys {
+                    try? await Task.sleep(nanoseconds: key == .down ? 4_000_000_000 : 650_000_000)
+                    guard self.clock === link, self.remote.isUserInteractionEnabled else { return }
+                    self.receive(key)
+                }
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("--gpui-navigation-check") {
+            Task { @MainActor in
+                for key: GPUIRemoteKey in [.right, .select, .down, .right, .down, .up, .up, .down, .down, .right, .details] {
                     try? await Task.sleep(nanoseconds: 400_000_000)
-                    guard self.clock === link, self.playback == nil else { return }
-                    _ = pressKey(key)
+                    guard self.clock === link, self.remote.isUserInteractionEnabled else { return }
+                    self.receive(key)
                 }
             }
         }
@@ -220,7 +319,7 @@ private struct GPUIKeyboard: View {
         controller.player = AVPlayer(playerItem: item)
         controller.modalPresentationStyle = .fullScreen
         playback = controller
-        for gesture in inputs.keys { gesture.isEnabled = false }
+        remote.setActive(false)
         completion = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                              object: item, queue: .main) { [weak controller] _ in
             Task { @MainActor in controller?.dismiss(animated: true) }
@@ -251,13 +350,14 @@ private struct GPUIKeyboard: View {
         if let sheet {
             guard sheet.presentingViewController == nil else { return }
             self.sheet = nil
-            for gesture in inputs.keys { gesture.isEnabled = true }
+            remote.setActive(true)
         }
         // The account's existing player owns progress, subtitles, resume,
         // network cleanup and Sing. Restore the same GPUI focus on exit.
         let showingMedia = store?.playback.map { $0.item.Type != "Audio" || store?.musicExpanded == true } ?? false
         if showingMedia, !showingLibraryPlayer, playback == nil {
             showingLibraryPlayer = true
+            remote.setActive(false)
             surface?.isHidden = true
             previous?.makeKeyAndVisible()
         }
@@ -265,6 +365,7 @@ private struct GPUIKeyboard: View {
             guard !showingMedia else { return }
             showingLibraryPlayer = false
             surface?.makeKeyAndVisible()
+            remote.setActive(true)
             refreshWindow(false)
         }
         if let controller = playback {
@@ -274,25 +375,31 @@ private struct GPUIKeyboard: View {
             completion = nil
             status = nil
             playback = nil
-            for gesture in inputs.keys { gesture.isEnabled = true }
-            _ = pressKey(5)
+            remote.setActive(true)
+            _ = pressKey(GPUIRemoteKey.menu.rawValue)
         }
         if surface?.isKeyWindow == true && UIApplication.shared.applicationState == .active {
             drawFrame()
         }
     }
 
-    @objc private func receive(_ input: UIGestureRecognizer) {
-        guard input.state == (input is UILongPressGestureRecognizer ? .began : .ended),
-              let key = inputs[input] else { return }
-        if !pressKey(key), key == 5 {
+    private func receive(_ key: GPUIRemoteKey) {
+        guard remote.isUserInteractionEnabled, surface?.isKeyWindow == true,
+              surface?.rootViewController?.presentedViewController == nil,
+              UIApplication.shared.applicationState == .active else { return }
+        #if DEBUG
+        if let history = remote.accessibilityValue {
+            remote.accessibilityValue = String((history + String(key.rawValue)).suffix(32))
+        }
+        #endif
+        if !pressKey(key.rawValue), key == .menu {
             library?.close()
             library = nil
             store = nil
             clock?.invalidate()
             clock = nil
-            for gesture in inputs.keys { surface?.removeGestureRecognizer(gesture) }
-            inputs.removeAll()
+            remote.setActive(false)
+            remote.removeFromSuperview()
             surface?.isHidden = true
             previous?.makeKeyAndVisible()
             previous = nil

@@ -118,6 +118,7 @@ pub struct Cache {
     // One entry per approved, bundled public title. Missing artwork is
     // remembered for this browse session to avoid loops on unavailable hosts.
     recency: VecDeque<String>,
+    backdrops: VecDeque<String>,
     images: HashMap<String, Option<Arc<RenderImage>>>,
     pending: Vec<(String, Job<image::RgbaImage>)>,
     queue: VecDeque<String>,
@@ -129,6 +130,9 @@ impl Cache {
     }
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
         self.image_url(tile.preview.as_deref()?)
+    }
+    pub fn failed(&self, key: &str) -> bool {
+        matches!(self.images.get(key), Some(None))
     }
     pub fn image_url(&self, url: &str) -> Option<Arc<RenderImage>> {
         self.images.get(url)?.clone()
@@ -144,11 +148,23 @@ impl Cache {
             };
             let key = url.clone();
             let mut job = instance::run(async move {
+                let backdrop = super::attached::large_art(&url);
+
+                let logo = url.starts_with(super::attached::LOGO);
+                let library_thumbnail = url.starts_with(super::attached::ART);
                 let bytes = match super::attached::image(&url).await {
                     Some(result) => result?,
                     None => read(url).await?,
                 };
-                instance::thumbnail(bytes)
+                if logo {
+                    super::cinema::decode_logo(bytes)
+                } else if backdrop {
+                    instance::decode_artwork(bytes, (1920, 1080))
+                } else if library_thumbnail {
+                    instance::decode_artwork(bytes, (480, 520))
+                } else {
+                    instance::thumbnail(bytes)
+                }
             });
             job.notify_on_completion(cx);
             self.pending.push((key, job));
@@ -159,12 +175,19 @@ impl Cache {
             let Some(result) = job.poll() else {
                 return true;
             };
-            if self.recency.len() >= 96
-                && let Some(old) = self.recency.pop_front()
+            // Keep large art out of the thumbnail budget. Only the current
+            // and previous detail/feature image need to survive navigation.
+            let (recent, limit) = if super::attached::large_art(key) {
+                (&mut self.backdrops, 2)
+            } else {
+                (&mut self.recency, 96)
+            };
+            if recent.len() >= limit
+                && let Some(old) = recent.pop_front()
             {
                 self.images.remove(&old);
             }
-            self.recency.push_back(key.clone());
+            recent.push_back(key.clone());
             self.images.insert(key.clone(), result.ok().map(image_for));
             false
         });
@@ -215,7 +238,14 @@ impl Cache {
                             {
                                 return;
                             }
-                            view.previews.queue.push_back(url);
+                            if super::attached::large_art(&url) {
+                                view.previews
+                                    .queue
+                                    .retain(|entry| !super::attached::large_art(entry));
+                                view.previews.queue.push_front(url);
+                            } else {
+                                view.previews.queue.push_back(url);
+                            }
                             view.previews.pump(cx);
                         });
                     });
