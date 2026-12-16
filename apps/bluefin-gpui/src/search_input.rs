@@ -29,7 +29,11 @@ impl EntityInputHandler for Bluefin {
             self.query[..r.start].encode_utf16().count()
                 ..self.query[..r.end].encode_utf16().count(),
         );
-        Some(self.query[r].into())
+        if self.shelf == super::Shelf::Settings && self.settings.secret() {
+            Some("•".repeat(self.query[r].encode_utf16().count()))
+        } else {
+            Some(self.query[r].into())
+        }
     }
     fn selected_text_range(
         &mut self,
@@ -62,15 +66,26 @@ impl EntityInputHandler for Bluefin {
             .or(self.marked.take())
             .unwrap_or_else(|| self.text_selection.clone());
         let r = bytes(&self.query, range.clone());
-        let text: String = text.chars().filter(|c| !c.is_control()).take(256).collect();
-        if self.query.len() - r.len() + text.len() > 1024 {
+        let limit = if self.shelf == super::Shelf::Settings && self.settings.entering_code() {
+            3072
+        } else {
+            1024
+        };
+        let text: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(limit + 1)
+            .collect();
+        if self.query.len() - r.len() + text.len() > limit {
             return;
         }
         self.query.replace_range(r, &text);
         let cursor = range.start + text.encode_utf16().count();
         self.text_selection = cursor..cursor;
-        self.selected = 0;
-        self.reset_scroll();
+        if self.shelf != super::Shelf::Settings {
+            self.selected = 0;
+            self.reset_scroll();
+        }
         cx.notify();
     }
     fn replace_and_mark_text_in_range(

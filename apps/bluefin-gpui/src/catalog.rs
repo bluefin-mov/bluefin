@@ -17,6 +17,10 @@ pub enum Shelf {
     Guide,
     Search,
     Sources,
+    Series,
+    Collections,
+    Sports,
+    Settings,
     More,
 }
 impl Shelf {
@@ -31,11 +35,15 @@ impl Shelf {
             Self::Guide => "Live TV",
             Self::Search => "Search",
             Self::Sources => "Sources",
+            Self::Series => "TV Shows",
+            Self::Collections => "Collections",
+            Self::Settings => "Settings",
+            Self::Sports => "Sports",
             Self::More => "More…",
         }
     }
 }
-pub const TABS: [Shelf; 8] = [
+pub const TABS: [Shelf; 12] = [
     Shelf::Home,
     Shelf::Movies,
     Shelf::Music,
@@ -44,6 +52,10 @@ pub const TABS: [Shelf; 8] = [
     Shelf::Audiobooks,
     Shelf::Search,
     Shelf::Sources,
+    Shelf::Series,
+    Shelf::Collections,
+    Shelf::Sports,
+    Shelf::Settings,
 ];
 pub fn ordered(saved: &[String]) -> Vec<Shelf> {
     let mut order = Vec::new();
@@ -66,6 +78,7 @@ pub fn ordered(saved: &[String]) -> Vec<Shelf> {
 pub enum Action {
     Play,
     Read,
+    Browse,
     Chapters,
     Open,
 }
@@ -74,6 +87,7 @@ impl Action {
         match self {
             Self::Play => "Play",
             Self::Read => "Read",
+            Self::Browse => "Browse",
             Self::Chapters => "Chapters",
             Self::Open => "Open source",
         }
@@ -637,6 +651,14 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
     let mut groups: Vec<(String, Vec<&Tile>)> = Vec::new();
     for tile in tiles.iter().filter(|t| t.parent.is_none()) {
         let label = match shelf {
+            Shelf::Home
+                if matches!(
+                    tile.source.as_str(),
+                    super::instance::LIBRARY | super::instance::DEVICE | super::plex_source::SOURCE
+                ) =>
+            {
+                tile.source_title.clone()
+            }
             Shelf::Home if tile.shelf == Shelf::Live => "Live TV & radio".into(),
             Shelf::Home => tile.shelf.title().to_owned(),
             Shelf::Books => "Browse books".into(),

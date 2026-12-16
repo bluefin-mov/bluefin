@@ -119,9 +119,16 @@ struct PublicPlaybackProgress {
         },
         stateChanged: { [weak self] state in self?.meshConnectionState = state }
     ))
-    init(loadSession: () throws -> AccountSession? = SessionVault.loadChecked,
+    // Recheck the same protected store after suspension. A launch-time snapshot
+    // cannot tell us whether another window has since saved an account.
+    private let loadSession: () throws -> AccountSession?
+    private let clearSession: () throws -> Void
+
+    init(loadSession: @escaping () throws -> AccountSession? = SessionVault.loadChecked,
          loadConnection: (String) throws -> MeshSavedSession = { try MeshSessionVault.load(reference: $0) },
-         clearSession: () throws -> Void = SessionVault.clear) {
+         clearSession: @escaping () throws -> Void = SessionVault.clear) {
+        self.loadSession = loadSession
+        self.clearSession = clearSession
         func clearAcknowledgedCompletion(_ reference: String) throws {
             guard let completion = try MeshPendingVault.load()?.completion,
                   completion.kind == "session", completion.id == reference else { return }
@@ -222,7 +229,7 @@ struct PublicPlaybackProgress {
         guard session == nil, !preview else {
             throw BluefinError.message("Sign out before connecting another library.")
         }
-        guard try SessionVault.loadChecked() == nil else {
+        guard try loadSession() == nil else {
             throw BluefinError.message("The saved account changed. Reopen Bluefin before connecting.")
         }
     }
@@ -1492,7 +1499,7 @@ struct PublicPlaybackProgress {
             guard accountGeneration == generation else { return }
             if let previousSession { try await MeshRevocationQueue.shared.prepare(previousSession) }
             guard accountGeneration == generation else { return }
-            try SessionVault.clear()
+            try clearSession()
             if let reference = previousSession?.meshSessionId { try BluefinSavedLibraries.shared.remove(reference) }
         } catch {
             guard accountGeneration == generation else { return }

@@ -2,6 +2,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 pub mod catalog;
+pub mod connect;
 pub mod relationships;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_account_vault;
@@ -48,6 +49,7 @@ pub mod peer_audio;
 pub mod playback;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player;
+pub mod plex;
 pub mod protocol;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ui"))]
 pub mod public_audio;

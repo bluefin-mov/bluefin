@@ -1,4 +1,6 @@
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 plugins {
     id("com.android.application")
@@ -28,6 +30,10 @@ if (passkeyRelyingPartyId.isNotEmpty()) {
 }
 val connectDirectory = providers.gradleProperty("bluefinConnectDirectoryJSON").getOrElse("")
 check(connectDirectory.toByteArray().size <= 8192) { "The Connect directory configuration is too large." }
+val gpuiWebDir = providers.gradleProperty("bluefinGpuiWebDir").orNull?.let {
+    require(it.isNotBlank()) { "Pass the directory containing the built Bluefin GPUI web app." }
+    file(it)
+}
 android {
     namespace = "org.bluefin.android"
     compileSdk = 36
@@ -38,6 +44,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resValue("string", "bluefin_public_catalog_origin", publicCatalogOrigin)
         resValue("string", "bluefin_passkey_relying_party_id", passkeyRelyingPartyId)
+        resValue("bool", "bluefin_gpui_bundled", (gpuiWebDir != null).toString())
         resValue("string", "bluefin_connect_directory_json", connectDirectory.replace("\\", "\\\\").replace("\"", "\\\""))
         versionCode = 1
         versionName = "0.1.0-prealpha"
@@ -47,7 +54,66 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     packaging { jniLibs.useLegacyPackaging = false }
+    androidResources { noCompress += "wasm" }
     sourceSets["main"].jniLibs.srcDir(providers.gradleProperty("bluefinJniDir").getOrElse("src/main/jniLibs"))
+}
+
+// Only stage the reviewed entry points and notices. Never expose a whole build
+// directory (which may contain source maps, private configuration or symlinks).
+if (gpuiWebDir != null) {
+    val root = gpuiWebDir
+    val bundle = mutableMapOf(
+        "index.html" to 64 * 1024,
+        "bluefin_gpui.js" to 4 * 1024 * 1024,
+        "bluefin_gpui_bg.wasm" to 128 * 1024 * 1024,
+        "font-notices.txt" to 1024 * 1024,
+    )
+    val module = root.resolve("bluefin_gpui.js")
+    check(Files.isRegularFile(module.toPath(), LinkOption.NOFOLLOW_LINKS) && module.length() in 1..4_194_304L) {
+        "Missing or invalid Bluefin GPUI web module"
+    }
+    // wasm-bindgen imports its generated snippets relative to the main module.
+    // Keep their directory names and copy only files the module actually imports.
+    val imports = Regex("""(?m)^import [^\r\n]*? from ['"]\./(snippets/[^'"]+)['"]""")
+    val snippets = imports.findAll(module.readText()).map { it.groupValues[1] }.toSet()
+    check(snippets.size <= 64) { "Too many Bluefin GPUI snippet imports" }
+    for (path in snippets) {
+        check(path.matches(Regex("""snippets/[A-Za-z0-9_-]{1,80}-[0-9a-f]{16}/[A-Za-z0-9_-]{1,96}\.js"""))) {
+            "Unexpected Bluefin GPUI snippet path"
+        }
+        bundle[path] = 512 * 1024
+    }
+    if (snippets.isNotEmpty() || root.resolve("media-worker.js").exists()) {
+        bundle["media-worker.js"] = 512 * 1024
+    }
+    val gpuiAssets = layout.buildDirectory.dir("generated/gpuiAssets")
+    val verifyBluefinGpui by tasks.registering {
+        inputs.files(bundle.keys.map(root::resolve))
+        doLast {
+            bundle.forEach { (name, limit) ->
+                val asset = root.resolve(name)
+                check(Files.isRegularFile(asset.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    asset.canonicalFile == root.canonicalFile.resolve(name) && asset.length() in 1..limit.toLong()) {
+                    "Missing or invalid Bluefin GPUI asset: $name"
+                }
+            }
+            check("bluefin_gpui.js" in root.resolve("index.html").readText() &&
+                "bluefin_gpui_bg.wasm" in root.resolve("bluefin_gpui.js").readText()) {
+                "Supply the matching Bluefin GPUI index and wasm-bindgen web module."
+            }
+            val header = root.resolve("bluefin_gpui_bg.wasm").inputStream().use { it.readNBytes(8) }
+            check(header.contentEquals(byteArrayOf(0, 97, 115, 109, 1, 0, 0, 0))) { "Invalid Bluefin GPUI WebAssembly header" }
+        }
+    }
+    val syncBluefinGpui by tasks.registering(Sync::class) {
+        dependsOn(verifyBluefinGpui)
+        bundle.keys.forEach { path ->
+            from(root.resolve(path)) { into("gpui/" + path.substringBeforeLast('/', "")) }
+        }
+        into(gpuiAssets)
+    }
+    android.sourceSets["main"].assets.srcDir(gpuiAssets)
+    tasks.named("preBuild") { dependsOn(syncBluefinGpui) }
 }
 // Cargo pins the matching JVM component of the Android certificate verifier.
 val verifierVersion = providers.fileContents(rootProject.layout.projectDirectory.file("rust/Cargo.lock")).asText.map { lock ->

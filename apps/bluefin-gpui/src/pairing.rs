@@ -1,0 +1,137 @@
+//! Connect is a device operation. Only a separately approved library can
+//! become a media session. Never infer library permissions from a peer link.
+use super::image_for;
+#[cfg(target_family = "wasm")]
+use super::instance;
+use bluefin_universal::connect::{self, Action, View};
+use gpui::{Context, RenderImage};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+pub struct Pairing {
+    #[cfg(not(target_family = "wasm"))]
+    owner: connect::Devices,
+    #[cfg(target_family = "wasm")]
+    job: Option<instance::Job<View>>,
+    pub view: View,
+    pub code: Zeroizing<String>,
+    pub error: String,
+    pub qr: Option<Arc<RenderImage>>,
+    rendered: Option<([u8; 32], bool)>,
+    refresh_scheduled: bool,
+    refresh: bool,
+}
+
+pub fn native_handoff() -> bool {
+    #[cfg(target_family = "wasm")]
+    if let Some(window) = web_sys::window() {
+        return window.location().protocol().as_deref() == Ok("bluefin-gpui:")
+            || window
+                .document()
+                .and_then(|doc| doc.document_element())
+                .and_then(|e| e.get_attribute("data-bluefin-android"))
+                .as_deref()
+                == Some("true");
+    }
+    false
+}
+
+pub fn handoff() -> bool {
+    #[cfg(target_family = "wasm")]
+    if native_handoff() {
+        if let Some(window) = web_sys::window()
+            && let Ok(event) = web_sys::Event::new("bluefin-connect")
+        {
+            let _ = window.dispatch_event(&event);
+        }
+        return true;
+    }
+    false
+}
+
+impl Pairing {
+    pub fn action(&mut self, action: Action) {
+        self.error.clear();
+        #[cfg(not(target_family = "wasm"))]
+        match self.owner.update(action) {
+            Ok(view) => self.view = view,
+            Err(err) => self.error = err,
+        }
+        #[cfg(target_family = "wasm")]
+        if self.job.is_none() {
+            self.job = Some(instance::run(connect::Devices::update(action)));
+        } else if !matches!(action, Action::Status) {
+            self.error = "Please wait for the connection check to finish.".into();
+        }
+    }
+    pub fn close(&mut self) {
+        self.qr = None;
+        self.rendered = None;
+        self.view = View::default();
+        self.error.clear();
+        self.code = Zeroizing::default();
+    }
+    pub fn tick(&mut self, dark: bool, cx: &mut Context<super::Bluefin>) {
+        #[cfg(target_family = "wasm")]
+        if let Some(result) = self.job.as_ref().and_then(instance::Job::poll) {
+            self.job = None;
+            match result {
+                Ok(view) => self.view = view,
+                Err(err) => self.error = err,
+            }
+        }
+        if std::mem::take(&mut self.refresh) && self.error.is_empty() {
+            self.action(Action::Status);
+        }
+        let key = self
+            .view
+            .invitation
+            .as_ref()
+            .map(|invite| (invite.invitation_id, dark));
+        if key != self.rendered {
+            self.rendered = key;
+            self.qr = self
+                .view
+                .invitation
+                .as_ref()
+                .and_then(|invite| connect::image(invite, dark).ok())
+                .and_then(|png| image::load_from_memory(&png).ok())
+                .map(|img| image_for(img.to_rgba8()));
+            if key.is_some() && self.qr.is_none() {
+                self.error = "This QR code could not be drawn. Use the short code.".into();
+            }
+        }
+        if !self.refresh_scheduled && self.error.is_empty() {
+            self.refresh_scheduled = true;
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(1150));
+            cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.settings.pairing.refresh_scheduled = false;
+                    this.settings.pairing.refresh = true;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(target_family = "wasm")]
+        if let Some(job) = &mut self.job {
+            job.notify_on_completion(cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_code_or_complete_invitation_only() {
+        assert_eq!(connect::device_code("abCd-ef01").unwrap(), "ABCDEF01");
+        assert!(connect::device_code("ABCD").is_err());
+        assert!(connect::device_code("https://example.org/login").is_err());
+        assert!(connect::device_code(&"A".repeat(4096)).is_err());
+    }
+}

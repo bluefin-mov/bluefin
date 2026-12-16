@@ -153,6 +153,15 @@ pub struct Page {
     pub error: String,
 }
 impl Page {
+    pub fn notify_on_completion(&mut self, cx: &mut gpui::Context<super::Bluefin>) {
+        for job in self
+            .pending
+            .iter_mut()
+            .chain(self.covers.iter_mut().map(|(_, job)| job))
+        {
+            job.notify_on_completion(cx);
+        }
+    }
     pub fn loading(&self) -> bool {
         self.pending.is_some()
     }

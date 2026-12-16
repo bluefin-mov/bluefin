@@ -38,6 +38,7 @@ targets:
         outputFileLists:
           - "$(BLUEFIN_LEGAL_FILELIST_DIR)/$(PLATFORM_NAME).outputs.xcfilelist"
     dependencies:
+      - sdk: WebKit.framework
       - target: BluefinWatch
         embed: true
       - target: BluefinWidgets
@@ -49,6 +50,9 @@ targets:
       - path: Watch/WatchAPI.swift
       - path: Sources
         excludes: ["Integrations/Templates/**"]
+      - path: GPUIWeb
+        type: folder
+        buildPhase: resources
       - path: Resources
         excludes: ["Preview/README.md"]
         buildPhase: resources
@@ -222,6 +226,8 @@ targets:
           NSExtensionPointIdentifier: com.apple.tv-top-shelf
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ContentProvider"
   BluefinMac:
+    dependencies:
+      - sdk: WebKit.framework
     preBuildScripts:
       - name: Stage local license resources
         script: |
@@ -244,6 +250,9 @@ targets:
       - path: Mac
         excludes: ["Info.plist", "Resources/**", "*.entitlements"]
       - path: Mac/Resources
+        buildPhase: resources
+      - path: GPUIWeb
+        type: folder
         buildPhase: resources
       - path: Resources
         excludes: ["Preview/README.md"]

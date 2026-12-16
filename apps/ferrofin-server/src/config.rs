@@ -396,10 +396,14 @@ pub struct Config {
     /// `EnableIPv4`/`EnableIPv6`) decide, as Jellyfin's `GetAllBindInterfaces`.
     pub bind_addr_explicit: bool,
 
-    /// Internal discovery transport seam: production uses UDP 7359; test fixtures
-    /// disable it or select an isolated loopback endpoint. Not a file/env setting.
+    /// Production uses UDP 7359. The desktop runtime disables discovery and
+    /// test fixtures may select an isolated loopback endpoint.
     #[doc(hidden)]
     pub discovery_bind_addr: Option<std::net::SocketAddr>,
+
+    /// An embedding desktop app's private listener and lifecycle. This is
+    /// supplied in process only, never through flags, environment or disk.
+    pub local_host: Option<std::sync::Arc<crate::local::LocalHost>>,
 
     /// Internal provider transport seam: production calls each built-in
     /// remote provider's public API; the end-to-end scan test points them at
@@ -1293,6 +1297,7 @@ impl Config {
             bind_addr,
             bind_addr_explicit,
             discovery_bind_addr: Some(std::net::SocketAddr::from(([0, 0, 0, 0], 7359))),
+            local_host: None,
             provider_endpoints: ProviderEndpoints::default(),
             port,
             port_from_flag_or_env,
@@ -1736,7 +1741,7 @@ impl Config {
     /// the scan-duration histogram buckets (the metrics pipeline installs them
     /// once; kept even before metrics were first enabled, so the setting
     /// always applies on a process restart). The test seams that are no
-    /// setting (`discovery_bind_addr`, `provider_endpoints`) carry over
+    /// setting (`local_host`, `discovery_bind_addr`, `provider_endpoints`) carry over
     /// without a mention. `web_dir` is served anew each lifetime, so it
     /// follows the reload, even when it derives from a `data_dir` kept here.
     #[must_use]
@@ -1770,6 +1775,7 @@ impl Config {
             kept.push("metrics_scan_duration_buckets");
         }
         next.discovery_bind_addr = self.discovery_bind_addr;
+        next.local_host.clone_from(&self.local_host);
         next.provider_endpoints.clone_from(&self.provider_endpoints);
         (next, kept)
     }
@@ -1815,6 +1821,7 @@ impl Config {
             bind_addr: "127.0.0.1".parse().expect("literal IP parses"),
             bind_addr_explicit: true,
             discovery_bind_addr: None,
+            local_host: None,
             provider_endpoints: ProviderEndpoints::offline(),
             port: 0,
             port_from_flag_or_env: false,

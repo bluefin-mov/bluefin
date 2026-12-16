@@ -1,5 +1,6 @@
 package org.bluefin.android
 
+import android.app.Activity
 import android.content.Intent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
@@ -65,6 +66,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keep deep links, restored sessions and an existing audio queue with their native owner.
+        val openGpui = resources.getBoolean(R.bool.bluefin_gpui_bundled) && savedInstanceState == null &&
+            intent.action == Intent.ACTION_MAIN && intent.data == null && MusicService.current() == null
         meshInbox = ViewModelProvider(this)[MeshIntentInbox::class.java]
         receiveMeshIntent(intent)
         interfaceMode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
@@ -74,7 +78,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = bluefinColorScheme()) {
                 Surface(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), color = MaterialTheme.colorScheme.background) {
                     BoxWithConstraints(Modifier.fillMaxSize().bluefinCanvas()) {
-                        Bluefin(bluefinUsesTelevisionLayout(maxWidth.value, maxHeight.value))
+                        Bluefin(bluefinUsesTelevisionLayout(maxWidth.value, maxHeight.value), startInGpui = openGpui)
                     }
                 }
             }
@@ -131,7 +135,7 @@ class MainActivity : ComponentActivity() {
         .onFocusChanged { focused = it.isFocused }
         .border(if (focused) 3.dp else 0.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(24.dp))) { Text(label) }
 }
-@Composable fun Bluefin(television: Boolean, model: LibraryModel = viewModel()) {
+@Composable fun Bluefin(television: Boolean, model: LibraryModel = viewModel(), startInGpui: Boolean = false) {
     ObserveMeshConnection(model.core)
     ObserveDeviceMeshProtocols(model.core)
     val connectProgress by model.core.libraryLinks.progress.collectAsState()
@@ -152,6 +156,26 @@ class MainActivity : ComponentActivity() {
     var pickedMedia by remember { mutableStateOf<PickedDeviceMedia?>(null) }
     val fileContext = LocalContext.current
     val fileScope = rememberCoroutineScope()
+    var returnToGpui by rememberSaveable { mutableStateOf(false) }
+    val openConnection = { returnToGpui = false; deviceLinkIssueRequest = 0; deviceLinkScreen = true; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false }
+    // The private GPUI activity can only request the same screen as the native
+    // Connect button. Back, renderer failure and ordinary cancellation do nothing.
+    val gpui = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data == null) {
+            openConnection()
+            returnToGpui = true
+        }
+    }
+    val launchGpui = { gpui.launch(Intent(fileContext, GpuiActivity::class.java)) }
+    val closeConnection: () -> Unit = {
+        deviceLinkScreen = false
+        val resume = returnToGpui && model.core.account == null
+        returnToGpui = false
+        if (resume) launchGpui()
+    }
+    if (startInGpui) LaunchedEffect(Unit) {
+        if (model.core.account == null) launchGpui()
+    }
     val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) fileScope.launch {
             try { pickedMedia = withContext(Dispatchers.IO) { PickedDeviceMedia.read(fileContext, uri) } }
@@ -174,6 +198,7 @@ class MainActivity : ComponentActivity() {
             librariesScreen = false
             queueIndex = null
             accountScreen = meshInbox.first?.kind == MeshLinkKind.CALLBACK
+            returnToGpui = false
             deviceLinkScreen = !accountScreen
             downloadsScreen = false
             queueScreen = false
@@ -221,7 +246,7 @@ class MainActivity : ComponentActivity() {
     }
     BackHandler(enabled = deviceLinkScreen || librariesScreen || accountScreen || downloadsScreen || queueScreen || model.canGoBack) {
         when {
-            deviceLinkScreen -> deviceLinkScreen = false
+            deviceLinkScreen -> closeConnection()
             librariesScreen -> librariesScreen = false
             accountScreen -> accountScreen = false
             downloadsScreen -> downloadsScreen = false
@@ -231,7 +256,6 @@ class MainActivity : ComponentActivity() {
     }
     val disconnected = model.core.account == null && !model.demo
     val publicBrowse = disconnected || model.homeLibraryUnavailable
-    val openConnection = { deviceLinkIssueRequest = 0; deviceLinkScreen = true; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false }
     val openAccount = { accountScreen = true; deviceLinkScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false }
     val showDeviceCode = { openConnection(); deviceLinkIssueSerial++; deviceLinkIssueRequest = deviceLinkIssueSerial }
     val openLibraries = { mediaSection = null; librariesScreen = true; deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false }
@@ -258,6 +282,7 @@ class MainActivity : ComponentActivity() {
         onUtility = { name ->
             deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false
             when (name) {
+                "Bluefin GPUI" -> launchGpui()
                 "Libraries & sources" -> openLibraries()
                 "Search" -> model.openSection("Search")
                 "Collections" -> model.openSection("Library")
@@ -276,7 +301,7 @@ class MainActivity : ComponentActivity() {
             if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             when {
                 deviceLinkScreen -> DeviceLinksScreen(model.core, television, deviceLinkIssueRequest, meshInbox,
-                    issueHandled = { request -> if (deviceLinkIssueRequest == request) deviceLinkIssueRequest = 0 }, account = openAccount) { deviceLinkScreen = false }
+                    issueHandled = { request -> if (deviceLinkIssueRequest == request) deviceLinkIssueRequest = 0 }, account = openAccount) { closeConnection() }
                 librariesScreen && mediaSection == "YouTube" -> YouTubeBrowser { librariesScreen = false }
                 librariesScreen -> key(mediaSection) {
                     FreeLibraryManager(model.core, television, openConnection, openDeviceMedia, playFree, mediaSection) { librariesScreen = false }

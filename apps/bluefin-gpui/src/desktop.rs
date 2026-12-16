@@ -33,43 +33,15 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
     p.tab_order = order.to_vec();
     p.save()
 }
-pub struct Pending(
-    std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
-    Option<tokio::task::AbortHandle>,
-);
-impl Drop for Pending {
-    fn drop(&mut self) {
-        if let Some(job) = self.1.take() {
-            job.abort()
-        }
-    }
-}
-impl Pending {
-    pub fn poll(&self) -> Option<Result<serde_json::Value, String>> {
-        match self.0.try_recv() {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(_) => Some(Err(
-                "The source request ended before a response arrived.".into()
-            )),
-        }
-    }
-}
+pub type Pending = super::instance::Job<serde_json::Value>;
 pub fn read_book(item: &Tile) -> Result<Pending, String> {
     let input = preferences()?.book_request(item)?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())
-            .and_then(|rt| {
-                rt.block_on(bluefin_catalog::free_books_http::FreeBookClient::new().read(&input))
-                    .map_err(str::to_owned)
-            });
-        let _ = tx.send(result);
-    });
-    Ok(Pending(rx, None))
+    Ok(super::instance::run(async move {
+        bluefin_catalog::free_books_http::FreeBookClient::new()
+            .read(&input)
+            .await
+            .map_err(str::to_owned)
+    }))
 }
 
 pub struct Player(Service);
@@ -105,47 +77,22 @@ pub fn guide() -> Result<Pending, String> {
     if !preferences()?.live {
         return Err("Enable free live TV & radio in Sources to load schedules.".into());
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    Ok(super::instance::run(async move {
         let input = serde_json::json!({"operation":"publicLiveGuide","channelIds":["public-live-ebs","public-live-ebsplus"]});
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())
-            .and_then(|rt| {
-                rt.block_on(bluefin_catalog::public_live_guide_http::dispatch(&input))
-                    .map_err(str::to_owned)
-            });
-        let _ = tx.send(result);
-    });
-    Ok(Pending(rx, None))
+        bluefin_catalog::public_live_guide_http::dispatch(&input)
+            .await
+            .map_err(str::to_owned)
+    }))
 }
 
 pub fn edition(input: serde_json::Value) -> Result<Pending, String> {
     use bluefin_catalog::{archive_cover, free_libraries_http::FreeLibraryClient};
-    use tokio::runtime::{Builder, Runtime};
-    static RUNTIME: std::sync::OnceLock<Result<Runtime, String>> = std::sync::OnceLock::new();
-    let rt = RUNTIME
-        .get_or_init(|| {
-            Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let job = rt.spawn(async move {
-        let result = if input["operation"] == "freeLibraryCover" {
+    Ok(super::instance::run(async move {
+        if input["operation"] == "freeLibraryCover" {
             archive_cover::fetch(&input).await.map_err(str::to_owned)
         } else {
-            match FreeLibraryClient::new() {
-                Ok(client) => client.dispatch(&input).await.map_err(str::to_owned),
-                Err(_) => Err("The publisher is unavailable.".into()),
-            }
-        };
-        let _ = tx.send(result);
-    });
-    Ok(Pending(rx, Some(job.abort_handle())))
+            let client = FreeLibraryClient::new().map_err(|_| "The publisher is unavailable.")?;
+            client.dispatch(&input).await.map_err(str::to_owned)
+        }
+    }))
 }

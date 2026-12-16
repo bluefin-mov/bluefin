@@ -1185,8 +1185,11 @@ pub async fn build_app_state(
     // `ApplicationHost.Init`: the ports and the certificate are read once per
     // lifetime. The HTTP listener resolved the same port before this.
     let ports = crate::listen::ports(config, &network_config);
-    let https =
-        crate::tls::HttpsServing::from_network_configuration(&network_config, ports.0, ports.1);
+    let https = if config.local_host.is_some() {
+        None
+    } else {
+        crate::tls::HttpsServing::from_network_configuration(&network_config, ports.0, ports.1)
+    };
     let loaded_certificate_path = network_config.certificate_path.clone();
     // Read after the configuration manager has imported an adopted
     // `network.xml`, so an adopted install's prefix applies on its first boot.

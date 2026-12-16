@@ -1,0 +1,1467 @@
+//! One set of controls for desktop, touch and remote. Server permissions are
+//! authoritative. Login details never enter the navigation preferences.
+use super::{
+    instance::{self, Job},
+    *,
+};
+use bluefin_universal::{
+    connect::Action as DeviceAction,
+    mesh, plex,
+    protocol::{self, Session},
+};
+use serde_json::{Value, json};
+use url::Url;
+use zeroize::{Zeroize, Zeroizing};
+
+const GROUPS: [(&str, &str); 7] = [
+    ("General", "System/Configuration"),
+    ("Playback & transcoding", "System/Configuration/encoding"),
+    ("Metadata", "System/Configuration/metadata"),
+    ("NFO metadata", "System/Configuration/xbmcmetadata"),
+    ("Live TV & recordings", "System/Configuration/livetv"),
+    ("Network", "System/Configuration/network"),
+    ("Branding", "System/Configuration/branding"),
+];
+const INVENTORY: [(&str, &str); 5] = [
+    ("Libraries", "Library/VirtualFolders"),
+    ("Users", "Users"),
+    ("Devices", "Devices"),
+    ("Scheduled tasks", "ScheduledTasks"),
+    ("Plugins", "Plugins"),
+];
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Page {
+    #[default]
+    Overview,
+    Pair,
+    Sources,
+    Plex,
+    Login,
+    Folders,
+    Config(usize),
+    Inventory(usize),
+}
+#[derive(Clone, PartialEq, Eq)]
+enum Field {
+    Code,
+    Address,
+    Name,
+    Password,
+    Library,
+    Path,
+    Option(String),
+}
+#[derive(Clone)]
+enum Op {
+    Back,
+    Pair,
+    Issue,
+    Hide,
+    Claim,
+    Resume,
+    Retry,
+    Linked(String),
+    Local,
+    PublicSources,
+    Plex,
+    PlexStart,
+    PlexCheck,
+    PlexSelect(usize),
+    PlexRemove,
+    Login,
+    LocalLogin,
+    Connect,
+    Probe,
+    Create,
+    SignOut,
+    Save,
+    Open(usize),
+    Inspect(usize),
+    Edit(Field),
+    Switch(String),
+    AddLibrary,
+    SubmitFolder,
+    Scan,
+    CycleType,
+    Sources,
+    Refresh,
+    StartTask(String),
+    ToggleNav,
+}
+struct Row {
+    label: String,
+    value: String,
+    op: Option<Op>,
+}
+impl Row {
+    fn action(label: &str, value: &str, op: Op) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            op: Some(op),
+        }
+    }
+    fn text(label: &str, value: &str) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            op: None,
+        }
+    }
+}
+pub(super) enum Change {
+    Probe(String, bool),
+    Pin(plex::Pin),
+    Servers(Option<Vec<plex::Server>>),
+    SignedIn(Session, String, bool),
+    SignedOut(bool),
+    Document(Page, Value),
+    Message(String),
+}
+#[derive(Default)]
+pub struct Settings {
+    page: Page,
+    pin: Option<plex::Pin>,
+    servers: Vec<plex::Server>,
+    plex_label: String,
+    pub pairing: pairing::Pairing,
+    local: bool,
+    local_login: bool,
+    local_pending: bool,
+    active_local: bool,
+    local_admin: bool,
+    field: Option<Field>,
+    address: String,
+    name: String,
+    login_name: String,
+    password: Zeroizing<String>,
+    library: String,
+    path: String,
+    kind: usize,
+    checked: Option<Url>,
+    pub label: String,
+    setup: bool,
+    pub admin: bool,
+    job: Option<Job<Change>>,
+    original: Value,
+    draft: Value,
+    note: String,
+}
+fn readable(key: &str) -> String {
+    let mut result = String::new();
+    let mut lower = false;
+    for c in key.chars() {
+        if lower && c.is_uppercase() {
+            result.push(' ')
+        }
+        lower = c.is_lowercase();
+        result.push(c)
+    }
+    result
+}
+fn sensitive(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    [
+        "secret",
+        "password",
+        "credential",
+        "certificate",
+        "token",
+        "apikey",
+        "webhook",
+        "connectionstring",
+        "privatekey",
+    ]
+    .iter()
+    .any(|t| k.contains(t))
+}
+fn editable(key: &str, value: &Value) -> bool {
+    !sensitive(key)
+        && !matches!(
+            key,
+            "IsStartupWizardCompleted"
+                | "EnableLegacyAuthorization"
+                | "EnableRemoteAccess"
+                | "EnableUPnP"
+                | "EnableAutomaticPortMapping"
+                | "ProgramDataPath"
+                | "EncoderAppPath"
+                | "EncoderAppPathDisplay"
+                | "EncoderAppPathType"
+                | "CustomCss"
+                | "CustomCssCode"
+                | "ServerId"
+                | "Id"
+                | "BaseUrl"
+        )
+        && (value.is_boolean()
+            || value.is_number()
+            || value
+                .as_str()
+                .is_some_and(|v| v.len() < 900 && !v.contains(['\r', '\n'])))
+}
+fn parse(previous: &Value, text: &str) -> Result<Value, String> {
+    match previous {
+        Value::String(_) => Ok(text.into()),
+        Value::Number(n) => {
+            let v: Value =
+                serde_json::from_str(text.trim()).map_err(|_| "Enter a valid number.")?;
+            if !v.is_number() || (n.is_i64() && !v.is_i64()) || (n.is_u64() && !v.is_u64()) {
+                return Err("Use the same number format as the current setting.".into());
+            }
+            Ok(v)
+        }
+        _ => Err("Select a value from the settings list.".into()),
+    }
+}
+async fn request(
+    s: &Session,
+    method: &str,
+    path: &str,
+    params: &[(&str, String)],
+    body: Option<Value>,
+) -> Result<Value, String> {
+    protocol::request(&s.base, &s.token, method, path, params, body).await
+}
+pub(super) async fn probe(base: &Url) -> Result<Change, String> {
+    let info = protocol::request(base, "", "GET", "System/Info/Public", &[], None).await?;
+    let complete = info["StartupWizardCompleted"]
+        .as_bool()
+        .ok_or("This address did not return a Bluefin library.")?;
+    Ok(Change::Probe(
+        info["ServerName"].as_str().unwrap_or("Bluefin").to_owned(),
+        !complete,
+    ))
+}
+pub(super) async fn sign_in(
+    base: Url,
+    name: String,
+    password: Zeroizing<String>,
+    create: bool,
+) -> Result<Change, String> {
+    if name.trim().is_empty() {
+        return Err("Enter your username.".into());
+    }
+    if create {
+        if password.is_empty() {
+            return Err("Choose a password for this library.".into());
+        }
+        if !matches!(probe(&base).await?, Change::Probe(_, true)) {
+            return Err("Setup has already finished. Sign in instead.".into());
+        }
+        protocol::request(&base, "", "GET", "Startup/User", &[], None).await?;
+        protocol::request(
+            &base,
+            "",
+            "POST",
+            "Startup/User",
+            &[],
+            Some(json!({"Name":name,"Password":password.as_str()})),
+        )
+        .await?;
+    }
+    let s = protocol::login(base, name.clone(), password.to_string()).await?;
+    let check = async {
+        let user = request(&s, "GET", "Users/Me", &[], None).await?;
+        let admin = user["Policy"]["IsAdministrator"].as_bool() == Some(true);
+        if admin && matches!(probe(&s.base).await?, Change::Probe(_, true)) {
+            // Do not enable UPnP or change an already configured instance.
+            request(
+                &s,
+                "POST",
+                "Startup/RemoteAccess",
+                &[],
+                Some(json!({"EnableRemoteAccess":false,"EnableAutomaticPortMapping":false})),
+            )
+            .await?;
+            request(&s, "POST", "Startup/Complete", &[], None).await?;
+        }
+        Ok::<_, String>((user["Name"].as_str().unwrap_or(&name).to_owned(), admin))
+    }
+    .await;
+    match check {
+        Ok((name, admin)) => Ok(Change::SignedIn(s, name, admin)),
+        Err(e) => {
+            let _ = request(&s, "POST", "Sessions/Logout", &[], None).await;
+            Err(e)
+        }
+    }
+}
+async fn save(s: &Session, index: usize, before: Value, after: Value) -> Result<Change, String> {
+    let path = GROUPS[index].1;
+    let mut fresh = request(s, "GET", path, &[], None).await?;
+    if !fresh.is_object() || !before.is_object() || !after.is_object() {
+        return Err("This section is unavailable.".into());
+    }
+    for (key, value) in after.as_object().unwrap() {
+        if before.get(key) == Some(value) {
+            continue;
+        }
+        if !editable(key, &before[key]) || fresh.get(key) != before.get(key) {
+            return Err(format!(
+                "{} changed elsewhere. Reload before saving.",
+                readable(key)
+            ));
+        }
+        fresh[key] = value.clone();
+    }
+    request(s, "POST", path, &[], Some(fresh)).await?;
+    let saved = request(s, "GET", path, &[], None).await?;
+    for (key, value) in after.as_object().unwrap() {
+        if before.get(key) != Some(value) && saved.get(key) != Some(value) {
+            return Err(
+                "Bluefin returned a different value. Reload to review the saved settings.".into(),
+            );
+        }
+    }
+    Ok(Change::Document(Page::Config(index), saved))
+}
+const TYPES: [(&str, &str); 6] = [
+    ("Movies", "movies"),
+    ("TV shows", "tvshows"),
+    ("Music", "music"),
+    ("Books", "books"),
+    ("Home videos", "homevideos"),
+    ("Mixed", ""),
+];
+impl Settings {
+    pub fn startup() -> Self {
+        #[allow(unused_mut)]
+        let mut model = Self::default();
+        #[cfg(not(target_family = "wasm"))]
+        if local_owner::available() {
+            model.local = true;
+            model.open_local();
+        }
+        model
+    }
+    fn open_local(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(base) = instance::origin().filter(|_| self.local) {
+            self.local_pending = true;
+            self.job = Some(instance::run(async move {
+                let (session, name, admin) = local_owner::open(base).await?;
+                Ok(Change::SignedIn(session, name, admin))
+            }));
+        }
+    }
+    pub fn leave(&mut self) {
+        self.reset_editor();
+        self.pairing.close();
+        self.pin = None;
+        self.servers.clear();
+        self.page = Page::Overview;
+        self.original = Value::Null;
+        self.draft = Value::Null;
+        self.checked = None;
+        self.note.clear();
+        self.local_login = false;
+    }
+    pub fn entering_code(&self) -> bool {
+        self.field == Some(Field::Code)
+    }
+    pub fn input_mask(&self, text: &str) -> String {
+        if self.entering_code() {
+            if text.len() > 12 {
+                "Invitation ready".into()
+            } else {
+                text.to_uppercase()
+            }
+        } else if self.secret() {
+            "•".repeat(text.chars().count())
+        } else {
+            text.to_owned()
+        }
+    }
+    fn address(&self) -> Result<Url, String> {
+        if let Some(base) = instance::origin().filter(|b| b.as_str() == self.address) {
+            return Ok(base);
+        }
+        protocol::server(self.address.trim())
+    }
+    pub fn title(&self) -> &'static str {
+        match self.page {
+            Page::Pair => "Bluefin Connect",
+            Page::Plex => "Plex",
+            Page::Sources => "Sources",
+            Page::Login => "Manual sign-in",
+            Page::Folders => "Add a library",
+            Page::Inventory(i) => INVENTORY[i].0,
+            Page::Config(i) => GROUPS[i].0,
+            Page::Overview => "Settings",
+        }
+    }
+    pub fn reset_editor(&mut self) {
+        self.login_name.clear();
+        self.password.zeroize();
+        self.field = None;
+    }
+    pub fn secret(&self) -> bool {
+        matches!(self.field, Some(Field::Password | Field::Code))
+    }
+    fn value(&self, field: &Field) -> String {
+        match field {
+            Field::Code => self.pairing.code.to_string(),
+            Field::Address => self.address.clone(),
+            Field::Name => self.login_name.clone(),
+            Field::Password => self.password.to_string(),
+            Field::Library => self.library.clone(),
+            Field::Path => self.path.clone(),
+            Field::Option(k) => self.draft[k]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| self.draft[k].to_string()),
+        }
+    }
+    fn rows(&self, connected: bool, tv: bool) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if self.page != Page::Overview {
+            rows.push(Row::action(
+                if matches!(self.page, Page::Login | Page::Plex) {
+                    "‹ Sources"
+                } else {
+                    "‹ Settings"
+                },
+                "",
+                Op::Back,
+            ));
+        }
+        match self.page {
+            Page::Overview => {
+                rows.push(Row::action("Bluefin Connect", "Link a device", Op::Pair));
+                rows.push(Row::action("Sources", "Libraries and live TV", Op::Sources));
+                if connected {
+                    rows.push(Row::text(&self.label, &self.name));
+                    rows.push(Row::action("Refresh library", "", Op::Refresh));
+                }
+                rows.push(Row::action(
+                    "Navigation",
+                    if tv { "Top bar" } else { "Adaptive" },
+                    Op::ToggleNav,
+                ));
+                if self.admin && connected {
+                    for (i, (label, _)) in INVENTORY.iter().enumerate() {
+                        rows.push(Row::action(label, "›", Op::Inspect(i)))
+                    }
+                    for (i, (label, _)) in GROUPS.iter().enumerate() {
+                        rows.push(Row::action(label, "›", Op::Open(i)))
+                    }
+                }
+                if connected && !self.active_local {
+                    rows.push(Row::action("Sign out", "", Op::SignOut))
+                }
+            }
+            Page::Sources => {
+                rows.push(Row::action(
+                    "Bluefin Connect",
+                    "Link another device",
+                    Op::Pair,
+                ));
+                if self.local && !self.active_local && !connected {
+                    rows.push(Row::action(
+                        "On this device",
+                        "Open local library",
+                        Op::Local,
+                    ));
+                }
+                if self.admin && self.active_local {
+                    rows.push(Row::action("Add a media folder", "", Op::AddLibrary));
+                }
+                rows.push(Row::action(
+                    "Public libraries and live TV",
+                    "Manage",
+                    Op::PublicSources,
+                ));
+                if !pairing::native_handoff() {
+                    rows.push(Row::action(
+                        "Plex",
+                        if self.plex_label.is_empty() {
+                            "Link with a PIN"
+                        } else {
+                            &self.plex_label
+                        },
+                        Op::Plex,
+                    ));
+                    rows.push(Row::action(
+                        "Manual sign-in",
+                        "Jellyfin or compatible server",
+                        Op::Login,
+                    ));
+                    if !self.local && instance::origin().is_some() {
+                        rows.push(Row::action(
+                            "This Bluefin library",
+                            "Legacy account",
+                            Op::LocalLogin,
+                        ));
+                    }
+                }
+            }
+            Page::Plex => {
+                if !self.plex_label.is_empty() {
+                    rows.push(Row::action(
+                        "Disconnect Plex",
+                        &self.plex_label,
+                        Op::PlexRemove,
+                    ));
+                } else if !self.servers.is_empty() {
+                    for (i, server) in self.servers.iter().enumerate() {
+                        rows.push(Row::action(
+                            server.name(),
+                            "Add to library",
+                            Op::PlexSelect(i),
+                        ));
+                    }
+                } else if let Some(pin) = &self.pin {
+                    rows.push(Row::text("Enter at plex.tv/link", pin.code()));
+                    rows.push(Row::action("Check connection", "", Op::PlexCheck));
+                    rows.push(Row::action("Get a new PIN", "", Op::PlexStart));
+                } else {
+                    rows.push(Row::action("Get a Plex PIN", "", Op::PlexStart));
+                }
+            }
+            Page::Pair => {
+                let v = &self.pairing.view;
+                if v.issuing {
+                    if let Some(code) = &v.short {
+                        rows.push(Row::text("One-time code", code));
+                    }
+                    rows.push(Row::action("Stop sharing this code", "", Op::Hide));
+                } else if v.pending {
+                    rows.push(Row::action("Resume connection", "", Op::Resume));
+                } else {
+                    let code = &self.pairing.code;
+                    rows.push(Row::action(
+                        "Enter a code",
+                        if code.len() > 12 {
+                            "Invitation ready"
+                        } else if code.is_empty() {
+                            "XXXX-XXXX"
+                        } else {
+                            code
+                        },
+                        Op::Edit(Field::Code),
+                    ));
+                    rows.push(Row::action("Connect", "", Op::Claim));
+                    rows.push(Row::action(
+                        "Show my QR code",
+                        "Single use · 30 minutes",
+                        Op::Issue,
+                    ));
+                }
+                if v.busy {
+                    rows.push(Row::text("Connecting…", ""));
+                }
+                if !self.pairing.error.is_empty() || !v.message.is_empty() {
+                    rows.push(Row::action("Refresh connection", "", Op::Retry));
+                }
+                for (id, label) in &v.libraries {
+                    rows.push(Row::action(label, "Open library", Op::Linked(id.clone())));
+                }
+                for label in &v.peers {
+                    rows.push(Row::text(label, "Linked"));
+                }
+            }
+            Page::Login => {
+                if !self.local_login {
+                    rows.push(Row::action(
+                        "Library address",
+                        if self.address.is_empty() {
+                            "https://"
+                        } else {
+                            &self.address
+                        },
+                        Op::Edit(Field::Address),
+                    ));
+                }
+                if self.checked.is_none() {
+                    rows.push(Row::action("Continue", "", Op::Probe))
+                } else {
+                    rows.push(Row::text(
+                        &self.label,
+                        if self.setup {
+                            "Set up your first account"
+                        } else {
+                            "Sign in"
+                        },
+                    ));
+                    rows.push(Row::action(
+                        "Username",
+                        &self.login_name,
+                        Op::Edit(Field::Name),
+                    ));
+                    rows.push(Row::action(
+                        "Password",
+                        if self.password.is_empty() {
+                            ""
+                        } else {
+                            "••••••••"
+                        },
+                        Op::Edit(Field::Password),
+                    ));
+                    if self.setup {
+                        rows.push(Row::action(
+                            "Create administrator",
+                            "Local access only",
+                            Op::Create,
+                        ));
+                    }
+                    rows.push(Row::action("Sign in", "", Op::Connect));
+                }
+            }
+            Page::Folders => {
+                rows.push(Row::action(
+                    "Library name",
+                    &self.library,
+                    Op::Edit(Field::Library),
+                ));
+                rows.push(Row::action("Media type", TYPES[self.kind].0, Op::CycleType));
+                rows.push(Row::action(
+                    "Folder on this Bluefin instance",
+                    &self.path,
+                    Op::Edit(Field::Path),
+                ));
+                rows.push(Row::action("Add and scan", "", Op::SubmitFolder));
+            }
+            Page::Inventory(i) => {
+                if i == 0 {
+                    rows.push(Row::action("Add a library folder", "", Op::AddLibrary));
+                    rows.push(Row::action("Scan libraries", "", Op::Scan))
+                }
+                let data = self
+                    .draft
+                    .as_array()
+                    .or_else(|| self.draft["Items"].as_array());
+                for item in data.into_iter().flatten() {
+                    let title = item["Name"]
+                        .as_str()
+                        .or_else(|| item["DeviceName"].as_str())
+                        .unwrap_or("Unnamed");
+                    let info = ["CollectionType", "State", "Version", "AppName", "Status"]
+                        .into_iter()
+                        .find_map(|k| item[k].as_str())
+                        .unwrap_or_default();
+                    if i == 3
+                        && info == "Idle"
+                        && let Some(id) = item["Id"].as_str().filter(|s| {
+                            !s.is_empty()
+                                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                        })
+                    {
+                        rows.push(Row::action(title, "Run", Op::StartTask(id.to_owned())));
+                    } else {
+                        rows.push(Row::text(title, info))
+                    }
+                    if i == 0 {
+                        for path in item["Locations"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                        {
+                            rows.push(Row::text(path, ""))
+                        }
+                    }
+                }
+            }
+            Page::Config(_) => {
+                if self.original != self.draft {
+                    rows.push(Row::action("Save changes", "", Op::Save))
+                }
+                for (k, v) in self
+                    .draft
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| !sensitive(k))
+                {
+                    let label = readable(k);
+                    if editable(k, v) {
+                        if let Some(flag) = v.as_bool() {
+                            rows.push(Row::action(
+                                &label,
+                                if flag { "On" } else { "Off" },
+                                Op::Switch(k.clone()),
+                            ))
+                        } else {
+                            let field = Field::Option(k.clone());
+                            rows.push(Row::action(&label, &self.value(&field), Op::Edit(field)))
+                        }
+                    } else if let Some(arr) = v.as_array() {
+                        rows.push(Row::text(&label, &format!("{} entries", arr.len())))
+                    }
+                }
+            }
+        }
+        rows
+    }
+}
+impl Bluefin {
+    pub fn finish_field(&mut self, commit: bool) {
+        let mut text = std::mem::take(&mut self.query);
+        if let Some(field) = self.settings.field.take()
+            && commit
+        {
+            let v = std::mem::take(&mut text);
+            match field {
+                Field::Code => self.settings.pairing.code = Zeroizing::new(v.trim().to_owned()),
+                Field::Name => self.settings.login_name = v,
+                Field::Password => self.settings.password = Zeroizing::new(v),
+                Field::Address => {
+                    if v != self.settings.address {
+                        self.settings.address = v;
+                        self.settings.checked = None;
+                        self.settings.password.zeroize();
+                    }
+                }
+                Field::Library => self.settings.library = v,
+                Field::Path => self.settings.path = v,
+                Field::Option(k) => match parse(&self.settings.draft[&k], &v) {
+                    Ok(value) => self.settings.draft[&k] = value,
+                    Err(e) => self.settings.note = e,
+                },
+            }
+        }
+        text.zeroize();
+        self.searching = false;
+        self.marked = None;
+        self.text_selection = 0..0;
+    }
+    pub fn launch_invitation(&mut self) {
+        let code = mesh::launch_code();
+        if let Ok(verified) = bluefin_universal::connect::device_code(&code) {
+            self.open_instance();
+            self.settings.pairing.code = Zeroizing::new(verified);
+            self.selected = 2;
+        }
+    }
+    pub fn pairing_tick(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.shelf != Shelf::Settings || self.settings.page != Page::Pair {
+            return;
+        }
+        let dark = matches!(
+            w.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        self.settings.pairing.tick(dark, cx)
+    }
+    pub fn settings_tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &mut self.settings.job {
+            job.notify_on_completion(cx);
+        }
+        let Some(answer) = self.settings.job.as_ref().and_then(Job::poll) else {
+            return;
+        };
+        self.settings.job = None;
+        let opening_local = std::mem::take(&mut self.settings.local_pending);
+        match answer {
+            Err(e) if opening_local && self.shelf != Shelf::Settings => self.error = e,
+            Err(e) => self.settings.note = e,
+            Ok(Change::Probe(label, setup)) => {
+                self.settings.label = label;
+                self.settings.setup = setup;
+                self.settings.checked = self.settings.address().ok();
+                if self.shelf == Shelf::Settings && self.settings.page == Page::Login {
+                    self.selected = if self.settings.local_login { 2 } else { 3 };
+                }
+            }
+            Ok(Change::Pin(pin)) => {
+                if self.settings.page == Page::Plex {
+                    self.settings.pin = Some(pin);
+                    self.selected = 2;
+                }
+            }
+            Ok(Change::Servers(servers)) => {
+                if self.settings.page == Page::Plex {
+                    match servers {
+                        Some(servers) => {
+                            self.settings.pin = None;
+                            self.settings.servers = servers;
+                            self.selected = 1;
+                            if self.settings.servers.is_empty() {
+                                self.settings.note =
+                                    "Your account has no available HTTPS libraries.".into();
+                            }
+                        }
+                        None => self.settings.note = "Waiting for approval at plex.tv/link.".into(),
+                    }
+                }
+            }
+            Ok(Change::SignedIn(s, name, admin)) => {
+                #[cfg(not(target_family = "wasm"))]
+                if mesh::is_mesh(&s.token) {
+                    mesh::adopt(&s.token);
+                }
+                if self.settings.active_local && !opening_local {
+                    self.on_device = std::mem::take(&mut self.library);
+                    self.on_device.local_source(true);
+                }
+                self.settings.active_local = opening_local;
+                if opening_local {
+                    self.settings.label = "On this device".into();
+                    self.settings.local_admin = admin;
+                } else if mesh::is_mesh(&s.token) {
+                    self.settings.label = "Bluefin Connect".into();
+                }
+                self.library = Default::default();
+                self.library.session = Some(s);
+                self.settings.name = name;
+                self.settings.admin = admin;
+                self.settings.setup = false;
+                if self.shelf == Shelf::Settings && !opening_local {
+                    self.browse(Shelf::Home)
+                }
+            }
+            Ok(Change::SignedOut(confirmed)) => {
+                self.library = Default::default();
+                if self.on_device.session.is_some() {
+                    self.library = std::mem::take(&mut self.on_device);
+                    self.library.local_source(false);
+                    self.settings = Settings {
+                        active_local: true,
+                        local: true,
+                        admin: self.settings.local_admin,
+                        local_admin: self.settings.local_admin,
+                        name: "Bluefin".into(),
+                        label: "On this device".into(),
+                        ..Default::default()
+                    };
+                } else {
+                    self.settings = Settings::startup();
+                }
+                self.browse(Shelf::Home);
+                if !confirmed {
+                    self.error =
+                        "Signed out on this device. The other library could not confirm sign-out."
+                            .into();
+                }
+            }
+            Ok(Change::Document(page, doc)) if self.shelf == Shelf::Settings => {
+                self.settings.page = page;
+                self.settings.original = doc.clone();
+                self.settings.draft = doc;
+                self.selected = 0;
+                self.reset_scroll();
+            }
+            Ok(Change::Document(..)) => (),
+            Ok(Change::Message(message)) => self.settings.note = message,
+        }
+    }
+    fn settings_op(&mut self, op: Op) {
+        if self.settings.job.is_some() && !matches!(op, Op::Pair | Op::Back | Op::Sources) {
+            return;
+        }
+        self.settings.note.clear();
+        self.finish_field(true);
+        if !self.settings.note.is_empty() {
+            return;
+        }
+        let s = self.library.session.clone();
+        let model = &mut self.settings;
+        match op {
+            Op::Plex => {
+                model.plex_label = self
+                    .plex
+                    .server
+                    .as_ref()
+                    .map(|s| s.name().to_owned())
+                    .unwrap_or_default();
+                model.page = Page::Plex;
+                self.selected = 1;
+                self.reset_scroll();
+            }
+            Op::PlexStart => {
+                model.job = Some(instance::run(async {
+                    plex::start().await.map(Change::Pin)
+                }));
+            }
+            Op::PlexCheck => {
+                if let Some(pin) = model.pin.clone() {
+                    model.job = Some(instance::run(async move {
+                        pin.check().await.map(Change::Servers)
+                    }));
+                }
+            }
+            Op::PlexSelect(index) => {
+                if let Some(server) = model.servers.get(index).cloned() {
+                    model.plex_label = server.name().to_owned();
+                    self.plex.connect(server);
+                    self.browse(Shelf::Home);
+                }
+            }
+            Op::PlexRemove => {
+                self.plex = Default::default();
+                model.plex_label.clear();
+                model.page = Page::Sources;
+                self.selected = 1;
+            }
+            Op::Pair => {
+                if pairing::handoff() {
+                    return;
+                }
+                model.page = Page::Pair;
+                self.selected = 1;
+                self.scroll = ScrollHandle::new();
+                #[cfg(not(test))]
+                model.pairing.action(DeviceAction::Status);
+            }
+            Op::Issue => model.pairing.action(DeviceAction::Show),
+            Op::Hide => model.pairing.action(DeviceAction::Hide),
+            Op::Resume => model.pairing.action(DeviceAction::Resume),
+            Op::Retry => model.pairing.action(DeviceAction::Status),
+            Op::Claim => {
+                let code = std::mem::take(&mut model.pairing.code);
+                match bluefin_universal::connect::device_code(&code) {
+                    Ok(code) => model.pairing.action(DeviceAction::Claim(code)),
+                    Err(e) => model.note = e,
+                }
+            }
+            Op::Linked(id) => {
+                model.job = Some(instance::run(async move {
+                    let s = bluefin_universal::connect::open_library(id).await?;
+                    let user = request(&s, "GET", "Users/Me", &[], None).await?;
+                    let name = user["Name"].as_str().unwrap_or("Bluefin").to_owned();
+                    Ok(Change::SignedIn(
+                        s,
+                        name,
+                        user["Policy"]["IsAdministrator"] == true,
+                    ))
+                }));
+            }
+            Op::Local => model.open_local(),
+            Op::Login | Op::LocalLogin => {
+                model.page = Page::Login;
+                model.local_login = matches!(op, Op::LocalLogin);
+                model.checked = None;
+                model.address.clear();
+                model.login_name.clear();
+                model.password.zeroize();
+                self.selected = 1;
+                self.scroll = ScrollHandle::new();
+                if model.local_login
+                    && let Some(base) = instance::origin()
+                {
+                    self.settings.address = base.to_string();
+                    self.settings_op(Op::Probe);
+                }
+            }
+            Op::Back => {
+                let previous = if matches!(model.page, Page::Login | Page::Plex) {
+                    Page::Sources
+                } else {
+                    Page::Overview
+                };
+                model.leave();
+                model.page = previous;
+                self.selected = 0;
+                self.reset_scroll();
+            }
+            Op::Probe => match model.address() {
+                Ok(base) => {
+                    model.job = Some(instance::run(async move { probe(&base).await }));
+                }
+                Err(e) => model.note = e,
+            },
+            Op::Connect | Op::Create => {
+                let Ok(base) = model.address() else { return };
+                if Some(&base) != model.checked.as_ref() {
+                    model.note = "Check the new library address first.".into();
+                    return;
+                }
+                model.job = Some(instance::run(sign_in(
+                    base,
+                    model.login_name.trim().into(),
+                    std::mem::take(&mut model.password),
+                    matches!(op, Op::Create),
+                )));
+            }
+            Op::Edit(field) => {
+                self.query = model.value(&field);
+                let n = self.query.encode_utf16().count();
+                self.text_selection = n..n;
+                model.field = Some(field);
+                self.searching = true;
+            }
+            Op::Switch(key) => {
+                model.draft[&key] = Value::Bool(model.draft[&key] != true);
+            }
+            Op::CycleType => model.kind = (model.kind + 1) % TYPES.len(),
+            Op::AddLibrary => {
+                model.page = Page::Folders;
+                self.selected = 1;
+                self.reset_scroll();
+            }
+            Op::Sources => {
+                model.page = Page::Sources;
+                self.selected = 1;
+                self.reset_scroll();
+            }
+            Op::PublicSources => self.browse(Shelf::Sources),
+            Op::ToggleNav => self.television = !self.television,
+            Op::Refresh => {
+                self.library.refresh();
+                self.on_device.refresh();
+                self.browse(Shelf::Home)
+            }
+            _ => {
+                let Some(s) = s else { return };
+                if !model.admin && !matches!(op, Op::SignOut) {
+                    return;
+                }
+                let old = model.original.clone();
+                let draft = model.draft.clone();
+                let page = model.page;
+                let path = model.path.trim().to_owned();
+                let name = model.library.trim().to_owned();
+                let kind = TYPES[model.kind].1;
+                model.job = Some(instance::run(async move {
+                    match op {
+                        Op::SignOut => {
+                            let result = request(&s, "POST", "Sessions/Logout", &[], None).await;
+                            Ok(Change::SignedOut(result.is_ok()))
+                        }
+                        Op::Inspect(i) => Ok(Change::Document(
+                            Page::Inventory(i),
+                            request(&s, "GET", INVENTORY[i].1, &[], None).await?,
+                        )),
+                        Op::Open(i) => Ok(Change::Document(
+                            Page::Config(i),
+                            request(&s, "GET", GROUPS[i].1, &[], None).await?,
+                        )),
+                        Op::Save => {
+                            let Page::Config(i) = page else {
+                                return Err("Choose a settings group.".into());
+                            };
+                            save(&s, i, old, draft).await
+                        }
+                        Op::Scan => {
+                            request(&s, "POST", "Library/Refresh", &[], None).await?;
+                            Ok(Change::Message("Library scan requested.".into()))
+                        }
+                        Op::StartTask(id) => {
+                            request(
+                                &s,
+                                "POST",
+                                &format!("ScheduledTasks/Running/{id}"),
+                                &[],
+                                None,
+                            )
+                            .await?;
+                            Ok(Change::Message("Task started.".into()))
+                        }
+                        Op::SubmitFolder => {
+                            if path.is_empty() || path.contains(',') || name.is_empty() {
+                                return Err("Enter a library name and one folder path.".into());
+                            }
+                            let mut args = vec![
+                                ("name", name),
+                                ("paths", path),
+                                ("refreshLibrary", "true".to_owned()),
+                            ];
+                            if !kind.is_empty() {
+                                args.push(("collectionType", kind.into()))
+                            }
+                            request(&s, "POST", "Library/VirtualFolders", &args, None).await?;
+                            Ok(Change::Document(
+                                Page::Inventory(0),
+                                request(&s, "GET", "Library/VirtualFolders", &[], None).await?,
+                            ))
+                        }
+                        _ => Err("Unavailable action.".into()),
+                    }
+                }));
+            }
+        }
+    }
+    pub fn open_instance(&mut self) {
+        if pairing::handoff() {
+            return;
+        }
+        self.browse(Shelf::Settings);
+        self.settings_op(Op::Pair);
+    }
+    pub fn settings_key(&mut self, key: &str) {
+        let rows = self
+            .settings
+            .rows(self.library.session.is_some(), self.television);
+        let last = rows.len().saturating_sub(1);
+        match key {
+            "escape" | "back" | "left" if self.settings.page != Page::Overview => {
+                self.settings_op(Op::Back)
+            }
+            "escape" | "back" | "left" | "tab" => self.in_menu = true,
+            "up" if self.selected == 0 => self.in_menu = true,
+            "up" => self.selected = self.selected.saturating_sub(1),
+            "down" => self.selected = (self.selected + 1).min(last),
+            "enter" | "space"
+                if let Some(op) = rows.get(self.selected).and_then(|r| r.op.clone()) =>
+            {
+                self.settings_op(op)
+            }
+            _ => {}
+        }
+        self.scroll.scroll_to_item(self.selected + 1);
+    }
+    pub fn settings_view(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut page = div().flex().flex_col().gap_2().pb_4().flex_none();
+        if self.settings.page == Page::Pair {
+            let pairing = &self.settings.pairing;
+            if pairing.qr.is_none() && !pairing.view.pending {
+                let mark = if ink == NAVY {
+                    self.light_mark.clone()
+                } else {
+                    self.mark.clone()
+                };
+                page = page.child(
+                    div().flex().justify_center().py_2().child(
+                        img(mark)
+                            .size(px(if self.television { 138. } else { 108. }))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                );
+            }
+            if let Some(qr) = &pairing.qr {
+                page = page.child(
+                    div().flex().justify_center().child(
+                        img(qr.clone())
+                            .size(px(if self.television { 300. } else { 246. }))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                );
+            } else if !pairing.view.pending {
+                page=page.child(div().text_sm().child("Enter the eight characters shown on your other device, or paste its invitation link."));
+            }
+            for message in [&pairing.error, &pairing.view.message] {
+                if !message.is_empty() {
+                    page = page.child(div().text_sm().child(message.clone()));
+                }
+            }
+        }
+        if self.settings.page == Page::Plex {
+            page=page.child(div().text_sm().child("Approve access on Plex, then choose your library. Titles appear in Bluefin for this session and play in Plex Web."));
+            if self.settings.pin.is_some() {
+                page = page.child(
+                    self.button("plex-link", "Open plex.tv/link ↗", ink)
+                        .on_click(|_, _, cx| cx.open_url(plex::LINK_URL)),
+                );
+            }
+        }
+        if self.settings.page == Page::Login {
+            let text = if self.settings.checked.is_some() {
+                if self.settings.setup {
+                    "Choose a username and password for the first administrator."
+                } else {
+                    "Sign in to see your media and resume where you left off."
+                }
+            } else {
+                "Enter the HTTPS address of your Jellyfin or compatible library."
+            };
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pb_2()
+                    .child(nav_icon(Shelf::Series).size(px(30.)).text_color(rgb(ink)))
+                    .child(div().flex_1().text_sm().child(text)),
+            );
+        }
+        if !self.settings.note.is_empty() {
+            page = page.child(div().text_sm().child(self.settings.note.clone()))
+        }
+        if self.settings.job.is_some() {
+            page = page.child(div().child("Working…"))
+        }
+        for (i, row) in self
+            .settings
+            .rows(self.library.session.is_some(), self.television)
+            .into_iter()
+            .enumerate()
+        {
+            let field =
+                matches!(&row.op,Some(Op::Edit(k)) if self.settings.field.as_ref()==Some(k));
+            let active = i == self.selected && !self.in_menu;
+            let mut cell = div()
+                .id(("setting", i))
+                .relative()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .justify_between()
+                .gap_2()
+                .rounded_xl()
+                .px_4()
+                .py_3()
+                .bg(rgba((ink << 8) | 14))
+                .when(active, |d| {
+                    d.bg(rgb(PERIWINKLE))
+                        .text_color(rgb(NAVY))
+                        .child(texture::layer(&self.selection, 12.))
+                })
+                .child(
+                    div()
+                        .relative()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(row.label),
+                );
+            if field {
+                let focus = self.focus.clone();
+                let entity = cx.entity();
+                let value = self.settings.input_mask(&self.query);
+                cell = cell
+                    .child(div().relative().child(format!("{value}|")))
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, _, w, cx| {
+                                w.handle_input(
+                                    &focus,
+                                    ElementInputHandler::new(bounds, entity),
+                                    cx,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    );
+            } else if !row.value.is_empty() {
+                cell = cell.child(div().relative().text_sm().child(row.value))
+            }
+            if let Some(op) = row.op {
+                cell = cell
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        w.focus(&this.focus, cx);
+                        this.selected = i;
+                        this.settings_op(op.clone());
+                        cx.notify();
+                    }));
+            }
+            page = page.child(cell);
+        }
+        page
+    }
+}
+
+#[cfg(all(test, feature = "render-tests"))]
+impl Settings {
+    pub fn populate_fixture(&mut self) {
+        self.page = Page::Config(0);
+        self.draft = json!({"ServerName":"Bluefin","MetadataCountryCode":"US","PreferredMetadataLanguage":"English","EnableMetrics":false,"SaveMetadataHidden":true,"EnableGroupingIntoCollections":true,"EnableExternalContentInSuggestions":true,"EnableSlowResponseWarning":true,"MinResumePct":5,"MaxResumePct":90});
+        self.original = self.draft.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn connect_first_and_manual_credentials_only_in_sources() {
+        let mut s = Settings::default();
+        for signed_in in [false, true] {
+            let overview = s.rows(signed_in, false);
+            assert!(matches!(overview[0].op, Some(Op::Pair)));
+            assert!(matches!(overview[1].op, Some(Op::Sources)));
+            assert!(
+                !overview
+                    .iter()
+                    .any(|row| matches!(row.op, Some(Op::Login | Op::Edit(_))))
+            );
+        }
+        s.page = Page::Pair;
+        let pair = s.rows(false, true);
+        assert!(
+            pair.iter()
+                .any(|r| matches!(r.op, Some(Op::Edit(Field::Code))))
+        );
+        assert!(pair.iter().any(|r| matches!(r.op, Some(Op::Issue))));
+        assert!(!pair.iter().any(|r| matches!(
+            r.op,
+            Some(Op::Login | Op::Edit(Field::Name | Field::Password | Field::Address))
+        )));
+        s.page = Page::Sources;
+        assert!(
+            s.rows(false, false)
+                .iter()
+                .any(|r| matches!(r.op, Some(Op::Login)))
+        );
+        s.field = Some(Field::Code);
+        assert_eq!(s.input_mask("ab12-cd34"), "AB12-CD34");
+        assert!(!s.input_mask("mesh-connect://invite/TEST").contains("TEST"));
+        s.password = Zeroizing::new("secret".into());
+        s.field = Some(Field::Password);
+        assert_eq!(s.input_mask("secret"), "••••••");
+        s.leave();
+        assert!(s.password.is_empty());
+        assert!(s.field.is_none());
+    }
+    #[test]
+    fn roles_and_credential_visibility() {
+        let mut model = Settings::default();
+        assert!(
+            !model
+                .rows(true, false)
+                .iter()
+                .any(|r| matches!(r.op, Some(Op::Open(_))))
+        );
+        model.admin = true;
+        assert_eq!(
+            model
+                .rows(true, false)
+                .iter()
+                .filter(|r| matches!(r.op, Some(Op::Open(_))))
+                .count(),
+            GROUPS.len()
+        );
+        model.page = Page::Config(0);
+        model.draft = json!({"ServerName":"Bluefin","CertificatePassword":"hidden","ApiKey":"hidden","EnableRemoteAccess":true});
+        let rows = model.rows(true, false);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.value == "hidden" || r.label == "Enable Remote Access")
+        );
+        assert!(parse(&json!(2), "3.5").is_err());
+        assert!(parse(&json!(2), "-3").is_err());
+        assert_eq!(parse(&json!(2), "6"), Ok(json!(6)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires a fresh isolated Bluefin runtime and disposable test library"]
+    fn local_runtime_round_trip() {
+        use bluefin_universal::catalog;
+        use std::time::Duration;
+        let base = instance::origin().expect("The test requires the desktop launcher");
+        let media = std::env::var("QA_MEDIA_DIR").unwrap();
+        assert!(
+            std::path::Path::new(&media)
+                .join("Bluefin Fixture (2025).mp4")
+                .is_file()
+        );
+        crate::announce_device();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(matches!(
+                probe(&base).await.unwrap(),
+                Change::Probe(_, true)
+            ));
+            let pass = Zeroizing::new(uuid::Uuid::new_v4().to_string());
+            let Change::SignedIn(s, _, true) =
+                sign_in(base.clone(), "BluefinQA".into(), pass.clone(), true)
+                    .await
+                    .unwrap()
+            else {
+                panic!("administrator unavailable")
+            };
+            assert!(matches!(
+                probe(&base).await.unwrap(),
+                Change::Probe(_, false)
+            ));
+            let mut data = request(&s, "GET", GROUPS[0].1, &[], None).await.unwrap();
+            let original = data.clone();
+            data["ServerName"] = json!("Bluefin QA");
+            let Change::Document(_, saved) =
+                save(&s, 0, original.clone(), data.clone()).await.unwrap()
+            else {
+                panic!("configuration not persisted")
+            };
+            assert_eq!(saved["ServerName"], "Bluefin QA");
+            assert!(save(&s, 0, original, data).await.is_err());
+            for (_, path) in GROUPS.iter().skip(1).chain(INVENTORY.iter()) {
+                request(&s, "GET", path, &[], None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{path} {e}"));
+            }
+            request(
+                &s,
+                "POST",
+                "Library/VirtualFolders",
+                &[
+                    ("name", "Fixtures".into()),
+                    ("collectionType", "movies".into()),
+                    ("paths", media),
+                    ("refreshLibrary", "true".into()),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+            let req = catalog::Request::items(s.user, "Movie", None);
+            let mut movie = None;
+            for _ in 0..60 {
+                let result = catalog::page(&s, &req, 0).await.unwrap();
+                if let Some(found) = result
+                    .items
+                    .into_iter()
+                    .find(|t| t.name.contains("Bluefin Fixture"))
+                {
+                    movie = Some(found);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let item = movie.expect("library scan");
+            let results = catalog::search(&s, "Bluefin Fixture", &Default::default())
+                .await
+                .unwrap();
+            assert!(
+                results
+                    .shelves
+                    .iter()
+                    .flat_map(|p| &p.page.items)
+                    .any(|t| t.id == item.id)
+            );
+            if std::env::var_os("QA_DECODE_MEDIA").is_some() {
+                use bluefin_universal::service::{Command, Service};
+                let p = Service::start(s.clone(), false, None);
+                p.send(Command::Play(
+                    Box::new(item.clone()),
+                    Default::default(),
+                    None,
+                ));
+                let mut decoded = false;
+                for _ in 0..300 {
+                    if let Some(frame) = p.frame() {
+                        assert!(frame.size[0] > 0 && frame.size[1] > 0);
+                        assert_eq!(
+                            frame.rgba.len(),
+                            frame.size[0] as usize * frame.size[1] as usize * 4
+                        );
+                        decoded = true;
+                        break;
+                    }
+                    if p.snapshot().finished {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+                let status = p.snapshot();
+                let ack = p.park();
+                assert!(decoded, "No movie frame decoded. {}", status.message);
+                ack.recv_timeout(Duration::from_secs(12)).unwrap().unwrap();
+            }
+            let plan = bluefin_universal::playback::negotiate(
+                &s,
+                item,
+                Default::default(),
+                bluefin_universal::playback::Platform::Native,
+            )
+            .await
+            .unwrap();
+            bluefin_universal::playback::release(&s, &plan)
+                .await
+                .unwrap();
+            request(&s, "POST", "Sessions/Logout", &[], None)
+                .await
+                .unwrap();
+            assert!(request(&s, "GET", "Users/Me", &[], None).await.is_err());
+            let again = protocol::login(base, "BluefinQA".into(), pass.to_string())
+                .await
+                .unwrap();
+            request(&again, "POST", "Sessions/Logout", &[], None)
+                .await
+                .unwrap();
+        });
+    }
+}

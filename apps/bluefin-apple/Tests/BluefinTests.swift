@@ -389,6 +389,10 @@ final class BluefinTests: XCTestCase {
             senderEndpointId: String(repeating: "1", count: 64), senderCertificateSha256: String(repeating: "2", count: 64))
     }
 
+    private func isolatedStore() -> LibraryStore {
+        LibraryStore(loadSession: { nil }, clearSession: {})
+    }
+
     private func issuerStore() throws -> LibraryStore {
         let reference = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() +
             UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -405,9 +409,23 @@ final class BluefinTests: XCTestCase {
         session.meshSessionId = reference
         session.meshServerIdentity = connection.serverIdentity
         session.companionGeneration = UUID()
-        let store = LibraryStore(loadSession: { session }, loadConnection: { _ in connection })
-        _ = try XCTUnwrap(store.session, store.error ?? "The protected issuer fixture was not admitted")
+        // Keep account matching real, with fixture custody and no process-wide
+        // Rust owner or device Keychain entry for the synthetic issuer.
+        let store = isolatedStore()
+        store.session = try XCTUnwrap(MeshAccountAdmission.restore(session,
+            hasPendingRevocation: { id in XCTAssertEqual(id, reference); return false },
+            admit: { admitted in XCTAssertEqual(admitted.sessionId, reference) },
+            loadConnection: { id in XCTAssertEqual(id, reference); return connection }))
         return store
+    }
+
+    private func restartIssuerLifetime(_ store: LibraryStore) async {
+        // The synthetic account has no live credential to revoke. Reuse its
+        // exact identity so only the retired account context fences old work.
+        let issuer = store.session
+        store.session = nil
+        await store.signOut()
+        store.session = issuer
     }
 
     func testIssuedInvitationAcceptsNativeOnlyAndLegacyWebLaunches() throws {
@@ -658,7 +676,7 @@ final class BluefinTests: XCTestCase {
                 await withCheckedContinuation { reply = $0; entered.fulfill() }
             }
             let model = MeshPairingModel(io: io) { _ in throw CancellationError() }
-            let owner = UUID(), store = LibraryStore(loadSession: { nil })
+            let owner = UUID(), store = isolatedStore()
             XCTAssertTrue(model.claimPresentation(owner))
             XCTAssertTrue(model.restore(owner: owner, reconnectTarget: nil, reconnectContext: nil))
             let work = try XCTUnwrap(model.prepareDeviceRequest(store: store, owner: owner))
@@ -720,7 +738,7 @@ final class BluefinTests: XCTestCase {
             XCTAssertEqual(sent.count, 1, "Quiet restoration cannot invoke another enrollment or Apple passkey flow")
             try await XCTUnwrap(model.resume(owner: owner, store: store)).value
             XCTAssertEqual(sent.count, 2)
-            XCTAssertEqual(sent[0], sent[1], "Lost replies preserve the exact key, code, request ID and label")
+            XCTAssertEqual(sent.first, sent.last, "Lost replies preserve the exact key, code, request ID and label")
             XCTAssertEqual(keys, 1, "Retry cannot replace the enrolled installation key")
             model.releasePresentation(owner)
         }
@@ -728,15 +746,22 @@ final class BluefinTests: XCTestCase {
 
     func testDeviceApprovalCannotSendBeforeItsProtectedJournalIsSaved() async throws {
         let expected = deviceApprovalPreview
+        var attempted: [MeshPending] = []
         var io = isolatedIO()
         io.installationIdentity = { MeshIdentity(deviceSeed: "key", deviceId: "id", beginRequestId: "begin", finishRequestId: "old") }
         io.newFinishRequestId = { "new" }
-        io.save = { _ in throw BluefinError.message("Protected storage unavailable") }
+        io.save = { pending in
+            attempted.append(pending)
+            throw BluefinError.message("Protected storage unavailable")
+        }
         io.deviceApproval = { _ in XCTFail("An unsaved approval cannot be sent"); throw CancellationError() }
         let model = MeshPairingModel(io: io) { _ in expected }
         let owner = UUID()
         XCTAssertTrue(model.claimPresentation(owner))
-        try await XCTUnwrap(model.decode("code", owner: owner, store: LibraryStore(loadSession: { nil }))).value
+        try await XCTUnwrap(model.decode("code", owner: owner, store: isolatedStore())).value
+        XCTAssertEqual(attempted.count, 1)
+        XCTAssertEqual(attempted.first?.code, expected.code)
+        XCTAssertEqual(attempted.first?.identity.finishRequestId, "new")
         XCTAssertNil(model.pending)
         XCTAssertEqual(model.problem, "Protected storage unavailable")
         model.releasePresentation(owner)
@@ -779,17 +804,51 @@ final class BluefinTests: XCTestCase {
         io.save = { saved = $0 }
         io.deviceApproval = { _ in XCTFail("A changed account cannot spend approval"); throw CancellationError() }
         let model = MeshPairingModel(io: io) { _ in expected }
-        let owner = UUID(), store = LibraryStore(loadSession: { nil })
+        let owner = UUID(), store = isolatedStore()
         XCTAssertTrue(model.claimPresentation(owner))
         let work = try XCTUnwrap(model.decode("code", owner: owner, store: store))
         await fulfillment(of: [entered], timeout: 5)
-        store.explore()
+        let context = store.accountContext
+        await store.signOut()
+        XCTAssertNotEqual(store.accountContext, context)
         reply?.resume(returning: MeshIdentity(deviceSeed: "key", deviceId: "id", beginRequestId: "begin", finishRequestId: "old"))
         reply = nil
         await work.value
         XCTAssertNil(saved)
         XCTAssertNil(model.pending)
         model.releasePresentation(owner)
+    }
+
+    func testApprovalRechecksSavedAccountAfterInstallationKeyLookup() async throws {
+        let expected = deviceApprovalPreview
+        for locked in [false, true] {
+            var keyLoaded = false
+            let store = LibraryStore(loadSession: {
+                guard keyLoaded else { return nil }
+                if locked { throw BluefinError.message("Account vault locked") }
+                return AccountSession(server: "https://accounts.example", token: "fixture",
+                    userId: "other", username: "Other", deviceId: "other-device", allowHttp: false)
+            })
+            let original = store.accountContext
+            var io = isolatedIO()
+            io.installationIdentity = {
+                keyLoaded = true
+                return MeshIdentity(deviceSeed: "key", deviceId: "id", beginRequestId: "begin", finishRequestId: "old")
+            }
+            io.save = { _ in XCTFail("Uncertain account ownership cannot reserve an enrollment") }
+            io.deviceApproval = { _ in XCTFail("Uncertain account ownership cannot spend approval"); throw CancellationError() }
+            let model = MeshPairingModel(io: io) { _ in expected }
+            let owner = UUID()
+            XCTAssertTrue(model.claimPresentation(owner))
+            try await XCTUnwrap(model.decode("code", owner: owner, store: store)).value
+            XCTAssertTrue(keyLoaded)
+            XCTAssertEqual(store.accountContext, original)
+            XCTAssertNil(store.session)
+            XCTAssertNil(model.pending)
+            XCTAssertEqual(model.problem, locked ? "Account vault locked" :
+                "The saved account changed. Reopen Bluefin before connecting.")
+            model.releasePresentation(owner)
+        }
     }
 
     func testImportedDeviceRequestRequiresExplicitApprovalFromTheSignedInIssuer() async throws {
@@ -830,6 +889,8 @@ final class BluefinTests: XCTestCase {
         var reply: CheckedContinuation<MeshIssuedInvite, Never>?
         var io = isolatedIO()
         io.issueDeviceApproval = { _, _ in await withCheckedContinuation { reply = $0; entered.fulfill() } }
+        io.saveDelivery = { _ in XCTFail("A retired issuer cannot journal its late approval") }
+        io.deliverApproval = { _, _ in XCTFail("A retired issuer cannot deliver its late approval"); throw CancellationError() }
         let model = MeshPairingModel(io: io) { _ in expected }
         let owner = UUID()
         XCTAssertTrue(model.claimPresentation(owner))
@@ -837,7 +898,7 @@ final class BluefinTests: XCTestCase {
         let issuerContext = store.accountContext
         let work = try XCTUnwrap(model.approveDevice(store: store, owner: owner))
         await fulfillment(of: [entered], timeout: 5)
-        await store.signOut()
+        await restartIssuerLifetime(store)
         XCTAssertNotEqual(store.accountContext, issuerContext, "The issuer account lifetime must actually retire")
         reply?.resume(returning: MeshIssuedInvite(code: "late", link: "https://accounts.example/#bluefin-connect=late",
             expiresAtUnixMs: UInt64(Date().addingTimeInterval(240).timeIntervalSince1970 * 1_000),
@@ -846,6 +907,7 @@ final class BluefinTests: XCTestCase {
         await work.value
         XCTAssertNil(model.approvalInvitation)
         XCTAssertNil(model.approvedDeviceLabel)
+        XCTAssertFalse(model.deliveryPending)
         model.releasePresentation(owner)
     }
 
@@ -959,11 +1021,13 @@ final class BluefinTests: XCTestCase {
         let model = MeshPairingModel(io: io) { _ in
             await withCheckedContinuation { reply = $0; entered.fulfill() }
         }
-        let owner = UUID(), store = LibraryStore(loadSession: { nil })
+        let owner = UUID(), store = isolatedStore()
         XCTAssertTrue(model.claimPresentation(owner))
         let work = try XCTUnwrap(model.decode("MC1-original-fixture", owner: owner, store: store))
         await fulfillment(of: [entered], timeout: 5)
-        store.explore()
+        let context = store.accountContext
+        await store.signOut()
+        XCTAssertNotEqual(store.accountContext, context)
         reply?.resume(returning: preview)
         reply = nil
         await work.value
@@ -1012,7 +1076,7 @@ final class BluefinTests: XCTestCase {
             XCTAssertEqual(sent.count, 1, "Quiet restoration does not resubmit a network request")
             try await XCTUnwrap(model.resume(owner: owner, store: store)).value
             XCTAssertEqual(sent.count, 2)
-            XCTAssertEqual(sent[0], sent[1])
+            XCTAssertEqual(sent.first, sent.last)
             model.releasePresentation(owner)
             let reopened = MeshPairingModel(io: io) { _ in expected }
             let nextOwner = UUID()
@@ -1022,7 +1086,7 @@ final class BluefinTests: XCTestCase {
             XCTAssertEqual(sent.count, 2)
             try await XCTUnwrap(reopened.resume(owner: nextOwner, store: store)).value
             XCTAssertEqual(sent.count, 3)
-            XCTAssertEqual(sent[0], sent[2], "Reopening retains the exact key, code, request and label")
+            XCTAssertEqual(sent.first, sent.last, "Reopening retains the exact key, code, request and label")
             XCTAssertEqual(identities, 1)
             XCTAssertEqual(allocations, 1)
             reopened.releasePresentation(nextOwner)
@@ -1238,7 +1302,7 @@ final class BluefinTests: XCTestCase {
         XCTAssertTrue(reopened.restore(owner: next, reconnectTarget: nil, reconnectContext: nil))
         try await XCTUnwrap(reopened.resume(owner: next, store: store)).value
         XCTAssertEqual(sent.count, 2)
-        XCTAssertEqual(sent[0], sent[1], "Restart retains exact device key, capability, label and request ID")
+        XCTAssertEqual(sent.first, sent.last, "Restart retains exact device key, capability, label and request ID")
         XCTAssertEqual(allocations, 1)
         reopened.releasePresentation(next)
     }
@@ -1293,9 +1357,9 @@ final class BluefinTests: XCTestCase {
         XCTAssertEqual(sent.count, 1)
         try await XCTUnwrap(model.pollApprovalReturn(store: store, owner: owner)).value
         XCTAssertEqual(sent.count, 2)
-        XCTAssertEqual(sent[0], sent[1])
+        XCTAssertEqual(sent.first, sent.last)
         let context = store.accountContext
-        await store.signOut()
+        await restartIssuerLifetime(store)
         XCTAssertNotEqual(store.accountContext, context)
         try await XCTUnwrap(model.pollApprovalReturn(store: store, owner: owner)).value
         XCTAssertEqual(sent.count, 2, "A retired account cannot send its saved approval")
@@ -1543,7 +1607,7 @@ final class BluefinTests: XCTestCase {
         io.persistApprovalReturn = { _, _ in XCTFail("A retired context cannot acknowledge a new delivery"); throw CancellationError() }
         io.deviceApproval = { _ in XCTFail("A retired context cannot spend approval"); throw CancellationError() }
         let model = MeshPairingModel(io: io) { _ in self.deviceApprovalPreview }
-        let owner = UUID(), store = LibraryStore(loadSession: { nil })
+        let owner = UUID(), store = isolatedStore()
         XCTAssertTrue(model.claimPresentation(owner))
         try await XCTUnwrap(model.prepareDeviceRequest(store: store, owner: owner)).value
         let work = try XCTUnwrap(model.pollApprovalReturn(store: store, owner: owner))

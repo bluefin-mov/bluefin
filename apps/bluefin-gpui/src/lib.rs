@@ -7,7 +7,13 @@ mod host;
 #[cfg(not(target_family = "wasm"))]
 #[path = "desktop.rs"]
 mod host;
+mod instance;
+#[cfg(not(target_family = "wasm"))]
+mod local_owner;
+mod pairing;
+mod plex_source;
 mod search_input;
+mod settings;
 mod texture;
 use catalog::{Action, Availability, Shelf, Sort, Tile};
 use gpui::{
@@ -46,6 +52,10 @@ fn nav_icon(shelf: Shelf) -> gpui::Svg {
         Shelf::Guide => "M3 5h18v16H3zM3 10h18M8 2v6M16 2v6M7 14h3M14 14h3M7 18h3",
         Shelf::Search => "M16 16l6 6M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0",
         Shelf::Sources => "M4 5h16M4 12h16M4 19h16M8 2v6M16 9v6M10 16v6",
+        Shelf::Settings => "M4 6h16M4 12h16M4 18h16M9 3v6M15 9v6M9 15v6",
+        Shelf::Series => "M3 5h18v13H3zM9 21h6",
+        Shelf::Sports => "M3 5h18v14H3zM12 5v14M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+        Shelf::Collections => "M3 8h18v12H3zM5 5h14M8 2h8",
         Shelf::More => "M4 12h1M11 12h1M18 12h1",
     };
     gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes())
@@ -87,7 +97,11 @@ struct Bluefin {
     in_menu: bool,
     television: bool,
     error: String,
-    player: Option<host::Player>,
+    settings: settings::Settings,
+    library: instance::Library,
+    on_device: instance::Library,
+    plex: plex_source::Library,
+    player: Option<instance::Player>,
     playing: Option<Tile>,
     frame: Option<Arc<RenderImage>>,
     bunny: Arc<RenderImage>,
@@ -109,7 +123,7 @@ impl Bluefin {
             Ok(p) => (p, String::new()),
             Err(e) => (Availability::default(), e),
         };
-        Self {
+        let mut root = Self {
             items: catalog::load(&preferences),
             order: catalog::ordered(&preferences.order),
             preferences,
@@ -142,6 +156,10 @@ impl Bluefin {
             television: std::env::args().any(|a| a == "--television"),
             #[cfg(target_family = "wasm")]
             television: false,
+            settings: settings::Settings::startup(),
+            library: Default::default(),
+            on_device: Default::default(),
+            plex: Default::default(),
             player: None,
             playing: None,
             frame: None,
@@ -169,7 +187,9 @@ impl Bluefin {
             mark: decode(include_bytes!(
                 "../../bluefin-universal/assets/bluefin-mark.png"
             )),
-        }
+        };
+        root.launch_invitation();
+        root
     }
     fn reset_scroll(&mut self) {
         self.scroll = ScrollHandle::new();
@@ -178,6 +198,12 @@ impl Bluefin {
         if let Some(i) = editions::index(self.shelf) {
             self.editions[i].leave();
         }
+        if self.shelf == Shelf::Settings {
+            self.finish_field(false);
+            self.settings.leave();
+        }
+        self.library.ancestors.clear();
+        self.on_device.ancestors.clear();
         self.shelf = shelf;
         self.selected = 0;
         self.parent = None;
@@ -194,7 +220,18 @@ impl Bluefin {
         self.reset_scroll();
     }
     fn results(&self) -> Vec<&Tile> {
-        catalog::results(
+        let local = self
+            .on_device
+            .rows
+            .iter()
+            .chain(&self.library.rows)
+            .chain(&self.plex.rows)
+            .filter(|t| {
+                (self.category.is_empty() || self.category == t.category)
+                    && (self.source.is_empty() || self.source == t.source)
+                    && self.parent.as_ref().is_none_or(|p| p.source == t.source)
+            });
+        let public = catalog::results(
             &self.items,
             self.shelf,
             &self.query,
@@ -205,20 +242,71 @@ impl Bluefin {
                 .map(|t| (t.source.as_str(), t.id.as_str())),
             self.sort,
         )
-        .into_iter()
-        .filter(|t| self.creator.is_empty() || t.subtitle == self.creator)
-        .filter(|t| {
-            self.parent.is_some()
-                || editions::index(self.shelf).is_none_or(|i| {
-                    self.editions[i].topic.is_empty() || t.source == "internet-archive"
-                })
-        })
-        .collect()
+        .into_iter();
+        let mut rows: Vec<_> = local
+            .chain(public)
+            .filter(|t| self.creator.is_empty() || t.subtitle == self.creator)
+            .filter(|t| {
+                self.parent.is_some()
+                    || editions::index(self.shelf).is_none_or(|i| {
+                        self.editions[i].topic.is_empty() || t.source == "internet-archive"
+                    })
+            })
+            .collect();
+        match self.sort {
+            Sort::Featured => (),
+            Sort::Title => rows.sort_by_cached_key(|t| t.title.to_lowercase()),
+            Sort::Creator => {
+                rows.sort_by_cached_key(|t| (t.subtitle.to_lowercase(), t.title.to_lowercase()))
+            }
+        }
+        rows
+    }
+    fn up_folder(&mut self) {
+        self.parent = self.library.ancestors.pop();
+        self.on_device.ancestors = self.library.ancestors.clone();
+        self.selected = 0;
+        self.reset_scroll();
     }
     fn activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
         self.error.clear();
         self.searching = false;
         self.detail = None;
+        if matches!(
+            tile.source.as_str(),
+            instance::LIBRARY | instance::DEVICE | plex_source::SOURCE
+        ) {
+            if tile.action == Action::Browse {
+                if let Some(old) = self.parent.replace(tile) {
+                    self.library.ancestors.push(old);
+                    self.on_device.ancestors = self.library.ancestors.clone();
+                }
+                self.selected = 0;
+                self.reset_scroll();
+            } else if tile.source == plex_source::SOURCE {
+                if self.plex.rows.iter().any(|row| {
+                    row.id == tile.id
+                        && row.source_url == tile.source_url
+                        && !row.source_url.is_empty()
+                }) {
+                    cx.open_url(&tile.source_url);
+                }
+            } else {
+                let owner = if tile.source == instance::DEVICE {
+                    &self.on_device
+                } else {
+                    &self.library
+                };
+                match owner.play(&tile) {
+                    Ok(player) => {
+                        self.player = Some(player);
+                        self.playing = Some(tile);
+                    }
+                    Err(e) => self.error = e,
+                }
+            }
+            return;
+        }
         let prefs = match host::preferences() {
             Ok(p) => p,
             Err(e) => {
@@ -233,7 +321,7 @@ impl Bluefin {
         match tile.action {
             Action::Play => match host::Player::new(&tile) {
                 Ok(p) => {
-                    self.player = Some(p);
+                    self.player = Some(instance::Player::Public(p));
                     self.playing = Some(tile);
                 }
                 Err(e) => self.error = e,
@@ -249,7 +337,7 @@ impl Bluefin {
                 }
                 Err(e) => self.error = e,
             },
-            Action::Chapters => {
+            Action::Chapters | Action::Browse => {
                 self.parent = Some(tile);
                 self.selected = 0;
                 self.reset_scroll();
@@ -338,6 +426,12 @@ impl Bluefin {
             self.browse(Shelf::Search);
         } else if self.searching {
             match key {
+                "escape" | "back" | "down" | "tab" | "enter" if self.shelf == Shelf::Settings => {
+                    self.finish_field(!matches!(key, "escape" | "back"));
+                    if matches!(key, "tab" | "enter" | "down") {
+                        self.settings_key("down");
+                    }
+                }
                 "escape" | "down" | "enter" | "tab" => {
                     self.searching = false;
                     self.marked = None;
@@ -393,6 +487,8 @@ impl Bluefin {
             if delta != 0 {
                 self.browse(tabs[(current as i32 + delta).rem_euclid(5) as usize]);
             }
+        } else if self.shelf == Shelf::Settings {
+            self.settings_key(key);
         } else if self.shelf == Shelf::More {
             match key {
                 "tab" | "escape" | "back" | "left" => self.in_menu = true,
@@ -442,12 +538,7 @@ impl Bluefin {
             }
             self.scroll.scroll_to_item(self.selected);
         } else if self.shelf == Shelf::Guide {
-            let channels: Vec<_> = self
-                .items
-                .iter()
-                .filter(|t| t.shelf == Shelf::Live && t.category == "Television")
-                .cloned()
-                .collect();
+            let channels: Vec<_> = self.live_channels().cloned().collect();
             match key {
                 "tab" | "escape" | "back" | "left" => self.in_menu = true,
                 "up" => self.selected = self.selected.saturating_sub(1),
@@ -457,7 +548,9 @@ impl Bluefin {
                         self.activate(tile.clone(), cx);
                     }
                 }
-                "right" if self.preferences.live => self.browse(Shelf::Live),
+                "right" if self.preferences.live || self.library.session.is_some() => {
+                    self.browse(Shelf::Live)
+                }
                 "right" => self.browse(Shelf::Sources),
                 "r" if self.preferences.live => self.request_guide(),
                 _ => return,
@@ -472,13 +565,16 @@ impl Bluefin {
             let count = self.results().len();
             match key {
                 "escape" | "back" if self.parent.is_some() => {
-                    self.parent = None;
-                    self.selected = 0;
+                    self.up_folder();
                 }
                 "back" | "escape" | "left" if self.shelf == Shelf::Live => {
                     self.browse(Shelf::Guide)
                 }
                 "tab" | "left" | "escape" => self.in_menu = true,
+                "pagedown" if self.library.has_more() || self.on_device.has_more() => {
+                    self.library.next();
+                    self.on_device.next();
+                }
                 "pagedown" if editions::index(self.shelf).is_some() && self.parent.is_none() => {
                     if let Some(i) = editions::index(self.shelf)
                         && (self.editions[i].next.is_some() || !self.editions[i].error.is_empty())
@@ -634,14 +730,23 @@ impl Bluefin {
             );
         }
         if side {
-            rail = rail
-                .child(div().flex_1())
-                .child(div().px_3().py_2().text_xs().child("Your public library"));
+            rail =
+                rail.child(div().flex_1())
+                    .child(div().px_3().py_2().text_xs().child(
+                        if self.library.session.is_some() {
+                            "Your library"
+                        } else {
+                            "Your public library"
+                        },
+                    ));
         }
         rail
     }
     fn artwork(&self, t: &Tile) -> Option<Arc<RenderImage>> {
         match (t.source.as_str(), t.parent.as_deref().unwrap_or(&t.id)) {
+            (instance::LIBRARY, _) => self.library.image(t),
+            (instance::DEVICE, _) => self.on_device.image(t),
+            (plex_source::SOURCE, _) => self.plex.images.get(&t.id).cloned(),
             ("internet-archive", id) => self.editions[editions::index(t.shelf)?]
                 .images
                 .get(id)
@@ -659,13 +764,13 @@ impl Bluefin {
         let focus = self.focus.clone();
         let text = if self.query.is_empty() {
             if self.searching {
-                "│ Titles, creators, sources…".to_owned()
+                "| Titles, creators, sources…".to_owned()
             } else {
                 "Titles, creators, sources…".to_owned()
             }
         } else if self.searching {
             let offset = search_input::byte_offset(&self.query, self.text_selection.end);
-            format!("{}│{}", &self.query[..offset], &self.query[offset..])
+            format!("{}|{}", &self.query[..offset], &self.query[offset..])
         } else {
             self.query.clone()
         };
@@ -1106,7 +1211,9 @@ impl Bluefin {
             .gap_3()
             .px_2();
         let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
-        let title = if !self.creator.is_empty() {
+        let title = if self.shelf == Shelf::Settings {
+            self.settings.title()
+        } else if !self.creator.is_empty() {
             self.creator.as_str()
         } else {
             self.parent
@@ -1155,6 +1262,7 @@ impl Bluefin {
                 .when(
                     self.shelf != Shelf::Search
                         && self.shelf != Shelf::More
+                        && self.shelf != Shelf::Settings
                         && self.shelf != Shelf::Sources
                         && self.shelf != Shelf::Guide,
                     |d| {
@@ -1167,6 +1275,31 @@ impl Bluefin {
                     },
                 ),
         );
+        if self.shelf == Shelf::Settings {
+            return list.child(header).child(self.settings_view(ink, cx));
+        }
+        if home {
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(self.button("local-setup", "Bluefin Connect", ink).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.open_instance();
+                            cx.notify()
+                        }),
+                    ))
+                    .child(
+                        self.button("local-settings", "Settings", ink)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.browse(Shelf::Settings);
+                                cx.notify()
+                            })),
+                    ),
+            );
+        }
         if self.shelf == Shelf::More {
             return list
                 .child(header)
@@ -1182,8 +1315,65 @@ impl Bluefin {
                 .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
                 .child(self.sources(ink, cx));
         }
-        if self.shelf == Shelf::Search {
+        if self.shelf == Shelf::Search && self.parent.is_none() {
             header = header.child(self.search_field(ink, cx));
+        }
+        if !self.plex.error.is_empty() {
+            header = header.child(div().text_sm().child(format!("Plex · {}", self.plex.error)));
+        }
+        if self.library.busy() || self.on_device.busy() {
+            header = header.child(div().text_sm().child("Loading your library…"));
+        }
+        if !self.on_device.error.is_empty() {
+            header = header.child(self.on_device.error.clone());
+        }
+        if !self.library.error.is_empty() {
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.library.error.clone())
+                    .child(
+                        self.button("retry-library", "Retry", ink)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library.refresh();
+                                this.on_device.refresh();
+                                cx.notify()
+                            })),
+                    ),
+            );
+        }
+        if self.library.has_more() || self.on_device.has_more() {
+            header = header.child(
+                div().flex().child(
+                    self.button("next-library", "Load more from your library", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.library.next();
+                            this.on_device.next();
+                            cx.notify()
+                        })),
+                ),
+            );
+        }
+        if self.library.session.is_none()
+            && self.plex.server.is_none()
+            && matches!(
+                self.shelf,
+                Shelf::Collections | Shelf::Series | Shelf::Sports
+            )
+        {
+            header = header.child(
+                div()
+                    .flex()
+                    .child(self.button("add-library", "Bluefin Connect", ink).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.open_instance();
+                            cx.notify()
+                        }),
+                    )),
+            );
         }
         if !self.creator.is_empty() {
             header = header.child(self.button("back-artist", "‹ All artists", ink).on_click(
@@ -1228,17 +1418,19 @@ impl Bluefin {
         if self.parent.is_some() {
             header = header
                 .child(
-                    self.button("back-books", "‹ All books", ink)
+                    self.button("back-books", "‹ Back", ink)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.parent = None;
-                            this.selected = 0;
+                            this.up_folder();
                             cx.notify();
                         })),
                 )
                 .child(
-                    div()
-                        .text_sm()
-                        .child("Every chapter supplied by the publisher, in its original order."),
+                    div().text_sm().child(
+                        self.parent
+                            .as_ref()
+                            .map(|t| t.subtitle.clone())
+                            .unwrap_or_default(),
+                    ),
                 );
         } else if !home || self.all_titles {
             let mut categories = Vec::new();
@@ -1425,7 +1617,7 @@ impl Bluefin {
         let hero = discovery
             && matches!(
                 self.shelf,
-                Shelf::Home | Shelf::Movies | Shelf::Books | Shelf::Audiobooks
+                Shelf::Home | Shelf::Movies | Shelf::Series | Shelf::Books | Shelf::Audiobooks
             )
             && self.query.is_empty()
             && self.category.is_empty()
@@ -1689,9 +1881,19 @@ impl Bluefin {
             Err(e) => self.guide.error = e,
         }
     }
+    fn live_channels(&self) -> impl Iterator<Item = &Tile> {
+        self.on_device
+            .rows
+            .iter()
+            .chain(&self.library.rows)
+            .chain(&self.items)
+            .filter(|t| {
+                t.shelf == Shelf::Live && matches!(t.category.as_str(), "Television" | "TvChannel")
+            })
+    }
     fn guide(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let mut page = div().flex().flex_col().gap_3();
-        if !self.preferences.live {
+        if !self.preferences.live && self.library.session.is_none() {
             return page
                 .child("Turn on public live TV in Sources to see the guide.")
                 .child(
@@ -1705,9 +1907,24 @@ impl Bluefin {
         page = page.child(div().flex().flex_wrap().items_center().gap_2()
                 .child(self.button("explore-live", "Explore TV & radio", ink).on_click(cx.listener(|this, _, _, cx| { this.browse(Shelf::Live); cx.notify(); })))
                 .child(div().flex_1().text_sm().child("Broadcaster programmes · All times UTC"))
-                .child(self.button("refresh-guide", "Refresh", ink).on_click(cx.listener(|this, _, _, cx| { this.request_guide(); cx.notify(); }))))
+                .child(self.button("refresh-guide", "Refresh", ink).on_click(cx.listener(|this, _, _, cx| { if this.preferences.live {this.request_guide();} this.library.refresh(); this.on_device.refresh(); cx.notify(); }))))
             .child(div().text_sm().child("Schedules are supplied by the broadcaster and can change. Select a programme to watch its live channel."));
-        if self.guide.pending.is_some() {
+        if !self.library.error.is_empty() {
+            page = page.child(div().text_sm().child(self.library.error.clone()));
+        }
+        if self.library.has_more() || self.on_device.has_more() {
+            page = page.child(
+                div().flex().child(
+                    self.button("guide-more", "Load more channels", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.library.next();
+                            this.on_device.next();
+                            cx.notify()
+                        })),
+                ),
+            )
+        }
+        if self.guide.pending.is_some() || self.library.busy() {
             page = page.child(div().p_3().child("Loading broadcaster schedules…"));
         }
         if !self.guide.error.is_empty() {
@@ -1719,12 +1936,7 @@ impl Bluefin {
                     .child(self.guide.error.clone()),
             );
         }
-        for (i, channel) in self
-            .items
-            .iter()
-            .filter(|t| t.shelf == Shelf::Live && t.category == "Television")
-            .enumerate()
-        {
+        for (i, channel) in self.live_channels().enumerate() {
             let tile = channel.clone();
             let url = channel.source_url.clone();
             let mut section = div()
@@ -1759,15 +1971,19 @@ impl Bluefin {
                                     cx.notify();
                                 })),
                         )
-                        .child(
-                            self.button("guide-source", "Broadcaster ↗", ink)
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        ),
+                        .when(!url.is_empty(), |d| {
+                            d.child(
+                                self.button("guide-source", "Broadcaster ↗", ink)
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            )
+                        }),
                 );
             let programs: Vec<_> = self
                 .guide
                 .programs
                 .iter()
+                .chain(&self.library.programs)
+                .chain(&self.on_device.programs)
                 .filter(|p| p.channel_id == channel.id)
                 .collect();
             if programs.is_empty() && self.guide.pending.is_none() {
@@ -1870,18 +2086,20 @@ impl Bluefin {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        self.button(
-                            "detail-source",
-                            if t.shelf == Shelf::Live {
-                                "Broadcaster & schedule ↗"
-                            } else {
-                                "Open source ↗"
-                            },
-                            ink,
+                    .when(!url.is_empty(), |d| {
+                        d.child(
+                            self.button(
+                                "detail-source",
+                                if t.shelf == Shelf::Live {
+                                    "Broadcaster & schedule ↗"
+                                } else {
+                                    "Open source ↗"
+                                },
+                                ink,
+                            )
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
                         )
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                    ),
+                    }),
             )
             .child(div().text_sm().child(t.credit.clone()))
     }
@@ -2079,10 +2297,32 @@ impl Bluefin {
 }
 impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.settings_tick(cx);
+        self.pairing_tick(w, cx);
+        if self
+            .parent
+            .as_ref()
+            .is_none_or(|p| p.source == plex_source::SOURCE)
+            && self
+                .plex
+                .update(self.shelf, &self.query, self.parent.as_ref())
+        {
+            self.plex.notify_on_completion(cx);
+        }
+        for (source, library) in [
+            (instance::LIBRARY, &mut self.library),
+            (instance::DEVICE, &mut self.on_device),
+        ] {
+            if self.parent.as_ref().is_none_or(|t| t.source == source)
+                && library.update(self.shelf, &self.query, self.parent.as_ref())
+            {
+                library.notify_on_completion(cx);
+            }
+        }
         if let Some(i) = editions::index(self.shelf)
             && self.editions[i].poll(&self.preferences, self.shelf, &mut self.items)
         {
-            w.request_animation_frame();
+            self.editions[i].notify_on_completion(cx);
         }
         if self.shelf == Shelf::Guide && self.preferences.live && !self.guide.loaded {
             self.request_guide();
@@ -2100,8 +2340,8 @@ impl Render for Bluefin {
                 Err(e) => self.guide.error = e,
             }
         }
-        if self.guide.pending.is_some() {
-            w.request_animation_frame();
+        if let Some(job) = &mut self.guide.pending {
+            job.notify_on_completion(cx);
         }
         if let Some(reader) = &mut self.reader {
             if let Some(result) = reader.pending.as_ref().and_then(host::Pending::poll) {
@@ -2118,8 +2358,8 @@ impl Render for Bluefin {
                     Err(e) => self.error = e,
                 }
             }
-            if reader.pending.is_some() {
-                w.request_animation_frame();
+            if let Some(job) = &mut reader.pending {
+                job.notify_on_completion(cx);
             }
         }
         let dark = matches!(
@@ -2164,7 +2404,24 @@ impl Render for Bluefin {
         }
     }
 }
+#[cfg(not(target_family = "wasm"))]
+fn announce_device() {
+    use std::io::Write;
+    if instance::origin().is_some() {
+        let mut output = std::io::stdout().lock();
+        writeln!(
+            output,
+            "BLUEFIN-DEVICE {}",
+            bluefin_universal::protocol::device_id()
+        )
+        .expect("Bluefin runtime pipe");
+        output.flush().expect("Bluefin runtime handshake");
+    }
+}
+
 pub fn run() {
+    #[cfg(not(target_family = "wasm"))]
+    announce_device();
     #[cfg(target_family = "wasm")]
     let app = gpui_platform::single_threaded_web();
     #[cfg(not(target_family = "wasm"))]
@@ -2220,6 +2477,12 @@ fn capture_layouts() {
         ("books-phone", 390., 844., false, Shelf::Books),
         ("audiobooks", 1180., 760., false, Shelf::Audiobooks),
         ("movies", 1180., 760., false, Shelf::Movies),
+        ("settings", 1180., 760., false, Shelf::Settings),
+        ("settings-phone-dark", 390., 844., false, Shelf::Settings),
+        ("settings-tv", 1280., 720., true, Shelf::Settings),
+        ("connect-phone", 390., 844., false, Shelf::Settings),
+        ("connect-tv-dark", 1280., 720., true, Shelf::Settings),
+        ("source-options", 390., 844., false, Shelf::Settings),
         ("music", 1180., 760., false, Shelf::Music),
         ("music-phone", 390., 844., false, Shelf::Music),
         ("all-books", 1180., 760., false, Shelf::Books),
@@ -2265,6 +2528,16 @@ fn capture_layouts() {
                         } else {
                             root.editions[i].started = true;
                         }
+                    }
+                    if name.starts_with("settings") {
+                        root.settings.populate_fixture();
+                    }
+                    if name == "source-options" {
+                        root.settings_key("down");
+                        root.settings_key("enter");
+                    }
+                    if name.starts_with("connect-") {
+                        root.open_instance();
                     }
                     if name == "all-books" {
                         root.all_titles = true;
@@ -2373,6 +2646,13 @@ fn remote_navigation_and_unicode_input_are_usable() {
             assert_eq!(root.selected, 1);
             root.key(&event("enter"), w, cx);
             assert_eq!(root.shelf, Shelf::Movies);
+            root.browse(Shelf::Settings);
+            root.key(&event("enter"), w, cx);
+            assert_eq!(root.settings.title(), "Bluefin Connect");
+            root.key(&event("escape"), w, cx);
+            root.key(&event("down"), w, cx);
+            root.key(&event("enter"), w, cx);
+            assert_eq!(root.settings.title(), "Sources");
             root.preferences.live = true;
             root.browse(Shelf::Guide);
             root.key(&event("right"), w, cx);
