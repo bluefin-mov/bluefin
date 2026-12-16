@@ -1,9 +1,20 @@
 use super::catalog::{Availability, Shelf, Tile};
+#[cfg(target_os = "tvos")]
+use super::television::{load_preferences, save_preferences};
 #[cfg(not(target_os = "tvos"))]
 use bluefin_universal::{public_playback::Service, service::Command};
 use bluefin_universal::{public_playback::Source, public_preferences::Preferences};
+#[cfg(not(target_os = "tvos"))]
+fn load_preferences() -> Result<Preferences, String> {
+    Preferences::load()
+}
+#[cfg(not(target_os = "tvos"))]
+fn save_preferences(prefs: &Preferences) -> Result<(), String> {
+    prefs.save()
+}
+
 pub fn preferences() -> Result<Availability, String> {
-    let p = Preferences::load()?;
+    let p = load_preferences()?;
     Ok(Availability {
         enabled: p.enabled,
         live: p.free_tv,
@@ -25,17 +36,17 @@ pub fn save_sources(
     country: &str,
     sources: &std::collections::BTreeMap<String, bool>,
 ) -> Result<(), String> {
-    let mut p = Preferences::load()?;
+    let mut p = load_preferences()?;
     p.enabled = enabled;
     p.free_tv = live;
     p.country = country.into();
     p.sources = sources.clone();
-    p.save()
+    save_preferences(&p)
 }
 pub fn save_order(order: &[String]) -> Result<(), String> {
-    let mut p = Preferences::load()?;
+    let mut p = load_preferences()?;
     p.tab_order = order.to_vec();
-    p.save()
+    save_preferences(&p)
 }
 pub type Pending = super::instance::Job<serde_json::Value>;
 pub fn read_book(item: &Tile) -> Result<Pending, String> {
@@ -128,15 +139,15 @@ pub fn edition(input: serde_json::Value) -> Result<Pending, String> {
 }
 
 pub fn save_top_bar(top: bool) -> Result<(), String> {
-    let mut prefs = Preferences::load()?;
+    let mut prefs = load_preferences()?;
     prefs.gpui_top_bar = Some(top);
-    prefs.save()
+    save_preferences(&prefs)
 }
 
 pub fn save_favorites(favorites: &std::collections::BTreeSet<String>) -> Result<(), String> {
-    let mut prefs = Preferences::load()?;
+    let mut prefs = load_preferences()?;
     prefs.public_channel_favorites = favorites.clone();
-    prefs.save()
+    save_preferences(&prefs)
 }
 
 pub fn directory(input: serde_json::Value) -> Result<Pending, String> {

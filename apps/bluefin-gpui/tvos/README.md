@@ -43,6 +43,13 @@ has its own signing identity requirement. A debug build also accepts
 `--gpui --gpui-navigation-check` for a deterministic sequence through the key
 dispatcher. That sequence avoids playback and changes no saved preferences.
 
+The remote tests check that focus and page changes are visible, long-press
+opens details, and Back returns to the existing Apple interface. Enable the
+test scheme environment variable `BLUEFIN_LIVE_PLAYBACK=1` to exercise playback
+from details using a public video. This optional check uses the network.
+TV navigation choices and source preferences are saved in UserDefaults with
+the same validation as the desktop profile. Private credentials stay separate.
+
 The port is experimental. AVKit accepts HTTPS streams validated by the public
 catalog. Connected library playback, persistent Apple credentials, native
 Connect and other Apple integrations remain in the Apple interface. This
