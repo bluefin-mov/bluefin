@@ -1,0 +1,861 @@
+use super::*;
+
+fn local_time(stamp: &str, fmt: &str) -> Option<String> {
+    DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|t| t.with_timezone(&Local).format(fmt).to_string())
+}
+fn status(row: &Value) -> String {
+    let s = &row["status"];
+    let detail = text(s, "detail");
+    match text(s, "state") {
+        "in" => {
+            let mut parts = vec!["Live".to_string()];
+            if !detail.is_empty() && detail != "In Progress" {
+                parts.push(detail.to_string());
+            } else if let Some(period) = s["period"].as_u64() {
+                parts.push(format!("Period {period}"));
+            }
+            if let Some(clock) = s["clock"].as_str().filter(|v| !detail.contains(v)) {
+                parts.push(clock.into());
+            }
+            parts.join("  ·  ")
+        }
+        "pre"
+            if ["postponed", "delayed", "cancel", "suspend"]
+                .iter()
+                .any(|v| detail.to_ascii_lowercase().contains(v)) =>
+        {
+            detail.into()
+        }
+        "pre" => local_time(text(row, "date"), "%a, %b %-d  ·  %-I:%M %p").unwrap_or_else(|| {
+            if detail.is_empty() {
+                "Scheduled"
+            } else {
+                detail
+            }
+            .to_owned()
+        }),
+        "post" if detail.is_empty() => "Final".into(),
+        _ if detail.is_empty() => local_time(text(row, "date"), "%a, %b %-d  ·  %-I:%M %p")
+            .unwrap_or_else(|| "Status unavailable".into()),
+        _ => detail.to_owned(),
+    }
+}
+fn team(c: &Value, side: &str) -> String {
+    let Some(p) = list(c, "participants").iter().find(|p| p["side"] == side) else {
+        return String::new();
+    };
+    p["abbreviation"]
+        .as_str()
+        .unwrap_or_else(|| text(p, "name"))
+        .to_owned()
+}
+fn segment_line(p: &Value) -> String {
+    list(p, "segments")
+        .iter()
+        .map(|s| {
+            let mut value = text(s, "value").to_owned();
+            if let Some(tie) = s["tiebreak"].as_str() {
+                value.push_str(&format!(" ({tie})"));
+            }
+            if let Some(label) = s["label"].as_str() {
+                format!("{label}  {value}")
+            } else if let Some(period) = s["period"].as_u64() {
+                format!("P{period}  {value}")
+            } else {
+                value
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ")
+}
+fn play_line(play: &Value, away: &str, home: &str) -> String {
+    let mut parts = Vec::new();
+    if let Some(n) = play["period"].as_u64() {
+        parts.push(format!("P{n}"));
+    }
+    if let Some(clock) = play["clock"].as_str() {
+        parts.push(clock.to_owned());
+    }
+    if let (Some(a), Some(h)) = (play["awayScore"].as_str(), play["homeScore"].as_str()) {
+        parts.push(format!("{away} {a}  –  {home} {h}"));
+    }
+    parts.join("  ·  ")
+}
+
+// The same rows supply click targets and directional focus, even as a refresh
+// changes the number of games or a tournament advances to the next page.
+struct View<'a, 'cx> {
+    app: &'a Bluefin,
+    cx: &'a mut Context<'cx, Bluefin>,
+    ink: u32,
+    wide: bool,
+    rows: Vec<gpui::AnyElement>,
+    commands: Vec<Vec<Command>>,
+    current: Vec<Command>,
+}
+impl View<'_, '_> {
+    fn button(&mut self, command: Command) -> gpui::Stateful<gpui::Div> {
+        let focus = (self.rows.len(), self.current.len());
+        let selected = !self.app.in_menu && self.app.sports.page.focus == focus;
+        let ink = self.ink;
+        self.current.push(command.clone());
+        div()
+            .id(gpui::SharedString::from(format!(
+                "sports-{}-{command:?}",
+                focus.0
+            )))
+            .flex()
+            .items_center()
+            .min_h(px(44.))
+            .min_w(px(44.))
+            .gap_2()
+            .rounded_lg()
+            .border_2()
+            .border_color(if selected { rgb(ink) } else { rgba(0) })
+            .bg(rgba((ink << 8) | 17))
+            .hover(move |d| d.bg(rgba((ink << 8) | 32)))
+            .cursor_pointer()
+            .px_3()
+            .py_2()
+            .on_click(self.cx.listener(move |app, _, _, cx| {
+                app.in_menu = false;
+                app.sports.page.focus = focus;
+                app.sports_action(command.clone(), cx)
+            }))
+    }
+    fn pill(
+        &mut self,
+        command: Command,
+        label: impl Into<gpui::SharedString>,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.button(command)
+            .flex_none()
+            .justify_center()
+            .rounded_full()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label.into())
+    }
+    fn add(&mut self, content: impl IntoElement) {
+        self.rows.push(content.into_any_element());
+        self.commands.push(std::mem::take(&mut self.current));
+    }
+    fn read(&mut self, content: gpui::Div) {
+        let selected = !self.app.in_menu && self.app.sports.page.focus.0 == self.rows.len();
+        self.current.push(Command::Read);
+        self.add(content.flex_none().border_l_2().border_color(if selected {
+            rgb(self.ink)
+        } else {
+            rgba(0)
+        }));
+    }
+    fn heading(&mut self, title: impl Into<gpui::SharedString>) {
+        self.add(
+            div()
+                .flex_none()
+                .pt_2()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        );
+    }
+    fn message(&mut self, message: impl Into<gpui::SharedString>) {
+        self.add(div().flex_none().text_sm().child(message.into()));
+    }
+    fn toolbar(&mut self) {
+        let s = &self.app.sports;
+        let page = &s.page;
+        let id = text(&page.request, "competitionId");
+        let bar = div().flex().items_center().gap_2().flex_none();
+        if page.operation() == BOARD {
+            let mut tabs = div()
+                .id("sports-tabs")
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .gap_2()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&page.tabs);
+            for key in &s.favorites {
+                let tab = self
+                    .pill(Command::League(key.clone()), s.label(key))
+                    .when(key == id, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)));
+                tabs = tabs.child(tab);
+            }
+            let more = self.pill(Command::More, "More…");
+            self.add(bar.child(tabs).child(more));
+            let today = s.day().format("%a, %b %-d").to_string();
+            let date = div()
+                .flex()
+                .items_center()
+                .flex_none()
+                .gap_2()
+                .child(self.pill(Command::Date(-1), "‹"))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(today),
+                )
+                .child(self.pill(Command::Date(1), "›"))
+                .child(self.pill(Command::Date(0), "Today"));
+            self.add(date);
+            let title = page.base["competition"]["name"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| s.label(id));
+            let fav = if s.favorites.iter().any(|v| v == id) {
+                "Unpin"
+            } else {
+                "Pin"
+            };
+            let row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_none()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(self.pill(Command::Favorite(id.to_owned()), fav))
+                .child(self.pill(Command::Refresh, if s.failed { "Retry" } else { "Refresh" }));
+            self.add(row);
+        } else {
+            let title = match page.operation() {
+                DIRECTORY => page.request["sport"]
+                    .as_str()
+                    .map(sport_name)
+                    .unwrap_or_else(|| "More sports".into()),
+                _ => s.label(id),
+            };
+            let row = bar
+                .child(self.pill(Command::Back, "‹ Back"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(self.pill(Command::Refresh, if s.failed { "Retry" } else { "Refresh" }));
+            self.add(row);
+        }
+    }
+    fn directory(&mut self) {
+        let s = &self.app.sports;
+        let p = &s.page;
+        let root = p.request["sport"].is_null();
+        if root {
+            if !s.favorites.is_empty() {
+                let edit = self.pill(
+                    Command::Edit,
+                    if p.editing {
+                        "Done".to_string()
+                    } else {
+                        format!("Edit favorites ({})", s.favorites.len())
+                    },
+                );
+                self.add(edit);
+            }
+            if p.editing {
+                for (i, id) in s.favorites.iter().enumerate() {
+                    let row = div()
+                        .flex()
+                        .gap_1()
+                        .flex_none()
+                        .items_center()
+                        .child(
+                            self.button(Command::League(id.clone()))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .child(s.label(id)),
+                                ),
+                        )
+                        .when(i > 0, |d| {
+                            d.child(self.pill(Command::Move(id.clone(), -1), "↑"))
+                        })
+                        .when(i + 1 < s.favorites.len(), |d| {
+                            d.child(self.pill(Command::Move(id.clone(), 1), "↓"))
+                        })
+                        .child(self.pill(Command::Favorite(id.clone()), "Unpin"));
+                    self.add(row);
+                }
+            }
+            self.heading("All sports");
+            let columns = if self.wide { 3 } else { 1 };
+            for group in list(&p.base, "items").chunks(columns) {
+                let mut row = div().flex().flex_none().gap_2();
+                for sport in group {
+                    row = row.child(
+                        self.button(Command::Sport(text(sport, "sport").into()))
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().flex_1().child(sport_name(text(sport, "name"))))
+                            .child("›"),
+                    );
+                }
+                self.add(row);
+            }
+        } else {
+            for row in list(&p.base, "items") {
+                let id = text(row, "id");
+                let fav = if s.favorites.iter().any(|v| v == id) {
+                    "Unpin"
+                } else {
+                    "Pin"
+                };
+                let title = s.label(id);
+                let row = div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .gap_2()
+                    .child(
+                        self.button(Command::League(id.into()))
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().min_w_0().flex_1().overflow_hidden().child(title)),
+                    )
+                    .child(self.pill(Command::Favorite(id.into()), fav));
+                self.add(row);
+            }
+        }
+    }
+    fn participant(&self, person: &Value, started: bool, detail: bool) -> gpui::Div {
+        let mut crest = div()
+            .relative()
+            .flex_none()
+            .size(px(40.))
+            .flex()
+            .items_center()
+            .justify_center();
+        let url = text(person, "logo");
+        let allowed = !url.is_empty() && self.app.sports.allows_preview(url);
+        if allowed && let Some(image) = self.app.previews.image_url(url) {
+            crest = crest.child(img(image).size_full().object_fit(ObjectFit::Contain));
+        } else {
+            let initials = person["abbreviation"]
+                .as_str()
+                .filter(|s| s.chars().count() <= 4)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    text(person, "name")
+                        .split_whitespace()
+                        .take(2)
+                        .filter_map(|name| name.chars().next())
+                        .collect()
+                });
+            crest = crest
+                .rounded_full()
+                .bg(rgba((self.ink << 8) | 21))
+                .text_xs()
+                .child(initials);
+            if allowed && let Some(view) = self.app.previews.visible_url(url.to_owned(), self.cx) {
+                crest = crest.child(view);
+            }
+        }
+        let name = text(person, "name").to_owned();
+        let mut line = div().flex().items_center().gap_3().child(crest).child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(name),
+        );
+        if started && let Some(score) = person["score"].as_str() {
+            line = line.child(
+                div()
+                    .flex_none()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child(score.to_owned()),
+            );
+        }
+        let mut row = div().flex().flex_col().gap_1().child(line);
+        if detail {
+            let segments = segment_line(person);
+            if !segments.is_empty() {
+                row = row.child(div().text_sm().child(segments));
+            }
+        }
+        row
+    }
+    fn score(&self, game: &Value, detail: bool) -> gpui::Div {
+        let live = game["status"]["state"] == "in";
+        let mut panel = div().flex().flex_col().flex_1().min_w_0().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(live, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .size(px(9.))
+                            .rounded_full()
+                            .bg(rgb(if self.ink == NAVY { 0xb12d20 } else { 0xff8f72 })),
+                    )
+                })
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(status(game)),
+                ),
+        );
+        let people = list(game, "participants");
+        if game["kind"] == "teamMatch" || game["kind"] == "athleteMatch" {
+            if let Some(group) = game["grouping"]["name"]
+                .as_str()
+                .or_else(|| game["round"].as_str())
+            {
+                panel = panel.child(div().text_sm().child(group.to_string()));
+            }
+            let started = game["status"]["state"] != "pre";
+            for p in people
+                .iter()
+                .filter(|p| p["side"] != "home")
+                .chain(people.iter().filter(|p| p["side"] == "home"))
+            {
+                panel = panel.child(self.participant(p, started, detail));
+            }
+        } else {
+            panel = panel.child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(text(game, "name").to_owned()),
+            );
+            let count = if let Some(n) = game["participantCount"].as_u64() {
+                format!("{n} participants")
+            } else if let Some(n) = game["contestCount"].as_u64() {
+                format!("{n} contests")
+            } else {
+                String::new()
+            };
+            if !count.is_empty() {
+                panel = panel.child(div().text_sm().child(count));
+            }
+        }
+        panel
+    }
+    fn games(&mut self) {
+        let page = &self.app.sports.page;
+        let event = page.operation() == EVENT;
+        if event && page.base["event"]["name"].is_string() {
+            self.heading(text(&page.base["event"], "name").to_owned());
+        }
+        let games = list(&page.base, if event { "contests" } else { "events" });
+        let columns = if self.wide { 2 } else { 1 };
+        for group in games.chunks(columns) {
+            let mut row = div().flex().flex_none().gap_3();
+            for game in group {
+                let id = text(game, "id").to_owned();
+                let panel = self.score(game, false);
+                if game["kind"] == "unsupported" {
+                    row = row.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .p_3()
+                            .child(panel)
+                            .child("Scores unavailable for this format."),
+                    );
+                } else {
+                    let card = self
+                        .button(if event {
+                            Command::Contest(id)
+                        } else {
+                            Command::Event(id)
+                        })
+                        .min_w_0()
+                        .flex_1()
+                        .py_3()
+                        .child(panel)
+                        .child(div().text_xl().child("›"));
+                    row = row.child(card);
+                }
+            }
+            if group.len() < columns && games.len() > 1 {
+                row = row.child(div().flex_1());
+            }
+            if self.current.is_empty() {
+                self.read(row);
+            } else {
+                self.add(row);
+            }
+        }
+    }
+    fn detail(&mut self) {
+        let p = &self.app.sports.page;
+        let value = p.displayed();
+        let c = &value["contest"];
+        if !c.is_object() {
+            return;
+        }
+        let sport = text(&value["competition"], "sport");
+        let mapped = field::render(sport, c).or_else(|| {
+            // A team summary may omit the live scoreboard's situation.
+            // Only show that separate observation alongside its own time.
+            if c["status"]["state"] != "in" || !matches!(sport, "football" | "baseball") {
+                return None;
+            }
+            let field = field::render(sport, &p.base["contest"])?;
+            let at = local_time(text(&p.base, "fetchedAt"), "%-I:%M:%S %p")?;
+            Some(field.child(div().text_sm().child(format!("Scoreboard at {at}"))))
+        });
+        let score = div()
+            .flex()
+            .p_3()
+            .rounded_lg()
+            .bg(rgba((self.ink << 8) | 18))
+            .child(self.score(c, true));
+        if let Some(mapped) = mapped {
+            if self.wide {
+                self.read(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(score.flex_1().min_w_0())
+                        .child(mapped.flex_1().min_w_0()),
+                );
+            } else {
+                self.read(score);
+                self.read(mapped);
+            }
+        } else {
+            self.read(score);
+        }
+        let away = team(c, "away");
+        let home = team(c, "home");
+        let earlier = c["detailCapabilities"]["source"] != "summary" && !p.summary.is_null();
+        let plays = if earlier {
+            list(&p.summary["contest"], "plays")
+        } else {
+            list(c, "plays")
+        };
+        if !plays.is_empty() {
+            self.heading("Play-by-play");
+            if earlier && let Some(at) = local_time(text(&p.summary, "fetchedAt"), "%-I:%M:%S %p") {
+                self.message(format!("Plays through {at}"));
+            }
+            let start = p.play_page * PLAYS_PER_PAGE;
+            for play in plays.iter().rev().skip(start).take(PLAYS_PER_PAGE) {
+                let stamp = play_line(play, &away, &home);
+                let row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgba(
+                        (self.ink << 8) | if play["scoring"] == true { 32 } else { 11 },
+                    ))
+                    .when(!stamp.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(stamp),
+                        )
+                    })
+                    .child(text(play, "text").to_owned());
+                self.read(row);
+            }
+            if plays.len() > PLAYS_PER_PAGE {
+                let buttons = div()
+                    .flex()
+                    .flex_none()
+                    .gap_2()
+                    .when(start > 0, |d| {
+                        d.child(self.pill(Command::Plays(-1), "Newer plays"))
+                    })
+                    .when(start + PLAYS_PER_PAGE < plays.len(), |d| {
+                        d.child(self.pill(Command::Plays(1), "Older plays"))
+                    });
+                self.add(buttons);
+            }
+        } else if c["detailCapabilities"]["summary"] == true && c["status"]["state"] != "pre" {
+            self.message(if self.app.sports.pending.is_some() {
+                "Loading play-by-play…"
+            } else {
+                "No play-by-play reported."
+            });
+        }
+        if !list(c, "stats").is_empty() {
+            self.heading("Team statistics");
+            self.message(format!("{away}  /  {home}"));
+            for stat in list(c, "stats") {
+                self.read(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p_2()
+                        .child(div().flex_1().child(text(stat, "label").to_owned()))
+                        .child(format!(
+                            "{}   /   {}",
+                            stat["away"].as_str().unwrap_or("—"),
+                            stat["home"].as_str().unwrap_or("—")
+                        )),
+                );
+            }
+        }
+        let leaderboard = c["kind"] == "leaderboard";
+        for person in list(&p.base["contest"], "participants") {
+            let metrics = list(person, "metrics");
+            if !leaderboard && metrics.is_empty() {
+                continue;
+            }
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(rgba((self.ink << 8) | 15))
+                .child(self.participant(person, c["status"]["state"] != "pre", leaderboard));
+            if !metrics.is_empty() {
+                let info = metrics
+                    .iter()
+                    .map(|m| format!("{}  {}", text(m, "label"), text(m, "value")))
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                row = row.child(div().text_sm().child(info));
+            }
+            self.read(row);
+        }
+        let offers = list(&p.base["coverage"], "offers");
+        if !offers.is_empty() {
+            self.heading("Listed for this event");
+            let mut names = Vec::new();
+            for offer in offers {
+                let name = text(offer, "broadcaster");
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            self.message(names.join("  ·  "));
+        }
+    }
+    fn broadcasts(&mut self) {
+        let mut rows = self
+            .app
+            .results()
+            .into_iter()
+            .filter(|t| t.shelf == Shelf::Sports)
+            .peekable();
+        if rows.peek().is_none() {
+            return;
+        }
+        self.heading("Broadcasts in your library");
+        for t in rows {
+            let library = if t.source == instance::DEVICE {
+                &self.app.on_device
+            } else {
+                &self.app.library
+            };
+            let item = uuid::Uuid::parse_str(&t.id)
+                .ok()
+                .and_then(|id| library.objects.get(&id));
+            let mut labels = vec![];
+            if let Some(name) = item.and_then(|i| i.channel_name.clone()) {
+                labels.push(name);
+            }
+            if self.app.airing_now(t) {
+                labels.push("On now".into());
+            } else if let Some(date) = item
+                .and_then(|i| i.start_date.as_deref())
+                .and_then(|v| local_time(v, "%a, %b %-d · %-I:%M %p"))
+            {
+                labels.push(date);
+            }
+            let card = self
+                .button(Command::Broadcast(t.source.clone(), t.id.clone()))
+                .flex_none()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(t.title.clone())
+                        .when(!labels.is_empty(), |d| {
+                            d.child(div().text_sm().child(labels.join("  ·  ")))
+                        }),
+                )
+                .child("›");
+            self.add(card);
+        }
+    }
+    fn render(&mut self) {
+        let s = &self.app.sports;
+        let page = &s.page;
+        let v = page.displayed();
+        self.toolbar();
+        if !s.notice.is_empty() {
+            self.message(s.notice.clone());
+        }
+        if s.failed {
+            self.message(if v.is_null() {
+                "Couldn’t load sports data. Try again."
+            } else {
+                "Update unavailable. Showing the last reported data."
+            });
+            if !page.cursors.is_empty() {
+                let reset = self.pill(Command::Page(0), "Refresh from first page");
+                self.add(reset);
+            }
+        } else if v.is_null() {
+            self.message("Loading…");
+        }
+        if let Some(time) = local_time(text(v, "fetchedAt"), "%-I:%M:%S %p") {
+            self.message(format!("ESPN  ·  Updated {time}"));
+        }
+        match text(v, "availability") {
+            "empty" => self.message(match page.operation() {
+                DIRECTORY => "No competitions reported for this sport.",
+                EVENT => "No contests reported for this event.",
+                _ => "No games reported for this date.",
+            }),
+            "unsupported" => {
+                self.message("The provider doesn’t supply scores in a supported format.")
+            }
+            "partial" => self.message("Some results are unavailable for this competition."),
+            _ => (),
+        }
+        match page.operation() {
+            DIRECTORY => self.directory(),
+            BOARD | EVENT => self.games(),
+            CONTEST => self.detail(),
+            _ => (),
+        }
+        if !page.cursors.is_empty() || v["nextCursor"].is_string() {
+            let row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_none()
+                .when(!page.cursors.is_empty(), |d| {
+                    d.child(self.pill(Command::Page(-1), "Previous"))
+                })
+                .child(format!("Page {}", page.cursors.len() + 1))
+                .when(v["nextCursor"].is_string(), |d| {
+                    d.child(self.pill(Command::Page(1), "Next"))
+                });
+            self.add(row);
+        }
+        if page.operation() == BOARD {
+            if !self.app.error.is_empty() {
+                self.message(self.app.error.clone());
+            }
+            self.broadcasts();
+        }
+    }
+}
+fn sport_name(s: &str) -> String {
+    if s == "mma" {
+        return "MMA".into();
+    }
+    let s = s.replace('-', " ");
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+impl Bluefin {
+    pub(crate) fn sports_page(
+        &mut self,
+        width: f32,
+        ink: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // GPUI sets the scroll viewport during prepaint. The first frame of
+        // a new board has no viewport yet, so reveal its tab after layout.
+        let page = &self.sports.page;
+        if page.operation() == BOARD
+            && page.tabs.bounds().size.width == px(0.)
+            && let Some(index) = self
+                .sports
+                .favorites
+                .iter()
+                .position(|id| *id == page.request["competitionId"])
+            && index > 0
+        {
+            let tabs = page.tabs.clone();
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                tabs.scroll_to_item(index);
+                let _ = owner.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let mut view = View {
+            app: self,
+            cx,
+            ink,
+            wide: width >= 940.,
+            rows: vec![],
+            commands: vec![],
+            current: vec![],
+        };
+        view.render();
+        let View { rows, commands, .. } = view;
+        let s = &mut self.sports;
+        // Keep remote focus on the same game when an update changes ordering
+        // or a resize changes the number of cards in a row.
+        let (old_row, old_col) = s.page.focus;
+        if let Some(
+            target @ (Command::Event(_)
+            | Command::Contest(_)
+            | Command::Broadcast(_, _)
+            | Command::Sport(_)),
+        ) = s.commands.get(old_row).and_then(|row| row.get(old_col))
+            && commands.get(old_row).and_then(|row| row.get(old_col)) != Some(target)
+        {
+            s.page.focus = commands
+                .iter()
+                .enumerate()
+                .find_map(|(i, row)| row.iter().position(|c| c == target).map(|j| (i, j)))
+                .unwrap_or((0, 0));
+            s.page.scroll.scroll_to_item(s.page.focus.0);
+            cx.notify();
+        }
+        s.commands = commands;
+        let (row, col) = s.page.focus;
+        if s.commands.get(row).is_none_or(Vec::is_empty) {
+            s.page.focus = (0, 0);
+        } else {
+            s.page.focus.1 = col.min(s.commands[row].len() - 1);
+        }
+        div()
+            .id("sports-scoreboard")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_2()
+            .pb_4()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&s.page.scroll)
+            .children(rows)
+    }
+}

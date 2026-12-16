@@ -56,7 +56,7 @@ pub fn preferences() -> Result<Availability, String> {
     Ok(prefs)
 }
 
-pub struct Player(HtmlVideoElement);
+pub struct Player(pub(super) HtmlVideoElement);
 impl Player {
     pub fn new(item: &Tile) -> Result<Self, String> {
         let src = if item.source == "iptv-org" {
@@ -94,6 +94,9 @@ impl Player {
         video
             .set_attribute("referrerpolicy", "no-referrer")
             .map_err(|_| err)?;
+        if item.plan["item"]["kind"] == "audio" {
+            video.set_attribute("hidden", "").map_err(|_| err)?;
+        }
         video.set_src(src);
         doc.body()
             .ok_or(err)?
@@ -131,6 +134,22 @@ fn store() -> Result<web_sys::Storage, String> {
         .map_err(|_| "Can't access source preferences")?
         .ok_or_else(|| "Can't access source preferences".into())
 }
+pub fn notify_host(name: &str) {
+    if super::attached::available()
+        && let (Some(w), Ok(event)) = (web_sys::window(), web_sys::Event::new(name))
+    {
+        let _ = w.dispatch_event(&event);
+    }
+}
+
+fn remember(key: &str, value: &str, error: &str) -> Result<(), String> {
+    store()?
+        .set_item(key, value)
+        .map_err(|_| error.to_owned())?;
+    notify_host("bluefin-preferences");
+    Ok(())
+}
+
 pub fn save_sources(
     enabled: bool,
     live: bool,
@@ -169,15 +188,15 @@ pub fn save_sources(
             if live { "true" } else { "false" },
         )
         .map_err(|_| "Live TV choice could not be saved")?;
+    notify_host("bluefin-preferences");
     Ok(())
 }
 pub fn save_order(order: &[String]) -> Result<(), String> {
-    store()?
-        .set_item(
-            "bluefin.gpui.navigation.v1",
-            &serde_json::json!(order).to_string(),
-        )
-        .map_err(|_| "Navigation order could not be saved".into())
+    remember(
+        "bluefin.gpui.navigation.v1",
+        &serde_json::json!(order).to_string(),
+        "Navigation order could not be saved",
+    )
 }
 pub type Pending = super::instance::Job<Value>;
 
@@ -189,6 +208,32 @@ impl Drop for RequestGuard {
     }
 }
 async fn public_read(input: &Value, signal: &web_sys::AbortSignal) -> Result<Value, String> {
+    if super::attached::available() {
+        return super::attached::request(serde_json::json!({"op":"public","input":input})).await;
+    }
+    if super::pairing::native_handoff() {
+        use wasm_bindgen::prelude::*;
+        #[wasm_bindgen(inline_js = r#"
+            export async function androidCatalog(json, signal) {
+                return typeof window.bluefinPublicRead === 'function'
+                  ? await window.bluefinPublicRead(json, signal) : null
+            }
+        "#)]
+        extern "C" {
+            #[wasm_bindgen(catch, js_name = androidCatalog)]
+            async fn read(s: &str, signal: &web_sys::AbortSignal) -> Result<JsValue, JsValue>;
+        }
+        let value = read(&input.to_string(), signal)
+            .await
+            .map_err(|_| "The app could not load this source.")?;
+        if !value.is_null() {
+            let json = value
+                .as_string()
+                .filter(|s| s.len() <= 2 * 1024 * 1024)
+                .ok_or("Invalid source response.")?;
+            return serde_json::from_str(&json).map_err(|_| "Invalid source response.".into());
+        }
+    }
     let options = web_sys::RequestInit::new();
     options.set_method("POST");
     options.set_signal(Some(signal));
@@ -280,23 +325,48 @@ pub async fn delay(ms: i32) {
 }
 
 pub fn save_top_bar(top: bool) -> Result<(), String> {
-    store()?
-        .set_item("bluefin.gpui.topBar", if top { "true" } else { "false" })
-        .map_err(|_| "Navigation style could not be saved.".into())
+    remember(
+        "bluefin.gpui.topBar",
+        if top { "true" } else { "false" },
+        "Navigation style could not be saved.",
+    )
 }
 
 pub fn save_favorites(favorites: &std::collections::BTreeSet<String>) -> Result<(), String> {
     let err = "Unable to save favorite channels on this device.";
     let value = serde_json::to_string(favorites).map_err(|_| err)?;
-    web_sys::window()
-        .ok_or(err)?
-        .local_storage()
-        .map_err(|_| err)?
-        .ok_or(err)?
-        .set_item("bluefin.gpui.favoriteChannels", &value)
-        .map_err(|_| err.into())
+    remember("bluefin.gpui.favoriteChannels", &value, err)
 }
 
 pub fn directory(input: Value) -> Result<Pending, String> {
     edition(input)
+}
+
+pub fn sports(input: Value) -> Result<Pending, String> {
+    edition(input)
+}
+
+const SPORTS_ORDER: &str = "bluefin.gpui.sports.v1";
+
+pub fn sports_order() -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = store()?
+        .get_item(SPORTS_ORDER)
+        .map_err(|_| "Cannot read your sports")?
+    else {
+        return Ok(None);
+    };
+    if raw.len() > 65536 {
+        return Err("Sports preferences are too large.".into());
+    }
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|_| "Cannot read your sports".into())
+}
+
+pub fn save_sports_order(order: &[String]) -> Result<(), String> {
+    remember(
+        SPORTS_ORDER,
+        &serde_json::json!(order).to_string(),
+        "Cannot save your sports",
+    )
 }

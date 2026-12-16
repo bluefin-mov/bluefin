@@ -31,6 +31,9 @@ pub struct PlaybackOptions {
     /// Omit for original audio. A percentage requests a source-checked Sing mix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_vocal: Option<u8>,
+    /// A Sing client may require the same recording as its current playback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +47,12 @@ impl LeaseRequest {
             && self.item_id.len() == 32
             && self.item_id.bytes().all(|c| c.is_ascii_hexdigit())
             && (128_000..=20_000_000).contains(&self.playback.max_bitrate)
+            && self.playback.media_source_id.as_ref().is_none_or(|source| {
+                self.playback.lead_vocal.is_some()
+                    && source.len() == 32
+                    && source.bytes().all(|c| c.is_ascii_hexdigit())
+                    && source.bytes().any(|c| c != b'0')
+            })
             && self.playback.lead_vocal.is_none_or(|gain| {
                 gain <= 100
                     && self.playback.kind == MediaKind::Audio
@@ -61,6 +70,9 @@ pub struct LeaseResponse {
     pub media_url: String,
     pub release_url: String,
     pub play_session_id: String,
+    /// Returned only for explicit source-bound Sing requests on the TV route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
     pub expires_in_seconds: u64,
     pub idle_seconds: u64,
 }
@@ -74,7 +86,11 @@ mod tests {
         let legacy = r#"{"version":1,"itemId":"0123456789abcdef0123456789abcdef","playback":{"kind":"audio","maxBitrate":320000}}"#;
         let mut request: LeaseRequest = serde_json::from_str(legacy).unwrap();
         assert!(request.valid());
-        assert!(!serde_json::to_string(&request).unwrap().contains("leadVocal"));
+        assert!(
+            !serde_json::to_string(&request)
+                .unwrap()
+                .contains("leadVocal")
+        );
         for level in [0, 25, 100, 101, 255] {
             request.playback.lead_vocal = Some(level);
             assert_eq!(request.valid(), level <= 100);

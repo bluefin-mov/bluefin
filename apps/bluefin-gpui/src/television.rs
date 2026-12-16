@@ -75,7 +75,24 @@ pub extern "C" fn bluefin_gpui_press(code: i32) -> bool {
                         is_held: false,
                         prefer_character_input: false,
                     };
-                    bluefin.key(&event, w, cx);
+                    let editing = bluefin.searching;
+                    let old = bluefin.shelf;
+                    if code == 6
+                        && matches!(old, Shelf::Search | Shelf::YouTube | Shelf::Podcasts)
+                        && !bluefin.in_menu
+                        && bluefin.player.is_none()
+                        && bluefin.detail.is_none()
+                    {
+                        bluefin.searching = true;
+                    } else {
+                        bluefin.key(&event, w, cx);
+                    }
+                    if !editing && bluefin.searching && !present_input(bluefin) {
+                        if bluefin.shelf == Shelf::Settings {
+                            bluefin.finish_field(false);
+                        }
+                        bluefin.searching = false;
+                    }
                     cx.notify();
                     true
                 })
@@ -131,4 +148,83 @@ pub(super) fn save_preferences(prefs: &Preferences) -> Result<(), String> {
     } else {
         Err("Public source settings could not be saved".into())
     }
+}
+
+pub(super) fn youtube(url: &str) -> bool {
+    unsafe extern "C" {
+        fn bluefin_tv_youtube(url: *const std::ffi::c_char) -> bool;
+    }
+    let Ok(url) = std::ffi::CString::new(url) else {
+        return false;
+    };
+    unsafe { bluefin_tv_youtube(url.as_ptr()) }
+}
+
+// Rust retains its Metal window across native sheets. Do not retain media
+// from a previous account or allow a late reply to revive an old selection.
+#[unsafe(no_mangle)]
+pub extern "C" fn bluefin_gpui_refresh(reset: bool) {
+    APPLICATION.with_borrow(|app| {
+        let Some(app) = app else { return };
+        let Some(window) = WINDOW.with_borrow(|w| *w) else {
+            return;
+        };
+        app.update(|cx| {
+            let _ = window.update(cx, |ui, _, cx| {
+                if reset {
+                    ui.attached = Default::default();
+                    ui.previews = Default::default();
+                    ui.browse(Shelf::Home);
+                    ui.in_menu = true;
+                } else {
+                    ui.attached.retry();
+                }
+                ui.changed(cx);
+            });
+        });
+    });
+}
+
+fn present_input(ui: &Bluefin) -> bool {
+    unsafe extern "C" {
+        fn bluefin_tv_keyboard(value: *const std::ffi::c_char, secure: bool) -> bool;
+    }
+    let Ok(value) = std::ffi::CString::new(ui.query.as_str()) else {
+        return false;
+    };
+    unsafe {
+        bluefin_tv_keyboard(
+            value.as_ptr(),
+            ui.shelf == Shelf::Settings && ui.settings.secret(),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bluefin_gpui_input(raw: *const std::ffi::c_char) {
+    let text = (!raw.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy());
+    APPLICATION.with_borrow(|app| {
+        let Some(app) = app else { return };
+        let Some(window) = WINDOW.with_borrow(|w| *w) else {
+            return;
+        };
+        app.update(|cx| {
+            let _ = window.update(cx, |ui, w, cx| {
+                if !ui.searching {
+                    return;
+                }
+                if let Some(value) = text.as_deref() {
+                    let end = ui.query.encode_utf16().count();
+                    gpui::EntityInputHandler::replace_text_in_range(ui, Some(0..end), value, w, cx);
+                }
+                if ui.shelf == Shelf::Settings {
+                    ui.finish_field(text.is_some());
+                } else {
+                    ui.searching = false;
+                    ui.marked = None;
+                }
+                ui.changed(cx);
+            });
+        });
+    });
 }

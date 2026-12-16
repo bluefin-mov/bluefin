@@ -94,7 +94,7 @@ impl<T> Job<T> {
     }
 }
 #[cfg(not(target_family = "wasm"))]
-fn schedule(job: impl Future<Output = ()> + Send + 'static) {
+pub(super) fn schedule(job: impl Future<Output = ()> + Send + 'static) {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -107,7 +107,7 @@ fn schedule(job: impl Future<Output = ()> + Send + 'static) {
         .spawn(job);
 }
 #[cfg(target_family = "wasm")]
-fn schedule(job: impl Future<Output = ()> + 'static) {
+pub(super) fn schedule(job: impl Future<Output = ()> + 'static) {
     wasm_bindgen_futures::spawn_local(job)
 }
 #[cfg(not(target_family = "wasm"))]
@@ -139,19 +139,20 @@ pub fn run<T: Send + 'static>(
 
 pub enum Player {
     Public(super::host::Player),
-    Library(Service),
+    // Sing requests share exactly the account that started playback.
+    Library(Service, Session),
 }
 impl Player {
     pub fn toggle(&self) {
         match self {
             Self::Public(p) => p.toggle(),
-            Self::Library(p) => p.send(Command::Pause(!p.snapshot().paused)),
+            Self::Library(p, _) => p.send(Command::Pause(!p.snapshot().paused)),
         }
     }
     pub fn state(&self) -> (bool, bool, String) {
         match self {
             Self::Public(p) => p.state(),
-            Self::Library(p) => {
+            Self::Library(p, _) => {
                 let s = p.snapshot();
                 (s.paused, s.finished, s.message)
             }
@@ -161,7 +162,7 @@ impl Player {
         match self {
             Self::Public(p) => p.frame(),
             #[cfg(not(target_family = "wasm"))]
-            Self::Library(p) => {
+            Self::Library(p, _) => {
                 let f = p.frame()?;
                 image::RgbaImage::from_raw(
                     f.size[0].try_into().ok()?,
@@ -170,13 +171,13 @@ impl Player {
                 )
             }
             #[cfg(target_family = "wasm")]
-            Self::Library(_) => None,
+            Self::Library(..) => None,
         }
     }
 }
 impl Drop for Player {
     fn drop(&mut self) {
-        if let Self::Library(s) = self {
+        if let Self::Library(s, _) = self {
             // Closing a movie must not log out the rest of the UI.
             let _ = s.park();
             #[cfg(target_family = "wasm")]
@@ -422,9 +423,13 @@ impl Library {
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id("media"))
         {
-            let _ = e.remove_attribute("hidden");
+            if item.kind == "Audio" {
+                let _ = e.set_attribute("hidden", "");
+            } else {
+                let _ = e.remove_attribute("hidden");
+            }
         }
-        let service = Service::start(session, false, None);
+        let service = Service::start(session.clone(), false, None);
         service.send(Command::Play(
             Box::new(item.clone()),
             Selection {
@@ -433,7 +438,7 @@ impl Library {
             },
             None,
         ));
-        Ok(Player::Library(service))
+        Ok(Player::Library(service, session))
     }
     pub fn update(&mut self, shelf: Shelf, term: &str, parent: Option<&Tile>) -> bool {
         let Some(s) = self.session.as_ref() else {

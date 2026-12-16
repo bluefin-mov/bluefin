@@ -30,11 +30,15 @@ pub struct Track {
     pub language: String,
     #[serde(default)]
     pub codec: String,
+    // Web Audio has no reliable channel count on a media element. Keep
+    // this decoder hint local to the client when publishing a worker plan.
+    #[serde(default, skip_serializing)]
+    pub channels: Option<u32>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
-    /// Native-only mix level and validated release path. Never serialize a release capability.
+    /// Mix level and validated release path. Never serialize a release capability.
     #[serde(skip)]
     pub sing: Option<(u8, String)>,
     pub item: Item,
@@ -390,7 +394,6 @@ async fn close_live(session: &Session, live: &str) -> Result<()> {
     .await
     .map(|_| ())
 }
-#[cfg(not(target_arch = "wasm32"))]
 fn mix_paths(response: &Value) -> Result<(String, String)> {
     let grant = response["releaseUrl"]
         .as_str()
@@ -409,13 +412,19 @@ fn mix_paths(response: &Value) -> Result<(String, String)> {
 }
 
 /// Prepare the complete song so a backward lyric seek can cross the switch point.
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn vocal_mix(session: &Session, playing: &Plan, level: u8) -> Result<Plan> {
     if playing.live || playing.item.kind != "Audio" || level > 100 {
         return Err("Select a song in your library".into());
     }
+    let source = playing
+        .media_source
+        .parse::<uuid::Uuid>()
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or("Missing audio source")?;
     let body = json!({"version":1,"itemId":playing.item.id.simple().to_string(),
-        "playback":{"kind":"audio","maxBitrate":320000,"startTicks":0,"leadVocal":level}});
+        "playback":{"kind":"audio","maxBitrate":320000,"startTicks":0,"leadVocal":level,
+            "mediaSourceId":source.simple().to_string()}});
     let response = protocol::request(
         &session.base,
         &session.token,
@@ -443,7 +452,16 @@ pub async fn vocal_mix(session: &Session, playing: &Plan, level: u8) -> Result<P
     let mut plan = playing.clone();
     plan.sing = Some((level, retire));
     plan.play_session = play_session;
-    plan.prefix = url.path().to_owned();
+    // The media worker accepts only directory scopes. Limit it to this
+    // single validated lease and keep the release path out of its plan.
+    #[cfg(target_arch = "wasm32")]
+    {
+        plan.prefix = url.path().trim_end_matches('0').to_owned();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        plan.prefix = url.path().to_owned();
+    }
     plan.url = url;
     plan.method = "Transcode".into();
     plan.offset = 0.;
@@ -454,7 +472,6 @@ pub async fn vocal_mix(session: &Session, playing: &Plan, level: u8) -> Result<P
     Ok(plan)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn same_sing_source(response: &Value, source: &str) -> bool {
     source.parse::<uuid::Uuid>().ok().is_some_and(|source| {
         response["mediaSourceId"]

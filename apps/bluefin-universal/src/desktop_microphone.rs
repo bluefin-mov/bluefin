@@ -1,5 +1,6 @@
 //! Optional local headphone monitor for the native Linux and Windows players.
 //! The audio thread owns both devices. No samples go to the player, network or disk.
+#[cfg(feature = "ui")]
 use eframe::egui;
 use libloading::Library;
 use std::{
@@ -9,45 +10,71 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Monitor {
+pub struct Monitor {
     pulse: Option<mpsc::SyncSender<Instant>>,
     unavailable: bool,
 }
 
 impl Monitor {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, playing: bool) {
-        let allowed = playing && ui.input(|i| i.focused && i.viewport().minimized != Some(true));
+    /// Stop capture immediately when leaving Sing. A stalled foreground
+    /// thread also stops capture via the independent audio-thread watchdog.
+    pub fn stop(&mut self) {
+        self.pulse = None;
+    }
+
+    pub fn active(&self) -> bool {
+        self.pulse.is_some()
+    }
+
+    pub fn unavailable(&self) -> bool {
+        self.unavailable
+    }
+
+    pub fn pulse(&mut self, allowed: bool) {
         if !allowed {
-            self.pulse = None;
-        }
-        if let Some(tx) = &self.pulse {
-            if matches!(
+            self.stop();
+        } else if let Some(tx) = &self.pulse
+            && matches!(
                 tx.try_send(Instant::now()),
                 Err(mpsc::TrySendError::Disconnected(_))
-            ) {
-                self.pulse = None;
-                self.unavailable = true;
+            )
+        {
+            self.stop();
+            self.unavailable = true;
+        }
+    }
+
+    pub fn start(&mut self) {
+        if self.active() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.unavailable = std::thread::Builder::new()
+            .name("bluefin-headphones".into())
+            .spawn(move || {
+                run(&rx, |_| {});
+            })
+            .is_err();
+        self.pulse = (!self.unavailable).then_some(tx);
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, playing: bool) {
+        let allowed = playing && ui.input(|i| i.focused && i.viewport().minimized != Some(true));
+        self.pulse(allowed);
+        if self.active() {
+            if ui.button("Turn off microphone").clicked() {
+                self.stop();
             } else {
-                if ui.button("Turn off microphone").clicked() {
-                    self.pulse = None;
-                } else {
-                    ui.small("Microphone on · Local monitoring only");
-                }
-                return;
+                ui.small("Microphone on · Local monitoring only");
             }
+            return;
         }
         if ui
             .add_enabled(allowed, egui::Button::new("Hear my voice in headphones"))
             .clicked()
         {
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.unavailable = std::thread::Builder::new()
-                .name("bluefin-headphones".into())
-                .spawn(move || {
-                    run(&rx, |_| {});
-                })
-                .is_err();
-            self.pulse = (!self.unavailable).then_some(tx);
+            self.start();
         }
         if self.unavailable {
             ui.small("Microphone unavailable. Check your audio devices, microphone permission and SDL2 installation.");

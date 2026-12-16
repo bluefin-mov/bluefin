@@ -1004,6 +1004,7 @@ name = "bluefin-gpui"
 version = "0.1.0"
 dependencies = [
  "bluefin-catalog",
+ "bluefin-contract",
  "bluefin-universal",
  "chrono",
  "epaint_default_fonts",

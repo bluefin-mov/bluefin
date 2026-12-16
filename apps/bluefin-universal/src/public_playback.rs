@@ -310,6 +310,14 @@ impl Service {
                         Ok(Command::Volume(volume)) if volume.is_finite() => {
                             native.command(mpv::Command::Volume(volume.clamp(0.0, 100.0)))
                         }
+                        Ok(Command::ReduceCenter(owner, amount))
+                            if source.plan.play_session == owner
+                                && source.plan.item.kind == "Audio"
+                                && !source.plan.live
+                                && amount.is_finite() =>
+                        {
+                            native.command(mpv::Command::ReduceCenter(amount.clamp(0.0, 1.0)))
+                        }
                         Ok(Command::StopReceipt(receipt)) => {
                             receipts.push(receipt);
                             canceled.store(true, Ordering::Release);

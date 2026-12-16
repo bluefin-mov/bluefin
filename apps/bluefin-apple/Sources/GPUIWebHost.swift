@@ -16,7 +16,7 @@ struct GPUISettingsSection: View {
         } header: {
             Text("Experimental")
         } footer: {
-            Text("Explore public media in the shared Rust interface. Your connected libraries stay in the Apple app. GPUI preferences last until you close GPUI.")
+            Text("Explore your connected library and public media together. Playback and account access stay on this device.")
         }
     }
 }
@@ -28,18 +28,24 @@ struct GPUIHost: View {
     @EnvironmentObject private var store: LibraryStore
     @State private var failed = false
     @State private var publisher: URL?
+    private struct Destination: Identifiable { let url: URL; var id: URL { url } }
+    @State private var youtube: Destination?
     @State private var showingConnect = false
+
+    private func leave() {
+        if let onDone { onDone() } else { dismiss() }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Bluefin GPUI").font(.headline)
-                Spacer()
-                Button("Done") {
-                    if let onDone { onDone() } else { dismiss() }
-                }.frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier("closeGPUI")
-            }.padding(.horizontal)
+            if onDone == nil || failed {
+                HStack {
+                    Spacer()
+                    Button("Done", action: leave)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityIdentifier("closeGPUI")
+                }.padding(.horizontal)
+            }
             if failed {
                 Spacer()
                 Text("Bluefin GPUI couldn’t start. This view needs WebAssembly and accelerated graphics.")
@@ -47,11 +53,16 @@ struct GPUIHost: View {
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()
             } else {
-                GPUIWebView(active: scenePhase == .active && !showingConnect,
+                GPUIWebView(active: scenePhase == .active && !showingConnect && youtube == nil && (store.playback == nil || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                            onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
                             onConnect: { if publisher == nil { showingConnect = true } })
+                    .id(store.accountContext)
             }
+        }
+        .sheet(item: $youtube) { choice in
+            GPUIYouTubeView(url: choice.url).environmentObject(store)
         }
         .sheet(isPresented: $showingConnect) {
             BluefinNavigation { MeshConnectionsView() }
@@ -72,12 +83,15 @@ struct GPUIHost: View {
 
 private struct GPUIWebView: UIViewRepresentable {
     let active: Bool
+    let store: LibraryStore
+    let onNative: () -> Void
+    let onYouTube: (URL) -> Void
     let onFailure: () -> Void
     let onPublisher: (URL) -> Void
     let onConnect: () -> Void
 
     func makeCoordinator() -> GPUIWebSession {
-        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect)
+        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect, library: GPUILibrary(store), onYouTube: onYouTube, onNative: onNative)
     }
 
     func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
@@ -92,9 +106,9 @@ private struct GPUIWebView: UIViewRepresentable {
     }
 }
 
-/// The page can ask to present Connect, but cannot call native APIs or read a result.
+/// The private page endpoint returns projected library data only. Connect is a separate action.
 /// Each presentation gets a fresh origin scoped to this one web view.
-@MainActor final class GPUIWebSession: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+@MainActor final class GPUIWebSession: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     private static let scheme = "bluefin-gpui"
     private static let connectHandler = "bluefinConnect"
     // The page dispatches a plain Event. Only the isolated world can post to Swift.
@@ -109,6 +123,7 @@ private struct GPUIWebView: UIViewRepresentable {
                     }, true)
                 }
             }
+            window.bluefinHasInput = () => navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000)
             window.addEventListener('bluefin-connect', event => {
                 if (event.target !== window || event.constructor !== Event) return
                 if (!(navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000))) return
@@ -141,6 +156,9 @@ private struct GPUIWebView: UIViewRepresentable {
     ]
 
     static func permitsPublisher(_ url: URL) -> Bool {
+        if url.host == "podcasts.apple.com" {
+            return url.absoluteString.range(of: #"^https://podcasts\.apple\.com/us/podcast/[A-Za-z0-9%_-]+/id[0-9]{1,12}(\?i=[0-9]{1,16})?\z"#, options: .regularExpression) != nil
+        }
         guard url.scheme == "https", publishers.contains(url.host ?? ""),
               url.user == nil, url.password == nil, url.port == nil || url.port == 443,
               url.fragment == nil else { return false }
@@ -159,7 +177,7 @@ private struct GPUIWebView: UIViewRepresentable {
         let media = mediaHosts.map { "https://\($0)" }.joined(separator: " ")
         return "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
             + "script-src 'self' 'sha256-\(hash)' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; "
-            + "connect-src 'self' https://video.blender.org/lazy-static/thumbnails/; worker-src 'none'; media-src \(media)"
+            + "connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://is1-ssl.mzstatic.com/image/thumb/; worker-src 'none'; media-src \(media) https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }
 
     private let root = URL(string: "\(scheme)://\(UUID().uuidString.lowercased())/")!
@@ -168,13 +186,91 @@ private struct GPUIWebView: UIViewRepresentable {
     private let onFailure: () -> Void
     private let onPublisher: (URL) -> Void
     private let onConnect: () -> Void
+    private let library: GPUILibrary?
+    private let onYouTube: (URL) -> Void
+    private let onNative: () -> Void
     private var startup: Task<Void, Never>?
 
     init(onFailure: @escaping () -> Void, onPublisher: @escaping (URL) -> Void,
-         onConnect: @escaping () -> Void) {
+         onConnect: @escaping () -> Void, library: GPUILibrary? = nil,
+         onYouTube: @escaping (URL) -> Void = { _ in }, onNative: @escaping () -> Void = {}) {
+        self.onNative = onNative
+        self.library = library
+        self.onYouTube = onYouTube
         self.onFailure = onFailure
         self.onPublisher = onPublisher
         self.onConnect = onConnect
+    }
+
+    // The web view gets a fresh origin for each account. Persist only device
+    // layout and public channel/league choices. Never snapshot browser storage.
+    static let preferenceKeys = ["bluefin.gpui.navigation.v1", "bluefin.gpui.sports.v1",
+                                 "bluefin.gpui.favoriteChannels", "bluefin.gpui.topBar",
+                                 "bluefin.freeLibraries.v1", "bluefin.freeTV.enabled"]
+    private static let preferencePrefix = "bluefin.sharedUI."
+
+    static func validated(_ key: String, _ raw: String) -> Bool {
+        guard preferenceKeys.contains(key), raw.utf8.count <= 12_288 else { return false }
+        switch key {
+        case "bluefin.gpui.topBar", "bluefin.freeTV.enabled": return raw == "true" || raw == "false"
+        case "bluefin.freeLibraries.v1":
+            guard let json = try? JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
+                  Set(json.keys).isSubset(of:["enabled","country","sourceOverrides"]),
+                  json["enabled"] is Bool, let flags = json["sourceOverrides"] as? [String:Bool], flags.count <= 128,
+                  flags.keys.allSatisfy({ $0.range(of:#"^[a-z0-9-]{1,80}\z"#,options:.regularExpression) != nil }) else { return false }
+            return json["country"] is NSNull || PublicCatalogRegion.codes.contains(json["country"] as? String ?? "")
+        default:
+            guard let array = try? JSONDecoder().decode([String].self, from:Data(raw.utf8)) else { return false }
+            return array.count <= 512 && array.allSatisfy { !$0.isEmpty && $0.utf8.count <= 256 &&
+                $0.rangeOfCharacter(from:.controlCharacters) == nil && !$0.contains("://") }
+        }
+    }
+
+    static func preferenceScript(_ prefs: UserDefaults) -> String {
+        let library = FreeLibraryPreferences.current(in:prefs)
+        let flags = library.overrides.filter { !$0.key.hasPrefix("custom-") }
+        var saved: [String:String] = [:]
+        for key in preferenceKeys {
+            if let value = prefs.string(forKey:preferencePrefix + key), validated(key,value) { saved[key] = value }
+        }
+        var source: [String:Any] = ["country":library.country, "sourceOverrides":flags, "enabled":library.enabled]
+        if let raw = saved["bluefin.freeLibraries.v1"],
+           let override = try? JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any] { source = override }
+        source["removedItemIds"] = library.removedKeys.compactMap { key -> String? in
+            let parts = key.split(separator:":",maxSplits:1)
+            guard parts.count == 2, !parts[0].hasPrefix("custom-") else { return nil }
+            return parts.joined(separator:"|")
+        }
+        if let encoded = try? JSONSerialization.data(withJSONObject:source) {
+            saved["bluefin.freeLibraries.v1"] = String(decoding:encoded,as:UTF8.self)
+        }
+        if saved["bluefin.freeTV.enabled"] == nil {
+            saved["bluefin.freeTV.enabled"] = PublicLiveCatalog.enabled(in:prefs) ? "true" : "false"
+        }
+        let seed = (try? JSONEncoder().encode(saved))?.base64EncodedString() ?? "e30="
+        let keys = (try? JSONEncoder().encode(preferenceKeys)).map { String(decoding:$0,as:UTF8.self) } ?? "[]"
+        return """
+        (() => {
+            const bytes = Uint8Array.from(atob('\(seed)'), c => c.charCodeAt(0))
+            const stored = JSON.parse(new TextDecoder().decode(bytes))
+            for (const [k,v] of Object.entries(stored)) localStorage.setItem(k,v)
+            window.addEventListener('bluefin-preferences', () => {
+                for (const key of \(keys)) {
+                    let raw = localStorage.getItem(key)
+                    if (!raw || raw === stored[key]) continue
+                    stored[key] = raw
+                    if (key === 'bluefin.freeLibraries.v1') {
+                        const {enabled, country, sourceOverrides} = JSON.parse(raw)
+                        raw = JSON.stringify({enabled, country, sourceOverrides})
+                    }
+                    window.webkit.messageHandlers.bluefinPage.postMessage(JSON.stringify({op:'preference', key, raw})).catch(()=>{})
+                }
+            })
+            window.addEventListener('bluefin-native', () => {
+                window.webkit.messageHandlers.bluefinPage.postMessage('{"op":"native"}').catch(()=>{})
+            })
+        })()
+        """
     }
 
     func makeView() -> WKWebView {
@@ -188,6 +284,19 @@ private struct GPUIWebView: UIViewRepresentable {
         controller.add(self, contentWorld: .defaultClient, name: Self.connectHandler)
         controller.addUserScript(WKUserScript(source: Self.connectScript, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: .defaultClient))
+        if library != nil {
+            controller.addScriptMessageHandler(self, contentWorld: .page, name: "bluefinPage")
+            controller.addUserScript(WKUserScript(source: Self.preferenceScript(.standard),
+                                                  injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            let endpoints = """
+            window.bluefinYouTubeHighlights = () => window.webkit.messageHandlers.bluefinPage.postMessage('{"op":"highlights"}')
+            window.bluefinOpenYouTube = url => {
+                window.webkit.messageHandlers.bluefinPage.postMessage(JSON.stringify({op:"youtube",url})).catch(()=>{})
+                return true
+            }
+            """
+            controller.addUserScript(WKUserScript(source: endpoints, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -204,6 +313,8 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func close(_ view: WKWebView) {
         active = false
+        library?.close()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinPage", contentWorld: .page)
         view.configuration.userContentController.removeScriptMessageHandler(
             forName: Self.connectHandler, contentWorld: .defaultClient)
         startup?.cancel()
@@ -224,6 +335,48 @@ private struct GPUIWebView: UIViewRepresentable {
               permitsConnect(isMainFrame: frame.isMainFrame, frameURL: frame.request.url, documentURL: message.webView?.url),
               origin.protocol == Self.scheme, origin.host == root.host, origin.port == 0 else { return }
         onConnect()
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        let frame = message.frameInfo
+        let origin = frame.securityOrigin
+        guard message.name == "bluefinPage", message.world == .page, let library, let view = message.webView,
+              permitsConnect(isMainFrame: frame.isMainFrame, frameURL: frame.request.url, documentURL: view.url),
+              origin.protocol == Self.scheme, origin.host == root.host, origin.port == 0,
+              let text = message.body as? String, text.utf8.count <= 16384,
+              let input = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
+              let operation = input["op"] as? String else { replyHandler(nil,"Unavailable"); return }
+        Task { @MainActor [weak self, weak view] in
+            do {
+                guard let self, let view, self.active, library.current, view.url == self.entry else { throw CancellationError() }
+                if ["play","youtube","favorite","record","native","sendRequest"].contains(operation) {
+                    let authorized = try await view.evaluateJavaScript("window.bluefinHasInput()", in:nil, in:.defaultClient)
+                    guard authorized as? Bool == true, self.active, library.current, view.url == self.entry else { throw CancellationError() }
+                }
+                let value: String
+                if operation == "native" {
+                    self.onNative()
+                    value = "{}"
+                } else if operation == "preference" {
+                    guard let key = input["key"] as? String, let raw = input["raw"] as? String,
+                          Self.validated(key,raw) else { throw CancellationError() }
+                    UserDefaults.standard.set(raw,forKey:Self.preferencePrefix + key)
+                    value = "{}"
+                } else if operation == "highlights" {
+                    value = await GPUIYouTube.highlights()
+                } else if operation == "youtube" {
+                    guard let raw = input["url"] as? String, let url = URL(string:raw), GPUIYouTube.permits(url) else { throw CancellationError() }
+                    self.onYouTube(url)
+                    value = "{}"
+                } else {
+                    let result = try await library.respond(Data(text.utf8))
+                    value = result.image ? "image:" + result.data.base64EncodedString() : String(decoding:result.data,as:UTF8.self)
+                }
+                guard library.current, view.url == self.entry else { throw CancellationError() }
+                replyHandler(value,nil)
+            } catch { replyHandler(nil,"Unavailable") }
+        }
     }
 
     func assetName(for request: URLRequest) -> String? {

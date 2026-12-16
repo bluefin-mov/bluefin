@@ -394,6 +394,7 @@ fn lease_response<S>(grant: &str, lease: &Lease<S>, status: StatusCode, seconds:
                 media_url,
                 release_url,
                 play_session_id: lease.play_session_id.clone(),
+                media_source_id: lease.media_source_id.clone(),
                 expires_in_seconds: seconds,
                 idle_seconds: IDLE_SECONDS,
             }),
@@ -482,6 +483,11 @@ async fn create<B: PlaybackBackend>(
     if !request.valid() {
         return fail(StatusCode::BAD_REQUEST);
     }
+    let expected_source = request
+        .playback
+        .media_source_id
+        .as_deref()
+        .and_then(|source| uuid::Uuid::parse_str(source).ok());
     let admitted = match timeout(OP_TIMEOUT, engine.backend.admit(&context, request)).await {
         Ok(Ok(a)) => a,
         Ok(Err(e)) => return fail(e),
@@ -529,7 +535,22 @@ async fn create<B: PlaybackBackend>(
     }
     let browser = engine.browser_origin.is_some();
     let root = if browser { WEB_ROOT } else { TV_ROOT };
-    let media_source_id = engine.backend.media_source_id(&admitted.session);
+    // Preserve the strict legacy TV response unless the client required a
+    // specific recording. Never echo the request as proof of the selected ID.
+    let media_source_id = if browser || expected_source.is_some() {
+        engine.backend.media_source_id(&admitted.session)
+    } else {
+        None
+    };
+    if let Some(expected) = expected_source
+        && media_source_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            != Some(expected)
+    {
+        let _ = timeout(OP_TIMEOUT, engine.backend.release(&admitted.session)).await;
+        return fail(StatusCode::CONFLICT);
+    }
     let lease = Arc::new(Lease {
         session: admitted.session,
         media_source_id,

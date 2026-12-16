@@ -225,6 +225,7 @@ pub fn apply(input: &[u8]) -> Result<Value, &'static str> {
                     audio_stream_index: None,
                     subtitle_stream_index: None,
                     lead_vocal: None,
+                    media_source_id: None,
                 },
             };
             if !request.valid() {

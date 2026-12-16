@@ -1,8 +1,9 @@
 # Bluefin GPUI on Apple TV
 
 This development target shares the Rust view with the other GPUI builds.
-UIKit supplies a window, Metal surface and remote input. The standard TV
-app opens first so existing library and account features remain available.
+UIKit supplies a window, Metal surface and remote input. Build with `OTHER_SWIFT_FLAGS='$(inherited) -DBLUEFIN_GPUI_FIRST'` to open GPUI
+at launch. Pass `--native` to that build to open the Apple interface instead.
+The regular development target opens the Apple interface first.
 Choose **Settings → Experimental → Open Bluefin GPUI** or pass `--gpui` at
 launch. Back from the navigation bar returns to the Apple interface.
 
@@ -51,7 +52,8 @@ TV navigation choices and source preferences are saved in UserDefaults with
 the same validation as the desktop profile. Private credentials stay separate.
 
 The port is experimental. AVKit accepts HTTPS streams validated by the public
-catalog. Connected library playback, persistent Apple credentials, native
-Connect and other Apple integrations remain in the Apple interface. This
+catalog. GPUI uses the signed-in library through temporary handles. Selecting a
+library title opens the native player and closing it restores GPUI. The host
+also presents Connect, text entry and the YouTube handoff. This
 target does not bundle a local Ferrofin service. The TV uses a different
 GPUI platform version from desktop and web, with an independent lockfile.

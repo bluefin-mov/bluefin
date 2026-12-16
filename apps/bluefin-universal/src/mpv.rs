@@ -258,6 +258,16 @@ impl Decoder {
         hls: bool,
         stop: Arc<AtomicBool>,
     ) -> std::result::Result<Self, StartupError> {
+        Self::start_configured(url, position, headless_audio, hls, false, stop)
+    }
+    pub(crate) fn start_configured(
+        url: String,
+        position: f64,
+        headless_audio: bool,
+        hls: bool,
+        start_paused: bool,
+        stop: Arc<AtomicBool>,
+    ) -> std::result::Result<Self, StartupError> {
         if stop.load(Ordering::Acquire) {
             return Err(StartupError {
                 message: "Playback preparation canceled".into(),
@@ -268,7 +278,10 @@ impl Decoder {
             message,
             retired: true,
         })?;
-        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let state = Arc::new(Mutex::new(Snapshot {
+            paused: start_paused,
+            ..Snapshot::default()
+        }));
         let frames = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -293,6 +306,9 @@ impl Decoder {
                     ("input-default-bindings", "no"),
                     ("input-vo-keyboard", "no"),
                     ("vo", "libmpv"),
+                    // Apply before loadfile. A mix switch while paused must
+                    // never play an audible frame before our first poll.
+                    ("pause", if start_paused { "yes" } else { "no" }),
                     ("video-timing-offset", "0"),
                     (
                         "hwdec",
@@ -330,6 +346,9 @@ impl Decoder {
                 }
                 if headless_audio {
                     api.option(handle, "ao", "null")?;
+                    // The null sink otherwise emulates a 200 ms hardware queue
+                    // and still subtracts it from paused audio-only seeks.
+                    api.option(handle, "ao-null-buffer", "0.02")?;
                 }
                 // SAFETY: handle is live and not initialized yet.
                 if unsafe { (api.initialize)(handle) } < 0 {
@@ -575,11 +594,19 @@ impl Decoder {
                 }
                 // Synchronous client operations may stall. Never hold a mutex
                 // read by the UI/render owner across any of these calls.
-                let position = api.number(handle, "time-pos");
                 let duration = api.number(handle, "duration").unwrap_or(0.0);
                 let paused = api.flag(handle, "pause");
                 let audio_rate = api.number(handle, "audio-params/samplerate");
                 let video_width = api.number(handle, "video-params/w");
+                // Audio-only time-pos is sampled intermittently by mpv. Its
+                // output PTS follows the actual audio clock between updates.
+                let position = if video_width.is_none() && audio_rate.is_some() {
+                    api.number(handle, "audio-pts")
+                        .filter(|s| s.is_finite() && *s >= 0.)
+                } else {
+                    None
+                }
+                .or_else(|| api.number(handle, "time-pos"));
                 let source_size = [
                     video_width.unwrap_or(0.0) as usize,
                     api.number(handle, "video-params/h").unwrap_or(0.0) as usize,

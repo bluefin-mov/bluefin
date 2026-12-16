@@ -25,6 +25,38 @@ import WebKit
         XCTAssertFalse(host.permitsConnect(isMainFrame: true, frameURL: entry, documentURL: entry))
     }
 
+    func testOnlyDisplayAndPublicPreferencesSurviveReopening() async throws {
+        XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.navigation.v1", #"["Music","Home"]"#))
+        XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.sports.v1", "[]"))
+        XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.navigation.v1", #"["https://example.com"]"#))
+        XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.topBar", "yes"))
+        XCTAssertFalse(GPUIWebSession.validated("session", "[]"))
+        XCTAssertFalse(GPUIWebSession.validated("bluefin.freeLibraries.v1", #"{"enabled":true,"sourceOverrides":{},"country":"US","customSources":[]}"#))
+        let suite = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName:suite))
+        defer { prefs.removePersistentDomain(forName:suite) }
+        prefs.set(#"["Music","Home"]"#, forKey:"bluefin.sharedUI.bluefin.gpui.navigation.v1")
+        prefs.set("secret", forKey:"bluefin.sharedUI.session")
+        let view = WKWebView()
+        view.loadHTMLString("<!doctype html>",baseURL:URL(string:"https://example.invalid/"))
+        for _ in 0..<40 where view.isLoading { try await Task.sleep(nanoseconds:25_000_000) }
+        let values = try await view.callAsyncJavaScript(GPUIWebSession.preferenceScript(prefs) + """
+
+            return [localStorage.getItem('bluefin.gpui.navigation.v1'), localStorage.getItem('session') ?? 'absent']
+            """,arguments:[:],in:nil,contentWorld:.page)
+        XCTAssertEqual(values as? [String],[#"["Music","Home"]"#,"absent"])
+    }
+
+    func testPodcastPublisherIsLimitedToShowAndEpisodeURLs() throws {
+        let page = "https://podcasts.apple.com/us/podcast/series-one/id123"
+        for path in [page, page + "?i=123"] {
+            XCTAssertTrue(GPUIWebSession.permitsPublisher(try XCTUnwrap(URL(string: path))))
+        }
+        for path in [page + "?redirect=1", page + "/other", "https://podcasts.apple.com/"] {
+            XCTAssertFalse(GPUIWebSession.permitsPublisher(try XCTUnwrap(URL(string: path))))
+        }
+    }
+
     func testOnlyThisSessionCanRequestItsExactAssets() throws {
         let first = session(), second = session()
         let root = first.entry.deletingLastPathComponent()
@@ -177,6 +209,61 @@ import WebKit
         }
         let status = try? await view.evaluateJavaScript("document.body.innerText")
         XCTFail("WebKit did not start the GPUI renderer: \(status as? String ?? "no document")")
+    }
+}
+#endif
+
+#if os(iOS)
+extension GPUIWebHostTests {
+    #if DEBUG
+    func testBundledAppRequestsHostLibraryAndDoesNotExposeLogin() async throws {
+        try XCTSkipUnless(GPUIWebSession.isBundled, "Stage GPUI before integration testing")
+        let store = LibraryStore(loadSession:{ nil },clearSession:{})
+        store.preview = true
+        store.home = HomePage(resume:[MediaItem(Id:"private", Name:"Library story", Type:"Movie", Genres:["Mystery"])], latest:[],nextUp:[])
+        let library = GPUILibrary(store)
+        let host = GPUIWebSession(onFailure:{ XCTFail("GPUI startup failed") }, onPublisher:{ _ in XCTFail("Unexpected navigation") },
+                                  onConnect:{ XCTFail("Unexpected pairing") }, library:library)
+        try await withBundledApp(host) { view in
+            for _ in 0..<40 where library.projectedItemCount == 0 { try await Task.sleep(nanoseconds:50_000_000) }
+            XCTAssertEqual(library.projectedItemCount,1,"The Rust renderer never requested native Home")
+            let result = try await view.callAsyncJavaScript("""
+                let reply = await window.webkit.messageHandlers.bluefinPage.postMessage(JSON.stringify({op:'page',shelf:'Home',start:0,query:''}))
+                let card = JSON.parse(reply).items[0]
+                if (card.title !== 'Library story' || reply.includes('private')) return false
+                try { await window.webkit.messageHandlers.bluefinPage.postMessage(JSON.stringify({op:'play',key:card.key})); return false }
+                catch { return true }
+                """,arguments:[:],in:nil,contentWorld:.page)
+            XCTAssertEqual(result as? Bool,true)
+        }
+    }
+    #endif
+    func testProjectedLibraryRejectsUnissuedKeysExpiredAccountsAndArbitraryActions() async throws {
+        let store = LibraryStore(loadSession: { nil }, clearSession: {})
+        store.preview = true
+        var item = MediaItem(Id:"never-export-this-id",Name:"A series",Type:"Series")
+        item.ProviderIds = ["token":"never-export-this-secret"]
+        store.home = HomePage(resume:[item], latest:[item], nextUp:[])
+        let library = GPUILibrary(store)
+        let input = Data(#"{"op":"page","shelf":"Home","start":0,"query":""}"#.utf8)
+        let reply = try await library.respond(input)
+        let result = String(decoding:reply.data,as:UTF8.self)
+        XCTAssertFalse(result.contains("never-export"))
+        let rows = try XCTUnwrap((JSONSerialization.jsonObject(with:reply.data) as? [String:Any])?["items"] as? [[String:String]])
+        XCTAssertEqual(rows.count,1)
+        XCTAssertEqual(rows.first?["title"],"A series")
+        XCTAssertNotNil(UUID(uuidString:rows.first?["key"] ?? ""))
+        for request in [#"{"op":"discover","query":"m"}"#,
+                        #"{"op":"requestForm","key":"00000000-0000-0000-0000-000000000010"}"#,
+                        #"{"op":"sendRequest","key":"00000000-0000-0000-0000-000000000010","confirmed":true,"selections":[]}"#,
+                        #"{"op":"play","key":"never-export-this-id"}"#,
+                        #"{"op":"art","key":"https://example.com/"}"#,
+                        #"{"op":"public","input":{"operation":"homeResume"}}"#,
+                        #"{"op":"public","input":{"operation":"publicSportsDirectory","token":"bad"}}"#] {
+            do { _ = try await library.respond(Data(request.utf8)); XCTFail("Unexpected permission") } catch {}
+        }
+        library.close()
+        do { _ = try await library.respond(input); XCTFail("Closed account returned media") } catch {}
     }
 }
 #endif

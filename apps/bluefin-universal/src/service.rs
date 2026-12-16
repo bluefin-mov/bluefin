@@ -33,7 +33,6 @@ pub enum Command {
     Volume(f64),
     #[cfg(not(target_arch = "wasm32"))]
     ReduceCenter(String, f64),
-    #[cfg(not(target_arch = "wasm32"))]
     LeadVocal(String, Option<u8>),
     Stop,
     /// Per-command receipt; a previous cleanup flag cannot acknowledge this stop.
@@ -342,6 +341,10 @@ async fn run(
 ) {
     #[cfg(not(target_arch = "wasm32"))]
     let NativeOutputs { kill, preparation } = outputs;
+    #[cfg(not(target_arch = "wasm32"))]
+    let platform = Platform::Native;
+    #[cfg(target_arch = "wasm32")]
+    let platform = Platform::Browser;
     let mut active: Option<Active> = None;
     let mut queued = None;
     let mut logout = revoke_only;
@@ -426,7 +429,6 @@ async fn run(
                         let _ = a.backend.control("reduce-center", amount.clamp(0.0, 1.0));
                     }
                 }
-                #[cfg(not(target_arch = "wasm32"))]
                 Command::LeadVocal(owner, level) => {
                     if !stop
                         && !fixture
@@ -439,13 +441,22 @@ async fn run(
                         let result = match level {
                             Some(level) => playback::vocal_mix(&session, &a.plan, level).await,
                             None => {
-                                playback::negotiate(
+                                match playback::negotiate(
                                     &session,
                                     a.plan.item.clone(),
                                     Selection::default(),
-                                    Platform::Native,
+                                    platform,
                                 )
                                 .await
+                                {
+                                    Ok(original)
+                                        if original.media_source != a.plan.media_source =>
+                                    {
+                                        let _ = playback::release(&session, &original).await;
+                                        Err("The original recording changed".into())
+                                    }
+                                    result => result,
+                                }
                             }
                         };
                         state.lock().unwrap().busy = false;
@@ -544,10 +555,6 @@ async fn run(
                 s.cleanup_acknowledged = false;
                 s.message = "Negotiating PlaybackInfo".into();
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            let platform = Platform::Native;
-            #[cfg(target_arch = "wasm32")]
-            let platform = Platform::Browser;
             let negotiated = match prepared {
                 Some(plan) => Ok(plan),
                 None => playback::negotiate(&session, item, selection, platform).await,

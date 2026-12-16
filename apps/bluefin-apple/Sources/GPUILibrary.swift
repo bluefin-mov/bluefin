@@ -1,0 +1,373 @@
+#if os(iOS) || (os(tvOS) && BLUEFIN_GPUI_TV)
+import Foundation
+import UIKit
+
+/// An app presentation, never a session export. Only this object can turn
+/// the short-lived handles sent to the renderer back into native selections.
+@MainActor final class GPUILibrary {
+    private weak var store: LibraryStore?
+    private let generation: UUID
+    #if DEBUG
+    var projectedItemCount: Int { issued.count }
+    #endif
+    private var ids: [String: UUID] = [:]
+    private var issued: [UUID: MediaItem] = [:]
+    private var programs: [UUID: LiveProgram] = [:]
+    private var programKeys: [String: UUID] = [:]
+    private var scheduled = Set<UUID>()
+    private var scheduling = Set<UUID>()
+    private var tickets: [UUID:String] = [:]
+    private var forms: [UUID:ServerActionForm] = [:]
+    private var discoveryGeneration = UUID()
+    private var active = true
+    private var inFlight = 0
+    private var loadingHome = false
+
+    init(_ store: LibraryStore) {
+        self.store = store
+        generation = store.accountContext
+    }
+
+    func close() {
+        active = false
+        ids.removeAll()
+        issued.removeAll()
+        programs.removeAll()
+        programKeys.removeAll()
+        scheduled.removeAll()
+        scheduling.removeAll()
+        tickets.removeAll()
+        forms.removeAll()
+    }
+
+    var current: Bool {
+        active && generation == store?.accountContext && store?.signingOut == false
+    }
+
+    private func key(_ item: MediaItem) -> String {
+        let id = ids[item.Id] ?? UUID()
+        ids[item.Id] = id
+        issued[id] = item
+        return id.uuidString.lowercased()
+    }
+
+    private func item(_ input: [String: Any]) throws -> MediaItem {
+        guard let raw = input["key"] as? String, let id = UUID(uuidString: raw),
+              let item = issued[id] else { throw CancellationError() }
+        return item
+    }
+
+    private func page(_ input: [String: Any], _ store: LibraryStore) async throws -> Data {
+        guard store.signedIn else { return Data(#"{"connected":false,"items":[]}"#.utf8) }
+        guard let shelf = input["shelf"] as? String,
+              let start = input["start"] as? Int, (0...100_000).contains(start),
+              let query = input["query"] as? String, query.utf8.count <= 1024 else { throw CancellationError() }
+        let parent = input["parent"] as? String
+        var items: [[String: String]] = []
+        var seen = Set<String>()
+        var next: Int?
+        func add(_ rows: [MediaItem], label: String?) {
+            for row in rows where items.count < 160 && seen.insert(row.Id).inserted {
+                guard row.isContainer || row.playsVideoOnSelection || row.Type == "Audio" else { continue }
+                let section = label ?? row.Genres?.first ?? (row.Type == "MusicAlbum" ? "Albums" :
+                    row.Type == "MusicArtist" ? "Artists" : shelf)
+                let subtitle = ["Movie","Series"].contains(row.Type ?? "") ? row.Genres?.prefix(2).joined(separator: " · ") ?? "" : row.displaySubtitle
+                items.append(["key":key(row), "title":String(row.displayTitle.prefix(300)),
+                              "kind":row.Type ?? "", "section":String(section.prefix(80)),
+                              "subtitle":String(subtitle.prefix(240)), "summary":String((row.Overview ?? "").prefix(1500))])
+            }
+        }
+        if ["Live TV","Explore live"].contains(shelf) && parent == nil {
+            var fields: [String:Any] = ["startIndex":start, "limit":48]
+            if !query.isEmpty { fields["searchTerm"] = String(query.prefix(64)) }
+            let channels: ItemPage = try await store.authenticated("liveChannels",fields:fields)
+            guard current else { throw CancellationError() }
+            add(channels.Items,label:"Your channels")
+            let end = start + channels.Items.count
+            if end > start && end < (channels.TotalRecordCount ?? (channels.Items.count == 48 ? end + 1 : end)) { next = end }
+            for index in items.indices {
+                if let id = UUID(uuidString:items[index]["key"] ?? ""), issued[id]?.UserData?.IsFavorite == true {
+                    items[index]["favorite"] = "true"
+                }
+            }
+        } else if shelf == "Sports" && parent == nil {
+            let feed: SportsFeed = try await store.authenticated("sportsHome")
+            guard current else { throw CancellationError() }
+            for sport in (feed.games + feed.local_broadcasts).prefix(100) where sport.canOpenChannel {
+                guard let channel = sport.channel_id, seen.insert(sport.item_id).inserted,
+                      let start = sport.native_start ?? sport.start, let end = sport.native_end ?? sport.end,
+                      let a = LiveProgram.date(start), let b = LiveProgram.date(end), b > Date(), a < b else { continue }
+                let program = LiveProgram(Id:sport.item_id,Name:sport.displayTitle,ChannelId:channel,
+                                          StartDate:start,EndDate:end,IsSports:true)
+                let key = programKey(program)
+                items.append(["key":key, "title":sport.displayTitle, "kind":"Program",
+                              "section":"Sports broadcasts","subtitle":sport.channel_name ?? "Live TV",
+                              "start":start,"end":end])
+            }
+        } else if shelf == "Home" && parent == nil {
+            if !store.preview && store.home.featured == nil {
+                if !store.loading && !loadingHome {
+                    loadingHome = true
+                    await store.refresh()
+                    loadingHome = false
+                } else {
+                    for _ in 0..<120 where store.home.featured == nil && store.loading && current {
+                        try await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
+            }
+            guard current else { throw CancellationError() }
+            let home = store.home
+            add(home.resume, label:"Continue Watching")
+            add(home.nextUp, label:"Up Next")
+            for row in home.recommendations.prefix(5) { add(Array(row.items.prefix(12)), label:row.title) }
+            for (type, label) in [("Movie","Recently added movies"),("Series","New TV shows"),
+                                  ("Episode","New episodes"),("MusicAlbum","Recently added albums")] {
+                add(home.latest.filter { $0.Type == type }, label:label)
+            }
+        } else {
+            var folder: MediaItem?
+            var kinds: String?
+            if let parent {
+                let value = try item(["key":parent])
+                guard value.isContainer else { throw CancellationError() }
+                folder = value
+                switch value.Type {
+                case "Series": kinds = "Season"
+                case "Season": kinds = "Episode"
+                case "MusicArtist": kinds = "MusicAlbum"
+                case "MusicAlbum": kinds = "Audio"
+                default: break
+                }
+            } else {
+                switch shelf {
+                case "Movies": kinds = "Movie"
+                case "TV Shows": kinds = "Series"
+                case "Music": kinds = "MusicArtist,MusicAlbum,MusicVideo"
+                case "Collections": kinds = "BoxSet"
+                case "Search" where !query.isEmpty:
+                    kinds = "BoxSet,Series,Movie,MusicArtist,MusicAlbum,Audio,Episode,MusicVideo"
+                default: throw CancellationError()
+                }
+            }
+            let page = try await store.items(parent:folder, query:folder == nil ? query : "", start:start,
+                                             includeItemTypes:kinds, limit:64)
+            guard current else { throw CancellationError() }
+            let end = start + page.Items.count
+            if end > start && end < (page.TotalRecordCount ?? (page.Items.count == 64 ? end + 1 : end)) { next = end }
+            if shelf == "Search" && folder == nil {
+                let parents = Set(page.Items.filter { $0.isContainer }.map { MediaItem.identityKey($0.Id) })
+                let rows = page.Items.filter { item in
+                    let parent = item.Type == "Episode" ? item.SeriesId : (item.Type == "Audio" ? item.AlbumId : nil)
+                    return parent.map { !parents.contains(MediaItem.identityKey($0)) } ?? true
+                }
+                for kind in ["BoxSet","Series","MusicArtist","MusicAlbum","Movie","MusicVideo","Episode","Audio"] {
+                    add(rows.filter { $0.Type == kind }, label:"In your library")
+                }
+            } else {
+                add(page.Items, label:folder?.displayTitle)
+            }
+        }
+        var output: [String:Any] = ["connected":true,"items":items]
+        if let next { output["next"] = next }
+        return try JSONSerialization.data(withJSONObject: output)
+    }
+
+    // The native library retains the real request tickets. A renderer handle
+    // is valid only for one result set, account and choice list.
+    private func discover(_ input: [String:Any], _ store: LibraryStore) async throws -> Data {
+        guard let query = input["query"] as? String, (2...160).contains(query.count),
+              !query.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains),
+              store.session != nil else { throw CancellationError() }
+        let generation = UUID()
+        discoveryGeneration = generation
+        tickets.removeAll()
+        forms.removeAll()
+        let empty = Data(#"{"page":1,"totalPages":1,"results":[]}"#.utf8)
+        guard let caps: BluefinCapabilities = try? await store.authenticated("bluefinCapabilities"),
+              current, generation == discoveryGeneration, caps.protocolVersion == 1,
+              caps.discovery?.search == true else { return empty }
+        let page: ServerDiscoveryPage = try await store.authenticated("serverDiscoverySearch",fields:["query":query,"page":1])
+        guard current, generation == discoveryGeneration, page.page == 1 else { throw CancellationError() }
+        var results: [[String:Any]] = []
+        for item in page.results.prefix(100) {
+            var actions: [[String:String]] = []
+            if caps.discovery?.requests == true, item.availability != "requested", item.availability != "available",
+               let action = item.actions.first, UUID(uuidString:action.id) != nil {
+                let handle = UUID()
+                tickets[handle] = action.id
+                actions.append(["id":handle.uuidString.lowercased(),"label":"Request"])
+            }
+            results.append(["id":item.id, "title":item.title, "overview":item.overview,
+                            "kind":item.kind,"availability":item.availability,"actions":actions])
+        }
+        return try JSONSerialization.data(withJSONObject:["results":results,"page":1,"totalPages":page.totalPages])
+    }
+
+    private func requestAction(_ input: [String:Any], _ store: LibraryStore, submit: Bool) async throws -> Data {
+        guard let raw = input["key"] as? String, let key = UUID(uuidString:raw),
+              let ticket = tickets[key] else { throw CancellationError() }
+        if !submit {
+            let form: ServerActionForm = try await store.authenticated("serverDiscoveryAction",fields:["actionId":ticket])
+            guard current, tickets[key] == ticket, form.id == ticket, form.choices.count <= 256 else { throw CancellationError() }
+            forms[key] = form
+            return try JSONSerialization.data(withJSONObject:["id":raw,"title":form.title,"notice":form.notice,
+                "requiresSelection":form.requiresSelection,"choices":form.choices.map { ["id":$0.id,"label":$0.label] }])
+        }
+        guard input["confirmed"] as? Bool == true, let form = forms[key],
+              let selections = input["selections"] as? [String], selections.count <= 256,
+              !form.requiresSelection || !selections.isEmpty, Set(selections).count == selections.count,
+              Set(selections).isSubset(of:Set(form.choices.map(\.id))) else { throw CancellationError() }
+        // Consume before crossing an await. A failed reply may still have
+        // submitted the request, so a retry must retrieve fresh availability.
+        tickets.removeValue(forKey:key)
+        forms.removeValue(forKey:key)
+        let receipt: ServerActionReceipt = try await store.authenticated("submitServerAction",
+            fields:["actionId":ticket,"selections":selections,"authorizedUseConfirmed":true])
+        return try JSONSerialization.data(withJSONObject:["status":receipt.status,"message":receipt.message])
+    }
+
+    private func programKey(_ program: LiveProgram) -> String {
+        let identity = MediaItem.identityKey(program.Id) + "/" + MediaItem.identityKey(program.ChannelId ?? "")
+        let handle = programKeys[identity] ?? UUID()
+        programKeys[identity] = handle
+        programs[handle] = program
+        if program.TimerId?.isEmpty == false { scheduled.insert(handle) }
+        return handle.uuidString.lowercased()
+    }
+
+    private struct Listings: Decodable, Sendable { let Items: [LiveProgram]; let TotalRecordCount: Int? }
+    private struct TimerReply: Decodable, Sendable { let scheduled: Bool }
+
+    private func schedule(_ input: [String:Any], _ store: LibraryStore) async throws -> Data {
+        guard let raw = input["channels"] as? [String], (1...48).contains(raw.count),
+              let seconds = input["start"] as? Int, (0...4_102_444_800).contains(seconds) else { throw CancellationError() }
+        // Retire listings outside the new guide window. A stale handle
+        // must never turn into permission to play or record a different airing.
+        if programs.count > 3200 {
+            let lower = Date(timeIntervalSince1970:Double(seconds - 1800))
+            let upper = lower.addingTimeInterval(4 * 3600)
+            programs = programs.filter { handle, listing in
+                scheduling.contains(handle) || (listing.end ?? .distantPast) > lower &&
+                    (listing.start ?? .distantFuture) < upper
+            }
+            programKeys = programKeys.filter { programs[$0.value] != nil }
+            scheduled = scheduled.intersection(programs.keys)
+        }
+        let channels = try raw.map { try item(["key":$0]) }
+        guard channels.allSatisfy({ $0.Type == "TvChannel" }) else { throw CancellationError() }
+        let start = Date(timeIntervalSince1970:Double(seconds))
+        let end = start.addingTimeInterval(3 * 3600)
+        var offset = 0
+        var seen = Set<String>()
+        var rows: [String:[LiveProgram]] = [:]
+        while offset < 1600 {
+            let reply: Listings = try await store.authenticated("livePrograms", fields:[
+                "channelIds":channels.map(\.Id),"startIndex":offset,"limit":200,
+                "minEndDate":start.ISO8601Format(),"maxStartDate":end.ISO8601Format()])
+            guard current else { throw CancellationError() }
+            let before = seen.count
+            for listing in reply.Items {
+                guard let channel = listing.ChannelId, seen.insert(listing.Id).inserted else { continue }
+                rows[MediaItem.identityKey(channel),default:[]].append(listing)
+            }
+            offset += reply.Items.count
+            if before == seen.count || offset >= (reply.TotalRecordCount ?? Int.max) { break }
+        }
+        var results: [[String:Any]] = []
+        for (handle,channel) in zip(raw,channels) {
+            for var listing in LiveProgram.schedule(for:channel,listings:rows[MediaItem.identityKey(channel.Id)] ?? []) {
+                guard let a = listing.start, let b = listing.end, a < b, a < end, b > start else { continue }
+                listing.ChannelId = channel.Id
+                let id = programKey(listing)
+                results.append(["channel":handle,"key":id,"title":String(listing.title.prefix(240)),
+                                "summary":String((listing.Overview ?? "").prefix(500)), "start":a.ISO8601Format(),
+                                "end":b.ISO8601Format(),"scheduled":scheduled.contains(UUID(uuidString:id)!)])
+            }
+        }
+        return try JSONSerialization.data(withJSONObject:["programs":results])
+    }
+
+    /// Explicitly enumerate public operations. No free-form bridge commands,
+    /// arbitrary request URLs or account fields cross the WebKit boundary.
+    private func publicRead(_ input: [String:Any]) async throws -> Data {
+        guard var fields = input["input"] as? [String:Any],
+              let op = fields.removeValue(forKey:"operation") as? String,
+              Set(fields.keys).isDisjoint(with:["session","deviceId","userId","server","token","meshSession","requestId","allowLocalHttp"]) else {
+            throw CancellationError()
+        }
+        let value: MeshJSON
+        switch op {
+        case "publicSportsDirectory","publicSportsCompetitionInfo","publicSportsCompetition",
+             "publicSportsEventContests","publicSportsContest","publicSportsEvent","publicSportsScoreboard":
+            value = try await RustBridge.call(op, fields:fields)
+        case "publicLiveGuide","publicLiveDirectoryBrowse","publicLiveDirectoryPlan","freeLibraryBrowse","freeLibraryPlan","freeLibraryResource":
+            value = try await FreeLibraryAPI.request(op,fields:fields)
+        default: throw CancellationError()
+        }
+        return try JSONEncoder().encode(value)
+    }
+
+    func respond(_ data: Data) async throws -> (data: Data, image: Bool) {
+        guard current, let store, inFlight < 16, (1...16384).contains(data.count),
+              let input = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let operation = input["op"] as? String else { throw CancellationError() }
+        inFlight += 1
+        defer { inFlight -= 1 }
+        let response: Data
+        switch operation {
+        case "page": response = try await page(input,store)
+        case "discover": response = try await discover(input,store)
+        case "requestForm", "sendRequest":
+            response = try await requestAction(input,store,submit:operation == "sendRequest")
+        case "public": response = try await publicRead(input)
+        case "youtubeSearch": response = try await GPUIYouTube.search(input, store: store)
+        case "guide": response = try await schedule(input,store)
+        case "favorite":
+            var media = try item(input)
+            guard media.Type == "TvChannel", let value = input["value"] as? Bool else { throw CancellationError() }
+            try await store.setFavorite(media,value:value)
+            guard current else { throw CancellationError() }
+            if media.UserData == nil { media.UserData = UserData() }
+            media.UserData?.IsFavorite = value
+            _ = key(media)
+            response = try JSONSerialization.data(withJSONObject:["favorite":value])
+        case "record":
+            guard let raw = input["key"] as? String, let id = UUID(uuidString:raw),
+                  let program = programs[id], let channel = program.ChannelId,
+                  let start = program.start, start > Date(), !scheduled.contains(id),
+                  scheduling.insert(id).inserted else { throw CancellationError() }
+            defer { scheduling.remove(id) }
+            let reply: TimerReply = try await store.authenticated("recordProgram",fields:["programId":program.Id,"channelId":channel])
+            guard reply.scheduled, current else { throw CancellationError() }
+            scheduled.insert(id)
+            response = Data(#"{"scheduled":true}"#.utf8)
+        case "art":
+            let media: MediaItem
+            if let raw = input["key"] as? String, let id = UUID(uuidString:raw), let p = programs[id], let channel = p.ChannelId {
+                media = p.artwork ?? MediaItem(Id:channel,Name:p.title,Type:"TvChannel")
+            } else { media = try item(input) }
+            guard let session = store.session,
+                  let image = await Artwork.nativeImage(for: media, session: session, backdrop: media.Type == "Episode", thumbnailWidth: 512),
+                  let bytes = image.jpegData(compressionQuality: 0.87) else { throw CancellationError() }
+            response = bytes
+        case "play":
+            let media: MediaItem
+            if let raw = input["key"] as? String, let id = UUID(uuidString:raw), let p = programs[id],
+               let channel = p.ChannelId, let a = p.start, let b = p.end, a <= Date(), Date() < b {
+                media = MediaItem(Id:channel,Name:p.title,Type:"TvChannel")
+            } else { media = try item(input) }
+            guard store.signedIn, !media.isContainer, media.playsVideoOnSelection || media.Type == "Audio",
+                  !store.startingPlayback else { throw CancellationError() }
+            await store.play(media)
+            let ok = store.playback.map { MediaItem.matchesID($0.item.Id, media.Id) } ?? false
+            if ok && media.Type == "Audio" { store.musicExpanded = true }
+            response = try JSONSerialization.data(withJSONObject:["playing":ok])
+        default: throw CancellationError()
+        }
+        try Task.checkCancellation()
+        guard current, response.count <= 3_145_728 else { throw CancellationError() }
+        return (response,operation == "art")
+    }
+}
+#endif

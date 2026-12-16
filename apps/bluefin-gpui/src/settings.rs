@@ -87,6 +87,8 @@ enum Op {
     Refresh,
     StartTask(String),
     ToggleNav,
+    #[cfg(target_family = "wasm")]
+    NativeView,
 }
 struct Row {
     label: String,
@@ -443,6 +445,14 @@ impl Settings {
                     },
                     Op::ToggleNav,
                 ));
+                #[cfg(target_family = "wasm")]
+                if attached::available() {
+                    rows.push(Row::action(
+                        "Switch to Apple interface",
+                        "Device services and advanced options",
+                        Op::NativeView,
+                    ));
+                }
                 if self.admin && connected {
                     for (i, (label, _)) in INVENTORY.iter().enumerate() {
                         rows.push(Row::action(label, "›", Op::Inspect(i)))
@@ -1000,6 +1010,8 @@ impl Bluefin {
                 self.reset_scroll();
             }
             Op::PublicSources => self.browse(Shelf::Sources),
+            #[cfg(target_family = "wasm")]
+            Op::NativeView => host::notify_host("bluefin-native"),
             Op::ToggleNav => {
                 self.television = !self.television;
                 self.settings.note = super::host::save_top_bar(self.television)

@@ -104,7 +104,8 @@ internal fun freeLibraryRequestFields(operation: String, fields: JSONObject): JS
     val browse = setOf("sourceId", "country", "enabled", "freeLibrariesEnabled", "cursor", "query", "parentItemId")
     val allowed = when (operation) {
         "freeLibrarySources" -> setOf("country")
-        "freeLibraryBrowse" -> browse
+        "freeLibraryBrowse" -> if (fields.optString("sourceId") == "internet-archive")
+            browse + setOf("archiveShelf", "archiveTopic") else browse
         "freeLibraryPlan" -> browse + setOf("itemId", "action")
         "externalSourceInspect" -> setOf("source", "country")
         "externalSourceBrowse" -> browse + "source"

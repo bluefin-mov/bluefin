@@ -16,8 +16,14 @@ impl Bluefin {
         {
             self.data_passes += 1;
         }
+        self.attached
+            .update(self.shelf, &self.query, self.parent.as_ref(), cx);
         self.previews.update(cx);
+        self.youtube_tick(cx);
+        self.podcasts_tick(cx);
+        self.sports_tick(cx);
         self.settings_tick(cx);
+        self.request_tick(cx);
         if self
             .parent
             .as_ref()
@@ -90,8 +96,11 @@ impl Bluefin {
             .on_device
             .rows
             .iter()
+            .chain(&self.attached.rows)
             .chain(&self.library.rows)
             .chain(&self.plex.rows)
+            .chain(&self.youtube.rows)
+            .chain(&self.podcasts.rows)
             .chain(
                 self.guide
                     .directory
@@ -118,6 +127,9 @@ impl Bluefin {
         .into_iter();
         let mut rows: Vec<_> = local
             .chain(public)
+            .chain(self.requests.rows.iter().filter(|t| {
+                self.source.is_empty() && (self.category.is_empty() || self.category == t.category)
+            }))
             .filter(|t| self.creator.is_empty() || t.subtitle == self.creator)
             .filter(|t| {
                 self.parent.is_some()

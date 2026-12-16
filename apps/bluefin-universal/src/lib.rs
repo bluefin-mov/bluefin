@@ -68,6 +68,7 @@ mod public_sports_discovery;
 #[cfg(not(target_arch = "wasm32"))]
 mod public_transport;
 pub mod service;
+pub mod sing;
 pub mod state;
 pub mod sync_play;
 #[cfg(any(feature = "tv-web-host", feature = "vega-device-links", test))]

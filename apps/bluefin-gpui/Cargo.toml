@@ -14,6 +14,7 @@ render-tests = ["gpui_platform/bench-support","gpui/test-support"]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+bluefin-contract = { path = "../../crates/bluefin-contract" }
 bluefin-universal = { path = "../bluefin-universal", default-features = false }
 futures-util = "0.3"
 futures-channel = "0.3"

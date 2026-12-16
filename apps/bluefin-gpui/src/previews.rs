@@ -47,12 +47,13 @@ async fn read(url: String) -> Result<Vec<u8>, String> {
         .map_err(|_| "Preview unavailable")?;
     if !res.status().is_success()
         || res.content_length().is_some_and(|n| n > LIMIT as u64)
-        || res
-            .headers()
-            .get("Content-Type")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            != Some("image/jpeg")
+        || !matches!(
+            res.headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next()),
+            Some("image/jpeg" | "image/png")
+        )
     {
         return Err("Invalid preview".into());
     }
@@ -74,7 +75,7 @@ async fn read(url: String) -> Result<Vec<u8>, String> {
             const timer = setTimeout(() => controller.abort(), 7000)
             try {
                 const response = await fetch(url, {credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:controller.signal})
-                if (!response.ok || response.headers.get('Content-Type')?.split(';')[0] !== 'image/jpeg' ||
+                if (!response.ok || !['image/jpeg', 'image/png'].includes(response.headers.get('Content-Type')?.split(';')[0]) ||
                     Number(response.headers.get('Content-Length')) > limit) throw Error('Invalid preview')
                 const reader = response.body.getReader()
                 const chunks = []
@@ -107,6 +108,7 @@ async fn read(url: String) -> Result<Vec<u8>, String> {
 pub struct Cache {
     // One entry per approved, bundled public title. Missing artwork is
     // remembered for this browse session to avoid loops on unavailable hosts.
+    recency: VecDeque<String>,
     images: HashMap<String, Option<Arc<RenderImage>>>,
     pending: Vec<(String, Job<image::RgbaImage>)>,
     queue: VecDeque<String>,
@@ -117,7 +119,10 @@ impl Cache {
         !self.pending.is_empty() || !self.queue.is_empty()
     }
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
-        self.images.get(tile.preview.as_ref()?)?.clone()
+        self.image_url(tile.preview.as_deref()?)
+    }
+    pub fn image_url(&self, url: &str) -> Option<Arc<RenderImage>> {
+        self.images.get(url)?.clone()
     }
     pub fn leave(&mut self) {
         self.queue.clear();
@@ -129,7 +134,13 @@ impl Cache {
                 break;
             };
             let key = url.clone();
-            let mut job = instance::run(async move { instance::thumbnail(read(url).await?) });
+            let mut job = instance::run(async move {
+                let bytes = match super::attached::image(&url).await {
+                    Some(result) => result?,
+                    None => read(url).await?,
+                };
+                instance::thumbnail(bytes)
+            });
             job.notify_on_completion(cx);
             self.pending.push((key, job));
         }
@@ -139,6 +150,12 @@ impl Cache {
             let Some(result) = job.poll() else {
                 return true;
             };
+            if self.recency.len() >= 96
+                && let Some(old) = self.recency.pop_front()
+            {
+                self.images.remove(&old);
+            }
+            self.recency.push_back(key.clone());
             self.images.insert(key.clone(), result.ok().map(image_for));
             false
         });
@@ -152,7 +169,13 @@ impl Cache {
     // Offscreen shelves can contain hundreds of rows. Start requests only
     // when an actual placeholder intersects the window's current clip.
     pub fn visible(&self, tile: &Tile, cx: &Context<Bluefin>) -> Option<impl IntoElement + use<>> {
-        let url = tile.preview.as_ref()?.clone();
+        self.visible_url(tile.preview.clone()?, cx)
+    }
+    pub fn visible_url(
+        &self,
+        url: String,
+        cx: &Context<Bluefin>,
+    ) -> Option<impl IntoElement + use<>> {
         if self.known(&url) {
             return None;
         }
@@ -173,9 +196,14 @@ impl Cache {
                             if view.previews.known(&url) || view.previews.queue.len() >= 12 {
                                 return;
                             }
-                            if !view.items.iter().any(|t| {
-                                t.preview.as_ref() == Some(&url) && view.preferences.permits(t)
-                            }) {
+                            if !view.sports.allows_preview(&url)
+                                && !view.attached.allows_preview(&url)
+                                && !view.youtube.allows_preview(&url)
+                                && !view.podcasts.allows_preview(&url)
+                                && !view.items.iter().any(|t| {
+                                    t.preview.as_ref() == Some(&url) && view.preferences.permits(t)
+                                })
+                            {
                                 return;
                             }
                             view.previews.queue.push_back(url);

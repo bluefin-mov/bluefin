@@ -1645,7 +1645,7 @@ import SafariServices
 
 /// Official account pages stay in the system browser surface. Bluefin cannot
 /// read account cookies, page content, Google credentials or Premium status.
-private struct YouTubePage: UIViewControllerRepresentable {
+struct YouTubePage: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> SFSafariViewController {
         let controller = SFSafariViewController(url: url)

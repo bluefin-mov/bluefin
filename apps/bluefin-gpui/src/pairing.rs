@@ -24,6 +24,9 @@ pub struct Pairing {
 }
 
 pub fn native_handoff() -> bool {
+    if cfg!(target_os = "tvos") {
+        return true;
+    }
     #[cfg(target_family = "wasm")]
     if let Some(window) = web_sys::window() {
         return window.location().protocol().as_deref() == Ok("bluefin-gpui:")
@@ -38,6 +41,15 @@ pub fn native_handoff() -> bool {
 }
 
 pub fn handoff() -> bool {
+    #[cfg(target_os = "tvos")]
+    {
+        unsafe extern "C" {
+            fn bluefin_tv_connect() -> bool;
+        }
+        if unsafe { bluefin_tv_connect() } {
+            return true;
+        }
+    }
     #[cfg(target_family = "wasm")]
     if native_handoff() {
         if let Some(window) = web_sys::window()
