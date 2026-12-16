@@ -13,6 +13,9 @@ pub fn preferences() -> Result<Availability, String> {
         sources: p.sources,
         hidden: p.removed.into_iter().collect(),
         order: p.tab_order,
+        top_bar: p
+            .gpui_top_bar
+            .unwrap_or_else(|| std::env::args().any(|a| a == "--television")),
     })
 }
 pub fn save_sources(
@@ -95,4 +98,10 @@ pub fn edition(input: serde_json::Value) -> Result<Pending, String> {
             client.dispatch(&input).await.map_err(str::to_owned)
         }
     }))
+}
+
+pub fn save_top_bar(top: bool) -> Result<(), String> {
+    let mut prefs = Preferences::load()?;
+    prefs.gpui_top_bar = Some(top);
+    prefs.save()
 }

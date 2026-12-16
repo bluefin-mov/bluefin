@@ -23,7 +23,8 @@ The opt-in APK opens the same Rust GPUI canvas on a fresh phone or TV launch. To
 and text input go to WebView. The D-pad moves selection, center activates it, Menu
 switches navigation focus and Search opens search. Tap **Bluefin Connect** or
 select it with the D-pad and press center to leave GPUI and open the native
-pairing screen. This alone never issues a code or starts pairing. Back first
+pairing screen. This alone never issues a code or starts pairing. Done returns to
+the same paused GPUI view unless the user signed in or selected native Sources. Back first
 leaves fullscreen video, then sends Escape to GPUI. Press Back twice for native
 browsing, private media and background audio. Choose **More → Bluefin GPUI**
 to return. Incoming links, restored native screens and

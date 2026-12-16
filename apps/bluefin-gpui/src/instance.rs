@@ -383,6 +383,7 @@ fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Opt
         .to_owned()
     };
     Some(Tile {
+        preview: None,
         id: item.id.to_string(),
         title: title.clone(),
         subtitle,

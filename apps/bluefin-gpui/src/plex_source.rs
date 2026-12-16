@@ -158,6 +158,7 @@ impl Library {
                             server.name().to_owned()
                         };
                         self.rows.push(Tile {
+                            preview: None,
                             id,
                             title: item.title,
                             description: item.summary,

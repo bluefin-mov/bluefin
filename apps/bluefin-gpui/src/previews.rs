@@ -1,0 +1,246 @@
+//! Only approved public catalog entries can enqueue publisher images.
+//! The private library and Plex use separate, authenticated image loaders.
+use super::{
+    Bluefin,
+    catalog::Tile,
+    image_for,
+    instance::{self, Job},
+};
+use gpui::{Context, IntoElement, RenderImage, Styled};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+const BLENDER: &str = "https://video.blender.org/lazy-static/thumbnails/";
+const LIMIT: usize = 1024 * 1024;
+
+pub fn approved(source: &str, id: &str, art: Option<&str>) -> Option<String> {
+    if source == "blender" && id.starts_with("video-") {
+        let url = art?;
+        let key = url.strip_prefix(BLENDER)?.strip_suffix(".jpg")?;
+        if uuid::Uuid::try_parse(key).ok()?.to_string() == key {
+            return Some(url.into());
+        }
+    }
+    // Only the native HTTP client can read this publisher's non-CORS covers.
+    #[cfg(not(target_family = "wasm"))]
+    if source == "gutenberg" {
+        let n = id
+            .strip_prefix("ebook-")
+            .or_else(|| id.strip_prefix("book-"))?;
+        let number = n.parse::<u32>().ok()?;
+        if number > 0 && number.to_string() == n {
+            return Some(format!(
+                "https://www.gutenberg.org/cache/epub/{n}/pg{n}.cover.medium.jpg"
+            ));
+        }
+    }
+    None
+}
+#[cfg(not(target_family = "wasm"))]
+async fn read(url: String) -> Result<Vec<u8>, String> {
+    let mut res = bluefin_universal::protocol::client()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(7))
+        .send()
+        .await
+        .map_err(|_| "Preview unavailable")?;
+    if !res.status().is_success()
+        || res.content_length().is_some_and(|n| n > LIMIT as u64)
+        || res
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            != Some("image/jpeg")
+    {
+        return Err("Invalid preview".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|_| "Preview interrupted")? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err("Oversized preview".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+#[cfg(target_family = "wasm")]
+async fn read(url: String) -> Result<Vec<u8>, String> {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(inline_js = r#"
+        export async function publicPreview(url, limit) {
+            const controller = new AbortController()
+            const timer = setTimeout(() => controller.abort(), 7000)
+            try {
+                const response = await fetch(url, {credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:controller.signal})
+                if (!response.ok || response.headers.get('Content-Type')?.split(';')[0] !== 'image/jpeg' ||
+                    Number(response.headers.get('Content-Length')) > limit) throw Error('Invalid preview')
+                const reader = response.body.getReader()
+                const chunks = []
+                let length = 0
+                for (;;) {
+                    const {value,done} = await reader.read()
+                    if (done) break
+                    length += value.length
+                    if (length > limit) throw Error('Oversized preview')
+                    chunks.push(value)
+                }
+                const bytes = new Uint8Array(length)
+                let offset = 0
+                for (const chunk of chunks) { bytes.set(chunk,offset); offset += chunk.length }
+                return bytes
+            } finally {clearTimeout(timer);controller.abort()}
+        }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(catch,js_name=publicPreview)]
+        async fn preview(url: &str, limit: usize) -> Result<JsValue, JsValue>;
+    }
+    let bytes = preview(&url, LIMIT)
+        .await
+        .map_err(|_| "Preview unavailable")?;
+    Ok(js_sys::Uint8Array::new(&bytes).to_vec())
+}
+
+#[derive(Default)]
+pub struct Cache {
+    // One entry per approved, bundled public title. Missing artwork is
+    // remembered for this browse session to avoid loops on unavailable hosts.
+    images: HashMap<String, Option<Arc<RenderImage>>>,
+    pending: Vec<(String, Job<image::RgbaImage>)>,
+    queue: VecDeque<String>,
+}
+impl Cache {
+    #[cfg(all(test, feature = "render-tests"))]
+    pub fn loading(&self) -> bool {
+        !self.pending.is_empty() || !self.queue.is_empty()
+    }
+    pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
+        self.images.get(tile.preview.as_ref()?)?.clone()
+    }
+    pub fn leave(&mut self) {
+        self.queue.clear();
+        self.pending.clear();
+    }
+    fn pump(&mut self, cx: &mut Context<Bluefin>) {
+        while self.pending.len() < 2 {
+            let Some(url) = self.queue.pop_front() else {
+                break;
+            };
+            let key = url.clone();
+            let mut job = instance::run(async move { instance::thumbnail(read(url).await?) });
+            job.notify_on_completion(cx);
+            self.pending.push((key, job));
+        }
+    }
+    pub fn update(&mut self, cx: &mut Context<Bluefin>) {
+        self.pending.retain(|(key, job)| {
+            let Some(result) = job.poll() else {
+                return true;
+            };
+            self.images.insert(key.clone(), result.ok().map(image_for));
+            false
+        });
+        self.pump(cx)
+    }
+    fn known(&self, key: &str) -> bool {
+        self.images.contains_key(key)
+            || self.queue.iter().any(|k| k == key)
+            || self.pending.iter().any(|(k, _)| k == key)
+    }
+    // Offscreen shelves can contain hundreds of rows. Start requests only
+    // when an actual placeholder intersects the window's current clip.
+    pub fn visible(&self, tile: &Tile, cx: &Context<Bluefin>) -> Option<impl IntoElement + use<>> {
+        let url = tile.preview.as_ref()?.clone();
+        if self.known(&url) {
+            return None;
+        }
+        #[cfg(test)]
+        if std::env::var_os("BLUEFIN_RENDER_PUBLISHER").is_none() {
+            return None;
+        }
+        let this = cx.weak_entity();
+        Some(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    if !bounds.intersects(&window.content_mask().bounds) {
+                        return;
+                    }
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, move |view, cx| {
+                            if view.previews.known(&url) || view.previews.queue.len() >= 12 {
+                                return;
+                            }
+                            if !view.items.iter().any(|t| {
+                                t.preview.as_ref() == Some(&url) && view.preferences.permits(t)
+                            }) {
+                                return;
+                            }
+                            view.previews.queue.push_back(url);
+                            view.previews.pump(cx);
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn never_accept_arbitrary_image_origins_or_paths() {
+        let url = format!("{BLENDER}2059efac-4400-42d6-be93-71668ed4751f.jpg");
+        assert_eq!(
+            approved("blender", "video-1", Some(&url)).as_ref(),
+            Some(&url)
+        );
+        for candidate in [
+            format!("{url}?key=x"),
+            format!("{BLENDER}../a.jpg"),
+            url.replace("video.blender.org", "example.com"),
+        ] {
+            assert!(approved("blender", "video-1", Some(&candidate)).is_none());
+        }
+        assert!(approved("other", "video-1", Some(&url)).is_none());
+        assert!(approved("gutenberg", "book-../123", None).is_none());
+    }
+    #[test]
+    #[ignore = "publisher connectivity"]
+    fn reviewed_catalog_previews_decode() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let p = crate::catalog::Availability {
+                    enabled: true,
+                    country: "US".into(),
+                    ..Default::default()
+                };
+                let tiles = crate::catalog::load(&p);
+                let entries: Vec<_> = tiles
+                    .iter()
+                    .filter(|t| t.source == "blender" && t.id.starts_with("video-"))
+                    .collect();
+                assert!(!entries.is_empty());
+                assert!(entries.iter().all(|t| t.preview.is_some()));
+                for item in [
+                    entries[0],
+                    tiles
+                        .iter()
+                        .find(|t| t.source == "gutenberg" && t.preview.is_some())
+                        .unwrap(),
+                ] {
+                    let bytes = read(item.preview.clone().unwrap()).await.unwrap();
+                    let image = instance::thumbnail(bytes).unwrap();
+                    assert!(image.width() > 32 && image.height() > 32);
+                }
+            });
+    }
+}

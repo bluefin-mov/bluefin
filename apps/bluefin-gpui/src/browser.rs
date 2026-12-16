@@ -16,7 +16,22 @@ pub fn preferences() -> Result<Availability, String> {
     let order = store
         .get_item("bluefin.gpui.navigation.v1")
         .map_err(|_| err)?;
-    super::catalog::browser_preferences(raw.as_deref(), live.as_deref(), order.as_deref())
+    let mut prefs =
+        super::catalog::browser_preferences(raw.as_deref(), live.as_deref(), order.as_deref())?;
+    prefs.top_bar = match store
+        .get_item("bluefin.gpui.topBar")
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("true") => true,
+        Some("false") => false,
+        _ => web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|doc| doc.document_element())
+            .is_some_and(|root| root.has_attribute("data-bluefin-tv")),
+    };
+    Ok(prefs)
 }
 
 pub struct Player(HtmlVideoElement);
@@ -235,4 +250,10 @@ pub async fn delay(ms: i32) {
         }
     });
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+pub fn save_top_bar(top: bool) -> Result<(), String> {
+    store()?
+        .set_item("bluefin.gpui.topBar", if top { "true" } else { "false" })
+        .map_err(|_| "Navigation style could not be saved.".into())
 }
