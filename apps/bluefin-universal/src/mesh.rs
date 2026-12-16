@@ -1293,14 +1293,22 @@ pub async fn request(
 /// Artwork uses the same device proof and peer pin; no bearer or image URL
 /// leaves the Rust transport boundary.
 pub(crate) async fn artwork(handle: &str, item: &str, backdrop: bool) -> Result<Vec<u8>> {
-    artwork_for_cache(handle, item, backdrop)
-        .await
-        .map_err(|error| error.to_string())
+    image_bytes(
+        handle,
+        item,
+        if backdrop {
+            protocol::ImageKind::Backdrop
+        } else {
+            protocol::ImageKind::Primary
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
-pub(crate) async fn artwork_for_cache(
+pub(crate) async fn image_bytes(
     handle: &str,
     item: &str,
-    backdrop: bool,
+    kind: protocol::ImageKind,
 ) -> std::result::Result<Vec<u8>, protocol::ArtworkError> {
     let item = uuid::Uuid::parse_str(item).map_err(|_| "Invalid artwork item.")?;
     if item.is_nil() {
@@ -1310,20 +1318,7 @@ pub(crate) async fn artwork_for_cache(
     let _permit = Permit::acquire(session.clone())?;
     ensure_current(&session).await?;
     let base = origin(&session.descriptor.api_origin)?;
-    let path = format!(
-        "Items/{}/Images/{}",
-        item.simple(),
-        if backdrop { "Backdrop" } else { "Primary" }
-    );
-    let url = protocol::api_url(
-        &base,
-        &path,
-        &[
-            ("maxWidth", if backdrop { "1200" } else { "400" }.into()),
-            ("quality", "85".into()),
-            ("format", "jpg".into()),
-        ],
-    )?;
+    let url = kind.url(&base, item)?;
     let (status, headers, bytes) = fetch(
         &session,
         "GET",

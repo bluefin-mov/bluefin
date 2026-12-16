@@ -815,29 +815,79 @@ pub async fn artwork(session: &Session, id: Uuid, backdrop: bool) -> Result<Vec<
         .await
         .map_err(|error| error.to_string())
 }
-#[cfg(not(target_arch = "wasm32"))]
+// A closed set of same-library image paths, shared by native and web
+// transports. Title artwork must preserve transparency end to end.
+#[derive(Clone, Copy)]
+pub(crate) enum ImageKind {
+    Primary,
+    Backdrop,
+    Feature,
+    Thumb,
+    Logo,
+}
+impl ImageKind {
+    pub(crate) fn url(self, base: &Url, id: Uuid) -> Result<Url> {
+        let (name, width, format) = match self {
+            Self::Primary => ("Primary", "400", "jpg"),
+            Self::Backdrop => ("Backdrop", "1200", "jpg"),
+            Self::Feature => ("Backdrop", "1920", "jpg"),
+            Self::Thumb => ("Thumb", "1920", "jpg"),
+            Self::Logo => ("Logo", "800", "png"),
+        };
+        api_url(
+            base,
+            &format!("Items/{}/Images/{name}", id.simple()),
+            &[
+                ("maxWidth", width.into()),
+                ("quality", "85".into()),
+                ("format", format.into()),
+            ],
+        )
+    }
+}
+
+pub async fn title_logo(session: &Session, id: Uuid) -> Result<Vec<u8>> {
+    image_bytes(session, id, ImageKind::Logo)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn feature_backdrop(session: &Session, id: Uuid) -> Result<Vec<u8>> {
+    match image_bytes(session, id, ImageKind::Feature).await {
+        Err(ArtworkError::Missing) => image_bytes(session, id, ImageKind::Thumb).await,
+        result => result,
+    }
+    .map_err(|e| e.to_string())
+}
+
 pub(crate) async fn artwork_for_cache(
     session: &Session,
     id: Uuid,
     backdrop: bool,
 ) -> std::result::Result<Vec<u8>, ArtworkError> {
+    image_bytes(
+        session,
+        id,
+        if backdrop {
+            ImageKind::Backdrop
+        } else {
+            ImageKind::Primary
+        },
+    )
+    .await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn image_bytes(
+    session: &Session,
+    id: Uuid,
+    kind: ImageKind,
+) -> std::result::Result<Vec<u8>, ArtworkError> {
     if crate::mesh::is_mesh(&session.token) {
-        return crate::mesh::artwork_for_cache(&session.token, &id.to_string(), backdrop).await;
+        return crate::mesh::image_bytes(&session.token, &id.to_string(), kind).await;
     }
     use futures_util::StreamExt;
-    let url = api_url(
-        &session.base,
-        &format!(
-            "Items/{}/Images/{}",
-            id.simple(),
-            if backdrop { "Backdrop" } else { "Primary" }
-        ),
-        &[
-            ("maxWidth", if backdrop { "1200" } else { "400" }.into()),
-            ("quality", "85".into()),
-            ("format", "jpg".into()),
-        ],
-    )?;
+    let url = kind.url(&session.base, id)?;
     let response = client()
         .get(url)
         .header("Authorization", authorization(&session.token)?)
@@ -891,13 +941,13 @@ extern "C" {
     ) -> std::result::Result<js_sys::Uint8Array, wasm_bindgen::JsValue>;
 }
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn artwork_for_cache(
+async fn image_bytes(
     session: &Session,
     id: Uuid,
-    backdrop: bool,
+    kind: ImageKind,
 ) -> std::result::Result<Vec<u8>, ArtworkError> {
     if crate::mesh::is_mesh(&session.token) {
-        return crate::mesh::artwork_for_cache(&session.token, &id.to_string(), backdrop).await;
+        return crate::mesh::image_bytes(&session.token, &id.to_string(), kind).await;
     }
     struct Guard(web_sys::AbortController);
     impl Drop for Guard {
@@ -907,19 +957,7 @@ pub(crate) async fn artwork_for_cache(
     }
     let guard =
         Guard(web_sys::AbortController::new().map_err(|_| "Browser cancellation unavailable")?);
-    let url = api_url(
-        &session.base,
-        &format!(
-            "Items/{}/Images/{}",
-            id.simple(),
-            if backdrop { "Backdrop" } else { "Primary" }
-        ),
-        &[
-            ("maxWidth", if backdrop { "1200" } else { "400" }.into()),
-            ("quality", "85".into()),
-            ("format", "jpg".into()),
-        ],
-    )?;
+    let url = kind.url(&session.base, id)?;
     bounded_artwork(
         url.as_str(),
         &authorization(&session.token)?,

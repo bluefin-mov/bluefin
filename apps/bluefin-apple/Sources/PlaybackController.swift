@@ -173,6 +173,7 @@ import SwiftUI
     private var teardownTask: Task<Void, Error>?
     private var started = false
     private var initialSeekDone = false
+    var immediateVideoPresentation = false
     private var videoPresentationReady = false
     private var videoAutoplayPending = true
     private var seekingInitialPosition = false
@@ -205,7 +206,7 @@ import SwiftUI
         // the released sample catalog are supplied by their own adapters.
         // No custom AVFoundation keys or third-party software decoder are used.
         let native = nativeAsset.map { AVPlayerItem(asset: $0) } ?? AVPlayerItem(url: url)
-        if nativeAsset != nil { native.preferredForwardBufferDuration = 6 }
+        if isSharedSong { native.preferredForwardBufferDuration = 6 }
         native.externalMetadata = Self.displayMetadata(for: item)
         currentNativeItem = native
         player = item.Type == "Audio" ? AVQueuePlayer(items: [native]) : AVPlayer(playerItem: native)
@@ -248,11 +249,11 @@ import SwiftUI
         rateObserver = player.observe(\.rate, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.stopped else { return }
-                self.isPlaying = self.player.rate > 0
-                if !self.isPlaying { self.stopKaraokeMicrophones() }
+                if self.item.Type == "Audio" { self.isPlaying = self.player.rate > 0 }
+                if self.player.rate == 0 { self.stopKaraokeMicrophones() }
                 guard self.initialSeekDone else { return }
                 if self.player.rate > 0 { self.presentationRate = self.player.rate }
-                if self.player.rate > 0 && !self.started {
+                if self.item.Type == "Audio", self.player.rate > 0, !self.started {
                     self.started = true
                     await self.report("started")
                 } else if self.started { await self.report("progress") }
@@ -263,6 +264,10 @@ import SwiftUI
             Task { @MainActor [weak self] in
                 guard let self, !self.stopped else { return }
                 self.isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                if self.item.Type != "Audio" {
+                    self.isPlaying = player.timeControlStatus == .playing
+                    self.reportVideoStartIfPlaying()
+                }
                 self.observeWatchedPlayback()
             }
         }
@@ -374,7 +379,7 @@ import SwiftUI
         statusObserver = currentNativeItem?.observe(\.status, options: [.initial, .new]) { [weak self] playerItem, _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.stopped, self.currentNativeItem === playerItem, self.player.currentItem === playerItem else { return }
-                self.isPlaying = self.player.rate > 0
+                self.isPlaying = self.item.Type == "Audio" ? self.player.rate > 0 : self.player.timeControlStatus == .playing
                 if playerItem.status == .failed {
                     var message = self.isSharedSong ? "This shared song is no longer available."
                         : Self.streamFailureMessage(for: playerItem)
@@ -687,14 +692,26 @@ import SwiftUI
     /// once both the presentation and the saved-position seek have finished.
     func videoPresentationDidAppear() {
         guard item.Type != "Audio", !stopped else { return }
+        immediateVideoPresentation = false
         videoPresentationReady = true
         startPresentedVideoIfReady()
     }
 
     private func startPresentedVideoIfReady() {
-        guard videoAutoplayPending, videoPresentationReady, initialSeekDone,
-              roomControlID == nil, !stopped else { return }
-        resume()
+        guard videoPresentationReady, initialSeekDone, !stopped else { return }
+        if videoAutoplayPending, roomControlID == nil { resume() }
+        // A native transport or room may already have set the rate.
+        reportVideoStartIfPlaying()
+    }
+
+    private func reportVideoStartIfPlaying() {
+        // A positive requested rate can still mean AVPlayer is waiting for data.
+        guard !started, !stopped, initialSeekDone, videoPresentationReady,
+              player.timeControlStatus == .playing, let native = currentNativeItem,
+              native === player.currentItem, native.status == .readyToPlay else { return }
+        started = true
+        lastReport = ProcessInfo.processInfo.systemUptime
+        Task { await self.report("started") }
     }
 
     func pause() {
@@ -1072,7 +1089,7 @@ struct NativeVideoPresentation: UIViewControllerRepresentable {
             #endif
             native = controller
             transitioning = true
-            presenter.present(controller, animated: true) { [weak self, weak controller, weak pending] in
+            presenter.present(controller, animated: !pending.immediateVideoPresentation) { [weak self, weak controller, weak pending] in
                 guard let self, let controller, self.native === controller else { return }
                 self.transitioning = false
                 if let pending, self.pending === pending { pending.videoPresentationDidAppear() }

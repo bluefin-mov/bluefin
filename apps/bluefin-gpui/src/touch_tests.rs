@@ -10,9 +10,12 @@ struct Phone {
 }
 impl Phone {
     fn new() -> Self {
+        Self::at(390., 844.)
+    }
+    fn at(width: f32, height: f32) -> Self {
         let mut app = HeadlessAppContext::new(gpui_platform::bench_text_system());
         let window = app
-            .open_window(size(px(390.), px(844.)), |w, cx| {
+            .open_window(size(px(width), px(height)), |w, cx| {
                 cx.new(|cx| {
                     let mut root = Bluefin::new(w, cx);
                     root.preferences = Availability {
@@ -151,8 +154,8 @@ fn info_target_opens_details_without_starting_playback() {
     let mut p = Phone::new();
     let bounds = p.read(|r| r.rails.handle("Movies").bounds());
     p.tap(
-        f32::from(bounds.origin.x) + 172.,
-        f32::from(bounds.origin.y) + 88.,
+        f32::from(bounds.origin.x) + 120.,
+        f32::from(bounds.origin.y) + 185.,
     );
     assert!(p.read(|r| r.detail.is_some() && r.player.is_none()));
 }
@@ -160,22 +163,7 @@ fn info_target_opens_details_without_starting_playback() {
 #[test]
 fn remote_moves_across_rows_without_replacing_the_page() {
     let mut p = Phone::new();
-    let key = |p: &mut Phone, key| {
-        p.window
-            .update(&mut p.app, |root, w, cx| {
-                root.key(
-                    &KeyDownEvent {
-                        keystroke: gpui::Keystroke::parse(key).unwrap(),
-                        is_held: false,
-                        prefer_character_input: false,
-                    },
-                    w,
-                    cx,
-                );
-            })
-            .unwrap();
-        p.draw();
-    };
+    let key = dispatch;
     key(&mut p, "down");
     let id = |p: &mut Phone| p.read(|r| r.rail_focus.as_ref().unwrap().element_id());
     let first = id(&mut p);
@@ -220,4 +208,116 @@ fn select_activates_the_primary_action_on_details() {
             assert_eq!(root.parent.as_ref().map(|t| &t.id), Some(&series.id));
         })
         .unwrap();
+}
+
+fn dispatch(p: &mut Phone, key: &str) {
+    p.window
+        .update(&mut p.app, |root, w, cx| {
+            root.key(
+                &KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+    p.draw();
+}
+#[test]
+fn tv_returns_to_hero_and_menu_from_distant_columns_and_restores_choice() {
+    let mut p = Phone::at(1280., 720.);
+    p.window
+        .update(&mut p.app, |r, _, cx| {
+            r.television = true;
+            r.preferences.top_bar = true;
+            r.in_menu = true;
+            let movie = r
+                .items
+                .iter()
+                .find(|t| t.shelf == Shelf::Movies)
+                .unwrap()
+                .clone();
+            let mut items: Vec<_> = (0..18)
+                .map(|n| {
+                    let mut t = movie.clone();
+                    t.id = format!("movie-{n}");
+                    t.title = format!("Film {n}");
+                    t
+                })
+                .collect();
+            items.extend(r.items.iter().filter(|t| t.shelf != Shelf::Movies).cloned());
+            r.items = items;
+            r.browse(Shelf::Home);
+            r.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    dispatch(&mut p, "down");
+    assert!(p.read(|r| !r.in_menu && r.rail_focus.is_none()));
+    dispatch(&mut p, "right");
+    dispatch(&mut p, "enter");
+    assert!(p.read(|r| r.detail.is_some()));
+    dispatch(&mut p, "escape");
+    dispatch(&mut p, "down");
+    for _ in 0..11 {
+        dispatch(&mut p, "right");
+    }
+    let id = |p: &mut Phone| p.read(|r| r.rail_focus.as_ref().unwrap().element_id());
+    let selected = id(&mut p);
+    assert!(p.offsets().0 < 0.);
+    dispatch(&mut p, "down");
+    assert_ne!(selected, id(&mut p));
+    dispatch(&mut p, "up");
+    assert_eq!(selected, id(&mut p));
+    dispatch(&mut p, "up");
+    assert!(p.read(|r| !r.in_menu && r.rail_focus.is_none()));
+    dispatch(&mut p, "up");
+    assert!(p.read(|r| r.in_menu));
+    dispatch(&mut p, "down");
+    dispatch(&mut p, "down");
+    assert_eq!(selected, id(&mut p));
+    dispatch(&mut p, "i");
+    assert!(p.read(|r| {
+        r.rail_focus
+            .as_ref()
+            .unwrap()
+            .matches(r.detail.as_ref().unwrap())
+    }));
+    dispatch(&mut p, "escape");
+    assert_eq!(selected, id(&mut p));
+}
+
+#[test]
+fn television_all_titles_has_a_round_trip_to_the_poster_shelf() {
+    let mut p = Phone::at(1280., 720.);
+    p.window
+        .update(&mut p.app, |r, _, cx| {
+            r.television = true;
+            r.in_menu = false;
+            r.browse(Shelf::Movies);
+            r.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    assert!(p.read(|r| {
+        let groups = r.grouped(&r.results());
+        let films = &groups[0].1;
+        surface::is_book(films)
+            && films.len() >= 3
+            && films.iter().all(|t| {
+                r.poster(t)
+                    .is_some_and(|img| img.size(0).width.0 < img.size(0).height.0)
+            })
+    }));
+    for key in ["right", "right", "enter"] {
+        dispatch(&mut p, key);
+    }
+    assert!(p.read(|r| r.all_titles && r.detail.is_none()));
+    dispatch(&mut p, "escape");
+    assert!(p.read(|r| !r.in_menu && !r.all_titles && r.feature_choice == 0));
+    dispatch(&mut p, "down");
+    assert!(p.read(|r| r.rail_focus.is_some()));
 }

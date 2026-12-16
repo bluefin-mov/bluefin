@@ -344,7 +344,10 @@ fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Opt
         parent: parent.map(|p| p.to_string()),
         action,
         shelf,
-        plan: Value::Null,
+        plan: match (item.progress() * 1000.) as u16 {
+            progress @ 1..=999 => serde_json::json!({"progress":progress}),
+            _ => Value::Null,
+        },
         countries: vec![],
     })
 }
@@ -365,8 +368,81 @@ pub struct Library {
     waiting: Vec<(Uuid, Job<image::RgbaImage>)>,
     images: HashMap<Uuid, Arc<RenderImage>>,
     recency: VecDeque<Uuid>,
+    feature: FeatureArt,
+}
+
+// One private, session-local backdrop at a time. No speculative media lease.
+// Failures retain the requested ID to avoid retrying on every redraw.
+#[derive(Default)]
+struct FeatureArt {
+    id: Option<Uuid>,
+    pending: Option<Job<image::RgbaImage>>,
+    image: Option<Arc<RenderImage>>,
+    logo_job: Option<Job<image::RgbaImage>>,
+    logo: Option<Arc<RenderImage>>,
 }
 impl Library {
+    pub fn backdrop(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
+        if self.feature.id? != Uuid::parse_str(&tile.id).ok()? {
+            return None;
+        }
+        self.feature.image.clone()
+    }
+    pub fn title_logo(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
+        (self.feature.id? == Uuid::parse_str(&tile.id).ok()?)
+            .then(|| self.feature.logo.clone())
+            .flatten()
+    }
+    pub fn prepare_feature(&mut self, id: Option<Uuid>, cx: &mut gpui::Context<super::Bluefin>) {
+        let Some(session) = self.session.as_ref() else {
+            self.feature = FeatureArt::default();
+            return;
+        };
+        let Some(id) = id.filter(|id| self.objects.contains_key(id)) else {
+            if self.feature.pending.is_some() || self.feature.logo_job.is_some() {
+                self.feature = FeatureArt::default();
+            }
+            return;
+        };
+        if self.feature.id != Some(id) {
+            let item = &self.objects[&id];
+            let episode = item.kind == "Episode";
+            let logo_id = if episode { item.series_id } else { Some(id) };
+            let logo_job = logo_id.map(|title_id| {
+                let session = session.clone();
+                let mut job = run(async move {
+                    super::cinema::decode_logo(protocol::title_logo(&session, title_id).await?)
+                });
+                job.notify_on_completion(cx);
+                job
+            });
+            let session = session.clone();
+            // Episodes own their stills. The series only supplies the title.
+            let mut job = run(async move {
+                let bytes = if episode {
+                    protocol::artwork(&session, id, false).await?
+                } else {
+                    protocol::feature_backdrop(&session, id).await?
+                };
+                decode_artwork(bytes, (1920, 1080))
+            });
+            job.notify_on_completion(cx);
+            self.feature = FeatureArt {
+                id: Some(id),
+                pending: Some(job),
+                logo_job,
+                ..Default::default()
+            };
+        }
+        if let Some(result) = self.feature.logo_job.as_ref().and_then(Job::poll) {
+            self.feature.logo_job = None;
+            self.feature.logo = result.ok().map(image_for);
+        }
+        if let Some(result) = self.feature.pending.as_ref().and_then(Job::poll) {
+            self.feature.pending = None;
+            self.feature.image = result.ok().map(image_for);
+        }
+    }
     pub fn local_source(&mut self, device: bool) {
         self.device = device;
         for row in &mut self.rows {
@@ -397,6 +473,7 @@ impl Library {
         }
     }
     pub fn refresh(&mut self) {
+        self.feature = FeatureArt::default();
         self.images.clear();
         self.recency.clear();
         self.view = None
@@ -533,18 +610,21 @@ impl Library {
                 break;
             };
             let session = s.clone();
-            let wide = self
-                .objects
-                .get(&id)
-                .is_some_and(|i| matches!(i.kind.as_str(), "Movie" | "Series" | "Video"));
+            let kind = self.objects.get(&id).map(|i| i.kind.as_str()).unwrap_or("");
+            let wide = matches!(kind, "Video" | "MusicVideo");
+            let poster = matches!(kind, "Movie" | "Series");
             self.waiting.push((
                 id,
                 run(async move {
                     let bytes = match protocol::artwork(&session, id, wide).await {
-                        Err(_) if wide => protocol::artwork(&session, id, false).await?,
+                        Err(_) if wide || poster => protocol::artwork(&session, id, !wide).await?,
                         result => result?,
                     };
-                    thumbnail(bytes)
+                    if poster {
+                        decode_artwork(bytes, (384, 576))
+                    } else {
+                        thumbnail(bytes)
+                    }
                 }),
             ));
         }
@@ -553,6 +633,13 @@ impl Library {
 }
 
 pub fn thumbnail(bytes: Vec<u8>) -> Reply<image::RgbaImage> {
+    decode_artwork(bytes, (512, 320))
+}
+
+pub(super) fn decode_artwork(
+    bytes: Vec<u8>,
+    (width, height): (u32, u32),
+) -> Reply<image::RgbaImage> {
     let mut r = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "Unsupported artwork")?;
@@ -562,8 +649,8 @@ pub fn thumbnail(bytes: Vec<u8>) -> Reply<image::RgbaImage> {
     limits.max_alloc = Some(32 * 1024 * 1024);
     r.limits(limits);
     let picture = r.decode().map_err(|_| "Unsupported artwork")?;
-    if picture.width() <= 512 && picture.height() <= 320 {
+    if picture.width() <= width && picture.height() <= height {
         return Ok(picture.into_rgba8());
     }
-    Ok(picture.thumbnail(512, 320).into_rgba8())
+    Ok(picture.thumbnail(width, height).into_rgba8())
 }

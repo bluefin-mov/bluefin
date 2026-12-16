@@ -87,6 +87,7 @@ enum Op {
     Refresh,
     StartTask(String),
     ToggleNav,
+    ToggleGlass,
     #[cfg(target_family = "wasm")]
     NativeView,
 }
@@ -415,7 +416,7 @@ impl Settings {
                 .unwrap_or_else(|| self.draft[k].to_string()),
         }
     }
-    fn rows(&self, connected: bool, tv: bool) -> Vec<Row> {
+    fn rows(&self, connected: bool, tv: bool, glass: bool) -> Vec<Row> {
         let mut rows = Vec::new();
         if self.page != Page::Overview {
             rows.push(Row::action(
@@ -444,6 +445,11 @@ impl Settings {
                         "Landscape · Sidebar"
                     },
                     Op::ToggleNav,
+                ));
+                rows.push(Row::action(
+                    "Liquid Glass",
+                    if glass { "On" } else { "Off" },
+                    Op::ToggleGlass,
                 ));
                 #[cfg(target_family = "wasm")]
                 if attached::available() {
@@ -1012,6 +1018,16 @@ impl Bluefin {
             Op::PublicSources => self.browse(Shelf::Sources),
             #[cfg(target_family = "wasm")]
             Op::NativeView => host::notify_host("bluefin-native"),
+            Op::ToggleGlass => {
+                let enabled = !self.preferences.glass;
+                match super::host::save_glass(enabled) {
+                    Ok(()) => {
+                        self.preferences.glass = enabled;
+                        self.settings.note.clear();
+                    }
+                    Err(error) => self.settings.note = error,
+                }
+            }
             Op::ToggleNav => {
                 self.television = !self.television;
                 self.settings.note = super::host::save_top_bar(self.television)
@@ -1101,9 +1117,11 @@ impl Bluefin {
         self.settings_op(Op::Pair);
     }
     pub fn settings_key(&mut self, key: &str) {
-        let rows = self
-            .settings
-            .rows(self.library.session.is_some(), self.television);
+        let rows = self.settings.rows(
+            self.library.session.is_some(),
+            self.television,
+            self.preferences.glass,
+        );
         let last = rows.len().saturating_sub(1);
         match key {
             "escape" | "back" | "left" if self.settings.page != Page::Overview => {
@@ -1194,7 +1212,11 @@ impl Bluefin {
         }
         for (i, row) in self
             .settings
-            .rows(self.library.session.is_some(), self.television)
+            .rows(
+                self.library.session.is_some(),
+                self.television,
+                self.preferences.glass,
+            )
             .into_iter()
             .enumerate()
         {
@@ -1280,7 +1302,7 @@ mod tests {
     fn connect_first_and_manual_credentials_only_in_sources() {
         let mut s = Settings::default();
         for signed_in in [false, true] {
-            let overview = s.rows(signed_in, false);
+            let overview = s.rows(signed_in, false, false);
             assert!(matches!(overview[0].op, Some(Op::Pair)));
             assert!(matches!(overview[1].op, Some(Op::Sources)));
             assert!(
@@ -1290,7 +1312,7 @@ mod tests {
             );
         }
         s.page = Page::Pair;
-        let pair = s.rows(false, true);
+        let pair = s.rows(false, true, false);
         assert!(
             pair.iter()
                 .any(|r| matches!(r.op, Some(Op::Edit(Field::Code))))
@@ -1302,7 +1324,7 @@ mod tests {
         )));
         s.page = Page::Sources;
         assert!(
-            s.rows(false, false)
+            s.rows(false, false, false)
                 .iter()
                 .any(|r| matches!(r.op, Some(Op::Login)))
         );
@@ -1321,14 +1343,14 @@ mod tests {
         let mut model = Settings::default();
         assert!(
             !model
-                .rows(true, false)
+                .rows(true, false, false)
                 .iter()
                 .any(|r| matches!(r.op, Some(Op::Open(_))))
         );
         model.admin = true;
         assert_eq!(
             model
-                .rows(true, false)
+                .rows(true, false, false)
                 .iter()
                 .filter(|r| matches!(r.op, Some(Op::Open(_))))
                 .count(),
@@ -1336,7 +1358,7 @@ mod tests {
         );
         model.page = Page::Config(0);
         model.draft = json!({"ServerName":"Bluefin","CertificatePassword":"hidden","ApiKey":"hidden","EnableRemoteAccess":true});
-        let rows = model.rows(true, false);
+        let rows = model.rows(true, false, false);
         assert!(
             !rows
                 .iter()

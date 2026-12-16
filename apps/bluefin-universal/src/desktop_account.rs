@@ -838,30 +838,26 @@ impl ConnectedLibraryOwner {
     }
 }
 pub async fn artwork(token: &str, id: &str, backdrop: bool) -> Result<Vec<u8>> {
-    artwork_for_cache(token, id, backdrop)
-        .await
-        .map_err(|error| error.to_string())
+    image_bytes(
+        token,
+        id,
+        if backdrop {
+            protocol::ImageKind::Backdrop
+        } else {
+            protocol::ImageKind::Primary
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
-pub(crate) async fn artwork_for_cache(
+pub(crate) async fn image_bytes(
     token: &str,
     id: &str,
-    backdrop: bool,
+    kind: protocol::ImageKind,
 ) -> std::result::Result<Vec<u8>, protocol::ArtworkError> {
     let owner = lookup(token)?;
     let id = uuid::Uuid::parse_str(id).map_err(|_| "Invalid artwork identity.")?;
-    let target = protocol::api_url(
-        &owner.session.base,
-        &format!(
-            "Items/{}/Images/{}",
-            id.simple(),
-            if backdrop { "Backdrop" } else { "Primary" }
-        ),
-        &[
-            ("maxWidth", if backdrop { "1200" } else { "400" }.into()),
-            ("quality", "85".into()),
-            ("format", "jpg".into()),
-        ],
-    )?;
+    let target = kind.url(&owner.session.base, id)?;
     tokio::task::spawn_blocking(move || {
         if !admitted(&owner) {
             return Err("The account owner changed.".into());

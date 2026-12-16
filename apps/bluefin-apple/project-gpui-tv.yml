@@ -10,7 +10,14 @@ targets:
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: [DEBUG, BLUEFIN_GPUI_TV]
+  BluefinTVTests:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: ["$(inherited)", BLUEFIN_GPUI_TV]
   BluefinTVUITests:
     settings:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: ["$(inherited)", BLUEFIN_GPUI_TV]
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: [DEBUG, BLUEFIN_GPUI_TV]

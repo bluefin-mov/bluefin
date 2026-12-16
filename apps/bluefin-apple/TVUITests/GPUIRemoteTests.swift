@@ -4,11 +4,19 @@ import XCTest
 @MainActor final class GPUIRemoteTests: XCTestCase {
     func testRemote() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--gpui"]
+        app.launchArguments = ["--gpui", "--gpui-remote-test"]
         app.launch()
         let surface = app.windows["bluefinGPUI"]
+        #if DEBUG
+        let input = app.descendants(matching: .any)["bluefinGPUIRemote"]
+        #endif
         var previous: Data?
-        func checkpoint(_ name: String) {
+        func checkpoint(_ name: String, keys: String = "") {
+            #if DEBUG
+            if !keys.isEmpty {
+                XCTAssertEqual(input.value as? String, keys, "Missing or duplicate dispatch at \(name)")
+            }
+            #endif
             let shot = app.screenshot()
             let pixels = shot.pngRepresentation
             if let previous { XCTAssertFalse(previous == pixels, "No visible response at \(name)") }
@@ -24,17 +32,34 @@ import XCTest
         }
         let remote = XCUIRemote.shared
         Thread.sleep(forTimeInterval: 1)
+        #if DEBUG
+        XCTAssertTrue(input.hasFocus)
+        #endif
         checkpoint("Home")
-        for (label, key) in [("Menu", XCUIRemote.Button.right), ("Movies", .select), ("Shelf", .down),
-                             ("Next", .right), ("Second", .down), ("Return", .up)] {
+        // XCUIRemote has press and hold APIs only. GPUIRemoteInputTests feeds
+        // indirect touch samples through the same pan handling as the remote.
+        remote.press(.right, forDuration: 0.8)
+        checkpoint("Held right", keys: "3")
+        var keys = "3"
+        for (label, key) in [("Back to Home", XCUIRemote.Button.left), ("Menu", .right), ("Movies", .select),
+                             ("Shelf", .down), ("Next", .right), ("Second", .down), ("Return", .up)] {
             remote.press(key)
+            // XCUIRemote.Button values are independent of our bridge ABI.
+            switch key {
+            case .up: keys += "0"
+            case .down: keys += "1"
+            case .left: keys += "2"
+            case .right: keys += "3"
+            case .select: keys += "4"
+            default: XCTFail("Unexpected test input")
+            }
             Thread.sleep(forTimeInterval: 0.35)
             XCTAssertTrue(surface.exists)
-            checkpoint(label)
+            checkpoint(label, keys: keys)
         }
         remote.press(.select, forDuration: 0.9)
         Thread.sleep(forTimeInterval: 0.5)
-        checkpoint("Details")
+        checkpoint("Details", keys: keys + "7")
         for _ in 0..<4 where surface.exists {
             remote.press(.menu)
             Thread.sleep(forTimeInterval: 0.3)

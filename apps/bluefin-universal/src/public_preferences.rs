@@ -20,6 +20,10 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpui_top_bar: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpui_glass: Option<bool>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub gpui_podcast_follows: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gpui_sports_order: Option<Vec<String>>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub public_channel_favorites: BTreeSet<String>,
@@ -40,6 +44,8 @@ impl Default for Preferences {
             custom_sources: Vec::new(),
             tab_order: vec![],
             gpui_top_bar: None,
+            gpui_glass: None,
+            gpui_podcast_follows: Default::default(),
             gpui_sports_order: None,
             public_channel_favorites: BTreeSet::new(),
             sports_league: "nhl".into(),

@@ -160,14 +160,15 @@ struct Artwork: View {
         imageKey = requested
     }
     @MainActor static func nativeImage(
-        for item: MediaItem, session: AccountSession, backdrop: Bool = false, thumbnailWidth: Int? = nil
+        for item: MediaItem, session: AccountSession, backdrop: Bool = false, thumbnailWidth: Int? = nil,
+        titleLogo: Bool = false
     ) async -> UIImage? {
-        await nativeImage(for: item, session: session, backdrop: backdrop, thumbnailWidth: thumbnailWidth, retryTransient: true)
+        await nativeImage(for: item, session: session, backdrop: backdrop, thumbnailWidth: thumbnailWidth, retryTransient: true, titleLogo: titleLogo)
     }
 
     @MainActor private static func nativeImage(
         for item: MediaItem, session: AccountSession, backdrop: Bool = false, thumbnailWidth: Int? = nil,
-        retryTransient: Bool
+        retryTransient: Bool, titleLogo: Bool = false
     ) async -> UIImage? {
         // Device-owned IDs contain a private content digest. They are local
         // routing identifiers, never server item IDs or permission grants.
@@ -176,7 +177,7 @@ struct Artwork: View {
         let pixelWidth = ArtworkPlan.pixelWidth(thumbnailWidth, backdrop: backdrop)
         let cache = SameOriginImages.shared
         let generation = cache.generation()
-        for source in sources(for: item, backdrop: backdrop) {
+        for source in ArtworkPlan.sources(for: item, backdrop: backdrop, titleLogo: titleLogo) {
             guard !Task.isCancelled, generation == cache.generation() else { return nil }
             // Tagged art is content-versioned. Recheck untagged legacy art periodically.
             let version = source.tag ?? "untagged-\(Int(Date().timeIntervalSince1970 / 900))"

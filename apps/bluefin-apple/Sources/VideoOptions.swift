@@ -19,14 +19,26 @@ struct VideoDeviceCapabilities: Codable, Equatable {
         hdrPlaybackEligible: false, hdrModes: [], dolbyVisionProfiles: [],
         losslessAtmos: false, maximumWidth: nil, maximumHeight: nil)
 
-    @MainActor static func current() -> Self {
-        #if os(iOS) || os(tvOS)
-        let eligible = AVPlayer.eligibleForHDRPlayback
-        let modes = AVPlayer.availableHDRModes
+    #if os(iOS) || os(tvOS)
+    // Query fixed hardware once, off the UI thread when a GPUI shelf first
+    // issues a video handle. There is no URL, AVPlayer, session or plan here.
+    private static let decoders: (hevc: Bool, av1: Bool) = {
         let hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
         let av1: Bool
         if #available(iOS 17, tvOS 17, *) { av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) }
         else { av1 = false }
+        return (hevc, av1)
+    }()
+    private static let warmup = Task.detached(priority: .utility) { _ = decoders }
+    static func prepareDecoders() { _ = warmup }
+    #endif
+
+    @MainActor static func current() -> Self {
+        #if os(iOS) || os(tvOS)
+        // Display and route capabilities can change between browsing and Play.
+        let eligible = AVPlayer.eligibleForHDRPlayback
+        let modes = AVPlayer.availableHDRModes
+        let (hevc, av1) = decoders
         var names: [String] = []
         if eligible {
             if modes.contains(.hlg) { names.append("hlg") }

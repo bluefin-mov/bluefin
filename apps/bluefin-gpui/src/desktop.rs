@@ -25,6 +25,8 @@ pub fn preferences() -> Result<Availability, String> {
         hidden: p.removed.into_iter().collect(),
         order: p.tab_order,
         favorites: p.public_channel_favorites,
+        podcast_follows: p.gpui_podcast_follows,
+        glass: p.gpui_glass.unwrap_or(false),
         top_bar: p.gpui_top_bar.unwrap_or_else(|| {
             cfg!(target_os = "tvos") || std::env::args().any(|a| a == "--television")
         }),
@@ -51,11 +53,20 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
 pub type Pending = super::instance::Job<serde_json::Value>;
 pub fn read_book(item: &Tile) -> Result<Pending, String> {
     let input = preferences()?.book_request(item)?;
+    if input["operation"] == "freeLibraryBrowse" {
+        return edition(input);
+    }
     Ok(super::instance::run(async move {
-        bluefin_catalog::free_books_http::FreeBookClient::new()
-            .read(&input)
-            .await
-            .map_err(str::to_owned)
+        if input["operation"] == "freeLibraryResource" {
+            bluefin_catalog::public_resources_http::PublicResourceClient::new()
+                .read(&input)
+                .await
+        } else {
+            bluefin_catalog::free_books_http::FreeBookClient::new()
+                .read(&input)
+                .await
+        }
+        .map_err(str::to_owned)
     }))
 }
 
@@ -136,6 +147,18 @@ pub fn edition(input: serde_json::Value) -> Result<Pending, String> {
             client.dispatch(&input).await.map_err(str::to_owned)
         }
     }))
+}
+
+pub fn save_podcast_follows(shows: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let mut prefs = load_preferences()?;
+    prefs.gpui_podcast_follows = shows.clone();
+    save_preferences(&prefs)
+}
+
+pub fn save_glass(enabled: bool) -> Result<(), String> {
+    let mut prefs = load_preferences()?;
+    prefs.gpui_glass = Some(enabled);
+    save_preferences(&prefs)
 }
 
 pub fn save_top_bar(top: bool) -> Result<(), String> {

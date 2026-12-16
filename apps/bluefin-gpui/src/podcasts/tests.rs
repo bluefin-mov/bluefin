@@ -80,7 +80,7 @@ fn media_matches_the_selected_show_and_the_public_decoder_contract() {
         ),
     ] {
         let entry = episode(show, file);
-        let row = show.episode(&entry).unwrap();
+        let row = show.episode(&entry).unwrap().tile;
         assert_eq!(row.action, Action::Play);
         assert_eq!(row.shelf, Shelf::Podcasts);
         assert_eq!(row.parent, Some(show.key()));
@@ -155,12 +155,14 @@ fn parent_permissions_and_back_cancel_pending_episodes() {
     let mut p = prefs();
     let show = &SHOWS[0];
     let parent = show.tile();
-    let row = show.episode(&episode(show, "one.m4v")).unwrap();
+    let entry = show.episode(&episode(show, "one.m4v")).unwrap();
+    let row = entry.tile.clone();
     let mut lib = Library {
-        rows: vec![row.clone()],
+        show: Some(show),
+        episodes: vec![entry],
         ..Default::default()
     };
-    lib.update(Shelf::Podcasts, "space", Some(&parent), &p);
+    lib.update(Shelf::Podcasts, "cosmos", Some(&parent), &p);
     assert_eq!(lib.rows.len(), 1);
     p.hidden.push(format!("{SOURCE}|{}", row.id));
     lib.update(Shelf::Podcasts, "", Some(&parent), &p);
@@ -177,11 +179,169 @@ fn parent_permissions_and_back_cancel_pending_episodes() {
     assert!(lib.rows.is_empty() && lib.status.contains("Sources"));
 }
 
+#[test]
+fn episode_search_is_reversible_local_and_ordered_by_publication() {
+    let show = &SHOWS[0];
+    let parent = show.tile();
+    let mut prefs = prefs();
+    let older = episode(show, "one.m4v");
+    let mut newer = episode(show, "two.m4v");
+    newer["trackId"] = json!(2);
+    newer["trackName"] = json!("Origins");
+    newer["description"] = json!("Seeing galaxies");
+    newer["releaseDate"] = json!("2026-12-10T07:30:00-02:00");
+    let mut undated = episode(show, "three.m4v");
+    undated["trackId"] = json!(3);
+    undated["releaseDate"] = Value::Null;
+    let data = json!({"results":[{"kind":"podcast","collectionId":show.id},undated,older,newer]});
+    let mut lib = Library {
+        show: Some(show),
+        episodes: show.episodes(&data).unwrap(),
+        ..Default::default()
+    };
+    lib.update(Shelf::Podcasts, "GALAXIES origins", Some(&parent), &prefs);
+    assert_eq!(lib.rows.len(), 1);
+    assert_eq!(lib.rows[0].title, "Origins");
+    lib.update(
+        Shelf::Podcasts,
+        "https://example.org/",
+        Some(&parent),
+        &prefs,
+    );
+    assert!(lib.rows.is_empty() && lib.status.contains("No matching"));
+    assert!(lib.pending.is_none() && lib.allows_preview(show.art));
+    lib.update(Shelf::Podcasts, "", Some(&parent), &prefs);
+    assert_eq!(lib.rows.len(), 3);
+    assert!(lib.status.is_empty());
+    assert_eq!(lib.rows[0].title, "Origins");
+    assert!(lib.episodes.last().unwrap().published.is_none());
+    prefs.hidden.push(lib.rows[0].id.clone());
+    lib.update(Shelf::Podcasts, "origins", Some(&parent), &prefs);
+    assert!(lib.rows.is_empty());
+    lib.update(Shelf::Podcasts, "", Some(&parent), &prefs);
+    assert_eq!(lib.rows.len(), 2);
+    assert!(lib.pending.is_none());
+    lib.update(Shelf::Podcasts, "", Some(&SHOWS[1].tile()), &prefs);
+    assert!(lib.rows.is_empty() && lib.episodes.is_empty() && !lib.allows_preview(show.art));
+}
+
+#[cfg(feature = "render-tests")]
+fn key(key: &str) -> gpui::KeyDownEvent {
+    gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    }
+}
+
+#[cfg(feature = "render-tests")]
+#[test]
+fn follows_keep_topic_membership_and_remote_controls_follow_the_page() {
+    use gpui::{AppContext, px, size};
+    let show = &SHOWS[1];
+    let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+    let window = app
+        .open_window(size(px(1280.), px(720.)), |w, cx| {
+            cx.new(|cx| Bluefin::new(w, cx))
+        })
+        .unwrap();
+    window
+        .update(&mut app, |ui, w, cx| {
+            ui.preferences = prefs();
+            ui.preferences.podcast_follows.insert(show.key());
+            ui.browse(Shelf::Podcasts);
+            ui.synchronize(cx);
+            let groups = ui.grouped(&ui.results());
+            assert_eq!(ui.feature(&ui.results()).unwrap().id, show.key());
+            assert_eq!(groups[0].0, "Following");
+            assert_eq!(groups[0].1[0].id, show.key());
+            assert_eq!(groups.iter().map(|g| g.1.len()).sum::<usize>(), SHOWS.len());
+            ui.category = show.topic.into();
+            let groups = ui.grouped(&ui.results());
+            assert_eq!(groups.len(), 1);
+            assert!(groups[0].1.iter().any(|t| t.id == show.key()));
+            ui.parent = Some(show.tile());
+            ui.podcasts = Library {
+                show: Some(show),
+                episodes: vec![show.episode(&episode(show, "track.mp3")).unwrap()],
+                ..Default::default()
+            };
+            ui.query = "no such episode".into();
+            ui.changed(cx);
+            ui.synchronize(cx);
+            assert!(ui.results().is_empty());
+            ui.key(&key("up"), w, cx);
+            assert!(ui.podcasts.control == Some(Control::Clear));
+            ui.key(&key("enter"), w, cx);
+            ui.synchronize(cx);
+            assert!(ui.query.is_empty() && ui.results().len() == 1);
+            ui.key(&key("up"), w, cx);
+            assert!(ui.podcasts.control == Some(Control::Latest));
+            ui.key(&key("right"), w, cx);
+            assert!(ui.podcasts.control == Some(Control::Follow));
+            ui.key(&key("down"), w, cx);
+            assert!(!ui.podcasts.controls_focused() && ui.selected == 0);
+            ui.key(&key("up"), w, cx);
+            ui.key(&key("up"), w, cx);
+            assert!(ui.in_menu && !ui.podcasts.controls_focused());
+        })
+        .unwrap();
+}
+
+#[cfg(all(feature = "render-tests", target_os = "linux"))]
+#[test]
+#[ignore = "requires an isolated XDG_CONFIG_HOME set to BLUEFIN_RENDER_DIR/settings"]
+fn follow_and_unfollow_persist_across_windows() {
+    use gpui::{AppContext, px, size};
+    use std::path::PathBuf;
+    let folder = PathBuf::from(std::env::var_os("BLUEFIN_RENDER_DIR").unwrap());
+    assert_eq!(
+        PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()),
+        folder.join("settings")
+    );
+    let show = &SHOWS[1];
+    let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+    for following in [false, true] {
+        let window = app
+            .open_window(size(px(1280.), px(720.)), |w, cx| {
+                cx.new(|cx| Bluefin::new(w, cx))
+            })
+            .unwrap();
+        window
+            .update(&mut app, |ui, w, cx| {
+                ui.browse(Shelf::Podcasts);
+                ui.synchronize(cx);
+                assert_eq!(
+                    ui.preferences.podcast_follows.contains(&show.key()),
+                    following
+                );
+                assert_eq!(ui.grouped(&ui.results())[0].0 == "Following", following);
+                ui.parent = Some(show.tile());
+                ui.podcasts = Library {
+                    show: Some(show),
+                    ..Default::default()
+                };
+                for name in ["up", "right", "enter"] {
+                    ui.key(&key(name), w, cx);
+                }
+                assert!(ui.error.is_empty(), "{}", ui.error);
+                assert_eq!(
+                    host::preferences()
+                        .unwrap()
+                        .podcast_follows
+                        .contains(&show.key()),
+                    !following
+                );
+                w.remove_window();
+            })
+            .unwrap();
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "live publisher connectivity and BLUEFIN_TEST_NULL_AUDIO"]
 fn decode_live_audio_and_video() {
-    use std::time::{Duration, Instant};
     assert!(std::env::var_os("BLUEFIN_TEST_NULL_AUDIO").is_some());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -189,31 +349,38 @@ fn decode_live_audio_and_video() {
         .unwrap();
     for show in [&SHOWS[1], &SHOWS[0]] {
         let rows = rt.block_on(directory::load(show)).unwrap();
-        let row = &rows[0];
+        let row = &rows[0].tile;
         let player = host::Player::new(row).unwrap();
-        let start = Instant::now();
-        loop {
-            let state = player.0.snapshot();
-            assert!(
-                !state.finished && start.elapsed() < Duration::from_secs(30),
-                "{}  {:.2} s  {}",
-                row.title,
-                state.position,
-                state.message
-            );
-            if state.position > 0.3
-                && (matches!(show.format, Format::Mp3) || player.frame().is_some())
-            {
-                eprintln!(
-                    "{} · {} episodes · {:.2} s decoded",
-                    show.title,
-                    rows.len(),
-                    state.position
-                );
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
+        assert_playback_advances(&player, row);
+        if !matches!(show.format, Format::Mp3) {
+            assert!(player.frame().is_some());
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn assert_playback_advances(player: &host::Player, row: &Tile) {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        let state = player.0.snapshot();
+        assert!(
+            !state.finished && start.elapsed() < Duration::from_secs(30),
+            "{}  {:.2} s  {}",
+            row.title,
+            state.position,
+            state.message
+        );
+        // Reading the decoder's frame consumes it. Leave it for the GPUI
+        // renderer or the standalone decode assertion below.
+        if state.position > 1.0 {
+            eprintln!(
+                "{} · {} · {} · {:.2} s decoded",
+                row.source_title, row.id, row.title, state.position
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 
@@ -251,7 +418,8 @@ fn browse_live_shows_and_episodes() {
                 })
             })
             .unwrap();
-        for step in ["shows", "episodes"] {
+        let show = &SHOWS[usize::from(!tv)];
+        for step in ["shows", "episodes", "search"] {
             app.run_until_parked();
             let _ = app.capture_screenshot(handle.into()).unwrap();
             let start = Instant::now();
@@ -274,37 +442,84 @@ fn browse_live_shows_and_episodes() {
                 .save(folder.join(format!("podcasts-{name}-{step}.png")))
                 .unwrap();
             handle
-                .update(&mut app, |ui, _, cx| {
+                .update(&mut app, |ui, w, cx| {
                     let rows = ui.results();
                     assert!(!rows.is_empty(), "{}", ui.podcasts.status);
                     assert!(ui.artwork(rows[0]).is_some());
                     if step == "shows" {
                         assert_eq!(rows.len(), SHOWS.len());
-                        ui.category = SHOWS[0].topic.into();
-                        ui.play(usize::from(!tv), cx);
-                        assert!(ui.podcasts.pending.is_some(), "{}", ui.error);
+                        ui.category = show.topic.into();
+                        ui.query = show.title.into();
+                        ui.sort = catalog::Sort::Title;
                         ui.changed(cx);
-                    } else {
+                        ui.synchronize(cx);
+                        ui.play(0, cx);
+                        assert!(ui.podcasts.pending.is_some(), "{}", ui.error);
+                        assert!(ui.query.is_empty() && ui.sort == catalog::Sort::Featured);
+                        assert_eq!(ui.text_selection, 0..0);
+                    } else if step == "episodes" {
                         assert!(
                             rows.iter()
                                 .all(|row| row.action == Action::Play && row.parent.is_some()),
                             "{}",
                             ui.podcasts.status
                         );
-                        ui.up_folder();
+                        eprintln!("{} · {} supported episodes", show.title, rows.len());
+                        ui.query = rows[0]
+                            .title
+                            .split_whitespace()
+                            .max_by_key(|s| s.len())
+                            .unwrap()
+                            .into();
                         ui.changed(cx);
+                    } else {
+                        let latest = rows[0].id.clone();
+                        assert!(ui.podcasts.pending.is_none());
+                        ui.key(&key("up"), w, cx);
+                        ui.key(&key("enter"), w, cx);
                         ui.synchronize(cx);
-                        assert!(
-                            ui.results()
-                                .iter()
-                                .all(|t| t.parent.is_none() && t.category == SHOWS[0].topic)
-                        );
+                        assert!(ui.query.is_empty());
+                        #[cfg(not(target_family = "wasm"))]
+                        if std::env::var_os("BLUEFIN_TEST_NULL_AUDIO").is_some() {
+                            ui.key(&key("up"), w, cx);
+                            ui.key(&key("enter"), w, cx);
+                            let Some(instance::Player::Public(player)) = &ui.player else {
+                                panic!("{}", ui.error)
+                            };
+                            let playing = ui.playing.as_ref().unwrap();
+                            assert_eq!(playing.id, latest);
+                            assert_playback_advances(player, playing);
+                        }
                     }
                 })
                 .unwrap();
         }
+        if std::env::var_os("BLUEFIN_TEST_NULL_AUDIO").is_some() {
+            app.run_until_parked();
+            app.capture_screenshot(handle.into())
+                .unwrap()
+                .save(folder.join(format!("podcasts-{name}-playback.png")))
+                .unwrap();
+        }
         handle
-            .update(&mut app, |_, w, _| w.remove_window())
+            .update(&mut app, |ui, w, cx| {
+                if ui.player.is_some() {
+                    if !matches!(show.format, Format::Mp3) {
+                        assert!(ui.frame.is_some(), "GPUI must present the video frame");
+                    }
+                    ui.key(&key("escape"), w, cx);
+                    assert!(ui.player.is_none() && ui.parent.is_some());
+                }
+                ui.query = "local episode query".into();
+                ui.key(&key("escape"), w, cx);
+                ui.synchronize(cx);
+                assert_eq!(ui.query, show.title);
+                assert_eq!(ui.text_selection.end, show.title.encode_utf16().count());
+                assert!(ui.sort == catalog::Sort::Title);
+                assert_eq!(ui.category, show.topic);
+                assert_eq!(ui.results()[0].id, show.key());
+                w.remove_window();
+            })
             .unwrap();
     }
 }

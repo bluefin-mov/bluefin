@@ -24,7 +24,7 @@ exercises touch input against the packaged WebAssembly release.
 The shared surface reads the production device source preferences and reviewed
 public catalog. Home, Movies, Music, Books, Audiobooks, Live TV, Search and
 Sources use real catalog identities. Discover presents artwork-led shelves grouped
-by collection, artist or genre. Artist cards open the artist's tracks; audiobook
+by collection, artist or genre. Artist cards open the connected artist's albums. Audiobook
 cards open their complete chapter list. All titles keeps the sorted, filterable
 list available on every media page. Portrait layouts pin four sections. The landscape sidebar and TV top bar
 fit additional sections to the available space. The TV bar keeps Search and
@@ -35,12 +35,33 @@ move it, or use its arrow buttons. The order is saved on this device.
 Search accepts platform text input, IME composition and paste. Results match
 titles, creators, categories, descriptions and sources, with category/source
 filters and featured, title or creator sorting. On discovery shelves, select the cover to play, read, or
-open a title. Use the information button for details, or press I on a keyboard.
+open a title. Use the information button for details, hold Select on a remote,
+or press I on a keyboard. Up from any card in the first row returns to the
+feature, then Up again reaches the top bar. Choose All titles beside Details
+on TV for the full list. Back returns to Discover.
+
+Movie shelves use portrait covers. Featured videos and Details put the title
+and controls directly over the full-width image. On a TV the top bar floats
+above the image. Wide artwork keeps its original proportions in a 16:9 area.
+Other aspect ratios can leave space at the edges. The library's Logo image
+takes the place of the title when available, with plain text as a fallback.
+Episodes use the series logo and their own still. A missing backdrop can use
+a library thumbnail or the original cover. Continue Watching keeps a wide
+layout for both episode stills and movies.
+
+The `rendered_art_keeps_all_edges_on_phone_tablet_and_tv` test checks the
+visible edges and aspect ratios of 16:9, 4:3 and 2.4:1 images on a WGPU adapter.
+Use the same flags as the layout captures below.
+
+An optional Glass appearance in Settings uses GPUI
+gradients and translucent highlights. It does not sample the screen or
+change the platform's system material.
 Publisher-only entries open their details first and have a separate source link.
 
 Books and Audiobooks have separate destinations. Search covers both formats and includes loaded titles. Opening either destination
 loads Internet Archive editions, with subject filters and paging up to 120
-works per format. Selecting a remote work opens its publisher page. The GPUI
+works per format. A supported Archive book opens a revalidated plain-text
+resource in the reader. Other works retain a publisher link. The GPUI
 app fetches up to three covers at a time and cancels pending loads when leaving
 the shelf. The reviewed books are arranged in genre shelves. A cover request accepts an
 Archive work identifier or a numeric Gutenberg edition. The browser uses
@@ -66,10 +87,11 @@ requires recording access and a configured DVR on the owning library. Bluefin
 checks the program, channel and times against the current recording defaults
 before submitting. Direct public streams have no library DVR.
 
-United States eligibility is explicit in Sources. The two fixed reviewed Gutenberg text editions can be read in-app:
-the source client verifies the complete edition and its digest, retains every
-byte and credit, and paginates at UTF-8 boundaries. Other text editions open their
-publisher page. Reviewed LibriVox works expose all supplied chapters in order,
+Project Gutenberg requires a United States selection in Sources. Read opens
+complete UTF-8 editions within the platform's response limits. Bluefin
+checks publisher markers for catalog editions and verifies pinned digests for
+the two fixed editions. The full-screen reader paginates at UTF-8 boundaries
+and preserves credits. Unsupported editions retain a publisher link. Reviewed LibriVox works expose all supplied chapters in order,
 with previous/next chapter controls during playback.
 
 Selecting a title checks its source preference again. Source, master library,
@@ -204,7 +226,10 @@ the selected choices before forwarding a submission.
 See [Sing playback and timing](SING.md) for supported audio paths and tests.
 Podcasts has a separate searchable index of 21 shows. Opening a show requests
 up to 30 recent episodes from the Apple directory. Supported enclosures stream
-from the publisher. Search terms stay local to this podcast index.
+from the publisher. Follow places a show in Following on this device.
+Play Latest opens its newest supported episode. Search inside a show filters
+episodes. Back restores the previous show query and position. Search terms
+stay local to this podcast index.
 
 YouTube guest highlights use publisher feeds. Signed-in search requires a
 configured provider. Playback and sign-in use official YouTube surfaces.
@@ -231,7 +256,18 @@ The Big Buck Bunny and Sintel thumbnails are from Blender Foundation films licen
 * [Big Buck Bunny](https://peach.blender.org/about/) © 2008 Blender Foundation
   ([source image](https://studio.blender.org/files/public/thumbnail/92/96/9296b1255fff3ef0e25da43f70616349_m.webp)).
 * [Sintel](https://durian.blender.org/about/) © 2010 Blender Foundation
-  ([source image](https://durian.blender.org/wp-content/uploads/2010/05/sintel_watchonline.jpg)).
+  ([film still](https://commons.wikimedia.org/wiki/File:Sintel-screenshot-3.jpg)).
+* [Big Buck Bunny poster](https://commons.wikimedia.org/wiki/File:Big_buck_bunny_poster_big.jpg)
+  © 2008 Blender Institute / Blender Foundation, www.blender.org, CC BY 3.0.
+* [Sintel poster](https://commons.wikimedia.org/wiki/File:Sintel_poster.jpg)
+  © 2010 Blender Foundation, durian.blender.org, CC BY 3.0.
+* [Spring poster](https://commons.wikimedia.org/wiki/File:Spring2019AlphaPosterBlender.jpg)
+  © Blender Foundation, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+* [The Hitch-Hiker poster](https://commons.wikimedia.org/wiki/File:The_Hitch-Hiker_(1953_poster).jpeg)
+  © 1953 RKO Radio Pictures Inc., scanned by Heritage Auctions. The U.S.
+  public-domain poster appears with its U.S.-only Library of Congress edition.
+
+The posters are resized and encoded as WebP for the shared UI.
 
 The web build embeds Ubuntu Light. See the [font notices](../bluefin-universal/assets/legal/font-notices.txt).
 

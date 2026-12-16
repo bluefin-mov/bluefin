@@ -1,7 +1,7 @@
 //! Source identities and permissions remain shared with every production host.
 use bluefin_catalog::{
     free_libraries::{self as free, Request},
-    public_live,
+    public_live, public_resources,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,6 +128,8 @@ pub struct Availability {
     pub hidden: Vec<String>,
     pub order: Vec<String>,
     pub top_bar: bool,
+    pub glass: bool,
+    pub podcast_follows: BTreeSet<String>,
     pub favorites: BTreeSet<String>,
 }
 impl Availability {
@@ -148,14 +150,123 @@ impl Availability {
             })
     }
     pub fn book_request(&self, t: &Tile) -> Result<Value, String> {
-        if t.action != Action::Read || !self.permits(t) {
+        if t.action != Action::Read
+            || t.shelf != Shelf::Books
+            || !self.permits(t)
+            || !fits_reader(&t.id)
+        {
             return Err("This book is unavailable with the current source choices.".into());
         }
-        let input = json!({"operation":"freeLibraryReadText","sourceId":t.source,"itemId":t.id,"country":self.country,"enabled":true,"freeLibrariesEnabled":true});
-        bluefin_catalog::free_books::prepare(&input).map_err(str::to_owned)?;
+        let mut input = json!({"operation":"freeLibraryReadText","sourceId":t.source,"itemId":t.id,"country":self.country,"enabled":true,"freeLibrariesEnabled":true});
+        match (t.source.as_str(), t.parent.as_deref()) {
+            ("gutenberg", None) if t.id.starts_with("book-") => {
+                bluefin_catalog::free_books::prepare(&input)?;
+            }
+            ("gutenberg", None) => {
+                input = book_resource(input);
+                let request = public_resources::Request::parse(&input)?;
+                let selection = public_resources::Selection::from_plan(request, &t.plan)?;
+                if selection.mime() != "text/plain" {
+                    return Err("This edition needs its publisher’s reader.".into());
+                }
+            }
+            (super::editions::ARCHIVE, None) => {
+                input = json!({"operation":"freeLibraryBrowse","sourceId":t.source,
+                    "parentItemId":t.id,"country":self.country,"enabled":true,"freeLibrariesEnabled":true});
+                Request::parse(&input)?;
+            }
+            (super::editions::ARCHIVE, Some(parent))
+                if t.id.split_once(':').is_some_and(|(work, _)| work == parent) =>
+            {
+                input = book_resource(input);
+                public_resources::Request::parse(&input)?;
+            }
+            _ => return Err("Choose an available text edition.".into()),
+        }
         Ok(input)
     }
+
+    pub fn book_text(&self, tile: &Tile, response: &Value) -> Result<String, String> {
+        let input = self.book_request(tile)?;
+        // Even when a native bridge transported a fixed edition as a resource,
+        // reverify its catalog digest, length and publisher markers here.
+        let mut verified = if input["operation"] == "freeLibraryReadText" {
+            bluefin_catalog::free_books::complete_response(&input, response)?
+        } else {
+            public_resources::complete_response(&input, response)?
+        };
+        if verified["mimeType"] != "text/plain" || verified["item"] != tile.plan["item"] {
+            return Err("The publisher returned a different edition.".into());
+        }
+        let Value::String(text) = verified["text"].take() else {
+            return Err("The complete book text is missing.".into());
+        };
+        if text.trim().is_empty()
+            || tile
+                .id
+                .strip_prefix("ebook-")
+                .is_some_and(|number| !complete_gutenberg_text(&text, number))
+        {
+            return Err("The publisher did not return the complete selected book.".into());
+        }
+        Ok(text)
+    }
 }
+
+// Older editions (including Sherlock Holmes) put the ID in the preamble
+// and repeat the title, sometimes over two lines, in their start/end markers.
+fn complete_gutenberg_text(text: &str, number: &str) -> bool {
+    let Some((preamble, rest)) = text.split_once("*** START OF THE PROJECT GUTENBERG EBOOK ")
+    else {
+        return false;
+    };
+    let Some((marker, rest)) = rest.split_once(" ***") else {
+        return false;
+    };
+    !marker.is_empty()
+        && marker.len() <= 512
+        && (marker == number
+            || (marker.chars().any(char::is_alphabetic)
+                && preamble.contains(&format!("[eBook #{number}]"))))
+        && rest
+            .rsplit_once(&format!(
+                "*** END OF THE PROJECT GUTENBERG EBOOK {marker} ***"
+            ))
+            .is_some_and(|(body, _)| !body.trim().is_empty())
+}
+
+/// The native WebKit and Android bridges accept anonymous public document
+/// reads for both types of Gutenberg ID. They never take a caller-supplied URL.
+pub(super) fn book_resource(mut input: Value) -> Value {
+    input["operation"] = "freeLibraryResource".into();
+    input["action"] = "read".into();
+    input
+}
+
+// The largest texts in the bundled Gutenberg page, measured on the publisher
+// mirror. Don't advertise a reader action for a known oversize book. Actual
+// lengths are always checked again by the transport and decoder.
+fn fits_reader(id: &str) -> bool {
+    let bytes = match id {
+        "ebook-100" => 5_422_721,
+        "ebook-62383" => 5_141_779,
+        "ebook-2600" => 3_359_405,
+        "ebook-1184" => 2_704_417,
+        "ebook-37683" => 2_231_277,
+        _ => return true,
+    };
+    let limit = if cfg!(target_family = "wasm") && super::pairing::native_handoff() {
+        if super::attached::available() {
+            3 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024
+        }
+    } else {
+        public_resources::MAX_TEXT_BYTES
+    };
+    bytes <= limit
+}
+
 pub fn load(settings: &Availability) -> Vec<Tile> {
     let mut items = vec![];
     for source in free::sources(Some(&settings.country)) {
@@ -189,9 +300,19 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
                 .and_then(|r| free::playback_plan(&r, &record).ok());
             let (action, plan) = if item.has_children {
                 (Action::Chapters, Value::Null)
-            } else if let Some(plan) = play.filter(|_| matches!(item.kind.as_str(), "movie" | "audio" | "audiobook" | "tvChannel")) {
+            } else if let Some(plan) = play.filter(|_| {
+                matches!(
+                    item.kind.as_str(),
+                    "movie" | "audio" | "audiobook" | "tvChannel"
+                )
+            }) {
                 (Action::Play, json!(plan))
-            } else if let Some(plan) = read.filter(|_| bluefin_catalog::free_books::prepare(&json!({"operation":"freeLibraryReadText","sourceId":source.id,"itemId":item.id,"country":settings.country,"enabled":true,"freeLibrariesEnabled":true})).is_ok()) {
+            } else if let Some(plan) = read.filter(|plan| {
+                shelf == Shelf::Books
+                    && source.id == "gutenberg"
+                    && plan.mime_type.as_deref() == Some("text/plain")
+                    && fits_reader(&item.id)
+            }) {
                 (Action::Read, json!(plan))
             } else if item.permitted_actions.iter().any(|a| a == "openSource") {
                 (Action::Open, Value::Null)
@@ -206,15 +327,22 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
                 ),
                 id: item.id.clone(),
                 title: item.title.clone(),
-                credit: item.artwork.as_ref().map_or_else(
-                    || item.attribution.clone(),
-                    |art| {
-                        format!(
-                            "{}\nArtwork: {} {}",
-                            item.attribution, art.attribution, art.license_url
-                        )
-                    },
-                ),
+                credit: if item.source_id == "loc" && item.id == "film-2023602025" {
+                    format!(
+                        "{}\nTheatrical poster © 1953 RKO Radio Pictures Inc. U.S. public domain. Scan via Wikimedia Commons.",
+                        item.attribution
+                    )
+                } else {
+                    item.artwork.as_ref().map_or_else(
+                        || item.attribution.clone(),
+                        |art| {
+                            format!(
+                                "{}\nArtwork: {} {}",
+                                item.attribution, art.attribution, art.license_url
+                            )
+                        },
+                    )
+                },
                 subtitle: item.creator.clone(),
                 description: item.description.clone(),
                 source: source.id.clone(),
@@ -347,25 +475,6 @@ pub fn results<'a>(
     }
     out
 }
-/// Split at UTF-8 boundaries, preserving every byte of the verified complete edition.
-pub fn book_pages(text: &str) -> Vec<String> {
-    let mut pages = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let mut end = rest.len().min(6000);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end < rest.len() {
-            if let Some(line) = rest[..end].rfind('\n').filter(|p| *p > 3000) {
-                end = line + 1;
-            }
-        }
-        pages.push(rest[..end].into());
-        rest = &rest[end..];
-    }
-    pages
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,10 +524,23 @@ mod tests {
                 .all(|w| w[0].title.to_lowercase() <= w[1].title.to_lowercase())
         );
         let books = results(&a, Shelf::Books, "", "Text", "", None, Sort::Title);
-        assert!(books.len() >= 2);
-        assert!(books.iter().filter(|t| t.action == Action::Read).count() >= 2);
+        let mut counts = (0, 0);
         for book in books.iter().filter(|t| t.action == Action::Read) {
-            assert!(p.book_request(book).is_ok());
+            let input = p.book_request(book).unwrap();
+            match input["operation"].as_str() {
+                Some("freeLibraryReadText") => counts.0 += 1,
+                Some("freeLibraryResource") => counts.1 += 1,
+                _ => panic!("invalid book operation"),
+            }
+            let bridge = book_resource(input);
+            assert_eq!(bridge["action"], "read");
+            assert!(public_resources::Request::parse(&bridge).is_ok());
+        }
+        assert_eq!(counts, (2, 28));
+        for id in ["ebook-100", "ebook-62383"] {
+            let book = books.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(book.action, Action::Open);
+            assert!(p.book_request(book).is_err());
         }
         let audio = a.iter().find(|t| t.action == Action::Chapters).unwrap();
         let chapters = results(
@@ -444,6 +566,60 @@ mod tests {
                     .is_some_and(|s| s.starts_with("https://")))
         );
     }
+    #[test]
+    fn book_completion_checks_current_rights_identity_and_integrity() {
+        let mut p = available();
+        let items = load(&p);
+        let book = |id| {
+            items
+                .iter()
+                .find(|t| t.id == id && t.source == "gutenberg")
+                .unwrap()
+        };
+        let response = |tile: &Tile, number: &str| {
+            let input = book_resource(p.book_request(tile).unwrap());
+            let selected = public_resources::Selection::from_plan(
+                public_resources::Request::parse(&input).unwrap(),
+                &tile.plan,
+            )
+            .unwrap();
+            let text = format!(
+                "*** START OF THE PROJECT GUTENBERG EBOOK {number} ***\nTest page.\n*** END OF THE PROJECT GUTENBERG EBOOK {number} ***"
+            );
+            selected.complete(text.as_bytes(), "text/plain").unwrap()
+        };
+        let tile = book("ebook-84");
+        let good = response(tile, "84");
+        assert!(p.book_text(tile, &good).unwrap().contains("Test page."));
+        assert!(p.book_text(tile, &response(tile, "11")).is_err());
+        assert!(p.book_text(book("ebook-345"), &good).is_err());
+        let fixed = book("book-11");
+        assert!(p.book_text(fixed, &response(fixed, "11")).is_err());
+        for (field, value) in [
+            ("text", json!("partial")),
+            ("byteCount", json!(1)),
+            ("contentSha256", json!("changed")),
+        ] {
+            let mut altered = good.clone();
+            altered[field] = value;
+            assert!(p.book_text(tile, &altered).is_err());
+        }
+        let mut altered = good.clone();
+        altered["item"]["title"] = json!("Another edition");
+        assert!(p.book_text(tile, &altered).is_err());
+        p.hidden.push("gutenberg|ebook-84".into());
+        assert!(p.book_text(tile, &good).is_err());
+        p.hidden.clear();
+        p.sources.insert("gutenberg".into(), false);
+        assert!(p.book_text(tile, &good).is_err());
+        p.sources.clear();
+        p.country = "unselected".into();
+        assert!(p.book_text(tile, &good).is_err());
+        p.country = "US".into();
+        p.enabled = false;
+        assert!(p.book_text(tile, &good).is_err());
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn every_play_button_has_a_native_playback_source() {
@@ -477,7 +653,7 @@ mod tests {
         );
     }
     #[test]
-    fn navigation_repairs_saved_order_and_complete_text_has_no_loss() {
+    fn navigation_repairs_saved_order() {
         let order = ordered(&[
             "Books".into(),
             "Books".into(),
@@ -486,10 +662,6 @@ mod tests {
         ]);
         assert_eq!(&order[..2], &[Shelf::Books, Shelf::Search]);
         assert_eq!(order.len(), TABS.len());
-        let text = "🌊 été 日本語\n".repeat(2000);
-        let pages = book_pages(&text);
-        assert!(pages.len() > 1);
-        assert_eq!(pages.concat(), text);
     }
 }
 
@@ -721,7 +893,21 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
                 tile.source_title.clone()
             }
             Shelf::Home if tile.shelf == Shelf::Live => "Live TV & radio".into(),
+            Shelf::Movies if tile.category == "Films" && tile.action == Action::Play => {
+                "Open movies".into()
+            }
+            Shelf::Home if tile.shelf == Shelf::Movies && tile.action == Action::Open => {
+                "Film extras".into()
+            }
             Shelf::Home => tile.shelf.title().to_owned(),
+            Shelf::Music => match tile.category.as_str() {
+                "MusicArtist" => "Artists",
+                "MusicAlbum" => "Albums",
+                "MusicVideo" => "Music videos",
+                "Playlist" => "Playlists",
+                _ => &tile.source_title,
+            }
+            .to_owned(),
             Shelf::Books | Shelf::Audiobooks => reading_shelf(tile).into(),
             Shelf::Live | Shelf::YouTube | Shelf::Podcasts => tile.category.clone(),
             _ => tile.source_title.clone(),
@@ -798,8 +984,38 @@ fn publisher_complete_edition_round_trip() {
         .unwrap();
     let complete = bluefin_catalog::free_books::complete_response(&input, &response).unwrap();
     let text = complete["text"].as_str().unwrap();
-    assert_eq!(book_pages(text).concat(), text);
+    assert_eq!(p.book_text(&tile, &response).unwrap(), text);
     assert!(text.contains("*** START OF THE PROJECT GUTENBERG EBOOK 11 ***"));
     assert!(text.contains("*** END OF THE PROJECT GUTENBERG EBOOK 11 ***"));
     eprintln!("Verified complete reviewed edition: {} bytes", text.len());
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+#[ignore = "downloads every readable edition with the phone bridge’s public document operation"]
+fn publisher_complete_books_as_public_resources() {
+    let p = Availability {
+        enabled: true,
+        country: "US".into(),
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = bluefin_catalog::public_resources_http::PublicResourceClient::new();
+    let mut count = 0;
+    for tile in load(&p).iter().filter(|t| t.action == Action::Read) {
+        let input = book_resource(p.book_request(tile).unwrap());
+        let response = runtime
+            .block_on(client.read(&input))
+            .unwrap_or_else(|e| panic!("{} {e}", tile.id));
+        let text = p
+            .book_text(tile, &response)
+            .unwrap_or_else(|e| panic!("{} {e}", tile.id));
+        assert_eq!(text.len(), response["byteCount"].as_u64().unwrap() as usize);
+        eprintln!("{} verified {} bytes", tile.id, text.len());
+        count += 1;
+    }
+    assert_eq!(count, 30);
 }

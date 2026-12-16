@@ -57,13 +57,19 @@ final class NativeFormatTests: XCTestCase {
         XCTAssertEqual(AudioQualitySummary.label(stream: MediaStream(Codec: "aac", BitDepth: 24, SampleRate: 96_000), method: "DirectPlay"), "AAC")
         XCTAssertEqual(AudioQualitySummary.label(stream: MediaStream(Codec: "flac", BitDepth: 16, SampleRate: 44_100), method: "DirectPlay"), "Lossless")
     }
-    func testNativeAssetProbeAcceptsOriginalVideoAndRejectsInvalidData() async throws {
+    @MainActor func testNativeAssetProbeAcceptsOriginalVideoAndRejectsInvalidData() async throws {
         let video = try XCTUnwrap(MediaItem.preview.first?.previewURL)
-        try await NativeAssetAdmission.validate(video)
+        let admitted = try await NativeAssetAdmission.validate(video)
+        let controller = try PlaybackController(item: MediaItem(Id: "probe", Type: "Movie"),
+                                                 url: video, plan: nil, session: nil, nativeAsset: admitted)
+        XCTAssertTrue(controller.player.currentItem?.asset === admitted)
+        XCTAssertEqual(controller.player.currentItem?.preferredForwardBufferDuration, 0)
+        XCTAssertTrue(controller.player.automaticallyWaitsToMinimizeStalling)
+        try await controller.stop().value
         let invalid = FileManager.default.temporaryDirectory.appendingPathComponent("BluefinInvalidAsset-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: invalid) }
         try Data("not a media file".utf8).write(to: invalid)
-        do { try await NativeAssetAdmission.validate(invalid); XCTFail("Invalid data must not pass native decoding admission") }
+        do { _ = try await NativeAssetAdmission.validate(invalid); XCTFail("Invalid data must not pass native decoding admission") }
         catch { XCTAssertFalse(error.localizedDescription.isEmpty) }
     }
 }
