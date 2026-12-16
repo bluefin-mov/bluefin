@@ -44,6 +44,23 @@ has its own signing identity requirement. A debug build also accepts
 `--gpui --gpui-navigation-check` for a deterministic sequence through the key
 dispatcher. That sequence avoids playback and changes no saved preferences.
 
+### Include Top Shelf
+
+For a development team with Keychain Sharing and a registered Top Shelf
+extension, generate the combined project with
+`xcodegen generate --spec project-gpui-shelf.yml` in the Apple app directory.
+Use `-project BluefinGPUIShelf.xcodeproj` in the build command above. Sign
+both targets with the same team. Verify that the built app contains
+`PlugIns/BluefinTopShelf.appex` before installing it.
+
+Place Bluefin in the first row of the Apple TV Home Screen. With Top Shelf
+enabled, the signed-in library supplies carousel artwork and available local
+trailers. To allow short previews from the videos themselves, turn on library
+clips in the Apple TV Home Screen settings in the Apple interface. This
+preference defaults to off.
+
+### Test navigation and playback
+
 The remote tests check that focus and page changes are visible, long-press
 opens details, and Back returns to the existing Apple interface. Enable the
 test scheme environment variable `BLUEFIN_LIVE_PLAYBACK=1` to exercise playback
