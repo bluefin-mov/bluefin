@@ -14,8 +14,17 @@ trap 'rm -rf "$stage"' EXIT
 root=$(cd ../.. && pwd -P)
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src/bluefin --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rust"
 export BLUEFIN_MESH_POLICY_JSON=${BLUEFIN_MESH_POLICY_JSON:-$(cat ../bluefin-universal/mesh-policy.json)}
-cargo +nightly build --profile web-release --locked --lib --target wasm32-unknown-unknown
+features=()
+case "${2:-}" in
+    "") ;;
+    --web-admin) features+=(--features web-admin) ;;
+    *) echo "Usage: $0 [destination] [--web-admin]" >&2; exit 2 ;;
+esac
+cargo +nightly build "${features[@]}" --profile web-release --locked --lib --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
+if [[ ${2:-} == --web-admin ]]; then
+    printf '%s\n' 'Server dashboard only' > "$stage/web-admin.txt"
+fi
 mv "$stage" "$dest"

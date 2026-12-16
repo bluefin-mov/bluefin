@@ -69,7 +69,7 @@ impl Bluefin {
         };
         self.searching = false;
         if detail {
-            self.detail = Some(tile);
+            self.show_search_detail(tile);
         } else {
             self.activate(tile, cx);
         }

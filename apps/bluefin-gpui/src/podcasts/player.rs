@@ -40,7 +40,9 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let tile = self.playing.as_ref()?;
-        if tile.source != SOURCE || tile.plan["item"]["kind"] != "audio" {
+        if !matches!(tile.source.as_str(), SOURCE | crate::editions::ARCHIVE)
+            || tile.plan["item"]["kind"] != "audio"
+        {
             return None;
         }
         let instance::Player::Public(player) = self.player.as_ref()? else {
@@ -61,9 +63,9 @@ impl Bluefin {
                 media.paused(),
                 media.ended() || failed,
                 if failed {
-                    "This episode couldn’t be played."
+                    "This recording couldn’t be played."
                 } else {
-                    "Episode finished"
+                    "Playback finished"
                 }
                 .to_owned(),
             )
@@ -129,7 +131,7 @@ impl Bluefin {
                     .justify_center()
                     .when_some(self.previews.visible(tile, cx), |d, layer| d.child(layer))
                     .child(
-                        nav_icon(Shelf::Podcasts)
+                        nav_icon(tile.shelf)
                             .size(px(edge * 0.5))
                             .text_color(rgb(PERIWINKLE)),
                     ),

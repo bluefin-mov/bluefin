@@ -78,7 +78,14 @@ pub extern "C" fn bluefin_gpui_press(code: i32) -> bool {
                     let editing = bluefin.searching;
                     let old = bluefin.shelf;
                     if code == 6
-                        && matches!(old, Shelf::Search | Shelf::YouTube | Shelf::Podcasts)
+                        && matches!(
+                            old,
+                            Shelf::Search
+                                | Shelf::YouTube
+                                | Shelf::Podcasts
+                                | Shelf::Books
+                                | Shelf::Audiobooks
+                        )
                         && !bluefin.in_menu
                         && bluefin.player.is_none()
                         && bluefin.detail.is_none()
@@ -148,6 +155,13 @@ pub(super) fn save_preferences(prefs: &Preferences) -> Result<(), String> {
     } else {
         Err("Public source settings could not be saved".into())
     }
+}
+
+pub(super) fn publisher(url: &str) -> bool {
+    unsafe extern "C" {
+        fn bluefin_tv_publisher(url: *const std::ffi::c_char) -> bool;
+    }
+    std::ffi::CString::new(url).is_ok_and(|s| unsafe { bluefin_tv_publisher(s.as_ptr()) })
 }
 
 pub(super) fn youtube(url: &str) -> bool {

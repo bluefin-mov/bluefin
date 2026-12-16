@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{cmp::Reverse, collections::HashSet, mem};
 
 mod controls;
-mod directory;
+pub(super) mod directory;
 mod player;
 mod shows;
 use controls::Control;
@@ -33,6 +33,10 @@ struct Show {
     art: &'static str,
     directory: &'static str,
     format: Format,
+}
+
+pub(super) fn reviewed(id: u64) -> Option<Tile> {
+    SHOWS.iter().find(|show| show.id == id).map(Show::tile)
 }
 
 struct Episode {
@@ -196,6 +200,8 @@ impl Show {
 // A show owns its search and ordering. Back returns to the same show
 // directory, including the horizontal rail position and the original query.
 struct DirectoryView {
+    shelf: Shelf,
+    online: crate::public_search::Directory,
     query: String,
     category: String,
     sort: crate::Sort,
@@ -327,6 +333,8 @@ impl Bluefin {
         self.parent = None;
         self.error.clear();
         if let Some(view) = self.podcasts.directory.take() {
+            self.shelf = view.shelf;
+            self.public_search = view.online;
             self.query = view.query;
             self.category = view.category;
             self.sort = view.sort;
@@ -362,6 +370,7 @@ impl Bluefin {
                 .podcasts
                 .rows
                 .iter()
+                .chain(&self.public_search.rows)
                 .any(|row| row.category == self.category)
         {
             self.category.clear();
@@ -387,7 +396,8 @@ impl Bluefin {
             .results()
             .into_iter()
             .find(|row| {
-                self.shelf == Shelf::Podcasts
+                (self.shelf == Shelf::Podcasts
+                    || (self.shelf == Shelf::Search && self.parent.is_none()))
                     && row.source == SOURCE
                     && row.id == selected.id
                     && row.parent.as_ref() == self.parent.as_ref().map(|p| &p.id)
@@ -408,7 +418,10 @@ impl Bluefin {
                     // Retrying a lookup keeps the directory and episode query.
                     self.podcasts.directory.take()
                 } else {
+                    self.public_search.pause();
                     Some(DirectoryView {
+                        shelf: self.shelf,
+                        online: mem::take(&mut self.public_search),
                         query: mem::take(&mut self.query),
                         category: mem::take(&mut self.category),
                         sort: mem::take(&mut self.sort),
@@ -420,6 +433,7 @@ impl Bluefin {
                         feature_choice: self.feature_choice,
                     })
                 };
+                self.shelf = Shelf::Podcasts;
                 self.parent = Some(show.tile());
                 self.selected = 0;
                 self.finish_podcast_search();

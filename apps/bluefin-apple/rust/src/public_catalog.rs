@@ -91,13 +91,44 @@ fn hosted_get(input: &Value, resource: &str, params: &[(&str, &str)]) -> Result<
     }
 }
 
+/// Only typed, nonzero provider identities can enter the account transport.
+/// A catalog record has neither a library item handle nor playback authority.
+pub(super) fn hosted_detail(input: &Value) -> Result<Value> {
+    use bluefin_contract::public_catalog::{CatalogId, CatalogRecord};
+    let requested: CatalogId = serde_json::from_value(input["identity"].clone())
+        .map_err(|_| err("Invalid catalog identity"))?;
+    let (kind, id) = match requested {
+        CatalogId::TmdbMovie(n) if n > 0 => ("movie", n.to_string()),
+        CatalogId::TmdbSeries(n) if n > 0 => ("series", n.to_string()),
+        CatalogId::TmdbPerson(n) if n > 0 => ("person", n.to_string()),
+        CatalogId::MusicBrainzArtist(n) if !n.is_nil() => ("artist", n.to_string()),
+        CatalogId::MusicBrainzReleaseGroup(n) if !n.is_nil() => ("album", n.to_string()),
+        CatalogId::MusicBrainzRelease(n) if !n.is_nil() => ("release", n.to_string()),
+        CatalogId::MusicBrainzRecording(n) if !n.is_nil() => ("recording", n.to_string()),
+        CatalogId::MusicBrainzWork(n) if !n.is_nil() => ("work", n.to_string()),
+        _ => return Err(err("Missing catalog identity")),
+    };
+    let record: CatalogRecord = serde_json::from_value(
+        super::Api::new(input)?.get(&["Bluefin", "Catalog", "Details", kind, &id], vec![])?,
+    )
+    .map_err(|_| err("Invalid catalog record"))?;
+    if record.id != requested || record.title.trim().is_empty() || record.credits.len() > 512 {
+        return Err(err("Unexpected catalog record"));
+    }
+    serde_json::to_value(record).map_err(|_| err("Invalid catalog record"))
+}
+
 /// Searches the configured instance's typed metadata, including over an authorized paired link.
 pub(super) fn hosted_search(input: &Value) -> Result<Value> {
     use bluefin_contract::public_catalog::{CatalogId, CatalogPage};
 
     let kind = text(input, "kind")?;
     let page = super::count(input, "page", 1, 100)?;
-    if !matches!(kind, "movie" | "series") || page == 0 {
+    if !matches!(
+        kind,
+        "movie" | "series" | "person" | "artist" | "album" | "recording" | "release" | "work"
+    ) || page == 0
+    {
         return Err(err("Invalid hosted title search"));
     }
     let response = hosted_get(
@@ -118,7 +149,14 @@ pub(super) fn hosted_search(input: &Value) -> Result<Value> {
         || result.results.iter().any(|record| {
             !matches!(
                 (kind, record.id),
-                ("movie", CatalogId::TmdbMovie(1..)) | ("series", CatalogId::TmdbSeries(1..))
+                ("movie", CatalogId::TmdbMovie(1..))
+                    | ("series", CatalogId::TmdbSeries(1..))
+                    | ("person", CatalogId::TmdbPerson(1..))
+                    | ("artist", CatalogId::MusicBrainzArtist(_))
+                    | ("album", CatalogId::MusicBrainzReleaseGroup(_))
+                    | ("release", CatalogId::MusicBrainzRelease(_))
+                    | ("recording", CatalogId::MusicBrainzRecording(_))
+                    | ("work", CatalogId::MusicBrainzWork(_))
             ) || record.title.is_empty()
                 || record.title.chars().count() > 256
         })

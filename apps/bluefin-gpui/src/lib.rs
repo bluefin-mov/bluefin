@@ -5,7 +5,9 @@ mod channels;
 mod editions;
 mod guide;
 mod podcasts;
+mod public_search;
 mod requests;
+mod search;
 mod sing;
 mod sports;
 mod youtube;
@@ -126,6 +128,8 @@ struct Bluefin {
     youtube: youtube::Library,
     podcasts: podcasts::Library,
     requests: requests::Directory,
+    finder: search::Finder,
+    public_search: public_search::Directory,
     sing: sing::Panel,
     player: Option<instance::Player>,
     playing: Option<Tile>,
@@ -194,6 +198,8 @@ impl Bluefin {
             youtube: Default::default(),
             podcasts: Default::default(),
             requests: Default::default(),
+            finder: Default::default(),
+            public_search: Default::default(),
             sing: Default::default(),
             player: None,
             playing: None,
@@ -253,6 +259,8 @@ impl Bluefin {
             self.guide.star = false;
             self.guide.scroll = ScrollHandle::new();
         }
+        self.finder = Default::default();
+        self.public_search = Default::default();
         self.shelf = shelf;
         self.selected = 0;
         self.parent = None;
@@ -285,6 +293,9 @@ impl Bluefin {
         self.guide.directory.cancel_tuning();
         if tile.source == requests::SOURCE {
             self.detail = Some(tile);
+            return;
+        }
+        if self.public_search_activate(&tile, cx) {
             return;
         }
         if tile.source == podcasts::SOURCE {
@@ -373,6 +384,21 @@ impl Bluefin {
             Action::Open => cx.open_url(&tile.source_url),
         }
     }
+    fn show_search_detail(&mut self, tile: Tile) {
+        if self.shelf == Shelf::Search
+            && self.parent.is_none()
+            && let Some(id) = requests::catalog::identity(&tile)
+            && let Some(catalog) = self
+                .requests
+                .rows
+                .iter()
+                .find(|t| requests::catalog::identity(t) == Some(id))
+        {
+            self.detail = Some(catalog.clone());
+        } else {
+            self.detail = Some(tile);
+        }
+    }
     fn play(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(tile) = self.results().get(index).copied().cloned() {
             self.selected = index;
@@ -388,6 +414,7 @@ impl Bluefin {
         }
     }
     fn reload(&mut self) {
+        self.public_search = Default::default();
         match host::preferences() {
             Ok(p) => {
                 self.editions = Default::default();
@@ -452,7 +479,7 @@ impl Bluefin {
             .as_ref()
             .is_some_and(|t| t.source == requests::SOURCE)
         {
-            self.request_key(key);
+            self.request_key(key, cx);
         } else if self.reader.is_some() {
             self.reader_key(key, w, cx);
         } else if let Some(item) = self.detail.as_ref() {
@@ -620,7 +647,7 @@ impl Bluefin {
         } else if self.shelf == Shelf::Guide {
             self.guide_key(key, bounds.width < px(580.), cx);
         } else {
-            if self.podcast_controls_key(key, cx) {
+            if self.finder_key(key, cx) || self.podcast_controls_key(key, cx) {
                 cx.stop_propagation();
                 self.changed(cx);
                 return;
@@ -667,10 +694,9 @@ impl Bluefin {
                 "down" if self.selected + 1 < count => self.selected += 1,
                 "enter" => self.play(self.selected, cx),
                 "i" | "info" => {
-                    self.detail = self
-                        .results()
-                        .get(self.selected)
-                        .map(|tile| (*tile).clone());
+                    if let Some(tile) = self.results().get(self.selected).copied().cloned() {
+                        self.show_search_detail(tile);
+                    }
                 }
                 _ => return,
             }
@@ -885,7 +911,8 @@ impl Bluefin {
             ("internet-archive", id) => self.editions[editions::index(t.shelf)?]
                 .images
                 .get(id)
-                .cloned(),
+                .cloned()
+                .or_else(|| self.public_search.cover(id)),
             ("loc", "film-2023602025") => self.poster(t),
             ("blender", "sample-bunny") => Some(self.bunny.clone()),
             ("blender", "sintel") => Some(self.sintel.clone()),
@@ -906,6 +933,10 @@ impl Bluefin {
                     "Search channels or categories…"
                 }
                 .to_owned()
+            } else if self.shelf == Shelf::Search
+                && let Some(facet) = self.finder.scope.facet()
+            {
+                format!("Search my library by {facet}")
             } else if cfg!(target_os = "tvos") {
                 "Press Play/Pause to search".to_owned()
             } else if self.shelf == Shelf::YouTube {
@@ -1425,7 +1456,11 @@ impl Bluefin {
                     .when(
                         !top && !matches!(
                             self.shelf,
-                            Shelf::Search | Shelf::YouTube | Shelf::Podcasts
+                            Shelf::Search
+                                | Shelf::YouTube
+                                | Shelf::Podcasts
+                                | Shelf::Books
+                                | Shelf::Audiobooks
                         ) && self.shelf != Shelf::More
                             && self.shelf != Shelf::Settings
                             && self.shelf != Shelf::Sources
@@ -1504,9 +1539,25 @@ impl Bluefin {
             header = header.child(div().text_sm().child(self.youtube.status.clone()));
         }
         if self.shelf == Shelf::Podcasts
-            || (matches!(self.shelf, Shelf::Search | Shelf::YouTube) && self.parent.is_none())
+            || (matches!(
+                self.shelf,
+                Shelf::Search | Shelf::YouTube | Shelf::Books | Shelf::Audiobooks
+            ) && self.parent.is_none())
         {
             header = header.child(self.search_field(ink, cx));
+            if self.parent.is_none()
+                && (self.public_search_shelf().is_some() || self.shelf == Shelf::Search)
+            {
+                header = header.child(self.finder_bar(ink, cx));
+            }
+        }
+        if self
+            .parent
+            .as_ref()
+            .is_some_and(|t| t.source == editions::ARCHIVE)
+            && !self.public_search.status.is_empty()
+        {
+            header = header.child(div().text_sm().child(self.public_search.status.clone()));
         }
         if self.shelf == Shelf::Live && self.guide.directory.more() {
             header = header.child(
@@ -1633,11 +1684,7 @@ impl Bluefin {
                             .unwrap_or_default(),
                     ),
                 );
-        } else if self.shelf == Shelf::Search
-            || self.all_titles
-            || !self.category.is_empty()
-            || !self.source.is_empty()
-        {
+        } else if self.all_titles || !self.category.is_empty() || !self.source.is_empty() {
             let mut categories = Vec::new();
             for item in self.items.iter().chain(&self.podcasts.rows).filter(|t| {
                 t.parent.is_none()
@@ -1831,7 +1878,16 @@ impl Bluefin {
         if let Some(first) = self.feature(&filtered) {
             header = header.child(self.feature_card(first, stage, false, cx));
         }
-        if filtered.is_empty()
+        if filtered.is_empty() && self.shelf == Shelf::Search && self.parent.is_none() {
+            let hint = if self.query.trim().is_empty() {
+                "Find a title, artist, person or channel."
+            } else if self.requests.busy() || self.library.busy() || self.on_device.busy() {
+                "Searching…"
+            } else {
+                "No matches here. Try a different search or category."
+            };
+            header = header.child(div().p_3().child(hint));
+        } else if filtered.is_empty()
             && !matches!(self.shelf, Shelf::Podcasts | Shelf::YouTube)
             && !editions::index(self.shelf)
                 .is_some_and(|i| self.editions[i].loading() || !self.editions[i].error.is_empty())
@@ -1879,14 +1935,22 @@ impl Bluefin {
             let selected = index == self.selected
                 && !self.in_menu
                 && !self.searching
-                && !self.podcasts.controls_focused();
+                && !self.podcasts.controls_focused()
+                && self.finder.cursor.is_none();
             let mut block = div()
                 .id(("block", index))
                 .flex()
                 .flex_col()
                 .flex_none()
                 .gap_2();
-            if previous != Some(item.shelf)
+            let section = if item.category == "People" {
+                "People"
+            } else if item.shelf == Shelf::Live {
+                "Channels"
+            } else {
+                item.shelf.title()
+            };
+            if previous != Some(section)
                 && (self.shelf == Shelf::Home || self.shelf == Shelf::Search)
                 && self.sort == Sort::Featured
             {
@@ -1895,10 +1959,10 @@ impl Bluefin {
                         .pt_3()
                         .text_xl()
                         .font_weight(FontWeight::BOLD)
-                        .child(item.shelf.title()),
+                        .child(section),
                 );
             }
-            previous = Some(item.shelf);
+            previous = Some(section);
             let tile = surface::Target::from(*item);
             let action_tile = tile.clone();
             let mut row = div()
@@ -1924,8 +1988,26 @@ impl Bluefin {
                 row = row.child(
                     img(art)
                         .w(px(if portrait { 58. } else { 84. }))
-                        .h(px(54.))
-                        .object_fit(ObjectFit::Cover)
+                        .h(px(if item.source == requests::SOURCE {
+                            86.
+                        } else {
+                            54.
+                        }))
+                        .object_fit(
+                            if item.source == requests::SOURCE
+                                || matches!(
+                                    item.shelf,
+                                    Shelf::Music
+                                        | Shelf::Books
+                                        | Shelf::Podcasts
+                                        | Shelf::Audiobooks
+                                )
+                            {
+                                ObjectFit::Contain
+                            } else {
+                                ObjectFit::Cover
+                            },
+                        )
                         .rounded_md(),
                 );
             } else {
@@ -1935,7 +2017,11 @@ impl Bluefin {
                         .items_center()
                         .justify_center()
                         .w(px(if portrait { 58. } else { 84. }))
-                        .h(px(54.))
+                        .h(px(if item.source == requests::SOURCE {
+                            86.
+                        } else {
+                            54.
+                        }))
                         .relative()
                         .when_some(self.previews.visible(item, cx), |d, layer| d.child(layer))
                         .flex_none()
@@ -1966,7 +2052,7 @@ impl Bluefin {
                         } else {
                             item.subtitle.clone()
                         }))
-                        .when(!portrait, |d| {
+                        .when(!portrait || item.action == Action::Open, |d| {
                             d.child(div().text_xs().child(item.source_title.clone()))
                         }),
                 )
@@ -1976,7 +2062,11 @@ impl Bluefin {
                         if item.source == requests::SOURCE {
                             "Details"
                         } else {
-                            item.action.label()
+                            if item.action == Action::Open {
+                                "Open"
+                            } else {
+                                item.action.label()
+                            }
                         },
                         ink,
                     )
@@ -2207,7 +2297,7 @@ impl Render for Bluefin {
             .as_ref()
             .is_some_and(|t| t.source == requests::SOURCE)
         {
-            self.request_page(ink, cx).into_any_element()
+            self.request_page(stage.width, ink, cx).into_any_element()
         } else if self.detail.is_some() {
             self.title_page(stage, ink, cx).into_any_element()
         } else if self.shelf == Shelf::Sports {
@@ -2366,6 +2456,8 @@ fn capture_layouts() {
         ("more-phone", 390., 844., false, Shelf::More),
         ("sources-phone", 390., 844., false, Shelf::Sources),
         ("search-phone", 390., 844., false, Shelf::Search),
+        ("search-tv-dark", 1280., 720., true, Shelf::Search),
+        ("search-tablet-dark", 820., 980., false, Shelf::Search),
     ] {
         if std::env::var("BLUEFIN_RENDER_ONLY")
             .is_ok_and(|only| !only.split(',').any(|n| n == name))

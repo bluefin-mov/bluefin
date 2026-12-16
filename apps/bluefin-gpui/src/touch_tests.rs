@@ -321,3 +321,41 @@ fn television_all_titles_has_a_round_trip_to_the_poster_shelf() {
     dispatch(&mut p, "down");
     assert!(p.read(|r| r.rail_focus.is_some()));
 }
+
+#[test]
+fn remote_scopes_keep_filters_and_results_reachable() {
+    use crate::search::Scope;
+    let mut p = Phone::at(1280., 720.);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.television = true;
+            ui.browse(Shelf::Search);
+            ui.in_menu = false;
+            ui.query = "bunny".into();
+            ui.searching = false;
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    dispatch(&mut p, "up");
+    dispatch(&mut p, "right");
+    dispatch(&mut p, "enter");
+    p.read(|ui| {
+        assert_eq!(ui.finder.scope, Scope::Media(Shelf::Movies));
+        let rows = ui.results();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|t| t.shelf == Shelf::Movies));
+        assert!(ui.public_search_label().is_none());
+    });
+    dispatch(&mut p, "up");
+    dispatch(&mut p, "left");
+    dispatch(&mut p, "enter");
+    dispatch(&mut p, "up");
+    dispatch(&mut p, "down");
+    p.read(|ui| assert!(ui.finder.cursor.is_some()));
+    dispatch(&mut p, "down");
+    p.read(|ui| assert!(ui.finder.cursor.is_none()));
+    dispatch(&mut p, "up");
+    dispatch(&mut p, "up");
+    p.read(|ui| assert!(ui.in_menu));
+}

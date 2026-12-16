@@ -246,7 +246,7 @@ impl Directory {
 }
 impl Bluefin {
     pub(super) fn public_channels_tick(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.shelf, Shelf::Guide | Shelf::Live) {
+        if !matches!(self.shelf, Shelf::Guide | Shelf::Live) && !self.search_live() {
             self.guide.directory = Directory::default();
             return;
         }

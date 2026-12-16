@@ -770,3 +770,71 @@ private actor CatalogScanProbe {
         (started, maximum, active)
     }
 }
+
+#if targetEnvironment(simulator) && (os(iOS) || (os(tvOS) && BLUEFIN_GPUI_TV))
+@MainActor final class GPUIConnectedSearchTests: XCTestCase {
+    private struct Page: Decodable {
+        struct Row: Decodable { let key: String; let title: String; let kind: String }
+        let connected: Bool
+        let items: [Row]
+    }
+
+    func testPreviewSearchAndFreeCatalogShareOneBridge() async throws {
+        let store = LibraryStore(loadSession: { nil }, clearSession: {})
+        store.preview = true
+        try await checkSearch(store, shelves: ["Movies"])
+    }
+
+    // Opt in with TEST_RUNNER_BLUEFIN_TEST_CONNECTED_SEARCH=1 on a paired
+    // simulator. Use only this installation's active Connect session. No
+    // credentials, private search terms or server errors enter XCTest output.
+    func testSavedLibrarySearchAndFreeCatalog() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["BLUEFIN_TEST_CONNECTED_SEARCH"] == "1",
+                          "Requires a simulator with an active Bluefin Connect library")
+        do {
+            guard let account = try SessionVault.loadNativeChecked() else {
+                return XCTFail("This simulator has no active Bluefin Connect library")
+            }
+            let store = LibraryStore(loadSession: { nil }, clearSession: {})
+            store.session = account
+            try await checkSearch(store, shelves: ["Movies", "TV Shows", "Music"])
+        } catch {
+            XCTFail("Could not read the connected library or the default free catalog")
+        }
+    }
+
+    private func checkSearch(_ store: LibraryStore, shelves: [String]) async throws {
+        let library = GPUILibrary(store)
+        defer { library.close() }
+        func page(_ shelf: String, query: String = "") async throws -> Page {
+            let request = try JSONSerialization.data(withJSONObject: [
+                "op": "page", "shelf": shelf, "query": query, "start": 0
+            ])
+            let reply = try await library.respond(request)
+            return try JSONDecoder().decode(Page.self, from: reply.data)
+        }
+
+        // Check a bundled source in the same presentation as the library.
+        // Never send a private title to an external search provider.
+        let input = Data(#"{"op":"public","input":{"operation":"freeLibraryBrowse","sourceId":"blender","country":"unselected","enabled":true,"freeLibrariesEnabled":true}}"#.utf8)
+        let reply = try await library.respond(input)
+        let free = try JSONDecoder().decode(FreeLibraryPage.self, from: reply.data)
+        XCTAssertTrue(free.items.contains { $0.sourceId == "blender" && $0.id == "sample-bunny" })
+
+        for shelf in shelves {
+            let browse = try await page(shelf)
+            XCTAssertTrue(browse.connected)
+            guard let sample = browse.items.first(where: {
+                (4...100).contains($0.title.count) && $0.title.contains(where: \.isLetter)
+            }) else {
+                XCTFail("No searchable item on the \(shelf) shelf")
+                continue
+            }
+            let results = try await page("Search", query: sample.title)
+            XCTAssertTrue(results.connected)
+            XCTAssertTrue(results.items.contains { $0.key == sample.key && $0.kind == sample.kind },
+                          "Search lost the selected \(shelf) item")
+        }
+    }
+}
+#endif

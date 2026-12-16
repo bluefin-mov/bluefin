@@ -95,6 +95,23 @@ private struct GPUIKeyboard: View {
     GPUITelevision.shared.present { BluefinNavigation { MeshConnectionsView() } }
 }
 
+@_cdecl("bluefin_tv_publisher")
+@MainActor func showTVPublisher(_ raw: UnsafePointer<CChar>) -> Bool {
+    let text = String(cString:raw)
+    guard let url = URL(string:text), let host = url.host,
+          GPUILibrary.publisherAllowed(url) else { return false }
+    return GPUITelevision.shared.present {
+        VStack(spacing:24) {
+            Text(host).font(.title2.bold())
+            BluefinQrCode(text:text, compactControls:true, maximumArtworkWidth:340)
+            Text("Scan to open this title on your phone.").font(.headline)
+            if let provider = ProviderDestination.validated(name:host, rawURL:text) {
+                ProviderHandoffButton(destination:provider,label:"Open on Apple TV")
+            }
+        }.bluefinScreenSurface().bluefinBackNavigation()
+    }
+}
+
 @_cdecl("bluefin_tv_youtube")
 @MainActor func showTVYouTube(_ raw: UnsafePointer<CChar>) -> Bool {
     guard let url = URL(string:String(cString:raw)), GPUIYouTube.permits(url) else { return false }

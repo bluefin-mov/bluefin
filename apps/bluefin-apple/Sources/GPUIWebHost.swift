@@ -156,6 +156,7 @@ private struct GPUIWebView: UIViewRepresentable {
     ]
 
     static func permitsPublisher(_ url: URL) -> Bool {
+        if GPUILibrary.publisherAllowed(url) { return true }
         if url.host == "podcasts.apple.com" {
             return url.absoluteString.range(of: #"^https://podcasts\.apple\.com/us/podcast/[A-Za-z0-9%_-]+/id[0-9]{1,12}(\?i=[0-9]{1,16})?\z"#, options: .regularExpression) != nil
         }
@@ -177,7 +178,7 @@ private struct GPUIWebView: UIViewRepresentable {
         let media = mediaHosts.map { "https://\($0)" }.joined(separator: " ")
         return "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
             + "script-src 'self' 'sha256-\(hash)' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; "
-            + "connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://is1-ssl.mzstatic.com/image/thumb/; worker-src 'none'; media-src \(media) https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
+            + "connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; worker-src 'none'; media-src \(media) https://*.archive.org https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }
 
     private let root = URL(string: "\(scheme)://\(UUID().uuidString.lowercased())/")!

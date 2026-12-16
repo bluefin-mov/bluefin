@@ -53,7 +53,7 @@ async fn capabilities(
             Some(discovery) => {
                 discovery
                     .capabilities(
-                        bluefin_discovery::Viewer::new(user_id, policy.is_administrator),
+                        super::bluefin_discovery::viewer(&auth)?,
                         bluefin_discovery::Audience::Client,
                     )
                     .await

@@ -30,7 +30,7 @@ pub fn index(shelf: Shelf) -> Option<usize> {
         _ => None,
     }
 }
-fn request(
+pub(super) fn request(
     p: &Availability,
     shelf: Shelf,
     topic: &str,
@@ -48,7 +48,7 @@ fn request(
     free::Request::parse(&v).map_err(str::to_owned)?;
     Ok(v)
 }
-fn convert(
+pub(super) fn convert(
     p: &Availability,
     shelf: Shelf,
     cursor: Option<&str>,
@@ -89,14 +89,15 @@ fn convert(
         }
         // Archive search grants access to a work, never directly to a file.
         // Resolve the exact transcript and check its rights when Read is pressed.
+        let browse = item.has_children && item.permitted_actions.iter().any(|a| a == "browse");
         let readable = shelf == Shelf::Books
-            && item.has_children
-            && item.permitted_actions.iter().any(|a| a == "browse")
+            && browse
             && matches!(
                 item.license.url.trim_end_matches('/'),
                 "https://creativecommons.org/publicdomain/zero/1.0"
                     | "https://creativecommons.org/publicdomain/mark/1.0"
             );
+        let chapters = shelf == Shelf::Audiobooks && browse;
         let tile = Tile {
             preview: None,
             id: item.id,
@@ -114,9 +115,15 @@ fn convert(
             }
             .into(),
             parent: None,
-            action: if readable { Action::Read } else { Action::Open },
+            action: if readable {
+                Action::Read
+            } else if chapters {
+                Action::Chapters
+            } else {
+                Action::Open
+            },
             shelf,
-            plan: if readable {
+            plan: if readable || chapters {
                 json!({"license":item.license})
             } else {
                 Value::Null
@@ -274,6 +281,15 @@ impl Page {
                 }
             }
         }
+        self.poll_covers();
+        self.loading() || !self.covers.is_empty()
+    }
+
+    pub(super) fn queue_cover(&mut self, id: &str) {
+        self.waiting.push_back(id.to_owned());
+    }
+
+    pub(super) fn poll_covers(&mut self) {
         self.covers.retain(|(id, job)| {
             let Some(result) = job.poll() else {
                 return true;
@@ -291,7 +307,6 @@ impl Page {
                 self.covers.push((id, job))
             }
         }
-        self.loading() || !self.covers.is_empty()
     }
 }
 

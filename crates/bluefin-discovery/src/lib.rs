@@ -369,7 +369,7 @@ impl DiscoveryService {
                 {
                     results.push(DiscoveryItem {
                         id: Uuid::new_v4(),
-                        tmdb_id: None,
+                        tmdb_id: entry["id"].as_u64().filter(|n| (1..=i32::MAX as u64).contains(n)),
                         title: text(name, 256),
                         overview: text(entry["knownForDepartment"].as_str().unwrap_or(""), 256),
                         year: None,

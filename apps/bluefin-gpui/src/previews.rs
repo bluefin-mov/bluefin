@@ -123,6 +123,10 @@ pub struct Cache {
     pending: Vec<(String, Job<image::RgbaImage>)>,
     queue: VecDeque<String>,
 }
+fn catalog_backdrop(url: &str) -> bool {
+    url.starts_with("https://image.tmdb.org/t/p/w780/")
+        || url.starts_with("https://image.tmdb.org/t/p/w1280/")
+}
 impl Cache {
     #[cfg(all(test, feature = "render-tests"))]
     pub fn loading(&self) -> bool {
@@ -149,6 +153,7 @@ impl Cache {
             let key = url.clone();
             let mut job = instance::run(async move {
                 let backdrop = super::attached::large_art(&url);
+                let wide = catalog_backdrop(&url);
 
                 let logo = url.starts_with(super::attached::LOGO);
                 let library_thumbnail = url.starts_with(super::attached::ART);
@@ -160,6 +165,8 @@ impl Cache {
                     super::cinema::decode_logo(bytes)
                 } else if backdrop {
                     instance::decode_artwork(bytes, (1920, 1080))
+                } else if wide {
+                    instance::decode_artwork(bytes, (1280, 720))
                 } else if library_thumbnail {
                     instance::decode_artwork(bytes, (480, 520))
                 } else {
@@ -177,7 +184,7 @@ impl Cache {
             };
             // Keep large art out of the thumbnail budget. Only the current
             // and previous detail/feature image need to survive navigation.
-            let (recent, limit) = if super::attached::large_art(key) {
+            let (recent, limit) = if super::attached::large_art(key) || catalog_backdrop(key) {
                 (&mut self.backdrops, 2)
             } else {
                 (&mut self.recency, 96)
@@ -232,6 +239,8 @@ impl Cache {
                                 && !view.attached.allows_preview(&url)
                                 && !view.youtube.allows_preview(&url)
                                 && !view.podcasts.allows_preview(&url)
+                                && !view.public_search.allows_preview(&url)
+                                && !view.requests.allows_preview(&url)
                                 && !view.items.iter().any(|t| {
                                     t.preview.as_ref() == Some(&url) && view.preferences.permits(t)
                                 })

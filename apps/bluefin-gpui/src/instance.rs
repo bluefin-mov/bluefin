@@ -230,6 +230,39 @@ async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
             if view.term.is_empty() {
                 return Ok(data);
             }
+            if let Some((field, value)) = view
+                .term
+                .split_once(':')
+                .filter(|(field, _)| matches!(*field, "year" | "genre" | "studio"))
+            {
+                if value.is_empty() || value.len() > 96 || value.contains([',', '|']) {
+                    return Ok(data);
+                }
+                let mut req = Request::items(s.user, "Movie,Series,MusicAlbum,MusicVideo", None);
+                match field {
+                    "year" if value.len() == 4 && value.bytes().all(|b| b.is_ascii_digit()) => {
+                        req.query.push(("Years", value.into()))
+                    }
+                    "genre" => req.query.push(("Genres", value.into())),
+                    "studio" => {
+                        let facets = catalog::facets(&s).await?;
+                        let ids = facets
+                            .studios
+                            .into_iter()
+                            .filter(|v| v.name.to_lowercase().contains(&value.to_lowercase()))
+                            .take(20)
+                            .map(|v| v.id.to_string())
+                            .collect::<Vec<_>>();
+                        if ids.is_empty() {
+                            return Ok(data);
+                        }
+                        req.query.push(("StudioIds", ids.join(",")))
+                    }
+                    _ => return Ok(data),
+                }
+                req.query.push(("SortBy", "SortName".into()));
+                return load_page(&s, req, 0).await;
+            }
             let result = catalog::search(&s, &view.term, &Default::default()).await?;
             for row in result.shelves {
                 if !row.warning.is_empty() {
@@ -344,9 +377,17 @@ fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Opt
         parent: parent.map(|p| p.to_string()),
         action,
         shelf,
-        plan: match (item.progress() * 1000.) as u16 {
-            progress @ 1..=999 => serde_json::json!({"progress":progress}),
-            _ => Value::Null,
+        plan: {
+            let mut plan = Value::Null;
+            if let progress @ 1..=999 = (item.progress() * 1000.) as u16 {
+                plan["progress"] = serde_json::json!(progress)
+            }
+            if let Some(id) = item.provider_ids.iter().find_map(|(provider, key)| {
+                crate::requests::catalog::library_id(&item.kind, provider, key)
+            }) {
+                plan["identity"] = serde_json::json!(id)
+            }
+            plan
         },
         countries: vec![],
     })

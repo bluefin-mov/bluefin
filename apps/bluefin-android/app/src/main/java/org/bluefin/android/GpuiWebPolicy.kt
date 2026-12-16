@@ -19,7 +19,11 @@ private val publisherHosts = freeLibrarySourceIds.flatMap(::sourceHosts).toSet()
     setOf("audiovisual.ec.europa.eu", "radioparadise.com")
 
 private val podcastPage = Regex("""https://podcasts\.apple\.com/us/podcast/[A-Za-z0-9%_-]+/id[0-9]{1,12}(\?i=[0-9]{1,16})?""")
+private val storeLink = Regex("""https://(?:books\.apple\.com/[a-z]{2}/(?:audio)?book|podcasts\.apple\.com/[a-z]{2}/podcast)/id[1-9][0-9]{0,15}""")
 private val podcastReads = listOf(
+    Regex("""https://itunes\.apple\.com/search\?term=(?:[A-Za-z0-9.*_+-]|%[0-9A-F]{2}){1,120}&country=[A-Z]{2}&media=(ebook|audiobook|podcast)&entity=\1&limit=(30|60|120|200)"""),
+    Regex("""https://is[1-5]-ssl\.mzstatic\.com/image/thumb/[A-Za-z0-9._/-]+/(100x100bb|600x600bb)\.jpg"""),
+    Regex("""https://image\.tmdb\.org/t/p/(w185|w342|w500|w780|w1280)/[A-Za-z0-9_-]{1,92}\.jpg"""),
     Regex("""https://itunes\.apple\.com/lookup\?id=[0-9]{1,12}&entity=podcastEpisode&limit=30"""),
     Regex("""https://is1-ssl\.mzstatic\.com/image/thumb/Podcasts[0-9]{0,3}/v4/[A-Za-z0-9._%/-]+/(100x100bb|160x160bb|600x600bb)\.jpg"""),
     Regex("""https://www3\.nhk\.or\.jp/nhkworld/(upld/medias/en/radio/news|lesson/en/mp3)/[A-Za-z0-9_-]+\.mp3"""),
@@ -84,13 +88,20 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val uri = URI(url)
         if (url.length <= 1024 && ".." !in uri.path && "//" !in uri.path &&
             podcastReads.any { it.matches(url) }) return GpuiRoute.NETWORK
+        if (uri.host?.matches(Regex("""[a-z0-9-]+(?:\.[a-z0-9-]+)*\.archive\.org""")) == true &&
+            uri.rawQuery == null && uri.fragment == null && ".." !in uri.path && "//" !in uri.path &&
+            uri.path.endsWith(".mp3", ignoreCase = true)) return GpuiRoute.NETWORK
         return if (uri.host in mediaHosts && uri.rawQuery == null) GpuiRoute.NETWORK else GpuiRoute.DENY
     }
 
     fun publisher(url: String, mainFrame: Boolean, gesture: Boolean): Boolean {
         if (!mainFrame || !gesture || !catalogPublicHttps(url)) return false
         val uri = URI(url)
-        if (podcastPage.matches(url)) return true
+        if (podcastPage.matches(url) || storeLink.matches(url)) return true
+        if (url.length <= 2048 && uri.rawQuery == null && uri.fragment == null &&
+            !uri.path.contains("..") && !uri.path.contains('\\') && url.matches(Regex(
+                """https://(tv\.apple\.com/[a-z]{2}/(movie|show)|www\.netflix\.com/(title|watch)|www\.disneyplus\.com/(browse|movies|series)|www\.hulu\.com/(movie|series|watch)|play\.max\.com/(movie|show)|www\.paramountplus\.com/(movies|shows)|www\.peacocktv\.com/watch|tv\.youtube\.com/(browse|watch))/[A-Za-z0-9._~%/-]+"""
+            ))) return true
         return uri.host in publisherHosts && (uri.rawQuery == null ||
             uri.host == "incompetech.com" && uri.rawPath == "/music/royalty-free/index.html" &&
                 uri.rawQuery.matches(Regex("isrc=[A-Z0-9]{12}")))
@@ -101,7 +112,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         return "default-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; " +
             "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; " +
             "worker-src $worker; connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ " +
-            "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://is1-ssl.mzstatic.com/image/thumb/; media-src ${base}bluefin-media/ $media https://*.archive.org " +
+            "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; media-src ${base}bluefin-media/ $media https://*.archive.org " +
             "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }
 

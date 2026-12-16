@@ -207,13 +207,33 @@ and the sampled Bluefin material.
 
 ### Search and requests
 
-Search shows library results first. When the connected library advertises
-discovery, a separate catalog lookup follows a short typing delay. That library
-can forward the query to its configured providers. Missing catalog access does
-not block playback of local matches. The first page of movie and series matches
-is available here. A catalog match cannot start playback by itself.
+Choose **My library** to limit results to your libraries, or use the media,
+person, year, genre and studio filters to narrow a search. On TV, press Up
+from the first result to reach the filters and Left or Right to move between
+them. **More results** loads another page when the service provides one.
 
-Select **Details**, choose any required seasons and confirm authorized use.
+**All** can send your query to a connected library's discovery service after
+a short typing delay. The library may forward it to its configured providers.
+Movie, TV, person and music filters can also search metadata through the
+library. Open **Details** to follow a credit to a person's other work. A
+matching library entry can play directly. Regional service links open the
+specific title where supported. The provider checks your subscription.
+
+The named online search button sends the query to the listed public catalogs
+only when selected. Books, audiobooks and podcasts can use the Apple directory.
+Internet Archive can supply authorized text and audio, including chapters.
+Availability depends on source preferences, region and publisher rights.
+If one directory fails, results from the others stay usable.
+
+Check account permissions in **Settings → Sources → Search & requests**.
+For a server-hosted administrator dashboard, run
+`./build-web.sh /path/to/new-directory --web-admin` and serve that build at
+`/web/bluefin/gpui/` under the owning server's base URL. Open
+`/web/bluefin/gpui/#discovery` and sign in as an administrator on that server.
+Keep this build on the server. Apple and Android packaging reject it.
+Use the standard build without the flag for devices.
+
+Select **Details → Request options**, choose any required seasons and confirm authorized use.
 **Submit request** sends the library's action ticket and selected choices to
 that same signed-in library. Only request media you have permission to obtain
 from an authorized source. Approval, acquisition, import and scanning belong
@@ -228,8 +248,8 @@ Podcasts has a separate searchable index of 21 shows. Opening a show requests
 up to 30 recent episodes from the Apple directory. Supported enclosures stream
 from the publisher. Follow places a show in Following on this device.
 Play Latest opens its newest supported episode. Search inside a show filters
-episodes. Back restores the previous show query and position. Search terms
-stay local to this podcast index.
+episodes. Back restores the previous show query and position. Filtering the
+bundled index is local. Select **Search Apple Podcasts** for the broader directory.
 
 YouTube guest highlights use publisher feeds. Signed-in search requires a
 configured provider. Playback and sign-in use official YouTube surfaces.

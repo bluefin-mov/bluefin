@@ -7,7 +7,7 @@ pub(super) struct Stage {
     pub full_screen: bool,
     stacked: bool,
     short: bool,
-    width: f32,
+    pub(super) width: f32,
     height: f32,
 }
 

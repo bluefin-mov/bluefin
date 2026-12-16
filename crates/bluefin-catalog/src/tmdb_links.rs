@@ -584,7 +584,7 @@ fn is_justwatch_attribution(url: &Url) -> bool {
     let p: Vec<_> = url.path_segments().into_iter().flatten().collect();
     p.len() >= 3 && matches!(p[1], "movie" | "tv-show" | "tv-series")
 }
-pub(crate) fn exact_destination(value: &str, provider_name: &str) -> Option<String> {
+pub fn exact_destination(value: &str, provider_name: &str) -> Option<String> {
     let safe = safe_https_url(value)?;
     let url = Url::parse(&safe).ok()?;
     let host = url.host_str()?.trim_end_matches('.');
