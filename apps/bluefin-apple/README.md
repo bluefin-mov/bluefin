@@ -80,9 +80,9 @@ The adapter exposes no network listener or server proxy.
 Connected accounts, service-worker streaming, remote book
 pages, full text and live schedules that need a server remain unavailable in
 this view. Use the native interface for those features. The media worker ships
-alongside its modules but cannot run on this private origin. The tvOS SDK
-has no WKWebView, and the pinned GPUI platform crate has no UIKit backend.
-Apple TV keeps its native interface and excludes the web bundle.
+alongside its modules but cannot run on this private origin. The tvOS app excludes the web bundle. A separate
+[Metal build](../bluefin-gpui/tvos/README.md) uses the same Rust view with
+a UIKit window and Siri Remote controls.
 
 For the focused app-hosted checks, use the matching simulator Rust archive
 and the normal Apple legal resources tool and file lists. The build helpers

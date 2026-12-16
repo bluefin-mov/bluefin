@@ -1,0 +1,13 @@
+include:
+  - project-personal.yml
+name: BluefinGPUITV
+targets:
+  BluefinTV:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: ["$(inherited)", BLUEFIN_GPUI_TV]
+        OTHER_LDFLAGS: ["$(inherited)", "$(BLUEFIN_TV_GPUI_LIB)", "-framework", Metal, "-framework", MetalKit]
+  BluefinTVUITests:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: ["$(inherited)", BLUEFIN_GPUI_TV]

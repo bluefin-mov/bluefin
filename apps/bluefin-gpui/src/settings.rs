@@ -1243,7 +1243,7 @@ impl Bluefin {
                         w.focus(&this.focus, cx);
                         this.selected = i;
                         this.settings_op(op.clone());
-                        cx.notify();
+                        this.changed(cx);
                     }));
             }
             page = page.child(cell);

@@ -1,10 +1,25 @@
 # Bluefin GPUI
 
 The same Rust view runs on desktop and the web, including packaged WebAssembly
-hosts for Android, iPhone, iPad and Mac Catalyst. Apple TV still uses the
-native app. The desktop package includes the local library runtime.
+hosts for Android, iPhone, iPad and Mac Catalyst. The [Apple TV build](tvos/README.md)
+renders the view directly into a UIKit Metal layer. The desktop package includes
+the local library runtime.
 This target uses [Mesa Hills Research’s GPUI fork](https://github.com/mesa-hills-research/gpui)
-for the desktop and WebAssembly platform implementations.
+for the desktop and WebAssembly platform implementations. The [local changes](vendor/README.md)
+keep horizontal and vertical gestures separate. The tvOS build uses the upstream
+GPUI 0.3 UIKit platform with a small set of Apple TV adaptations.
+
+The browse surface keeps a scroll handle for each row. Each gesture has one
+scrolling axis. A new drag can interrupt momentum and choose another axis.
+The visible cards and their immediate neighbors retain full shelf spacing.
+Actions resolve the current source and media ID at activation time. Data jobs
+wake the view on completion. Pure scroll frames skip source reconciliation.
+
+For input regression coverage, run
+`cargo test --locked --features render-tests --lib`. The phone tests feed touch
+events through GPUI window dispatch and inspect offsets, selection, cancellation,
+card identity, and the number of source passes. The Apple host suite also
+exercises touch input against the packaged WebAssembly release.
 
 The shared surface reads the production device source preferences and reviewed
 public catalog. Home, Movies, Music, Books, Audiobooks, Live TV, Search and

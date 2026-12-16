@@ -501,7 +501,7 @@ impl Bluefin {
                     .text_color(rgb(NAVY))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.record_detail();
-                        cx.notify();
+                        this.changed(cx);
                     })),
             );
         }
@@ -631,7 +631,7 @@ impl Bluefin {
                     self.button("live-settings", "Sources", ink)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.browse(Shelf::Sources);
-                            cx.notify()
+                            this.changed(cx)
                         })),
                 );
         }
@@ -644,7 +644,7 @@ impl Bluefin {
         let forward = |delta| {
             cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
                 this.guide.advance(delta);
-                cx.notify()
+                this.changed(cx)
             })
         };
         let controls = div()
@@ -667,14 +667,14 @@ impl Bluefin {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.flip_favorites();
-                    cx.notify()
+                    this.changed(cx)
                 })),
             )
             .child(
                 self.button("guide-explore", "Explore", ink)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.browse(Shelf::Live);
-                        cx.notify()
+                        this.changed(cx)
                     })),
             )
             .when(!portrait, |d| {
@@ -694,7 +694,7 @@ impl Bluefin {
                         self.button("guide-refresh", "Refresh", ink)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_guide();
-                                cx.notify()
+                                this.changed(cx)
                             })),
                     )
                 },
@@ -756,6 +756,7 @@ impl Bluefin {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.guide.scroll)
             .gap_1();
         let progress = ((now - start) as f32 / span as f32).clamp(0., 1.);
@@ -790,7 +791,7 @@ impl Bluefin {
                         .child(if favorite { "★" } else { "☆" })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_favorite(&tile);
-                            cx.notify()
+                            this.changed(cx)
                         })),
                 )
                 .child(
@@ -806,7 +807,7 @@ impl Bluefin {
                         .child(channel.title.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.activate(watch.clone(), cx);
-                            cx.notify()
+                            this.changed(cx)
                         })),
                 );
             let mut lane = div()
@@ -876,7 +877,7 @@ impl Bluefin {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.selected = i;
                                     this.open_listing(tile.clone(), listing.clone(), cx);
-                                    cx.notify()
+                                    this.changed(cx)
                                 })),
                         ),
                 );
@@ -912,7 +913,7 @@ impl Bluefin {
                             d.cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.activate(t.clone(), cx);
-                                    cx.notify()
+                                    this.changed(cx)
                                 }))
                         }),
                 );
@@ -955,7 +956,7 @@ impl Bluefin {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.guide.directory.load(&this.preferences);
-                    cx.notify()
+                    this.changed(cx)
                 })),
             );
         }
@@ -965,7 +966,7 @@ impl Bluefin {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.library.next();
                         this.on_device.next();
-                        cx.notify()
+                        this.changed(cx)
                     })),
             );
         }

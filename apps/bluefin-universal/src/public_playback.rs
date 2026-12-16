@@ -228,6 +228,12 @@ impl Source {
             peer: Some(output),
         })
     }
+    /// AVKit receives only a validated public plan, never a private peer route.
+    #[cfg(target_os = "tvos")]
+    pub fn public_stream(&self) -> Option<&str> {
+        (self.peer.is_none() && self.plan.url.scheme() == "https").then(|| self.plan.url.as_str())
+    }
+
     pub fn title(&self) -> &str {
         &self.plan.item.name
     }

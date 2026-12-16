@@ -1,0 +1,49 @@
+--- original/gpui_platform_ios-0.3.0/src/ios/window.rs
++++ patched/gpui_platform_ios-0.3.0/src/ios/window.rs
+@@ -300,8 +300,11 @@
+     ) -> anyhow::Result<Self> {
+         // Create the window on the main screen
+         let screen = IosDisplay::main();
+-        let screen_bounds = screen.bounds();
+-        let scale_factor = screen.scale();
++        // Enlarge logical controls for couch distance without reducing Metal resolution.
++        let mut screen_bounds = screen.bounds();
++        screen_bounds.size.width /= TV_SCALE;
++        screen_bounds.size.height /= TV_SCALE;
++        let scale_factor = screen.scale() * TV_SCALE;
+
+         let main_thread = main_thread_marker().expect("UIKit requires the main thread");
+         // Create UIWindow
+@@ -421,10 +424,9 @@
+     }
+
+     pub fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
+-        // GPUI timestamps delivery itself. Replaying UIKit's historical coalesced
+-        // samples here would make them appear simultaneous and distort fling velocity.
+-        let id = touch_id(touch);
+-        self.handle_touch_sample(touch, id);
++        // The remote sends indirect swipes. The host translates each gesture
++        // into one directional key, never a screen-space touch as well.
++        let _ = touch;
+     }
+
+     fn handle_touch_sample(&self, touch: &UITouch, id: TouchId) {
+@@ -646,9 +648,9 @@
+         }
+         let scale = display.scale() as f64;
+
+-        let width = view_bounds.size.width as f32;
+-        let height = view_bounds.size.height as f32;
+-        let new_scale = scale as f32;
++        let width = view_bounds.size.width as f32 / TV_SCALE;
++        let height = view_bounds.size.height as f32 / TV_SCALE;
++        let new_scale = scale as f32 * TV_SCALE;
+
+         let old_bounds = self.bounds.get();
+         let old_scale = self.scale_factor.get();
+@@ -999,3 +1001,5 @@
+         assert!(slot.take().is_none());
+     }
+ }
++
++const TV_SCALE: f32 = 1.35;

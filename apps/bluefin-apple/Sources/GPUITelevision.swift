@@ -1,0 +1,163 @@
+#if os(tvOS) && BLUEFIN_GPUI_TV
+import SwiftUI
+import UIKit
+import AVKit
+
+@_cdecl("bluefin_tv_play")
+@MainActor func playPublicStream(_ raw: UnsafePointer<CChar>) -> Bool {
+    guard let url = URL(string: String(cString: raw)), url.scheme == "https",
+          url.host != nil, url.user == nil, url.password == nil else { return false }
+    return GPUITelevision.shared.play(url)
+}
+
+// The Rust application retains its Metal window. UIKit owns the scene,
+// remote recognizers and display clock, and can return to the same native view.
+@_silgen_name("bluefin_gpui_show") private func showWindow() -> UnsafeMutableRawPointer?
+@_silgen_name("bluefin_gpui_draw") private func drawFrame()
+@_silgen_name("bluefin_gpui_press") private func pressKey(_ key: Int32) -> Bool
+
+@MainActor final class GPUITelevision: NSObject {
+    static let shared = GPUITelevision()
+    private weak var previous: UIWindow?
+    private weak var surface: UIWindow?
+    private var clock: CADisplayLink?
+    private var inputs: [UIGestureRecognizer: Int32] = [:]
+    private var opening = false
+
+    func open() {
+        guard !opening, clock == nil else { return }
+        opening = true
+        Task { @MainActor in
+            defer { opening = false }
+            for _ in 0..<120 {
+                if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }),
+                   let main = scene.windows.first(where: { $0.isKeyWindow }) {
+                    previous = main
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
+            guard previous != nil else { return }
+            for _ in 0..<120 {
+                if let raw = showWindow() {
+                    let window = Unmanaged<UIWindow>.fromOpaque(raw).takeUnretainedValue()
+                    attach(window)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
+            previous?.makeKeyAndVisible()
+        }
+    }
+
+    private func attach(_ window: UIWindow) {
+        surface = window
+        window.accessibilityIdentifier = "bluefinGPUI"
+        window.makeKeyAndVisible()
+        let presses: [UIPress.PressType] = [.upArrow, .downArrow, .leftArrow, .rightArrow, .select, .menu, .playPause]
+        for (key, press) in presses.enumerated() {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(receive(_:)))
+            tap.allowedPressTypes = [NSNumber(value: press.rawValue)]
+            tap.allowedTouchTypes = []
+            window.addGestureRecognizer(tap)
+            inputs[tap] = Int32(key)
+            if press == .select {
+                let hold = UILongPressGestureRecognizer(target: self, action: #selector(receive(_:)))
+                hold.allowedPressTypes = tap.allowedPressTypes
+                hold.allowedTouchTypes = []
+                window.addGestureRecognizer(hold)
+                tap.require(toFail: hold)
+                inputs[hold] = 7
+            }
+        }
+        let directions: [UISwipeGestureRecognizer.Direction] = [.up, .down, .left, .right]
+        for (key, direction) in directions.enumerated() {
+            let swipe = UISwipeGestureRecognizer(target: self, action: #selector(receive(_:)))
+            swipe.direction = direction
+            window.addGestureRecognizer(swipe)
+            inputs[swipe] = Int32(key)
+        }
+        let link = CADisplayLink(target: self, selector: #selector(frame))
+        link.add(to: .main, forMode: .common)
+        clock = link
+        #if DEBUG
+        // A developer can exercise the same key dispatcher on a personal
+        // device without installing a separately signed XCTest runner.
+        if ProcessInfo.processInfo.arguments.contains("--gpui-navigation-check") {
+            Task { @MainActor in
+                for key: Int32 in [3, 4, 1, 3, 1, 0, 0, 1, 3, 7] {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard self.clock === link, self.playback == nil else { return }
+                    _ = pressKey(key)
+                }
+            }
+        }
+        #endif
+    }
+
+    private var playback: AVPlayerViewController?
+    private var status: NSKeyValueObservation?
+    private var completion: NSObjectProtocol?
+
+    func play(_ url: URL) -> Bool {
+        guard let root = surface?.rootViewController, root.presentedViewController == nil,
+              playback == nil else { return false }
+        let item = AVPlayerItem(url: url)
+        let controller = AVPlayerViewController()
+        controller.player = AVPlayer(playerItem: item)
+        controller.modalPresentationStyle = .fullScreen
+        playback = controller
+        for gesture in inputs.keys { gesture.isEnabled = false }
+        completion = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
+                                                             object: item, queue: .main) { [weak controller] _ in
+            Task { @MainActor in controller?.dismiss(animated: true) }
+        }
+        status = item.observe(\.status, options: [.new]) { [weak controller] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor in
+                guard let controller, controller.presentedViewController == nil else { return }
+                let alert = UIAlertController(title: "Playback unavailable",
+                                              message: "This stream could not be played on Apple TV.",
+                                              preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "Back", style: .cancel) { [weak controller] _ in
+                    controller?.dismiss(animated: true)
+                })
+                controller.present(alert, animated: true)
+            }
+        }
+        root.present(controller, animated: true) { controller.player?.play() }
+        return true
+    }
+
+    @objc private func frame() {
+        if let controller = playback {
+            guard controller.presentingViewController == nil else { return }
+            controller.player?.pause()
+            if let completion { NotificationCenter.default.removeObserver(completion) }
+            completion = nil
+            status = nil
+            playback = nil
+            for gesture in inputs.keys { gesture.isEnabled = true }
+            _ = pressKey(5)
+        }
+        if surface?.isKeyWindow == true && UIApplication.shared.applicationState == .active {
+            drawFrame()
+        }
+    }
+
+    @objc private func receive(_ input: UIGestureRecognizer) {
+        guard input.state == (input is UILongPressGestureRecognizer ? .began : .ended),
+              let key = inputs[input] else { return }
+        if !pressKey(key), key == 5 {
+            clock?.invalidate()
+            clock = nil
+            for gesture in inputs.keys { surface?.removeGestureRecognizer(gesture) }
+            inputs.removeAll()
+            surface?.isHidden = true
+            previous?.makeKeyAndVisible()
+            previous = nil
+        }
+    }
+}
+#endif

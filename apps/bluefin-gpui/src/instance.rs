@@ -76,8 +76,9 @@ impl<T> Job<T> {
     pub fn notify_on_completion(&mut self, cx: &mut gpui::Context<super::Bluefin>) {
         if let Some(done) = self.wake.take() {
             cx.spawn(async move |this, cx| {
-                let _ = done.await;
-                let _ = this.update(cx, |_, cx| cx.notify());
+                if done.await.is_ok() {
+                    let _ = this.update(cx, |this, cx| this.changed(cx));
+                }
             })
             .detach();
         }

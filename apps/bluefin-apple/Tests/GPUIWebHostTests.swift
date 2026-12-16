@@ -118,6 +118,43 @@ import WebKit
         }
     }
 
+    func testNavigationTapDuringMomentumReachesTheRustPage() async throws {
+        try XCTSkipUnless(GPUIWebSession.isBundled, "Stage GPUI to exercise touch input")
+        try await withBundledApp(session()) { view in
+            XCTAssertFalse(view.scrollView.bounces)
+            XCTAssertEqual(view.scrollView.contentInsetAdjustmentBehavior, .never)
+            let result = try await view.callAsyncJavaScript("""
+                const canvas = document.querySelector('canvas')
+                const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+                await frame()
+                await frame()
+                const bounds = canvas.getBoundingClientRect()
+                function pointer(type, id, x, y) {
+                    canvas.dispatchEvent(new PointerEvent(type, {
+                        pointerType:'touch', isPrimary:true, pointerId:id, bubbles:true, cancelable:true,
+                        clientX:bounds.left+x, clientY:bounds.top+y,
+                        button:type === 'pointermove' ? -1 : 0, buttons:type === 'pointerup' ? 0 : 1
+                    }))
+                }
+                pointer('pointerdown', 21, 234, 566)
+                await frame()
+                pointer('pointermove', 21, 234, 476)
+                await frame()
+                pointer('pointermove', 21, 234, 388)
+                pointer('pointerup', 21, 234, 388)
+                pointer('pointerdown', 22, bounds.width-46, bounds.height-42)
+                pointer('pointerup', 22, bounds.width-46, bounds.height-42)
+                await frame()
+                // Only More can reorder Home with Alt-Down.
+                document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', {
+                    key:'ArrowDown', code:'ArrowDown', altKey:true, bubbles:true, cancelable:true
+                }))
+                return JSON.parse(localStorage.getItem('bluefin.gpui.navigation.v1'))?.slice(0,2) ?? []
+                """, arguments: [:], in: nil, contentWorld: .page)
+            XCTAssertEqual(result as? [String], ["Movies", "Home"])
+        }
+    }
+
     private func withBundledApp(_ session: GPUIWebSession, check: (WKWebView) async throws -> Void) async throws {
         let view = session.makeView()
         let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }

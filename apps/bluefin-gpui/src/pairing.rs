@@ -112,7 +112,7 @@ impl Pairing {
                 let _ = this.update(cx, |this, cx| {
                     this.settings.pairing.refresh_scheduled = false;
                     this.settings.pairing.refresh = true;
-                    cx.notify();
+                    this.changed(cx);
                 });
             })
             .detach();

@@ -38,6 +38,7 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Event", "EventTarget", "Location", "Document", "HtmlVideoElement", "HtmlMediaElement", "HtmlElement", "Element","Storage","Node","Navigator","Response","Headers","Request","RequestInit","RequestCredentials","RequestRedirect","RequestMode","AbortController","AbortSignal"] }
 [patch.crates-io]
+mhr-gpui = { path = "vendor/mhr-gpui-0.2.1" }
 # One reviewed Iroh source supplies relay recovery on every client platform.
 iroh = { path = "../../vendor/iroh-server-1.4.2" }
 noq-proto = { path = "../bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0" }
