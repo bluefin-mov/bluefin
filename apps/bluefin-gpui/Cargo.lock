@@ -1005,6 +1005,7 @@ version = "0.1.0"
 dependencies = [
  "bluefin-catalog",
  "bluefin-universal",
+ "chrono",
  "epaint_default_fonts",
  "futures-channel",
  "futures-util",

@@ -30,10 +30,26 @@ app fetches up to three covers at a time and cancels pending loads when leaving
 the shelf. The cover service accepts only an exact Archive work identifier.
 It requests the publisher's thumbnail from a fixed host and limits JPEGs to
 256 KiB. The browser needs the corresponding Bluefin public service.
-Live TV opens the programme guide. Choose Explore TV & radio or press Right to
-browse channels and stations, then press Left to return to the guide.
-United States eligibility is explicit in
-Sources. The two fixed reviewed Gutenberg text editions can be read in-app:
+
+Live TV opens the guide in local time. Left and Right move through the schedule
+in half-hour steps. Choose Now or press Home to return. Up from the first row
+moves to the controls. At Now, press Left to focus the channel star and Select
+to toggle it. Another Left moves to earlier listings. Choose Explore to browse
+TV and radio. Search in the guide filters channels and loaded listings and
+looks up channel names and categories in the public directory.
+
+The guide uses the existing device preferences for the IPTV.org directory and
+broadcaster region. Public pages load in groups of 40. Selecting a channel
+resolves its identity again before playback. Public schedules depend on the
+available broadcaster feeds. A channel without listings can still play live.
+Favorites for public channels are saved locally. Connected library favorites
+use the signed-in account. Select an upcoming library program in the guide or
+Search and choose Record this program to request a single DVR timer. This
+requires recording access and a configured DVR on the owning library. Bluefin
+checks the program, channel and times against the current recording defaults
+before submitting. Direct public streams have no library DVR.
+
+United States eligibility is explicit in Sources. The two fixed reviewed Gutenberg text editions can be read in-app:
 the source client verifies the complete edition and its digest, retains every
 byte and credit, and paginates at UTF-8 boundaries. Other text editions open their
 publisher page. Reviewed LibriVox works expose all supplied chapters in order,

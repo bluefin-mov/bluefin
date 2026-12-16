@@ -524,6 +524,7 @@ pub struct Item {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ItemUserData {
+    pub is_favorite: bool,
     pub playback_position_ticks: u64,
     pub played_percentage: Option<f32>,
     pub played: bool,

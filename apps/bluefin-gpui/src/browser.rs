@@ -18,6 +18,28 @@ pub fn preferences() -> Result<Availability, String> {
         .map_err(|_| err)?;
     let mut prefs =
         super::catalog::browser_preferences(raw.as_deref(), live.as_deref(), order.as_deref())?;
+    if let Ok(Some(raw)) = store.get_item("bluefin.gpui.favoriteChannels")
+        && raw.len() <= 65536
+        && let Ok(ids) = serde_json::from_str::<std::collections::BTreeSet<String>>(&raw)
+    {
+        prefs.favorites = ids
+            .into_iter()
+            .filter(|id| super::channels::is_public(id))
+            .collect();
+    }
+    match store.get_item("bluefin.publicLiveDirectory.v1") {
+        Ok(None) => prefs.directory = true,
+        Ok(Some(text)) if text.len() <= 1024 => {
+            if let Ok(v) = serde_json::from_str::<Value>(&text)
+                && let Some(region) = v["country"].as_str()
+                && (region.is_empty() || bluefin_catalog::CountryCode::parse(region).is_ok())
+            {
+                prefs.directory = v["enabled"] == true;
+                prefs.region = region.into();
+            }
+        }
+        _ => {}
+    }
     prefs.top_bar = match store
         .get_item("bluefin.gpui.topBar")
         .ok()
@@ -37,7 +59,9 @@ pub fn preferences() -> Result<Availability, String> {
 pub struct Player(HtmlVideoElement);
 impl Player {
     pub fn new(item: &Tile) -> Result<Self, String> {
-        let src = if item.shelf == Shelf::Live {
+        let src = if item.source == "iptv-org" {
+            item.plan["streamUrl"].as_str()
+        } else if item.shelf == Shelf::Live {
             bluefin_catalog::public_live::channel(&item.id).map(|s| s.stream_url)
         } else {
             item.plan["streamUrl"].as_str()
@@ -67,6 +91,9 @@ impl Player {
         video.set_attribute("playsinline", "").map_err(|_| err)?;
         video.set_controls(true);
         video.set_autoplay(true);
+        video
+            .set_attribute("referrerpolicy", "no-referrer")
+            .map_err(|_| err)?;
         video.set_src(src);
         doc.body()
             .ok_or(err)?
@@ -256,4 +283,20 @@ pub fn save_top_bar(top: bool) -> Result<(), String> {
     store()?
         .set_item("bluefin.gpui.topBar", if top { "true" } else { "false" })
         .map_err(|_| "Navigation style could not be saved.".into())
+}
+
+pub fn save_favorites(favorites: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let err = "Unable to save favorite channels on this device.";
+    let value = serde_json::to_string(favorites).map_err(|_| err)?;
+    web_sys::window()
+        .ok_or(err)?
+        .local_storage()
+        .map_err(|_| err)?
+        .ok_or(err)?
+        .set_item("bluefin.gpui.favoriteChannels", &value)
+        .map_err(|_| err.into())
+}
+
+pub fn directory(input: Value) -> Result<Pending, String> {
+    edition(input)
 }

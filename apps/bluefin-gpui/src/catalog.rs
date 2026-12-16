@@ -115,11 +115,14 @@ pub struct Tile {
 pub struct Availability {
     pub enabled: bool,
     pub live: bool,
+    pub directory: bool,
+    pub region: String,
     pub country: String,
     pub sources: BTreeMap<String, bool>,
     pub hidden: Vec<String>,
     pub order: Vec<String>,
     pub top_bar: bool,
+    pub favorites: BTreeSet<String>,
 }
 impl Availability {
     pub fn source_enabled(&self, id: &str) -> bool {
@@ -484,7 +487,9 @@ mod tests {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Programme {
+    pub id: Option<uuid::Uuid>,
     pub channel_id: String,
     pub title: String,
     pub start: String,
@@ -493,19 +498,31 @@ pub struct Programme {
 }
 /// Guide metadata can never supply a new channel or playback URL.
 pub fn guide_response(value: &Value) -> Result<(Vec<Programme>, bool), String> {
+    directory_guide(
+        value,
+        &["public-live-ebs".into(), "public-live-ebsplus".into()],
+    )
+}
+pub fn directory_guide(
+    value: &Value,
+    allowed: &[String],
+) -> Result<(Vec<Programme>, bool), String> {
     let err = "The broadcaster returned an invalid programme schedule.";
+    if allowed.len() > 40 || allowed.iter().any(|id| !super::channels::is_public(id)) {
+        return Err(err.into());
+    }
     let rows = value["programs"]
         .as_array()
-        .filter(|a| a.len() <= 128)
+        .filter(|a| a.len() <= allowed.len() * 32)
         .ok_or(err)?;
     let unavailable = value["unavailableChannelIds"]
         .as_array()
-        .filter(|a| a.len() <= 6)
+        .filter(|a| a.len() <= allowed.len())
         .ok_or(err)?;
-    if unavailable.iter().any(|v| {
-        v.as_str()
-            .is_none_or(|id| public_live::channel(id).is_none())
-    }) {
+    if unavailable
+        .iter()
+        .any(|v| v.as_str().is_none_or(|id| !allowed.iter().any(|k| k == id)))
+    {
         return Err(err.into());
     }
     let mut programs = Vec::new();
@@ -526,7 +543,7 @@ pub fn guide_response(value: &Value) -> Result<(Vec<Programme>, bool), String> {
     for row in rows {
         let id = row["channelId"]
             .as_str()
-            .filter(|id| matches!(*id, "public-live-ebs" | "public-live-ebsplus"))
+            .filter(|id| allowed.iter().any(|k| k == id))
             .ok_or(err)?;
         let text = |key: &str, max: usize| {
             row[key]
@@ -537,7 +554,10 @@ pub fn guide_response(value: &Value) -> Result<(Vec<Programme>, bool), String> {
         };
         let start = stamp(&row["start"]).ok_or(err)?;
         let end = stamp(&row["end"]).ok_or(err)?;
-        if end <= start {
+        if end <= start
+            || chrono::DateTime::parse_from_rfc3339(&start).is_err()
+            || chrono::DateTime::parse_from_rfc3339(&end).is_err()
+        {
             return Err(err.into());
         }
         let title = text("title", 880)?;
@@ -546,6 +566,7 @@ pub fn guide_response(value: &Value) -> Result<(Vec<Programme>, bool), String> {
         }
         let description = text("description", 2600)?;
         programs.push(Programme {
+            id: None,
             channel_id: id.into(),
             title,
             start,

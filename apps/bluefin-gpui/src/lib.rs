@@ -1,6 +1,9 @@
 //! Shared GPUI surface. Source policy, identities and playback stay in Bluefin's shared core.
 mod catalog;
+mod channels;
 mod editions;
+mod guide;
+use guide::Guide;
 #[cfg(target_family = "wasm")]
 #[path = "browser.rs"]
 mod host;
@@ -62,12 +65,6 @@ fn nav_icon(shelf: Shelf) -> gpui::Svg {
         Shelf::More => "M4 12h1M11 12h1M18 12h1",
     };
     gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes())
-}
-struct Guide {
-    pending: Option<host::Pending>,
-    programs: Vec<catalog::Programme>,
-    error: String,
-    loaded: bool,
 }
 struct Reader {
     tile: Tile,
@@ -150,12 +147,7 @@ impl Bluefin {
             reader: None,
             editions: Default::default(),
             previews: Default::default(),
-            guide: Guide {
-                pending: None,
-                programs: vec![],
-                error: String::new(),
-                loaded: false,
-            },
+            guide: Guide::default(),
             selected: 0,
             in_menu: false,
             menu_slot: None,
@@ -200,6 +192,7 @@ impl Bluefin {
     }
     fn browse(&mut self, shelf: Shelf) {
         self.previews.leave();
+        self.guide.directory.cancel_tuning();
         if let Some(i) = editions::index(self.shelf) {
             self.editions[i].leave();
         }
@@ -209,6 +202,12 @@ impl Bluefin {
         }
         self.library.ancestors.clear();
         self.on_device.ancestors.clear();
+        if shelf == Shelf::Guide {
+            self.guide.cursor = None;
+            self.guide.toolbar = None;
+            self.guide.star = false;
+            self.guide.scroll = ScrollHandle::new();
+        }
         self.shelf = shelf;
         self.selected = 0;
         self.parent = None;
@@ -231,6 +230,13 @@ impl Bluefin {
             .iter()
             .chain(&self.library.rows)
             .chain(&self.plex.rows)
+            .chain(
+                self.guide
+                    .directory
+                    .rows
+                    .iter()
+                    .filter(|_| self.shelf == Shelf::Live),
+            )
             .filter(|t| {
                 (self.category.is_empty() || self.category == t.category)
                     && (self.source.is_empty() || self.source == t.source)
@@ -276,6 +282,11 @@ impl Bluefin {
     fn activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
         self.error.clear();
         self.searching = false;
+        self.guide.directory.cancel_tuning();
+        if self.tv_details(&tile) && !self.airing_now(&tile) {
+            self.detail = Some(tile);
+            return;
+        }
         self.detail = None;
         if matches!(
             tile.source.as_str(),
@@ -321,6 +332,12 @@ impl Bluefin {
         };
         if !prefs.permits(&tile) {
             self.error = "This title is unavailable with the current source choices.".into();
+            return;
+        }
+        if tile.source == "iptv-org" {
+            if let Err(e) = self.guide.directory.tune(&prefs, tile) {
+                self.error = e
+            }
             return;
         }
         match tile.action {
@@ -370,9 +387,7 @@ impl Bluefin {
                 self.previews = Default::default();
                 self.items = catalog::load(&p);
                 self.preferences = p;
-                self.guide.pending = None;
-                self.guide.loaded = false;
-                self.guide.programs.clear();
+                self.guide = Guide::default();
                 self.error.clear();
                 self.selected = 0;
             }
@@ -402,6 +417,11 @@ impl Bluefin {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        // A held remote Select must not activate a newly opened confirmation.
+        if e.is_held && matches!(key, "enter" | "space") {
+            cx.stop_propagation();
+            return;
+        }
         let bounds = w.viewport_size();
         let nav = Layout::new(
             &self.order,
@@ -421,6 +441,9 @@ impl Bluefin {
                 "escape" | "back" => {
                     self.reader = None;
                     self.detail = None;
+                }
+                "enter" | "space" if self.detail.as_ref().is_some_and(|v| self.tv_details(v)) => {
+                    self.record_detail()
                 }
                 "right" if self.reader.is_some() => {
                     let r = self.reader.as_mut().unwrap();
@@ -567,24 +590,7 @@ impl Bluefin {
             }
             self.scroll.scroll_to_item(self.selected);
         } else if self.shelf == Shelf::Guide {
-            let channels: Vec<_> = self.live_channels().cloned().collect();
-            match key {
-                "tab" | "escape" | "back" | "left" => self.in_menu = true,
-                "up" if self.selected == 0 => self.in_menu = true,
-                "up" => self.selected = self.selected.saturating_sub(1),
-                "down" => self.selected = (self.selected + 1).min(channels.len().saturating_sub(1)),
-                "enter" | "space" => {
-                    if let Some(tile) = channels.get(self.selected) {
-                        self.activate(tile.clone(), cx);
-                    }
-                }
-                "right" if self.preferences.live || self.library.session.is_some() => {
-                    self.browse(Shelf::Live)
-                }
-                "right" => self.browse(Shelf::Sources),
-                "r" if self.preferences.live => self.request_guide(),
-                _ => return,
-            }
+            self.guide_key(key, bounds.width < px(580.), cx);
         } else {
             if (key == "down" || (key == "up" && self.selected > 0))
                 && self.parent.is_none()
@@ -664,6 +670,9 @@ impl Bluefin {
             .py_2()
             .bg(rgba((ink << 8) | 20))
             .hover(|d| d.bg(rgba((ink << 8) | 40)))
+            .when(self.shelf == Shelf::Guide && self.guide.focused(id), |d| {
+                d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
+            })
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
             .relative()
@@ -813,7 +822,14 @@ impl Bluefin {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let text = if self.query.is_empty() {
-            if self.searching {
+            if self.shelf == Shelf::Guide {
+                if self.searching {
+                    "| Search channels or categories…"
+                } else {
+                    "Search channels or categories…"
+                }
+                .to_owned()
+            } else if self.searching {
                 "| Titles, creators, sources…".to_owned()
             } else {
                 "Titles, creators, sources…".to_owned()
@@ -836,6 +852,10 @@ impl Bluefin {
             .border_1()
             .border_color(rgba((ink << 8) | if self.searching { 180 } else { 40 }))
             .bg(rgba((ink << 8) | 12))
+            .when(
+                self.shelf == Shelf::Guide && self.guide.focused("search-field"),
+                |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)),
+            )
             .child(nav_icon(Shelf::Search).size(px(20.)).text_color(rgb(ink)))
             .child(div().flex_1().min_w_0().overflow_hidden().child(text))
             .child(
@@ -1369,7 +1389,14 @@ impl Bluefin {
                 .child(self.more(ink, cx));
         }
         if self.shelf == Shelf::Guide {
-            return list.child(header).child(self.guide(ink, cx));
+            return div()
+                .id("guide")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(self.guide_view(portrait, ink, cx));
         }
         if self.shelf == Shelf::Sources {
             return list
@@ -1379,6 +1406,15 @@ impl Bluefin {
         }
         if self.shelf == Shelf::Search && self.parent.is_none() {
             header = header.child(self.search_field(ink, cx));
+        }
+        if self.shelf == Shelf::Live && self.guide.directory.more() {
+            header = header.child(
+                self.button("more-live", "More public channels", ink)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.guide.directory.load(&this.preferences);
+                        cx.notify()
+                    })),
+            );
         }
         if !self.plex.error.is_empty() {
             header = header.child(div().text_sm().child(format!("Plex · {}", self.plex.error)));
@@ -1951,146 +1987,10 @@ impl Bluefin {
             .iter()
             .chain(&self.library.rows)
             .chain(&self.items)
+            .chain(&self.guide.directory.rows)
             .filter(|t| {
                 t.shelf == Shelf::Live && matches!(t.category.as_str(), "Television" | "TvChannel")
             })
-    }
-    fn guide(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut page = div().flex().flex_col().gap_3();
-        if !self.preferences.live && self.library.session.is_none() {
-            return page
-                .child("Turn on public live TV in Sources to see the guide.")
-                .child(
-                    self.button("live-settings", "Sources", ink)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.browse(Shelf::Sources);
-                            cx.notify();
-                        })),
-                );
-        }
-        page = page.child(div().flex().flex_wrap().items_center().gap_2()
-                .child(self.button("explore-live", "Explore TV & radio", ink).on_click(cx.listener(|this, _, _, cx| { this.browse(Shelf::Live); cx.notify(); })))
-                .child(div().flex_1().text_sm().child("Broadcaster programmes · All times UTC"))
-                .child(self.button("refresh-guide", "Refresh", ink).on_click(cx.listener(|this, _, _, cx| { if this.preferences.live {this.request_guide();} this.library.refresh(); this.on_device.refresh(); cx.notify(); }))))
-            .child(div().text_sm().child("Schedules are supplied by the broadcaster and can change. Select a programme to watch its live channel."));
-        if !self.library.error.is_empty() {
-            page = page.child(div().text_sm().child(self.library.error.clone()));
-        }
-        if self.library.has_more() || self.on_device.has_more() {
-            page = page.child(
-                div().flex().child(
-                    self.button("guide-more", "Load more channels", ink)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.library.next();
-                            this.on_device.next();
-                            cx.notify()
-                        })),
-                ),
-            )
-        }
-        if self.guide.pending.is_some() || self.library.busy() {
-            page = page.child(div().p_3().child("Loading broadcaster schedules…"));
-        }
-        if !self.guide.error.is_empty() {
-            page = page.child(
-                div()
-                    .rounded_xl()
-                    .p_3()
-                    .bg(rgba((ink << 8) | 16))
-                    .child(self.guide.error.clone()),
-            );
-        }
-        for (i, channel) in self.live_channels().enumerate() {
-            let tile = channel.clone();
-            let url = channel.source_url.clone();
-            let mut section = div()
-                .id(("guide-channel", i))
-                .when(self.selected == i && !self.in_menu, |d| {
-                    d.border_1()
-                        .border_color(rgb(PERIWINKLE))
-                        .rounded_xl()
-                        .p_2()
-                })
-                .flex()
-                .flex_col()
-                .gap_2()
-                .py_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .child(channel.title.clone()),
-                        )
-                        .child(
-                            self.button("guide-play", "Watch live", ink)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.activate(tile.clone(), cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .when(!url.is_empty(), |d| {
-                            d.child(
-                                self.button("guide-source", "Broadcaster ↗", ink)
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
-                            )
-                        }),
-                );
-            let programs: Vec<_> = self
-                .guide
-                .programs
-                .iter()
-                .chain(&self.library.programs)
-                .chain(&self.on_device.programs)
-                .filter(|p| p.channel_id == channel.id)
-                .collect();
-            if programs.is_empty() && self.guide.pending.is_none() {
-                section = section.child(div().text_sm().child(
-                    "No programme schedule available. The live stream may still be on air.",
-                ));
-            }
-            for (j, p) in programs.iter().enumerate() {
-                let tile = channel.clone();
-                section = section.child(
-                    div()
-                        .id(("programme", j))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .rounded_xl()
-                        .bg(rgba((ink << 8) | 16))
-                        .hover(|d| d.bg(rgba((ink << 8) | 28)))
-                        .child(div().text_xs().child(format!(
-                            "{} · {}–{} UTC",
-                            &p.start[..10],
-                            &p.start[11..16],
-                            &p.end[11..16]
-                        )))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(p.title.clone()),
-                        )
-                        .when(!p.description.is_empty(), |d| {
-                            d.child(div().text_sm().child(p.description.clone()))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.activate(tile.clone(), cx);
-                            cx.notify();
-                        })),
-                );
-            }
-            page = page.child(section);
-        }
-        page
     }
     fn detail(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.detail.as_ref().unwrap();
@@ -2141,15 +2041,20 @@ impl Bluefin {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(
-                        self.button("detail-activate", t.action.label(), ink)
-                            .bg(rgb(PERIWINKLE))
-                            .text_color(rgb(NAVY))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.activate(tile.clone(), cx);
-                                cx.notify();
-                            })),
-                    )
+                    .when(self.tv_details(t) && !self.airing_now(t), |d| {
+                        d.child(self.recording_controls(t, ink, cx))
+                    })
+                    .when(!self.tv_details(t) || self.airing_now(t), |d| {
+                        d.child(
+                            self.button("detail-activate", t.action.label(), ink)
+                                .bg(rgb(PERIWINKLE))
+                                .text_color(rgb(NAVY))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.activate(tile.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(!url.is_empty(), |d| {
                         d.child(
                             self.button(
@@ -2389,6 +2294,8 @@ impl Render for Bluefin {
         {
             self.editions[i].notify_on_completion(cx);
         }
+        self.public_channels_tick(cx);
+        self.guide_tick(cx);
         if self.shelf == Shelf::Guide && self.preferences.live && !self.guide.loaded {
             self.request_guide();
         }
@@ -2559,6 +2466,9 @@ fn capture_layouts() {
         ("all-books", 1180., 760., false, Shelf::Books),
         ("live", 1180., 760., false, Shelf::Live),
         ("guide", 1180., 760., false, Shelf::Guide),
+        ("guide-public-dark", 1280., 720., true, Shelf::Guide),
+        ("guide-tv-dark", 1280., 720., true, Shelf::Guide),
+        ("guide-phone", 390., 844., false, Shelf::Guide),
         ("more-phone", 390., 844., false, Shelf::More),
         ("sources-phone", 390., 844., false, Shelf::Sources),
         ("search-phone", 390., 844., false, Shelf::Search),
@@ -2615,6 +2525,41 @@ fn capture_layouts() {
                     }
                     if shelf == Shelf::Guide {
                         root.guide.loaded = true;
+                        if matches!(name, "guide-public-dark" | "guide-phone")
+                            && std::env::var_os("BLUEFIN_RENDER_PUBLISHER").is_some()
+                        {
+                            root.preferences.directory = true;
+                            root.preferences.region = "US".into();
+                        } else if name != "guide" && name != "guide-public-dark" {
+                            // Render fixture only. No invented schedule ever ships.
+                            let at = chrono::Utc::now().timestamp().div_euclid(1800) * 1800;
+                            let ids: Vec<_> = root.live_channels().map(|t| t.id.clone()).collect();
+                            for (i, channel_id) in ids.into_iter().enumerate() {
+                                let shows = [
+                                    "Morning Report",
+                                    "The World Today",
+                                    "At the Studio",
+                                    "National News",
+                                    "On Location",
+                                    "The Interview",
+                                ];
+                                for j in 0..3 {
+                                    let stamp = |offset: i64| {
+                                        chrono::DateTime::from_timestamp(at + offset * 1800, 0)
+                                            .unwrap()
+                                            .to_rfc3339()
+                                    };
+                                    root.guide.programs.push(catalog::Programme {
+                                        id: None,
+                                        channel_id: channel_id.clone(),
+                                        title: shows[(i + j) % shows.len()].to_owned(),
+                                        description: String::new(),
+                                        start: stamp([0, 1, 3][j]),
+                                        end: stamp([1, 3, 4][j]),
+                                    })
+                                }
+                            }
+                        }
                     }
                     if shelf == Shelf::Search {
                         root.query = "bunny".into();
@@ -2633,15 +2578,39 @@ fn capture_layouts() {
             .unwrap();
         app.run_until_parked();
         if std::env::var_os("BLUEFIN_RENDER_PUBLISHER").is_some()
-            && matches!(name, "tv-dark" | "desktop-dark" | "movies")
+            && matches!(
+                name,
+                "tv-dark" | "desktop-dark" | "movies" | "guide-public-dark" | "guide-phone"
+            )
         {
             // The initial paint, rather than layout, schedules visible public previews.
             let _ = app.capture_screenshot(handle.into()).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(
+                    if matches!(name, "guide-public-dark" | "guide-phone") {
+                        65
+                    } else {
+                        12
+                    },
+                );
             loop {
                 app.run_until_parked();
                 let busy = handle
-                    .update(&mut app, |root, _, _| root.previews.loading())
+                    .update(&mut app, |root, _, _| {
+                        if matches!(name, "guide-public-dark" | "guide-phone") {
+                            let d = &root.guide.directory;
+                            if d.page.is_some() || d.schedule.is_some() {
+                                return true;
+                            }
+                            assert!(!d.rows.is_empty(), "{}", d.message);
+                            eprintln!(
+                                "Directory contains {} channels and {} programs on page one",
+                                d.total,
+                                d.programs.values().map(Vec::len).sum::<usize>()
+                            );
+                        }
+                        root.previews.loading()
+                    })
                     .unwrap();
                 if !busy {
                     break;
@@ -2712,6 +2681,13 @@ fn capture_layouts() {
             }
         }
         image.save(folder.join(format!("{name}.png"))).unwrap();
+        // Release this view and drain its pending image and guide wakes while
+        // the test dispatcher is still running. Retaining every open window
+        // until dispatcher teardown can deadlock its scheduler on a late wake.
+        handle
+            .update(&mut app, |_, window, _| window.remove_window())
+            .unwrap();
+        app.run_until_parked();
     }
 }
 
@@ -2757,6 +2733,24 @@ fn remote_navigation_and_unicode_input_are_usable() {
             root.preferences.live = true;
             root.browse(Shelf::Guide);
             root.key(&event("right"), w, cx);
+            assert_eq!(root.shelf, Shelf::Guide);
+            assert!(root.guide.cursor.is_some());
+            root.key(&event("left"), w, cx);
+            assert!(root.guide.cursor.is_none());
+            root.key(&event("right"), w, cx);
+            root.key(&event("home"), w, cx);
+            assert!(root.guide.cursor.is_none());
+            root.key(&event("up"), w, cx);
+            assert!(root.guide.focused("now"));
+            root.key(&event("right"), w, cx);
+            root.key(&event("enter"), w, cx);
+            assert!(root.guide.cursor.is_some());
+            root.key(&event("left"), w, cx);
+            root.key(&event("enter"), w, cx);
+            assert!(root.guide.cursor.is_none());
+            root.key(&event("down"), w, cx);
+            assert!(root.guide.toolbar.is_none());
+            root.key(&event("e"), w, cx);
             assert_eq!(root.shelf, Shelf::Live);
             root.key(&event("left"), w, cx);
             assert_eq!(root.shelf, Shelf::Guide);
