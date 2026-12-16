@@ -179,6 +179,8 @@ struct Bluefin {
     shelf: Shelf,
     query: String,
     searching: bool,
+    #[cfg(target_family = "wasm")]
+    keyboard_was_active: bool,
     text_selection: Range<usize>,
     marked: Option<Range<usize>>,
     all_titles: bool,
@@ -230,7 +232,13 @@ impl Bluefin {
         w.focus(&focus, cx);
         let (preferences, error) = match host::preferences() {
             Ok(p) => (p, String::new()),
-            Err(e) => (Availability::default(), e),
+            Err(e) => (
+                Availability {
+                    glass: true,
+                    ..Default::default()
+                },
+                e,
+            ),
         };
         let mut root = Self {
             data_pending: true,
@@ -248,6 +256,8 @@ impl Bluefin {
             shelf: Shelf::Home,
             query: String::new(),
             searching: false,
+            #[cfg(target_family = "wasm")]
+            keyboard_was_active: false,
             text_selection: 0..0,
             marked: None,
             all_titles: false,
@@ -615,6 +625,9 @@ impl Bluefin {
                     }
                 }
                 "escape" | "down" | "enter" | "tab" => {
+                    if key == "enter" && self.marked.is_none() && self.parent.is_none() {
+                        self.submit_search(cx);
+                    }
                     self.searching = false;
                     self.marked = None;
                 }
@@ -1114,7 +1127,7 @@ impl Bluefin {
                 |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)),
             )
             .child(nav_icon(Shelf::Search).size(px(20.)).text_color(rgb(ink)))
-            .child(div().flex_1().min_w_0().truncate().child(text))
+            .child(div().flex_1().min_w_0().when(!self.query.is_empty(), |d|d.pr_8()).truncate().child(text))
             .child(
                 gpui::canvas(
                     |_, _, _| (),
@@ -1126,9 +1139,24 @@ impl Bluefin {
                 .inset_0()
                 .size_full(),
             )
+            .when(!self.query.is_empty(),|d|d.child(
+                div().id("clear-search").absolute().right(px(5.)).top(px(3.)).size(px(44.))
+                .flex().items_center().justify_center().cursor_pointer()
+                .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="black" fill="none" stroke-width="1.6"/><path d="M9 9L15 15M15 9L9 15" stroke="black" stroke-width="1.8" stroke-linecap="round"/></svg>"#)
+                    .size(px(23.)).text_color(rgb(ink)))
+                .on_click(cx.listener(|this,_,w,cx|{
+                    cx.stop_propagation();
+                    this.query.clear();this.marked=None;this.text_selection=0..0;this.selected=0;
+                    this.searching=true;this.reset_scroll();w.focus(&this.focus,cx);
+                    #[cfg(target_family="wasm")]
+                    w.request_virtual_keyboard();
+                    this.changed(cx);
+                }))))
             .on_click(cx.listener(|this, _, w, cx| {
                 this.searching = true;
                 w.focus(&this.focus, cx);
+                #[cfg(target_family = "wasm")]
+                w.request_virtual_keyboard();
                 this.changed(cx);
             }))
     }
@@ -2248,9 +2276,20 @@ impl Bluefin {
         if let Some(first) = self.feature(&filtered) {
             header = header.child(self.feature_card(first, stage, false, cx));
         }
+        if self.shelf == Shelf::Search
+            && self.parent.is_none()
+            && self.query.trim().is_empty()
+            && self.finder.scope == search::Scope::All
+        {
+            return list
+                .child(header)
+                .child(self.search_shortcuts(stage.width, ink, cx));
+        }
         if filtered.is_empty() && self.shelf == Shelf::Search && self.parent.is_none() {
             let hint = if self.query.trim().is_empty() {
                 "Find a title, artist, person or channel."
+            } else if self.open_catalog_label().is_some() || self.public_search_label().is_some() {
+                "No local matches. Search online for more results."
             } else if self.requests.busy() || self.library.busy() || self.on_device.busy() {
                 "Searching…"
             } else {
@@ -2413,17 +2452,20 @@ impl Bluefin {
                         .gap_1()
                         .child(
                             div()
+                                .line_clamp(2)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(item.title.clone()),
                         )
                         .when(
                             !item.subtitle.is_empty() || item.shelf == Shelf::Live,
                             |d| {
-                                d.child(div().text_sm().child(if item.shelf == Shelf::Live {
-                                    item.category.clone()
-                                } else {
-                                    item.subtitle.clone()
-                                }))
+                                d.child(div().text_sm().line_clamp(2).child(
+                                    if item.shelf == Shelf::Live {
+                                        item.category.clone()
+                                    } else {
+                                        item.subtitle.clone()
+                                    },
+                                ))
                             },
                         )
                         .when(
@@ -2447,6 +2489,7 @@ impl Bluefin {
                         ink,
                     )
                     .px_3()
+                    .flex_none()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.selected = index;
@@ -2615,6 +2658,16 @@ impl Render for Bluefin {
         self.synchronize(cx);
         self.pairing_tick(w, cx);
         self.advance_shuffle(w, cx);
+        #[cfg(target_family = "wasm")]
+        {
+            let editing = self.searching
+                && self.reader.is_none()
+                && self.player.is_none()
+                && self.detail.is_none();
+            if std::mem::replace(&mut self.keyboard_was_active, editing) && !editing {
+                w.dismiss_virtual_keyboard();
+            }
+        }
         let dark = matches!(
             self.appearance.unwrap_or_else(|| w.appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark

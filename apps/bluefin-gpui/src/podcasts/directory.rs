@@ -1,6 +1,6 @@
 //! Anonymous, bounded Apple directory transport. Episode lookup takes only
-//! a reviewed show ID. An explicitly submitted search uses the same limits.
-use super::{Episode, LIMIT, Show, UNAVAILABLE};
+//! an Apple collection ID and optional storefront. Search uses the same limits.
+use super::{Episode, LIMIT, Listing, Origin, UNAVAILABLE};
 
 const MAX_BYTES: usize = 1024 * 1024;
 
@@ -12,12 +12,20 @@ pub(crate) async fn search(url: url::Url) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE.into())
 }
 
-pub(super) async fn load(show: &'static Show) -> Result<Vec<Episode>, String> {
-    let url = format!(
-        "https://itunes.apple.com/lookup?id={}&entity=podcastEpisode&limit={LIMIT}",
+pub(super) fn lookup(show: &Listing) -> String {
+    let suffix = match &show.origin {
+        Origin::Reviewed(_) => String::new(),
+        #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+        Origin::Directory(country) => format!("&country={country}"),
+    };
+    format!(
+        "https://itunes.apple.com/lookup?id={}&entity=podcastEpisode&limit={LIMIT}{suffix}",
         show.id
-    );
-    let bytes = read(&url).await?;
+    )
+}
+
+pub(super) async fn load(show: Listing) -> Result<Vec<Episode>, String> {
+    let bytes = read(&lookup(&show)).await?;
     let data = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
     show.episodes(&data)
 }

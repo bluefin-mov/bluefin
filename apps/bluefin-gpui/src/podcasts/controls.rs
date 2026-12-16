@@ -44,19 +44,32 @@ impl Bluefin {
 
     pub(super) fn podcast_actions(&self) -> &'static [Control] {
         use Control::*;
-        if self.podcasts.show.is_none() {
-            &[Back]
-        } else if !self.query.trim().is_empty() {
-            &[Back, Clear, Follow]
+        let Some(show) = &self.podcasts.show else {
+            return &[Back];
+        };
+        // Following is stored as IDs into the bundled directory.
+        let follow = matches!(show.origin, Origin::Reviewed(_));
+        if !self.query.trim().is_empty() {
+            if follow {
+                &[Back, Clear, Follow]
+            } else {
+                &[Back, Clear]
+            }
         } else if self
             .podcasts
             .episodes
             .first()
             .is_some_and(|ep| ep.published.is_some())
         {
-            &[Back, Latest, Follow]
-        } else {
+            if follow {
+                &[Back, Latest, Follow]
+            } else {
+                &[Back, Latest]
+            }
+        } else if follow {
             &[Back, Follow]
+        } else {
+            &[Back]
         }
     }
 
@@ -68,7 +81,9 @@ impl Bluefin {
             .filter(|t| {
                 t.source == SOURCE
                     && prefs.permits(t)
-                    && self.podcasts.show.is_some_and(|s| s.key() == t.id)
+                    && self.podcasts.show.as_ref().is_some_and(|s| {
+                        s.tile.id == t.id && matches!(s.origin, Origin::Reviewed(_))
+                    })
             })
             .ok_or("This show is unavailable.")?;
         let follows = &mut prefs.podcast_follows;
@@ -160,7 +175,7 @@ impl Bluefin {
         } else if key == "up" && self.selected == 0 {
             let actions = self.podcast_actions();
             self.podcasts.control = Some(match actions {
-                [_, primary, _] => *primary,
+                [_, primary @ (Control::Latest | Control::Clear), ..] => *primary,
                 _ => Control::Back,
             });
             self.scroll.set_offset(Default::default());
@@ -219,6 +234,15 @@ impl Bluefin {
         let mut bar = div().flex().flex_wrap().items_center().gap_2();
         for &action in self.podcast_actions() {
             let (id, label) = match action {
+                Control::Back
+                    if self
+                        .podcasts
+                        .directory
+                        .as_ref()
+                        .is_some_and(|view| view.shelf == Shelf::Search) =>
+                {
+                    ("podcast-back", "‹ Back to Search")
+                }
                 Control::Back => ("podcast-back", "‹ Back"),
                 Control::Latest => ("podcast-latest", "Play Latest"),
                 Control::Clear => ("podcast-clear", "Clear Search"),

@@ -12,6 +12,20 @@ class GpuiWebPolicyTest {
     private val policy = GpuiWebPolicy("")
     private val local = "https://appassets.androidplatform.net"
 
+    @Test fun publicCreditsAreReadOnlyAndNeverCarryCredentials() {
+        val api = "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&origin=*&pageids=30007"
+        val graph = "https://query.wikidata.org/sparql?format=json&query=SELECT+DISTINCT+%3Fitem"
+        for (url in listOf(api, graph, "https://upload.wikimedia.org/wikipedia/en/d/db/The_Matrix.png")) {
+            assertSame(url, GpuiRoute.NETWORK, policy.route(url, "GET", false))
+            assertSame(GpuiRoute.DENY, policy.route(url, "GET", false, setOf("Authorization")))
+            assertSame(GpuiRoute.DENY, policy.route(url, "POST", false))
+            assertSame(GpuiRoute.DENY, policy.route(url, "GET", true))
+            assertSame(GpuiRoute.DENY, policy.route(url + "&extra=1", "GET", false))
+        }
+        assertTrue(policy.publisher("https://en.wikipedia.org/?curid=30007", true, true))
+        assertFalse(policy.publisher("https://en.wikipedia.org/?curid=30007", true, false))
+    }
+
     @Test fun storeMetadataReadsAndTitleHandoffsAreDistinct() {
         val search = "https://itunes.apple.com/search?term=A&country=US&media=ebook&entity=ebook&limit=30"
         for (url in listOf(search, "https://is5-ssl.mzstatic.com/image/thumb/Publication123/v4/ab/cd/600x600bb.jpg",
@@ -259,6 +273,8 @@ class GpuiWebPolicyTest {
         assertTrue("script-src 'self' 'wasm-unsafe-eval' 'sha256-$hash';" in document.csp)
         val expectedConnections = setOf(
             "'self'", "https://video.blender.org/lazy-static/thumbnails/",
+            "https://en.wikipedia.org/w/api.php", "https://query.wikidata.org/sparql",
+            "https://upload.wikimedia.org/wikipedia/", "https://thumb.wikimedia.org/wikipedia/",
             "https://i.ytimg.com/vi/", "https://a.espncdn.com/i/teamlogos/",
             "https://itunes.apple.com/lookup", "https://itunes.apple.com/search",
             "https://image.tmdb.org/t/p/",

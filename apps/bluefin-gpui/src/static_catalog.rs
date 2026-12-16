@@ -8,32 +8,9 @@ use bluefin_catalog::{
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
-use wasm_bindgen::prelude::*;
 use web_sys::AbortSignal;
 
-#[wasm_bindgen(module = "/site/provider.js")]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = providerBytes)]
-    async fn fetch(url: &str, limit: usize, signal: &AbortSignal)
-    -> Result<js_sys::Array, JsValue>;
-    #[wasm_bindgen(js_name = jpegText)]
-    fn encode(bytes: &[u8]) -> String;
-}
-
-async fn bytes(url: &str, limit: usize, signal: &AbortSignal) -> Result<(Vec<u8>, String), String> {
-    let pair = fetch(url, limit, signal)
-        .await
-        .map_err(|_| "The publisher did not allow this browser to load the item.")?;
-    Ok((
-        js_sys::Uint8Array::new(&pair.get(0)).to_vec(),
-        pair.get(1).as_string().unwrap_or_default(),
-    ))
-}
-
-async fn read_json(url: &str, limit: usize, signal: &AbortSignal) -> Result<Value, String> {
-    let (data, _) = bytes(url, limit, signal).await?;
-    serde_json::from_slice(&data).map_err(|_| "Invalid provider response".into())
-}
+use super::{bytes, encode, read_json};
 
 async fn library(input: &Value, signal: &AbortSignal) -> Result<Value, String> {
     let request = free::Request::parse(input)?;

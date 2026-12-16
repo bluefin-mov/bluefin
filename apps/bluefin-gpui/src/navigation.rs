@@ -18,7 +18,9 @@ impl Layout {
     pub fn new(order: &[Shelf], width: f32, height: f32, top_bar: bool) -> Self {
         let compact = width < 940. || height < 540.;
         let top = top_bar && width > height && width >= 650.;
-        let side = !top && width > height && height >= 265.;
+        // A phone keyboard can turn the visual viewport into a short, wide
+        // rectangle. A sidebar must still leave room for the full content pane.
+        let side = !top && width >= 600. && width > height && height >= 265.;
         let count = if side {
             // Reserve the wordmark, rail insets and the overflow button.
             let overhead = if compact { 98. } else { 126. };
@@ -126,6 +128,15 @@ mod tests {
         assert!(!phone.side && !phone.top);
         assert_eq!(phone.entries.len(), 5);
         assert_eq!(phone.entries[0], Entry::Page(Shelf::Search));
+    }
+
+    #[test]
+    fn opening_a_keyboard_does_not_promote_a_phone_to_a_sidebar() {
+        for (w, h) in [(390., 312.), (375., 305.), (462., 415.), (430., 383.), (580., 458.)] {
+            let nav = Layout::new(&ordered(&[]), w, h, false);
+            assert!(!nav.side && !nav.top);
+        }
+        assert!(Layout::new(&ordered(&[]), 844., 390., false).side);
     }
 
     #[test]

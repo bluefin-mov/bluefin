@@ -23,6 +23,22 @@ The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector
 outline. Home-screen caches can keep the icon selected at installation.
 The browser follows changes to the system motion preference during a session.
 
+## Search and listening
+
+On a standalone profile, typing filters the device library. Return or the
+labelled search control submits the term to the displayed public catalogs.
+A movie or person can open a Wikipedia article summary, attributed to its
+contributors under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+The linked article identifies the source and the page image. Image rights
+vary by file. The credit links use Wikidata statements. Results depend on
+the English-language index and the available credits and artwork.
+
+Only the connected library can authorize private playback or issue a Seerr
+request. Public metadata has no such authority. The static browser can
+play supported directory podcast episodes from public HTTPS enclosures.
+The browser omits credentials, and playback requires the publisher to
+permit cross-origin access and the browser to support the format.
+
 ## Hosting
 
 Upload the **contents** of the generated directory as Cloudflare Workers Static

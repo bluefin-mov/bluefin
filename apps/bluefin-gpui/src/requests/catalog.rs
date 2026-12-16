@@ -375,9 +375,8 @@ impl Directory {
                 request.search(query, page, scope).await
             }));
         }
-        if let Some(page) = self.meta_next.take()
-            && let Some(kind) = self.scope.catalog()
-        {
+        if let Some(page) = self.meta_next.take() {
+            let kind = self.scope.catalog();
             let q = self.query.clone();
             self.metadata = Some(instance::run(async move {
                 if page == 1 {
@@ -386,7 +385,22 @@ impl Directory {
                     #[cfg(not(target_family = "wasm"))]
                     tokio::time::sleep(std::time::Duration::from_millis(360)).await;
                 }
-                owner.metadata(kind, q, page).await
+                if let Some(kind) = kind {
+                    return owner.metadata(kind, q, page).await;
+                }
+                // All has a first page from each connected metadata index.
+                // A single failed index must not hide other matches or tickets.
+                let (movies, series, people) = futures_util::join!(
+                    owner.metadata("movie", q.clone(), 1),
+                    owner.metadata("series", q.clone(), 1),
+                    owner.metadata("person", q, 1)
+                );
+                let rows = [movies, series, people]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(rows, _)| rows.into_iter().take(12))
+                    .collect();
+                Ok((rows, None))
             }));
         }
     }
@@ -427,7 +441,7 @@ impl Directory {
                 Scope::All | Scope::Media(Shelf::Movies | Shelf::Series | Shelf::Music)
             )
             .then_some(1),
-            meta_next: scope.catalog().map(|_| 1),
+            meta_next: (scope == Scope::All || scope.catalog().is_some()).then_some(1),
             ..Default::default()
         };
         state.load_more();

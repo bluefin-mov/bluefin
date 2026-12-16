@@ -68,7 +68,11 @@ impl Bluefin {
             return;
         };
         self.searching = false;
-        if detail {
+        if detail
+            && !(self.shelf == crate::Shelf::Search
+                && tile.source == crate::podcasts::SOURCE
+                && tile.action == crate::Action::Browse)
+        {
             self.show_search_detail(tile);
         } else {
             self.activate(tile, cx);

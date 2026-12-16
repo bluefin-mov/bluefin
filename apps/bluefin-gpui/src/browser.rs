@@ -181,6 +181,12 @@ impl Player {
             start_stream(&video, src);
             return Ok(Self(video));
         }
+        #[cfg(feature = "static-site")]
+        if super::podcasts::directory_episode(item) {
+            video
+                .set_attribute("crossorigin", "anonymous")
+                .map_err(|_| err)?;
+        }
         video.set_src(src);
         Ok(Self(video))
     }
@@ -317,6 +323,43 @@ impl Drop for RequestGuard {
 mod standalone;
 #[cfg(feature = "static-site")]
 pub(super) use standalone::public_read;
+
+use wasm_bindgen::prelude::*;
+use web_sys::AbortSignal;
+#[wasm_bindgen(module = "/provider.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = providerBytes)]
+    async fn fetch(url: &str, limit: usize, signal: &AbortSignal)
+    -> Result<js_sys::Array, JsValue>;
+    #[cfg(feature = "static-site")]
+    #[wasm_bindgen(js_name = jpegText)]
+    fn encode(bytes: &[u8]) -> String;
+}
+
+async fn bytes(url: &str, limit: usize, signal: &AbortSignal) -> Result<(Vec<u8>, String), String> {
+    let pair = fetch(url, limit, signal)
+        .await
+        .map_err(|_| "The publisher did not allow this browser to load the item.")?;
+    Ok((
+        js_sys::Uint8Array::new(&pair.get(0)).to_vec(),
+        pair.get(1).as_string().unwrap_or_default(),
+    ))
+}
+
+async fn read_json(url: &str, limit: usize, signal: &AbortSignal) -> Result<Value, String> {
+    let (data, _) = bytes(url, limit, signal).await?;
+    serde_json::from_slice(&data).map_err(|_| "Invalid provider response".into())
+}
+
+pub(super) async fn open_record(url: &str) -> Result<Value, String> {
+    if !(url.starts_with("https://en.wikipedia.org/w/api.php?")
+        || url.starts_with("https://query.wikidata.org/sparql?"))
+    {
+        return Err("Invalid catalog".into());
+    }
+    let guard = RequestGuard(web_sys::AbortController::new().map_err(|_| "Search unavailable")?);
+    read_json(url, 1024 * 1024, &guard.0.signal()).await
+}
 
 #[cfg(not(feature = "static-site"))]
 pub(super) async fn public_read(

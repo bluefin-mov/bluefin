@@ -246,6 +246,7 @@ impl Cache {
                                 && !view.podcasts.allows_preview(&url)
                                 && !view.public_search.allows_preview(&url)
                                 && !view.requests.allows_preview(&url)
+                                && !view.requests.allows_public_image(&url)
                                 && !view.items.iter().any(|t| {
                                     t.preview.as_ref() == Some(&url) && view.preferences.permits(t)
                                 })

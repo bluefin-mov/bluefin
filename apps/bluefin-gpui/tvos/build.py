@@ -50,7 +50,8 @@ def stage(work):
     manifest = (APP / 'Cargo.toml').read_text()
     lines = []
     for line in manifest.splitlines():
-        if line.startswith('mhr-gpui = '):
+        # The tvOS crate uses GPUI 0.3 and has no browser or Linux patches.
+        if line.startswith(('mhr-gpui = ', 'mhr-gpui-web = ', 'mhr-gpui-wgpu = ')):
             continue
         if line.startswith('gpui_platform = '):
             line = 'gpui_platform_ios = { path = "../../../gpui_platform_ios-0.3.0", features = ["runtime_shaders"] }'

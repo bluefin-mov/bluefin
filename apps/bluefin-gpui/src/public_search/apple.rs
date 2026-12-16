@@ -1,5 +1,5 @@
 //! Store metadata only. Never follow a feed, sample, media or destination URL
-//! from a result. A reviewed show may be reopened through its bundled identity.
+//! from a result. Shows open by ID, retaining bundled policy for reviewed IDs.
 use super::{Action, Shelf, Tile, podcasts};
 use serde_json::Value;
 use url::Url;
@@ -41,7 +41,7 @@ pub(super) fn page(
         .ok_or(INVALID)?;
     let rows = entries
         .iter()
-        .filter_map(|e| tile(shelf, country, e))
+        .filter_map(|e| tile(shelf, country, e, podcasts::BROWSE_DIRECTORY))
         .take(200)
         .collect();
     let next = (limit < 200 && entries.len() * 4 >= limit * 3).then(|| (limit * 2).min(200));
@@ -106,7 +106,12 @@ fn artwork(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
+pub(super) fn tile(
+    shelf: Shelf,
+    country: &str,
+    entry: &Value,
+    browse_podcasts: bool,
+) -> Option<Tile> {
     let (id, title, path) = match shelf {
         Shelf::Books if entry["kind"] == "ebook" => {
             (&entry["trackId"], &entry["trackName"], "book")
@@ -198,7 +203,11 @@ fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
             .into_iter()
             .find_map(|key| artwork(entry[key].as_str()?)),
         parent: None,
-        action: Action::Open,
+        action: if shelf == Shelf::Podcasts && browse_podcasts {
+            Action::Browse
+        } else {
+            Action::Open
+        },
         countries: vec![],
         plan: Value::Null,
     })

@@ -53,7 +53,7 @@ The `rendered_art_keeps_all_edges_on_phone_tablet_and_tv` test checks the
 visible edges and aspect ratios of 16:9, 4:3 and 2.4:1 images on a WGPU adapter.
 Use the same flags as the layout captures below.
 
-An optional Glass appearance in Settings uses GPUI
+Glass is on by default. Settings remembers a choice to switch it off. The material uses GPUI
 gradients and translucent highlights. It does not sample the screen or
 change the platform's system material.
 Publisher-only entries open their details first and have a separate source link.

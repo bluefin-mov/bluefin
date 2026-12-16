@@ -1,18 +1,22 @@
 //! The local show index is searchable without a directory request. Opening a
 //! show fetches its public Apple Podcasts listing. Only a subsequent Play
-//! action can pass a reviewed publisher enclosure to the public player.
+//! action can pass a validated publisher enclosure to the public player.
 use super::{Action, Availability, Bluefin, Context, Shelf, Tile, catalog, host, instance};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, collections::HashSet, mem};
 
 mod controls;
 pub(super) mod directory;
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+mod online;
 mod player;
 mod shows;
 use controls::Control;
 use shows::SHOWS;
 
 pub(super) const SOURCE: &str = "podcasts";
+pub(super) const BROWSE_DIRECTORY: bool =
+    cfg!(all(target_family = "wasm", feature = "static-site"));
 const UNAVAILABLE: &str = "Couldn’t load episodes from Apple Podcasts. Try again.";
 const LIMIT: usize = 30;
 
@@ -37,6 +41,31 @@ struct Show {
 
 pub(super) fn reviewed(id: u64) -> Option<Tile> {
     SHOWS.iter().find(|show| show.id == id).map(Show::tile)
+}
+
+// A reviewed ID always retains its publisher-specific policy, including when
+// found by keyword. Only the standalone browser can open other Apple shows.
+#[derive(Clone)]
+enum Origin {
+    Reviewed(&'static Show),
+    #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+    Directory(String),
+}
+
+#[derive(Clone)]
+struct Listing {
+    id: u64,
+    tile: Tile,
+    origin: Origin,
+}
+
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+pub(super) fn directory_episode(item: &Tile) -> bool {
+    item.source == SOURCE
+        && item
+            .parent
+            .as_ref()
+            .is_some_and(|key| !SHOWS.iter().any(|s| s.key() == *key))
 }
 
 struct Episode {
@@ -111,31 +140,70 @@ impl Show {
         })
     }
 
+    fn selected(&'static self) -> Listing {
+        Listing {
+            id: self.id,
+            tile: self.tile(),
+            origin: Origin::Reviewed(self),
+        }
+    }
+}
+
+impl Listing {
+    fn resolve(key: &str, _search: &crate::public_search::Directory) -> Option<Self> {
+        if let Some(show) = SHOWS.iter().find(|show| show.key() == key) {
+            return Some(show.selected());
+        }
+        #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+        {
+            let (tile, country) = _search.podcast(key)?;
+            let id = key.strip_prefix("show-")?.parse::<u64>().ok()?;
+            if !(1..10_000_000_000_000_000).contains(&id) || key != format!("show-{id}") {
+                return None;
+            }
+            Some(Self {
+                id,
+                tile: tile.clone(),
+                origin: Origin::Directory(country),
+            })
+        }
+        #[cfg(not(any(test, all(target_family = "wasm", feature = "static-site"))))]
+        None
+    }
+
     fn episode(&self, entry: &Value) -> Option<Episode> {
-        let (content, media, mime) = match self.format {
-            Format::Mp3 => ("audio", "audio", "audio/mpeg"),
-            _ => ("video", "movie", "video/mp4"),
-        };
         let track = entry["trackId"]
             .as_u64()
             .filter(|i| (1..10_000_000_000_000_000).contains(i))?;
         let stream = entry["episodeUrl"].as_str()?;
-        if entry["kind"] != "podcast-episode"
-            || entry["collectionId"] != self.id
-            || entry["episodeContentType"] != content
-            || !self.allows_media(stream)
-        {
+        if entry["kind"] != "podcast-episode" || entry["collectionId"] != self.id {
             return None;
         }
+        let content = entry["episodeContentType"].as_str()?;
+        let mime = match self.origin {
+            Origin::Reviewed(show) => {
+                if !show.allows_media(stream) {
+                    return None;
+                }
+                match (show.format, content) {
+                    (Format::Mp3, "audio") => "audio/mpeg",
+                    (Format::Mp4 | Format::M4v, "video") => "video/mp4",
+                    _ => return None,
+                }
+            }
+            #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+            Origin::Directory(_) => online::enclosure(stream, content)?,
+        };
+        let media = if content == "audio" { "audio" } else { "movie" };
         let title = entry["trackName"].as_str()?.trim();
         if title.is_empty() || title.len() > 1024 || title.chars().any(char::is_control) {
             return None;
         }
-        let mut tile = self.tile();
+        let mut tile = self.tile.clone();
         tile.parent = Some(tile.id);
         tile.id = format!("episode-{}-{track}", self.id);
         tile.title = title.into();
-        tile.source_title = self.title.into();
+        tile.source_title = self.tile.title.clone();
         tile.source_url.push_str(&format!("?i={track}"));
         tile.subtitle = if content == "audio" { "Audio" } else { "Video" }.into();
         let published = entry["releaseDate"]
@@ -172,7 +240,7 @@ impl Show {
                 "sourceId": SOURCE, "id": tile.id, "kind": media, "title": tile.title,
                 "description": tile.description, "durationSeconds": millis.map(|ms| ms as f64 / 1000.0),
                 "permittedActions": ["play"], "sourceUrl": tile.source_url,
-                "attribution": tile.credit, "license": {"label": "Publisher terms apply", "url": self.listing()}
+                "attribution": tile.credit, "license": {"label": "Publisher terms apply", "url": self.tile.source_url}
             }
         });
         Some(Episode { tile, published })
@@ -202,6 +270,7 @@ impl Show {
 struct DirectoryView {
     shelf: Shelf,
     online: crate::public_search::Directory,
+    catalog: crate::requests::Directory,
     query: String,
     category: String,
     sort: crate::Sort,
@@ -218,7 +287,7 @@ pub(super) struct Library {
     pub rows: Vec<Tile>,
     pub status: String,
     directory: Option<DirectoryView>,
-    show: Option<&'static Show>,
+    show: Option<Listing>,
     control: Option<Control>,
     episodes: Vec<Episode>,
     pending: Option<instance::Job<Vec<Episode>>>,
@@ -228,7 +297,9 @@ pub(super) struct Library {
 
 impl Library {
     pub fn allows_preview(&self, url: &str) -> bool {
-        self.show.is_some_and(|show| show.art == url)
+        self.show
+            .as_ref()
+            .is_some_and(|show| show.tile.preview.as_deref() == Some(url))
             || (SHOWS.iter().any(|show| show.art == url)
                 && self
                     .rows
@@ -263,7 +334,10 @@ impl Library {
             return;
         };
         if show.source != SOURCE
-            || self.show.is_none_or(|current| current.key() != show.id)
+            || self
+                .show
+                .as_ref()
+                .is_none_or(|current| current.tile.id != show.id)
             || !prefs.permits(show)
         {
             *self = Self::default();
@@ -335,6 +409,7 @@ impl Bluefin {
         if let Some(view) = self.podcasts.directory.take() {
             self.shelf = view.shelf;
             self.public_search = view.online;
+            self.requests = view.catalog;
             self.query = view.query;
             self.category = view.category;
             self.sort = view.sort;
@@ -389,6 +464,41 @@ impl Bluefin {
         }
     }
 
+    fn enter_podcast(&mut self, show: Listing, pending: instance::Job<Vec<Episode>>) {
+        let directory = if self.parent.is_some() {
+            // Retrying a lookup keeps the directory and episode query.
+            self.podcasts.directory.take()
+        } else {
+            self.public_search.pause();
+            Some(DirectoryView {
+                shelf: self.shelf,
+                online: mem::take(&mut self.public_search),
+                catalog: self.requests.take_anonymous(),
+                query: mem::take(&mut self.query),
+                category: mem::take(&mut self.category),
+                sort: mem::take(&mut self.sort),
+                selected: self.selected,
+                scroll: mem::take(&mut self.scroll),
+                rails: mem::take(&mut self.rails),
+                focus: self.rail_focus.take(),
+                preferred_column: self.preferred_column,
+                feature_choice: self.feature_choice,
+            })
+        };
+        self.shelf = Shelf::Podcasts;
+        self.parent = Some(show.tile.clone());
+        self.selected = 0;
+        self.finish_podcast_search();
+        self.reset_scroll();
+        self.podcasts = Library {
+            directory,
+            show: Some(show),
+            status: "Loading episodes…".into(),
+            pending: Some(pending),
+            ..Default::default()
+        };
+    }
+
     pub(super) fn podcasts_activate(&mut self, selected: Tile, cx: &mut Context<Self>) {
         // Resolve against the currently visible page again. Never accept a
         // stale detail view's copy of a plan or a caller-provided media URL.
@@ -410,41 +520,17 @@ impl Bluefin {
         };
         match tile.action {
             Action::Browse => {
-                let key = tile.parent.as_ref().unwrap_or(&tile.id);
-                let Some(show) = SHOWS.iter().find(|show| show.key() == *key) else {
+                let show = if let Some(key) = &tile.parent {
+                    self.podcasts.show.take().filter(|s| s.tile.id == *key)
+                } else {
+                    Listing::resolve(&tile.id, &self.public_search)
+                };
+                let Some(show) = show else {
+                    self.error = "This podcast changed. Choose it again.".into();
                     return;
                 };
-                let directory = if tile.parent.is_some() {
-                    // Retrying a lookup keeps the directory and episode query.
-                    self.podcasts.directory.take()
-                } else {
-                    self.public_search.pause();
-                    Some(DirectoryView {
-                        shelf: self.shelf,
-                        online: mem::take(&mut self.public_search),
-                        query: mem::take(&mut self.query),
-                        category: mem::take(&mut self.category),
-                        sort: mem::take(&mut self.sort),
-                        selected: self.selected,
-                        scroll: mem::take(&mut self.scroll),
-                        rails: mem::take(&mut self.rails),
-                        focus: self.rail_focus.take(),
-                        preferred_column: self.preferred_column,
-                        feature_choice: self.feature_choice,
-                    })
-                };
-                self.shelf = Shelf::Podcasts;
-                self.parent = Some(show.tile());
-                self.selected = 0;
-                self.finish_podcast_search();
-                self.reset_scroll();
-                self.podcasts = Library {
-                    directory,
-                    show: Some(show),
-                    status: "Loading episodes…".into(),
-                    pending: Some(instance::run(directory::load(show))),
-                    ..Default::default()
-                };
+                let pending = instance::run(directory::load(show.clone()));
+                self.enter_podcast(show, pending);
             }
             Action::Play => match host::Player::new(&tile) {
                 Ok(player) => {
