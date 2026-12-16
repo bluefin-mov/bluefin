@@ -143,7 +143,14 @@ impl Bluefin {
                 .map(|t| (t.source.as_str(), t.id.as_str())),
             Sort::Featured,
         )
-        .into_iter();
+        .into_iter()
+        // The standalone landing page must not contact publishers before the
+        // viewer chooses a catalog. Remote extras remain on their own shelves.
+        .filter(|tile| {
+            !cfg!(all(target_family = "wasm", feature = "static-site"))
+                || self.shelf != Shelf::Home
+                || tile.preview.is_none()
+        });
         let mut rows: Vec<_> = local
             .chain(public)
             .chain(self.requests.rows.iter().filter(|t| {

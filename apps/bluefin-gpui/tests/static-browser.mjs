@@ -20,7 +20,7 @@ const browser = await chromium.launch({ args: [
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
 ] })
 try {
-  const ctx = await browser.newContext({ serviceWorkers: 'block', viewport: {width: 1200,height: 820} })
+  const ctx = await browser.newContext({ serviceWorkers: 'block', viewport: {width: 390,height: 844}, isMobile: true, hasTouch: true })
   const page = await ctx.newPage()
   const cdp = await ctx.newCDPSession(page)
   await cdp.send('WebAuthn.enable')
@@ -80,7 +80,9 @@ try {
     await page.waitForFunction(() => JSON.parse(localStorage.getItem('bluefin.browser.v1')).ciphertext.length > 64)
     const saved = await page.evaluate(() => localStorage.getItem('bluefin.browser.v1'))
     assert(!JSON.stringify(await ctx.storageState()).includes('private-value'))
-    await page.waitForTimeout(900)
+    await page.waitForTimeout(2000)
+    await page.setViewportSize({width: 1200, height: 820})
+    await page.waitForTimeout(1000)
     if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path: join(process.env.BLUEFIN_QA_CAPTURE,'opened.png')})
     await Promise.all([page.waitForEvent('load'), page.evaluate(() => window.dispatchEvent(new Event('bluefin-lock')))])
     assert.equal(await page.evaluate(() => typeof globalThis.bluefinPreferences),'undefined')
