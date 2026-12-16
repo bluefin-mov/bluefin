@@ -1,0 +1,16 @@
+include:
+  - project-shelf.yml
+name: BluefinGPUIShelf
+targets:
+  BluefinTV:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS:REPLACE: ["$(inherited)", BLUEFIN_GPUI_TV, BLUEFIN_SHELF_KEYCHAIN]
+        OTHER_LDFLAGS: ["$(inherited)", "$(BLUEFIN_TV_GPUI_LIB)", "-framework", Metal, "-framework", MetalKit]
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: [DEBUG, BLUEFIN_GPUI_TV, BLUEFIN_SHELF_KEYCHAIN]
+  BluefinTVUITests:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS:REPLACE: ["$(inherited)", BLUEFIN_GPUI_TV, BLUEFIN_SHELF_KEYCHAIN]
