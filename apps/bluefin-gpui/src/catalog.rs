@@ -20,6 +20,8 @@ pub enum Shelf {
     Series,
     Collections,
     Sports,
+    YouTube,
+    Podcasts,
     Settings,
     More,
 }
@@ -39,11 +41,13 @@ impl Shelf {
             Self::Collections => "Collections",
             Self::Settings => "Settings",
             Self::Sports => "Sports",
+            Self::YouTube => "YouTube",
+            Self::Podcasts => "Podcasts",
             Self::More => "More…",
         }
     }
 }
-pub const TABS: [Shelf; 12] = [
+pub const TABS: [Shelf; 14] = [
     Shelf::Home,
     Shelf::Movies,
     Shelf::Series,
@@ -53,6 +57,8 @@ pub const TABS: [Shelf; 12] = [
     Shelf::Books,
     Shelf::Audiobooks,
     Shelf::Collections,
+    Shelf::YouTube,
+    Shelf::Podcasts,
     Shelf::Search,
     Shelf::Sources,
     Shelf::Settings,
@@ -683,7 +689,10 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
             Shelf::Home
                 if matches!(
                     tile.source.as_str(),
-                    super::instance::LIBRARY | super::instance::DEVICE | super::plex_source::SOURCE
+                    super::instance::LIBRARY
+                        | super::instance::DEVICE
+                        | super::plex_source::SOURCE
+                        | super::attached::SOURCE
                 ) =>
             {
                 tile.source_title.clone()
@@ -692,7 +701,7 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
             Shelf::Home => tile.shelf.title().to_owned(),
             Shelf::Books => "Browse books".into(),
             Shelf::Audiobooks => "Browse audiobooks".into(),
-            Shelf::Live => tile.category.clone(),
+            Shelf::Live | Shelf::YouTube | Shelf::Podcasts => tile.category.clone(),
             _ => tile.source_title.clone(),
         };
         if let Some((_, rows)) = groups.iter_mut().find(|(name, _)| *name == label) {

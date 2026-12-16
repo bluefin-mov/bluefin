@@ -1,0 +1,296 @@
+//! A paired app owns its session. GPUI receives a presentation of each page,
+//! and can only address items that the host has issued in the current account.
+use super::{Action, Bluefin, Context, Shelf, Tile, instance};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+pub const SOURCE: &str = "bluefin-attached";
+const ART: &str = "bluefin-thumbnail:";
+
+pub fn available() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        return web_sys::window()
+            .is_some_and(|w| w.location().protocol().as_deref() == Ok("bluefin-gpui:"));
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        cfg!(target_os = "tvos")
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn send(request: Value) -> Result<Vec<u8>, String> {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(inline_js = r#"
+        export async function applePage(text) {
+            if (location.protocol !== "bluefin-gpui:") throw Error();
+            const data = await window.webkit.messageHandlers.bluefinPage.postMessage(text);
+            if (typeof data !== 'string' || data.length > 4194304) throw Error();
+            if (data.startsWith("image:")) {
+                const b = atob(data.slice(6)), out = new Uint8Array(b.length);
+                for(let i=0;i<b.length;i++) out[i]=b.charCodeAt(i);
+                return out;
+            }
+            return new TextEncoder().encode(data);
+        }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(catch, js_name = applePage)]
+        async fn read(s: &str) -> Result<JsValue, JsValue>;
+    }
+    let bytes = read(&request.to_string())
+        .await
+        .map_err(|_| "The app could not load this item.")?;
+    Ok(js_sys::Uint8Array::new(&bytes).to_vec())
+}
+
+#[cfg(target_os = "tvos")]
+async fn send(request: Value) -> Result<Vec<u8>, String> {
+    use std::ffi::c_void;
+    type Reply = futures_channel::oneshot::Sender<Vec<u8>>;
+    unsafe extern "C" {
+        fn bluefin_tv_request(
+            bytes: *const u8,
+            size: usize,
+            context: *mut c_void,
+            finish: extern "C" fn(*mut c_void, *const u8, usize),
+        );
+    }
+    extern "C" fn finish(context: *mut c_void, bytes: *const u8, size: usize) {
+        // The host resolves exactly once, including failure/cancellation. The
+        // sender remains valid even if the user has left the requesting page.
+        let tx = unsafe { Box::from_raw(context.cast::<Reply>()) };
+        if !bytes.is_null() && (1..=4_194_304).contains(&size) {
+            let _ = tx.send(unsafe { std::slice::from_raw_parts(bytes, size) }.to_vec());
+        }
+    }
+    let bytes = request.to_string();
+    let (tx, rx) = futures_channel::oneshot::channel::<Vec<u8>>();
+    // The host copies bytes before returning. The pointer belongs to finish.
+    unsafe {
+        bluefin_tv_request(
+            bytes.as_ptr(),
+            bytes.len(),
+            Box::into_raw(Box::new(tx)).cast(),
+            finish,
+        )
+    };
+    rx.await
+        .map_err(|_| "The app could not load this item.".to_owned())
+}
+
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+async fn send(_: Value) -> Result<Vec<u8>, String> {
+    Err("No attached library".into())
+}
+
+pub async fn request(input: Value) -> Result<Value, String> {
+    serde_json::from_slice(&send(input).await?).map_err(|_| "Invalid library response.".to_owned())
+}
+
+pub async fn image(key: &str) -> Option<Result<Vec<u8>, String>> {
+    let id = key.strip_prefix(ART)?;
+    Some(send(json!({"op":"art","key":id})).await)
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub rows: Vec<Tile>,
+    pub schedule: super::guide::Schedule,
+    pub favorites: HashSet<String>,
+    pub connected: bool,
+    pub error: String,
+    view: Option<(Shelf, String, Option<String>)>,
+    loading: Option<instance::Job<Value>>,
+    playing: Option<instance::Job<Value>>,
+    next: Option<usize>,
+    start: usize,
+}
+
+fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
+    let field = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
+    let id = uuid::Uuid::parse_str(row["key"].as_str()?)
+        .ok()?
+        .to_string();
+    let kind = field("kind");
+    let (shelf, action) = match kind.as_str() {
+        "Movie" | "Video" | "Trailer" => (Shelf::Movies, Action::Play),
+        "Series" | "Season" => (Shelf::Series, Action::Browse),
+        "Episode" => (Shelf::Series, Action::Play),
+        "Audio" | "MusicVideo" => (Shelf::Music, Action::Play),
+        "MusicAlbum" | "MusicArtist" | "Playlist" => (Shelf::Music, Action::Browse),
+        "TvChannel" => (Shelf::Live, Action::Play),
+        "Program" => (Shelf::Sports, Action::Play),
+        "BoxSet" | "Folder" | "CollectionFolder" => (Shelf::Collections, Action::Browse),
+        _ => return None,
+    };
+    Some(Tile {
+        preview: Some(format!("{ART}{id}")),
+        id,
+        title: field("title"),
+        subtitle: field("subtitle"),
+        description: field("summary"),
+        source: SOURCE.into(),
+        source_title: field("section"),
+        source_url: String::new(),
+        category: kind,
+        credit: String::new(),
+        shelf,
+        action,
+        parent: parent.clone(),
+        plan: Value::Null,
+        countries: vec![],
+    })
+}
+impl Library {
+    pub fn has_more(&self) -> bool {
+        self.next.is_some() && self.loading.is_none()
+    }
+    pub fn allows_preview(&self, key: &str) -> bool {
+        key.starts_with(ART) && self.rows.iter().any(|t| t.preview.as_deref() == Some(key))
+    }
+    pub fn play(&mut self, item: &Tile) {
+        if self.playing.is_none()
+            && self
+                .rows
+                .iter()
+                .any(|t| t.id == item.id && t.action == Action::Play)
+        {
+            let input = json!({"op":"play","key":item.id});
+            self.playing = Some(instance::run(request(input)));
+        }
+    }
+    pub fn next(&mut self) {
+        if let Some(start) = self.next.take() {
+            self.load(start);
+        }
+    }
+    pub fn retry(&mut self) {
+        self.loading = None;
+        self.view = None;
+        self.rows.clear();
+        self.next = None;
+        self.schedule.clear_rows();
+        self.favorites.clear();
+        self.error.clear();
+    }
+    fn load(&mut self, start: usize) {
+        let Some((shelf, term, parent)) = &self.view else {
+            return;
+        };
+        let input =
+            json!({"op":"page","shelf":shelf.title(),"query":term,"parent":parent,"start":start});
+        let debounce = !term.is_empty() && start == 0 && parent.is_none();
+        self.start = start;
+        self.loading = Some(instance::run(async move {
+            if debounce {
+                #[cfg(target_family = "wasm")]
+                super::host::delay(190).await;
+                #[cfg(not(target_family = "wasm"))]
+                tokio::time::sleep(std::time::Duration::from_millis(190)).await;
+            }
+            request(input).await
+        }));
+    }
+    pub fn update(
+        &mut self,
+        shelf: Shelf,
+        query: &str,
+        parent: Option<&Tile>,
+        cx: &mut Context<Bluefin>,
+    ) {
+        if !available() {
+            return;
+        }
+        let supported = matches!(
+            shelf,
+            Shelf::Home
+                | Shelf::Series
+                | Shelf::Movies
+                | Shelf::Music
+                | Shelf::Collections
+                | Shelf::Search
+                | Shelf::Guide
+                | Shelf::Live
+                | Shelf::Sports
+        ) && (shelf != Shelf::Search || !query.trim().is_empty())
+            && parent.is_none_or(|t| t.source == SOURCE);
+        let view =
+            supported.then(|| (shelf, query.trim().to_owned(), parent.map(|p| p.id.clone())));
+        if view != self.view {
+            self.loading = None;
+            self.rows.clear();
+            self.schedule.clear_rows();
+            self.favorites.clear();
+            self.error.clear();
+            self.next = None;
+            self.view = view;
+            self.load(0);
+        }
+        if let Some(value) = self.playing.as_ref().and_then(instance::Job::poll) {
+            self.playing = None;
+            if !value.is_ok_and(|v| v["playing"] == true) {
+                self.error = "Couldn’t start playback. Select the title to try again.".into();
+            }
+        }
+        if let Some(value) = self.loading.as_ref().and_then(instance::Job::poll) {
+            self.loading = None;
+            if let Ok(page) = value
+                && let Some(items) = page["items"].as_array()
+            {
+                self.connected = page["connected"] == true;
+                if !self.connected {
+                    self.rows.clear();
+                } else {
+                    let mut known: HashSet<_> = self.rows.iter().map(|t| t.id.clone()).collect();
+                    let parent = self.view.as_ref().and_then(|v| v.2.clone());
+                    for item in items {
+                        if item["favorite"] == "true"
+                            && let Some(key) = item["key"].as_str()
+                        {
+                            self.favorites.insert(key.to_owned());
+                        }
+                        if item["kind"] == "Program" {
+                            self.schedule.add_program(item);
+                        }
+                    }
+                    self.rows.extend(
+                        items
+                            .iter()
+                            .take(160)
+                            .filter_map(|r| decode(r, &parent))
+                            .filter(|t| known.insert(t.id.clone())),
+                    );
+                    self.next = page["next"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > self.start && *n <= 100_000);
+                }
+            } else {
+                self.error = "Couldn’t refresh your connected library.".into();
+            }
+        }
+        for job in [&mut self.loading, &mut self.playing].into_iter().flatten() {
+            job.notify_on_completion(cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_items_have_opaque_identity_and_no_playback_credentials() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut row = json!({"kind":"Episode","key":id,"title":"Show","subtitle":"S1 E2","token":"ignored","url":"https://example.org/"});
+        let t = decode(&row, &None).unwrap();
+        assert_eq!((t.action, t.shelf), (Action::Play, Shelf::Series));
+        assert!(t.source_url.is_empty() && t.plan.is_null());
+        assert_eq!(t.preview.unwrap(), format!("{ART}{id}"));
+        row["kind"] = json!("Series");
+        assert_eq!(decode(&row, &None).unwrap().action, Action::Browse);
+        row["key"] = json!("https://example.org");
+        assert!(decode(&row, &None).is_none());
+    }
+}

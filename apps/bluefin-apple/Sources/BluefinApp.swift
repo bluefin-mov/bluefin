@@ -97,7 +97,11 @@ struct RootView: View {
         }
         #if os(tvOS) && BLUEFIN_GPUI_TV
         .onAppear {
-            if ProcessInfo.processInfo.arguments.contains("--gpui") { GPUITelevision.shared.open() }
+            #if BLUEFIN_GPUI_FIRST
+            if !ProcessInfo.processInfo.arguments.contains("--native") { GPUITelevision.shared.open(store:store) }
+            #else
+            if ProcessInfo.processInfo.arguments.contains("--gpui") { GPUITelevision.shared.open(store:store) }
+            #endif
         }
         #endif
         .bluefinScreenSurface()
@@ -3906,8 +3910,8 @@ struct SettingsView: View {
             if GPUIWebSession.isBundled { GPUISettingsSection() }
             #elseif os(tvOS) && BLUEFIN_GPUI_TV
             Section("Experimental") {
-                Button("Open Bluefin GPUI") { GPUITelevision.shared.open() }
-                Text("Browse public media. Press Back from the main menu to return to your connected library.")
+                Button("Open Bluefin GPUI") { GPUITelevision.shared.open(store:store) }
+                Text("Browse connected and public media together. Press Back from the main menu to return to the Apple interface.")
             }
             #endif
             Section("Bluefin") {

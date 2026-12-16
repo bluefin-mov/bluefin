@@ -12,6 +12,28 @@ class GpuiWebPolicyTest {
     private val policy = GpuiWebPolicy("")
     private val local = "https://appassets.androidplatform.net"
 
+    @Test fun podcastReadsArePublicScopedAndSeparateFromPublisherNavigation() {
+        val lookup = "https://itunes.apple.com/lookup?id=123&entity=podcastEpisode&limit=30"
+        val art = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts123/v4/ab/cd/160x160bb.jpg"
+        val page = "https://podcasts.apple.com/us/podcast/series-one/id123?i=345"
+        for (url in listOf(lookup, art,
+            "https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/lesson-1.mp3",
+            "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/news.mp3",
+            "https://voa-audio.voanews.eu/vle/2026/02/05/episode.mp3",
+            "https://cdn.eso.org/videos/hd_and_apple/v01.m4v",
+            "https://media.podcasts.ox.ac.uk/history/example/episode1.mp4")) {
+            assertSame(url, GpuiRoute.NETWORK, policy.route(url, "GET", false))
+            assertSame(GpuiRoute.DENY, policy.route(url, "GET", true))
+            assertSame(GpuiRoute.DENY, policy.route(url, "GET", false, setOf("Cookie")))
+            assertSame(GpuiRoute.DENY, policy.route(url + "?next=1", "GET", false))
+        }
+        for (url in listOf(page, art.replace("ab/", "../"), art.replace("ab/", "%2e%2E/"),
+            lookup.replace("30", "200"))) assertSame(GpuiRoute.DENY, policy.route(url, "GET", false))
+        assertTrue(policy.publisher(page, true, true))
+        assertFalse(policy.publisher(page, true, false))
+        assertFalse(policy.publisher(page + "&next=123", true, true))
+    }
+
     @Test fun entryAndModulesAreExactAndFrameBound() {
         assertEquals("$local/gpui/index.html", policy.entry)
         assertEquals(GpuiRoute.INDEX, policy.route(policy.entry, "GET", true))
@@ -52,6 +74,10 @@ class GpuiWebPolicyTest {
             assertTrue("dataset.bluefinAndroid = 'true'" in prefix)
             assertTrue("window.addEventListener('bluefin-connect'" in prefix)
             assertTrue("port.postMessage('')" in prefix)
+            assertTrue("window.bluefinOpenYouTube" in prefix)
+            assertTrue("!navigator.userActivation?.isActive" in prefix)
+            assertTrue("port.postMessage('youtube:' + url)" in prefix)
+            assertTrue("port.postMessage('highlights')" in prefix)
             assertTrue("frame-src 'none';" in document.csp)
             assertTrue("frame-ancestors 'none';" in document.csp)
         }
@@ -141,6 +167,42 @@ class GpuiWebPolicyTest {
         }
     }
 
+    @Test fun gpuiThumbnailsAndTeamLogosAreNotNavigationOrMediaOrigins() {
+        val thumbnail = "https://i.ytimg.com/vi/sdqmf-ZuWJ4/mqdefault.jpg"
+        val logo = "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/ny.png"
+        for (url in listOf(logo, thumbnail)) {
+            assertEquals(GpuiRoute.NETWORK, policy.route(url, "GET", false))
+            assertEquals(GpuiRoute.DENY, policy.route(url, "GET", true))
+            assertEquals(GpuiRoute.DENY, policy.route(url, "GET", false, setOf("Cookie")))
+            assertEquals(GpuiRoute.DENY, policy.route(url + "?query", "GET", false))
+            assertFalse(policy.publisher(url, true, true))
+        }
+        for (bad in listOf(logo.replace("nba", ".."), logo.replace("nba", "%2e%2e"),
+            logo.replace(".png", ".svg"), logo.replace("espncdn.com", "example.org"),
+            thumbnail.replace("sdqmf-ZuWJ4", "bad"), thumbnail.replace(".jpg", ".js"),
+            thumbnail.replace("i.ytimg.com", "i.ytimg.com.evil.org"))) {
+            assertEquals(bad, GpuiRoute.DENY, policy.route(bad, "GET", false))
+        }
+    }
+
+    @Test fun anonymousYouTubeReadsStayWithThePackagedService() {
+        val host = GpuiWebPolicy("https://public.bluefin.org")
+        val base = host.origin + "/Bluefin/Public/YouTube/"
+        for (suffix in listOf("Highlights", "Catalog/channel/UCLA_DiR1FfKNvjuUpBHmylQ", "Catalog/handle/caf%C3%A9",
+            "Catalog/playlist/PLC77007E23FF423C6?cursor=" + "a".repeat(32))) {
+            val url = base + suffix
+            assertEquals(GpuiRoute.NETWORK, host.route(url, "GET", false))
+            assertEquals(GpuiRoute.DENY, host.route(url, "GET", true))
+            assertEquals(GpuiRoute.DENY, host.route(url, "GET", false, setOf("Authorization")))
+            assertEquals(GpuiRoute.DENY, host.route(url, "POST", false))
+            assertEquals(GpuiRoute.DENY, policy.route(url, "GET", false))
+        }
+        for (suffix in listOf("Highlights?extra=1", "Catalog/handle/a%2Fb", "Catalog/handle/.", "Catalog/handle/a?cursor=x",
+            "Catalog/channel/invalid", "Catalog/playlist/WL", "Search?q=query", "video/sdqmf-ZuWJ4")) {
+            assertEquals(suffix, GpuiRoute.DENY, host.route(base + suffix, "GET", false))
+        }
+    }
+
     @Test fun nativeOptOutsAndRemovalsAreSeededWithoutPrivateSources() {
         val access = FreeLibraryAccess(false, setOf("blender", "custom-private"), "unselected",
             removedItems = setOf("blender/sample-bunny", "custom-private/hidden"))
@@ -174,7 +236,9 @@ class GpuiWebPolicyTest {
         assertTrue(module.startsWith(seed))
         val hash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(module.toByteArray()))
         assertTrue("script-src 'self' 'wasm-unsafe-eval' 'sha256-$hash';" in document.csp)
-        assertTrue("connect-src 'self' https://video.blender.org/lazy-static/thumbnails/;" in document.csp)
+        assertTrue("connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ " +
+            "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ " +
+            "https://itunes.apple.com/lookup https://is1-ssl.mzstatic.com/image/thumb/;" in document.csp)
         assertTrue("default-src 'none';" in document.csp)
         assertThrows(IllegalArgumentException::class.java) { GpuiDocument("<html/>", seed, policy) }
     }

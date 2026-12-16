@@ -28,6 +28,11 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.addCallback
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -51,6 +56,9 @@ class GpuiActivity : ComponentActivity() {
     private var ready = false
     private var exitUntil = 0L
     private var connecting = false
+    private var youtube: ComposeView? = null
+    private val reads = mutableMapOf<String, kotlinx.coroutines.Job>()
+    private var highlights: kotlinx.coroutines.Job? = null
     private val connect = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         connecting = false
         // A signed-in library or explicit Sources request needs the native
@@ -131,14 +139,97 @@ class GpuiActivity : ComponentActivity() {
         connectPort = receiver
         receiver.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
             override fun onMessage(port: WebMessagePort, message: WebMessage) {
-                if (web !== view || isFinishing || connecting || fullscreen != null ||
+                if (web !== view || isFinishing || connecting || fullscreen != null || youtube != null ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-                    !policy.acceptsConnect(view.url, message.data, !message.ports.isNullOrEmpty())) return
+                    view.url != policy.entry || !message.ports.isNullOrEmpty()) return
+                val payload = message.data ?: return
+                if (payload.startsWith("public:") && !policy.hasPublicService) {
+                    val read = GpuiPublicRead.parse(payload) ?: return
+                    if (read.id in reads || reads.size >= 12) return
+                    val job = lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                        try {
+                            val result = read.execute(BluefinRuntime.core(this@GpuiActivity))
+                            if (web === view && !isFinishing && view.url == policy.entry && connectPort === receiver) {
+                                runCatching { receiver.postMessage(WebMessage("public:${read.id}:$result")) }
+                            }
+                        } finally {
+                            if (connectPort === receiver) reads.remove(read.id)
+                        }
+                    }
+                    reads[read.id] = job
+                    job.start()
+                    return
+                }
+                if (payload.startsWith("cancel:") && !policy.hasPublicService) {
+                    reads.remove(payload.removePrefix("cancel:"))?.cancel()
+                    return
+                }
+                if (payload == "highlights" && !policy.hasPublicService) {
+                    if (highlights?.isActive == true) return
+                    highlights = lifecycleScope.launch {
+                        val rows = GpuiYouTubeHighlights.read()
+                        if (web === view && !isFinishing && view.url == policy.entry && connectPort === receiver) {
+                            runCatching { receiver.postMessage(WebMessage(rows)) }
+                        }
+                    }
+                    return
+                }
+                if (payload.startsWith("youtube:")) {
+                    val url = payload.removePrefix("youtube:")
+                    val route = gpuiYouTubeRoute(url) ?: return
+                    showYouTube(view, url, route)
+                    return
+                }
+                if (!policy.acceptsConnect(view.url, payload, false)) return
                 connecting = true
                 connect.launch(Intent(this@GpuiActivity, GpuiConnectActivity::class.java))
             }
         })
         view.postWebMessage(WebMessage("", arrayOf(sender)), Uri.parse(policy.origin))
+    }
+
+    // The provider never navigates the GPUI WebView and receives no message
+    // port. The existing native screen owns consent and fresh video admission.
+    private fun showYouTube(view: WebView, url: String, route: GpuiYouTubeRoute) {
+        if (!FreeLibraryPreferences.read(this).masterEnabled) {
+            message("Enable public libraries to open YouTube.")
+            return
+        }
+        if (route == GpuiYouTubeRoute.ACCOUNT) {
+            openYouTubePage(this, url, ::message)
+            return
+        }
+        exitUntil = 0L
+        view.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause())", null)
+        view.onPause()
+        view.visibility = View.GONE
+        val screen = ComposeView(this)
+        youtube = screen
+        screen.setContent {
+            MaterialTheme(colorScheme = bluefinColorScheme()) {
+                Surface(Modifier.fillMaxSize()) {
+                    if (route == GpuiYouTubeRoute.WATCH && policy.hasPublicService && NativeCore.available) {
+                        YouTubeSourceScreen(BluefinRuntime.core(this@GpuiActivity), initialInput = url, done = ::closeYouTube)
+                    } else {
+                        YouTubeBrowser(initialUrl = url, close = ::closeYouTube)
+                    }
+                }
+            }
+        }
+        root.addView(screen, FrameLayout.LayoutParams(-1, -1))
+        screen.requestFocus()
+    }
+
+    private fun closeYouTube() {
+        val screen = youtube ?: return
+        youtube = null
+        root.removeView(screen)
+        screen.disposeComposition()
+        web?.visibility = View.VISIBLE
+        if (!isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            web?.onResume()
+            focusInput()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -230,14 +321,14 @@ class GpuiActivity : ComponentActivity() {
 
     private fun focusInput() {
         val view = web ?: return
-        if (fullscreen != null) return
+        if (fullscreen != null || youtube != null) return
         view.requestFocus()
         if (ready) view.evaluateJavascript("document.querySelector('textarea')?.focus({preventScroll:true})", null)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val view = web
-        if (!ready || view == null || fullscreen != null) return super.dispatchKeyEvent(event)
+        if (!ready || view == null || fullscreen != null || youtube != null) return super.dispatchKeyEvent(event)
         val code = gpuiRemoteKey(event.keyCode) ?: return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN) {
             exitUntil = 0L
@@ -252,6 +343,7 @@ class GpuiActivity : ComponentActivity() {
     }
 
     private fun back() {
+        if (youtube != null) { closeYouTube(); return }
         if (fullscreen != null) { hideFullscreen(); return }
         val now = SystemClock.elapsedRealtime()
         if (!ready || now < exitUntil) { finish(); return }
@@ -269,6 +361,7 @@ class GpuiActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (youtube != null) return
         web?.onResume()
         focusInput()
     }
@@ -280,6 +373,7 @@ class GpuiActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        closeYouTube()
         hideFullscreen()
         foregroundVideoReaders.finished(lease)
         lease = null
@@ -296,6 +390,10 @@ class GpuiActivity : ComponentActivity() {
     private fun destroyWebView() {
         val view = web ?: return
         web = null
+        closeYouTube()
+        reads.values.toList().forEach { it.cancel() }
+        reads.clear()
+        highlights?.cancel()
         connectPort?.close()
         connectPort = null
         hideFullscreen()

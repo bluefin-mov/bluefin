@@ -173,6 +173,46 @@ async fn create(app: &axum::Router) -> Value {
     value
 }
 #[tokio::test]
+async fn sing_lease_requires_the_requested_recording_and_retires_a_mismatch() {
+    let backend = Backend::new();
+    let stops = backend.stops.clone();
+    let app: axum::Router = routes(backend);
+    for (expected, status) in [
+        (Some("not-a-source"), StatusCode::BAD_REQUEST),
+        (
+            Some("00000000000000000000000000000000"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (Some(ITEM), StatusCode::CONFLICT),
+        (Some(SOURCE), StatusCode::CREATED),
+        (None, StatusCode::CREATED),
+    ] {
+        let mut playback = json!({"kind":"audio","maxBitrate":320000,"leadVocal":25});
+        if let Some(expected) = expected {
+            playback["mediaSourceId"] = json!(expected);
+        }
+        let mut r = req(
+            "POST",
+            "/Bluefin/TV/v1/leases",
+            Body::from(json!({"version":1,"itemId":ITEM,"playback":playback}).to_string()),
+        );
+        r.headers_mut().insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("MediaBrowser Token=fixture"),
+        );
+        let response = app.clone().oneshot(r).await.unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::CREATED {
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(value.get("mediaSourceId").and_then(Value::as_str), expected);
+        }
+    }
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn range_head_and_idempotent_stop_preserve_no_store() {
     let backend = Backend::new();
     let stops = backend.stops.clone();

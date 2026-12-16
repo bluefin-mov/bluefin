@@ -29,6 +29,78 @@ func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Boo
     return GPUITelevision.shared.play(url)
 }
 
+@_silgen_name("bluefin_gpui_refresh") private func refreshWindow(_ reset: Bool)
+
+@_cdecl("bluefin_tv_request")
+func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: UnsafeMutableRawPointer,
+                     _ finish: @escaping @convention(c) (UnsafeMutableRawPointer, UnsafePointer<UInt8>?, Int) -> Void) {
+    guard (1...16384).contains(size) else { finish(context,nil,0); return }
+    let payload = Data(bytes:bytes,count:size)
+    let address = UInt(bitPattern:context)
+    Task { @MainActor in
+        let handle = UnsafeMutableRawPointer(bitPattern:address)!
+        guard let owner = GPUITelevision.shared.library,
+              let result = try? await owner.respond(payload), owner.current else { finish(handle,nil,0); return }
+        result.data.withUnsafeBytes { buffer in
+            finish(handle,buffer.bindMemory(to:UInt8.self).baseAddress,result.data.count)
+        }
+    }
+}
+
+@_silgen_name("bluefin_gpui_input") private func commitText(_ value: UnsafePointer<CChar>?)
+
+private struct GPUIKeyboard: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var editing: Bool
+    @State private var submitted = false
+    @State var text: String
+    let secure: Bool
+
+    private func submit() {
+        guard !submitted else { return }
+        submitted = true
+        text.withCString { commitText($0) }
+        dismiss()
+    }
+
+    var body: some View {
+        VStack(spacing: 32) {
+            Group {
+                if secure { SecureField("Password", text: $text) }
+                else { TextField("Enter text", text: $text) }
+            }
+            .focused($editing)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .onSubmit(submit)
+            HStack {
+                Button("Cancel") { dismiss() }
+                Button("Done",action:submit)
+            }
+        }
+        .frame(maxWidth: 900)
+        .onAppear { editing = true }
+        .onDisappear { if !submitted { commitText(nil) } }
+    }
+}
+
+@_cdecl("bluefin_tv_keyboard")
+@MainActor func showTVKeyboard(_ raw: UnsafePointer<CChar>, _ secure: Bool) -> Bool {
+    let text = String(cString:raw)
+    return GPUITelevision.shared.present { GPUIKeyboard(text:text, secure:secure) }
+}
+
+@_cdecl("bluefin_tv_connect")
+@MainActor func showTVConnect() -> Bool {
+    GPUITelevision.shared.present { BluefinNavigation { MeshConnectionsView() } }
+}
+
+@_cdecl("bluefin_tv_youtube")
+@MainActor func showTVYouTube(_ raw: UnsafePointer<CChar>) -> Bool {
+    guard let url = URL(string:String(cString:raw)), GPUIYouTube.permits(url) else { return false }
+    return GPUITelevision.shared.present { GPUIYouTubeView(url:url) }
+}
+
 // The Rust application retains its Metal window. UIKit owns the scene,
 // remote recognizers and display clock, and can return to the same native view.
 @_silgen_name("bluefin_gpui_show") private func showWindow() -> UnsafeMutableRawPointer?
@@ -43,7 +115,24 @@ func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Boo
     private var inputs: [UIGestureRecognizer: Int32] = [:]
     private var opening = false
 
-    func open() {
+    fileprivate var library: GPUILibrary?
+    private weak var store: LibraryStore?
+    private var sheet: UIViewController?
+    private var showingLibraryPlayer = false
+    private var openedBefore = false
+
+    func present<Content: View>(@ViewBuilder _ content: () -> Content) -> Bool {
+        guard let store, let root = surface?.rootViewController, root.presentedViewController == nil,
+              sheet == nil, playback == nil else { return false }
+        let controller = UIHostingController(rootView: content().environmentObject(store)
+            .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent))
+        sheet = controller
+        for gesture in inputs.keys { gesture.isEnabled = false }
+        root.present(controller, animated:true)
+        return true
+    }
+
+    func open(store: LibraryStore) {
         guard !opening, clock == nil else { return }
         opening = true
         Task { @MainActor in
@@ -58,9 +147,13 @@ func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Boo
                 try? await Task.sleep(nanoseconds: 16_000_000)
             }
             guard previous != nil else { return }
+            self.store = store
+            library = GPUILibrary(store)
             for _ in 0..<120 {
                 if let raw = showWindow() {
                     let window = Unmanaged<UIWindow>.fromOpaque(raw).takeUnretainedValue()
+                    if openedBefore { refreshWindow(true) }
+                    openedBefore = true
                     attach(window)
                     return
                 }
@@ -150,6 +243,30 @@ func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Boo
     }
 
     @objc private func frame() {
+        if let store, library?.current == false, !store.signingOut {
+            library?.close()
+            library = GPUILibrary(store)
+            refreshWindow(true)
+        }
+        if let sheet {
+            guard sheet.presentingViewController == nil else { return }
+            self.sheet = nil
+            for gesture in inputs.keys { gesture.isEnabled = true }
+        }
+        // The account's existing player owns progress, subtitles, resume,
+        // network cleanup and Sing. Restore the same GPUI focus on exit.
+        let showingMedia = store?.playback.map { $0.item.Type != "Audio" || store?.musicExpanded == true } ?? false
+        if showingMedia, !showingLibraryPlayer, playback == nil {
+            showingLibraryPlayer = true
+            surface?.isHidden = true
+            previous?.makeKeyAndVisible()
+        }
+        if showingLibraryPlayer {
+            guard !showingMedia else { return }
+            showingLibraryPlayer = false
+            surface?.makeKeyAndVisible()
+            refreshWindow(false)
+        }
         if let controller = playback {
             guard controller.presentingViewController == nil else { return }
             controller.player?.pause()
@@ -169,6 +286,9 @@ func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Boo
         guard input.state == (input is UILongPressGestureRecognizer ? .began : .ended),
               let key = inputs[input] else { return }
         if !pressKey(key), key == 5 {
+            library?.close()
+            library = nil
+            store = nil
             clock?.invalidate()
             clock = nil
             for gesture in inputs.keys { surface?.removeGestureRecognizer(gesture) }

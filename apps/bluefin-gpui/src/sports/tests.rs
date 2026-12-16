@@ -1,0 +1,436 @@
+use super::*;
+
+macro_rules! fixture {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../../../../crates/bluefin-catalog/src/sports/discovery/fixtures/",
+            $name,
+            ".json"
+        ))
+    };
+}
+const NCAAW: &str = "espn:basketball:womens-college-basketball";
+const CFB: &str = "espn:football:college-football";
+const NOW: u64 = 1_795_000_000;
+fn day() -> NaiveDate {
+    "2026-11-29".parse().unwrap()
+}
+fn read(input: &Value, raw: &[u8]) -> Value {
+    let v = bluefin_catalog::sports::complete(input, raw, NOW).unwrap();
+    assert!(matches_selection(input, &v), "{input}");
+    v
+}
+fn load(s: &mut Sports, raw: &[u8]) {
+    let input = s.page.input(false);
+    let v = read(&input, raw);
+    s.load = false;
+    s.receive(false, Ok(v));
+    assert!(!s.failed);
+}
+fn selected(id: &str, raw: &[u8]) -> Sports {
+    let mut s = Sports {
+        day: Some(day()),
+        active: true,
+        ..Default::default()
+    };
+    s.start(Ok(Some(vec![id.into()])));
+    load(&mut s, raw);
+    let event_id = text(&s.page.base["events"][0], "id");
+    s.push(event(&s.page.request, event_id));
+    load(&mut s, raw);
+    s
+}
+fn summary(id: &str, raw: &[u8], snapshot: &[u8]) -> Sports {
+    let mut s = selected(id, raw);
+    assert_eq!(s.page.operation(), CONTEST);
+    let base = read(&s.page.input(false), raw);
+    assert!(s.page.accept(base, false));
+    assert_eq!(
+        s.page.base["contest"]["detailCapabilities"]["summary"],
+        true
+    );
+    // The reduced fixtures omit the endpoint slug and final status, as in
+    // bluefin-catalog's parser tests. All scores and plays are from the capture.
+    let mut data: Value = serde_json::from_slice(snapshot).unwrap();
+    data["header"]["league"] =
+        json!({"slug":CompetitionKey::parse(id).unwrap().slug,"name":s.label(id)});
+    data["header"]["competitions"][0]["status"] = json!({"type":{"state":"post","completed":true}});
+    let detail = read(&s.page.input(true), &serde_json::to_vec(&data).unwrap());
+    s.receive(true, Ok(detail));
+    assert!(!s.failed);
+    s.load = false;
+    s
+}
+
+#[test]
+fn real_discovery_rows_and_names_use_the_selected_competition() {
+    let mut s = Sports::default();
+    s.start(Ok(Some(Vec::new())));
+    load(&mut s, fixture!("sports-index"));
+    assert_eq!(list(&s.page.base, "items").len(), 17);
+    s.push(directory(Some("soccer")));
+    load(&mut s, fixture!("soccer-directory"));
+    assert!(!s.resolve.is_empty());
+    assert!(s.page.page(1));
+    assert!(
+        bluefin_catalog::sports::prepare(&s.page.input(false)).unwrap()["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("page=2")
+    );
+    assert!(s.page.page(-1));
+    let id = "espn:soccer:esp.1";
+    let v = read(
+        &json!({"operation":INFO,"competitionId":id}),
+        fixture!("laliga-metadata"),
+    );
+    assert_eq!(v["competition"]["name"], "Spanish LALIGA");
+    assert!(!matches_selection(
+        &json!({"operation":INFO,"competitionId":"espn:soccer:eng.1"}),
+        &v
+    ));
+    assert!(s.back());
+    assert_eq!(s.page.base["kind"], "sports");
+}
+#[test]
+fn league_favorites_survive_restart_and_failed_writes_are_atomic() {
+    let mut s = Sports::default();
+    s.start(Ok(Some(vec![
+        "nba".into(),
+        "espn:basketball:nba".into(),
+        "../bad".into(),
+        CFB.into(),
+    ])));
+    let mut disk = Vec::new();
+    assert_eq!(s.favorites.len(), 2);
+    s.save(&Command::Move(CFB.into(), -1), |v| {
+        disk = v.to_owned();
+        Ok(())
+    });
+    s.save(&Command::Favorite(NCAAW.into()), |v| {
+        disk = v.to_owned();
+        Ok(())
+    });
+    let mut restored = Sports::default();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use bluefin_universal::public_preferences::Preferences;
+        let prefs = Preferences {
+            gpui_sports_order: Some(disk.clone()),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        restored.start(Ok(Preferences::from_bytes(&bytes)
+            .unwrap()
+            .gpui_sports_order));
+    }
+    #[cfg(target_family = "wasm")]
+    restored.start(Ok(Some(disk.clone())));
+    assert_eq!(restored.page.request["competitionId"], CFB);
+    assert_eq!(restored.favorites, s.favorites);
+    restored.save(&Command::Favorite(CFB.into()), |_| Err("Full".into()));
+    assert_eq!(restored.favorites, disk);
+    assert_eq!(restored.notice, "Full");
+    for key in disk {
+        restored.save(&Command::Favorite(key), |_| Ok(()));
+    }
+    assert!(order(Some(restored.favorites)).is_empty());
+    assert!(order(None).contains(&NCAAW.into()));
+}
+#[test]
+fn college_summaries_use_selected_pair_and_keep_plays_on_failure() {
+    for (key, raw, detail, minimum) in [
+        (
+            CFB,
+            fixture!("college-football").as_slice(),
+            fixture!("college-football-summary").as_slice(),
+            100,
+        ),
+        (
+            NCAAW,
+            fixture!("womens-basketball").as_slice(),
+            fixture!("womens-basketball-summary").as_slice(),
+            400,
+        ),
+    ] {
+        let mut s = summary(key, raw, detail);
+        let v = s.page.displayed().clone();
+        let c = &v["contest"];
+        let plays = list(c, "plays");
+        assert!(plays.len() >= minimum);
+        assert_eq!(plays.last().unwrap(), &c["latestPlay"]);
+        assert!(!list(c, "stats").is_empty());
+        assert!(c["participants"][0]["score"].is_string());
+        let input = s.page.input(true);
+        let mut other = input.clone();
+        other["participantIds"].as_array_mut().unwrap().reverse();
+        assert!(!matches_selection(&other, &v));
+        let mut stale = v.clone();
+        stale["fetchedAt"] = json!("2000-10-10T10:10:10Z");
+        assert!(!s.page.accept(stale, true));
+        s.receive(true, Err("Offline".into()));
+        assert!(s.failed);
+        assert_eq!(s.page.displayed(), &v);
+        assert!(s.back());
+        assert_eq!(s.page.operation(), BOARD);
+        assert_eq!(s.page.request["competitionId"], key);
+    }
+}
+#[test]
+fn leaderboards_sessions_and_doubles_are_not_forced_into_a_team_pair() {
+    let mut race = selected("espn:racing:f1", fixture!("racing"));
+    assert_eq!(race.page.base["total"], 5);
+    let id = text(&race.page.base["contests"][0], "id").to_string();
+    race.open_contest(&id, false);
+    assert!(race.page.request.get("participantIds").is_none());
+    load(&mut race, fixture!("racing"));
+    assert_eq!(list(&race.page.base["contest"], "participants").len(), 20);
+    assert!(race.page.page(1));
+    load(&mut race, fixture!("racing"));
+    assert_eq!(list(&race.page.base["contest"], "participants").len(), 2);
+    assert!(race.back());
+    assert_eq!(race.page.operation(), EVENT);
+    let mut tennis = selected("espn:tennis:atp", fixture!("tennis"));
+    assert_eq!(tennis.page.base["total"], 30);
+    let id = text(&tennis.page.base["contests"][0], "id").to_string();
+    tennis.open_contest(&id, false);
+    assert_eq!(tennis.page.request["participantIds"][0], "2725-2434");
+    load(&mut tennis, fixture!("tennis"));
+    let p = &tennis.page.base["contest"]["participants"][0];
+    assert_eq!(p["kind"], "roster");
+    assert_eq!(p["segments"][2]["tiebreak"], "4");
+    let mut golf = selected("espn:golf:pga", fixture!("golf"));
+    let mut all = std::collections::HashSet::new();
+    loop {
+        load(&mut golf, fixture!("golf"));
+        for p in list(&golf.page.base["contest"], "participants") {
+            assert!(all.insert(text(p, "id").to_owned()));
+        }
+        if !golf.page.page(1) {
+            break;
+        }
+    }
+    assert_eq!(
+        all.len(),
+        golf.page.base["contest"]["participantCount"]
+            .as_u64()
+            .unwrap() as usize
+    );
+    assert!(all.len() > 100);
+}
+#[test]
+fn fresh_scores_stay_distinct_from_unreported_and_unsupported_data() {
+    let mut s = Sports {
+        active: true,
+        day: Some(day()),
+        ..Default::default()
+    };
+    for (id, raw, availability) in [
+        ("espn:rugby:2009", fixture!("rugby").as_slice(), "ready"),
+        (
+            "espn:australian-football:afl",
+            fixture!("afl").as_slice(),
+            "ready",
+        ),
+        ("espn:mma:ufc", fixture!("mma").as_slice(), "ready"),
+        ("espn:mma:ufc", fixture!("empty-mma").as_slice(), "empty"),
+        (
+            "espn:volleyball:womens-college-volleyball",
+            fixture!("unsupported-volleyball").as_slice(),
+            "unsupported",
+        ),
+    ] {
+        s.select(id);
+        load(&mut s, raw);
+        assert_eq!(s.page.base["availability"], availability);
+    }
+    s.select(NCAAW);
+    load(&mut s, fixture!("womens-basketball"));
+    let logo = text(&s.page.base["events"][0]["participants"][0], "logo").to_owned();
+    assert!(s.allows_preview(&logo), "{logo}");
+    for invalid in [
+        logo.replace("espncdn.com", "example.org"),
+        format!("{logo}?url=x"),
+        logo.replace("ncaa", ".."),
+        logo.replace("500", "600"),
+    ] {
+        assert!(!s.allows_preview(&invalid));
+    }
+    let old = s.page.base.clone();
+    s.select(CFB);
+    s.receive(false, Ok(old));
+    assert!(s.failed && s.page.base.is_null() && !s.allows_preview(&logo));
+    let live = json!({"contest":{"status":{"state":"in"}}});
+    assert_eq!(refresh_interval(&live, false), Some(15));
+    assert_eq!(refresh_interval(&live, true), Some(45));
+    assert_eq!(
+        refresh_interval(&json!({"contest":{"status":{"state":"post"}}}), false),
+        None
+    );
+}
+
+#[cfg(feature = "render-tests")]
+fn open_board(w: &mut Window, cx: &mut Context<Bluefin>, mode: &str, television: bool) -> Bluefin {
+    let mut root = Bluefin::new(w, cx);
+    root.television = television;
+    root.appearance = Some(if television {
+        WindowAppearance::Dark
+    } else {
+        WindowAppearance::Light
+    });
+    root.browse(Shelf::Sports);
+    root.data_pending = false;
+    root.error.clear();
+    root.sports = summary(
+        NCAAW,
+        fixture!("womens-basketball"),
+        fixture!("womens-basketball-summary"),
+    );
+    if mode != "plays" {
+        assert!(root.sports.back());
+        root.sports.load = false;
+        root.sports.favorites = order(None);
+        root.sports.page.focus.1 = root
+            .sports
+            .favorites
+            .iter()
+            .position(|id| id == NCAAW)
+            .unwrap();
+        root.sports
+            .page
+            .tabs
+            .scroll_to_item(root.sports.page.focus.1);
+    }
+    if mode == "more" || mode == "edit" {
+        root.sports.push(directory(None));
+        load(&mut root.sports, fixture!("sports-index"));
+        root.sports.page.editing = mode == "edit";
+    }
+    root
+}
+
+#[test]
+#[cfg(feature = "render-tests")]
+fn remote_select_opens_the_focused_game_and_back_restores_the_board() {
+    let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+    let handle = app
+        .open_window(size(px(1280.), px(720.)), |w, cx| {
+            cx.new(|cx| open_board(w, cx, "board", true))
+        })
+        .unwrap();
+    app.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
+        .unwrap();
+    handle
+        .update(&mut app, |root, _, cx| {
+            let s = &root.sports;
+            assert_eq!(s.commands[0].last(), Some(&Command::More));
+            let first = list(&s.page.base, "events")[0].clone();
+            for _ in 0..3 {
+                root.sports_key("down", cx);
+            }
+            let focus = root.sports.page.focus;
+            assert_eq!(
+                root.sports.commands[focus.0][focus.1],
+                Command::Event(text(&first, "id").to_owned())
+            );
+            root.sports.page.base["events"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+            let _ = root.sports_page(1280., SILVER, cx);
+            assert_eq!(root.sports.page.focus.1, 1);
+            root.sports.page.base["events"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+            let _ = root.sports_page(1280., SILVER, cx);
+            assert_eq!(root.sports.page.focus, focus);
+            root.sports_key("right", cx);
+            assert_eq!(root.sports.page.focus.1, 1);
+            root.sports_key("left", cx);
+            root.sports_key("enter", cx);
+            assert_eq!(root.sports.page.request["eventId"], first["id"]);
+            load(&mut root.sports, fixture!("womens-basketball"));
+            assert_eq!(root.sports.page.operation(), CONTEST);
+            root.sports_key("escape", cx);
+            assert_eq!(root.sports.page.focus, focus);
+            assert_eq!(root.sports.page.operation(), BOARD);
+            root.data_pending = false;
+        })
+        .unwrap();
+}
+
+#[test]
+#[cfg(feature = "render-tests")]
+#[ignore = "requires a WGPU adapter and BLUEFIN_RENDER_DIR"]
+fn capture_sports() {
+    let folder = std::path::PathBuf::from(std::env::var_os("BLUEFIN_RENDER_DIR").unwrap());
+    let mut app = gpui::HeadlessAppContext::with_platform(
+        gpui_platform::bench_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    for (device, w, h, tv) in [("phone", 390., 844., false), ("tv", 1280., 720., true)] {
+        for mode in ["board", "plays", "more", "edit"] {
+            let handle = app
+                .open_window(size(px(w), px(h)), |win, cx| {
+                    cx.new(|cx| open_board(win, cx, mode, tv))
+                })
+                .unwrap();
+            app.run_until_parked();
+            let image = app.capture_screenshot(handle.into()).unwrap();
+            image
+                .save(folder.join(format!("sports-{device}-{mode}.png")))
+                .unwrap();
+            handle
+                .update(&mut app, |root, _, _| {
+                    let s = &root.sports;
+                    assert!(s.commands.len() > 4);
+                    if mode == "board" {
+                        let f = s.page.tabs.bounds_for_item(s.page.focus.1).unwrap();
+                        let rect = s.page.tabs.bounds();
+                        let x = f.origin.x + s.page.tabs.offset().x;
+                        assert!(
+                            x >= rect.left() - px(1.) && x + f.size.width <= rect.right() + px(1.),
+                            "{device} {f:?}, viewport {rect:?}, x {x:?}"
+                        );
+                    }
+                })
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "render-tests")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn court_position_matches_the_measured_location_after_layout() {
+    struct Court;
+    impl gpui::Render for Court {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let c = json!({"status":{"state":"in"},"plays":[{"location":[250,750]}]});
+            div()
+                .size_full()
+                .bg(rgb(NAVY))
+                .child(field::render("basketball", &c).unwrap())
+        }
+    }
+    let mut app = gpui::HeadlessAppContext::with_platform(
+        gpui_platform::bench_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let handle = app
+        .open_window(size(px(480.), px(320.)), |_, cx| cx.new(|_| Court))
+        .unwrap();
+    let image = app.capture_screenshot(handle.into()).unwrap();
+    // The court is 456 by 228 logical pixels, with 12px insets.
+    let scale = image.width() as f32 / 480.;
+    let sample = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+    let floor = sample(126., 150.);
+    let marker = sample(126., 183.);
+    assert!(
+        marker[0] > floor[0] && marker[1] > floor[1],
+        "{marker:?}, floor {floor:?}"
+    );
+}

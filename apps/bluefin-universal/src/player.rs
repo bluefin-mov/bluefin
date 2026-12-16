@@ -98,11 +98,12 @@ impl Player {
         plan: Plan,
         canceled: Arc<AtomicBool>,
     ) -> std::result::Result<Self, StartupError> {
-        let decoder = Decoder::start_with_cancellation(
+        let decoder = Decoder::start_configured(
             bridge.url(),
             (plan.selection.position - plan.offset).max(0.0),
             std::env::var_os("BLUEFIN_TEST_NULL_AUDIO").is_some(),
             plan.hls,
+            plan.selection.start_paused,
             canceled,
         );
         let decoder = match decoder {

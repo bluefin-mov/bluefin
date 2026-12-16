@@ -49,9 +49,10 @@ Git. A fresh checkout without staged assets retains the native app alone.
 
 To open GPUI at launch on iPhone or iPad, append
 `'OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_GPUI_FIRST'` to the
-`xcodebuild` command after staging the release. **Done** returns to the
-native library for the rest of that session. If the bundle is absent,
-Bluefin opens the native library directly. This switch has no effect on tvOS.
+`xcodebuild` command after staging the release. **Settings → Switch to Apple
+interface** returns to the native library for the rest of that session.
+Without the bundle, Bluefin opens the native library directly. The same flag
+selects the shared surface in the separate Metal TV build.
 
 To reopen GPUI, choose **Settings → Experimental → Open Bluefin GPUI**. In a release
 with the **Bluefin Connect** action, tap it to open the native Connect sheet
@@ -68,21 +69,19 @@ in WebKit’s isolated content world checks user activation and sends only
 origin. This one-way action only presents the native sheet. Invitations, QR
 images, codes and account credentials stay in the Apple app.
 
-WebKit runs the bundled client on a fresh app-only origin with temporary
-storage for each presentation. Source choices
-and navigation order are independent of Apple settings. Only reviewed
-HTTPS media hosts can supply playback. Visible Blender movie cards may fetch
-credentialless preview images from the publisher’s thumbnail path.
-Publisher links require confirmation.
-Some media may fail if the provider redirects to a different host.
+WebKit runs the bundled client on a fresh app-only origin for each account.
+The host retains validated public source switches, layout, sport order and
+public favorites across presentations. It never copies the browser's full
+storage. Approved publisher media, art and podcast directories can supply
+public content. Publisher links require confirmation.
 
-The adapter exposes no network listener or server proxy.
-Connected accounts, service-worker streaming, remote book
-pages, full text and live schedules that need a server remain unavailable in
-this view. Use the native interface for those features. The media worker ships
-alongside its modules but cannot run on this private origin. The tvOS app excludes the web bundle. A separate
-[Metal build](../bluefin-gpui/tvos/README.md) uses the same Rust view with
-a UIKit window and Siri Remote controls.
+The app projects signed-in library pages into temporary handles. The player,
+credentials, artwork fetches, channel favorites, recording timers and request
+tickets stay in the native host. Changing accounts invalidates these handles.
+The app also provides bounded public reads for the guide, books and sports.
+The media worker cannot run on the private origin. The separate
+[Metal TV build](../bluefin-gpui/tvos/README.md) uses the same Rust view in a
+UIKit window with Siri Remote controls. Neither build hosts a full server.
 
 For the focused app-hosted checks, use the matching simulator Rust archive
 and the normal Apple legal resources tool and file lists. The build helpers

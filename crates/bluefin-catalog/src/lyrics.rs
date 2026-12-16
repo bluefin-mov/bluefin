@@ -266,7 +266,12 @@ fn visible_line(value: &str) -> String {
     out.push_str(rest);
     out.trim().to_string()
 }
-fn parse_lrc(value: &str, duration: f64) -> Option<(Vec<LyricLine>, i64)> {
+/// Import user-supplied LRC for the current recording, without a provider
+/// lookup or persistence. Timing and offset follow the public matcher.
+pub fn parse_lrc(value: &str, duration: f64) -> Option<(Vec<LyricLine>, i64)> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
     if !valid_text(value) {
         return None;
     }

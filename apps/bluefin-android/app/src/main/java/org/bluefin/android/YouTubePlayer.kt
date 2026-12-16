@@ -287,7 +287,9 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
 
 /** Unmodified YouTube browsing with no Bluefin auth headers, JS bridge, file or content access. */
 @SuppressLint("SetJavaScriptEnabled")
-@Composable internal fun YouTubeBrowser(close: () -> Unit) {
+@Composable internal fun YouTubeBrowser(initialUrl: String = "https://m.youtube.com/", close: () -> Unit) {
+    require(initialUrl == "https://m.youtube.com/" || gpuiYouTubeRoute(initialUrl) in
+        setOf(GpuiYouTubeRoute.WATCH, GpuiYouTubeRoute.PAGE))
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var failure by remember { mutableStateOf(false) }
@@ -298,7 +300,7 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
         // forward login parameters from the guest WebView.
         openYouTubePage(context, "https://www.youtube.com/feed/subscriptions") { accountError = it }
     }
-    val web = remember(context) {
+    val web = remember(context, initialUrl) {
         runCatching {
             WebView(context).apply {
                 settings.apply {
@@ -327,7 +329,7 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
                         if (request.isForMainFrame) failure = true
                     }
                 }
-                loadUrl("https://m.youtube.com/")
+                loadUrl(initialUrl)
             }
         }.getOrNull()
     }
@@ -349,6 +351,10 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
         Column(Modifier.padding(24.dp)) {
             Text(if (web == null) "YouTube needs Android System WebView." else "YouTube couldn’t load.")
             if (web != null) Button(onClick = { failure = false; web.reload() }) { Text("Try again") }
+            TextButton(onClick = { openYouTubePage(context, initialUrl) { accountError = it } }) {
+                Text("Open on YouTube")
+            }
+            accountError?.let { Text(it) }
             TextButton(onClick = close) { Text("Back") }
         }
     } else Column(Modifier.fillMaxSize()) {

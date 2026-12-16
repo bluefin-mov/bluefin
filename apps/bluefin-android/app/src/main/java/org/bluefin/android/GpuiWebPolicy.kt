@@ -8,8 +8,8 @@ import org.json.JSONObject
 
 private const val ASSETS_ORIGIN = "https://appassets.androidplatform.net"
 
-// Media elements use these hosts. Fetch also accepts Blender's public thumbnail path. The Rust catalog
-// still owns the item, country, source and exact stream selection.
+// Media elements use these hosts. Artwork is admitted separately below.
+// The Rust catalog owns the item, country, source and exact stream selection.
 private val mediaHosts = setOf(
     "video.blender.org", "test-streams.mux.dev", "www.peach.themazzone.com",
     "incompetech.com", "ccmixter.org", "archive.org", "www.archive.org", "tile.loc.gov",
@@ -17,6 +17,16 @@ private val mediaHosts = setOf(
 )
 private val publisherHosts = freeLibrarySourceIds.flatMap(::sourceHosts).toSet() +
     setOf("audiovisual.ec.europa.eu", "radioparadise.com")
+
+private val podcastPage = Regex("""https://podcasts\.apple\.com/us/podcast/[A-Za-z0-9%_-]+/id[0-9]{1,12}(\?i=[0-9]{1,16})?""")
+private val podcastReads = listOf(
+    Regex("""https://itunes\.apple\.com/lookup\?id=[0-9]{1,12}&entity=podcastEpisode&limit=30"""),
+    Regex("""https://is1-ssl\.mzstatic\.com/image/thumb/Podcasts[0-9]{0,3}/v4/[A-Za-z0-9._%/-]+/(100x100bb|160x160bb|600x600bb)\.jpg"""),
+    Regex("""https://www3\.nhk\.or\.jp/nhkworld/(upld/medias/en/radio/news|lesson/en/mp3)/[A-Za-z0-9_-]+\.mp3"""),
+    Regex("""https://voa-audio\.voanews\.eu/vle/[0-9]{4}/[0-9]{2}/[0-9]{2}/[A-Za-z0-9_-]+\.mp3"""),
+    Regex("""https://cdn\.eso\.org/videos/hd_and_apple/[A-Za-z0-9_-]+\.m4v"""),
+    Regex("""https://media\.podcasts\.ox\.ac\.uk/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.(mp4|mp3)""")
+)
 
 internal class GpuiRoute private constructor(val file: String = "", val mime: String = "") {
     companion object {
@@ -43,6 +53,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
     private val service = youtubePublicOrigin(configuredOrigin)?.takeIf {
         it != ASSETS_ORIGIN && catalogPublicHttps("$it/")
     }
+    val hasPublicService get() = service != null
     val origin = service ?: ASSETS_ORIGIN
     private val base = "$origin/gpui/"
     val entry = base + GpuiRoute.INDEX.file
@@ -64,14 +75,22 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         if (headers.any { it.lowercase() in privateHeaders }) return GpuiRoute.DENY
         if (method == "POST" && service != null && url == "$service/Bluefin/Public/v1/read") return GpuiRoute.NETWORK
         if (method != "GET") return GpuiRoute.DENY
+        if (service != null && (url == "$service/Bluefin/Public/YouTube/Highlights" ||
+            gpuiYouTubeCatalog(url, service))) return GpuiRoute.NETWORK
         if (url.startsWith("$origin/") || !catalogPublicHttps(url)) return GpuiRoute.DENY
+        if (url.matches(Regex("""https://i\.ytimg\.com/vi/[A-Za-z0-9_-]{11}/mqdefault\.jpg"""))) return GpuiRoute.NETWORK
+        if (url.length <= 256 && url.matches(Regex("""https://a\.espncdn\.com/i/teamlogos/[A-Za-z0-9_./-]+\.png""")) &&
+            ".." !in url && "//" !in url.removePrefix("https://")) return GpuiRoute.NETWORK
         val uri = URI(url)
+        if (url.length <= 1024 && ".." !in uri.path && "//" !in uri.path &&
+            podcastReads.any { it.matches(url) }) return GpuiRoute.NETWORK
         return if (uri.host in mediaHosts && uri.rawQuery == null) GpuiRoute.NETWORK else GpuiRoute.DENY
     }
 
     fun publisher(url: String, mainFrame: Boolean, gesture: Boolean): Boolean {
         if (!mainFrame || !gesture || !catalogPublicHttps(url)) return false
         val uri = URI(url)
+        if (podcastPage.matches(url)) return true
         return uri.host in publisherHosts && (uri.rawQuery == null ||
             uri.host == "incompetech.com" && uri.rawPath == "/music/royalty-free/index.html" &&
                 uri.rawQuery.matches(Regex("isrc=[A-Z0-9]{12}")))
@@ -81,7 +100,9 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val media = mediaHosts.joinToString(" ") { "https://$it" }
         return "default-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; " +
             "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; " +
-            "worker-src $worker; connect-src 'self' https://video.blender.org/lazy-static/thumbnails/; media-src ${base}bluefin-media/ $media https://*.archive.org"
+            "worker-src $worker; connect-src 'self' https://video.blender.org/lazy-static/thumbnails/ " +
+            "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://is1-ssl.mzstatic.com/image/thumb/; media-src ${base}bluefin-media/ $media https://*.archive.org " +
+            "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }
 
     private val privateHeaders = setOf("authorization", "proxy-authorization", "cookie", "x-emby-token",
@@ -115,14 +136,68 @@ internal fun gpuiSourceSeed(access: FreeLibraryAccess, live: Boolean): String {
 }
 
 // Only the main document receives the port from WebView.postWebMessage. Keep
-// it in the module closure and send a fixed empty signal, never event data.
+// it in the module closure. Connect still sends the empty signal. The new
+// messages can only read public catalogs or request a checked provider page.
 private fun connectHandler(policy: GpuiWebPolicy) = """
     if (window === window.top && location.href === '${policy.entry}') {
       document.documentElement.dataset.bluefinAndroid = 'true'
+      let attach
+      const ready = new Promise(resolve => { attach = resolve })
+      if (!${policy.hasPublicService}) {
+        let serial = 0
+        window.bluefinPublicRead = async (input, signal) => {
+          if (location.href !== '${policy.entry}' || input.length > 16384) throw Error()
+          const port = await Promise.race([ready, new Promise((_, reject) => setTimeout(reject, 4000))])
+          if (signal.aborted) throw Error()
+          const id = ++serial
+          const prefix = 'public:' + id + ':'
+          return new Promise((resolve, reject) => {
+            const done = value => {
+              clearTimeout(timer)
+              signal.removeEventListener('abort', cancel)
+              port.removeEventListener('message', receive)
+              if (value) resolve(value)
+              else reject(Error('Source unavailable'))
+            }
+            const cancel = () => { port.postMessage('cancel:' + id); done(null) }
+            const receive = event => {
+              if (typeof event.data === 'string' && event.data.startsWith(prefix)) done(event.data.slice(prefix.length))
+            }
+            const timer = setTimeout(cancel, 20000)
+            signal.addEventListener('abort', cancel, { once: true })
+            port.addEventListener('message', receive)
+            port.postMessage(prefix + input)
+          })
+        }
+      }
       window.addEventListener('message', function bindConnect(message) {
         if (!message.isTrusted || message.source !== null || message.data !== '' || message.ports.length !== 1) return
         window.removeEventListener('message', bindConnect)
         const port = message.ports[0]
+        port.start()
+        attach(port)
+        window.bluefinOpenYouTube = url => {
+          if (location.href !== '${policy.entry}' || !navigator.userActivation?.isActive ||
+              typeof url !== 'string' || url.length > 2048) return false
+          port.postMessage('youtube:' + url)
+          return true
+        }
+        if (!${policy.hasPublicService}) {
+          let loading = null
+          window.bluefinYouTubeHighlights = () => {
+            if (location.href !== '${policy.entry}') return Promise.reject(Error('Missing page'))
+            if (!loading) loading = new Promise((resolve, reject) => {
+              const timer = setTimeout(() => reject(Error('Uploads timed out')), 15000)
+              port.onmessage = event => {
+                if (typeof event.data !== 'string' || event.data.startsWith('public:')) return
+                clearTimeout(timer)
+                resolve(event.data)
+              }
+              port.postMessage('highlights')
+            }).finally(() => { loading = null; port.onmessage = null })
+            return loading
+          }
+        }
         window.addEventListener('bluefin-connect', event => {
           if (event.target !== window || event.constructor !== Event || 'detail' in event ||
               location.href !== '${policy.entry}' || !navigator.userActivation?.isActive) return

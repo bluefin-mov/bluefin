@@ -200,9 +200,12 @@ impl Target {
 }
 
 pub(super) fn is_book(items: &[&Tile]) -> bool {
-    items
-        .first()
-        .is_some_and(|t| matches!(t.shelf, crate::Shelf::Books | crate::Shelf::Audiobooks))
+    items.first().is_some_and(|t| {
+        matches!(
+            t.shelf,
+            crate::Shelf::Books | crate::Shelf::Audiobooks | crate::Shelf::Podcasts
+        )
+    })
 }
 
 pub(super) fn card_width(book: bool, compact: bool, portrait: bool) -> f32 {

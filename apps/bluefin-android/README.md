@@ -41,8 +41,9 @@ depends on WebView's codec and HLS support.
 The build copies only the entry page, module, WASM, font notices, media worker
 and directly imported wasm-bindgen snippets. Build from trusted sources. Size,
 path and format checks do not authenticate code. The host serves those assets
-under `https://appassets.androidplatform.net/gpui/` by default. To enable public
-book, cover and guide requests, `bluefinPublicCatalogOrigin` may specify a
+under `https://appassets.androidplatform.net/gpui/` by default. The default
+host uses Android's public Rust bridge for reviewed book, sports and guide
+requests. Alternatively, `bluefinPublicCatalogOrigin` may specify a
 dedicated trusted public HTTPS service. It then supplies the document origin
 and the exact anonymous `POST /Bluefin/Public/v1/read` endpoint. No library server
 or invitation chooses the origin. The packaged worker is scoped to `/gpui/` and
@@ -52,9 +53,10 @@ The packaged top document sets `document.documentElement.dataset.bluefinAndroid`
 to `'true'` before GPUI starts. The shared Connect action should dispatch
 `window.dispatchEvent(new Event('bluefin-connect'))` during user activation.
 Android transfers a dedicated [message port](https://developer.android.com/reference/android/webkit/WebView#postWebMessage(android.webkit.WebMessage,%20android.net.Uri))
-only to the main frame at the exact build origin. The host accepts only an empty
-signal while the packaged entry is active. Frames are blocked. No invitation,
-token, account data or pairing result crosses the port.
+only to the main frame at the exact build origin. Connect uses an empty signal.
+Separate scoped messages handle public reads, cancellation, guest highlights
+and validated YouTube destinations. Frames are blocked. No invitation, token,
+account data or pairing result crosses the port.
 
 After rebuilding the web target, rerun the same Gradle command to replace the
 bundled assets. On phone and TV, check that Connect opens the same screen as

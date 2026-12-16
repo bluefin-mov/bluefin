@@ -353,11 +353,12 @@ private struct YouTubePreparation {
     }
 }
 
-private struct YouTubeVideoSheet: View {
+struct YouTubeVideoSheet: View {
     let url: URL
     let title: String
     let publicSelection: YouTubePublicSelection?
     let canOpen: () -> Bool
+    var onOpenOriginal: (() -> Void)? = nil
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -398,8 +399,12 @@ private struct YouTubeVideoSheet: View {
                     Button(model.requiresNewSelection ? "Open original selection on YouTube" : "Open on YouTube") {
                         guard canOpen() else { model.stop(); return }
                         model.stop()
-                        UIApplication.shared.open(url)
-                        dismiss()
+                        if let onOpenOriginal {
+                            onOpenOriginal()
+                        } else {
+                            UIApplication.shared.open(url)
+                            dismiss()
+                        }
                     }.buttonStyle(.bordered)
                 }.padding(20)
             }
@@ -649,6 +654,16 @@ private struct YouTubeOfficialPlayer: UIViewRepresentable {
 /// the original HTTPS link for QR and universal-link fallback; an accepted URL
 /// says nothing about playback or the viewer's YouTube account.
 enum YouTubeTVRoute {
+    static func isPublicHandle(_ parts: URLComponents) -> Bool {
+        guard parts.query == nil, parts.percentEncodedPath.hasPrefix("/@") else { return false }
+        let handle = parts.path.dropFirst(2).unicodeScalars
+        guard (1...30).contains(handle.count), let first = handle.first, let last = handle.last,
+              CharacterSet.alphanumerics.contains(first), CharacterSet.alphanumerics.contains(last)
+        else { return false }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        return handle.allSatisfy { allowed.contains($0) }
+    }
+
     static func applicationURL(for url: URL) -> URL? {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.scheme == "https", parts.user == nil, parts.password == nil,
@@ -667,6 +682,7 @@ enum YouTubeTVRoute {
         // Public channel/playlist pages also have a usable exact-link QR handoff.
         if parts.path.range(of: "^/channel/UC[A-Za-z0-9_-]{22}$", options: .regularExpression) != nil,
            parts.query == nil { return URL(string: "youtube://") }
+        if isPublicHandle(parts) { return URL(string: "youtube://") }
         if parts.path == "/playlist", let query = parts.queryItems, query.count == 1,
            query[0].name == "list", let id = query[0].value, (1...128).contains(id.utf8.count),
            id.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||

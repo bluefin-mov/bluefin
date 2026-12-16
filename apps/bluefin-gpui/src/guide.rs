@@ -50,6 +50,92 @@ fn convert(item: &Item) -> Option<Programme> {
     Some(p)
 }
 
+fn projected_program(v: &Value) -> Option<Programme> {
+    let id = Uuid::parse_str(v["key"].as_str()?).ok()?;
+    if id.is_nil() || v["title"].as_str()?.trim().is_empty() {
+        return None;
+    }
+    let program = Programme {
+        id: Some(id),
+        channel_id: v["channel"].as_str().unwrap_or("").to_owned(),
+        title: v["title"].as_str()?.to_owned(),
+        start: v["start"].as_str()?.to_owned(),
+        end: v["end"].as_str()?.to_owned(),
+        description: v["summary"].as_str().unwrap_or("").to_owned(),
+    };
+    bounds(&program)?;
+    Some(program)
+}
+
+impl Schedule {
+    pub fn add_program(&mut self, input: &Value) {
+        if let Some(program) = projected_program(input) {
+            if input["scheduled"] == true
+                && let Some(id) = program.id
+            {
+                self.recorded.insert(id);
+            }
+            self.rows.entry(String::new()).or_default().push(program);
+        }
+    }
+}
+impl attached::Library {
+    fn action_tick(&mut self, cx: &mut Context<Bluefin>) {
+        let Some(job) = &mut self.schedule.action else {
+            return;
+        };
+        job.notify_on_completion(cx);
+        let Some(reply) = job.poll() else { return };
+        self.schedule.action = None;
+        self.schedule.message = match reply {
+            Ok(Change::Recorded(id)) => {
+                self.schedule.recorded.insert(id);
+                "Recording scheduled.".into()
+            }
+            Ok(Change::Favorite(id, value)) => {
+                if value {
+                    self.favorites.insert(id.to_string());
+                } else {
+                    self.favorites.remove(&id.to_string());
+                }
+                String::new()
+            }
+            Err(_) => "Couldn’t confirm the change. Check the guide before retrying.".into(),
+        };
+    }
+    fn toggle_favorite(&mut self, id: &str) {
+        let Ok(key) = Uuid::parse_str(id) else { return };
+        if self.schedule.action.is_some() {
+            return;
+        }
+        let value = !self.favorites.contains(id);
+        self.schedule.action = Some(instance::run(async move {
+            let reply = attached::request(
+                serde_json::json!({"op":"favorite","key":key.to_string(),"value":value}),
+            )
+            .await?;
+            if reply["favorite"] != value {
+                return Err("Favorite unavailable".into());
+            }
+            Ok(Change::Favorite(key, value))
+        }));
+    }
+    fn record(&mut self, id: &str) {
+        let Ok(key) = Uuid::parse_str(id) else { return };
+        if self.schedule.action.is_some() || self.schedule.recorded.contains(&key) {
+            return;
+        }
+        self.schedule.message = "Scheduling…".into();
+        self.schedule.action = Some(instance::run(async move {
+            let reply =
+                attached::request(serde_json::json!({"op":"record","key":key.to_string()})).await?;
+            if reply["scheduled"] != true {
+                return Err("Not scheduled".into());
+            }
+            Ok(Change::Recorded(key))
+        }));
+    }
+}
 type Rows = HashMap<String, Vec<Programme>>;
 async fn window(s: Session, channels: Vec<Uuid>, start: i64, end: i64) -> Result<Rows, String> {
     let mut rows = Rows::new();
@@ -110,7 +196,7 @@ pub(super) struct Schedule {
     channels: Vec<Uuid>,
     range: Range<i64>,
     rows: Rows,
-    pending: Option<Job<Rows>>,
+    pending: Option<Job<(Rows, HashSet<Uuid>)>>,
     action: Option<Job<Change>>,
     recorded: HashSet<Uuid>,
     message: String,
@@ -129,7 +215,13 @@ impl Schedule {
         // A submitted recording or favorite mutation belongs to the session,
         // so switching pages must not cancel it or submit it again.
     }
-    fn load(&mut self, s: &Session, channels: Vec<Uuid>, start: i64, cx: &mut Context<Bluefin>) {
+    fn load(
+        &mut self,
+        s: Option<&Session>,
+        channels: Vec<Uuid>,
+        start: i64,
+        cx: &mut Context<Bluefin>,
+    ) {
         if channels.is_empty() {
             return;
         }
@@ -137,15 +229,50 @@ impl Schedule {
             || start < self.range.start
             || start + 4 * STEP > self.range.end
         {
-            self.range = (start - 2 * STEP)..(start + 8 * STEP);
             self.channels = channels;
-            let fetch = window(
-                s.clone(),
-                self.channels.clone(),
-                self.range.start,
-                self.range.end,
-            );
-            self.pending = Some(instance::run(fetch));
+            if let Some(session) = s {
+                self.range = (start - 2 * STEP)..(start + 8 * STEP);
+                let load = window(
+                    session.clone(),
+                    self.channels.clone(),
+                    self.range.start,
+                    self.range.end,
+                );
+                self.pending = Some(instance::run(
+                    async move { Ok((load.await?, HashSet::new())) },
+                ));
+            } else {
+                self.range = (start - STEP)..(start + 5 * STEP);
+                let keys = self.channels.clone();
+                let beginning = self.range.start;
+                self.pending = Some(instance::run(async move {
+                    let mut rows = Rows::new();
+                    let mut scheduled = HashSet::new();
+                    for group in keys.chunks(48) {
+                        let ids: Vec<_> = group.iter().map(Uuid::to_string).collect();
+                        let reply = attached::request(
+                            serde_json::json!({"op":"guide","channels":ids,"start":beginning}),
+                        )
+                        .await?;
+                        for value in reply["programs"].as_array().ok_or("No schedule")? {
+                            if let Some(row) = projected_program(value)
+                                && ids.contains(&row.channel_id)
+                            {
+                                if value["scheduled"] == true
+                                    && let Some(id) = row.id
+                                {
+                                    scheduled.insert(id);
+                                }
+                                rows.entry(row.channel_id.clone()).or_default().push(row);
+                            }
+                        }
+                    }
+                    for group in rows.values_mut() {
+                        group.sort_by_key(|p| stamp(&p.start));
+                    }
+                    Ok((rows, scheduled))
+                }));
+            }
             self.error.clear();
         }
         if let Some(job) = &mut self.pending {
@@ -153,7 +280,10 @@ impl Schedule {
             if let Some(reply) = job.poll() {
                 self.pending = None;
                 match reply {
-                    Ok(rows) => self.rows = rows,
+                    Ok((rows, scheduled)) => {
+                        self.rows = rows;
+                        self.recorded.extend(scheduled);
+                    }
                     Err(_) => {
                         self.error = "Couldn’t load this schedule. Select Refresh to retry.".into()
                     }
@@ -360,8 +490,18 @@ impl Bluefin {
                     .filter(|v| v.category == "TvChannel")
                     .filter_map(|v| Uuid::parse_str(&v.id).ok())
                     .collect();
-                lib.schedule.load(s, channels, start, cx);
+                lib.schedule.load(Some(s), channels, start, cx);
             }
+        }
+        self.attached.action_tick(cx);
+        if self.shelf == Shelf::Guide && self.attached.connected {
+            let ids = self
+                .attached
+                .rows
+                .iter()
+                .filter_map(|t| Uuid::parse_str(&t.id).ok())
+                .collect();
+            self.attached.schedule.load(None, ids, start, cx);
         }
         if self.shelf != Shelf::Guide {
             self.guide.tick = None;
@@ -385,12 +525,19 @@ impl Bluefin {
         }
     }
     fn is_favorite(&self, t: &Tile) -> bool {
+        if t.source == attached::SOURCE {
+            return self.attached.favorites.contains(&t.id);
+        }
         self.owner(&t.source).map_or_else(
             || self.preferences.favorites.contains(&t.id),
             |lib| lib.channel_is_favorite(&t.id),
         )
     }
     fn toggle_favorite(&mut self, t: &Tile) {
+        if t.source == attached::SOURCE {
+            self.attached.toggle_favorite(&t.id);
+            return;
+        }
         if let Some(lib) = self.owner_mut(&t.source) {
             lib.favorite(&t.id)
         } else if channels::is_public(&t.id) {
@@ -419,6 +566,13 @@ impl Bluefin {
         // Ownership is determined by the selected channel, never a schedule field.
         let rows = match self.owner(&t.source) {
             Some(lib) => lib
+                .schedule
+                .rows
+                .get(&t.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            None if t.source == attached::SOURCE => self
+                .attached
                 .schedule
                 .rows
                 .get(&t.id)
@@ -454,26 +608,41 @@ impl Bluefin {
     pub(super) fn tv_details(&self, t: &Tile) -> bool {
         matches!(t.category.as_str(), "Program" | "LiveTvProgram")
     }
+    fn listing_for(&self, t: &Tile) -> Option<Programme> {
+        if t.source == attached::SOURCE {
+            let key = Uuid::parse_str(&t.id).ok()?;
+            self.attached
+                .schedule
+                .rows
+                .values()
+                .flatten()
+                .find(|p| p.id == Some(key))
+                .cloned()
+        } else {
+            self.owner(&t.source).and_then(|lib| lib.airing(&t.id))
+        }
+    }
     pub(super) fn airing_now(&self, t: &Tile) -> bool {
-        self.owner(&t.source)
-            .and_then(|lib| lib.airing(&t.id))
+        self.listing_for(t)
             .and_then(|p| bounds(&p))
             .is_some_and(|(a, b)| (a..b).contains(&Utc::now().timestamp()))
     }
     pub(super) fn future_show(&self, t: &Tile) -> bool {
         self.tv_details(t)
             && self
-                .owner(&t.source)
-                .and_then(|lib| lib.airing(&t.id))
+                .listing_for(t)
                 .and_then(|p| stamp(&p.start))
                 .is_some_and(|a| a > Utc::now().timestamp())
     }
     pub(super) fn record_detail(&mut self) {
         if let Some(t) = self.detail.clone()
             && self.future_show(&t)
-            && let Some(lib) = self.owner_mut(&t.source)
         {
-            lib.record(&t.id)
+            if t.source == attached::SOURCE {
+                self.attached.record(&t.id);
+            } else if let Some(lib) = self.owner_mut(&t.source) {
+                lib.record(&t.id);
+            }
         }
     }
     pub(super) fn recording_controls(
@@ -483,10 +652,14 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut bar = div().flex().flex_col().gap_2();
-        let Some(lib) = self.owner(&t.source) else {
+        let Some(schedule) = (if t.source == attached::SOURCE {
+            Some(&self.attached.schedule)
+        } else {
+            self.owner(&t.source).map(|owner| &owner.schedule)
+        }) else {
             return bar.child("This broadcaster does not provide recording through Bluefin.");
         };
-        if Uuid::parse_str(&t.id).is_ok_and(|id| lib.schedule.recorded.contains(&id)) {
+        if Uuid::parse_str(&t.id).is_ok_and(|id| schedule.recorded.contains(&id)) {
             return bar.child("Recording scheduled.");
         }
         if !self.future_show(t) {
@@ -494,7 +667,7 @@ impl Bluefin {
                 "This listing is no longer upcoming. Check Live TV for the current schedule.",
             );
         }
-        if lib.schedule.action.is_none() {
+        if schedule.action.is_none() {
             bar = bar.child(
                 self.button("record", "Record this program", ink)
                     .bg(rgb(PERIWINKLE))
@@ -505,10 +678,13 @@ impl Bluefin {
                     })),
             );
         }
-        bar.child(lib.schedule.message.clone())
+        bar.child(schedule.message.clone())
     }
     fn guide_enabled(&self) -> bool {
-        self.preferences.live || self.library.session.is_some() || self.on_device.session.is_some()
+        self.preferences.live
+            || self.attached.connected
+            || self.library.session.is_some()
+            || self.on_device.session.is_some()
     }
     fn flip_favorites(&mut self) {
         self.guide.favorites = !self.guide.favorites;
@@ -521,6 +697,7 @@ impl Bluefin {
         if self.preferences.live {
             self.request_guide();
         }
+        self.attached.retry();
         self.library.refresh();
         self.on_device.refresh();
     }
@@ -565,6 +742,7 @@ impl Bluefin {
                     if self.guide.directory.more() {
                         self.guide.directory.load(&self.preferences);
                     }
+                    self.attached.next();
                     self.on_device.next();
                     self.library.next();
                 }
@@ -592,7 +770,7 @@ impl Bluefin {
             }
             "r" => self.refresh_guide(),
             "e" => self.browse(Shelf::Live),
-            "f" => {
+            "f" | "i" | "info" => {
                 if let Some(t) = tile {
                     self.toggle_favorite(&t)
                 }
@@ -709,6 +887,15 @@ impl Bluefin {
                 if !text.is_empty() {
                     messages.push(text.as_str());
                 }
+            }
+        }
+        for text in [
+            &self.attached.error,
+            &self.attached.schedule.message,
+            &self.attached.schedule.error,
+        ] {
+            if !text.is_empty() {
+                messages.push(text.as_str());
             }
         }
         if !self.guide.error.is_empty() {
@@ -960,10 +1147,11 @@ impl Bluefin {
                 })),
             );
         }
-        if self.library.has_more() || self.on_device.has_more() {
+        if self.library.has_more() || self.on_device.has_more() || self.attached.has_more() {
             list = list.child(
                 self.button("more-guide", "Load more channels", ink)
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.attached.next();
                         this.library.next();
                         this.on_device.next();
                         this.changed(cx)
@@ -1004,6 +1192,26 @@ mod tests {
         );
         assert!(stamp("2026-02-31T00:00:00Z").is_none());
     }
+    #[test]
+    fn projected_schedule_preserves_timers_and_rejects_unusable_entries() {
+        let key = Uuid::from_u128(20);
+        let mut input = serde_json::json!({"key":key.to_string(),"title":"Match", "scheduled":true,
+            "start":utc(1800), "end":utc(3600)});
+        let mut schedule = Schedule::default();
+        schedule.add_program(&input);
+        assert!(schedule.recorded.contains(&key));
+        for (field, value) in [
+            ("key", Uuid::nil().to_string()),
+            ("end", utc(1800)),
+            ("title", " ".into()),
+        ] {
+            let original = input[field].take();
+            input[field] = value.into();
+            assert!(projected_program(&input).is_none());
+            input[field] = original;
+        }
+    }
+
     #[test]
     fn recording_requires_a_matching_future_program_on_the_selected_channel() {
         let id = Uuid::new_v4();

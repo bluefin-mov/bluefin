@@ -60,7 +60,7 @@ pub fn read_book(item: &Tile) -> Result<Pending, String> {
 }
 
 #[cfg(not(target_os = "tvos"))]
-pub struct Player(Service);
+pub struct Player(pub(super) Service);
 #[cfg(target_os = "tvos")]
 pub struct Player;
 impl Player {
@@ -162,4 +162,20 @@ pub fn directory(input: serde_json::Value) -> Result<Pending, String> {
                 .map_err(str::to_owned)
         }
     }))
+}
+
+pub fn sports(input: serde_json::Value) -> Result<Pending, String> {
+    Ok(super::instance::run(async move {
+        bluefin_catalog::sports_http::read(&input).await
+    }))
+}
+
+pub fn sports_order() -> Result<Option<Vec<String>>, String> {
+    Ok(load_preferences()?.gpui_sports_order)
+}
+
+pub fn save_sports_order(order: &[String]) -> Result<(), String> {
+    let mut prefs = load_preferences()?;
+    prefs.gpui_sports_order = Some(order.to_vec());
+    save_preferences(&prefs)
 }

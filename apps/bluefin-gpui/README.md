@@ -175,14 +175,45 @@ or answer private API calls. Package this same output with the
 
 ## Coverage
 
-The shared view supports signed-in library browsing, search, guide data,
-parent and child navigation, resumable playback on supported hosts, selected
-administration panels, and source management. Library and cover requests
-wake the view on completion. Leaving a pending publisher page cancels its
-requests. The mobile web hosts do not run an embedded server. Full DVR,
-requests, Sing, sports coverage, offline downloads and all server settings
-are still outside this view. The GPUI sidebar approximates translucency with
-gradients. Physical device behavior needs separate verification.
+The desktop package runs a local library service. The browser, Android and
+Apple builds use host features and connected libraries. They do not embed the
+whole server. Some administration panels, offline downloads and device playback
+services still need the native interface. The shared sidebar uses gradients
+and the sampled Bluefin material.
+
+### Search and requests
+
+Search shows library results first. When the connected library advertises
+discovery, a separate catalog lookup follows a short typing delay. That library
+can forward the query to its configured providers. Missing catalog access does
+not block playback of local matches. The first page of movie and series matches
+is available here. A catalog match cannot start playback by itself.
+
+Select **Details**, choose any required seasons and confirm authorized use.
+**Submit request** sends the library's action ticket and selected choices to
+that same signed-in library. Only request media you have permission to obtain
+from an authorized source. Approval, acquisition, import and scanning belong
+to the configured services. A successful submission only confirms receipt.
+On Apple, the app replaces action tickets with temporary handles and validates
+the selected choices before forwarding a submission.
+
+### Music, podcasts and video
+
+See [Sing playback and timing](SING.md) for supported audio paths and tests.
+Podcasts has a separate searchable index of 21 shows. Opening a show requests
+up to 30 recent episodes from the Apple directory. Supported enclosures stream
+from the publisher. Search terms stay local to this podcast index.
+
+YouTube guest highlights use publisher feeds. Signed-in search requires a
+configured provider. Playback and sign-in use official YouTube surfaces.
+Availability and subscription features depend on the viewer, provider and
+platform. Apple TV can hand off to YouTube. It has no WebKit player.
+
+### Sports
+
+One competition selection controls scores and plays. **More** opens the
+provider directory and favorite order. The field view uses reported positions
+for supported sports. Events without coordinates still show available plays.
 
 The render suite captures desktop, phone, TV, landscape, dark, Movies, Music,
 Books, Audiobooks, All titles, Live, Guide, More, Sources and Search layouts. Policy tests cover source switches, removals,
