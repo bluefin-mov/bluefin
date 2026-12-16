@@ -207,7 +207,10 @@ impl Drop for RequestGuard {
         self.0.abort();
     }
 }
-async fn public_read(input: &Value, signal: &web_sys::AbortSignal) -> Result<Value, String> {
+pub(super) async fn public_read(
+    input: &Value,
+    signal: &web_sys::AbortSignal,
+) -> Result<Value, String> {
     if super::attached::available() {
         return super::attached::request(serde_json::json!({"op":"public","input":input})).await;
     }

@@ -681,6 +681,29 @@ fn malformed_browser_preferences_never_enable_sources_or_forget_removals() {
     );
 }
 
+// Curate the reviewed editions by work. The IDs are publisher
+// identities, including both spellings of the complete-text editions.
+fn reading_shelf(t: &Tile) -> &'static str {
+    if t.source == "gutenberg" {
+        match t.id.split_once('-').map(|(_, id)| id) {
+            Some("11" | "2701" | "1184" | "1259" | "1727" | "2160") => "Adventure & fantasy",
+            Some("84" | "345" | "43" | "174" | "1952") => "Gothic & supernatural",
+            Some("1661" | "2554" | "65238") => "Crime & mystery",
+            Some("1513" | "100" | "49297") => "Shakespeare on stage",
+            Some("1342" | "67979" | "1260" | "2641" | "64317" | "394") => "Love & society",
+            Some("145" | "37106" | "98" | "2600") => "Family & historical fiction",
+            Some("37683" | "2680" | "62383" | "78027" | "1232") => "Ideas & reference",
+            _ => "More to read",
+        }
+    } else if t.source == "librivox" {
+        "Unabridged classics"
+    } else if t.shelf == Shelf::Audiobooks {
+        "More to listen to"
+    } else {
+        "More to read"
+    }
+}
+
 /// Work-level shelves never flatten audiobook children into unrelated titles.
 pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Tile>)> {
     let mut groups: Vec<(String, Vec<&Tile>)> = Vec::new();
@@ -699,8 +722,7 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
             }
             Shelf::Home if tile.shelf == Shelf::Live => "Live TV & radio".into(),
             Shelf::Home => tile.shelf.title().to_owned(),
-            Shelf::Books => "Browse books".into(),
-            Shelf::Audiobooks => "Browse audiobooks".into(),
+            Shelf::Books | Shelf::Audiobooks => reading_shelf(tile).into(),
             Shelf::Live | Shelf::YouTube | Shelf::Podcasts => tile.category.clone(),
             _ => tile.source_title.clone(),
         };
@@ -734,14 +756,23 @@ fn shelves_group_works_and_keep_chapters_with_their_parent() {
     );
     let books = results(&items, Shelf::Books, "", "", "", None, Sort::Featured);
     let groups = shelves(&books, Shelf::Books);
-    assert!(groups.iter().any(|(name, rows)| name == "Browse books"
-        && rows.iter().filter(|t| t.action == Action::Read).count() >= 2));
+    assert!(groups.len() >= 6);
+    assert_eq!(
+        groups.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
+        books.len()
+    );
+    assert!(groups.iter().any(|(name, rows)| name == "Crime & mystery"
+        && rows.iter().any(|t| t.title.contains("Sherlock Holmes"))));
     assert!(books.iter().all(|t| t.category == "Text"));
     let audiobooks = results(&items, Shelf::Audiobooks, "", "", "", None, Sort::Featured);
     assert!(audiobooks.iter().all(|t| t.category == "Audiobooks"));
     let groups = shelves(&audiobooks, Shelf::Audiobooks);
-    assert!(groups.iter().any(|(name, rows)| name == "Browse audiobooks"
-        && rows.iter().all(|t| t.action == Action::Chapters)));
+    assert!(
+        groups
+            .iter()
+            .any(|(name, rows)| name == "Unabridged classics"
+                && rows.iter().all(|t| t.action == Action::Chapters))
+    );
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

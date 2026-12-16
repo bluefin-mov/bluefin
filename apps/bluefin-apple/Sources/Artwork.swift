@@ -377,7 +377,14 @@ struct Artwork: View {
             func enqueue(_ item: MediaItem) {
                 group.addTask {
                     guard !Task.isCancelled else { return }
+                    #if BLUEFIN_GPUI_FIRST
+                    // Match the projected card exactly so the visible request
+                    // joins this flight and reuses both cache levels.
+                    _ = await nativeImage(for: item, session: session, backdrop: item.Type == "Episode",
+                                          thumbnailWidth: 512, retryTransient: false)
+                    #else
                     _ = await nativeImage(for: item, session: session, retryTransient: false)
+                    #endif
                 }
             }
             for _ in 0..<min(2, pending.count) { enqueue(pending[next]); next += 1 }

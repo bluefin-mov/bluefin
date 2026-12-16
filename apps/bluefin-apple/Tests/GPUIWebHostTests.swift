@@ -238,6 +238,51 @@ extension GPUIWebHostTests {
         }
     }
     #endif
+    func testPublisherArtUsesOnlyBoundedCatalogIdentities() {
+        var fields: [String:Any] = ["sourceId":"gutenberg", "itemId":"ebook-11", "enabled":true, "freeLibrariesEnabled":true]
+        XCTAssertEqual(GPUIPublisherCover.url(fields)?.absoluteString,"https://www.gutenberg.org/cache/epub/11/pg11.cover.medium.jpg")
+        for id in ["ebook-0","ebook-11#x","ebook-11\n","ebook-012","archive-text","ebook-1234567890"] {
+            fields["itemId"] = id
+            XCTAssertNil(GPUIPublisherCover.url(fields))
+        }
+        fields["sourceId"] = "internet-archive"
+        fields["itemId"] = "archive-abc.4"
+        XCTAssertEqual(GPUIPublisherCover.url(fields)?.absoluteString,"https://archive.org/services/img/abc.4")
+        for (name, value) in [("itemId","archive-.."),("itemId","archive-a/b"),("token","unexpected"),("enabled", "true")] {
+            var invalid = fields
+            invalid[name] = value
+            XCTAssertNil(GPUIPublisherCover.url(invalid))
+        }
+    }
+
+    func testHomeWaitsForRemainingRowsAndKeepsTheVisibleHandle() async throws {
+        let store = LibraryStore(loadSession:{ nil }, clearSession:{})
+        store.preview = true
+        store.loading = true
+        store.home = HomePage(resume:[], latest:[], nextUp:[MediaItem(Id:"a", Name:"First", Type:"Episode")])
+        let library = GPUILibrary(store)
+        func read(_ settled: Bool) async throws -> [String:Any] {
+            let input = try JSONSerialization.data(withJSONObject:["op":"page", "shelf":"Home", "start":0,
+                                                                    "query":"", "settled":settled])
+            let reply = try await library.respond(input)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with:reply.data) as? [String:Any])
+        }
+        let initial = try await read(false)
+        XCTAssertEqual(initial["refreshing"] as? Bool, true)
+        let initialKey = try XCTUnwrap((initial["items"] as? [[String:String]])?.first?["key"])
+        let refresh = Task { @MainActor in
+            await Task.yield()
+            store.home.latest = [MediaItem(Id:"b",Name:"Late",Type:"Movie")]
+            store.loading = false
+        }
+        let result = try await read(true)
+        await refresh.value
+        XCTAssertNil(result["refreshing"])
+        let rows = try XCTUnwrap(result["items"] as? [[String:String]])
+        XCTAssertEqual(rows.count,2)
+        XCTAssertEqual(rows.first?["key"],initialKey)
+    }
+
     func testProjectedLibraryRejectsUnissuedKeysExpiredAccountsAndArbitraryActions() async throws {
         let store = LibraryStore(loadSession: { nil }, clearSession: {})
         store.preview = true

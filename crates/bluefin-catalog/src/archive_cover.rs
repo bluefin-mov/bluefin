@@ -1,4 +1,4 @@
-//! Display-only thumbnails for exact Archive works. No arbitrary file paths.
+//! Display-only thumbnails for exact Archive and Project Gutenberg works. No arbitrary file paths.
 use crate::free_libraries as catalog;
 #[cfg(any(feature = "http", test))]
 use alloc::format;
@@ -9,9 +9,8 @@ use serde_json::Value;
 const LIMIT: usize = 256 * 1024;
 
 pub fn work(input: &Value) -> Result<&str, &'static str> {
-    let error = "Choose an enabled Internet Archive work";
+    let error = "Choose an enabled publisher work";
     if input["operation"] != "freeLibraryCover"
-        || input["sourceId"] != "internet-archive"
         || input["enabled"] != true
         || input["freeLibrariesEnabled"] != true
         || input.as_object().is_none_or(|o| o.len() != 5)
@@ -19,6 +18,18 @@ pub fn work(input: &Value) -> Result<&str, &'static str> {
         return Err(error);
     }
     let id = input["itemId"].as_str().ok_or(error)?;
+    if input["sourceId"] == "gutenberg" {
+        let n = id.strip_prefix("ebook-").ok_or(error)?;
+        return (!n.is_empty()
+            && n.len() <= 9
+            && !n.starts_with('0')
+            && n.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(n)
+        .ok_or(error);
+    }
+    if input["sourceId"] != "internet-archive" {
+        return Err(error);
+    }
     let slug = id.strip_prefix("archive-").ok_or(error)?;
     if !catalog::valid_item_id("internet-archive", id) || slug == "." || slug.contains(':') {
         return Err(error);
@@ -49,12 +60,20 @@ pub async fn fetch(input: &Value) -> Result<Value, &'static str> {
     use std::time::Duration;
     let slug = work(input)?;
     let err = "The publisher cover is unavailable";
-    let url = Url::parse(&format!("https://archive.org/services/img/{slug}")).map_err(|_| err)?;
+    let (domain, path) = if input["sourceId"] == "gutenberg" {
+        (
+            "www.gutenberg.org",
+            format!("cache/epub/{slug}/pg{slug}.cover.medium.jpg"),
+        )
+    } else {
+        ("archive.org", format!("services/img/{slug}"))
+    };
+    let url = Url::parse(&format!("https://{domain}/{path}")).map_err(|_| err)?;
     let addresses = crate::external_sources_http::resolve_public(&url).await?;
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs("archive.org", &addresses)
+        .resolve_to_addrs(domain, &addresses)
         .user_agent("BluefinCatalog/0.1 (https://github.com/glopyglerky/bluefin)")
         .timeout(Duration::from_secs(7))
         .build()
@@ -92,6 +111,22 @@ fn covers_reject_other_sources_files_and_mismatched_responses() {
     let input = json!({"operation":"freeLibraryCover","itemId":"archive-example","sourceId":"internet-archive",
                      "enabled":true,"freeLibrariesEnabled":true});
     assert_eq!(work(&input), Ok("example"));
+    let mut text = input.clone();
+    text["sourceId"] = json!("gutenberg");
+    text["itemId"] = json!("ebook-11");
+    assert_eq!(work(&text), Ok("11"));
+    for id in [
+        "archive-11",
+        "ebook-1/",
+        "ebook-001",
+        "ebook-",
+        "ebook-0",
+        "ebook-9999999999",
+        "ebook-12?key=x",
+    ] {
+        text["itemId"] = json!(id);
+        assert!(work(&text).is_err());
+    }
     let response = json!({"schema":1,"itemId":"archive-example","jpeg":"/9j/"});
     assert_eq!(decode(&input, &response).unwrap(), [255, 216, 255]);
     for (k, v) in [

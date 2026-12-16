@@ -38,7 +38,7 @@ xcodebuild -project BluefinGPUITV.xcodeproj -scheme BluefinTV \
   test -only-testing:BluefinTVUITests/GPUIRemoteTests
 ```
 
-Choose an installed simulator name. For hardware use `aarch64-apple-tvos`,
+Choose an installed simulator name. For hardware pass `--target aarch64-apple-tvos --release` to the build script to optimize image decoding and rendering. Use
 the device core, a physical destination and a signing team. The XCTest runner
 has its own signing identity requirement. A debug build also accepts
 `--gpui --gpui-navigation-check` for a deterministic sequence through the key

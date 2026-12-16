@@ -1804,6 +1804,15 @@ impl Bluefin {
         if hero {
             if let Some(first) = filtered.first().filter(|t| t.action != Action::Open) {
                 let edition = editions::index(first.shelf).is_some();
+                let art_height = px(if edition {
+                    185.
+                } else if portrait {
+                    188.
+                } else if compact {
+                    215.
+                } else {
+                    280.
+                });
                 {
                     let tile = surface::Target::from(*first);
                     let detail = tile.clone();
@@ -1836,7 +1845,11 @@ impl Bluefin {
                                             .child(first.title.clone()),
                                     )
                                     .child(div().text_sm().line_clamp(2).text_ellipsis().child(
-                                        if edition || (compact && !portrait) {
+                                        if edition
+                                            || (compact && !portrait)
+                                            || first.category == "Episode"
+                                            || first.description.trim().is_empty()
+                                        {
                                             first.subtitle.clone()
                                         } else {
                                             first
@@ -1854,15 +1867,23 @@ impl Bluefin {
                                             .gap_2()
                                             .flex_wrap()
                                             .child(
-                                                self.button("hero-play", first.action.label(), ink)
-                                                    .bg(rgb(PERIWINKLE))
-                                                    .text_color(rgb(NAVY))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.select_target(&tile, false, cx);
-                                                            this.changed(cx);
-                                                        },
-                                                    )),
+                                                self.button(
+                                                    "hero-play",
+                                                    if first.source_title == "Continue Watching"
+                                                        && first.action == Action::Play
+                                                    {
+                                                        "Resume"
+                                                    } else {
+                                                        first.action.label()
+                                                    },
+                                                    ink,
+                                                )
+                                                .bg(rgb(PERIWINKLE))
+                                                .text_color(rgb(NAVY))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_target(&tile, false, cx);
+                                                    this.changed(cx);
+                                                })),
                                             )
                                             .child(
                                                 self.button("hero-details", "Details", ink)
@@ -1882,25 +1903,22 @@ impl Bluefin {
                                     .rounded(px(22.))
                                     .when(portrait, |d| d.w_full())
                                     .when(!portrait, |d| d.w(gpui::relative(0.49)))
-                                    .h(px(if edition {
-                                        185.
-                                    } else if portrait {
-                                        188.
-                                    } else if compact {
-                                        215.
-                                    } else {
-                                        280.
-                                    }))
+                                    .h(art_height)
                                     .flex_none()
                                     .map(|box_| match self.artwork(first) {
                                         Some(art) => box_.child(
-                                            img(art).rounded(px(22.)).size_full().object_fit(
-                                                if edition {
+                                            img(art)
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .w_full()
+                                                .h(art_height)
+                                                .rounded(px(22.))
+                                                .object_fit(if edition {
                                                     ObjectFit::Contain
                                                 } else {
                                                     ObjectFit::Cover
-                                                },
-                                            ),
+                                                }),
                                         ),
                                         None => box_
                                             .flex()
@@ -2543,6 +2561,11 @@ fn capture_layouts() {
         ("sources-phone", 390., 844., false, Shelf::Sources),
         ("search-phone", 390., 844., false, Shelf::Search),
     ] {
+        if std::env::var("BLUEFIN_RENDER_ONLY")
+            .is_ok_and(|only| !only.split(',').any(|n| n == name))
+        {
+            continue;
+        }
         let handle = app
             .open_window(size(px(width), px(height)), |w, cx| {
                 cx.new(|cx| {
@@ -2650,7 +2673,13 @@ fn capture_layouts() {
         if std::env::var_os("BLUEFIN_RENDER_PUBLISHER").is_some()
             && matches!(
                 name,
-                "tv-dark" | "desktop-dark" | "movies" | "guide-public-dark" | "guide-phone"
+                "tv-dark"
+                    | "desktop-dark"
+                    | "movies"
+                    | "guide-public-dark"
+                    | "guide-phone"
+                    | "books-phone"
+                    | "books"
             )
         {
             // The initial paint, rather than layout, schedules visible public previews.
@@ -2677,6 +2706,17 @@ fn capture_layouts() {
                                 "Directory contains {} channels and {} programs on page one",
                                 d.total,
                                 d.programs.values().map(Vec::len).sum::<usize>()
+                            );
+                        }
+                        if matches!(name, "books" | "books-phone") && !root.previews.loading() {
+                            let first = root
+                                .results()
+                                .first()
+                                .copied()
+                                .expect("missing featured book");
+                            assert!(
+                                root.artwork(first).is_some(),
+                                "missing featured cover on {name}"
                             );
                         }
                         root.previews.loading()
