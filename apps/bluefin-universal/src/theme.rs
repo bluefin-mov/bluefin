@@ -16,12 +16,12 @@ struct Palette {
 
 impl Palette {
     fn for_theme(theme: egui::Theme) -> Self {
-        let navy = Color32::from_rgb(0x06, 0x17, 0x27);
-        let silver = Color32::from_rgb(0xCC, 0xD0, 0xD3);
-        let lavender = Color32::from_rgb(0x82, 0x89, 0xA5);
+        let navy = Color32::from_rgb(0x07, 0x18, 0x28);
+        let silver = Color32::from_rgb(0xA2, 0xAC, 0xB0);
+        let periwinkle = Color32::from_rgb(0x80, 0x88, 0xA5);
         let (background, text, accent, primary, on_primary) = match theme {
-            egui::Theme::Light => (silver, navy, lavender, lavender, navy),
-            egui::Theme::Dark => (navy, silver, lavender, lavender, navy),
+            egui::Theme::Light => (silver, navy, periwinkle, periwinkle, navy),
+            egui::Theme::Dark => (navy, silver, periwinkle, periwinkle, navy),
         };
         Self {
             background,
@@ -31,7 +31,7 @@ impl Palette {
             muted: text,
             accent,
             control_border: text,
-            divider: lavender,
+            divider: periwinkle,
             primary,
             on_primary,
         }
@@ -110,4 +110,49 @@ pub(super) fn primary_button(ui: &egui::Ui, label: &str) -> egui::Button<'static
     let selection = ui.visuals().selection;
     egui::Button::new(egui::RichText::new(label.to_owned()).color(selection.stroke.color))
         .fill(selection.bg_fill)
+}
+
+/// Cache each material in the renderer that owns the atlas. UVs are in
+/// physical pixels and remain anchored to the window across panel edges.
+pub(super) fn material(painter: &egui::Painter, rect: egui::Rect, selected: bool) {
+    let ctx = painter.ctx();
+    let (key, bytes): (&str, &[u8]) = if selected {
+        (
+            "periwinkle",
+            include_bytes!("../assets/material/bluefin_periwinkle.png"),
+        )
+    } else if ctx.style().visuals.dark_mode {
+        (
+            "navy",
+            include_bytes!("../assets/material/bluefin_navy.png"),
+        )
+    } else {
+        (
+            "silver",
+            include_bytes!("../assets/material/bluefin_silver.png"),
+        )
+    };
+    let id = egui::Id::new(("bluefin-material", key));
+    let texture = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let tile = image::load_from_memory(bytes)
+                .expect("bundled material")
+                .into_rgba8();
+            let size = [tile.width() as usize, tile.height() as usize];
+            let handle = ctx.load_texture(
+                key,
+                egui::ColorImage::from_rgba_unmultiplied(size, tile.as_raw()),
+                egui::TextureOptions::NEAREST_REPEAT,
+            );
+            ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+            handle
+        });
+    let uv = |p: egui::Pos2| (p.to_vec2() * ctx.pixels_per_point() / texture.size_vec2()).to_pos2();
+    let area = egui::Rect::from_min_max(uv(rect.min), uv(rect.max));
+    let radius = if selected { 22 } else { 0 };
+    painter.add(
+        egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+            .with_texture(texture.id(), area),
+    );
 }

@@ -74,71 +74,53 @@ enum BluefinStyle {
 
 }
 
-/// A seamless, static grain. Adjacent samples differ by about half a code
-/// value, with larger variations across 4, 16 and 64 pixels. No per-frame noise.
+/// The three static materials are generated once for all Bluefin renderers.
+/// Keep image pixels aligned with backing pixels even on 2x/3x displays.
 enum BluefinGrain {
-    static let navy = tile(BluefinStyle.navy)
-    static let silver = tile(BluefinStyle.silver)
-    static let accent = tile(BluefinStyle.periwinkle)
-    // Compensate for the underlying native lens using sRGB interior samples.
-    // Leave specular edges and accessibility overrides to the system.
+    static let navy = UIImage(named: "bluefin_navy") ?? UIImage()
+    static let silver = UIImage(named: "bluefin_silver") ?? UIImage()
+    static let accent = UIImage(named: "bluefin_periwinkle") ?? UIImage()
+
+    // Compensate only for the calibrated tint of the native glass interior.
+    // Never filter, repeat at point scale, or re-synthesize the grain.
     #if os(iOS)
-    static let lightLens = tile(BluefinStyle.periwinkle, lift: 1)
-    static let darkLens = tile(BluefinStyle.periwinkle, lift: 1, greenLift: 0)
+    static let lightLens = lifted(1)
+    static let darkLens = lifted(1, green: 0)
     #else
-    static let lightLens = tile(BluefinStyle.periwinkle, lift: 2)
+    static let lightLens = lifted(2)
     static let darkLens = accent
     #endif
 
-    private static func tile(_ color: UInt32, lift: Int = 0, greenLift: Int? = nil) -> UIImage {
-        let side = 256
-        var pixels = [UInt8](repeating: 255, count: side * side * 4)
-        var field = [Double](repeating: 0, count: side * side)
-        var seed: UInt32 = 0xd31f7a6b
-        let accent = color == BluefinStyle.periwinkle
-        let octaves = accent ? [(1, 0.96), (4, 1.32), (8, 0.74), (32, 0.32)]
-                              : [(1, 0.52), (4, 0.66), (16, 0.55), (64, 0.35)]
-        for (size, amplitude) in octaves {
-            let n = side / size
-            let values = (0..<(n*n)).map { _ -> Double in
-                seed = 1664525 &* seed &+ 1013904223
-                return (Double(seed) / Double(UInt32.max) * 2 - 1) * amplitude
-            }
-            for y in 0..<side {
-                let v = Double(y % size) / Double(size)
-                let a = (y / size) * n
-                let b = (a + n) % (n * n)
-                for x in 0..<side {
-                    let u = Double(x % size) / Double(size)
-                    let i = x / size, j = (i + 1) % n
-                    let left = values[a+i] * (1-v) + values[b+i] * v
-                    let right = values[a+j] * (1-v) + values[b+j] * v
-                    field[y*side+x] += left * (1-u) + right * u
-                }
-            }
+    private static func lifted(_ lift: UInt8, green: UInt8? = nil) -> UIImage {
+        guard let image = accent.cgImage,
+              let context = CGContext(data: nil, width: image.width, height: image.height,
+                  bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let data = context.data else { return accent }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let pixels = data.assumingMemoryBound(to: UInt8.self)
+        for i in stride(from: 0, to: context.bytesPerRow * image.height, by: 4) {
+            pixels[i] += lift
+            pixels[i + 1] += green ?? lift
+            pixels[i + 2] += lift
         }
-        let components = [Int(color >> 16), Int((color >> 8) & 255), Int(color & 255)]
-        // Keep the three channels correlated. The blue channel varies less in the reference.
-        let gain = accent ? [1.1, 1.0, 0.78] : [1.0, 1.0, 1.0]
-        let center = field.reduce(0, +) / Double(field.count)
-        for (i, offset) in field.enumerated() {
-            for c in 0..<3 {
-                pixels[i*4+c] = UInt8(clamping: components[c] + (c == 1 ? (greenLift ?? lift) : lift) + Int(((offset-center) * gain[c]).rounded()))
-            }
-        }
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
-              let image = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
-                 bytesPerRow: side*4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return UIImage() }
-        // Grain is defined in reference pixels. On a Retina screen its
-        // features should remain fine, even on a small sidebar selection.
-        #if os(tvOS)
-        let density: CGFloat = 1
-        #else
-        let density: CGFloat = accent ? 3 : 2
-        #endif
-        return UIImage(cgImage: image, scale: density, orientation: .up)
+        return context.makeImage().map { UIImage(cgImage: $0) } ?? accent
+    }
+
+    static func paint(_ image: UIImage, scale: CGFloat) -> ImagePaint {
+        ImagePaint(image: Image(uiImage: image).interpolation(.none),
+                   scale: image.scale / max(scale, 1))
+    }
+}
+
+struct BluefinMaterial: View {
+    let tile: UIImage
+    @Environment(\.displayScale) private var scale
+
+    var body: some View {
+        Rectangle().fill(BluefinGrain.paint(tile, scale: scale))
+            .accessibilityHidden(true).allowsHitTesting(false)
     }
 }
 
@@ -148,8 +130,7 @@ struct BluefinBackground: View {
     var body: some View {
         BluefinStyle.background.overlay {
             if contrast == .standard {
-                Image(uiImage: scheme == .dark ? BluefinGrain.navy : BluefinGrain.silver)
-                    .resizable(resizingMode: .tile).allowsHitTesting(false).accessibilityHidden(true)
+                BluefinMaterial(tile: scheme == .dark ? BluefinGrain.navy : BluefinGrain.silver)
             }
         }.ignoresSafeArea()
     }
@@ -238,7 +219,7 @@ struct BluefinSelection<S: InsettableShape>: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
     private var grain: some View {
-        Image(uiImage: BluefinGrain.accent).resizable(resizingMode: .tile)
+        BluefinMaterial(tile: BluefinGrain.accent)
     }
     @ViewBuilder private var surface: some View {
         if contrast == .increased || reduced {
@@ -248,8 +229,7 @@ struct BluefinSelection<S: InsettableShape>: View {
             if #available(iOS 26, tvOS 26, macOS 26, watchOS 26, *) {
                 Color.clear.glassEffect(.regular.tint(BluefinStyle.brand), in: shape)
                     .overlay {
-                        Image(uiImage: scheme == .light ? BluefinGrain.lightLens : BluefinGrain.darkLens)
-                            .resizable(resizingMode: .tile)
+                        BluefinMaterial(tile: scheme == .light ? BluefinGrain.lightLens : BluefinGrain.darkLens)
                             .mask { shape.inset(by: 1.5).fill(.primary).blur(radius: 1.4) }
                             .opacity(0.84)
                     }

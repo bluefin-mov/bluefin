@@ -43,3 +43,6 @@ inherits = "release"
 opt-level = "s"
 strip = "debuginfo"
 panic = "abort"
+
+[dev-dependencies]
+png = "0.18"

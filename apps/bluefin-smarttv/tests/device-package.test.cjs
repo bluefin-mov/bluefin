@@ -11,6 +11,7 @@ function fixture(t){
  write('apps/bluefin-smarttv/platforms/tizen/platform.js','native platform fixture');
  write('apps/bluefin-smarttv/platforms/tizen/config.xml','<widget/>');
  for(const name of ['bluefin-connect-light.svg','bluefin-connect-dark.svg'])write('apps/bluefin-universal/assets/'+name,'approved fixture bytes '+name);
+ fs.cpSync(path.resolve(__dirname,'../../bluefin-universal/assets/material'),path.join(repo,'apps/bluefin-universal/assets/material'),{recursive:true});
  write('apps/bluefin-universal/media-worker.js','worker fixture');
  write('apps/bluefin-universal/media-relationships.js','shared exact media relationships fixture');
  write('apps/bluefin-smarttv/vega/HLS-LICENSE.txt','retained HLS license fixture');
@@ -32,6 +33,11 @@ test('common-TV assembly includes the standalone engine, exact logos, media work
   assert(proof.files.some(x=>x.path===file),file);
  for(const name of ['bluefin-connect-light.svg','bluefin-connect-dark.svg'])
   assert.deepEqual(fs.readFileSync(path.join(f.out,'assets',name)),fs.readFileSync(path.join(f.repo,'apps/bluefin-universal/assets',name)));
+ for(const name of ['bluefin_navy.png','bluefin_silver.png','bluefin_periwinkle.png']){
+  const file='assets/material/'+name;
+  assert(proof.files.some(x=>x.path===file),file);
+  assert.deepEqual(fs.readFileSync(path.join(f.out,file)),fs.readFileSync(path.join(f.repo,'apps/bluefin-universal',file)));
+ }
  assert.throws(()=>stage(f.repo,f.wasm,f.engine,'tizen',f.out),/new output/);
 });
 test('common-TV assembly refuses changed engine bytes before creating the output',t=>{

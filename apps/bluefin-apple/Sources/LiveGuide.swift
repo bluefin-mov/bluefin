@@ -623,7 +623,7 @@ struct LiveGuideView: View {
         #endif
         .background(alignment: .leading) {
             // Paint behind programme labels, only across the visible elapsed interval.
-            Image(uiImage: BluefinGrain.accent).resizable(resizingMode: .tile)
+            BluefinMaterial(tile: BluefinGrain.accent)
                 .frame(width: elapsedWidth, height: rowHeight).clipped()
                 .offset(x: visibleStart).allowsHitTesting(false).accessibilityHidden(true)
         }

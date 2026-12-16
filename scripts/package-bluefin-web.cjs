@@ -73,7 +73,16 @@ function packageWeb(engineInput,output,sourceRoot){
  }
  const wasm=read(engineInput,'bluefin_universal_bg.wasm');
  if(wasm.length<8||!wasm.subarray(0,4).equals(Buffer.from([0,97,115,109])))throw Error('The admitted Wasm artifact is invalid.');
- const css=read(app,'bluefin.css'),cssName=hashed('bluefin.css',css);
+ const materials=[];
+ let styles=read(app,'bluefin.css').toString('utf8');
+ for(const tint of ['navy','silver','periwinkle']){
+  const name='bluefin_'+tint+'.png',prefix='./assets/material/';
+  if(!styles.includes(prefix+name))continue;
+  const tile=read(app,'assets/material/'+name),versioned=hashed(name,tile);
+  materials.push([versioned,tile]);
+  styles=styles.split(prefix+name).join(prefix+versioned);
+ }
+ const css=Buffer.from(styles),cssName=hashed('bluefin.css',css);
  const install=installPage(app,cssName);
  const icon=read(app,'assets/bluefin-app-512.png'),iconName=hashed('bluefin-app-512.png',icon);
  const webManifest=replace(read(app,'manifest.webmanifest').toString('utf8'),
@@ -109,6 +118,7 @@ function packageWeb(engineInput,output,sourceRoot){
  let index=read(app,'index.html').toString('utf8');
  if(/<base(?:\s|>)/i.test(index))throw Error('The document base must remain at its deployment root.');
  write(output,cssName,css);
+ for(const [name,tile] of materials)write(output,'assets/material/'+name,tile);
  index=replace(index,'./bluefin.css','./'+cssName,'stylesheet');
  const publicLive=read(app,'assets/public-live.json'),publicLiveName=hashed('public-live.json',publicLive);
  write(output,'assets/'+publicLiveName,publicLive);

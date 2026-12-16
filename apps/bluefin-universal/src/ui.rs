@@ -2553,13 +2553,14 @@ impl eframe::App for Bluefin {
             .window(ctx, self.model.session.as_ref());
         let connected = self.model.session.is_some() || self.model.fixture;
         let wide = ctx.content_rect().width() > ctx.content_rect().height();
+        theme::material(&ctx.layer_painter(egui::LayerId::background()), ctx.content_rect(), false);
         if wide && (connected || cfg!(not(target_arch = "wasm32"))) {
             egui::SidePanel::left("library-navigation")
                 .exact_width((ctx.content_rect().width() * 0.23).clamp(182.0, 310.0))
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(ctx.style().visuals.window_fill)
+                        .fill(egui::Color32::TRANSPARENT)
                         .inner_margin(16),
                 )
                 .show(ctx, |ui| {
@@ -2576,7 +2577,7 @@ impl eframe::App for Bluefin {
         egui::TopBottomPanel::top("toolbar")
             .frame(
                 egui::Frame::new()
-                    .fill(ctx.style().visuals.window_fill)
+                    .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(16),
             )
             .show(ctx, |ui| {
@@ -2651,6 +2652,7 @@ impl eframe::App for Bluefin {
         #[cfg(not(target_arch = "wasm32"))]
         if !wide {
             egui::TopBottomPanel::bottom("portrait-navigation")
+                .frame(egui::Frame::new().inner_margin(6))
                 .show(ctx, |ui| self.navigation(ui, true));
         }
         let display = self
@@ -2694,7 +2696,7 @@ impl eframe::App for Bluefin {
                         });
                 });
         }
-        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(if wide {24} else {16})).show(ctx,|ui|{
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).fill(egui::Color32::TRANSPARENT).inner_margin(if wide {24} else {16})).show(ctx,|ui|{
             #[cfg(not(target_arch = "wasm32"))]
             {
                 // Also service initialization/retirement with no visible player.

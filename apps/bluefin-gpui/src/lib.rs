@@ -98,6 +98,7 @@ struct Bluefin {
     mark: Arc<RenderImage>,
     light_mark: Arc<RenderImage>,
     selection: Arc<RenderImage>,
+    materials: [std::sync::OnceLock<Arc<RenderImage>>; 2],
     appearance: Option<WindowAppearance>,
 }
 impl Bluefin {
@@ -149,7 +150,8 @@ impl Bluefin {
             spring: decode(include_bytes!("../assets/spring.jpg")),
             pride: decode(include_bytes!("../assets/pride-audiobook.jpg")),
             pride_solo: decode(include_bytes!("../assets/pride-audiobook-solo.jpg")),
-            selection: image_for(texture::selection()),
+            selection: decode(texture::ACCENT),
+            materials: Default::default(),
             appearance: None,
             light_mark: {
                 let mut pixels = image::load_from_memory(include_bytes!(
@@ -532,7 +534,17 @@ impl Bluefin {
             .hover(|d| d.bg(rgba((ink << 8) | 40)))
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(label.into())
+            .relative()
+            .when(
+                match id {
+                    "hero-play" | "detail-activate" => true,
+                    "discover-mode" => !self.all_titles,
+                    "all-titles-mode" => self.all_titles,
+                    _ => false,
+                },
+                |button| button.child(texture::layer(&self.selection, 1000.)),
+            )
+            .child(div().relative().child(label.into()))
     }
     fn nav(&self, side: bool, compact: bool, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let tint = |alpha| rgba((ink << 8) | alpha);
@@ -599,14 +611,9 @@ impl Bluefin {
                     .relative()
                     .overflow_hidden()
                     .when(selected, |d| {
-                        d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)).child(
-                            img(self.selection.clone())
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .object_fit(ObjectFit::Cover)
-                                .rounded_full(),
-                        )
+                        d.bg(rgb(PERIWINKLE))
+                            .text_color(rgb(NAVY))
+                            .child(texture::layer(&self.selection, 1000.))
                     })
                     .when(selected && self.in_menu, |d| {
                         d.border_2().border_color(rgb(ink))
@@ -887,13 +894,7 @@ impl Bluefin {
                                 .rounded(px(24.))
                                 .overflow_hidden()
                                 .bg(rgb(PERIWINKLE))
-                                .child(
-                                    img(self.selection.clone())
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full()
-                                        .rounded(px(24.)),
-                                )
+                                .child(texture::layer(&self.selection, 24.))
                                 .child(
                                     div()
                                         .relative()
@@ -990,14 +991,7 @@ impl Bluefin {
                     }));
                 } else {
                     cover = cover
-                        .child(
-                            img(self.selection.clone())
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .object_fit(ObjectFit::Cover)
-                                .rounded_xl(),
-                        )
+                        .child(texture::layer(&self.selection, 12.))
                         .child(
                             div()
                                 .relative()
@@ -1119,6 +1113,7 @@ impl Bluefin {
                 .as_ref()
                 .map_or(self.shelf.title(), |t| t.title.as_str())
         };
+        let home = self.shelf == Shelf::Home && self.parent.is_none();
         header = header.child(
             div()
                 .flex()
@@ -1133,6 +1128,30 @@ impl Bluefin {
                         .font_weight(FontWeight::BOLD)
                         .child(title.to_owned()),
                 )
+                .when(home, |d| {
+                    d.child(
+                        self.button(
+                            "home-layout",
+                            if self.all_titles {
+                                "Discover"
+                            } else {
+                                "All titles"
+                            },
+                            ink,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.all_titles = !this.all_titles;
+                            if !this.all_titles {
+                                this.sort = Sort::Featured;
+                                this.source.clear();
+                                this.category.clear();
+                            }
+                            this.selected = 0;
+                            this.reset_scroll();
+                            cx.notify();
+                        })),
+                    )
+                })
                 .when(
                     self.shelf != Shelf::Search
                         && self.shelf != Shelf::More
@@ -1176,7 +1195,7 @@ impl Bluefin {
                 }),
             ));
         }
-        if self.parent.is_none() && self.shelf != Shelf::Search {
+        if !home && self.parent.is_none() && self.shelf != Shelf::Search {
             header = header.child(
                 div()
                     .flex()
@@ -1221,7 +1240,7 @@ impl Bluefin {
                         .text_sm()
                         .child("Every chapter supplied by the publisher, in its original order."),
                 );
-        } else {
+        } else if !home || self.all_titles {
             let mut categories = Vec::new();
             for item in self.items.iter().filter(|t| {
                 t.parent.is_none()
@@ -1417,6 +1436,7 @@ impl Bluefin {
                 let edition = editions::index(first.shelf).is_some();
                 if let Some(art) = self.artwork(first) {
                     let tile = (*first).clone();
+                    let detail = tile.clone();
                     header = header.child(
                         div()
                             .id("hero")
@@ -1438,32 +1458,51 @@ impl Bluefin {
                                     .gap_3()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("FROM YOUR PUBLIC LIBRARY"),
-                                    )
-                                    .child(
-                                        div()
                                             .text_size(px(if compact { 28. } else { 42. }))
                                             .line_height(px(if compact { 36. } else { 50. }))
                                             .font_weight(FontWeight::BOLD)
+                                            .line_clamp(2)
+                                            .text_ellipsis()
                                             .child(first.title.clone()),
                                     )
-                                    .child(div().text_sm().child(if edition {
-                                        first.subtitle.clone()
-                                    } else {
-                                        first.description.clone()
-                                    }))
+                                    .child(div().text_sm().line_clamp(2).text_ellipsis().child(
+                                        if edition || (compact && !portrait) {
+                                            first.subtitle.clone()
+                                        } else {
+                                            first
+                                                .description
+                                                .split_inclusive(". ")
+                                                .next()
+                                                .unwrap_or("")
+                                                .trim()
+                                                .to_owned()
+                                        },
+                                    ))
                                     .child(
-                                        div().flex().child(
-                                            self.button("hero-play", first.action.label(), ink)
-                                                .bg(rgb(PERIWINKLE))
-                                                .text_color(rgb(NAVY))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.activate(tile.clone(), cx);
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                self.button("hero-play", first.action.label(), ink)
+                                                    .bg(rgb(PERIWINKLE))
+                                                    .text_color(rgb(NAVY))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.activate(tile.clone(), cx);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                self.button("hero-details", "Details", ink)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.detail = Some(detail.clone());
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(
@@ -2104,6 +2143,9 @@ impl Render for Bluefin {
         if self.player.is_some() {
             return root.child(self.playback(w, cx));
         }
+        let material = self.materials[dark as usize]
+            .get_or_init(|| decode(if dark { texture::NAVY } else { texture::SILVER }));
+        let root = root.relative().child(texture::layer(material, 0.));
         let menu = self.nav(side, compact, ink, cx).into_any_element();
         let page = if self.reader.is_some() {
             self.reader(ink, cx).into_any_element()
@@ -2165,10 +2207,15 @@ fn capture_layouts() {
     );
     for (name, width, height, tv, shelf) in [
         ("desktop", 1180., 760., false, Shelf::Home),
+        ("laptop-1x", 1180., 760., false, Shelf::Home),
+        ("phone-3x-dark", 390., 844., false, Shelf::Home),
         ("phone", 390., 844., false, Shelf::Home),
         ("tv", 1280., 720., true, Shelf::Home),
         ("landscape", 844., 390., false, Shelf::Home),
         ("dark", 844., 390., false, Shelf::Home),
+        ("desktop-dark", 1180., 760., false, Shelf::Home),
+        ("tv-dark", 1280., 720., true, Shelf::Home),
+        ("phone-dark", 390., 844., false, Shelf::Home),
         ("books", 1180., 760., false, Shelf::Books),
         ("books-phone", 390., 844., false, Shelf::Books),
         ("audiobooks", 1180., 760., false, Shelf::Audiobooks),
@@ -2187,7 +2234,7 @@ fn capture_layouts() {
                 cx.new(|cx| {
                     let mut root = Bluefin::new(w, cx);
                     root.television = tv;
-                    if name == "dark" {
+                    if name.ends_with("dark") {
                         root.appearance = Some(WindowAppearance::Dark);
                     }
                     root.preferences = Availability {
@@ -2233,6 +2280,13 @@ fn capture_layouts() {
                 })
             })
             .unwrap();
+        let scale = match name {
+            "laptop-1x" => 1.,
+            "phone-3x-dark" => 3.,
+            _ => 2.,
+        };
+        app.simulate_window_scale_factor_change(handle.into(), scale)
+            .unwrap();
         app.run_until_parked();
         handle
             .update(&mut app, |root, _, _| {
@@ -2244,8 +2298,29 @@ fn capture_layouts() {
             })
             .unwrap();
         let image = app.capture_screenshot(handle.into()).unwrap();
-        assert_eq!(image.width() * height as u32, image.height() * width as u32);
+        assert_eq!(
+            image.dimensions(),
+            ((width * scale) as u32, (height * scale) as u32)
+        );
         assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+        // Empty margins must match an unscaled, unfiltered crop of the
+        // shared material, including across both axes of the repeat.
+        let field = image::load_from_memory(if name.ends_with("dark") {
+            texture::NAVY
+        } else {
+            texture::SILVER
+        })
+        .unwrap()
+        .to_rgb8();
+        let top = (0..image.width()).flat_map(|x| (0..6).map(move |y| (x, y)));
+        let left = (0..image.height()).flat_map(|y| (0..6).map(move |x| (x, y)));
+        for (x, y) in top.chain(left) {
+            assert_eq!(
+                &image.get_pixel(x, y).0[..3],
+                &field.get_pixel(x % field.width(), y % field.height()).0,
+                "{name} changed the texture at {x},{y}"
+            );
+        }
         if width == 390. {
             let scale = image.width() as f32 / width;
             for slot in 0..5 {
@@ -2257,7 +2332,12 @@ fn capture_layouts() {
                     .flat_map(|y| (left..right).map(move |x| (x, y)))
                     .filter(|(x, y)| {
                         let p = image.get_pixel(*x, *y);
-                        u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]) < 200
+                        let value = u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]);
+                        if name.ends_with("dark") {
+                            value > 380
+                        } else {
+                            value < 200
+                        }
                     })
                     .count();
                 assert!(

@@ -66,8 +66,8 @@ cargo test --locked --features render-tests --lib
 ```
 
 The optional rendering test runs without a display using a WGPU adapter. It
-checks the aspect ratio, nonempty content and initial unclipped scroll position
-of seventeen light, dark, media, navigation and responsive captures. Optional
+checks the dimensions, content, initial scroll position and background pixels
+of 22 captures across light and dark layouts at 1×, 2× and 3×. Optional
 publisher tests verify a full text, two pages of each format and decoded covers.
 Set `BLUEFIN_RENDER_PUBLISHER=1` to include real publisher data in the two
 desktop book captures.
@@ -77,6 +77,23 @@ cargo test --locked --lib publisher_ -- --ignored
 mkdir -p /tmp/bluefin-renders
 BLUEFIN_RENDER_DIR=/tmp/bluefin-renders cargo test --locked --features render-tests --lib capture_layouts -- --ignored
 ```
+
+## Keep the texture consistent
+
+The checked-in PNGs in `../bluefin-universal/assets/material` are the shared
+backgrounds and selection tint. Each texel covers one physical pixel. Stretching
+the image to fit a view makes the grain look cloudy on large screens.
+The material test compares the Apple and Android copies byte for byte and
+checks the median colors, local brightness and tile edges.
+
+Normal builds need no reference images. To recalibrate with the four original
+1254 × 1254 light and dark PNGs, run `cargo run --locked --example material --`
+followed by all four paths. The generator samples only the blank margins,
+removes local shading, and limits brightness changes to one sRGB step.
+Periwinkle uses the dark grain over the wordmark color. Regenerate the
+platform icons on macOS with `swift ../bluefin-apple/tools/DrawIcon.swift --all`
+followed by the path to a staging directory. Review the generated assets
+before replacing the checked-in icons.
 
 ## Build for the web
 

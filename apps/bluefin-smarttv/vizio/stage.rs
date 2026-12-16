@@ -65,6 +65,17 @@ fn main() -> std::io::Result<()> {
         copy(engine.join(name), out.join("device-engine").join(name))?;
     }
     fs::create_dir(out.join("assets"))?;
+    fs::create_dir(out.join("assets/material"))?;
+    for name in [
+        "bluefin_navy.png",
+        "bluefin_silver.png",
+        "bluefin_periwinkle.png",
+    ] {
+        copy(
+            universal.join("assets/material").join(name),
+            out.join("assets/material").join(name),
+        )?;
+    }
     for name in ["bluefin-connect-light.svg", "bluefin-connect-dark.svg"] {
         copy(
             universal.join("assets").join(name),
