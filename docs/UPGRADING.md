@@ -16,7 +16,7 @@ skip releases, read the section of every release you skip.
 
 Adopting a Jellyfin database migrates it in place, and Jellyfin is not guaranteed to open it
 again: never start Jellyfin on it. There are two ways back to Jellyfin, with their steps and what
-is and is not tested in [Export to Jellyfin](INSTALL.md#export-to-jellyfin). One is
+is and is not tested in [Export to Jellyfin](EXPORT.md). One is
 `ferrofin-server export-jellyfin` (Ferrofin 1.6.0 or later): it copies a stopped data directory,
 without changing it, into a new one that Jellyfin 12.4's docker image starts on, and lists what
 it leaves behind in a loss report. The other is restoring the `jellyfin.db.pre-ferrofin` copy
