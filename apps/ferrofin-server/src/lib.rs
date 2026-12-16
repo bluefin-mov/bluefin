@@ -27,6 +27,7 @@ mod encoding_options;
 mod existing_database;
 pub mod export_cmd;
 pub mod listen;
+pub mod local;
 mod log_file;
 mod log_lines;
 pub mod media_encoding;
@@ -230,6 +231,7 @@ async fn shutdown_signal(
 
     let reason = tokio::select! {
         _ = shutdown_rx => "api",
+        () = local::wait_for_shutdown(signals.local_host.as_deref()) => "desktop",
         () = terminate => "sigterm",
         () = interrupt => "sigint",
     };
@@ -364,9 +366,15 @@ async fn run_lifetimes(
     // The OS signal streams are created ONCE: a signal delivered while no
     // stream exists is dropped, so per-lifetime streams would lose a
     // `docker stop` that lands during the rebuild window of a restart.
-    let signals = Signals::install();
-    let iroh_config = bluefin_iroh_server::Config::from_env()?;
-    let mesh_config = mesh_connect::Config::from_env()?;
+    let signals = Signals::install(config.local_host.clone());
+    let (iroh_config, mesh_config) = if config.local_host.is_some() {
+        (None, None)
+    } else {
+        (
+            bluefin_iroh_server::Config::from_env()?,
+            mesh_connect::Config::from_env()?,
+        )
+    };
     loop {
         let started = std::time::Instant::now();
         match serve_once(
@@ -759,6 +767,9 @@ async fn serve_once(
                 "seeded default administrator with the configured password"
             );
         }
+        SeedOutcome::SeededPasswordless { .. } if config.local_host.is_some() => {
+            tracing::info!("waiting for first-run setup by the local desktop client");
+        }
         SeedOutcome::SeededPasswordless { username } => {
             // Matches Jellyfin's fresh-install default: the admin has no password
             // yet. Complete setup in the browser (the web wizard sets it) or set
@@ -948,6 +959,10 @@ async fn serve_once(
         .as_ref()
         .map(|_| lifetime_app(router.clone(), &wired.base_url, None));
     let app = lifetime_app(router, &wired.base_url, https_redirect(&wired));
+    let app = match &config.local_host {
+        Some(host) => host.restrict_origin(app, Arc::clone(&wired.configuration)),
+        None => app,
+    };
     let (mesh_stop, mesh_rx) = tokio::sync::watch::channel(false);
     let mesh_job = mesh.zip(mesh_app).map(|(bound, app)| {
         let state = wired.state.clone();
@@ -979,6 +994,9 @@ async fn serve_once(
     serving.serve(https_listeners, &app);
     // `ready` is this lifetime's own, so this is its only `set`.
     let _ = ready.set(app);
+    if let Some(host) = &config.local_host {
+        host.ready.notify_one();
+    }
     boot_stage(started, "ready");
     tracing::info!(
         addresses = ?addresses,
@@ -1536,6 +1554,11 @@ impl Serving {
 async fn bind_http_listeners(
     config: &Config,
 ) -> anyhow::Result<(Vec<listen::Listener>, Vec<SocketAddr>, u16)> {
+    if let Some(host) = &config.local_host {
+        let listener = host.listener(config)?;
+        let addr = listener.local_addr()?;
+        return Ok((vec![listener], vec![addr], addr.port()));
+    }
     // The same saved network settings `build_app_state` gives the shared
     // network manager, read before it exists.
     let paths = bootstrap::application_paths(config);
@@ -1654,6 +1677,7 @@ fn boot_tree_roots(config: &Config) -> ferrofin_core::backup::TreeRoots {
 #[derive(Clone)]
 struct Signals {
     streams: Arc<tokio::sync::Mutex<SignalStreams>>,
+    local_host: Option<Arc<local::LocalHost>>,
     /// Set once any signal has been observed: the loop must exit even if an
     /// API restart was requested in the same drain.
     fired: Arc<std::sync::atomic::AtomicBool>,
@@ -1667,7 +1691,7 @@ struct SignalStreams {
 }
 
 impl Signals {
-    fn install() -> Self {
+    fn install(local_host: Option<Arc<local::LocalHost>>) -> Self {
         #[cfg(unix)]
         let stream = |kind: tokio::signal::unix::SignalKind, name: &str| {
             match tokio::signal::unix::signal(kind) {
@@ -1679,6 +1703,7 @@ impl Signals {
             }
         };
         Self {
+            local_host,
             streams: Arc::new(tokio::sync::Mutex::new(SignalStreams {
                 #[cfg(unix)]
                 sigterm: stream(tokio::signal::unix::SignalKind::terminate(), "SIGTERM"),

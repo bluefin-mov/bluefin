@@ -137,18 +137,13 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         )
         .map_err(|_| "Navigation order could not be saved".into())
 }
-pub struct Pending {
-    result: std::rc::Rc<std::cell::RefCell<Option<Result<Value, String>>>>,
-    controller: web_sys::AbortController,
-}
-impl Pending {
-    pub fn poll(&self) -> Option<Result<Value, String>> {
-        self.result.borrow_mut().take()
-    }
-}
-impl Drop for Pending {
+pub type Pending = super::instance::Job<Value>;
+
+// Dropping the Rust future must also cancel the underlying browser request.
+struct RequestGuard(web_sys::AbortController);
+impl Drop for RequestGuard {
     fn drop(&mut self) {
-        self.controller.abort();
+        self.0.abort();
     }
 }
 async fn public_read(input: &Value, signal: &web_sys::AbortSignal) -> Result<Value, String> {
@@ -205,21 +200,8 @@ async fn public_read(input: &Value, signal: &web_sys::AbortSignal) -> Result<Val
 }
 pub fn read_book(item: &Tile) -> Result<Pending, String> {
     let input = preferences()?.book_request(item)?;
-    let state = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let controller =
-        web_sys::AbortController::new().map_err(|_| "Can't prepare the source request")?;
-    let signal = controller.signal();
-    let pending = Pending {
-        result: state.clone(),
-        controller,
-    };
-    wasm_bindgen_futures::spawn_local(async move {
-        let result = public_read(&input, &signal).await.and_then(|response| {
-            bluefin_catalog::free_books::complete_response(&input, &response).map_err(str::to_owned)
-        });
-        *state.borrow_mut() = Some(result);
-    });
-    Ok(pending)
+    // The reader validates the complete response against current preferences.
+    edition(input)
 }
 pub fn guide() -> Result<Pending, String> {
     if !preferences()?.live {
@@ -230,16 +212,27 @@ pub fn guide() -> Result<Pending, String> {
     )
 }
 pub fn edition(input: Value) -> Result<Pending, String> {
-    let state = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let controller =
-        web_sys::AbortController::new().map_err(|_| "Can't prepare the source request")?;
-    let signal = controller.signal();
-    let pending = Pending {
-        result: state.clone(),
-        controller,
-    };
-    wasm_bindgen_futures::spawn_local(async move {
-        *state.borrow_mut() = Some(public_read(&input, &signal).await);
+    let guard = RequestGuard(
+        web_sys::AbortController::new().map_err(|_| "Can't prepare the source request")?,
+    );
+    Ok(super::instance::run(async move {
+        let result = public_read(&input, &guard.0.signal()).await;
+        drop(guard);
+        result
+    }))
+}
+
+pub async fn delay(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if web_sys::window()
+            .and_then(|w| {
+                w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+                    .ok()
+            })
+            .is_none()
+        {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        }
     });
-    Ok(pending)
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }

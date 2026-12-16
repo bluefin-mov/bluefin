@@ -15,3 +15,5 @@ Secrets.xcconfig
 *.pem
 Private/
 BluefinPersonal.xcodeproj/
+/GPUIWeb/dist/
+/GPUIWeb/.staging.*/

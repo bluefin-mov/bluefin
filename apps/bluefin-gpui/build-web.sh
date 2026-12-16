@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Stage the modules together so an old binding never ships with a newer Wasm file.
+set -euo pipefail
+cd "$(dirname "$0")"
+target=${CARGO_TARGET_DIR:-target}
+dest=${1:-dist}
+if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "Choose a new output directory." >&2
+    exit 1
+fi
+mkdir -p "$(dirname "$dest")"
+stage=$(mktemp -d "$dest.build.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+root=$(cd ../.. && pwd -P)
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src/bluefin --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rust"
+export BLUEFIN_MESH_POLICY_JSON=${BLUEFIN_MESH_POLICY_JSON:-$(cat ../bluefin-universal/mesh-policy.json)}
+cargo +nightly build --profile web-release --locked --lib --target wasm32-unknown-unknown
+wasm-bindgen --target web --no-typescript --out-dir "$stage" \
+    "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
+cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
+mv "$stage" "$dest"

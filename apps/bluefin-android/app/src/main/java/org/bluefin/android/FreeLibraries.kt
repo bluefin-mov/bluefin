@@ -41,7 +41,7 @@ private fun libraryReference(value: JSONObject, key: String, hosts: Set<String>?
     libraryText(value, key, 4096).also {
         require(if (external) externalSourceHttps(it) else catalogPublicHttps(it) && (hosts == null || URI(it).host in hosts)) { "Invalid free library source" }
     }
-private fun sourceHosts(source: String) = when (source) {
+internal fun sourceHosts(source: String) = when (source) {
     "blender" -> setOf("peach.blender.org", "durian.blender.org", "video.blender.org")
     "incompetech" -> setOf("incompetech.com")
     "commons" -> setOf("commons.wikimedia.org")

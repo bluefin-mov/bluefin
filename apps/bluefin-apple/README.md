@@ -28,6 +28,80 @@ every device. Older 32-bit iOS hardware and Apple TV generations without tvOS
 cannot run these targets. Simulator success cannot qualify hardware decoding,
 HDR output, AirPlay, PiP, or Siri Remote behavior on a physical Apple TV.
 
+## Optional shared GPUI interface
+
+The iOS, iPadOS and Mac Catalyst apps can present the same Rust GPUI
+WebAssembly release as the browser. From this directory, stage the contents
+of a trusted Bluefin GPUI web release before the normal Xcode build.
+
+```sh
+tools/stage-gpui-web.sh /path/to/bluefin-gpui-web
+xcodegen generate
+```
+
+Use the unpacked release directory containing `index.html`, `bluefin_gpui.js`,
+`bluefin_gpui_bg.wasm`, `LICENSE` and `font-notices.txt`. Releases that import
+wasm-bindgen snippets also need `snippets/<package-hash>/*.js` and
+`media-worker.js`. The stager copies the referenced modules with their relative
+paths intact. It uses the release README for credits or the adjacent GPUI
+source README if necessary. Generated files in `GPUIWeb/dist` are ignored by
+Git. A fresh checkout without staged assets retains the native app alone.
+
+In **Settings → Experimental**, choose **Open Bluefin GPUI**. In a release
+with the **Bluefin Connect** action, tap it to open the native Connect sheet
+for the current account. Choose **Show my code** there to create an invitation,
+or scan or enter another device’s code. Scanning requires an iPhone or iPad.
+Dismiss Connect to resume GPUI. Use **Done** in GPUI to return to the Apple
+interface.
+
+The shared client can detect this host with
+`window.location.protocol === 'bluefin-gpui:'`. During the tap, dispatch
+`window.dispatchEvent(new Event('bluefin-connect'))`. A main-frame script
+in WebKit’s isolated content world checks user activation and sends only
+`null` to Swift. The host requires the exact active document and session
+origin. This one-way action only presents the native sheet. Invitations, QR
+images, codes and account credentials stay in the Apple app.
+
+WebKit runs the bundled client on a fresh app-only origin with temporary
+storage for each presentation. Source choices
+and navigation order are independent of Apple settings. Only reviewed
+HTTPS media hosts can supply playback. Publisher links require confirmation.
+Some media may fail if the provider redirects to a different host.
+
+The adapter exposes no network listener or server proxy.
+Connected accounts, service-worker streaming, remote book
+pages, full text and live schedules that need a server remain unavailable in
+this view. Use the native interface for those features. The media worker ships
+alongside its modules but cannot run on this private origin. The tvOS SDK
+has no WKWebView, and the pinned GPUI platform crate has no UIKit backend.
+Apple TV keeps its native interface and excludes the web bundle.
+
+For the focused app-hosted checks, use the matching simulator Rust archive
+and the normal Apple legal resources tool and file lists. The build helpers
+prepare these automatically. For a direct Xcode invocation from this directory,
+set `CACHE` to an absolute build directory outside the checkout, `SIMULATOR_ID`
+to an arm64 iOS simulator ID and `IOS_SIM_LIB` to the Rust archive directory.
+
+```sh
+cargo build --release --locked --manifest-path ../../gates/apple-legal-resources/Cargo.toml \
+  --target-dir "$CACHE/legal"
+LEGAL="$CACHE/legal/release/bluefin-legal-resources"
+"$LEGAL" --xcode-filelists "$PWD/../../docs/legal/bluefin-clients" "$CACHE/lists"
+xcodebuild -project Bluefin.xcodeproj -scheme Bluefin \
+  -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath "$CACHE/ios" \
+  ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
+  BLUEFIN_RUST_LIB_DIR="$IOS_SIM_LIB" BLUEFIN_LEGAL_RESOURCES_TOOL="$LEGAL" \
+  BLUEFIN_LEGAL_FILELIST_DIR="$CACHE/lists" test -only-testing:BluefinTests/GPUIWebHostTests
+```
+
+With assets staged, the app-hosted tests wait for the GPUI canvas and input
+handler, check the Connect event with and without simulated user activation,
+verify script and connection restrictions, then reorder two tabs through
+Rust's keyboard handler. Check for zero skipped tests when validating a
+packaged build. To test an updated bundle, repeat the staging command and
+the Xcode test above. Check the button itself by tapping **Bluefin Connect**
+once and confirming that **Enter a code** and **Show my code** are available.
+
 ## Build with Xcode
 
 Install Xcode and XcodeGen. The Rust workspace is standalone, so building this

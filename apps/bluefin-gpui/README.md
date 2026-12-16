@@ -1,6 +1,8 @@
 # Bluefin GPUI
 
-An experimental desktop and browser app built from one Rust view. The production apps are still the default.
+The same Rust view runs on desktop and the web, including packaged WebAssembly
+hosts for Android, iPhone, iPad and Mac Catalyst. Apple TV still uses the
+native app. The desktop package includes the local library runtime.
 This target uses [Mesa Hills Research’s GPUI fork](https://github.com/mesa-hills-research/gpui)
 for the desktop and WebAssembly platform implementations.
 
@@ -52,7 +54,34 @@ title and Escape returns. `/` or Ctrl/Cmd–F opens Search. In Search, Escape,
 Enter or Down finishes editing. More, Sources and Guide also support arrow and
 Enter navigation. In the reader, Left/Right changes pages.
 
+## Connect and sources
+
+Use **Settings → Bluefin Connect** to show an invitation, enter a one-time
+code, or review linked devices. Scanning opens an invitation for confirmation.
+The mobile hosts open native Connect so the WebView never receives pairing
+credentials. Native playback remains available for signed-in users.
+
+**Settings → Sources** has the optional server address and password form for
+Jellyfin-compatible libraries, existing profile setup, and Plex linking.
+Plex uses a PIN approved at plex.tv/link. Its library, search and artwork
+requests stay in the session. Opening a Plex title hands off to Plex Web.
+Each Plex listing currently returns up to 100 items. A provider can see
+network requests to its service. Device pairing does not make them anonymous.
+
 ## Run on desktop
+
+For the combined app, use the [desktop packager](../bluefin-runtime/README.md).
+A new profile opens its private library automatically. The embedded service
+only listens on loopback. Adding a linked source leaves the device library
+available. Protected settings require an administrator account. Use a fresh
+directory for the output, then run the launcher from that directory.
+
+~~~sh
+python3 ../bluefin-runtime/package.py /tmp/Bluefin
+/tmp/Bluefin/bluefin
+~~~
+
+For the UI alone, run the commands below.
 
 Use a recent Rust toolchain, libmpv and the platform development libraries for
 GPUI. Linux uses X11, xkbcommon, xkbcommon-x11, fontconfig and a WGPU adapter.
@@ -67,7 +96,7 @@ cargo test --locked --features render-tests --lib
 
 The optional rendering test runs without a display using a WGPU adapter. It
 checks the dimensions, content, initial scroll position and background pixels
-of 22 captures across light and dark layouts at 1×, 2× and 3×. Optional
+of the captures across light and dark layouts at 1×, 2× and 3×. Optional
 publisher tests verify a full text, two pages of each format and decoded covers.
 Set `BLUEFIN_RENDER_PUBLISHER=1` to include real publisher data in the two
 desktop book captures.
@@ -102,23 +131,26 @@ The single-threaded web host does not require shared memory. Deploy the contents
 of the output directory together on a secure origin that serves WebAssembly.
 
 ```sh
-cargo +nightly build --locked --profile web-release --lib --target wasm32-unknown-unknown
-wasm-bindgen --target web --no-typescript --out-dir dist target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm
-cp index.html dist/
-cp ../bluefin-universal/assets/legal/font-notices.txt dist/
+./build-web.sh dist
 ```
+
+Serve the whole directory including the generated snippets, media worker,
+licenses and mesh policy. A deployment under `/web/bluefin/gpui/` can use
+its own origin for the library. The worker runs on HTTPS and has only this
+directory's scope. A standalone static host cannot run the native database
+or answer private API calls. Package this same output with the
+[Apple host](../bluefin-apple/README.md) or [Android host](../bluefin-android/README.md).
 
 ## Coverage
 
-The app remains an experimental migration target. Remote paging covers Books and
-Audiobooks. Other media currently use the reviewed starter catalog. It has no connected
-private library session, requests, pairing, sports, downloads, Sing, background
-transport or persistent reading progress. Full native mobile and TV builds still
-use the existing production hosts; TV mode here exercises a desktop layout and
-keyboard navigation. Browser IME and touch behavior still need testing on physical
-mobile devices. The GPUI sidebar approximates translucency with gradients; native
-Apple Liquid Glass remains in the Apple app. These builds do not replace any
-production launcher.
+The shared view supports signed-in library browsing, search, guide data,
+parent and child navigation, resumable playback on supported hosts, selected
+administration panels, and source management. Library and cover requests
+wake the view on completion. Leaving a pending publisher page cancels its
+requests. The mobile web hosts do not run an embedded server. Full DVR,
+requests, Sing, sports coverage, offline downloads and all server settings
+are still outside this view. The GPUI sidebar approximates translucency with
+gradients. Physical device behavior needs separate verification.
 
 The render suite captures desktop, phone, TV, landscape, dark, Movies, Music,
 Books, Audiobooks, All titles, Live, Guide, More, Sources and Search layouts. Policy tests cover source switches, removals,

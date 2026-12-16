@@ -6,6 +6,67 @@ The Gradle application can run the original synthetic demo without JNI. Live ope
 
 Generated output belongs in bounded build storage. Pass `-PbluefinBuildDir` and `-PbluefinJniDir`, and keep Gradle user/project caches outside the checkout. Do not put credentials or deployment settings into this tree.
 
+## Run the shared GPUI view on Android and Android TV
+
+Build [the GPUI web target](../bluefin-gpui/README.md#build-for-the-web) in a trusted output directory.
+Include the generated `snippets/` tree and `../bluefin-universal/media-worker.js` for the
+web build that imports the universal player. Supply the directory as an absolute path.
+From this Android project, with the SDK and Gradle environment configured, run
+
+```sh
+gradle --project-cache-dir "$ANDROID_BUILD/cache" \
+    -PbluefinBuildDir="$ANDROID_BUILD/output" -PbluefinJniDir="$BLUEFIN_JNI" \
+    -PbluefinGpuiWebDir="$GPUI_DIST" :app:assembleDebug :app:testDebugUnitTest
+```
+
+The opt-in APK opens the same Rust GPUI canvas on a fresh phone or TV launch. Touch
+and text input go to WebView. The D-pad moves selection, center activates it, Menu
+switches navigation focus and Search opens search. Tap **Bluefin Connect** or
+select it with the D-pad and press center to leave GPUI and open the native
+pairing screen. This alone never issues a code or starts pairing. Back first
+leaves fullscreen video, then sends Escape to GPUI. Press Back twice for native
+browsing, private media and background audio. Choose **More → Bluefin GPUI**
+to return. Incoming links, restored native screens and
+an existing native audio session stay with Android. Omit `bluefinGpuiWebDir`
+for the ordinary native-only launcher and APK assets.
+
+The host needs an accelerated Android System WebView with ES modules, WebAssembly,
+DOM storage and either WebGPU or WebGL2. The single-threaded GPUI target needs
+no shared memory. Startup checks for GPUI's initialized canvas and keyboard
+input after the graphics backend is ready. Missing WebView, renderer failure or
+a 30-second foreground startup timeout returns to Android. Browser playback
+depends on WebView's codec and HLS support.
+
+The build copies only the entry page, module, WASM, font notices, media worker
+and directly imported wasm-bindgen snippets. Build from trusted sources. Size,
+path and format checks do not authenticate code. The host serves those assets
+under `https://appassets.androidplatform.net/gpui/` by default. To enable public
+book, cover and guide requests, `bluefinPublicCatalogOrigin` may specify a
+dedicated trusted public HTTPS service. It then supplies the document origin
+and the exact anonymous `POST /Bluefin/Public/v1/read` endpoint. No library server
+or invitation chooses the origin. The packaged worker is scoped to `/gpui/` and
+cannot send upstream network requests. Private playback remains native.
+
+The packaged top document sets `document.documentElement.dataset.bluefinAndroid`
+to `'true'` before GPUI starts. The shared Connect action should dispatch
+`window.dispatchEvent(new Event('bluefin-connect'))` during user activation.
+Android transfers a dedicated [message port](https://developer.android.com/reference/android/webkit/WebView#postWebMessage(android.webkit.WebMessage,%20android.net.Uri))
+only to the main frame at the exact build origin. The host accepts only an empty
+signal while the packaged entry is active. Frames are blocked. No invitation,
+token, account data or pairing result crosses the port.
+
+After rebuilding the web target, rerun the same Gradle command to replace the
+bundled assets. On phone and TV, check that Connect opens the same screen as
+**More → Bluefin Connect**, Back returns to native browsing and reopening GPUI
+still works. With an older bundle that lacks the event, press Back twice and
+use the native Connect action.
+
+GPUI starts with the native public source switches, content country and reviewed
+title removals. Subsequent GPUI choices stay in WebView storage until those
+native settings change. There is no JavaScript bridge to account data, private
+files or native settings. Only deliberate publisher links can open an external
+app. Device testing is still required for rendering, IME, TV focus and playback.
+
 ## Mesh invitation connection
 
 Connect accepts an MC1 code or Bluefin invitation link, a photo, or an imported image/screenshot. Camera and image-picker actions depend on installed platform handlers; manual entry remains available on TV. The shared Rust decoder validates exactly one invitation before any connection starts. Captured photos use a private temporary provider and are removed after import or cancellation. Codes, passkey options and image bytes are excluded from saved-instance state.

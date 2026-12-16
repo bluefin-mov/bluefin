@@ -5,7 +5,7 @@ use crate::{err, offline::Dir, Result};
 use bluefin_mesh_connect::{
     native::peer_storage::{Operation, Reply, Request, MAX_BLOCK_BYTES},
     resource_grant::{Grant, Liveness, Scope, Subject},
-    storage_capacity::{permits, Quota, Usage},
+    storage_capacity::{permits, DiskSpace, Quota, Usage},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -401,21 +401,9 @@ impl Custody {
             operation,
         } = request;
         let data = match operation {
-            Operation::Put => {
-                // Account for the maximum transient metadata and full ingest
-                // regardless of whether the ciphertext matches an old block.
-                let required = DISK_FLOOR + bytes.len() as u64 + 2 * MAX_MANIFEST_BYTES as u64;
-                if self
-                    .dir
-                    .available_bytes()
-                    .map_err(|_| Error::Authentication)?
-                    < required
-                {
-                    return Err(Error::Authentication);
-                }
-                self.put(grant_id, generation, peer, now_ms, alias, bytes)
-                    .map(|()| Vec::new())
-            }
+            Operation::Put => self
+                .put(grant_id, generation, peer, now_ms, alias, bytes)
+                .map(|()| Vec::new()),
             Operation::Get => self.get(grant_id, generation, peer, now_ms, alias),
             Operation::Remove => self
                 .remove(grant_id, generation, peer, now_ms, alias)
@@ -442,21 +430,23 @@ impl Custody {
         if alias == [0; 32] || !(1..=MAX_BLOCK_BYTES).contains(&ciphertext.len()) {
             return Err(unavailable());
         }
+        // Recheck space under the owner lock, allowing for both metadata files.
+        let disk = DiskSpace {
+            free_bytes: self.dir.available_bytes()?,
+            reserve_bytes: DISK_FLOOR + 2 * MAX_MANIFEST_BYTES as u64,
+        };
         let block = Block::identify(ciphertext);
         if let Some(existing) = lease.objects.iter().find(|entry| entry.id == alias) {
-            if existing.block != Some(block) {
+            if existing.block != Some(block) || disk.after_write(block.len).is_none() {
                 return Err(unavailable());
             }
             self.read_block(block)?;
             return self.observe(now_ms);
         }
-        if lease
+        lease
             .quota()
-            .admit(lease.usage().ok_or_else(unavailable)?, block.len)
-            .is_none()
-        {
-            return Err(unavailable());
-        }
+            .remaining_after(lease.usage().ok_or_else(unavailable)?, block.len, disk)
+            .ok_or_else(unavailable)?;
         lease.objects.push(Alias {
             id: alias,
             block: Some(block),
@@ -744,6 +734,27 @@ mod tests {
             entries: 8,
         };
         store.issue(who, quota, budget, 4096, 128, 10, 100).unwrap()
+    }
+
+    #[test]
+    fn owner_rechecks_new_blocks_but_retries_do_not_need_more_quota() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let peer = subject(2);
+        let grant_id = issue(&mut store, peer);
+        let request = |alias, generation| Request {
+            grant_id,
+            generation,
+            alias: [alias; 32],
+            operation: Operation::Put,
+        };
+        let block = [42; 64];
+        assert!(store.apply(peer, 11, request(1, 1), &block).is_ok());
+        assert!(store.apply(peer, 12, request(2, 1), b"x").is_err());
+        assert!(store.apply(peer, 12, request(1, 2), &block).is_err());
+        assert!(store.apply(subject(3), 12, request(1, 1), &block).is_err());
+        assert!(store.apply(peer, 12, request(1, 1), &block).is_ok());
+        assert_eq!(store.manifest.leases[0].objects.len(), 1);
     }
 
     #[test]

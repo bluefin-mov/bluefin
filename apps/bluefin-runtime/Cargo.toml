@@ -1,0 +1,41 @@
+[package]
+name = "bluefin-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Desktop Bluefin launcher with the full Ferrofin server"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+ferrofin-server = { path = "../ferrofin-server" }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms", "background_threads"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+
+# Standalone Cargo roots must select the server workspace's reviewed sources.
+[patch.crates-io]
+iroh = { path = "../../vendor/iroh-server-1.4.2" }
+netwatch = { path = "../bluefin-apple/iroh-modern/vendor/netwatch-0.20.2" }
+netdev = { path = "../bluefin-apple/iroh-modern/vendor/netdev-0.47.0" }
+icu_collator = { path = "../../vendor/icu_collator" }
+sqlx-sqlite = { path = "../../vendor/sqlx-sqlite" }
+noq-proto = { path = "../bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

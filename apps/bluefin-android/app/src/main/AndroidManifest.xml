@@ -38,6 +38,9 @@
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/mesh_capture_paths" />
         </provider>
+        <activity android:name=".GpuiActivity" android:exported="false" android:enabled="@bool/bluefin_gpui_bundled"
+            android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize"
+            android:configChanges="uiMode|orientation|screenSize|smallestScreenSize" />
         <activity android:name=".MainActivity" android:exported="true" android:configChanges="uiMode|orientation|screenSize|smallestScreenSize"
             android:launchMode="singleTask">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent-filter>

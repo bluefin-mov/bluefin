@@ -3884,6 +3884,9 @@ struct SettingsView: View {
                     }
                 }
             }
+            #if os(iOS)
+            if GPUIWebSession.isBundled { GPUISettingsSection() }
+            #endif
             Section("Bluefin") {
                 NavigationLink(destination: AuthorizedUseView()) { Label("Libraries and rights", systemImage: "checkmark.shield") }
                 if !version.isEmpty { LabeledContentCompat("Version", value: version) }

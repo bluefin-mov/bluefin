@@ -9,13 +9,34 @@
   @media (prefers-color-scheme: dark) { :root { color: #a2acb0; background: #071828 } }
   html, body { width: 100%; height: 100%; margin: 0; overflow: hidden }
   canvas { display: block }
+  #media:not([hidden]) { position:fixed;inset:72px 2% auto;width:96%;height:calc(100% - 162px);z-index:10;background:#071828 }
+  #media-status:not(:empty) { position:fixed;bottom:8px;left:8px;z-index:11;background:#071828;color:#a2acb0 }
   #status { margin: 2rem }
 </style>
 <body>
+<video id="media" controls playsinline hidden></video><div id="media-status" role="status"></div>
 <div id="status" role="status">Opening Bluefin…</div>
 <script type="module">
+  // Consume the invitation once, before loading any module. The Rust parser
+  // verifies it locally and the user still has to confirm the connection.
+  let invitation = ''
+  if (location.hash.startsWith('#bluefin-connect=')) {
+    invitation = location.hash.slice('#bluefin-connect='.length)
+    try { history.replaceState(null, '', location.pathname + location.search) }
+    catch { invitation = '' }
+  }
+  globalThis.takeBluefinLaunch = () => {
+    const value = invitation
+    invitation = ''
+    return value
+  }
   const status = document.getElementById('status')
   try {
+    if ("serviceWorker" in navigator && location.protocol === "https:") {
+      navigator.serviceWorker.register("./media-worker.js", { scope: "./" }).catch(() => {
+        document.querySelector("#media-status").textContent = "Signed-in playback needs a secure media worker."
+      })
+    }
     const { default: start } = await import('./bluefin_gpui.js')
     await start()
     status.remove()

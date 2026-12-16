@@ -1006,6 +1006,8 @@ dependencies = [
  "bluefin-catalog",
  "bluefin-universal",
  "epaint_default_fonts",
+ "futures-channel",
+ "futures-util",
  "image",
  "js-sys",
  "mhr-gpui",
@@ -1013,9 +1015,12 @@ dependencies = [
  "png 0.18.1",
  "serde_json",
  "tokio",
+ "url",
+ "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zeroize",
 ]
 
 [[package]]

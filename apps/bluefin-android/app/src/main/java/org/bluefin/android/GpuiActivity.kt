@@ -1,0 +1,350 @@
+package org.bluefin.android
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.res.AssetManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
+import android.webkit.WebChromeClient
+import android.webkit.WebMessage
+import android.webkit.WebMessagePort
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/** One private host for the packaged Rust view on touch and remote devices. */
+class GpuiActivity : ComponentActivity() {
+    private lateinit var root: FrameLayout
+    private lateinit var policy: GpuiWebPolicy
+    private var web: WebView? = null
+    private var connectPort: WebMessagePort? = null
+    private var fullscreen: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var lease: VideoReaders.Lease? = null
+    private var ready = false
+    private var exitUntil = 0L
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (!resources.getBoolean(R.bool.bluefin_gpui_bundled)) { finish(); return }
+        policy = GpuiWebPolicy(getString(R.string.bluefin_public_catalog_origin))
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        root = FrameLayout(this)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val padding = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            if (fullscreen == null) view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+            else view.setPadding(0, 0, 0, 0)
+            insets
+        }
+        setContentView(root)
+        onBackPressedDispatcher.addCallback(this) { back() }
+        lifecycleScope.launch {
+            try {
+                MusicService.stopAndJoin()
+                if (isFinishing) return@launch
+                val seed = gpuiSourceSeed(FreeLibraryPreferences.read(this@GpuiActivity),
+                    PublicLivePreference.enabled(this@GpuiActivity))
+                val index = assets.open("gpui/index.html").bufferedReader().use { it.readText() }
+                val document = GpuiDocument(index, seed, policy)
+                val view = WebView(this@GpuiActivity)
+                web = view
+                configure(view, document)
+                root.addView(view)
+                view.requestFocus()
+                view.loadUrl(policy.entry)
+                // start() returns before GPUI asynchronously tries WebGPU and then
+                // WebGL2. Its input textarea appears only after a renderer exists.
+                var checks = 0
+                while (web === view && !isFinishing && !ready) {
+                    delay(250)
+                    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) continue
+                    if (++checks >= 120) { unavailable(); break }
+                    if (view.url != policy.entry) continue
+                    view.evaluateJavascript(STARTUP) { state ->
+                        if (web === view && !isFinishing && !ready) when (state) {
+                            "1" -> {
+                                if (view.url != policy.entry) return@evaluateJavascript
+                                try {
+                                    bindConnect(view)
+                                } catch (_: RuntimeException) {
+                                    unavailable()
+                                    return@evaluateJavascript
+                                }
+                                ready = true
+                                focusInput()
+                            }
+                            "-1" -> unavailable()
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                unavailable()
+            }
+        }
+    }
+
+    // postWebMessage transfers to the main frame only, with an exact target
+    // origin. Neither subresources nor other WebViews receive this endpoint.
+    private fun bindConnect(view: WebView) {
+        val (receiver, sender) = view.createWebMessageChannel()
+        connectPort = receiver
+        receiver.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+            override fun onMessage(port: WebMessagePort, message: WebMessage) {
+                if (web !== view || isFinishing || fullscreen != null ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                    !policy.acceptsConnect(view.url, message.data, !message.ports.isNullOrEmpty())) return
+                setResult(RESULT_OK)
+                finish()
+            }
+        })
+        view.postWebMessage(WebMessage("", arrayOf(sender)), Uri.parse(policy.origin))
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configure(view: WebView, document: GpuiDocument) {
+        view.setBackgroundColor(getColor(R.color.bluefin_icon_background))
+        view.isFocusableInTouchMode = true
+        view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        view.isSaveEnabled = false
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            safeBrowsingEnabled = true
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
+            // Rust creates the media element only for a user-selected play action.
+            mediaPlaybackRequiresUserGesture = false
+            cacheMode = WebSettings.LOAD_NO_CACHE
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
+        ServiceWorkerController.getInstance().setServiceWorkerClient(GpuiWorker(applicationContext.assets, policy))
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val route = policy.route(request.url.toString(), request.method, request.isForMainFrame, request.requestHeaders.keys)
+                if (route == GpuiRoute.NETWORK) return null
+                if (route == GpuiRoute.DENY) return denied()
+                if (route == GpuiRoute.WORKER) return workerScript(assets)
+                val stream = try {
+                    if (route == GpuiRoute.INDEX) document.html.byteInputStream()
+                    else assets.open("gpui/" + route.file)
+                } catch (_: IOException) { return denied() }
+                val headers = mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
+                    "Referrer-Policy" to "no-referrer", "Content-Security-Policy" to document.csp)
+                return WebResourceResponse(route.mime, if (route == GpuiRoute.WASM) null else "UTF-8",
+                    200, "OK", headers, stream)
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                if (request.method == "GET" && policy.publisher(url, request.isForMainFrame, request.hasGesture())) {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+                    runCatching { startActivity(intent) }.onFailure { message("No app could open this publisher.") }
+                }
+                // The initial loadUrl is the only navigation inside this WebView.
+                return true
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) unavailable()
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                destroyWebView()
+                unavailable()
+                return true
+            }
+        }
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                if (fullscreen != null || isFinishing || web == null) { callback.onCustomViewHidden(); return }
+                fullscreen = view
+                fullscreenCallback = callback
+                root.addView(view, FrameLayout.LayoutParams(-1, -1))
+                view.setBackgroundColor(Color.BLACK)
+                view.requestFocus()
+                WindowCompat.getInsetsController(window, root).apply {
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(WindowInsetsCompat.Type.systemBars())
+                }
+                ViewCompat.requestApplyInsets(root)
+            }
+            override fun onHideCustomView() = hideFullscreen()
+        }
+    }
+
+    private fun hideFullscreen() {
+        val view = fullscreen ?: return
+        fullscreen = null
+        val callback = fullscreenCallback
+        fullscreenCallback = null
+        root.removeView(view)
+        callback?.onCustomViewHidden()
+        WindowCompat.getInsetsController(window, root).show(WindowInsetsCompat.Type.systemBars())
+        ViewCompat.requestApplyInsets(root)
+        focusInput()
+    }
+
+    private fun focusInput() {
+        val view = web ?: return
+        if (fullscreen != null) return
+        view.requestFocus()
+        if (ready) view.evaluateJavascript("document.querySelector('textarea')?.focus({preventScroll:true})", null)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val view = web
+        if (!ready || view == null || fullscreen != null) return super.dispatchKeyEvent(event)
+        val code = gpuiRemoteKey(event.keyCode) ?: return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            exitUntil = 0L
+            focusInput()
+        }
+        // Keep actual Android key events for browser user activation, modifiers,
+        // repeats and IME. In particular, map D-pad center to the DOM Enter key.
+        val key = if (code == event.keyCode) event else KeyEvent(event.downTime, event.eventTime, event.action,
+            code, event.repeatCount, event.metaState, event.deviceId, 0, event.flags, event.source)
+        view.dispatchKeyEvent(key)
+        return true
+    }
+
+    private fun back() {
+        if (fullscreen != null) { hideFullscreen(); return }
+        val now = SystemClock.elapsedRealtime()
+        if (!ready || now < exitUntil) { finish(); return }
+        exitUntil = now + 2500
+        web?.evaluateJavascript(ESCAPE, null)
+        message("Press Back again for Android features")
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (isFinishing) return
+        lease = foregroundVideoReaders.register { finish() }
+        if (lease == null) unavailable()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        web?.onResume()
+        focusInput()
+    }
+
+    override fun onPause() {
+        web?.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause())", null)
+        web?.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        hideFullscreen()
+        foregroundVideoReaders.finished(lease)
+        lease = null
+        super.onStop()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        web?.setBackgroundColor(getColor(R.color.bluefin_icon_background))
+        // GPUI observes canvas size and the WebView's system appearance.
+        ViewCompat.requestApplyInsets(root)
+    }
+
+    private fun destroyWebView() {
+        val view = web ?: return
+        web = null
+        connectPort?.close()
+        connectPort = null
+        hideFullscreen()
+        root.removeView(view)
+        view.destroy()
+    }
+
+    override fun onDestroy() {
+        destroyWebView()
+        super.onDestroy()
+    }
+
+    private fun message(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    private fun unavailable() {
+        if (isFinishing) return
+        message("Bluefin GPUI couldn't start. Using the Android app.")
+        finish()
+    }
+
+    private companion object {
+        const val STARTUP = """(() => {
+          if (!window.isSecureContext || !window.WebAssembly ||
+              document.querySelector('#status')?.textContent.includes('could not start') ||
+              document.querySelector('body > p')?.textContent.includes('Failed to initialize browser graphics')) return -1
+          return document.querySelector('body > canvas') && document.querySelector('body > textarea') ? 1 : 0
+        })()"""
+        const val ESCAPE = """(() => {
+          const input = document.querySelector('textarea')
+          for (const type of ['keydown','keyup'])
+            input?.dispatchEvent(new KeyboardEvent(type, {key:'Escape',code:'Escape',bubbles:true,cancelable:true}))
+        })()"""
+    }
+}
+
+private fun denied() = WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), null)
+
+// Worker registration and updates can bypass WebViewClient. Serve the packaged
+// script through both paths, without retaining an Activity in the global client.
+private class GpuiWorker(private val assets: AssetManager, private val policy: GpuiWebPolicy) : ServiceWorkerClient() {
+    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? =
+        when (policy.workerRoute(request.url.toString(), request.method)) {
+            GpuiRoute.WORKER -> workerScript(assets)
+            null -> null
+            else -> denied()
+        }
+}
+
+// Client-local media routes can be handled by the worker. Never let an
+// arbitrary upstream receive a signed-in library header from this host.
+private fun workerScript(assets: AssetManager): WebResourceResponse = try {
+    WebResourceResponse("text/javascript", "UTF-8", 200, "OK", mapOf(
+        "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
+        "Service-Worker-Allowed" to "/gpui/", "Content-Security-Policy" to "default-src 'none'; connect-src 'none'"
+    ), assets.open("gpui/media-worker.js"))
+} catch (_: IOException) { denied() }
+
+internal fun gpuiRemoteKey(key: Int): Int? = when (key) {
+    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> KeyEvent.KEYCODE_ENTER
+    KeyEvent.KEYCODE_MENU -> KeyEvent.KEYCODE_TAB
+    KeyEvent.KEYCODE_SEARCH -> KeyEvent.KEYCODE_SLASH
+    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_UP,
+    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_TAB -> key
+    else -> null
+}

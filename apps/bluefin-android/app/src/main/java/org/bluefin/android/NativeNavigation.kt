@@ -165,7 +165,8 @@ internal fun destinationIcon(name: String): Int = when (name) {
             editing = false
         }
     } else if (more) {
-        val options = listOf("Edit navigation", "Settings") + order.drop(4) +
+        val gpui = if (context.resources.getBoolean(R.bool.bluefin_gpui_bundled)) listOf("Bluefin GPUI") else emptyList()
+        val options = listOf("Edit navigation", "Settings") + gpui + order.drop(4) +
             listOf("Search", "Libraries & sources", "Collections", "Queue", "Downloads", "Bluefin Connect")
         Dialog(onDismissRequest = { more = false }) {
             Surface(shape = MaterialTheme.shapes.extraLarge) {
