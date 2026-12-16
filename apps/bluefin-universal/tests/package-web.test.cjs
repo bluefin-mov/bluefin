@@ -224,3 +224,19 @@ test('release packaging binds the public channel catalog to the exact presentati
  const script=manifest.assets.find(row=>/^native-view-/.test(row.path));
  assert(fs.readFileSync(path.join(f.output,script.path),'utf8').includes('./'+asset.path));
 });
+
+test('packaged styles load the same native-scale material in both themes',t=>{
+ const f=fixture(t);
+ fs.copyFileSync(path.join(__dirname,'../bluefin.css'),path.join(f.app,'bluefin.css'));
+ fs.cpSync(path.join(__dirname,'../assets/material'),path.join(f.app,'assets/material'),{recursive:true});
+ const manifest=packageWeb(f.engine,f.output,f.source);
+ const sheet=manifest.assets.find(file=>/^bluefin-[a-f0-9]{64}\.css$/.test(file.path));
+ const styles=fs.readFileSync(path.join(f.output,sheet.path),'utf8');
+ for(const tint of ['navy','silver','periwinkle']){
+  const bytes=fs.readFileSync(path.join(f.app,'assets/material/bluefin_'+tint+'.png'));
+  const hash=crypto.createHash('sha256').update(bytes).digest('hex');
+  const file='assets/material/bluefin_'+tint+'-'+hash+'.png';
+  assert(styles.includes('./'+file));
+  assert.deepEqual(fs.readFileSync(path.join(f.output,file)),bytes);
+ }
+});

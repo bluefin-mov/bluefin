@@ -960,6 +960,7 @@ private struct TelevisionMediaStyle: ButtonStyle {
     }
 
     private struct FocusedMediaLabel: View {
+        @Environment(\.displayScale) private var displayScale
         let label: ButtonStyleConfiguration.Label
         let pressed: Bool
         @Environment(\.isFocused) private var focused
@@ -977,7 +978,7 @@ private struct TelevisionMediaStyle: ButtonStyle {
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(ImagePaint(image: Image(uiImage: BluefinGrain.accent)), lineWidth: 6)
+                        .strokeBorder(BluefinGrain.paint(BluefinGrain.accent, scale: displayScale), lineWidth: 6)
                         .padding(-7)
                         .opacity(focused ? 1 : 0)
                         .allowsHitTesting(false)

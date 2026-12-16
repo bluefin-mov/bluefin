@@ -79,16 +79,10 @@ pub fn entry(ui: &mut Ui, dest: Option<Section>, current: Section, compact: bool
     let ink = ui.visuals().text_color();
     let accent = ui.visuals().selection;
     let color = if selected { accent.stroke.color } else { ink };
-    if selected || response.hovered() {
-        painter.rect_filled(
-            rect,
-            22,
-            if selected {
-                accent.bg_fill
-            } else {
-                ink.gamma_multiply(0.12)
-            },
-        );
+    if selected {
+        super::theme::material(painter, rect, true);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 22, ink.gamma_multiply(0.12));
     }
     if response.has_focus() {
         painter.rect_stroke(rect, 22, Stroke::new(2.0_f32, ink), StrokeKind::Inside);

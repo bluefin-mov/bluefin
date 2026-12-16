@@ -7,37 +7,40 @@ private func color(_ rgb: Int) -> NSColor {
             blue: CGFloat(rgb & 255) / 255, alpha: 1)
 }
 
-private func grain(_ accent: Bool) -> [Int] {
-    let side = 256
-    var field = [Double](repeating: 0, count: side * side)
-        var seed: UInt32 = 0xd31f7a6b
-
-        let octaves = accent ? [(1, 1.14), (4, 5.3), (8, 5.7), (32, 1.3)]
-                              : [(1, 0.52), (4, 0.98), (16, 1.05), (64, 1.51)]
-        for (size, amplitude) in octaves {
-            let n = side / size
-            let values = (0..<(n*n)).map { _ -> Double in
-                seed = 1664525 &* seed &+ 1013904223
-                return (Double(seed) / Double(UInt32.max) * 2 - 1) * amplitude
-            }
-            for y in 0..<side {
-                let v = Double(y % size) / Double(size)
-                let a = (y / size) * n
-                let b = (a + n) % (n * n)
-                for x in 0..<side {
-                    let u = Double(x % size) / Double(size)
-                    let i = x / size, j = (i + 1) % n
-                    let left = values[a+i] * (1-v) + values[b+i] * v
-                    let right = values[a+j] * (1-v) + values[b+j] * v
-                    field[y*side+x] += left * (1-u) + right * u
-                }
-            }
+/// Reuse the UI's calibrated pixel offsets. Keep the original vector edges,
+/// transparency and parallax independent of the material.
+private struct Material {
+    let side: Int
+    let offsets: [Int8]
+    init(_ name: String, green: Int) {
+        let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/Assets.xcassets")
+            .appendingPathComponent("bluefin_\(name).imageset/bluefin_\(name).png")
+        guard let source = CGImageSourceCreateWithURL(path as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width == image.height,
+              let context = CGContext(data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let storage = context.data else { fatalError("Missing Bluefin material at \(path)") }
+        side = image.width
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let pixels = storage.assumingMemoryBound(to: UInt8.self)
+        offsets = (0..<(image.width * image.height)).map { i in
+            let difference = Int(pixels[i * 4 + 1]) - green
+            precondition(abs(difference) <= 1, "Unexpected material tint")
+            return Int8(difference)
         }
-
-    let mean = field.reduce(0, +) / Double(field.count)
-    return field.map { Int(($0 - mean).rounded()) }
+    }
+    func sample(_ x: Int, _ y: Int) -> Int {
+        Int(offsets[(y % side) * side + x % side])
+    }
 }
-private let surfaceGrain = grain(false), waveGrain = grain(true)
+
+private let navyGrain = Material("navy", green: 24)
+private let silverGrain = Material("silver", green: 172)
+private let waveGrain = Material("periwinkle", green: 136)
 
 func image(width: Int, height: Int, foreground: Int, background: Bool, dark: Bool = true, round: Bool = false) -> Data {
     let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -85,10 +88,9 @@ func image(width: Int, height: Int, foreground: Int, background: Bool, dark: Boo
                 let pixel = bytes.advanced(by: y * context.bytesPerRow + 4 * x)
                 if !background && pixel[3] < 255 { continue }
                 let wave = Int(pixel[2]) - Int(pixel[1]) > 21
-                let index = (y % 256) * 256 + x % 256
-                let offset = wave ? waveGrain[index] : surfaceGrain[index]
+                let surface = pixel[1] > 96 ? silverGrain : navyGrain
+                let delta = (wave ? waveGrain : surface).sample(x, y)
                 for channel in 0...2 {
-                    let delta = channel == 2 && wave ? Int((Double(offset) * 0.78).rounded()) : offset
                     pixel[channel] = UInt8(clamping: Int(pixel[channel]) + delta)
                 }
             }

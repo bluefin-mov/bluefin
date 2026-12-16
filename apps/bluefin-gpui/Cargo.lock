@@ -1010,6 +1010,7 @@ dependencies = [
  "js-sys",
  "mhr-gpui",
  "mhr-gpui-platform",
+ "png 0.18.1",
  "serde_json",
  "tokio",
  "wasm-bindgen",

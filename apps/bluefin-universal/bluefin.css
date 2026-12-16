@@ -1289,3 +1289,34 @@ body.with-navigation{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .poster.edition-cover .poster-copy{position:static;display:block;padding:.65rem 0 0;background:none}
 .poster.edition-cover .poster-copy strong,.poster.edition-cover .poster-copy small{color:inherit}
 .poster.edition-cover .poster-copy small{opacity:.8}
+
+/* Shared sRGB material. Keep one source pixel per screen pixel at common
+   display densities. Images, video and text are never underneath a filter. */
+:root {
+  --canvas-grain: url("./assets/material/bluefin_silver.png");
+  --accent-grain: url("./assets/material/bluefin_periwinkle.png");
+  --grain-size: 768px;
+}
+@media (prefers-color-scheme:dark) {
+  :root { --canvas-grain: url("./assets/material/bluefin_navy.png"); }
+}
+@media (min-resolution:1.25dppx) { :root { --grain-size: 614.4px; } }
+@media (min-resolution:1.5dppx) { :root { --grain-size: 512px; } }
+@media (min-resolution:2dppx) { :root { --grain-size: 384px; } }
+@media (min-resolution:2.5dppx) { :root { --grain-size: 307.2px; } }
+@media (min-resolution:3dppx) { :root { --grain-size: 256px; } }
+@media (min-resolution:4dppx) { :root { --grain-size: 192px; } }
+body {
+  background-image: var(--canvas-grain);
+  background-size: var(--grain-size);
+  background-attachment: fixed;
+}
+.with-navigation .tabbar button[aria-current=page], .root-category .hero .primary, button.primary, .tab-editor-row [aria-pressed=true] {
+  background-color: var(--brand);
+  background-image: var(--accent-grain) !important;
+  background-size: var(--grain-size) !important;
+  color: var(--on-primary);
+}
+@media (forced-colors:active), (prefers-contrast:more), (prefers-reduced-transparency:reduce) {
+  :root { --canvas-grain: none; --accent-grain: none; }
+}

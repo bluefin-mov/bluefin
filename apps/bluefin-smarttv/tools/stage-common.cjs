@@ -68,6 +68,9 @@ function stage(repo,policyWasm,engine,platform,out,qualifiedScripts){
  servedEngine.worker={path:workerName,sha256:sha(worker)};
  const packagedEngine=Buffer.from(JSON.stringify(servedEngine,null,2)+'\n');
  add('device-engine/device-engine.json',packagedEngine);
+ for(const name of ['bluefin_navy.png','bluefin_silver.png','bluefin_periwinkle.png']){
+  add('assets/material/'+name,regular(path.join(universal,'assets/material',name),512*1024));
+ }
  for(const name of ['bluefin-connect-light.svg','bluefin-connect-dark.svg'])add('assets/'+name,regular(path.join(universal,'assets',name),2*1024*1024));
  add(workerName,worker);
  add('HLS-LICENSE.txt',hlsLicense);

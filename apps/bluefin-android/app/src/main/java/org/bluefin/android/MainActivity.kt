@@ -73,7 +73,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = bluefinColorScheme()) {
                 Surface(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), color = MaterialTheme.colorScheme.background) {
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                    BoxWithConstraints(Modifier.fillMaxSize().bluefinCanvas()) {
                         Bluefin(bluefinUsesTelevisionLayout(maxWidth.value, maxHeight.value))
                     }
                 }
