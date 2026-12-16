@@ -22,6 +22,8 @@ pub struct Status {
     pub paused: bool,
     pub busy: bool,
     pub finished: bool,
+    /// Set only after clean end-of-stream and acknowledged lease retirement.
+    pub natural_completion: bool,
     pub message: String,
     pub cleanup_acknowledged: bool,
     pub revoked: bool,
@@ -553,6 +555,7 @@ async fn run(
                 let mut s = state.lock().unwrap();
                 s.busy = true;
                 s.cleanup_acknowledged = false;
+                s.natural_completion = false;
                 s.message = "Negotiating PlaybackInfo".into();
             }
             let negotiated = match prepared {
@@ -772,6 +775,8 @@ async fn run(
                     let mut s = state.lock().unwrap();
                     s.plan = None;
                     s.cleanup_acknowledged = acknowledged;
+                    s.natural_completion =
+                        sample.eof && !sample.failed && acknowledged && next.is_none();
                     s.message = sample.error.unwrap_or_else(|| {
                         if acknowledged {
                             "Playback ended; cleanup acknowledged".into()

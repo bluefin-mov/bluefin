@@ -53,6 +53,12 @@ pub fn preferences() -> Result<Availability, String> {
             })
             .collect();
     }
+    prefs.skip_holidays = store
+        .get_item("bluefin.gpui.skipHolidays")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true");
     prefs.glass = store
         .get_item("bluefin.gpui.glass")
         .ok()
@@ -356,6 +362,14 @@ pub async fn delay(ms: i32) {
 pub fn save_podcast_follows(shows: &std::collections::BTreeSet<String>) -> Result<(), String> {
     let data = serde_json::to_string(shows).map_err(|_| "Invalid show list.")?;
     remember("bluefin.gpui.shows", &data, "Couldn’t save followed shows.")
+}
+
+pub fn save_skip_holidays(enabled: bool) -> Result<(), String> {
+    remember(
+        "bluefin.gpui.skipHolidays",
+        if enabled { "true" } else { "false" },
+        "Couldn’t save the shuffle preference.",
+    )
 }
 
 pub fn save_glass(enabled: bool) -> Result<(), String> {

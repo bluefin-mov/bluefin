@@ -27,6 +27,7 @@ pub fn preferences() -> Result<Availability, String> {
         favorites: p.public_channel_favorites,
         podcast_follows: p.gpui_podcast_follows,
         glass: p.gpui_glass.unwrap_or(false),
+        skip_holidays: p.gpui_skip_holidays.unwrap_or(false),
         top_bar: p.gpui_top_bar.unwrap_or_else(|| {
             cfg!(target_os = "tvos") || std::env::args().any(|a| a == "--television")
         }),
@@ -152,6 +153,12 @@ pub fn edition(input: serde_json::Value) -> Result<Pending, String> {
 pub fn save_podcast_follows(shows: &std::collections::BTreeSet<String>) -> Result<(), String> {
     let mut prefs = load_preferences()?;
     prefs.gpui_podcast_follows = shows.clone();
+    save_preferences(&prefs)
+}
+
+pub fn save_skip_holidays(enabled: bool) -> Result<(), String> {
+    let mut prefs = load_preferences()?;
+    prefs.gpui_skip_holidays = Some(enabled);
     save_preferences(&prefs)
 }
 

@@ -359,3 +359,39 @@ fn remote_scopes_keep_filters_and_results_reachable() {
     dispatch(&mut p, "up");
     p.read(|ui| assert!(ui.in_menu));
 }
+
+#[test]
+fn music_shuffle_does_not_trap_remote_or_override_explicit_selection() {
+    let mut p = Phone::at(1280., 720.);
+    p.window
+        .update(&mut p.app, |r, _, cx| {
+            r.television = true;
+            r.preferences.top_bar = true;
+            r.in_menu = true;
+            r.browse(Shelf::Music);
+            let mut track = r.items.first().unwrap().clone();
+            track.shelf = Shelf::Music;
+            track.title = "Last Christmas".into();
+            track.plan = serde_json::json!({"item":{"kind":"audio"}});
+            track.action = Action::Play;
+            r.items = vec![track];
+            r.preferences.skip_holidays = true;
+            r.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    dispatch(&mut p, "down");
+    assert_eq!(p.read(|r| r.shuffle.focus), Some(0));
+    dispatch(&mut p, "right");
+    assert_eq!(p.read(|r| r.shuffle.focus), Some(1));
+    dispatch(&mut p, "left");
+    dispatch(&mut p, "enter");
+    assert!(p.read(|r| r.player.is_none() && r.error.contains("No songs left")));
+    dispatch(&mut p, "down");
+    assert!(p.read(|r| !r.in_menu
+        && r.shuffle.focus.is_none()
+        && r.results()[0].action == Action::Play));
+    dispatch(&mut p, "up");
+    dispatch(&mut p, "up");
+    assert!(p.read(|r| r.in_menu && r.shuffle.focus.is_none()));
+}

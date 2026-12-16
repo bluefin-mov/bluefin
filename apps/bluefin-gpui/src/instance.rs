@@ -203,7 +203,15 @@ struct View {
     term: String,
     parent: Option<Uuid>,
 }
-async fn load_page(s: &Session, req: Request, start: usize) -> Reply<Batch> {
+async fn load_page(s: &Session, mut req: Request, start: usize) -> Reply<Batch> {
+    if start == 0
+        && req.query.iter().any(|(name, kinds)| {
+            *name == "IncludeItemTypes" && kinds.split(',').any(|k| k == "Audio")
+        })
+        && let Some((_, fields)) = req.query.iter_mut().find(|(key, _)| *key == "Fields")
+    {
+        fields.push_str(",Genres");
+    }
     let page = catalog::page(s, &req, start).await?;
     let mut data = Batch::default();
     if page.more() && page.next > start {
@@ -379,6 +387,10 @@ fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Opt
         shelf,
         plan: {
             let mut plan = Value::Null;
+            if item.kind == "Audio" {
+                plan["album"] = serde_json::json!(item.album);
+                plan["genres"] = serde_json::json!(item.genres);
+            }
             if let progress @ 1..=999 = (item.progress() * 1000.) as u16 {
                 plan["progress"] = serde_json::json!(progress)
             }

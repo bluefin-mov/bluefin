@@ -243,7 +243,19 @@ the selected choices before forwarding a submission.
 
 ### Music, podcasts and video
 
+**Shuffle** plays up to 160 songs from the current Music view. Its count
+reflects the eligible tracks. Load more results before shuffling to include
+later pages. If your Apple device has connected tracks on this page, its
+native queue takes priority over free streams. On Apple TV, shuffle requires
+a connected music library.
+
+**Holiday songs** starts on. Switch it off to skip songs with seasonal genre,
+album or title information in new shuffles on this device. This is a best-effort
+filter. You can still select any song directly. On TV, move up from the first
+song or featured item to reach these controls.
+
 See [Sing playback and timing](SING.md) for supported audio paths and tests.
+
 Podcasts has a separate searchable index of 21 shows. Opening a show requests
 up to 30 recent episodes from the Apple directory. Supported enclosures stream
 from the publisher. Follow places a show in Following on this device.

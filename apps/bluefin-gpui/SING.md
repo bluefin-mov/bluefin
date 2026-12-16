@@ -60,9 +60,11 @@ node --test tests/sing-audio.test.mjs
 python3 test-sing.py /path/to/bluefin-runtime /path/to/bluefin_gpui-test --capture /tmp/bluefin-sing.png
 ```
 
-The launcher creates a temporary profile, generates a stereo recording, scans
-it into the library and loads its LRC. It then installs matching test stems,
+The launcher creates a temporary profile, scans four generated recordings
+and loads the main track’s LRC. It then installs matching test stems,
 dispatches touch events to the laid-out GPUI slider and checks actual libmpv
 playback, paused seeking, the vocal mix, original restoration and resume.
 The test uses a null audio sink and never opens a microphone. It exercises
-supplied stems independently of the optional separation model.
+supplied stems independently of the optional separation model. The test then
+uses the remote controls to exclude a holiday song and verifies that both
+remaining short tracks play in sequence through their natural ends.
