@@ -13,6 +13,9 @@ import UIKit
 
 @main struct BluefinApp: App {
     @StateObject private var store = LibraryStore()
+    #if os(iOS) && BLUEFIN_GPUI_FIRST
+    @State private var presentSharedUI = GPUIWebSession.isBundled
+    #endif
     @AppStorage("bluefin.appearance") private var appearance = 0
     init() {
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
@@ -62,6 +65,9 @@ import UIKit
     private var normalEntry: some View {
         RootView().environmentObject(store)
             .safeAreaInset(edge: .top) { BluefinConnectProgressBanner() }
+            #if os(iOS) && BLUEFIN_GPUI_FIRST
+            .fullScreenCover(isPresented: $presentSharedUI) { GPUIHost().environmentObject(store) }
+            #endif
             .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent).preferredColorScheme(appearance == 1 ? .light : appearance == 2 ? .dark : nil)
             #if targetEnvironment(macCatalyst)
             .frame(minWidth: 680, minHeight: 480)

@@ -21,7 +21,7 @@ struct GPUISettingsSection: View {
     }
 }
 
-private struct GPUIHost: View {
+struct GPUIHost: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var store: LibraryStore
