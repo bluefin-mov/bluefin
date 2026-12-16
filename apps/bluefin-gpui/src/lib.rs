@@ -8,6 +8,7 @@ mod podcasts;
 mod public_search;
 mod requests;
 mod search;
+mod shuffle;
 mod sing;
 mod sports;
 mod youtube;
@@ -133,6 +134,7 @@ struct Bluefin {
     sing: sing::Panel,
     player: Option<instance::Player>,
     playing: Option<Tile>,
+    shuffle: shuffle::Queue,
     frame: Option<Arc<RenderImage>>,
     film_posters: [std::cell::OnceCell<Arc<RenderImage>>; 4],
     bunny: Arc<RenderImage>,
@@ -203,6 +205,7 @@ impl Bluefin {
             sing: Default::default(),
             player: None,
             playing: None,
+            shuffle: Default::default(),
             frame: None,
             film_posters: Default::default(),
             bunny: decode(include_bytes!("../assets/bunny.webp")),
@@ -234,6 +237,7 @@ impl Bluefin {
         root
     }
     fn reset_scroll(&mut self) {
+        self.shuffle.focus = None;
         self.scroll = ScrollHandle::new();
         self.rails.clear();
         self.feature_choice = 0;
@@ -408,6 +412,7 @@ impl Bluefin {
     fn stop(&mut self, w: &mut Window) {
         self.player = None;
         self.playing = None;
+        self.shuffle = Default::default();
         self.sing = Default::default();
         if let Some(frame) = self.frame.take() {
             let _ = w.drop_image(frame);
@@ -583,6 +588,14 @@ impl Bluefin {
                     }
                     self.in_menu = false;
                     self.menu_slot = None;
+                    if self.music_view()
+                        && self.rail_focus.is_none()
+                        && self.selected == 0
+                        && self.results().iter().any(|t| shuffle::song(t))
+                    {
+                        self.shuffle.focus = Some(0);
+                        self.scroll.set_offset(Default::default());
+                    }
                     0
                 }
                 _ => return,
@@ -647,7 +660,10 @@ impl Bluefin {
         } else if self.shelf == Shelf::Guide {
             self.guide_key(key, bounds.width < px(580.), cx);
         } else {
-            if self.finder_key(key, cx) || self.podcast_controls_key(key, cx) {
+            if self.shuffle_key(key, cx)
+                || self.finder_key(key, cx)
+                || self.podcast_controls_key(key, cx)
+            {
                 cx.stop_propagation();
                 self.changed(cx);
                 return;
@@ -1502,6 +1518,9 @@ impl Bluefin {
                 .child(self.sources(ink, cx));
         }
         let filtered = self.results();
+        if let Some(controls) = self.shuffle_bar(&filtered, ink, cx) {
+            header = header.child(controls);
+        }
         if self.shelf == Shelf::Books
             && self.parent.is_none()
             && !self
@@ -1935,6 +1954,7 @@ impl Bluefin {
             let selected = index == self.selected
                 && !self.in_menu
                 && !self.searching
+                && self.shuffle.focus.is_none()
                 && !self.podcasts.controls_focused()
                 && self.finder.cursor.is_none();
             let mut block = div()
@@ -2238,6 +2258,7 @@ impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.synchronize(cx);
         self.pairing_tick(w, cx);
+        self.advance_shuffle(w, cx);
         let dark = matches!(
             self.appearance.unwrap_or_else(|| w.appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark

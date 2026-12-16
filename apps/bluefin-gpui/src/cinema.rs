@@ -454,7 +454,9 @@ impl Bluefin {
         } = frame;
         let first = surface::Target::from(t);
         let info = first.clone();
-        let focus = if self.in_menu || (!detail && self.rail_focus.is_some()) {
+        let focus = if self.in_menu
+            || (!detail && (self.rail_focus.is_some() || self.shuffle.focus.is_some()))
+        {
             None
         } else {
             Some(if detail {

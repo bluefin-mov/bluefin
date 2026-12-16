@@ -71,14 +71,13 @@ fn local_round_trip() {
         .unwrap();
         let request = library_catalog::Request::items(s.user, "Audio", None);
         for _ in 0..60 {
-            if let Some(item) = library_catalog::page(&s, &request, 0)
-                .await
-                .unwrap()
-                .items
-                .into_iter()
-                .next()
-            {
-                return item;
+            let page = library_catalog::page(&s, &request, 0).await.unwrap();
+            if page.items.len() == 4 {
+                return page
+                    .items
+                    .into_iter()
+                    .find(|item| item.name == "Offshore")
+                    .unwrap();
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -238,6 +237,77 @@ fn local_round_trip() {
         && (out.status.position - 1.).abs() < 0.2);
     command!(Control::Play);
     wait!(|_: &Panel, out: &Output| !out.status.paused && out.status.position > 1.5);
+    window
+        .update(&mut app, |view, w, _| {
+            view.stop(w);
+            view.browse(Shelf::Music);
+            view.items.clear();
+            view.in_menu = false;
+            view.data_pending = false;
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let ready = window
+            .update(&mut app, |view, _, _| {
+                view.library.update(Shelf::Music, "", None);
+                view.library
+                    .rows
+                    .iter()
+                    .filter(|t| t.category == "Audio")
+                    .count()
+                    == 4
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Music shelf did not load");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    window
+        .update(&mut app, |view, _, cx| {
+            // Keep the two short songs and the Christmas song in the displayed selection.
+            view.library
+                .rows
+                .retain(|t| t.category == "Audio" && t.title != "Offshore");
+            assert_eq!(view.results().len(), 3);
+            assert!(view.shuffle_key("up", cx));
+            assert!(view.shuffle_key("right", cx));
+            assert!(view.shuffle_key("enter", cx));
+            assert!(host::preferences().unwrap().skip_holidays);
+            assert!(view.shuffle_key("left", cx));
+            assert!(view.shuffle_key("enter", cx));
+        })
+        .unwrap();
+    let mut heard = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        let done = window
+            .update(&mut app, |view, _, _| {
+                let tile = view.playing.as_ref().expect("queue stopped unexpectedly");
+                assert_ne!(tile.title, "Christmas");
+                let player = view.player.as_ref().unwrap();
+                let output = player.music(tile).unwrap();
+                if output.status.position > 0.1 && heard.last() != Some(&tile.title) {
+                    heard.push(tile.title.clone());
+                }
+                output.status.natural_completion
+            })
+            .unwrap();
+        if done && heard.len() == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Shuffle did not complete: {heard:?}"
+        );
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    heard.sort();
+    assert_eq!(heard, ["Lagoon", "River"]);
     window
         .update(&mut app, |view, w, _| {
             view.stop(w);

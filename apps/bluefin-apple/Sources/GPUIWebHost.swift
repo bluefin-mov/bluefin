@@ -206,7 +206,7 @@ private struct GPUIWebView: UIViewRepresentable {
     // The web view gets a fresh origin for each account. Persist only device
     // layout and public channel/league choices. Never snapshot browser storage.
     static let preferenceKeys = ["bluefin.gpui.navigation.v1", "bluefin.gpui.sports.v1", "bluefin.gpui.shows",
-                                 "bluefin.gpui.favoriteChannels", "bluefin.gpui.topBar", "bluefin.gpui.glass",
+                                 "bluefin.gpui.favoriteChannels", "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.skipHolidays",
                                  "bluefin.freeLibraries.v1", "bluefin.freeTV.enabled"]
     private static let preferencePrefix = "bluefin.sharedUI."
 
@@ -216,7 +216,7 @@ private struct GPUIWebView: UIViewRepresentable {
         case "bluefin.gpui.shows":
             guard raw.utf8.count <= 4096, let shows = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) else { return false }
             return shows.allSatisfy { $0.hasPrefix("show-") && (6...17).contains($0.utf8.count) && $0.utf8.dropFirst(5).allSatisfy { (48...57).contains($0) } }
-        case "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.freeTV.enabled": return raw == "true" || raw == "false"
+        case "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.skipHolidays", "bluefin.freeTV.enabled": return raw == "true" || raw == "false"
         case "bluefin.freeLibraries.v1":
             guard let json = try? JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
                   Set(json.keys).isSubset(of:["enabled","country","sourceOverrides"]),

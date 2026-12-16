@@ -322,6 +322,25 @@ import CryptoKit
         await server.stop()
     }
 
+    func testGPUIShuffleRequiresDistinctIssuedAudio() throws {
+        let a = UUID(), b = UUID(), video = UUID()
+        let issued = [a: MediaItem(Id:"a", Name:"First", Type:"Audio"),
+                      b: MediaItem(Id:"b", Name:"Second", Type:"Audio"),
+                      video: MediaItem(Id:"c", Name:"Video", Type:"Movie")]
+        let first = a.uuidString.lowercased()
+        func queue(_ keys: [String]) throws -> [MediaItem]? {
+            try GPUILibrary.shuffleQueue(["key": first, "shuffle": keys], issued: issued)
+        }
+        XCTAssertNil(try GPUILibrary.shuffleQueue(["key": first], issued: issued))
+        XCTAssertEqual(try queue([first, b.uuidString])?.map(\.Id), ["a", "b"])
+        XCTAssertThrowsError(try queue([]))
+        XCTAssertThrowsError(try queue([b.uuidString, first]))
+        XCTAssertThrowsError(try queue([first, a.uuidString]))
+        XCTAssertThrowsError(try queue([first, UUID().uuidString]))
+        XCTAssertThrowsError(try queue([first, video.uuidString]))
+        XCTAssertThrowsError(try queue(Array(repeating: first, count: 161)))
+    }
+
     func testGPUIPrivateVideoStartup() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let original = scene.windows.first(where: \.isKeyWindow)

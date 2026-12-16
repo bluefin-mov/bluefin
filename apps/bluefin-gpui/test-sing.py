@@ -15,7 +15,7 @@ import tempfile
 import wave
 
 
-def sample(path, lead, backing):
+def sample(path, lead, backing, seconds=30):
     with wave.open(str(path), "wb") as track:
         track.setparams((2, 2, 16000, 0, "NONE", ""))
         frame = bytearray()
@@ -24,7 +24,7 @@ def sample(path, lead, backing):
             center = int(5000 * math.sin(440 * phase)) if lead else 0
             side = int(5000 * math.sin(220 * phase)) if backing else 0
             frame.extend(struct.pack("<hh", center + side, center - side))
-        track.writeframes(frame * 30)
+        track.writeframes(frame * seconds)
     return {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "bytes": path.stat().st_size}
 
 
@@ -33,6 +33,9 @@ def music(root):
     package = root / "package"
     directory.mkdir()
     package.mkdir()
+    sample(directory / "River.wav", True, False, 2)
+    sample(directory / "Lagoon.wav", False, True, 3)
+    sample(directory / "Christmas.wav", True, True, 4)
     source = sample(directory / "Offshore.wav", True, True)
     (directory / "Offshore.lrc").write_text("[00:01.00]Out on the water\n[00:05.00]Under the moon\n")
     lines = []
@@ -86,7 +89,7 @@ def main():
         for tool in ("ffmpeg", "ffprobe"):
             (root / tool).symlink_to(shutil.which(tool))
         env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root / "data"),
-                   XDG_RUNTIME_DIR=str(root), XDG_CACHE_HOME=str(root / "cache"),
+                   XDG_RUNTIME_DIR=str(root), XDG_CACHE_HOME=str(root / "cache"), XDG_CONFIG_HOME=str(root / "config"),
                    QA_SING_TEST=str(args.test.resolve()), QA_SING_ROOT=tmp)
         with (root / "launcher.log").open("wb") as log:
             subprocess.run([root / "bluefin"], env=env, cwd=root, stdout=log, timeout=150, check=True)

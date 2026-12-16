@@ -129,6 +129,7 @@ pub struct Availability {
     pub order: Vec<String>,
     pub top_bar: bool,
     pub glass: bool,
+    pub skip_holidays: bool,
     pub podcast_follows: BTreeSet<String>,
     pub favorites: BTreeSet<String>,
 }

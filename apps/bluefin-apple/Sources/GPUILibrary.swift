@@ -82,6 +82,22 @@ import UIKit
         return item
     }
 
+    // Only this presentation can resolve these opaque keys. Never enqueue a
+    // partial selection if the account changes or a track is no longer issued.
+    static func shuffleQueue(_ input: [String: Any], issued: [UUID: MediaItem]) throws -> [MediaItem]? {
+        guard let selection = input["shuffle"] else { return nil }
+        guard let keys = selection as? [String], (1...160).contains(keys.count),
+              let first = input["key"] as? String, keys.first == first else { throw CancellationError() }
+        var seen = Set<UUID>()
+        return try keys.map { key in
+            guard let id = UUID(uuidString: key), seen.insert(id).inserted,
+                  let track = issued[id], track.Type == "Audio", !track.isContainer else {
+                throw CancellationError()
+            }
+            return track
+        }
+    }
+
     private func page(_ input: [String: Any], _ store: LibraryStore) async throws -> Data {
         guard store.signedIn else { return Data(#"{"connected":false,"items":[]}"#.utf8) }
         guard let shelf = input["shelf"] as? String,
@@ -102,6 +118,10 @@ import UIKit
                               "progress":String(Int(row.progress * 1000)),
                               "subtitle":String(subtitle.prefix(240)), "summary":String((row.Overview ?? "").prefix(1500))])
                 let i = items.count - 1
+                if row.Type == "Audio" {
+                    items[i]["album"] = String((row.Album ?? "").prefix(200))
+                    items[i]["genres"] = String((row.Genres ?? []).prefix(10).joined(separator:"|").prefix(300))
+                }
                 if let year = row.ProductionYear { items[i]["year"] = String(year) }
                 if let ref = CatalogOfferReference(item:row) {
                     items[i]["provider"] = ref.source
@@ -186,7 +206,7 @@ import UIKit
                 switch shelf {
                 case "Movies": kinds = "Movie"
                 case "TV Shows": kinds = "Series"
-                case "Music": kinds = "MusicArtist,MusicAlbum,MusicVideo"
+                case "Music": kinds = "MusicArtist,MusicAlbum,MusicVideo,Audio"
                 case "Collections": kinds = "BoxSet"
                 case "Search" where !query.isEmpty:
                     kinds = "BoxSet,Series,Movie,MusicArtist,MusicAlbum,Audio,Episode,MusicVideo"
@@ -493,16 +513,22 @@ import UIKit
             } else { media = try item(input) }
             guard store.signedIn, !media.isContainer, media.playsVideoOnSelection || media.Type == "Audio",
                   !store.startingPlayback else { throw CancellationError() }
+            let queue = try Self.shuffleQueue(input, issued: issued)
             let previous = store.playback?.id
             let request = Task { @MainActor in
                 guard current, !Task.isCancelled else { return }
-                await store.play(media, fromGPUI: true)
+                if let queue {
+                    await store.playMusic(queue, shuffled: true)
+                } else {
+                    await store.play(media, fromGPUI: true)
+                }
             }
             playRequest = request
             defer { playRequest = nil }
             await withTaskCancellationHandler { await request.value } onCancel: { request.cancel() }
-            let ok = store.playback.map {
-                $0.id != previous && !$0.isStopped && MediaItem.matchesID($0.item.Id, media.Id)
+            let ok = store.playback.map { playback in
+                playback.id != previous && !playback.isStopped &&
+                (queue ?? [media]).contains { MediaItem.matchesID($0.Id, playback.item.Id) }
             } ?? false
             if ok && media.Type == "Audio" { store.musicExpanded = true }
             response = try JSONSerialization.data(withJSONObject:["playing":ok])

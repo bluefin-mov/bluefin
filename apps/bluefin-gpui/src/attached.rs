@@ -179,6 +179,10 @@ pub(super) fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
         parent: parent.clone(),
         plan: {
             let mut plan = Value::Null;
+            if kind == "Audio" {
+                plan["album"] = json!(field("album"));
+                plan["genres"] = json!(field("genres").split('|').collect::<Vec<_>>());
+            }
             if let Ok(p @ 1..=999) = field("progress").parse::<u16>() {
                 plan["progress"] = json!(p)
             }
@@ -250,6 +254,21 @@ impl Library {
         {
             self.error.clear();
             let input = json!({"op":"play","key":item.id});
+            self.playing = Some(instance::run(request(input)));
+        }
+    }
+    pub fn shuffle(&mut self, keys: Vec<String>) {
+        if self.playing.is_none()
+            && !keys.is_empty()
+            && keys.len() <= super::shuffle::LIMIT
+            && keys.iter().all(|id| {
+                self.rows.iter().any(|row| {
+                    &row.id == id && row.category == "Audio" && row.action == Action::Play
+                })
+            })
+        {
+            self.error.clear();
+            let input = json!({"op":"play", "key":keys[0], "shuffle":keys});
             self.playing = Some(instance::run(request(input)));
         }
     }
