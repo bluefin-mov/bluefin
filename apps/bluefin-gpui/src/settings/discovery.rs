@@ -1,19 +1,43 @@
-//! Account capabilities are safe to show in all clients. The editor is only
-//! shipped in a separate, server-hosted web build, never in packaged Wasm.
+//! Desktop administrators and the server-hosted dashboard can configure Seerr.
+//! Paired viewers use the grants issued by that server.
 use super::*;
 
-#[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+#[cfg(any(
+    test,
+    feature = "web-admin",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+))]
 mod config;
-#[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+#[cfg(any(
+    test,
+    feature = "web-admin",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+))]
 mod editor;
-#[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+#[cfg(any(
+    test,
+    feature = "web-admin",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+))]
 pub(super) use editor::Input;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     OpenWeb,
     Dashboard,
-    #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+    #[cfg(any(
+        test,
+        feature = "web-admin",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
     Manage(editor::Command),
 }
 
@@ -116,7 +140,13 @@ pub(super) fn web_entry() -> bool {
 
 enum Reply {
     Access(Access),
-    #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+    #[cfg(any(
+        test,
+        feature = "web-admin",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
     Editor(Box<editor::Editor>, Access, bool),
 }
 
@@ -128,7 +158,13 @@ pub(super) struct Panel {
     progress: &'static str,
     open_web: Option<Action>,
     pub(super) scroll: ScrollHandle,
-    #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+    #[cfg(any(
+        test,
+        feature = "web-admin",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
     editor: Option<Box<editor::Editor>>,
 }
 
@@ -147,7 +183,13 @@ impl Panel {
     }
 
     pub(super) fn back_label(&self) -> &'static str {
-        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        #[cfg(any(
+            test,
+            feature = "web-admin",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         if let Some(editor) = &self.editor {
             return editor.back_label();
         }
@@ -155,7 +197,13 @@ impl Panel {
     }
 
     pub(super) fn back(&mut self) -> bool {
-        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        #[cfg(any(
+            test,
+            feature = "web-admin",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         if let Some(editor) = &mut self.editor {
             if !editor.back() {
                 self.editor = None;
@@ -168,6 +216,16 @@ impl Panel {
     pub(super) fn rows(&self, rows: &mut Vec<Row>) {
         if matches!(self.owner, Owner::Guest) {
             rows.push(Row::text("Connected catalog", "Sign in to check access"));
+            rows.push(Row::text(
+                "Requests",
+                "Connect a library with Seerr enabled",
+            ));
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            rows.push(Row::action(
+                "Set up Seerr",
+                "Sign in to Bluefin as administrator",
+                Op::Login,
+            ));
             if !pairing::native_handoff() && instance::origin().is_some() {
                 rows.push(Row::action("Sign in to this server", "", Op::LocalLogin));
             }
@@ -178,7 +236,13 @@ impl Panel {
             rows.push(Row::text(self.progress, ""));
             return;
         }
-        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        #[cfg(any(
+            test,
+            feature = "web-admin",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         if let Some(editor) = &self.editor {
             editor.rows(rows);
             return;
@@ -190,10 +254,16 @@ impl Panel {
             "",
         ));
         rows.push(Row::text(
-            "The connected service handles approvals. A request does not grant playback.",
+            "Your library handles approvals. Configure optional Radarr and Sonarr services in Seerr.",
             "",
         ));
-        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        #[cfg(any(
+            test,
+            feature = "web-admin",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         if self.owner.administrator().is_some() {
             rows.push(editor::manage_row());
             return;
@@ -214,7 +284,7 @@ impl Panel {
                 Op::Connection(Action::Dashboard),
             ));
         } else {
-            rows.push(Row::text("To manage access, sign in as an administrator on the library’s web dashboard and open BluefinDiscovery.", ""));
+            rows.push(Row::text("Set up Seerr on Bluefin desktop or the library’s web dashboard. Sign in as an administrator and open Search & requests.", ""));
         }
     }
 }
@@ -246,7 +316,13 @@ impl Bluefin {
         }
         match action {
             Action::OpenWeb | Action::Dashboard => self.settings.discovery.open_web = Some(action),
-            #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+            #[cfg(any(
+                test,
+                feature = "web-admin",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))]
             Action::Manage(command) => {
                 match self.settings.discovery.manage(command) {
                     Ok(false) => return,
@@ -279,7 +355,13 @@ impl Bluefin {
         panel.pending = None;
         match result {
             Ok(Reply::Access(access)) => panel.access = access,
-            #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+            #[cfg(any(
+                test,
+                feature = "web-admin",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))]
             Ok(Reply::Editor(editor, access, saved)) => {
                 panel.editor = Some(editor);
                 panel.access = access;

@@ -168,7 +168,9 @@ impl Bluefin {
         let mut rows: Vec<_> = local
             .chain(public)
             .chain(self.requests.rows.iter().filter(|t| {
-                self.source.is_empty() && (self.category.is_empty() || self.category == t.category)
+                (self.source.is_empty() || self.source == t.source)
+                    && (self.category.is_empty() || self.category == t.category)
+                    && self.shelf.accepts_title(t)
             }))
             .filter(|t| {
                 self.parent.is_some()

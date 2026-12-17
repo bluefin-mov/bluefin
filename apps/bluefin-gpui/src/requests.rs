@@ -4,6 +4,7 @@ use super::*;
 pub(super) mod catalog;
 mod listings;
 mod open;
+mod world;
 use crate::availability::{Kind, Link};
 use bluefin_catalog::CountryCode;
 use bluefin_contract::discovery::{ActionForm, ActionReceipt, DiscoveryPage, SubmitAction};
@@ -211,8 +212,16 @@ fn tiles(value: Value, number: u32) -> Result<catalog::Page, String> {
     ))
 }
 
+fn exact_ticket(rows: &[Tile], id: CatalogId) -> Option<Uuid> {
+    let mut rows = rows.iter().filter(|r| catalog::identity(r) == Some(id));
+    let ticket = Uuid::parse_str(rows.next()?.plan["ticket"].as_str()?).ok()?;
+    (!ticket.is_nil() && rows.next().is_none()).then_some(ticket)
+}
+
 #[derive(Default)]
 pub struct Directory {
+    world: Option<world::Browse>,
+    market: Option<CountryCode>,
     owner: Option<Owner>,
     query: String,
     pub rows: Vec<Tile>,
@@ -233,6 +242,10 @@ struct Panel {
     article: Option<instance::Job<String>>,
     related: Option<instance::Job<Vec<Tile>>>,
     country: Option<CountryCode>,
+    listings: Option<instance::Job<listings::Lookup>>,
+    resolved: Option<CatalogId>,
+    owned: Option<instance::Job<protocol::Item>>,
+    regional: Option<instance::Job<Vec<Link>>>,
     access: Option<instance::Job<Vec<Link>>>,
     offers: Vec<Link>,
     all_offers: bool,
@@ -309,7 +322,7 @@ impl Panel {
             return;
         };
         self.access = None;
-        let mut results = reply.unwrap_or_default();
+        let results = reply.unwrap_or_default();
         if let Some(check) = self
             .offers
             .iter()
@@ -328,6 +341,9 @@ impl Panel {
             self.offers
                 .retain(|l| !matches!(l.kind, Kind::Prices(..)) && l.name != "Apple TV");
         }
+        self.merge_offers(results);
+    }
+    fn merge_offers(&mut self, mut results: Vec<Link>) {
         // Retain useful fallbacks, but prefer an exact destination over a
         // keyword search for the same provider.
         self.offers.retain(|l| {
@@ -418,11 +434,13 @@ impl Panel {
 
 impl Bluefin {
     pub(super) fn request_tick(&mut self, cx: &mut Context<Self>) {
+        let world = self.world_shelf();
         let query = self.query.trim();
-        let owner = if self.shelf != Shelf::Search
-            || self.parent.is_some()
-            || !(2..=160).contains(&query.chars().count())
-            || query.chars().any(char::is_control)
+        let owner = if world.is_none()
+            && (self.shelf != Shelf::Search
+                || self.parent.is_some()
+                || !(2..=160).contains(&query.chars().count())
+                || query.chars().any(char::is_control))
         {
             None
         } else if attached::available() && self.attached.connected {
@@ -435,12 +453,18 @@ impl Bluefin {
                 .cloned()
                 .map(Owner::Library)
         };
+        if let Some(shelf) = world {
+            self.begin_world(shelf, owner, cx);
+            self.poll_request_panel(cx);
+            return;
+        }
         let state = &mut self.requests;
         let Some(owner) = owner else {
             self.anonymous_tick(cx);
             return;
         };
-        if state.scope != self.finder.scope
+        if state.world.is_some()
+            || state.scope != self.finder.scope
             || state.query != query
             || !state.owner.as_ref().is_some_and(|o| o.same(&owner))
         {
@@ -537,8 +561,87 @@ impl Bluefin {
                 ..Default::default()
             });
         }
+        self.poll_request_panel(cx);
+    }
+
+    fn poll_request_panel(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.requests;
         let Some(p) = &mut state.panel else { return };
         let mut before = if p.cursor == 0 { vec![] } else { p.controls() };
+        if let Some(id) = p.resolved.take()
+            && let Some(owner) = state.owner.as_ref()
+            && let Some(item) = self.detail.as_ref()
+            && let Some(name) = availability::public_title(item)
+        {
+            p.local = self
+                .attached
+                .rows
+                .iter()
+                .chain(&self.library.rows)
+                .chain(&self.on_device.rows)
+                .find(|t| catalog::identity(t) == Some(id))
+                .cloned();
+            if p.local.is_none() {
+                match owner {
+                    Owner::Apple => p.matching = Some(instance::run(Owner::exact_library(id))),
+                    Owner::Library(session) => {
+                        p.owned = Some(instance::run(instance::lookup(
+                            session.clone(),
+                            name.to_owned(),
+                            id,
+                        )));
+                    }
+                }
+                if item.shelf.cinema() && (2..=160).contains(&name.chars().count()) {
+                    let service = owner.clone();
+                    let name = name.to_owned();
+                    p.loading = Some(instance::run(async move {
+                        let kind = if matches!(id, CatalogId::TmdbMovie(_)) {
+                            "movies"
+                        } else {
+                            "tvShows"
+                        };
+                        let (rows, _) = service.search(name, 1, kind).await?;
+                        let ticket = exact_ticket(&rows, id).ok_or("No request options")?;
+                        service.form(ticket).await
+                    }));
+                }
+            }
+            let service = owner.clone();
+            let country = p.country.clone();
+            p.regional = Some(instance::run(
+                async move { service.offers(id, country).await },
+            ));
+        }
+        if let Some(job) = &mut p.regional {
+            job.notify_on_completion(cx);
+            if let Some(reply) = job.poll() {
+                p.regional = None;
+                if let Ok(offers) = reply {
+                    p.merge_offers(offers);
+                }
+            }
+        }
+        if let Some(job) = &mut p.owned {
+            job.notify_on_completion(cx);
+            if let Some(reply) = job.poll() {
+                p.owned = None;
+                if let Ok(item) = reply
+                    && let Some(Owner::Library(session)) = state.owner.as_ref()
+                    && let Some(library) = [&mut self.library, &mut self.on_device]
+                        .into_iter()
+                        .find(|s| {
+                            s.session.as_ref().is_some_and(|s| {
+                                s.user == session.user
+                                    && s.base == session.base
+                                    && s.token == session.token
+                            })
+                        })
+                {
+                    p.local = library.retain_match(item, self.shelf);
+                }
+            }
+        }
         if let Some(job) = &mut p.matching {
             job.notify_on_completion(cx);
             if let Some(result) = job.poll() {
@@ -564,17 +667,32 @@ impl Bluefin {
             }
         }
         p.poll_access(&mut before, cx);
-        if let Some(job) = &mut p.loading {
+        if p.owned.is_none()
+            && p.matching.is_none()
+            && let Some(job) = &mut p.loading
+        {
             job.notify_on_completion(cx);
             if let Some(reply) = job.poll() {
                 p.loading = None;
                 match reply {
                     Ok(form) => p.form = Some(form),
+                    Err(_) if state.world.is_some() => (),
                     Err(_) => {
                         p.note = "Request options unavailable. Search again to refresh.".into()
                     }
                 }
             }
+        }
+        if state.world.is_some() && p.local.is_some() && p.sending.is_none() {
+            p.form = None;
+            p.choosing = false;
+        }
+        #[cfg(target_family = "wasm")]
+        if let Some(tile) = p.local.as_ref()
+            && !p.offers.iter().any(|l| l.kind == Kind::Download)
+            && let Some(link) = availability::library_download(&self.library, &self.on_device, tile)
+        {
+            p.offers.insert(0, link);
         }
         p.retain_focus(&before);
         if let Some(job) = &mut p.sending {
@@ -655,6 +773,16 @@ impl Bluefin {
                 offset -= 1;
             }
             if let Some(offer) = panel.visible_offers().get(offset) {
+                #[cfg(target_family = "wasm")]
+                if offer.kind == Kind::Download {
+                    if let Some(tile) = panel.local.clone()
+                        && let Err(message) = self.save_file(&tile)
+                        && let Some(panel) = self.requests.panel.as_mut()
+                    {
+                        panel.access_note = message.into();
+                    }
+                    return;
+                }
                 if let Kind::Prices(id, media) = offer.kind {
                     if panel.access.is_none() {
                         panel.access_note.clear();
@@ -712,7 +840,15 @@ impl Bluefin {
                 };
                 self.browse(Shelf::Search);
                 self.searching = false;
-                self.query = item.title;
+                if matches!(
+                    item.shelf,
+                    Shelf::Movies | Shelf::Series | Shelf::Music | Shelf::Podcasts
+                ) {
+                    self.finder.scope = search::Scope::Media(item.shelf);
+                }
+                self.query = availability::public_title(&item)
+                    .unwrap_or(&item.title)
+                    .to_owned();
                 let end = self.query.encode_utf16().count();
                 self.text_selection = end..end;
                 return;
@@ -896,7 +1032,14 @@ impl Bluefin {
                             .on_click(move |_, _, cx| cx.open_url(&url)),
                     )
                 })
-                .when(p.loading.is_some(), |d| d.child("Loading options…"))
+                .when(
+                    p.listings.is_some()
+                        || p.loading.is_some()
+                        || p.owned.is_some()
+                        || p.matching.is_some()
+                        || p.regional.is_some(),
+                    |d| d.child("Checking availability…"),
+                )
                 .when(p.sending.is_some(), |d| d.child("Sending request…"))
                 .when(!p.note.is_empty(), |d| d.child(p.note.clone())),
         );
@@ -1074,9 +1217,17 @@ mod tests {
         .remove(0);
         tile.subtitle = "secret token".into();
         tile.source_url = "https://private.invalid/?key=secret".into();
+        let decider = availability::options(&tile, None)
+            .into_iter()
+            .find(|l| l.name == "Decider")
+            .unwrap();
+        assert_eq!(decider.kind, Kind::Search);
+        let decider = url::Url::parse(&decider.url).unwrap();
+        assert!(decider.query().is_none() && decider.fragment().is_none());
+        assert_eq!(decider.path_segments().unwrap().count(), 3);
         let gb = CountryCode::parse("GB").unwrap();
         let links = availability::options(&tile, Some(&gb));
-        assert_eq!(links.len(), 2);
+        assert_eq!(links.len(), 3);
         assert!(
             links[0]
                 .url

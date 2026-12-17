@@ -24,3 +24,40 @@ test('static catalog bounds streams and never sends credentials or follows redir
   assert.equal(mime, 'image/jpeg')
   assert.equal(jpegText(bytes), '/9j/')
 })
+
+test('file saves stream a granted download, refuse redirects and keep credentials out of URLs', async t => {
+  const { saveMedia } = await import('../provider.js')
+  const previous = globalThis.window
+  t.after(() => { if (previous) globalThis.window = previous; else delete globalThis.window })
+  const writes = [], alerts = []
+  globalThis.window = {
+    alert: x => alerts.push(x),
+    showSaveFilePicker: async () => ({
+      createWritable: async () => new WritableStream({write(chunk) { writes.push(...chunk) }})
+    })
+  }
+  const path = 'https://library.example/Items/00000000-0000-4000-8000-000000000001/Download'
+  const read = t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    assert.equal(url.href, path)
+    assert.equal(opts.credentials, 'omit')
+    assert.equal(opts.redirect, 'error')
+    assert.equal(opts.cache, 'no-store')
+    assert.equal(opts.referrerPolicy, 'no-referrer')
+    assert.equal(opts.headers.Authorization, 'synthetic')
+    return new Response(Uint8Array.of(1, 2, 3))
+  })
+  for (const url of [path+'?secret=never', path.replace('https:', 'http:'), path.replace('Download', 'Stream')]) {
+    await saveMedia(url, 'synthetic', 'file')
+  }
+  assert.equal(read.mock.callCount(), 0)
+  await saveMedia(path, 'synthetic', 'file')
+  assert.deepEqual(writes, [1,2,3])
+  read.mock.mockImplementation(async () => new Response('forbidden',{status:403}))
+  await saveMedia(path, 'synthetic', 'file')
+  assert.deepEqual(writes,[1,2,3])
+  assert.equal(alerts.length,4)
+  window.showSaveFilePicker = async () => { throw new DOMException('cancel','AbortError') }
+  await saveMedia(path, 'synthetic', 'file')
+  assert.equal(alerts.length,4)
+  assert.equal(read.mock.callCount(),2)
+})

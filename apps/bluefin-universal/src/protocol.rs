@@ -520,6 +520,8 @@ pub struct Item {
     pub series_name: Option<String>,
     #[serde(default)]
     pub provider_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing)]
+    pub can_download: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

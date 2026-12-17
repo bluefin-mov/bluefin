@@ -1,5 +1,5 @@
 // Opt-in Chromium integration with live public publishers. No signed-in browser profile.
-// BLUEFIN_QA_CAPTURE=/existing/private/dir node tests/media-matrix.mjs <static build> [browse books audio podcasts video live sports]
+// BLUEFIN_QA_CAPTURE=/existing/private/dir node tests/media-matrix.mjs <static build> [browse discovery books audio podcasts video live sports]
 // GPUI draws a canvas. Tap positions below are CSS pixels at 390 x 844 in the default navigation order.
 // Publisher availability, featured titles, and broadcast schedules vary. Screenshots are optional.
 import assert from 'node:assert/strict'
@@ -120,6 +120,45 @@ async function exercise(page, name, shot) {
     assert(pauseWorked, 'First Pause tap did not pause playing audio')
   }
 
+  if (name === 'discovery') {
+    for (const [x, kind, property] of [[127, 'film', 'P4947'], [206, 'television', 'P4983']]) {
+      const pageOf = async (offset, action) => {
+        const [req] = await Promise.all([page.waitForRequest(req => {
+          const u = new URL(req.url())
+          return u.hostname === 'en.wikipedia.org' && u.searchParams.get('gsrsearch') === 'hastemplate:"Infobox '+kind+'"' &&
+            u.searchParams.get('gsroffset') === String(offset)
+        }), action()])
+        assert(!req.headers().cookie && !req.headers().authorization && !req.headers().referer)
+        const res = await req.response()
+        assert(res?.ok())
+        const body = await res.json()
+        assert(body.query.pages.length > 0)
+        await page.waitForTimeout(1300)
+      }
+      await pageOf(0, () => tap(x,800))
+      await page.mouse.move(210,645)
+      await page.mouse.wheel(0,362)
+      await page.waitForTimeout(850)
+      await shot(kind)
+      const [lookup] = await Promise.all([page.waitForRequest(req => {
+        const u = new URL(req.url())
+        return u.hostname === 'query.wikidata.org' && u.searchParams.get('query')?.includes('wdt:'+property)
+      }), tap(85,295)])
+      assert(!lookup.headers().cookie && !lookup.headers().authorization && !lookup.headers().referer)
+      const response = await lookup.response()
+      assert(response?.ok())
+      const ids = (await response.json()).results.bindings
+      assert(ids.some(row => row.property.value.endsWith('/'+property) && /^[1-9][0-9]*$/.test(row.id.value)))
+      await page.waitForTimeout(1200)
+      await shot(kind + '-availability')
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(750)
+      await pageOf(24, () => tap(80,503))
+      await shot(kind + '-more')
+    }
+    return
+  }
+
   if (name === 'browse') {
     const input = page.locator('textarea').first()
     const mode = async value => page.waitForFunction(expect =>
@@ -217,7 +256,7 @@ async function exercise(page, name, shot) {
   await page.waitForTimeout(800)
   await tap(128, 545)
   const video = name === 'video'
-  await (video ? tap(102, 546) : tap(232, 701))
+  await (video ? tap(102, 546) : tap(232, 750))
   await page.waitForTimeout(650)
   await shot('episodes')
   await play(140, video ? 259 : 234, video)
@@ -225,7 +264,7 @@ async function exercise(page, name, shot) {
   await shot('discover')
 }
 
-const choices = ['browse','books','audio','podcasts','video','live','sports']
+const choices = ['browse','discovery','books','audio','podcasts','video','live','sports']
 const runs = process.argv.length > 3 ? process.argv.slice(3) : choices
 assert(runs.every(n => choices.includes(n)), 'Unknown media category')
 const browser = await chromium.launch({args:[

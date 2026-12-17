@@ -7,7 +7,7 @@ use bluefin_catalog::{CountryCode, free_libraries as free};
 use serde_json::Value;
 use std::{mem, sync::Arc};
 
-mod apple;
+pub(crate) mod apple;
 mod audio;
 
 // The shared library request accepts up to 120 UTF-8 bytes. Never truncate

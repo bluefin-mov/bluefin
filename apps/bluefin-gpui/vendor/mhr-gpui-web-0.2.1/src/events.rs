@@ -585,6 +585,7 @@ impl WebWindowInner {
                 {
                     this.touch_tap_candidate.set(None);
                 }
+                if this.touch_tap_candidate.get().is_none() { this.pan(); }
                 this.dispatch_input(PlatformInput::Touch(TouchEvent {
                     id: touch_id,
                     phase: TouchPhase::Moved,
@@ -669,6 +670,7 @@ impl WebWindowInner {
                 current_state.modifiers = modifiers;
             }
 
+            this.pan();
             this.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
                 position,
                 delta,

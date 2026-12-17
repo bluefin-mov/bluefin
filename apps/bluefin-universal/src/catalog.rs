@@ -78,7 +78,7 @@ impl Request {
             ("Recursive", "true".into()),
             (
                 "Fields",
-                "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+                "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
             ),
         ];
         if !types.is_empty() {
@@ -109,7 +109,7 @@ impl Request {
                     ("UserId", user.to_string()),
                     (
                         "Fields",
-                        "Overview,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+                        "Overview,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
                     ),
                 ],
                 canonical_season: (item.kind == "Season").then_some(item.id),
@@ -516,7 +516,7 @@ async fn recommendations(session: &Session) -> Result<(Vec<Shelf>, Option<u64>)>
                     ("ItemLimit", "12".into()),
                     (
                         "Fields",
-                        "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds"
+                        "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload"
                             .into(),
                     ),
                 ],
@@ -533,7 +533,7 @@ pub async fn home(session: &Session) -> Result<Home> {
         ("Limit", "18".into()),
         (
             "Fields",
-            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
         ),
     ];
     let resume_path = format!("Users/{user}/Items/Resume");
@@ -543,7 +543,7 @@ pub async fn home(session: &Session) -> Result<Home> {
         ("Limit", "18".into()),
         (
             "Fields",
-            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds".into(),
+            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
         ),
     ];
     let (resume, next, latest, recommendations) = futures_util::join!(

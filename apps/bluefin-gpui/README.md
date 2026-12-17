@@ -242,6 +242,14 @@ Availability depends on source preferences, region and publisher rights.
 If one directory fails, results from the others stay usable.
 
 Check account permissions in **Settings → Sources → Search & requests**.
+On desktop, sign in as an administrator of your Bluefin server, choose
+**Set up Seerr**, enter its address and API key, enable the connection and
+map each viewer to an existing Seerr account. Review the changes before
+saving. A direct HTTPS session or the launcher's own local server is
+required for configuration. Credentials remain with the owning server.
+Set up Radarr and Sonarr separately in **Seerr → Settings → Services**.
+Linked phones, TVs and the public web app use the approved viewer grants.
+
 For a server-hosted administrator dashboard, run
 `./build-web.sh /path/to/new-directory --web-admin` and serve that build at
 `/web/bluefin/gpui/` under the owning server's base URL. Open

@@ -1,4 +1,4 @@
-//! Explicit administrator edits for the same server that hosted this page.
+//! Explicit administrator edits are always scoped to the signed-in server.
 use super::{
     config::{self, Accounts, Config, Grant},
     *,
@@ -62,14 +62,32 @@ fn on(enabled: bool) -> &'static str {
 }
 
 pub(super) fn manage_row() -> Row {
-    button("Manage custom connection", "Administrator", Command::Load)
+    button("Set up Seerr", "Administrator", Command::Load)
 }
 
 impl Owner {
     pub(super) fn administrator(&self) -> Option<&Session> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.desktop_administrator(instance::origin().as_ref())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         self.administrator_at(instance::origin().as_ref())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn desktop_administrator(&self, launcher: Option<&Url>) -> Option<&Session> {
+        let Self::Library(s, true) = self else {
+            return None;
+        };
+        // Only the launcher can vouch for its own local HTTP endpoint.
+        let local = launcher == Some(&s.base)
+            && instance::local_origin(s.base.as_str()).as_ref() == Some(&s.base);
+        let direct = protocol::server(s.base.as_str()).as_ref().ok() == Some(&s.base);
+        (!mesh::is_mesh(&s.token) && (local || direct)).then_some(s)
+    }
+
+    #[cfg(any(test, target_family = "wasm"))]
     fn administrator_at(&self, origin: Option<&Url>) -> Option<&Session> {
         let Self::Library(s, true) = self else {
             return None;
@@ -331,13 +349,14 @@ impl Editor {
         match &self.mode {
             Mode::Main => {
                 rows.push(Row::text(
-                    "Saved connection",
+                    "Seerr",
                     &format!(
                         "{} · Revision {}",
                         on(self.saved.enabled),
                         self.saved.revision
                     ),
                 ));
+                rows.push(Row::text("Configure Radarr and Sonarr in Seerr under Settings → Services. Map each viewer to their Seerr account below.", ""));
                 rows.push(button(
                     "Enable connection",
                     on(draft.enabled),
@@ -349,7 +368,7 @@ impl Editor {
                     Command::Clients,
                 ));
                 rows.push(field(
-                    "Service address",
+                    "Seerr service address",
                     if draft.address.is_empty() {
                         "https://"
                     } else {
@@ -529,6 +548,44 @@ mod tests {
         assert!(
             Owner::Library(session, false)
                 .administrator_at(Some(&origin))
+                .is_none()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn desktop_requires_an_admin_and_a_direct_server_or_exact_launcher() {
+        let mut session = Session {
+            base: Url::parse("https://library.example/").unwrap(),
+            user: Uuid::from_u128(3),
+            token: Uuid::new_v4().to_string(),
+        };
+        assert!(
+            Owner::Library(session.clone(), true)
+                .desktop_administrator(None)
+                .is_some()
+        );
+        assert!(
+            Owner::Library(session.clone(), false)
+                .desktop_administrator(None)
+                .is_none()
+        );
+        let launcher = Url::parse("http://127.0.0.1:8201/").unwrap();
+        session.base = launcher.clone();
+        assert!(
+            Owner::Library(session.clone(), true)
+                .desktop_administrator(None)
+                .is_none()
+        );
+        assert!(
+            Owner::Library(session.clone(), true)
+                .desktop_administrator(Some(&launcher))
+                .is_some()
+        );
+        session.base = Url::parse("http://127.0.0.1:8202/").unwrap();
+        assert!(
+            Owner::Library(session, true)
+                .desktop_administrator(Some(&launcher))
                 .is_none()
         );
     }
