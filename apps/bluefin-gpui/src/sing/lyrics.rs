@@ -50,6 +50,13 @@ fn follow_times(lines: &[Line]) -> Vec<(f64, usize)> {
 }
 
 impl Lyrics {
+    #[cfg(target_family = "wasm")]
+    pub(super) fn screen(&self) -> super::Screen {
+        super::Screen {
+            lines: self.lines.clone(),
+            times: self.times.clone(),
+        }
+    }
     pub fn replace(&mut self, lines: Vec<Line>, cx: &mut Context<Bluefin>) {
         let times = follow_times(&lines);
         let list = ListState::new(lines.len(), ListAlignment::Top, px(160.));

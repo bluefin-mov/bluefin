@@ -23,6 +23,8 @@ mod slider;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Control {
+    #[cfg(target_family = "wasm")]
+    Room,
     Play,
     Sing,
     Follow,
@@ -209,6 +211,10 @@ impl Panel {
         if !self.open || state.status.finished {
             return actions;
         }
+        #[cfg(target_family = "wasm")]
+        if self.lyrics.timed() {
+            actions.push((Control::Room, "Karaoke room".into()));
+        }
         if self.lyrics.browsing && self.lyrics.timed() {
             actions.push((Control::Follow, "Follow lyrics".into()));
         }
@@ -341,6 +347,12 @@ impl Bluefin {
             _ => command,
         };
         match command {
+            #[cfg(target_family = "wasm")]
+            Control::Room => {
+                panel.monitor.stop();
+                self.enter_room(cx);
+                return;
+            }
             Control::Play => {
                 panel.monitor.stop();
                 match player {
@@ -724,3 +736,52 @@ fn clock(seconds: f64) -> String {
 
 #[cfg(all(test, feature = "render-tests", target_os = "linux"))]
 mod acceptance;
+
+#[cfg(target_family = "wasm")]
+pub(super) struct Screen {
+    lines: std::rc::Rc<Vec<bluefin_universal::sing::Line>>,
+    times: Vec<(f64, usize)>,
+}
+#[cfg(target_family = "wasm")]
+impl Panel {
+    pub(super) fn has_screen(&self) -> bool {
+        self.open && self.lyrics.timed()
+    }
+    pub(super) fn screen(&self) -> Option<Screen> {
+        self.has_screen().then(|| self.lyrics.screen())
+    }
+}
+#[cfg(target_family = "wasm")]
+impl Screen {
+    pub(super) fn update(&self, root: &web_sys::HtmlElement, position: f64) {
+        let count = self.times.partition_point(|(t, _)| *t <= position);
+        let row = count.to_string();
+        if root.get_attribute("data-row").as_deref() == Some(&row) {
+            return;
+        }
+        let _ = root.set_attribute("data-row", &row);
+        let index = count.checked_sub(1).map(|i| self.times[i].1);
+        for (tag, line) in [
+            ("span:first-child", index.and_then(|i| i.checked_sub(1))),
+            ("strong", index),
+            ("span:last-child", Some(index.map_or(0, |i| i + 1))),
+        ] {
+            if let Ok(Some(el)) = root.query_selector(&format!(".lyric-screen {tag}")) {
+                let text = line
+                    .and_then(|i| self.lines.get(i))
+                    .map_or("", |line| line.text.as_str());
+                if el.text_content().as_deref() != Some(text) {
+                    el.set_text_content(Some(text));
+                    let _ = el.set_attribute(
+                        "data-length",
+                        match text.chars().count() {
+                            0..=40 => "short",
+                            41..=74 => "medium",
+                            _ => "long",
+                        },
+                    );
+                }
+            }
+        }
+    }
+}

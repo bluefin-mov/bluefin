@@ -103,9 +103,31 @@ async function run() {
   await a.touchscreen.tap(307,29)
   await a.locator('#pair-show').waitFor({timeout:6000})
   if (process.env.BLUEFIN_QA_CAPTURE) await a.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'connect.png')})
+  assert.equal(await a.locator('#pair-expiry').inputValue(),'1800')
+  if(process.argv.includes('--duration')){
+    await a.locator('#pair-expiry').selectOption('custom')
+    await a.locator('#pair-unit').selectOption('1')
+    await a.locator('#pair-length').fill('29')
+    await a.locator('#pair-show').tap()
+    await a.locator('#pair-message.problem').waitFor()
+    assert.equal(await a.locator('#pair-link').inputValue(),'')
+    await a.locator('#pair-length').fill('30')
+    await a.locator('#pair-show').tap()
+    await a.locator('#pair-qr[src]').waitFor()
+    assert.match(await a.locator('#pair-time').textContent(),/sec left/)
+    await a.locator('#pair-stop').tap()
+    await a.locator('#pair-show').waitFor()
+    await a.locator('#pair-expiry').selectOption('86400')
+  }
+  await a.evaluate(()=>Object.defineProperty(navigator,'share',{value:async data=>{
+    window.linkOnly=!!data.url && !data.files && data.url===document.querySelector('#pair-link').value
+  }}))
   const t = Date.now()
   await a.locator('#pair-show').tap()
   await a.locator('#pair-qr[src]').waitFor({timeout:5000})
+  await a.locator('#pair-system').tap()
+  assert(await a.evaluate(()=>window.linkOnly), 'Share must send the same private link, without a file')
+  if(process.argv.includes('--duration'))assert.match(await a.locator('#pair-time').textContent(),/2[34] hr/)
   console.log(continuous?'QR rendered online in':'QR rendered offline in',Date.now()-t,'ms from tap dispatch')
 
   let link

@@ -25,8 +25,11 @@ const PRINT: f32 = 34.;
 #[derive(Default)]
 pub struct Mesh {
     pub data: Vec<u8>,
+    // Only the panorama batch reuses vertices. Other batches are lists.
+    pub indices: Vec<u8>,
     // Local foot centres, half-width and half-depth for contact shadows.
     pub feet: [f32; 4],
+    pub plane: [f32; 5],
     pub split: i32,
     pub actor: i32,
 }
@@ -34,6 +37,10 @@ pub struct Mesh {
 pub struct Kit<'a> {
     props: Vec<(&'a [u8], &'a [u8])>,
     pub texture: &'a [u8],
+    pub lighting: &'a [u8],
+    pub hardware: &'a [u8],
+    pub transfer: &'a [u8],
+    pub timber: &'a [u8],
 }
 
 fn take<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
@@ -43,9 +50,8 @@ fn take<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
 }
 impl<'a> Kit<'a> {
     pub fn read(mut data: &'a [u8]) -> Option<Self> {
-        if take(&mut data, 4)? != b"BFK1" {
-            return None;
-        }
+        let (_, lighting, timber, _, hardware, transfer, mesh) = crate::cabinets::room_pack(data)?;
+        data = mesh;
         let mut props = vec![];
         for _ in 0..10 {
             let n = u32::from_le_bytes(take(&mut data, 4)?.try_into().ok()?) as usize;
@@ -58,15 +64,19 @@ impl<'a> Kit<'a> {
         Some(Self {
             props,
             texture: data,
+            lighting,
+            timber,
+            transfer,
+            hardware,
         })
     }
 }
 
 pub fn era(screen: bool, kind: usize) -> usize {
     if screen {
-        [0, 3, 3, 3, 2, 1][kind]
+        [0, 3, 4, 3, 2, 1, 0, 1, 2, 3, 3][kind]
     } else {
-        [0, 1, 2, 2, 0, 2][kind]
+        [0, 1, 2, 2, 0, 2, 0, 1, 2, 3][kind]
     }
 }
 fn rotate([x, y, z]: V, (s, c): (f32, f32)) -> V {
@@ -92,6 +102,12 @@ fn normal(v: &[u8], i: usize) -> f32 {
 }
 impl Mesh {
     fn point(&mut self, p: V, n: V, uv: [f32; 2], material: f32, color: u32) {
+        // Centre, depth and full extents for compositor-only decoders.
+        if material == SCREEN || material == TUBE {
+            if p[2] > self.plane[2] {
+                self.plane[2] = p[2];
+            }
+        }
         let [r, g, b] = tint(color);
         for f in [
             p[0], p[1], p[2], n[0], n[1], n[2], uv[0], uv[1], material, r, g, b,
@@ -308,10 +324,155 @@ impl Mesh {
         }
     }
 
+    // A padded, gently reclined seat with a rounded silhouette. Normals
+    // follow the same bevel as the upholstery, including the top corners.
+    fn upholstery(&mut self, x: f32, y: f32, z: f32) {
+        let point = |i: usize, j: usize| {
+            let a = std::f32::consts::TAU * i as f32 / 16.;
+            let b = std::f32::consts::PI * (j as f32 / 8. - 0.5);
+            let power = |v: f32| v.signum() * v.abs().powf(0.38);
+            let [u, v, w] = [
+                power(a.cos()) * power(b.cos().max(0.)),
+                power(b.sin()),
+                power(a.sin()) * power(b.cos().max(0.)),
+            ];
+            let normal = |t: f32| t.signum() * t.abs().powf(4.26);
+            (
+                [x + u * 0.264, y + v * 0.324, z + w * 0.088 + v * 0.048],
+                [normal(u), 0.82 * normal(v), 3. * normal(w)],
+                [i as f32 / 16., j as f32 / 8.],
+            )
+        };
+        for i in 0..16 {
+            for j in 0..8 {
+                for (a, b) in [
+                    (i, j),
+                    (i, j + 1),
+                    (i + 1, j + 1),
+                    (i, j),
+                    (i + 1, j + 1),
+                    (i + 1, j),
+                ] {
+                    let (p, n, uv) = point(a, b);
+                    self.point(p, n, uv, 36., if j == 5 { 0x80202b } else { 0x60141b });
+                }
+            }
+        }
+    }
+    // An auditorium is a fixed stage. Its screen and seating stay in world
+    // space as the viewer walks, with a clear central aisle at the origin.
+    fn auditorium(&mut self, ratio: f32) {
+        const VELVET: f32 = 36.;
+        const BULB: f32 = 37.;
+        const TRIM: f32 = 38.;
+        self.block([0., -0.025, 0.], [6., 0.05, 5.], VELVET, 0x24121b);
+        self.block([0., 3.22, 0.], [6., 0.04, 5.], SOLID, 0x170f14);
+        self.block([0., 1.6, -2.53], [6., 3.2, 0.06], VELVET, 0x140d10);
+        self.block([0., 1.6, 2.53], [6., 3.2, 0.06], VELVET, 0x38121b);
+        self.front([0., 1.86, 2.47], -1.64, 0.82, ART, WHITE);
+        for i in 0..6 {
+            let z = -2.04 + i as f32 * 0.854;
+            self.block([0., 3.06, z], [6., 0.18, 0.16], TRIM, 0x532719);
+            self.block([0., 3.04, z + 0.081], [6., 0.012, 0.01], BULB, 0xe39845);
+        }
+        for side in [-1., 1.] {
+            self.block([side * 3.02, 1.6, 0.], [0.04, 3.2, 5.], VELVET, 0x49121c);
+            // Pleated drapes along the sides of the proscenium.
+            for i in 0..34 {
+                let u = i as f32 / 34.;
+                let v = (i + 1) as f32 / 34.;
+                let x = side * (2.29 + 0.71 * u);
+                let z = -2.21 + 0.049 * (u * 47.).cos();
+                let dz = -2.21 + 0.049 * (v * 47.).cos() - z;
+                self.quad(
+                    [x + side * 0.71 / 68., 1.59, z + dz * 0.5],
+                    [side * 0.71 / 34., 0., dz],
+                    [0., 2.84, 0.],
+                    [-dz * side * 34. / 0.71, 0., 1.],
+                    VELVET,
+                    0x891326,
+                );
+            }
+            for j in 0..5 {
+                let z = -1.98 + j as f32 * 1.02;
+                self.block([side * 2.976, 1.6, z], [0.055, 2.94, 0.94], TRIM, 0x76502b);
+                self.block([side * 2.943, 1.6, z], [0.035, 2.9, 0.91], VELVET, 0x541522);
+                self.block([side * 2.909, 1.78, z], [0.055, 0.27, 0.76], TRIM, 0x9e6123);
+                for k in -2..=2 {
+                    self.block(
+                        [side * 2.87, 1.78, z + k as f32 * 0.047],
+                        [0.066, 0.032, 0.68 - (k as f32).abs() * 0.117],
+                        BULB,
+                        0xffc07a,
+                    );
+                }
+            }
+            for row in 0..4 {
+                let z = -1.24 + row as f32 * 0.80;
+                let base = 0.072 * row as f32;
+                self.block(
+                    [side * 1.57, base - 0.04, z],
+                    [2.84, 0.078, 0.80],
+                    VELVET,
+                    0x281925,
+                );
+                self.block(
+                    [side * 0.25, base + 0.006, z + 0.39],
+                    [0.171, 0.012, 0.015],
+                    BULB,
+                    0xff9c3e,
+                );
+                for j in 0..4 {
+                    let x = side * (0.78 + 0.595 * j as f32);
+                    let z = z - 0.013 * x * x;
+                    self.block(
+                        [x, base + 0.281, z - 0.17],
+                        [0.49, 0.24, 0.413],
+                        VELVET,
+                        0x620e1a,
+                    );
+                    self.upholstery(x, base + 0.368, z);
+                    self.block(
+                        [x, base + 0.50, z + 0.111],
+                        [0.058, 0.024, 0.007],
+                        TRIM,
+                        0xba8550,
+                    );
+                    self.block(
+                        [x + side * 0.26, base + 0.391, z - 0.14],
+                        [0.082, 0.09, 0.42],
+                        TRIM,
+                        0x2f1b1a,
+                    );
+                }
+            }
+        }
+        self.block([0., 0.087, -2.2], [6., 0.174, 0.598], TRIM, 0x47201c);
+        self.block([0., 0.127, -1.894], [6., 0.012, 0.016], BULB, 0xd98639);
+        self.block([0., 1.54, -2.393], [4.587, 2.395, 0.055], TRIM, 0xa6733c);
+        self.block([0., 1.54, -2.35], [4.536, 2.334, 0.04], SOLID, 0x0a0b10);
+        self.front([0., 1.54, -2.321], 4.43, 2.215, SOLID, 0x020205);
+        self.split = self.count();
+        self.projection(ratio);
+    }
+    fn projection(&mut self, ratio: f32) {
+        let width = (2.20 * ratio).min(4.4);
+        // The shared media batch uses a local origin at the counter pivot.
+        self.plane = [0., 0.818, -0.72, width, width / ratio];
+        self.front([0., 0.818, -0.72], width, width / ratio, SCREEN, WHITE);
+    }
+
     fn vintage(&mut self, model: &[u8], ratio: f32) -> Option<()> {
         let len = u32::from_le_bytes(model.get(4..8)?.try_into().ok()?) as usize;
         let (dw, dh) = crate::room::extension(ratio);
         let unit = (1.37 / (0.61 + dw)).min(0.91 / (0.467 + dh));
+        self.plane = [
+            -0.065402 * unit,
+            (0.030781 + crate::room::FOOT + dh * 0.5) * unit,
+            0.,
+            (0.36 + dw) * unit,
+            (0.27 + dh) * unit,
+        ];
         self.feet = [0.240 + dw * 0.5, -0.036, 0.032, 0.148].map(|n| n * unit);
         for v in model.get(8..8 + len)?.chunks_exact(16) {
             let [x, y, z] = [0, 2, 4].map(|i| short(v, i) / 10000.);
@@ -350,6 +511,8 @@ impl Mesh {
     }
 
     fn cabinet(&mut self, kind: usize, screen: bool, ratio: f32, record: bool) {
+        let edition = kind.checked_sub(6);
+        let kind = edition.map_or(kind, |i| [0, 1, 2, 3][i]);
         let wood = [0x7d4931, 0x74442e, 0x323238, 0x3d251d, 0x87482b, 0x33221b][kind];
         let face = [0xc8a772, 0x9b7149, 0xa3a09a, 0xad8e74, 0xb5986f, 0xcaaf86][kind];
         let (width, height, depth) = if screen {
@@ -369,7 +532,22 @@ impl Mesh {
                 (1.24, 0.408, 0.41),
             ][kind]
         };
-        let height = if !screen && (kind == 0 || kind == 4) {
+        let (width, height, depth) = match edition {
+            Some(i) if screen => {
+                // Resize the picture opening only. Fixed bottom rail and
+                // moulding dimensions keep the controls round at any ratio.
+                let h = (1.37 / ratio).min(0.762);
+                (h * ratio + 0.164, h + 0.34, [0.51, 0.46, 0.38, 0.094][i])
+            }
+            Some(i) => [
+                (0.658, 0.688, 0.326),
+                (0.775, 0.561, 0.286),
+                (1.03, 0.609, 0.301),
+                (1.132, 0.628, 0.196),
+            ][i],
+            None => (width, height, depth),
+        };
+        let height = if edition.is_none() && !screen && (kind == 0 || kind == 4) {
             height * 0.87
         } else {
             height
@@ -377,7 +555,9 @@ impl Mesh {
         let z = depth * 0.5;
         let y = height * 0.5 + 0.035;
         self.feet = [width * 0.348, 0., 0.037, depth * 0.455];
-        let shell = if screen && kind != 5 { 0x22252b } else { wood };
+        let shell = edition.map_or(if screen && kind != 5 { 0x22252b } else { wood }, |i| {
+            [0x744421, 0x54261b, 0xba3914, 0x141f2c][i]
+        });
         for k in [-1., 1.] {
             self.block(
                 [k * self.feet[0], 0.021, 0.],
@@ -424,8 +604,90 @@ impl Mesh {
                 );
             }
         }
+        if let Some(i) = edition {
+            let mat = 40. + i as f32 + if screen { 0. } else { 4. };
+            if screen {
+                let (sw, sh) = (width - 0.164, height - 0.34);
+                let sy = y + 0.077;
+                let xs = [
+                    (-width * 0.5, 0.),
+                    (-sw * 0.5, 0.082),
+                    (sw * 0.5, 0.918),
+                    (width * 0.5, 1.),
+                ];
+                let ys = [
+                    (y + height * 0.5, 0.),
+                    (sy + sh * 0.5, 0.093),
+                    (sy - sh * 0.5, 0.752),
+                    (y - height * 0.5, 1.),
+                ];
+                for col in xs.windows(2) {
+                    for row in ys.windows(2) {
+                        for (u, v) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
+                            self.point(
+                                [col[u].0, row[v].0, z + 0.001],
+                                [0., 0., 1.],
+                                [col[u].1, row[v].1],
+                                mat,
+                                WHITE,
+                            );
+                        }
+                    }
+                }
+                self.plane = [0., sy, z + 0.003, sw, sh];
+                self.front(
+                    [0., sy, z + 0.003],
+                    sw,
+                    sh,
+                    if i < 3 { TUBE } else { SCREEN },
+                    WHITE,
+                );
+                if i < 3 {
+                    for sign in [-1., 1.] {
+                        self.dial(
+                            [sign * width * 0.364, 0.132, z + 0.002],
+                            0.047,
+                            0.029,
+                            if i == 0 { 0xb68546 } else { 0xc6c4bd },
+                        );
+                    }
+                }
+            } else {
+                self.front([0., y, z + 0.001], width, height, mat, WHITE);
+                self.front(
+                    [0., y - height * 0.11, z + 0.003],
+                    width * 0.825,
+                    height * 0.136,
+                    SCALE,
+                    WHITE,
+                );
+                self.front(
+                    [0., y - height * 0.262, z + 0.003],
+                    width * 0.399,
+                    height * 0.092,
+                    METER,
+                    WHITE,
+                );
+                for sign in [-1., 1.] {
+                    self.dial(
+                        [sign * width * 0.332, y - height * 0.322, z + 0.004],
+                        height * 0.063,
+                        0.017,
+                        if i == 0 { 0xc49255 } else { 0xc0c2c7 },
+                    );
+                }
+                if record {
+                    let x = -0.29 - width * 0.5;
+                    self.block([x, 0.226, 0.], [0.452, 0.452, 0.015], PRINT, 0x393428);
+                    self.front([x, 0.226, 0.009], 0.45, 0.45, ALBUM, WHITE);
+                    self.front([x - 0.08, 0.226, -0.009], 0.44, 0.44, RECORD, WHITE);
+                }
+            }
+            return;
+        }
         let badge = if screen { 0.139 } else { 0.110 };
         if screen {
+            self.plane = [0., y + 0.015, z + 0.002, width - 0.08, height - 0.11];
             self.front(
                 [0., y + 0.015, z + 0.002],
                 width - 0.08,
@@ -433,16 +695,6 @@ impl Mesh {
                 if kind == 5 { TUBE } else { SCREEN },
                 WHITE,
             );
-            if kind == 2 {
-                for k in [-1., 1.] {
-                    self.block(
-                        [k * width * 0.495, y, 0.],
-                        [0.081, height + 0.02, depth + 0.02],
-                        FABRIC,
-                        0x751426,
-                    );
-                }
-            }
         } else {
             let upright = kind == 0 || kind == 4;
             let wide = kind == 2 || kind == 3 || kind == 5;
@@ -566,6 +818,132 @@ impl Mesh {
         }
         self.front([0., 0.07, z + 0.024], badge, badge * 0.258, 12., WHITE);
     }
+    // The camera stays at the centre of the sphere. Give the photographed
+    // console a rectilinear centre so the feet stay on its tabletop at any
+    // zoom. Interpolate the remaining field all the way around to the sofa.
+    fn surround(&mut self, id: usize) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let cinema = id == 4;
+        let eye = if cinema {
+            [0., 1.54, 0.48]
+        } else {
+            [0., 1.278, 0.13]
+        };
+        let (fx, fy, horizon) = [
+            (0.168, 0.35, 0.456),
+            (0.188, 0.385, 0.476),
+            (0.19, 0.35, 0.459),
+            (0.208, 0.38, 0.464),
+            (0.101, 0.201, 0.513),
+            (0.238, 0.476, 0.42),
+        ][id];
+        let lounge = (id == 5).then(super::lounge::Room::new);
+        let vertex = |i: usize, j: usize| {
+            let yaw = (i as f32 / 112. - 0.5) * 2. * PI;
+            let lat = (j as f32 / 56. - 0.5) * PI;
+            let (sy, cy) = yaw.sin_cos();
+            let (sl, cl) = lat.sin_cos();
+            let d = [sy * cl, -sl, -cy * cl];
+            if let Some(ref room) = lounge {
+                let (p, n, r) = room.surface(d);
+                return (
+                    p,
+                    n,
+                    super::lounge::project(yaw, lat),
+                    0x010101 * ((r * 255.).round() as u32),
+                );
+            }
+            let edge = if cinema { 0.71f32 } else { 0.61 };
+            let width = fx * edge.tan();
+            let u = if yaw.abs() < edge {
+                fx * yaw.tan()
+            } else {
+                yaw.signum() * (width + (0.5 - width) * (yaw.abs() - edge) / (PI - edge))
+            };
+            let h = if lat < 0. { horizon } else { 1. - horizon };
+            let rect = fy / cy.max(edge.cos());
+            let slope = rect + (0.32 - rect) * ((yaw.abs() - edge) / 0.72).clamp(0., 1.);
+            let line = 0.54f32;
+            let v = if lat.abs() < line {
+                slope * lat.tan()
+            } else {
+                let inner = slope * line.tan();
+                lat.signum() * (inner + (h - inner) * (lat.abs() - line) / (FRAC_PI_2 - line))
+            };
+            (
+                at(eye, scale(d, 6.)),
+                [0., 0., 1.],
+                [0.5 + u, horizon + v],
+                WHITE,
+            )
+        };
+        // A rectangular grid shares 6,441 vertices between 12,544
+        // triangles, including the expensive screen-light samples.
+        for j in 0..=56 {
+            for i in 0..=112 {
+                let (p, n, uv, color) = vertex(i, j);
+                self.point(p, n, uv, 52., color);
+                if j > 0 && i > 0 {
+                    let k = (j * 113 + i) as u16;
+                    for index in [k - 114, k - 113, k, k - 114, k, k - 1] {
+                        self.indices.extend_from_slice(&index.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    // The outdoor panorama occupies a separate arc well behind the room.
+    // Only the panes cut through to it. The wall and furniture depth-test
+    // in front of it, including when the viewer looks back past the sofa.
+    fn waterfront(&mut self) {
+        use std::f32::consts::PI;
+        for j in 0..88 {
+            let corner = |i: i32, v: f32| {
+                let angle = (i as f32 / 88. - 0.5) * 2. * PI;
+                let (s, c) = angle.sin_cos();
+                let pos = [s * 8., 1.278 + 8. * (0.506 - v) / 0.702, 0.13 - c * 8.];
+                // Place the texture seam on an opaque pier between windows.
+                let u = if j < 23 {
+                    0.5 + (angle + PI) * 0.314
+                } else if j < 44 {
+                    0.334 + (angle + 1.26) * 0.351
+                } else {
+                    0.5 + (angle - PI) * 0.314
+                };
+                (pos, [u, v])
+            };
+            let a = corner(j, -0.09);
+            let b = corner(j + 1, -0.09);
+            let c = corner(j + 1, 1.15);
+            let d = corner(j, 1.15);
+            for (pos, uv) in [a, b, c, a, c, d] {
+                let index = self.count() as u16;
+                self.indices.extend_from_slice(&index.to_le_bytes());
+                self.point(pos, [0., 0., 1.], uv, 53., WHITE);
+            }
+        }
+    }
+    fn oled(&mut self, ratio: f32) {
+        let h = (1.67 / ratio).min(0.97);
+        let w = ratio * h;
+        self.block(
+            [0., 0.556, 0.],
+            [w + 0.024, h + 0.024, 0.032],
+            METAL,
+            0x292932,
+        );
+        self.front([0., 0.556, 0.017], w + 0.013, h + 0.013, SOLID, 0x040506);
+        self.plane = [0., 0.556, 0.018, w, h];
+        self.front([0., 0.556, 0.018], w, h, SCREEN, WHITE);
+        self.front(
+            [0., 0.556 - h * 0.5 - 0.006, 0.019],
+            0.042,
+            0.010,
+            12.,
+            WHITE,
+        );
+        self.front([0., 0.56, -0.017], -0.235, 0.14, 14., WHITE);
+    }
     pub fn build(
         kit: &Kit,
         kind: usize,
@@ -573,13 +951,71 @@ impl Mesh {
         ratio: f32,
         record: bool,
         model: &[u8],
+        surround: Option<usize>,
     ) -> Self {
         let mut mesh = Self::default();
         let era = era(screen, kind);
-        mesh.architecture(kit, era);
-        mesh.split = mesh.count();
-        if !screen || kind != 0 || mesh.vintage(model, ratio).is_none() {
-            mesh.cabinet(kind, screen, ratio, record);
+        if let Some(id) = surround {
+            mesh.surround(id);
+            if id == 5 {
+                mesh.waterfront();
+            }
+            mesh.split = mesh.count();
+            if screen && kind == 2 {
+                mesh.projection(ratio);
+            } else if screen && kind == 10 {
+                mesh.oled(ratio);
+            } else if !screen || kind != 0 || mesh.vintage(model, ratio).is_none() {
+                mesh.cabinet(kind, screen, ratio, record);
+            }
+        } else if screen && kind == 2 {
+            mesh.auditorium(ratio);
+        } else {
+            mesh.architecture(kit, era);
+            if let Some(i) = kind.checked_sub(6).filter(|i| *i < 4) {
+                // A rear inset with actual projecting trim. The original
+                // framed moonprint remains in front of this wall.
+                mesh.front([0., 1.60, -2.485], 5.97, 3.19, 48. + i as f32, WHITE);
+                for side in [-1., 1.] {
+                    if i >= 2 {
+                        for k in 0..5 {
+                            let x = side * (1.46 + 0.29 * k as f32);
+                            mesh.block([x, 1.57, -2.36], [0.074, 2.92, 0.11], METAL, 0x192331);
+                            mesh.block(
+                                [x, 1.57, -2.30],
+                                [0.012, 2.73, 0.012],
+                                39.,
+                                if i == 2 { 0xff8348 } else { 0x3bdfed },
+                            );
+                        }
+                        for k in 0..6 {
+                            let z = -2.28 + 0.88 * k as f32;
+                            mesh.block([0., 3.088, z], [5.94, 0.059, 0.098], METAL, 0x243248);
+                            mesh.block(
+                                [0., 3.05, z],
+                                [5.64, 0.014, 0.025],
+                                39.,
+                                if i == 2 { 0xff902c } else { 0x72a1f3 },
+                            );
+                        }
+                    } else {
+                        for k in 0..3 {
+                            mesh.block(
+                                [side * 1.94, 0.48 + 0.963 * k as f32, -2.405],
+                                [1.55, 0.034, 0.18],
+                                WOOD,
+                                0x763617,
+                            );
+                        }
+                    }
+                }
+            }
+            mesh.split = mesh.count();
+            if screen && kind == 10 {
+                mesh.oled(ratio);
+            } else if !screen || kind != 0 || mesh.vintage(model, ratio).is_none() {
+                mesh.cabinet(kind, screen, ratio, record);
+            }
         }
         mesh.actor = mesh.count();
         mesh.listener();

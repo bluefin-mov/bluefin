@@ -322,6 +322,7 @@ async fn prepare_renderer(
         "Browser graphics initialization failed"
     );
     let mut renderer = Box::new(renderer?);
+    gpui_wgpu::overlay::attach(&context);
     if let Some(atlas) = restore {
         renderer.restore_web_atlas(&context, atlas);
     }

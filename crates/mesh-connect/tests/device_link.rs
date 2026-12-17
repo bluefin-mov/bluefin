@@ -9,6 +9,27 @@ use mesh_connect::{
     qr_png_for_text,
 };
 
+#[test]
+fn custom_peer_expiry_never_extends_an_approval() {
+    use mesh_connect::{connect_window_seconds, device_invite_seconds};
+    use serde_json::json;
+    assert_eq!(device_invite_seconds(None).unwrap(), 1800);
+    for n in [30, 31, 300, 1800, 7200, 86400] {
+        assert_eq!(device_invite_seconds(Some(&json!(n))).unwrap(), n);
+    }
+    for bad in [
+        json!(29),
+        json!(86401),
+        json!(-1),
+        json!(30.1),
+        json!("1800"),
+        json!(null),
+    ] {
+        assert!(device_invite_seconds(Some(&bad)).is_err());
+    }
+    assert!(connect_window_seconds(Some(&json!(7201))).is_err());
+}
+
 #[tokio::test]
 async fn displayed_invitation_delivers_one_durable_receipt_and_can_be_replaced() {
     let issuer = DeviceIdentity::from_seed([22; 32]).unwrap();

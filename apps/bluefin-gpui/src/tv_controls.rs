@@ -45,7 +45,7 @@ pub(crate) fn collapse(video: &HtmlVideoElement) {
     }
 }
 
-fn expand(video: &HtmlVideoElement) {
+pub(crate) fn expand(video: &HtmlVideoElement) {
     if expanded(video) {
         collapse(video);
         return;
@@ -84,7 +84,7 @@ fn notice(root: &HtmlElement, message: &str) {
     }
 }
 
-fn pip(v: &HtmlVideoElement, root: &HtmlElement) {
+pub(crate) fn pip(v: &HtmlVideoElement, root: &HtmlElement) {
     let video = v.clone();
     let panel = root.clone();
     let fallback = move || {
@@ -108,6 +108,24 @@ fn pip(v: &HtmlVideoElement, root: &HtmlElement) {
     } else {
         fallback();
     }
+}
+
+pub(crate) fn captions(v: &HtmlVideoElement) {
+    super::captions::toggle(v);
+}
+
+pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
+    let mut transport = include_str!("../assets/transport.html").to_owned();
+    if room {
+        transport = transport
+            .replace("data-action", "data-key")
+            .replace("bf-playback", "room-playback");
+    }
+    let content = markup.replace("<!--transport-->", &transport);
+    root.set_inner_html(&format!(
+        "<style>{}</style>{content}",
+        include_str!("../assets/media-dock.css")
+    ));
 }
 
 fn tray(root: &HtmlElement, selected: &str) {
@@ -137,7 +155,7 @@ fn playback_state(root: &HtmlElement, video: &HtmlVideoElement) {
     }
 }
 
-fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
+pub(crate) fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
     if root.hidden() || root.has_attribute("data-away") || root.has_attribute("data-seek") {
         return;
     }
@@ -152,14 +170,14 @@ fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
         return;
     }
     display_time(root, current, total);
-    if let Ok(Some(element)) = root.query_selector("input")
+    if let Ok(Some(element)) = root.query_selector("input[type=range]")
         && let Some(seek) = element.dyn_ref::<web_sys::HtmlInputElement>()
     {
         seek.set_value_as_number(current * 1000. / total);
     }
 }
 
-fn display_time(root: &HtmlElement, current: f64, total: f64) {
+pub(crate) fn display_time(root: &HtmlElement, current: f64, total: f64) {
     let stamp = |seconds: f64| {
         let n = seconds.max(0.) as u32;
         if n >= 3600 {
@@ -195,6 +213,7 @@ impl Idle {
                     && !root.has_attribute("data-seek")
                     && !root.has_attribute("data-grip")
                     && !root.has_attribute("data-edit")
+                    && !root.has_attribute("data-hover")
                 {
                     flag(&root, "data-away", true);
                 }
@@ -259,7 +278,7 @@ impl Controls {
             != Some("false");
         flag(&root, "data-glass", glass);
         root.set_hidden(true);
-        root.set_inner_html(include_str!("../assets/television.html"));
+        dock(&root, include_str!("../assets/television.html"), false);
         doc.body()?.append_child(&root).ok()?;
         if let Ok(Some(name)) = root.query_selector(".name") {
             name.set_text_content(Some(title));
@@ -311,6 +330,17 @@ impl Controls {
             else {
                 return;
             };
+            if kind == "pointermove"
+                && event
+                    .dyn_ref::<web_sys::PointerEvent>()
+                    .is_some_and(|e| e.pointer_type() == "mouse")
+            {
+                flag(
+                    &panel,
+                    "data-hover",
+                    target.closest(".deck,.head").ok().flatten().is_some(),
+                );
+            }
             if let Some(input) = target.dyn_ref::<web_sys::HtmlInputElement>() {
                 match kind.as_str() {
                     "pointerdown" | "input" => {
@@ -423,6 +453,7 @@ impl Controls {
                         }
                         return;
                     }
+                    "match" => Update::AutoView,
                     "previous" => Update::View(-1),
                     "skin" => Update::View(1),
                     "rewind" | "forward" => {
@@ -611,12 +642,13 @@ fn panel(v: &HtmlVideoElement) -> Option<HtmlElement> {
         .ok()
 }
 pub(crate) fn hide(video: &HtmlVideoElement) {
+    flag(video, "data-flat-glow", false);
     if let Some(root) = panel(video) {
         root.set_hidden(true);
     }
 }
 
-fn flag(e: &web_sys::Element, key: &str, enabled: bool) {
+pub(crate) fn flag(e: &web_sys::Element, key: &str, enabled: bool) {
     if e.has_attribute(key) == enabled {
         return;
     }
@@ -661,6 +693,17 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
         options,
         settings: [paused, active, available, full],
     };
+    // A broadcaster may allow presentation without canvas pixel access.
+    // In that case the browser itself composites the unmodified picture
+    // over its diffuse perimeter, with no second decoder or readback.
+    flag(
+        video,
+        "data-flat-glow",
+        options.led
+            && !options.tube
+            && !video.current_src().starts_with("blob:")
+            && video.cross_origin().is_none(),
+    );
     let first = root.hidden();
     if LAST.replace(Some(placement)) == Some(placement) && !first {
         return;

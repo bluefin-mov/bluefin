@@ -1,130 +1,26 @@
 <style>
-#bf-tv { position:absolute; z-index:12; pointer-events:none; user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; color-scheme:dark; font:600 13px/1.1 Inter,system-ui,sans-serif; color:#eef3fa }
-#bf-tv button { all:unset; box-sizing:border-box; display:flex; align-items:center; justify-content:center; color:inherit; cursor:pointer; pointer-events:auto; touch-action:manipulation; text-align:center }
-#bf-tv button:focus-visible { outline:2px solid #a4c4ff }
-
-#bf-tv .target { position:absolute; inset:0; cursor:pointer; touch-action:none }
-#bf-tv .target:active { cursor:grabbing }
-#bf-tv .picture { cursor:pointer }
-#bf-tv .bar { position:absolute; box-sizing:border-box; inset:0; pointer-events:none; transition:opacity .23s ease,transform .25s ease }
-#bf-tv .group { display:flex; align-items:center; justify-content:center; gap:4px; padding:3px; border-radius:24px; background:linear-gradient(150deg,#192a3de6,#071523e6); box-shadow:inset 0 1px #ffffff20,0 3px 14px #0002 }
-#bf-tv .bar button { min-height:42px; min-width:38px; padding:0 10px; gap:5px; border-radius:24px; white-space:nowrap }
-#bf-tv .bar button:disabled { opacity:.45; cursor:default }
-#bf-tv .bar button[aria-pressed=true] { background:#c4cce2; color:#071828 }
-/* Share the backdrop within each group and keep text outside the blur. */
-#bf-tv[data-glass] .group {
-  background:linear-gradient(155deg,#27354a9c,#071729bf);
-  box-shadow:none;
-  -webkit-backdrop-filter:blur(9px) saturate(140%);
-  backdrop-filter:blur(9px) saturate(140%);
-}
-#bf-tv[data-glass] .bar button {
-  --tint:#a2acb014;
-  --glint:#eef3fa38;
-  position:relative;
-  color:#f0f4fc;
-  background:
-    radial-gradient(110% 75% at 50% -16%,var(--glint),transparent 94%),
-    linear-gradient(158deg,#a2acb025,#07182850 63%,#8088a52e),var(--tint);
-  box-shadow:inset 0 1px 1px #ffffff23,inset 0 -1px 3px #93adde20,0 2px 4px #0003;
-  text-shadow:0 1px 2px #0718288c;
-  transition:transform .32s cubic-bezier(.2,1.6,.32,1),box-shadow .18s;
-}
-#bf-tv[data-glass] .bar button {border:1px solid #afc6d642;border-top-color:#edf6ff94;border-bottom-color:#bcc8f354}
-#bf-tv[data-glass] .bar button[aria-pressed=true] {
-  --tint:#8088a5b0;
-  --glint:#f4f7ffa6;
-  box-shadow:inset 0 1px 3px #ffffff5e,inset 0 -2px 6px #a8bfff47,0 1px 10px #8088a52b;
-}
-#bf-tv[data-glass] .bar button:active:not(:disabled) {
-  --glint:#f7faffaa;
-  transform:scale(.93, .95);
-  transition:transform .08s;
-}
-@media(hover:hover) {
-  #bf-tv[data-glass] .bar button:not(:disabled):hover { --glint:#ebf1ff80 }
-}
-@media(prefers-reduced-motion:reduce) {
-  #bf-tv[data-glass] .bar button { transition:none!important; transform:none!important }
-}
-@media(prefers-reduced-transparency:reduce) {
-  #bf-tv[data-glass] .group { -webkit-backdrop-filter:none; backdrop-filter:none; background:#071828 }
-}
-#bf-tv .group {box-sizing:border-box;pointer-events:auto;box-shadow:inset 0 1px 1px #ffffff19,0 2px 8px #0003}
-#bf-tv .head,#bf-tv .deck {position:absolute;left:8px;right:8px;display:flex;align-items:center;gap:6px}
-#bf-tv .head {top:6px;justify-content:space-between}
-#bf-tv .head .name {position:absolute;left:102px;right:102px}
+#bf-tv {position:absolute;z-index:12;pointer-events:none}
+#bf-tv .target {position:absolute;inset:0;cursor:pointer;touch-action:none}
+#bf-tv .target:active {cursor:grabbing}
+#bf-tv .head .name {position:absolute;left:106px;right:106px}
 #bf-tv[data-share] .head .name {left:58px;right:148px}
-#bf-tv .name {flex:1;text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:15px;text-shadow:0 1px 6px #000,0 1px 2px #000}
-#bf-tv .bar button * {pointer-events:none}
-#bf-tv .bar svg {width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
-#bf-tv .deck {bottom:8px;margin:0 auto;max-width:432px;flex-direction:column;max-height:calc(100% - 66px);overflow:auto;scrollbar-width:none;touch-action:pan-y}
-#bf-tv .deck > * {width:100%;flex:none}
-#bf-tv .toolbar,#bf-tv .row,#bf-tv .seek {display:flex;align-items:center;gap:5px}
-#bf-tv .toolbar .group,#bf-tv .toolbar button {flex:1}
-#bf-tv .toolbar .group {gap:2px}
-#bf-tv .toolbar button {flex-direction:column;gap:3px;padding:5px 3px;font-size:12px;min-height:50px}
-#bf-tv .toolbar button[aria-expanded=true] svg {display:none}
-#bf-tv .toolbar [aria-expanded=true]::before {content:"×";font-size:18px;line-height:17px}
-#bf-tv .toolbar .group:last-child {flex:1.14}
-#bf-tv .toolbar [data-action=native] {flex:1.25}
-#bf-tv .toolbar svg {width:17px;height:17px}
-#bf-tv .tray {flex-direction:column;gap:0;padding:5px 7px}
-#bf-tv .tray .transport {justify-content:space-evenly;width:100%}
-#bf-tv .transport button {width:44px;padding:0}
-#bf-tv .bar .transport button[data-action=play] {background:#e8edf8;color:#112032;height:46px;width:46px;box-shadow:0 1px 7px #0718285e}
-#bf-tv .bar .transport button[data-action=play] svg {fill:currentColor;stroke:none;width:23px;height:23px}
-#bf-tv .skip svg {height:26px;width:26px}
-#bf-tv .seek {width:100%;padding:0 8px;box-sizing:border-box;gap:10px;font-variant-numeric:tabular-nums;font-size:12px}
-#bf-tv input {flex:1;min-width:30px;accent-color:#c3ccec;height:30px;margin:0;touch-action:none;cursor:pointer}
-#bf-tv .bar [data-action=hue]::before {content:"";width:15px;height:15px;border-radius:50%;background:var(--hue);box-shadow:inset 0 1px 3px #fff6,0 0 8px var(--hue)}
-#bf-tv .row {justify-content:center;flex-wrap:wrap;gap:3px}
-#bf-tv .tray .row+.row {margin-top:4px}
-#bf-tv .row span {padding:0 6px;font-variant-numeric:tabular-nums}
-#bf-tv:not([data-rotate]):not([data-adjust]) .mode {display:none}
-#bf-tv[data-rotate] .name,#bf-tv[data-adjust] .name {display:none}
+#bf-tv:not([data-rotate]):not([data-adjust]) .mode,#bf-tv[data-rotate] .name,#bf-tv[data-adjust] .name {display:none}
 #bf-tv[data-rotate] .mode::before {content:"Drag to rotate";padding:0 6px}
 #bf-tv[data-adjust] .mode::before {content:"Drag to move";padding:0 6px}
-#bf-tv .row .step {font-size:19px}
 #bf-tv [data-action=skin]::after {content:'›';font-size:20px}
-#bf-tv .notice {box-sizing:border-box;border-radius:24px;background:#071828e0;padding:8px;text-align:center}
-#bf-tv[data-away] .bar:not(:has(:focus-visible)) {opacity:0;transform:translateY(5px)}
-#bf-tv[data-away] .bar:not(:has(:focus-visible)) * {pointer-events:none}
-#bf-tv:not([data-model]) .model,#bf-tv:not([data-tube]) .tube,#bf-tv [hidden],
-#bf-tv:not([data-paused]) .play,#bf-tv[data-paused] .pause,#bf-tv:not([data-seekable]) .skip,
-#bf-tv:not([data-expanded]) .shrink,#bf-tv[data-expanded] .grow {display:none!important}
-#bf-tv .bar button[aria-expanded=true] {background:#c3cce4;color:#071828;text-shadow:none}
-#bf-tv[data-small] .tray button {padding:0 6px;font-size:12px;min-width:36px}
-#bf-tv[data-small] .row span {padding:0 3px;font-size:12px}
-#bf-tv[data-tiny] .toolbar button {font-size:11px}
-#bf-tv[data-tiny] .head,#bf-tv[data-tiny] .deck {left:3px;right:3px;gap:3px}
-#bf-tv[data-tiny] .head button {padding:0 6px;min-width:35px}
-#bf-tv[data-tiny] .mode::before {font-size:11px}
-#bf-tv[data-tiny] .toolbar {gap:2px}
-#bf-tv[data-tiny] .tray .row {gap:1px}
-#bf-tv[data-tiny] .tray .row button {padding:0 4px}
-#bf-tv[data-tiny] .row span {font-size:11px}
-#bf-tv[data-side] .head {top:3px}
-#bf-tv[data-wide] .deck {max-width:850px;display:grid;grid-template-columns:1fr minmax(292px,1.8fr) 1fr;align-items:end;bottom:5px}
-#bf-tv[data-wide] .deck .tray {grid-column:2;grid-row:2}
-#bf-tv[data-wide] .notice {grid-column:1/-1;grid-row:1;width:fit-content;justify-self:center}
-#bf-tv[data-wide] .toolbar {display:contents}
-#bf-tv[data-wide] .toolbar .group {grid-row:2}
-#bf-tv[data-wide] .toolbar button {min-height:46px}
-#bf-tv[data-wide] .toolbar .group {min-width:0}
-#bf-tv[data-wide] .toolbar [data-action=native] {white-space:normal}
-#bf-tv[data-wide] .toolbar .group:last-child {grid-column:3}
-#bf-tv[data-wide] .row button {padding:0 6px;font-size:12px}
-#bf-tv[data-wide] .row span {padding:0 3px}
-#bf-tv[data-wide][data-short] .deck {grid-template-columns:1fr minmax(228px,1.65fr) 1fr;left:3px;right:3px;gap:3px}
-#bf-tv[data-short] .toolbar button {font-size:11px;white-space:normal;min-height:45px}
-#bf-tv[data-short] .tray button {min-width:31px;padding:0 4px;font-size:11px}
-#bf-tv[data-short] .row {gap:2px;font-size:11px}
-#bf-tv[data-short] .transport button {width:38px}
-#bf-tv[data-short] .seek {gap:4px;padding:0 3px;font-size:11px}
-@media(prefers-reduced-motion:reduce) {#bf-tv .bar {transition:none;transform:none!important}}
+#bf-tv .bar [data-action=hue]::before {content:"";width:14px;height:14px;border-radius:50%;background:var(--hue);box-shadow:0 0 7px var(--hue)}
+#bf-tv:not([data-model]) .model,#bf-tv:not([data-tube]) .tube {display:none!important}
+#bf-tv .notice {padding:6px;text-align:center}
 video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#000d;color:white}
+video[data-flat-glow]:not(:fullscreen):not([data-native-player]):not([data-room-plane]):not([data-bluefin-surface]):not([data-bluefin-tube]) {filter:url(#bf-flat-spill)}
 </style>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute">
+ <defs><filter id="bf-flat-spill" x="-30%" y="-44%" width="160%" height="188%" color-interpolation-filters="sRGB" primitiveUnits="objectBoundingBox">
+   <feGaussianBlur in="SourceGraphic" stdDeviation=".066 .11" result="blur"/>
+   <feColorMatrix in="blur" type="saturate" values="1.5" result="spill"/>
+   <feMerge><feMergeNode in="spill"/><feMergeNode in="SourceGraphic"/></feMerge>
+ </filter></defs>
+</svg>
 <button class="target picture" data-action="show" aria-label="Show or hide TV controls" tabindex="-1"></button>
 <div class="bar" role="group" aria-label="TV controls">
   <div class="head">
@@ -139,18 +35,10 @@ video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#00
   </div>
   <div class="deck">
     <div class="notice" role="status" hidden></div>
-    <div class="group tray" id="bf-playback" role="group" aria-label="Playback">
-      <div class="seek" hidden><span class="elapsed"></span><input type="range" min="0" max="1000" value="0" aria-label="Seek"><span class="remaining"></span></div>
-      <div class="row transport">
-        <button data-action="cc" aria-label="Closed captions" title="Closed captions" disabled>CC</button>
-        <button class="skip" data-action="rewind" aria-label="Back 10 seconds" title="Back 10 seconds"><svg viewBox="0 0 28 28"><path d="M14 2 10 5l4 3M10 5a10.5 10.5 0 1 1-5 5M9 14l2-2v7"/><rect x="15" y="12" width="4" height="7" rx="2"/></svg></button>
-        <button data-action="play" aria-label="Play"><svg class="play" viewBox="0 0 24 24"><path d="M6 4Q6 2 8 3L22 11Q24 12 22 13L8 21Q6 22 6 20Z"/></svg><svg class="pause" viewBox="0 0 24 24"><rect x="5" y="3" width="5" height="18" rx="1.4"/><rect x="14" y="3" width="5" height="18" rx="1.4"/></svg></button>
-        <button class="skip" data-action="forward" aria-label="Forward 10 seconds" title="Forward 10 seconds"><svg viewBox="0 0 28 28"><path d="M14 2 18 5l-4 3M18 5a10.5 10.5 0 1 0 5 5M9 14l2-2v7"/><rect x="15" y="12" width="4" height="7" rx="2"/></svg></button>
-        <button data-action="expand" aria-label="Full screen TV"><svg viewBox="0 0 24 24"><path class="grow" d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/><path class="shrink" d="M3 9h6V3m6 0v6h6M3 15h6v6m6 0v-6h6"/></svg></button>
-      </div>
-    </div>
+    <!--transport-->
     <div class="group tray" id="bf-picture" role="group" aria-label="TV and picture" hidden>
       <div class="row">
+        <button data-action="match" title="Match the video aspect ratio">Auto</button>
         <button data-action="previous" aria-label="Previous TV" class="step">‹</button>
         <button data-action="skin" title="Next TV">Tube</button>
         <button class="tube" data-action="lines">Scan lines</button>
@@ -184,8 +72,8 @@ video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#00
         <button data-action="lighting" aria-expanded="false" aria-controls="bf-lighting"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg>Lighting</button>
       </div>
       <div class="group">
-        <button data-action="room" title="Enter the interactive room"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>3D Room</button>
-        <button data-action="native" title="Open the device video player"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>Device player</button>
+        <button data-action="room" title="Enter the interactive room"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>Enter room</button>
+        <button data-action="native" title="Open the device video player"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>Native</button>
       </div>
     </div>
   </div>

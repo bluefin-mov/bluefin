@@ -4,6 +4,7 @@ use std::cell::Cell;
 use wgpu::{CommandEncoder, Device, Queue, TextureView};
 type Paint = Box<dyn FnOnce(&Device, &Queue, &mut CommandEncoder, &TextureView)>;
 thread_local! {
+    static CONTEXT: std::cell::RefCell<Option<crate::WgpuContext>> = const {std::cell::RefCell::new(None)};
     static READY: Cell<bool> = const { Cell::new(false) };
     static NEXT: Cell<Option<Paint>> = const { Cell::new(None) };
 }
@@ -23,4 +24,14 @@ pub(crate) fn encode(
     if let Some(paint) = NEXT.take() {
         paint(device, queue, encoder, frame);
     }
+}
+
+/// Reuse the device selected and validated by the main browser surface.
+pub fn attach(context: &crate::WgpuContext) {
+    CONTEXT.set(
+        matches!(context.backend(), crate::WgpuBackend::BrowserWebGpu).then(|| context.clone()),
+    );
+}
+pub fn shared() -> Option<crate::WgpuContext> {
+    CONTEXT.with_borrow(|c| c.as_ref().filter(|c| !c.device_lost()).cloned())
 }

@@ -152,6 +152,7 @@ enum Update {
     State,
     Exit,
     Gesture(super::dismiss::Drag),
+    AutoView,
     View(isize),
 }
 
@@ -1107,6 +1108,11 @@ impl Checkpoint {
                                 Update::Curve => ui.room.curved = !ui.room.curved,
                                 Update::Turn(dx, dy) => ui.room.studio.turn(dx, dy),
                                 Update::View(direction) => ui.room.change(direction),
+                                Update::AutoView => {
+                                    ui.room.edition = None;
+                                    ui.room.manual = false;
+                                    ui.room.studio.leave();
+                                }
                                 Update::Exit => ui.dismiss_video = true,
                                 Update::Gesture(drag) => ui.slide.input(drag, super::motion::now()),
                             }

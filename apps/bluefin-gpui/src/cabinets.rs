@@ -12,12 +12,13 @@ pub(crate) enum Cabinet {
     Loft,
     Cinema,
     Nocturne,
+    Auditorium,
 }
 #[derive(Default)]
 pub(crate) struct Cabinets {
-    images: [Option<Arc<gpui::Image>>; 8],
+    images: [Option<Arc<gpui::Image>>; 9],
     #[cfg(target_family = "wasm")]
-    requested: [bool; 8],
+    requested: [bool; 9],
 }
 
 impl Cabinets {
@@ -32,6 +33,14 @@ impl Cabinets {
         #[cfg(not(target_family = "wasm"))]
         {
             let bytes: &[u8] = match cabinet {
+                Cabinet::Auditorium => {
+                    let Some((screen, ..)) =
+                        room_pack(include_bytes!("../assets/cabinets/furnishings.bin"))
+                    else {
+                        return;
+                    };
+                    screen
+                }
                 Cabinet::Walnut => include_bytes!("../assets/cabinets/walnut.webp"),
                 Cabinet::Amplifier => include_bytes!("../assets/cabinets/amplifier.webp"),
                 Cabinet::Den => include_bytes!("../assets/cabinets/den.webp"),
@@ -62,13 +71,17 @@ impl Cabinets {
     }
     #[cfg(target_family = "wasm")]
     pub fn allow_retry(&mut self) {
-        self.requested = [false; 8];
+        self.requested = [false; 9];
     }
 }
 
 #[cfg(target_family = "wasm")]
 async fn read(cabinet: Cabinet) -> Option<Vec<u8>> {
     let file = match cabinet {
+        Cabinet::Auditorium => {
+            let pack = resource("furnishings.bin").await?;
+            return Some(room_pack(&pack)?.0.to_vec());
+        }
         Cabinet::Walnut => "walnut.webp",
         Cabinet::Amplifier => "amplifier.webp",
         Cabinet::Heritage => "heritage.webp",
@@ -130,4 +143,88 @@ pub(super) async fn resource(file: &str) -> Option<Vec<u8>> {
     }
     let data = bytes.to_vec();
     Some(data)
+}
+
+// All optional room imagery travels together on the existing lazy route.
+// The six WebP payloads precede the versioned furniture mesh and atlas.
+type RoomPack<'a> = (
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+);
+pub(super) fn room_pack(bytes: &[u8]) -> Option<RoomPack<'_>> {
+    let mut rest = bytes.strip_prefix(b"BFK3")?;
+    let mut webp = || {
+        let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let (part, tail) = rest.get(4..)?.split_at_checked(n)?;
+        rest = tail;
+        (part.starts_with(b"RIFF") && part.get(8..12)? == b"WEBP").then_some(part)
+    };
+    Some((
+        webp()?,
+        webp()?,
+        webp()?,
+        webp()?,
+        webp()?,
+        webp()?,
+        rest.strip_prefix(b"BFK1")?,
+    ))
+}
+#[test]
+fn furnished_rooms_fit_the_lazy_route() {
+    let b = include_bytes!("../assets/cabinets/furnishings.bin");
+    assert!(b.len() <= 1_048_576);
+    let (screen, lights, wood, stage, hardware, transfer, mesh) = room_pack(b).unwrap();
+    for (bytes, size) in [
+        (screen, (1536, 3456)),
+        (lights, (768, 1024)),
+        (wood, (512, 1536)),
+        (stage, (864, 1944)),
+        (hardware, (1152, 1536)),
+        (transfer, (512, 512)),
+    ] {
+        assert_eq!(
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::WebP)
+                .into_dimensions()
+                .unwrap(),
+            size
+        );
+    }
+    assert!(!mesh.is_empty());
+    assert!(room_pack(&b[..screen.len()]).is_none());
+    assert!(room_pack(b"BFK3\xff\xff\xff\xff").is_none());
+}
+
+#[test]
+fn panoramas_fit_the_host_limits_and_cover_a_complete_sphere() {
+    for bytes in [
+        &include_bytes!("../assets/cabinets/den-360.webp")[..],
+        &include_bytes!("../assets/cabinets/parlor-360.webp")[..],
+        &include_bytes!("../assets/cabinets/loft-360.webp")[..],
+        &include_bytes!("../assets/cabinets/cinema-360.webp")[..],
+        &include_bytes!("../assets/cabinets/auditorium-360.webp")[..],
+        &include_bytes!("../assets/cabinets/oled-360.webp")[..],
+        &include_bytes!("../assets/cabinets/waterfront.webp")[..],
+    ] {
+        assert!(bytes.len() <= 512 * 1024);
+        let (w, h) =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::WebP)
+                .into_dimensions()
+                .unwrap();
+        assert_eq!(w, 2 * h);
+        assert!(w <= 2048);
+    }
+}
+
+#[test]
+fn tabletop_detail_fits_the_optional_image_route() {
+    let data = include_bytes!("../assets/cabinets/still-life.webp");
+    assert!(data.len() <= 512 * 1024);
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::WebP);
+    assert_eq!(reader.into_dimensions().unwrap(), (1712, 919));
 }

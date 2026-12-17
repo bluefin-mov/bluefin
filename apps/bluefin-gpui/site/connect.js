@@ -1,14 +1,13 @@
 // Browser controls for the static GPUI Connect screen. No network, logging,
 // camera use, persistence or automatic clipboard reads. Only Rust can issue,
 // validate and consume an invitation. A file or paste alone grants no access.
-let send, dialog, state, qr, url, review, timer, sequence = 0, edit = 0, lastPeers, linked = false
+let send, dialog, state, url, review, timer, sequence = 0, edit = 0, lastPeers, linked = false
 const get = id => dialog.querySelector('#pair-' + id)
 const visible = (id, show) => { get(id).hidden = !show }
 const text = (id, value) => { if (get(id).textContent !== value) get(id).textContent = value }
 function note(message = '') { text('note', message) }
 const sprite = {
   copy: '<rect x="8" y="8" width="12" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v7a2 2 0 0 0 2 2"/>',
-  qr: '<path d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM14 14h3v3h4M14 21h3M21 21h.1"/>',
   file: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 5"/>',
   close: '<path d="m6 6 12 12M6 18 18 6"/>',
   save: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2"/>',
@@ -78,11 +77,23 @@ export function installConnect(action) {
       <div id="pair-success" hidden>
         <p>These devices are connected. Each library controls its own access.</p>
         <button class="primary" id="pair-done">Done</button>
+        <button id="pair-install" hidden>Install Bluefin</button>
         <button id="pair-another">Link another device</button>
       </div>
       <div id="pair-start">
-        <p>Link two devices without a library. On one device, show a code. Enter it on the other.</p>
-        <button class="primary" id="pair-show">${icon('qr')}Show my QR code</button>
+        <button id="pair-show"><img id="pair-fin" alt="" width="86" height="86">Invite a device</button>
+        <p class="small">Send a private link or show a code. Each invite works once.</p>
+        <label class="expiry" for="pair-expiry">Expires in
+          <select id="pair-expiry">
+            <option value="30">30 seconds</option><option value="300">5 minutes</option>
+            <option value="1800" selected>30 minutes</option><option value="3600">1 hour</option>
+            <option value="86400">24 hours</option><option value="custom">Custom</option>
+          </select>
+        </label>
+        <div class="edit" id="pair-custom" hidden>
+          <input id="pair-length" type="number" inputmode="numeric" min="1" max="86400" step="1" value="15" aria-label="Duration">
+          <select aria-label="Time unit" id="pair-unit"><option value="1">Seconds</option><option value="60" selected>Minutes</option><option value="3600">Hours</option></select>
+        </div>
         <div class="split">or</div>
       </div>
       <div id="pair-receive">
@@ -100,6 +111,7 @@ export function installConnect(action) {
       </div>
       <div id="pair-share" hidden>
         <p id="pair-time"></p>
+        <button id="pair-system" class="primary" hidden>${icon('share')}Share private link</button>
         <img id="pair-qr" alt="One-time bluefin pairing QR code" draggable="true">
         <div id="pair-short">
           <label for="pair-code">Short code</label>
@@ -109,7 +121,6 @@ export function installConnect(action) {
         <div class="tools">
           <a id="pair-save" download="bluefin-connect.png">${icon('save')}Save QR</a>
           <button id="pair-copy-link">${icon('link')}Copy link</button>
-          <button id="pair-system" hidden>${icon('share')}Share</button>
         </div>
         <details><summary>Invitation link and longer code</summary>
           <label for="pair-link">Private invitation link</label><input readonly id="pair-link" spellcheck="false">
@@ -132,6 +143,7 @@ export function installConnect(action) {
     </div>
     <p role="status" id="pair-note"></p>`
   document.body.append(dialog)
+  get('fin').src = new URL('bluefin.svg', document.querySelector('#bluefin-theme').href).href
   const on = (id, fn) => { get(id).onclick = fn }
   on('close', () => { finishReview(false); send('close') })
   dialog.oncancel = event => { event.preventDefault(); review ? finishReview(false) : send('close') }
@@ -144,7 +156,18 @@ export function installConnect(action) {
     text('message','')
     get('show').focus({preventScroll:true})
   })
-  on('show', () => { note(); send('show') })
+  get('expiry').onchange = () => {
+    visible('custom',get('expiry').value === 'custom')
+    note()
+  }
+  on('show', () => {
+    note()
+    const seconds = get('expiry').value === 'custom'
+      ? get('length').valueAsNumber * Number(get('unit').value)
+      : Number(get('expiry').value)
+    send('show', seconds)
+  })
+  on('install', () => window.dispatchEvent(new Event('bluefin-install')))
   on('stop', () => { finishReview(false); send('stop') })
   on('clear', () => send('clear'))
   on('refresh', () => send('refresh'))
@@ -195,8 +218,9 @@ export function installConnect(action) {
   on('no', () => finishReview(false))
   on('system', async () => {
     try {
-      const file = new File([qr], 'bluefin-connect.png', { type: 'image/png' })
-      await navigator.share(navigator.canShare?.({files:[file]}) ? {files:[file]} : {url:get('link').value})
+      const url = get('link').value
+      if (!url || get('share').hidden) return
+      await navigator.share({title:'Bluefin Connect',url})
     } catch (e) { if (e.name !== 'AbortError') note('Use Save QR or Copy link instead.') }
   })
   window.addEventListener('pagehide', closeConnect)
@@ -207,6 +231,7 @@ export function showInvitation(locator, link, side, pixels, deadline, manual) {
   const version = ++sequence
   get('code').value = locator ? locator.slice(0,4)+'-'+locator.slice(4) : ''
   get('link').value = link
+  visible('system', typeof navigator.share === 'function')
   get('long').value = manual
   const canvas = document.createElement('canvas')
   canvas.width = canvas.height = side
@@ -219,15 +244,15 @@ export function showInvitation(locator, link, side, pixels, deadline, manual) {
   canvas.toBlob(blob => {
     if (version !== sequence) return
     if (!blob) {note('Couldn’t create the image. Use the code or link.');return}
-    qr = blob
     url = URL.createObjectURL(blob)
     get('qr').src = get('save').href = url
-    visible('system', !!navigator.share)
   },'image/png')
   function countdown() {
-    const minutes = Math.ceil((deadline-Date.now())/60000)
-    if (minutes <= 0) { clearInvitation(); send('refresh'); return }
-    text('time','Single use · '+minutes+' min left · Share privately')
+    const seconds = Math.ceil((deadline-Date.now())/1000)
+    if (seconds <= 0) { clearInvitation(); send('refresh'); return }
+    const time = seconds < 60 ? seconds+' sec' : seconds > 3600 ?
+      Math.floor(seconds/3600)+' hr '+Math.floor(seconds%3600/60)+' min' : Math.ceil(seconds/60)+' min'
+    text('time','One use · '+time+' left · Share privately')
   }
   timer = setInterval(countdown,1000)
   countdown()
@@ -239,7 +264,7 @@ export function clearInvitation() {
   sequence++
   clearInterval(timer)
   if (url) URL.revokeObjectURL(url)
-  url = qr = null
+  url = null
   get('qr').removeAttribute('src')
   get('save').removeAttribute('href')
   for (const id of ['link','code','long']) get(id).value = ''
@@ -307,6 +332,7 @@ export function updateConnect(raw) {
   lastPeers = next.peers
   if (success && get('success').hidden) dialog.scrollTop = 0
   visible('success',success)
+  visible('install',success && document.documentElement.hasAttribute('data-installable'))
   visible('start', idle && !next.received && !success)
   visible('receive', idle && !next.received && !success)
   visible('submit', !!codeField().value.trim())
@@ -335,6 +361,8 @@ export function updateConnect(raw) {
   }
   state = next
   if (opening) {
+    get('expiry').value='1800'
+    visible('custom', false)
     dialog.showModal()
     dialog.scrollTop = 0
     if (idle) get(next.received ? 'accept' : 'show').focus({preventScroll:true})

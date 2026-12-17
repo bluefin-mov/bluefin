@@ -14,6 +14,43 @@ uniform bool cabinet;
 out vec3 p,n,base;
 out vec2 uv;
 flat out int m;
+uniform bool led,hasPicture;
+uniform vec4 aperture;
+uniform sampler2D decoder;
+out vec3 edgeLight;
+uniform highp int finishId;
+flat out vec3 cell0,cell1,cell2,cell3,cell4,cell5;
+out float distanceScale;
+vec3 radiance(vec2 cell){
+    vec3 sum=vec3(0.);
+    for(int j=0;j<3;j++)for(int k=0;k<3;k++){
+        vec2 q=(cell+(vec2(k,j)+.5)/3.)/vec2(3.,2.);
+        vec3 rgb=textureLod(decoder,q,0.).rgb;
+        sum+=rgb*rgb;
+    }
+    return sum/9.;
+}
+vec3 strip(vec2 q,vec2 inset){
+    vec2 pos=clamp(q,.027,.973);
+    vec3 rim=textureLod(decoder,pos,0.).rgb;
+    vec3 inside=textureLod(decoder,pos+inset,0.).rgb;
+    return mix(rim*rim,inside*inside,.21+.61*(1.-smoothstep(.0,.09,max(rim.r,max(rim.g,rim.b)))));
+}
+// Trace a ray from the centre of the actual video rectangle through
+// this point on the dome. The Infinity norm intersects the four edges.
+// Sampling at vertices amortizes the work across pixels at high DPI.
+vec3 perimeterColor(vec3 ray) {
+    vec2 d=ray.xy*aperture.xy+(aperture.zw-.5)*max(0.,-ray.z);
+    float radius=max(.00001,max(abs(d.x),abs(d.y)));
+    vec2 edge=0.5+0.5*d/radius;
+    bool side=abs(d.x)>abs(d.y);
+    vec2 axis=side?vec2(0.,.046):vec2(.027,0.);
+    vec2 inset=(.5-edge)*.216;
+    vec3 mid=strip(edge,inset);
+    vec3 nearPair=strip(edge+axis,inset)+strip(edge-axis,inset);
+    vec3 farPair=strip(edge+2.*axis,inset)+strip(edge-2.*axis,inset);
+    return (mid*4.+nearPair*2.+farPair)*.1;
+}
 void main(){
     bool guest=visitor.w>0.;
     float angle=guest?-visitor.z:spin;
@@ -22,8 +59,19 @@ void main(){
     p=cabinet?turn*position+vec3(0.,.722,-1.59):position;
     n=cabinet?turn*normal:normal;
     if(guest){p=turn*position+vec3(visitor.x,0.,visitor.y);n=turn*normal;}
+    edgeLight=vec3(0.);
+    if(material==52. && led && hasPicture && aperture.x>0.)edgeLight=perimeterColor(p-eye);
     gl_Position=projection*view*vec4(p-eye,1.);
-    uv=texcoord;
+    distanceScale=1.;
+    cell0=cell1=cell2=cell3=cell4=cell5=vec3(0.);
+    if(material==52. && finishId==10){
+        distanceScale=length(p-vec3(0.,1.278,.13));
+        if(hasPicture){
+            cell0=radiance(vec2(0,0));cell1=radiance(vec2(1,0));cell2=radiance(vec2(2,0));
+            cell3=radiance(vec2(0,1));cell4=radiance(vec2(1,1));cell5=radiance(vec2(2,1));
+        }
+    }
+    uv=texcoord*distanceScale;
     m=int(material+.5);
     base=(guest && m==35)?fabric:albedo;
 }

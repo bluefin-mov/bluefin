@@ -1387,7 +1387,12 @@ impl Bluefin {
                     model.auto_connect = true;
                 }
                 self.scroll.set_offset(Default::default());
-                model.pairing.action(DeviceAction::Show)
+                let duration = model
+                    .pairing
+                    .duration
+                    .take()
+                    .unwrap_or(bluefin_universal::connect::DEFAULT_INVITE_SECONDS);
+                model.pairing.action(DeviceAction::Show(duration))
             }
             Op::ToggleQr => model.pairing.expanded = !model.pairing.expanded,
             #[cfg(all(target_family = "wasm", feature = "static-site"))]

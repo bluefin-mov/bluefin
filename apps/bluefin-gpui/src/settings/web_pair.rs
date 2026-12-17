@@ -98,7 +98,19 @@ impl Bluefin {
         }
         let ready = !pairing.view.issuing && !pairing.view.pending;
         match kind {
-            "show" if ready => self.settings_op(Op::Issue),
+            "show" if ready => {
+                let Some(seconds) = data
+                    .as_f64()
+                    .filter(|s| s.is_finite() && s.fract() == 0.)
+                    .and_then(|s| connect::invitation_seconds(s as u64))
+                else {
+                    self.settings.note =
+                        "Choose a duration between 30 seconds and 24 hours.".into();
+                    return;
+                };
+                pairing.duration = Some(seconds);
+                self.settings_op(Op::Issue);
+            }
             "refresh" => self.settings_op(Op::Retry),
             "clear" if pairing.view.expired => self.settings_op(Op::ClearExpired),
             "library" => {

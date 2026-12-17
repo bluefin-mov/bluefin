@@ -17,9 +17,13 @@ pub struct Devices {
     #[cfg(not(target_arch = "wasm32"))]
     owner: Option<crate::desktop_device_links::Controller>,
 }
+pub fn invitation_seconds(seconds: u64) -> Option<u64> {
+    mesh_connect::device_invite_seconds(Some(&seconds.into())).ok()
+}
+pub const DEFAULT_INVITE_SECONDS: u64 = mesh_connect::DEFAULT_CONNECT_WINDOW_SECONDS;
 pub enum Action {
     Status,
-    Show,
+    Show(u64),
     Hide,
     Claim(String),
     Resume,
@@ -180,9 +184,7 @@ impl Devices {
             .ok_or("Device storage is unavailable.")?;
         match action {
             Action::Status => (),
-            Action::Show => owner.send(Command::Issue {
-                lifetime_seconds: 1800,
-            })?,
+            Action::Show(lifetime_seconds) => owner.send(Command::Issue { lifetime_seconds })?,
             Action::Hide => owner.send(Command::Retire)?,
             Action::Claim(code) => owner.send(Command::Claim(device_code(&code)?))?,
             Action::Resume => owner.send(Command::Resume)?,
@@ -238,7 +240,7 @@ impl Devices {
         }
         let command = match action {
             Action::Status => json!({"operation":"status"}),
-            Action::Show => json!({"operation":"issue","lifetimeSeconds":1800}),
+            Action::Show(seconds) => json!({"operation":"issue","lifetimeSeconds":seconds}),
             Action::Hide => json!({"operation":"retire"}),
             Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?}),
             Action::Resume => json!({"operation":"resume"}),
