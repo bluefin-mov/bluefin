@@ -581,11 +581,11 @@ struct MusicPlayer: View {
         }.id(atmosphereIdentity).aspectRatio(1, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)).shadow(color: BluefinStyle.deepNavy.opacity(0.12), radius: 20, y: 12)
     }
     private var controls: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
+        VStack(spacing: 14) {
+            VStack(spacing: 8) {
                 Text(playback.item.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("nowPlayingTitle")
                 Text(playback.item.subtitle).font(.title3).foregroundStyle(.secondary)
-            }
+            }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
             if playback.audioSourceStream != nil || playback.karaoke != nil { qualityBadge }
             if (playback.item.RunTimeTicks ?? 0) > 0 {
             VStack(spacing: 8) {
@@ -629,17 +629,17 @@ struct MusicPlayer: View {
                     }.accessibilityLabel(favorite ? "Remove favorite" : "Add favorite").disabled(favoriteBusy)
                         .frame(maxWidth: .infinity)
                 }
-                if !lyricsVisible {
+                if !lyricsVisible && playback.isKaraokeSong {
                     Button { showSing = false; lyricsVisible = true } label: {
                         Image(systemName: "quote.bubble").frame(minWidth: 44, minHeight: 44)
                     }.accessibilityLabel("Lyrics").frame(maxWidth: .infinity)
                     Button { showSing = true; lyricsVisible = true } label: {
                         #if os(tvOS)
-                        Label("Sing", systemImage: "mic.fill").fixedSize()
+                        Label("Karaoke", systemImage: "mic.fill").fixedSize()
                         #else
                         Image(systemName: "mic.fill").frame(minWidth: 44, minHeight: 44)
                         #endif
-                    }.accessibilityLabel("Sing").accessibilityIdentifier("nowPlayingSing")
+                    }.accessibilityLabel("Karaoke").accessibilityIdentifier("nowPlayingSing")
                         .frame(maxWidth: .infinity)
                 }
                 #if os(iOS)

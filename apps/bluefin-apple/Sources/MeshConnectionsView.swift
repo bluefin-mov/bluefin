@@ -34,6 +34,7 @@ struct MeshIssuedInvite: Codable, Sendable {
     let handle: String
     var nativeLink: String?
     var webLink: String?
+    var manualCode: String?
 
     /// A published web launch is optional. Every native route binds this exact code.
     var hasValidLinks: Bool {
@@ -134,7 +135,7 @@ struct MeshConnectionsView: View {
             } else {
                 landing
                     #if !os(tvOS)
-                    .navigationTitle("Bluefin Connect")
+                    .navigationTitle("bluefin Connect")
                     #endif
                     .bluefinConnectControls(done: { dismiss() })
             }
@@ -142,6 +143,7 @@ struct MeshConnectionsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .tint(BluefinStyle.accent)
         .task {
+            libraryLinks.bind(store)
             deviceLinks.load()
             do { _ = try savedLibraries.load() } catch { problem = error.localizedDescription }
         }
@@ -167,7 +169,7 @@ struct MeshConnectionsView: View {
         ScrollView {
             #if os(tvOS)
             VStack(alignment: .leading, spacing: BluefinTVLayout.sectionSpacing) {
-                Text("Bluefin Connect")
+                Text("bluefin Connect")
                     .font(.largeTitle.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 HStack(alignment: .top, spacing: 56) {
@@ -200,7 +202,7 @@ struct MeshConnectionsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Connect your devices")
                     .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Text("Scan the QR code shown on the other device, or enter its eight-character code.")
+                Text("Scan the QR code on your other device or enter the code below it.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -354,10 +356,10 @@ struct MeshConnectionsView: View {
                             #if !os(tvOS)
                             NavigationLink(destination: BluefinShareMusicView(peer: peer, library: store.deviceMusic)
                                 .bluefinBackNavigation()) {
-                                Label("Bluefin · \(peer.id.prefix(8).uppercased())", systemImage: "link")
+                                Label("bluefin · \(peer.id.prefix(8).uppercased())", systemImage: "link")
                             }
                             #else
-                            Label("Bluefin · \(peer.id.prefix(8).uppercased())", systemImage: "link")
+                            Label("bluefin · \(peer.id.prefix(8).uppercased())", systemImage: "link")
                             #endif
                             Spacer()
                             Button("Remove") { removal = peer }
@@ -365,7 +367,7 @@ struct MeshConnectionsView: View {
                                 .disabled(updatingShare || deviceLinks.changingMusic(for: peer))
                         }
                         NavigationLink(destination: BluefinPeerStorageView(peer: peer).bluefinBackNavigation()) {
-                            Label("Storage with Bluefin \(peer.id.prefix(8).uppercased())", systemImage: "externaldrive")
+                            Label("Storage with bluefin \(peer.id.prefix(8).uppercased())", systemImage: "externaldrive")
                         }
                     }
                 }
@@ -374,7 +376,7 @@ struct MeshConnectionsView: View {
                 Section("Shared songs") {
                     ForEach(deviceLinks.musicShares) { share in
                         Text(share.offer.item.title)
-                        Text("Bluefin · \(share.recipient.id.prefix(8).uppercased())")
+                        Text("bluefin · \(share.recipient.id.prefix(8).uppercased())")
                             .foregroundStyle(.secondary)
                         Button("Stop sharing") {
                             changeSharing { try await deviceLinks.stopSharingMusic(grantID: share.offer.share.grantID) }
@@ -433,10 +435,19 @@ struct MeshConnectionsView: View {
 
     private var visibleInvitation: MeshIssuedInvite? { invitation ?? deviceLinks.invitation }
 
+    private var connectionCode: String? {
+        guard let invite = visibleInvitation, invite.intent == "deviceLink" else { return nil }
+        if let code = invite.manualCode { return code }
+        return invite.handle == libraryLinks.pairingCodeHandle ? libraryLinks.pairingCode : nil
+    }
+
     private func showDeviceCode() {
         problem = nil
         inviteFailure = nil
-        Task { await deviceLinks.showCode() }
+        do {
+            let consent = try BluefinLibraryIssuerScope.selected(in: store)
+            Task { await deviceLinks.showCode(consent: consent) }
+        } catch { problem = error.localizedDescription }
     }
 
     private func changeSharing(_ operation: @escaping @MainActor () async throws -> Void) {
@@ -455,22 +466,25 @@ struct MeshConnectionsView: View {
             BluefinQrCode(text: visibleInvitation.map { "bluefin://connect/\($0.code)" },
                           expiresAt: visibleInvitation?.expiration,
                           compactControls: true, maximumArtworkWidth: artworkWidth,
-                          connectionCode: visibleInvitation.flatMap { invite in
-                              invite.handle == libraryLinks.pairingCodeHandle ? libraryLinks.pairingCode : nil
-                          },
+                          connectionCode: connectionCode,
                           showCode: showDeviceCode,
+                          sharesLibrary: store.session?.meshSessionId != nil,
                           preparingCode: busy || deviceLinks.busy,
                           showCodeDisabled: store.preview || store.signingOut)
                 .accessibilityIdentifier(visibleInvitation == nil ? "bluefinConnectArtwork" : "bluefinConnectQRCode")
+            if visibleInvitation == nil, let account = store.session, account.meshSessionId != nil {
+                Text("Only show this code to a device you trust. It can request its own access to the selected library as \(account.username).")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if let invitation = visibleInvitation {
                 if invitation.intent == "device_connect" || invitation.intent == "device_approval" {
                     Button("Hide code") { clearInvitation() }.bluefinActionStyle()
                 } else if invitation.intent == "deviceLink" {
-                    if libraryLinks.pairingCodeHandle != invitation.handle || libraryLinks.pairingCode == nil {
-                        Text("No short code yet. Scan the QR code or share the invitation link.")
+                    if connectionCode == nil {
+                        Text("Scan the QR code or share the invitation link.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    Text("You can leave this screen. Bluefin resumes when the devices are available.")
+                    Text("You can leave this screen. bluefin resumes when the devices are available.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Cancel one-time code") { changeSharing { try await deviceLinks.closeCode() } }
                         .disabled(updatingShare || deviceLinks.busy)

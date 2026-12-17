@@ -17,6 +17,7 @@ struct Preparation {
 #[derive(Clone, Default)]
 pub struct Status {
     pub plan: Option<Plan>,
+    pub quality: playback::Quality,
     pub position: f64,
     pub duration: f64,
     pub paused: bool,
@@ -158,6 +159,7 @@ impl Drop for Service {
 }
 #[derive(Default)]
 struct Sample {
+    quality: playback::Quality,
     position: f64,
     duration: f64,
     paused: bool,
@@ -248,6 +250,7 @@ impl Backend {
         {
             let s = self.player.snapshot();
             Sample {
+                quality: s.quality,
                 position: s.position,
                 duration: s.duration,
                 paused: s.paused,
@@ -262,6 +265,7 @@ impl Backend {
             let value: serde_json::Value =
                 serde_json::from_str(&web::sample_media(&self.owner)).unwrap_or_default();
             Sample {
+                quality: serde_json::from_value(value["quality"].clone()).unwrap_or_default(),
                 position: value["position"].as_f64().unwrap_or(0.0),
                 duration: value["duration"].as_f64().unwrap_or(0.0),
                 paused: value["paused"].as_bool().unwrap_or(true),
@@ -492,6 +496,7 @@ async fn run(
             cleanup_result = result.clone();
             let mut s = state.lock().unwrap();
             s.plan = None;
+            s.quality = Default::default();
             s.cleanup_acknowledged = result.is_ok();
             s.busy = false;
             s.message = match result {
@@ -719,6 +724,7 @@ async fn run(
             {
                 let mut s = state.lock().unwrap();
                 s.position = a.position;
+                s.quality = sample.quality;
                 s.duration = if sample.duration > 0.0 {
                     sample.duration + a.plan.offset
                 } else {
@@ -774,6 +780,7 @@ async fn run(
                 {
                     let mut s = state.lock().unwrap();
                     s.plan = None;
+                    s.quality = Default::default();
                     s.cleanup_acknowledged = acknowledged;
                     s.natural_completion =
                         sample.eof && !sample.failed && acknowledged && next.is_none();

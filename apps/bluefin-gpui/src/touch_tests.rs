@@ -372,6 +372,7 @@ fn music_shuffle_does_not_trap_remote_or_override_explicit_selection() {
             let mut track = r.items.first().unwrap().clone();
             track.shelf = Shelf::Music;
             track.title = "Last Christmas".into();
+            track.category = "Tracks".into();
             track.plan = serde_json::json!({"item":{"kind":"audio"}});
             track.action = Action::Play;
             r.items = vec![track];

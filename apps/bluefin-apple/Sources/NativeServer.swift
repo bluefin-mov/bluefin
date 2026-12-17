@@ -76,7 +76,7 @@ struct QueueSyncView: View {
     var body: some View {
         List {
             Section {
-                Text("Save this device's queue to your Bluefin server, or play the queue saved by another device.")
+                Text("Save this device's queue to your bluefin server, or play the queue saved by another device.")
                 Text("Your account must be signed in on each device. Playback permissions still apply.").font(.footnote).foregroundStyle(.secondary)
             }
             if let remote, capabilities?.musicQueueSync == true {

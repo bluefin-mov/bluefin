@@ -52,7 +52,7 @@ import kotlinx.coroutines.launch
     val canChange = !busy && !unavailable && view != null
     HorizontalDivider()
     Text("Share a local song", style = MaterialTheme.typography.titleLarge)
-    Text("Choose an imported audio file and a linked device. You can share with several devices at once and stop each share separately. Each song code allows playback for up to ten minutes while Bluefin stays open.")
+    Text("Choose an imported audio file and a linked device. You can share with several devices at once and stop each share separately. Each song code allows playback for up to ten minutes while bluefin stays open.")
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     view?.music?.shares?.forEach { active ->
@@ -60,7 +60,7 @@ import kotlinx.coroutines.launch
         if (active.expiresAtUnixMs > System.currentTimeMillis()) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = {
-                    val clip = ClipData.newPlainText("Bluefin shared song", active.offer.code())
+                    val clip = ClipData.newPlainText("bluefin shared song", active.offer.code())
                     clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
                     (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(clip)
                 }, enabled = canChange) { Text("Copy song code") }
@@ -77,7 +77,7 @@ import kotlinx.coroutines.launch
         runCatching { importer.launch(arrayOf("audio/*")) }.onFailure { problem = "The system audio picker is unavailable on this device." }
     }, enabled = canChange) { Text("Import audio to share") }
     OutlinedButton(onClick = { scope.launch { action { catalog = coordinator.importedAudio() } } }, enabled = !busy) { Text("Refresh imported audio") }
-    if (view?.peers?.isEmpty() == true) Text("Link another Bluefin device before sharing.")
+    if (view?.peers?.isEmpty() == true) Text("Link another bluefin device before sharing.")
     view?.peers?.forEach { peer ->
         FilterChip(selected = selectedPeer == peer, onClick = { selectedPeer = peer }, enabled = canChange, label = { Text(peer.label) })
     }

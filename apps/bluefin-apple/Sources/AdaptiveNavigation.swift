@@ -640,10 +640,10 @@ struct TVWelcomeView: View {
                     VStack(spacing: 30) {
                         HStack(spacing: 16) {
                             BluefinMark().frame(width: 38, height: 38)
-                            Text("Bluefin").font(.system(size: 56, weight: .bold, design: .rounded))
+                            Text("bluefin").font(.system(size: 56, weight: .bold, design: .rounded))
                         }.accessibilityAddTraits(.isHeader)
                         VStack(spacing: 24) {
-                            Text("Scan a Bluefin QR code or enter its connection code. Bluefin automatically creates or reuses this device’s built-in identity key.")
+                            Text("Scan a Bluefin QR code or enter its connection code. bluefin automatically creates or reuses this device’s built-in identity key.")
                                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
                             Button { meshPairing = true } label: {
                                 AccountActionLabel(title: store.requiresNativeReconnect
@@ -683,7 +683,7 @@ struct TVWelcomeView: View {
                 }
             }
             .background(BluefinBackground()).accountFocusScope(signInFocus)
-            .navigationTitle("Bluefin Connect")
+            .navigationTitle("bluefin Connect")
             #if os(tvOS)
             .bluefinBackNavigation { dismiss() }
             #else

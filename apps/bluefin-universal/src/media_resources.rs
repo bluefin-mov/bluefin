@@ -14,15 +14,15 @@ pub fn karaoke_stem(
     role: &str,
     bytes: u32,
 ) -> Result<KaraokeStemResource, String> {
-    let item = uuid::Uuid::parse_str(item).map_err(|_| "Invalid Sing item.")?;
-    let source = uuid::Uuid::parse_str(source).map_err(|_| "Invalid Sing source.")?;
+    let item = uuid::Uuid::parse_str(item).map_err(|_| "Invalid Karaoke item.")?;
+    let source = uuid::Uuid::parse_str(source).map_err(|_| "Invalid Karaoke source.")?;
     if item.is_nil()
         || source.is_nil()
         || !digest(revision)
         || !matches!(role, "accompaniment" | "lead-vocal")
         || !(44..=MAX_KARAOKE_STEM_BYTES).contains(&(bytes as usize))
     {
-        return Err("Invalid Sing resource.".into());
+        return Err("Invalid Karaoke resource.".into());
     }
     Ok(KaraokeStemResource {
         path: format!("Bluefin/Karaoke/{}/{revision}/Stems/{role}", item.simple()),

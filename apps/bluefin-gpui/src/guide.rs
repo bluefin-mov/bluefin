@@ -667,7 +667,7 @@ impl Bluefin {
         } else {
             self.owner(&t.source).map(|owner| &owner.schedule)
         }) else {
-            return bar.child("This broadcaster does not provide recording through Bluefin.");
+            return bar.child("This broadcaster does not provide recording through bluefin.");
         };
         if Uuid::parse_str(&t.id).is_ok_and(|id| schedule.recorded.contains(&id)) {
             return bar.child("Recording scheduled.");

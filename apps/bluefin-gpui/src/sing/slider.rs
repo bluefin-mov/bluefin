@@ -1,5 +1,4 @@
-//! A drag only previews the requested level. Releasing it issues one command,
-//! so intermediate pointer positions never create a series of media leases.
+//! Preview pointer movement locally. Release commits one seek or mix change.
 use super::*;
 use gpui::{MouseButton, Pixels, TouchDragEvent, TouchPhase};
 use std::{cell::Cell, rc::Rc};
@@ -7,41 +6,76 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Default)]
 pub(super) struct Slider {
     pub(super) track: Rc<Cell<Option<Bounds<Pixels>>>>,
-    preview: Option<u8>,
+    pub(super) preview: Option<f32>,
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum Purpose {
+    Lead,
+    Center,
+    Seek,
+}
+
+impl Purpose {
+    fn slider(self, ui: &mut Bluefin) -> &mut Slider {
+        match self {
+            Self::Seek => &mut ui.music.seek,
+            _ => &mut ui.sing.slider,
+        }
+    }
+
+    fn release(self, ui: &mut Bluefin, x: Pixels, cx: &mut Context<Bluefin>) {
+        let slider = self.slider(ui);
+        if slider.preview.take().is_none() {
+            return;
+        }
+        if let Some(fraction) = slider.fraction(x) {
+            let level = (fraction * 100.).round() as u8;
+            match self {
+                Self::Lead => ui.sing_command(Control::Lead(Some(level)), cx),
+                Self::Center => ui.sing_command(Control::Center(level), cx),
+                Self::Seek => ui.music_seek(|out| out.status.duration * f64::from(fraction)),
+            }
+        }
+        cx.notify();
+    }
+}
+
 impl Slider {
-    fn level(&self, x: Pixels) -> Option<u8> {
+    fn fraction(&self, x: Pixels) -> Option<f32> {
         let track = self.track.get()?;
         if track.size.width <= px(0.) {
             return None;
         }
-        let fraction = (x - track.origin.x) / track.size.width;
-        Some((fraction.clamp(0., 1.) * 100.).round() as u8)
+        Some(((x - track.origin.x) / track.size.width).clamp(0., 1.))
     }
 
     pub(super) fn view(&self, level: u8, lead: bool, cx: &Context<Bluefin>) -> gpui::Div {
-        let level = self.preview.unwrap_or(level);
+        let level = self.preview.unwrap_or(f32::from(level) / 100.);
+        let purpose = if lead { Purpose::Lead } else { Purpose::Center };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .text_sm()
+            .child(if lead { "Lead vocal" } else { "Reduce center" })
+            .child(self.bar(level, purpose, cx))
+            .child(
+                div()
+                    .w(px(44.))
+                    .text_right()
+                    .child(format!("{:.0}%", level * 100.)),
+            )
+    }
+
+    pub(super) fn bar(&self, level: f32, purpose: Purpose, cx: &Context<Bluefin>) -> gpui::Div {
         let track = self.track.clone();
-        let apply = move |this: &mut Bluefin, x: Pixels, cx: &mut Context<Bluefin>| {
-            let slider = &mut this.sing.slider;
-            if slider.preview.take().is_some()
-                && let Some(value) = slider.level(x)
-            {
-                this.sing_command(
-                    if lead {
-                        Control::Lead(Some(value))
-                    } else {
-                        Control::Center(value)
-                    },
-                    cx,
-                );
-            }
-        };
         let release = move |this: &mut Bluefin,
                             event: &gpui::MouseUpEvent,
                             _: &mut Window,
                             cx: &mut Context<Bluefin>| {
-            apply(this, event.position.x, cx);
+            purpose.release(this, event.position.x, cx);
         };
         let owner = cx.weak_entity();
         let touch = gpui::canvas(
@@ -53,19 +87,18 @@ impl Slider {
                     {
                         return;
                     }
-                    // Claim only gestures beginning on the track. The lyric list
-                    // and the rest of the surface keep their usual scroll handling.
                     if event.phase == TouchPhase::Started {
                         w.prevent_default();
                     }
                     let _ = owner.update(cx, |this, cx| {
                         let x = event.position.x;
+                        let slider = purpose.slider(this);
                         match event.phase {
                             TouchPhase::Started | TouchPhase::Moved => {
-                                this.sing.slider.preview = this.sing.slider.level(x)
+                                slider.preview = slider.fraction(x)
                             }
-                            TouchPhase::Cancelled => this.sing.slider.preview = None,
-                            TouchPhase::Ended => apply(this, x, cx),
+                            TouchPhase::Cancelled => slider.preview = None,
+                            TouchPhase::Ended => purpose.release(this, x, cx),
                         }
                         cx.notify();
                     });
@@ -74,13 +107,20 @@ impl Slider {
         )
         .absolute()
         .inset_0();
-        let fraction = gpui::relative(f32::from(level) / 100.);
-        let bar = div()
+        let fraction = gpui::relative(level);
+        let seek = matches!(purpose, Purpose::Seek);
+        let width = if seek { 32. } else { 20. };
+        let height = if seek && self.preview.is_none() {
+            17.
+        } else {
+            20.
+        };
+        div()
             .relative()
             .flex_1()
             .min_w_0()
             .h(px(44.))
-            .px(px(10.))
+            .px(px(width * 0.5))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -88,57 +128,51 @@ impl Slider {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(7.))
+                    .h(px(6.))
                     .rounded_full()
                     .bg(rgba(0xa2acb045))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(fraction)
-                            .rounded_full()
-                            .bg(rgb(PERIWINKLE)),
-                    )
+                    .child(div().h_full().w(fraction).rounded_full().bg(rgb(0xa9b3da)))
                     .child(
                         div()
                             .absolute()
                             .left(fraction)
-                            .ml(px(-10.))
-                            .top(px(-6.5))
-                            .size(px(20.))
+                            .ml(px(-width * 0.5))
+                            .top(px((6. - height) * 0.5))
+                            .w(px(width))
+                            .h(px(height))
                             .rounded_full()
-                            .bg(rgb(SILVER)),
+                            .bg(rgb(if self.preview.is_some() {
+                                0xf3f6ff
+                            } else {
+                                0xb7c1e5
+                            })),
                     ),
             )
             .child(touch)
             .on_children_prepainted(move |bounds, _, _| track.set(bounds.first().copied()))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                    this.sing.slider.preview = this.sing.slider.level(event.position.x);
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    let slider = purpose.slider(this);
+                    slider.preview = slider.fraction(event.position.x);
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if this.sing.slider.preview.is_some() {
-                    this.sing.slider.preview = if event.pressed_button == Some(MouseButton::Left) {
-                        this.sing.slider.level(event.position.x)
-                    } else {
-                        None
-                    };
-                    cx.notify();
-                }
-            }))
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let slider = purpose.slider(this);
+                    if slider.preview.is_some() {
+                        slider.preview = if event.pressed_button == Some(MouseButton::Left) {
+                            slider.fraction(event.position.x)
+                        } else {
+                            None
+                        };
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(release))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(release));
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .text_sm()
-            .child(if lead { "Lead vocal" } else { "Reduce center" })
-            .child(bar)
-            .child(div().w(px(44.)).text_right().child(format!("{level}%")))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release))
     }
 }
 
@@ -146,12 +180,12 @@ impl Slider {
 #[test]
 fn thumb_uses_laid_out_track_limits() {
     let slider = Slider::default();
-    assert_eq!(slider.level(px(200.)), None);
+    assert_eq!(slider.fraction(px(200.)), None);
     slider.track.set(Some(Bounds::new(
         gpui::point(px(120.), px(0.)),
-        size(px(200.), px(7.)),
+        size(px(200.), px(6.)),
     )));
-    assert_eq!(slider.level(px(0.)), Some(0));
-    assert_eq!(slider.level(px(194.)), Some(37));
-    assert_eq!(slider.level(px(350.)), Some(100));
+    assert_eq!(slider.fraction(px(0.)), Some(0.));
+    assert_eq!(slider.fraction(px(194.)), Some(0.37));
+    assert_eq!(slider.fraction(px(350.)), Some(1.));
 }

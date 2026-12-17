@@ -26,6 +26,56 @@ class GpuiWebPolicyTest {
         assertFalse(policy.publisher("https://en.wikipedia.org/?curid=30007", true, false))
     }
 
+    @Test fun availabilityLinksAreGestureOnlyAndPriceReadsAreExactAndAnonymous() {
+        val lookup = "https://itunes.apple.com/lookup?id=42&country=US"
+        assertSame(GpuiRoute.NETWORK, policy.route(lookup, "GET", false))
+        assertSame(GpuiRoute.DENY, policy.route(lookup, "GET", true))
+        assertSame(GpuiRoute.DENY, policy.route(lookup, "GET", false, setOf("Cookie")))
+        assertSame(GpuiRoute.DENY, policy.route(lookup, "POST", false))
+        assertSame(GpuiRoute.DENY, policy.route(lookup + "&next=1", "GET", false))
+        for (link in listOf(
+            "https://www.themoviedb.org/movie/603/watch?locale=GB",
+            "https://www.themoviedb.org/tv/42/watch",
+            "https://tv.apple.com/movie/umc.cmc.af8k9kcq9r1s1qmmdxpq4itn",
+            "https://itunes.apple.com/us/movie/id271469518",
+            "https://music.apple.com/gb/album/47?i=981",
+            "https://music.apple.com/song/42",
+            "https://open.spotify.com/track/4jCfaVz7SkHjUGTAdIzOZK",
+            "https://tidal.com/browse/album/123",
+            "https://musicbrainz.org/artist/b28eb003-6292-453d-b934-607123a29e46",
+            "https://tv.apple.com/us/search?term=The+Matrix",
+            "https://music.apple.com/search?term=A%26B",
+            "https://www.justwatch.com/uk/search?q=The+Matrix",
+            "https://play.google.com/store/search?c=books&q=Ali",
+            "https://search.worldcat.org/search?q=John",
+            "https://www.youtube.com/results?search_query=Sports",
+            "https://open.spotify.com/search/A%20B",
+            "https://bandcamp.com/search?q=Jazz"
+        )) {
+            assertTrue(link, policy.publisher(link, true, true))
+            assertFalse(policy.publisher(link, true, false))
+            assertFalse(policy.publisher(link, false, true))
+            assertFalse(policy.publisher(link + "&token=abc", true, true))
+            assertSame(link, GpuiRoute.DENY, policy.route(link, "GET", false))
+        }
+        for (link in listOf(
+            "https://www.themoviedb.org/movie/0/watch",
+            "https://www.themoviedb.org/tv/42/watch?locale=uk",
+            "https://tv.apple.com/search?term=Test&next=abc",
+            "https://www.justwatch.com/us/search?token=x",
+            "https://music.apple.com/gb/album/47?i=1&i=2",
+            "https://music.apple.com/gb/artist/47?i=1",
+            "https://open.spotify.com/search/../login",
+            "https://open.spotify.com/album/not-an-id",
+            "https://play.google.com/store/search?c=apps&q=Test",
+            "https://itunes.apple.com/us/movie/id1#token",
+            "https://user@itunes.apple.com/us/movie/id1",
+            "https://itunes.apple.com.invalid/us/movie/id1",
+            "https://itunes.apple.com/lookup?id=42&country=US",
+            "http://itunes.apple.com/us/movie/id1"
+        )) assertFalse(link, policy.publisher(link, true, true))
+    }
+
     @Test fun storeMetadataReadsAndTitleHandoffsAreDistinct() {
         val search = "https://itunes.apple.com/search?term=A&country=US&media=ebook&entity=ebook&limit=30"
         for (url in listOf(search, "https://is5-ssl.mzstatic.com/image/thumb/Publication123/v4/ab/cd/600x600bb.jpg",

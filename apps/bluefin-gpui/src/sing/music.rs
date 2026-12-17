@@ -1,0 +1,609 @@
+//! The collapsed player owns the same decoder as Now Playing. Taking it out
+//! of the foreground slot lets navigation, search, and new selections work
+//! exactly as they do before the first song is played.
+use super::*;
+use bluefin_universal::protocol::{self, Item};
+
+struct Dock {
+    player: instance::Player,
+    tile: Tile,
+    shuffle: shuffle::Queue,
+}
+
+// Keep only display metadata and identities for the original selection.
+// In particular, never cache public stream URLs or a library playback plan.
+struct Track {
+    id: String,
+    title: String,
+    album: Option<String>,
+}
+
+impl From<&Tile> for Track {
+    fn from(tile: &Tile) -> Self {
+        Self {
+            id: tile.id.clone(),
+            title: tile.title.clone(),
+            album: tile.plan["album"].as_str().map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Credits {
+    pub artist: String,
+    pub album: String,
+    pub cover: Option<Arc<RenderImage>>,
+}
+
+async fn credits(
+    session: protocol::Session,
+    id: Uuid,
+    needs_cover: bool,
+) -> Result<Credits, String> {
+    let detail = protocol::request(
+        &session.base,
+        &session.token,
+        "GET",
+        &format!("Users/{}/Items/{id}", session.user),
+        &[],
+        None,
+    )
+    .await?;
+    if detail["Id"].as_str().and_then(|n| n.parse().ok()) != Some(id) {
+        return Err("Track changed".into());
+    }
+    let mut artist = detail["Artists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if artist.is_empty() {
+        artist = detail["AlbumArtist"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+    }
+    let album = detail["Album"].as_str().unwrap_or_default().to_owned();
+    let mut cover = None;
+    if needs_cover {
+        let album_id = detail["AlbumId"]
+            .as_str()
+            .and_then(|s| s.parse::<Uuid>().ok())
+            .filter(|n| !n.is_nil() && *n != id);
+        for item in album_id.into_iter().chain([id]) {
+            if let Ok(bytes) = protocol::artwork(&session, item, false).await
+                && let Ok(image) = instance::decode_artwork(bytes, (512, 512))
+            {
+                cover = Some(image_for(image));
+                break;
+            }
+        }
+    }
+    Ok(Credits {
+        artist,
+        album,
+        cover,
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Music {
+    dock: Option<Box<Dock>>,
+    list: Vec<Track>,
+    order: Vec<usize>,
+    index: usize,
+    pub(super) repeat: bool,
+    pub(super) shuffled: bool,
+    pub(super) info: bool,
+    pub(super) focus: Option<Button>,
+    pub(super) credits: Credits,
+    metadata: Option<instance::Job<Credits>>,
+    #[cfg(not(target_os = "tvos"))]
+    pub(super) seek: slider::Slider,
+    wake: Option<gpui::Task<()>>,
+    switching: bool,
+    pub(super) notice: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Button {
+    Collapse,
+    Stop,
+    Shuffle,
+    Previous,
+    Play,
+    Next,
+    Repeat,
+    Sing,
+    Info,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    Route,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    Share,
+    Expand,
+}
+
+impl Music {
+    pub(crate) fn docked(&self) -> bool {
+        self.dock.is_some()
+    }
+
+    pub(crate) fn expanded(&self) -> bool {
+        !self.docked() && !self.list.is_empty()
+    }
+
+    pub(super) fn multiple(&self) -> bool {
+        self.order.len() > 1
+    }
+
+    pub(super) fn next_title(&self) -> Option<&str> {
+        let next = self.order.get(self.index + 1)?;
+        Some(&self.list[*next].title)
+    }
+
+    pub(super) fn queue(&mut self, tile: &Tile, rows: &[&Tile], pending: &[surface::Target]) {
+        // Import a shelf shuffle in exactly its existing order. Cross-source
+        // selections stay with the shelf's resolver and its account checks.
+        let upcoming = pending
+            .iter()
+            .rev()
+            .map(|target| rows.iter().position(|t| target.matches(t)))
+            .collect::<Option<Vec<_>>>();
+        if let Some(upcoming) = upcoming.filter(|ids| !ids.is_empty()) {
+            self.list = rows
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| t.id == tile.id || upcoming.contains(i))
+                .map(|(_, t)| Track::from(*t))
+                .collect();
+            self.shuffled = true;
+        } else {
+            self.list = rows
+                .iter()
+                .copied()
+                .take(shuffle::LIMIT)
+                .map(Track::from)
+                .collect();
+        }
+        self.index = self
+            .list
+            .iter()
+            .position(|t| t.id == tile.id)
+            .unwrap_or_else(|| {
+                self.list.insert(0, Track::from(tile));
+                0
+            });
+        self.order = (0..self.list.len()).collect();
+        if self.shuffled {
+            self.order = std::iter::once(self.index)
+                .chain(pending.iter().rev().filter_map(|target| {
+                    let row = rows.iter().find(|t| target.matches(t))?;
+                    self.list.iter().position(|t| t.id == row.id)
+                }))
+                .collect();
+            self.index = 0;
+        }
+    }
+
+    fn shuffle(&mut self) {
+        let current = self.order[self.index];
+        if self.shuffled {
+            self.order.sort_unstable();
+            self.index = current;
+        } else {
+            self.order.swap(0, self.index);
+            self.order[1..].sort_by_cached_key(|_| Uuid::new_v4());
+            self.index = 0;
+        }
+        self.shuffled = !self.shuffled;
+    }
+
+    fn load(&mut self, player: &instance::Player, tile: &Tile, cover: Option<Arc<RenderImage>>) {
+        self.metadata = match player {
+            instance::Player::Library(_, session) => tile
+                .id
+                .parse()
+                .ok()
+                .map(|id| instance::run(credits(session.clone(), id, cover.is_none()))),
+            _ => None,
+        };
+        self.credits = Credits {
+            artist: if tile.subtitle == "Audio" || tile.subtitle == tile.source_title {
+                String::new()
+            } else {
+                tile.subtitle.clone()
+            },
+            album: tile.plan["album"].as_str().unwrap_or_default().into(),
+            cover,
+        };
+    }
+
+    fn poll(&mut self, cx: &mut Context<Bluefin>) {
+        if let Some(job) = &mut self.metadata {
+            job.notify_on_completion(cx);
+            if let Some(result) = job.poll() {
+                self.metadata = None;
+                if let Ok(data) = result {
+                    if !data.artist.is_empty() {
+                        self.credits.artist = data.artist;
+                    }
+                    if !data.album.is_empty() {
+                        self.credits.album = data.album;
+                    }
+                    self.credits.cover = data.cover.or_else(|| self.credits.cover.take());
+                }
+            }
+        }
+    }
+
+    // Avoid drawing the entire library at the display refresh rate for a
+    // one-pixel progress change. Only timed lyrics need every frame.
+    pub(super) fn refresh(&mut self, cx: &mut Context<Bluefin>) {
+        if self.wake.is_none() {
+            let ms = if self.docked() { 350 } else { 150 };
+            let timer = cx.background_executor().timer(Duration::from_millis(ms));
+            self.wake = Some(cx.spawn(async move |weak, cx| {
+                timer.await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.music.wake = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+}
+
+impl Bluefin {
+    fn dock_music(&mut self) {
+        if let (Some(player), Some(tile)) = (self.player.take(), self.playing.take()) {
+            self.sing.monitor.stop();
+            self.music.info = false;
+            self.music.focus = None;
+            #[cfg(not(target_os = "tvos"))]
+            {
+                self.music.seek.preview = None;
+            }
+            self.music.dock = Some(Box::new(Dock {
+                player,
+                tile,
+                shuffle: std::mem::take(&mut self.shuffle),
+            }));
+        }
+    }
+
+    fn expand_music(&mut self) {
+        if let Some(dock) = self.music.dock.take() {
+            self.player = Some(dock.player);
+            self.playing = Some(dock.tile);
+            self.shuffle = dock.shuffle;
+        }
+    }
+
+    pub(crate) fn music_tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let docked = self.music.docked();
+        if let Some(dock) = &self.music.dock {
+            let signed_out = match &dock.player {
+                instance::Player::Library(_, owner) => {
+                    let library = if dock.tile.source == instance::DEVICE {
+                        &self.on_device
+                    } else {
+                        &self.library
+                    };
+                    library.session.as_ref().is_none_or(|s| {
+                        s.user != owner.user || s.base != owner.base || s.token != owner.token
+                    })
+                }
+                _ => false,
+            };
+            if signed_out || self.player.is_some() || self.attached.starting() {
+                // Drop the previous account's private art and player together.
+                self.music = Music::default();
+                self.sing = Panel::default();
+                return;
+            }
+            // Keep browse focus intact between track changes.
+            if !self.music_output().is_some_and(|out| out.ended()) {
+                return;
+            }
+            self.expand_music();
+        }
+        if self.music.repeat || self.music.shuffled {
+            let ended = match self.player.as_ref() {
+                Some(instance::Player::Library(p, _)) => p.snapshot().natural_completion,
+                #[cfg(target_family = "wasm")]
+                Some(instance::Player::Public(p)) => p.0.ended(),
+                #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
+                Some(instance::Player::Public(p)) => p.0.take_natural_completion(),
+                _ => false,
+            };
+            if ended && !self.music.switching {
+                let next = self.music.index + usize::from(!self.music.repeat);
+                if next < self.music.order.len() {
+                    self.play_track(next);
+                }
+            }
+        } else {
+            self.advance_shuffle(w, cx);
+        }
+        if docked {
+            self.dock_music();
+        }
+    }
+
+    pub(super) fn music_output(&self) -> Option<Output> {
+        let (player, tile) = if let Some(dock) = &self.music.dock {
+            (&dock.player, &dock.tile)
+        } else {
+            (self.player.as_ref()?, self.playing.as_ref()?)
+        };
+        let mut output = player.music(tile).or_else(|| {
+            // A command to the library can take one reporting tick to replace
+            // the previous item's plan. Never display or seek its old clock.
+            self.music.switching.then(Output::default)
+        })?;
+        if self.music.switching && output.status.plan.is_none() {
+            output.status.busy |=
+                output.status.natural_completion || output.status.message.is_empty();
+            output.status.natural_completion = false;
+            output.status.position = 0.;
+            output.status.duration = 0.;
+        }
+        Some(output)
+    }
+
+    pub(super) fn prepare_music(&mut self, state: &Output, cx: &mut Context<Self>) {
+        let (player, tile) = if let Some(dock) = &self.music.dock {
+            (&dock.player, &dock.tile)
+        } else {
+            (
+                self.player.as_ref().unwrap(),
+                self.playing.as_ref().unwrap(),
+            )
+        };
+        if self.music.list.is_empty() {
+            let rows: Vec<_> = self
+                .results()
+                .into_iter()
+                .filter(|t| t.source == tile.source)
+                .collect();
+            let songs =
+                shuffle::tracks(&rows, self.parent.as_ref(), self.preferences.skip_holidays);
+            let mut music = Music::default();
+            music.queue(tile, &songs, &self.shuffle.pending);
+            music.load(player, tile, self.artwork(tile));
+            if music.shuffled {
+                self.shuffle.pending.clear();
+            }
+            music.dock = self.music.dock.take();
+            self.music = music;
+        } else if self.music.credits.cover.is_none() {
+            self.music.credits.cover = self.artwork(tile);
+        }
+        if state.status.plan.is_some() || (!state.status.message.is_empty() && !state.status.busy) {
+            self.music.switching = false;
+        }
+        self.music.poll(cx);
+        if !state.status.finished && !state.status.natural_completion {
+            self.music.refresh(cx);
+        }
+    }
+
+    fn play_track(&mut self, index: usize) {
+        let Some(&slot) = self.music.order.get(index) else {
+            return;
+        };
+        let track = &self.music.list[slot];
+        let (Some(tile), Some(player)) = (&self.playing, &self.player) else {
+            return;
+        };
+        let mut next;
+        match player {
+            instance::Player::Library(service, _) => {
+                let Ok(id) = track.id.parse() else { return };
+                next = tile.clone();
+                next.id = track.id.clone();
+                next.title = track.title.clone();
+                next.subtitle.clear();
+                next.plan = serde_json::json!({"album":track.album});
+                // Re-negotiate with the original account even when a new
+                // browse page has evicted this album's displayed rows.
+                let item = Item {
+                    id,
+                    name: track.title.clone(),
+                    kind: "Audio".into(),
+                    album: track.album.clone(),
+                    ..Default::default()
+                };
+                service.send(Command::Play(Box::new(item), Default::default(), None));
+                self.music.switching = true;
+            }
+            instance::Player::Public(_) => {
+                let matches =
+                    |t: &&Tile| t.source == tile.source && t.id == track.id && shuffle::song(t);
+                let target = self.items.iter().find(matches);
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                let target = target.or_else(|| self.files.rows.iter().find(matches));
+                let Some(target) = target.or_else(|| (tile.id == track.id).then_some(tile)) else {
+                    self.music.notice = "This track is no longer available.".into();
+                    return;
+                };
+                next = target.clone();
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                let local = next.source == browser_files::SOURCE;
+                #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+                let local = false;
+                if !local && !self.preferences.permits(&next) {
+                    self.music.notice = "This source is disabled.".into();
+                    return;
+                }
+                match host::Player::new(&next) {
+                    Ok(p) => self.player = Some(instance::Player::Public(p)),
+                    Err(e) => {
+                        self.music.notice = e;
+                        return;
+                    }
+                }
+            }
+        }
+        self.sing.next_track();
+        self.music.index = index;
+        self.music.notice.clear();
+        self.music.info = false;
+        self.music
+            .load(self.player.as_ref().unwrap(), &next, self.artwork(&next));
+        self.playing = Some(next);
+    }
+
+    pub(super) fn music_seek(&mut self, position: impl FnOnce(&Output) -> f64) {
+        if let Some(player) = self.player.as_ref()
+            && let Some(out) = self.music_output()
+            && let Some(seconds) = out.seek_target(position(&out))
+        {
+            player.seek(seconds);
+            self.sing.lyrics.follow();
+        }
+    }
+
+    pub(super) fn music_button(&mut self, button: Button, w: &mut Window, cx: &mut Context<Self>) {
+        let docked = self.music.docked();
+        if docked {
+            self.expand_music();
+        }
+        match button {
+            Button::Collapse => self.dock_music(),
+            Button::Expand => (),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Button::Share => host::share(),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Button::Route => {
+                if host::can_route() {
+                    host::route();
+                }
+            }
+            Button::Stop => self.stop(w),
+            Button::Play => {
+                if self.music_output().is_some_and(|out| out.ended()) {
+                    self.play_track(self.music.index);
+                } else {
+                    self.sing_command(Control::Play, cx);
+                }
+            }
+            Button::Previous | Button::Next => {
+                let forward = button == Button::Next;
+                let count = self.music.order.len();
+                if count > 1 {
+                    let step = if forward { 1 } else { count - 1 };
+                    self.shuffle = Default::default();
+                    self.play_track((self.music.index + step) % count);
+                } else {
+                    self.music_seek(|out| out.status.position + if forward { 15. } else { -15. });
+                }
+            }
+            Button::Repeat => self.music.repeat = !self.music.repeat,
+            Button::Shuffle if self.music.multiple() => {
+                self.shuffle = Default::default();
+                self.music.shuffle();
+            }
+            Button::Shuffle => (),
+            Button::Sing => self.sing_command(Control::Sing, cx),
+            Button::Info => self.music.info = !self.music.info,
+        }
+        if docked && !matches!(button, Button::Expand | Button::Stop) {
+            self.dock_music();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn music_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        use Button::*;
+        if self.music.docked() {
+            if self.searching || self.reader.is_some() || self.detail.is_some() {
+                return false;
+            }
+            match key {
+                "m" => self.music_button(Expand, w, cx),
+                "space" if self.television => self.music_button(Expand, w, cx),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.player.is_none() || self.music.list.is_empty() || self.sing.open {
+            return false;
+        }
+        match key {
+            "back" | "escape" if self.music.info => self.music_button(Info, w, cx),
+            "back" | "escape" | "m" => self.music_button(Collapse, w, cx),
+            "s" => self.music_button(Sing, w, cx),
+            "i" => self.music_button(Info, w, cx),
+            "space" => self.music_button(Play, w, cx),
+            "enter" => self.music_button(self.music.focus.unwrap_or(Play), w, cx),
+            "left" | "right" | "tab" => {
+                let mut buttons = vec![Previous, Play, Next, Repeat, Sing, Info, Collapse, Stop];
+                if self.music.multiple() {
+                    buttons.push(Shuffle);
+                }
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                if host::can_route() {
+                    buttons.push(Route);
+                }
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                if host::can_share() {
+                    buttons.push(Share);
+                }
+                let at = buttons
+                    .iter()
+                    .position(|b| Some(*b) == self.music.focus)
+                    .unwrap_or(1);
+                let step = if key == "left" { buttons.len() - 1 } else { 1 };
+                self.music.focus = Some(buttons[(at + step) % buttons.len()]);
+            }
+            "up" | "down" => {
+                self.music_seek(|out| out.status.position + if key == "up" { 10. } else { -10. })
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn with_mini_player(
+        &mut self,
+        page: gpui::AnyElement,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !self.music.docked() {
+            return page;
+        }
+        let Some(out) = self.music_output() else {
+            return page;
+        };
+        self.prepare_music(&out, cx);
+        let tile = &self.music.dock.as_ref().unwrap().tile;
+        let mini = self
+            .music
+            .mini(tile, &out, visible_area(w).size.width.into(), cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(page),
+            )
+            .child(mini)
+            .into_any_element()
+    }
+}

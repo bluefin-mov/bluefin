@@ -233,14 +233,16 @@ struct GPUIRemotePan {
 
     fileprivate var library: GPUILibrary?
     private weak var store: LibraryStore?
+    private weak var nearby: MeshNearbyBrowser?
     private var sheet: UIViewController?
     private var showingLibraryPlayer = false
     private var openedBefore = false
 
     func present<Content: View>(@ViewBuilder _ content: () -> Content) -> Bool {
-        guard let store, let root = surface?.rootViewController, root.presentedViewController == nil,
+        guard let store, let nearby, let root = surface?.rootViewController, root.presentedViewController == nil,
               sheet == nil, playback == nil else { return false }
-        let controller = UIHostingController(rootView: content().environmentObject(store)
+        // A new hosting controller does not inherit RootView's pairing environment.
+        let controller = UIHostingController(rootView: content().environmentObject(store).environmentObject(nearby)
             .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent))
         sheet = controller
         remote.setActive(false)
@@ -248,7 +250,7 @@ struct GPUIRemotePan {
         return true
     }
 
-    func open(store: LibraryStore) {
+    func open(store: LibraryStore, nearby: MeshNearbyBrowser) {
         guard !opening, clock == nil else { return }
         opening = true
         Task { @MainActor in
@@ -264,6 +266,7 @@ struct GPUIRemotePan {
             }
             guard previous != nil else { return }
             self.store = store
+            self.nearby = nearby
             library = GPUILibrary(store)
             for _ in 0..<120 {
                 if let raw = showWindow() {
@@ -370,7 +373,7 @@ struct GPUIRemotePan {
             remote.setActive(true)
         }
         // The account's existing player owns progress, subtitles, resume,
-        // network cleanup and Sing. Restore the same GPUI focus on exit.
+        // network cleanup and Karaoke. Restore the same GPUI focus on exit.
         let showingMedia = store?.playback.map { $0.item.Type != "Audio" || store?.musicExpanded == true } ?? false
         if showingMedia, !showingLibraryPlayer, playback == nil {
             showingLibraryPlayer = true

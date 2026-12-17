@@ -185,6 +185,8 @@ impl Drop for Player {
                 .and_then(|w| w.document())
                 .and_then(|d| d.get_element_by_id("media"))
             {
+                #[cfg(feature = "static-site")]
+                super::host::stopped(&e);
                 let _ = e.set_attribute("hidden", "");
             }
         }
@@ -553,6 +555,8 @@ impl Library {
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id("media"))
         {
+            #[cfg(feature = "static-site")]
+            super::host::playing(&e, &tile.title, &tile.subtitle, false);
             if item.kind == "Audio" {
                 let _ = e.set_attribute("hidden", "");
             } else {

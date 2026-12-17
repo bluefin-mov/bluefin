@@ -47,6 +47,7 @@ internal data class DeviceLinkReply(val state: String, val peer: DeviceLinkPeer?
 }
 
 internal fun deviceLinkUsesRelays(operation: String) = operation in setOf("meshDeviceLinkIssue",
+    "meshDeviceLinkResolveManual",
     "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge",
     "meshDeviceLinkStatus", "meshDeviceLinkRetire", "meshDeviceLinkPersisted")
 
@@ -55,6 +56,7 @@ internal fun deviceLinkRequestFields(operation: String, fields: JSONObject): JSO
         "meshIdentityCreate" -> emptySet()
         "meshInviteDecode" -> setOf("code")
         "meshInviteQr" -> setOf("code", "appearance")
+        "meshDeviceLinkResolveManual" -> setOf("deviceSeed", "code")
         "meshDeviceLinkIssue", "meshDeviceLinkStatus", "meshDeviceLinkRetire" -> setOf("deviceSeed", "requestId")
         "meshDeviceLinkPersisted" -> setOf("deviceSeed", "requestId", "issuerState")
         "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge" ->
@@ -90,6 +92,7 @@ internal enum class DeviceLinkCodeLifetime(val seconds: Int, val label: String) 
 internal interface DeviceLinkPort {
     fun identity(): String
     fun inspect(code: String): DeviceLinkInspection
+    fun resolveManual(seed: String, code: String): DeviceLinkInspection = error("Device code lookup is unavailable.")
     fun issue(seed: String, requestId: String, lifetime: DeviceLinkCodeLifetime): DeviceLinkReply
     fun status(seed: String, requestId: String): DeviceLinkReply
     fun retire(seed: String, requestId: String, savedPeer: DeviceLinkPeer?): DeviceLinkReply
@@ -103,6 +106,8 @@ internal interface DeviceLinkPort {
 internal class NativeDeviceLinkPort(private val call: (String, JSONObject) -> JSONObject) : DeviceLinkPort {
     override fun identity() = call("meshIdentityCreate", JSONObject()).getString("deviceSeed").also { require(deviceLinkHex(it)) }
     override fun inspect(code: String) = DeviceLinkInspection.parse(call("meshInviteDecode", JSONObject().put("code", code)))
+    override fun resolveManual(seed: String, code: String) = DeviceLinkInspection.parse(
+        call("meshDeviceLinkResolveManual", JSONObject().put("deviceSeed", seed).put("code", code)))
     private fun fields(seed: String, requestId: String) = JSONObject().put("deviceSeed", seed).put("requestId", requestId)
     override fun issue(seed: String, requestId: String, lifetime: DeviceLinkCodeLifetime) =
         DeviceLinkReply.parse(call("meshDeviceLinkIssue", fields(seed, requestId)
@@ -283,8 +288,12 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         when (reply.state) {
             "issued" -> {
                 val invite = checkNotNull(reply.invitation)
-                check(outgoing.invite == null || outgoing.invite == invite) { "The saved invitation changed. Keep the pending connection and retry." }
-                if (outgoing.invite == null) save(profile().copy(outgoing = outgoing.copy(invite = invite)))
+                // A pre-upgrade journal can gain a manual code, never a different invitation.
+                val saved = outgoing.invite
+                check(saved == null || saved == invite || (saved.manualCode == null && saved == invite.copy(manualCode = null))) {
+                    "The saved invitation changed. Keep the pending connection and retry."
+                }
+                if (saved != invite) save(profile().copy(outgoing = outgoing.copy(invite = invite)))
                 if (profile().outgoing!!.closing || invite.expiresAtUnixMs <= clock()) settleIssue()
             }
             "used", "expired", "retired" -> {
@@ -338,6 +347,25 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             }
             else -> error("The device link could not be safely retired. Resume to try again.")
         }
+    }
+
+    suspend fun receiveManualCode(raw: String, stillCurrent: () -> Boolean = { true }): DeviceLinkView {
+        val code = requireNotNull(normalizeDeviceLinkManualCode(raw)) { "Check the connection code and try again." }
+        val consent = libraryConsentScope()
+        val scopes = libraryConsentScopes?.invoke()
+        val seed = owned(restore = false) {
+            val current = identity()
+            check(current.outgoing == null) { "Close this device's current code before using another device's code." }
+            check(current.incoming == null) { "Resume the saved connection before using another code." }
+            current.seed
+        }
+        // Discovery has no claim side effects. Leave the journal free while the peer is located.
+        val invite = withContext(Dispatchers.IO) { port.resolveManual(seed, code) }
+        check(stillCurrent() && consent == libraryConsentScope() && scopes == libraryConsentScopes?.invoke()) {
+            "The code or library selection changed. Connect again with the current selection."
+        }
+        require(invite.isDeviceLink) { "Enter the device code shown in Bluefin Connect." }
+        return receive(invite.code, consentScope = consent, consentScopes = scopes)
     }
 
     suspend fun receive(code: String, consentScope: String? = libraryConsentScope(),

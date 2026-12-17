@@ -10,6 +10,7 @@ struct BluefinQrCode: View {
     var maximumArtworkWidth: CGFloat = 320
     var connectionCode: String? = nil
     var showCode: (() -> Void)? = nil
+    var sharesLibrary = false
     var preparingCode = false
     var showCodeDisabled = false
     @Environment(\.displayScale) private var scale
@@ -45,6 +46,21 @@ struct BluefinQrCode: View {
         return image
     }
 
+    private var displayCode: String? {
+        guard let connectionCode, BluefinShortCode.peer(connectionCode) != nil ||
+                BluefinShortCode.normalized(connectionCode) != nil else { return nil }
+        return connectionCode
+    }
+
+    private func manualCode(_ code: String) -> some View {
+        Text(code)
+            .font(.system(.title2, design: .monospaced).bold())
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .privacySensitive()
+            .accessibilityIdentifier("bluefinManualCode")
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             Group {
@@ -63,13 +79,11 @@ struct BluefinQrCode: View {
                 #if !os(tvOS)
                 .onTapGesture {
                     if currentImage != nil { enlarged = true }
-                    else if text == nil, !preparingCode, !showCodeDisabled { showCode?() }
+                    else if text == nil, !sharesLibrary, !preparingCode, !showCodeDisabled { showCode?() }
                 }
                 #endif
-            if let connectionCode, BluefinShortCode.normalized(connectionCode) != nil {
-                Text(connectionCode)
-                    .font(.system(.title, design: .monospaced).bold())
-                    .accessibilityIdentifier("bluefinManualCode")
+            if let connectionCode = displayCode {
+                manualCode(connectionCode)
                 if let expiresAt {
                     Text("Code expires at \(expiresAt, style: .time)")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -79,7 +93,7 @@ struct BluefinQrCode: View {
                 #endif
             }
             if let image = currentImage, let text {
-                if compactControls { Text("Scan with Bluefin Connect").font(.headline) }
+                if compactControls { Text("Scan with bluefin Connect").font(.headline) }
                 else { wordmark }
                 if compactControls {
                     #if !os(tvOS)
@@ -102,10 +116,10 @@ struct BluefinQrCode: View {
             } else if text == nil, let showCode {
                 Button(action: showCode) {
                     if preparingCode { ProgressView("Preparing code") }
-                    else { Text("Show my code").font(.headline) }
+                    else { Text(sharesLibrary ? "Show code and share library" : "Show my code").font(.headline) }
                 }
                 .disabled(preparingCode || showCodeDisabled)
-                .accessibilityLabel("Show my device code")
+                .accessibilityLabel(sharesLibrary ? "Show code and share library" : "Show my device code")
                 .accessibilityIdentifier("bluefinConnectShowCode")
             } else {
                 imageStatus
@@ -133,7 +147,7 @@ struct BluefinQrCode: View {
     }
 
     private var wordmark: some View {
-        Text("Bluefin").font(.system(.headline, design: .rounded).bold())
+        Text("bluefin").font(.system(.headline, design: .rounded).bold())
             .foregroundStyle(BluefinStyle.text).accessibilityHidden(true)
     }
 
@@ -170,10 +184,7 @@ struct BluefinQrCode: View {
             }.padding(.horizontal, 20).padding(.top, 16)
             if let image = currentImage {
                 artwork(image).frame(maxWidth: .infinity, maxHeight: .infinity)
-                if let connectionCode, BluefinShortCode.normalized(connectionCode) != nil {
-                    Text(connectionCode).font(.title.monospaced().bold())
-                        .accessibilityIdentifier("bluefinManualCode")
-                }
+                if let displayCode { manualCode(displayCode) }
             } else {
                 imageStatus.frame(maxWidth: .infinity, maxHeight: .infinity)
             }

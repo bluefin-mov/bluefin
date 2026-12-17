@@ -1380,7 +1380,7 @@ pub(crate) async fn sports_preferences(handle: &str, version: &str, body: &str) 
     serde_json::from_slice(&bytes).map_err(|_| "Invalid Sports preferences response.".into())
 }
 
-/// Downloads an admitted Sing stem using the current device proof and pinned
+/// Downloads an admitted Karaoke stem using the current device proof and pinned
 /// peer. A manifest's byte count bounds the transfer; the caller verifies its
 /// SHA-256 before decoding or playing any returned audio.
 pub(crate) async fn karaoke_stem(
@@ -1406,7 +1406,9 @@ pub(crate) async fn karaoke_stem(
         || mime != "audio/wav"
         || !crate::media_resources::wav_matches(&bytes, resource.bytes)
     {
-        return Err("The prepared Sing audio changed or is unavailable. Prepare it again.".into());
+        return Err(
+            "The prepared Karaoke audio changed or is unavailable. Prepare it again.".into(),
+        );
     }
     Ok(bytes)
 }

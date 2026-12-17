@@ -28,9 +28,20 @@ enum AudioQualitySummary {
     }
 
     static func badge(stream: MediaStream?, method: String, singing: Bool) -> String {
-        if singing { return "Sing · Processed audio" }
+        if singing { return "Karaoke · Processed audio" }
         let label = label(stream: stream, method: method)
-        return method == "DirectPlay" ? "Source · \(label)" : label
+        guard method == "DirectPlay" else { return label }
+        var parts = ["Source"]
+        if let codec = stream?.Codec?.trimmingCharacters(in: .whitespacesAndNewlines),
+           lossless.contains(codec.lowercased()) { parts.append(codec.uppercased()) }
+        parts.append(label)
+        if let rate = bitrate(stream) { parts.append(rate) }
+        return parts.joined(separator: " · ")
+    }
+
+    static func bitrate(_ stream: MediaStream?) -> String? {
+        guard let rate = stream?.BitRate, rate > 0 else { return nil }
+        return rate < 1000 ? "\(rate) bps" : String(format: "%.0f kbps", Double(rate) / 1000)
     }
 
     static func format(_ stream: MediaStream?) -> String {

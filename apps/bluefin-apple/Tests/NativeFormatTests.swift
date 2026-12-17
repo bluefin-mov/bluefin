@@ -32,13 +32,19 @@ final class NativeFormatTests: XCTestCase {
         }
         changed = valid; changed.directAddresses = ["[::1]:32100"]; XCTAssertTrue(changed.supported)
     }
+    func testActualAudioRateIsOnlyShownForTheOriginalStream() {
+        let stream = MediaStream(Type: "Audio", Codec: "flac", BitRate: 927_503)
+        XCTAssertEqual(AudioQualitySummary.badge(stream: stream, method: "DirectPlay", singing: false), "Source · FLAC · Lossless · 928 kbps")
+        XCTAssertEqual(AudioQualitySummary.badge(stream: stream, method: "Transcode", singing: false), "Converted audio")
+        XCTAssertNil(AudioQualitySummary.bitrate(MediaStream(Type: "Audio", BitRate: 0)))
+    }
     func testLosslessBadgeDoesNotHideServerConversion() {
         let lossless = MediaStream(Type: "Audio", Codec: "alac", BitDepth: 24, SampleRate: 96_000)
         XCTAssertEqual(AudioQualitySummary.label(stream: lossless, method: "DirectPlay"), "Hi-Res Lossless")
         XCTAssertEqual(AudioQualitySummary.label(stream: lossless, method: "Transcode"), "Converted audio")
         XCTAssertEqual(AudioQualitySummary.format(lossless), "24-bit / 96 kHz")
         XCTAssertEqual(AudioQualitySummary.label(stream: nil, method: "DirectPlay"), "Audio format unavailable")
-        XCTAssertEqual(AudioQualitySummary.badge(stream: lossless, method: "DirectPlay", singing: true), "Sing · Processed audio")
+        XCTAssertEqual(AudioQualitySummary.badge(stream: lossless, method: "DirectPlay", singing: true), "Karaoke · Processed audio")
         XCTAssertEqual(AudioQualitySummary.badge(stream: lossless, method: "Transcode", singing: false), "Converted audio")
     }
     func testQualityUsesNegotiatedAudioIndexAndDoesNotGuessUnknownTracks() {

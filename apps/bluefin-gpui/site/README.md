@@ -83,10 +83,20 @@ The build rejects any file above the 25 MiB asset limit.
 ## Checking the hosted app
 
 The static build has no preconfigured library or private invitation directory.
-After unlocking, use the plus button to open files in this tab. Use Connect to
-create a one-use invitation, paste a link, or scan a saved QR image. An
-approved peer and an approved library grant are separate. When a remembered
-grant is available, Bluefin verifies the selected account with its host.
+After unlocking, use the plus button to open files in this tab. Open
+**bluefin Connect → Show my QR code** on either device. The QR and a grouped
+26-character code are created locally from one invitation, even when offline.
+They expire after 30 minutes by default. Keep them private. On the other
+device, scan the QR, open the invitation link, or select **Enter code or link**,
+enter the groups and select **Connect**. The grouped code uses authenticated
+peer lookup through the app relays. It needs no central directory.
+
+Both apps need to be online together briefly to exchange receipts. You can
+leave the Connect screen. If a browser closes mid-pairing, reopen it and unlock
+the same profile before expiry. Once the owner authorizes a library, each
+device receives its own session and connects to that library independently.
+A peer link alone grants no account access. When a remembered grant is
+available, bluefin verifies the selected account with its host.
 The local encrypted Connect stores are scoped to this browser profile.
 A synced passkey by itself cannot recover another device's private grants.
 
@@ -96,3 +106,13 @@ Chromium for the opt-in publisher checks. This test contacts public services.
 Schedule gaps, geographic restrictions, codecs and catalog ordering can
 change independently of a release. Test the first program and the first
 station separately if a channel currently has no listing.
+
+
+### Two-browser pairing checks
+
+Run `node tests/standalone-connect.mjs /tmp/bluefin-static` with Playwright
+and zxing-wasm installed. Add `--manual` to exercise the code field and the
+Connect button. Substitute `--live` for the directory to check production.
+The test uses isolated virtual passkeys. It disables the network during issue,
+decodes the displayed QR, checks recovery after reload and confirms reciprocal
+receipts with zero linked libraries. It never prints the code.

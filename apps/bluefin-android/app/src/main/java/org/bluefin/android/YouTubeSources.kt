@@ -179,16 +179,16 @@ private fun youtubeOriginalPage(input: String): String? = runCatching {
                     Text("This source is off. Enable it in Libraries & sources before browsing or playing.")
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 problem?.let { Text(it,modifier=Modifier.semantics { contentDescription="YouTube eligibility status" }) }
-                Text("Continue to accept YouTube's Terms of Service and the Bluefin YouTube privacy notice below.")
+                Text("Continue to accept YouTube's Terms of Service and the bluefin YouTube privacy notice below.")
                 Button(enabled=!busy && draft.isNotBlank() && enabled(),onClick=::submit) { Text("Agree and continue with YouTube") }
                 val original=window?.source?.watchUrl ?: selection?.watchUrl ?: youtubeOriginalPage(draft.trim())
                 if (original!=null) OutlinedButton(onClick={openYouTubePage(context,original) { problem=it }}) {
                     Text("Open original YouTube page")
                 }
-                TextButton(onClick={privacy=!privacy}) { Text("Bluefin YouTube privacy notice") }
+                TextButton(onClick={privacy=!privacy}) { Text("bluefin YouTube privacy notice") }
                 if (privacy) {
-                    Text("Bluefin uses YouTube API Services. Its public catalog service sends the selected channel, handle, playlist or video identity to Google for public titles and per-video embedding and Made for Kids checks. These requests use no Bluefin account.")
-                    Text("The official player connects to Google and may share your IP address, app identity, device information and cookies under Google's Privacy Policy. Bluefin displays progress only in this screen; it does not store YouTube watch history, analytics, Google credentials or extracted media. This applies to all videos, including videos marked Made for Kids.")
+                    Text("Bluefin uses YouTube API Services. Its public catalog service sends the selected channel, handle, playlist or video identity to Google for public titles and per-video embedding and Made for Kids checks. These requests use no bluefin account.")
+                    Text("The official player connects to Google and may share your IP address, app identity, device information and cookies under Google's Privacy Policy. bluefin displays progress only in this screen; it does not store YouTube watch history, analytics, Google credentials or extracted media. This applies to all videos, including videos marked Made for Kids.")
                     Text("Close the player or leave the app to stop playback. A source switch or account change also stops the current player.")
                     TextButton(onClick={openYouTubePage(context,"https://www.youtube.com/t/terms") { problem=it }}) { Text("YouTube Terms of Service") }
                     TextButton(onClick={openYouTubePage(context,"https://policies.google.com/privacy") { problem=it }}) { Text("Google Privacy Policy") }

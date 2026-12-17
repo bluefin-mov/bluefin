@@ -964,6 +964,9 @@ impl Bluefin {
             }
         }
         page = page.child(meta.when(stage.full_screen, |d| d.mx_10()));
+        if let Some(section) = self.availability_section(tile, ink, cx) {
+            page = page.child(section.when(stage.full_screen, |d| d.mx_10()));
+        }
         if !tile.description.is_empty() && tile.description != tile.subtitle {
             page = page.child(
                 div()

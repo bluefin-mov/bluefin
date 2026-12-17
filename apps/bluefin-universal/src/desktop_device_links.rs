@@ -338,6 +338,10 @@ impl Owner {
         {
             return;
         }
+        // A locally derived code needs no publication or directory lookup.
+        if mesh_connect::native::device_link::manual_code(host.invitation()).is_ok() {
+            return;
+        }
         self.directory_retry = Instant::now() + Duration::from_secs(30);
         let owner = crate::mesh::library_authorizer();
         let directory = match mesh_connect::connect_directory::ConnectDirectory::compiled() {
@@ -647,7 +651,18 @@ impl Owner {
                 "Close this device's displayed code before using another device's code.".into(),
             );
         }
-        let code = if let Ok(short) = mesh_connect::library_link::normalize_short_code(&code) {
+        let code = if let Ok(key) = mesh_connect::native::device_link::normalize_manual_code(&code)
+        {
+            let peer = DeviceIdentity::from_seed(self.vault.profile.seed).map_err(failure)?;
+            let policy = RelayPolicy::allowlist(policy()?).map_err(failure)?;
+            mesh_connect::native::device_link::resolve_manual_code(&key, &peer, policy)
+                .await
+                .map_err(|_| {
+                    "Could not reach the other device. Check the code and try again.".to_owned()
+                })?
+                .to_code()
+                .map_err(failure)?
+        } else if let Ok(short) = mesh_connect::library_link::normalize_short_code(&code) {
             let Some(code) = self.resolve_short_code(short).await? else {
                 return Ok(());
             };

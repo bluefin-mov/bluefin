@@ -270,6 +270,7 @@ impl Service {
                     let retired = retire_peer(source.peer.as_ref()).is_ok() && retired;
                     let mut state = shared.lock().unwrap();
                     state.plan = None;
+                    state.quality = Default::default();
                     state.busy = false;
                     state.message = message;
                     state.finished = retired;
@@ -367,6 +368,7 @@ impl Service {
                     }
                     let mut state = shared.lock().unwrap();
                     state.position = sample.position;
+                    state.quality = sample.quality;
                     state.duration = sample.duration;
                     state.paused = sample.paused;
                     state.busy = !sample.loaded;

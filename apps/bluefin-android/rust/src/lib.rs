@@ -67,6 +67,7 @@ fn device_link_operation(op: &str) -> bool {
         "meshIdentityCreate"
             | "meshInviteDecode"
             | "meshInviteQr"
+            | "meshDeviceLinkResolveManual"
             | "meshDeviceLinkIssue"
             | "meshDeviceLinkStatus"
             | "meshDeviceLinkPersisted"
@@ -81,10 +82,23 @@ fn validate_device_link_fields(v: &Value, op: &str) -> Result<(), String> {
         "meshIdentityCreate" => &[],
         "meshInviteDecode" => &["code"],
         "meshInviteQr" => &["code", "appearance"],
-        "meshDeviceLinkIssue" => &["deviceSeed", "requestId", "relayAllowlist", "lifetimeSeconds"],
-        "meshDeviceLinkStatus" | "meshDeviceLinkPersisted" =>
-            &["deviceSeed", "requestId", "issuerState", "relayAllowlist"],
-        "meshDeviceLinkRetire" => &["deviceSeed", "requestId", "savedPeer", "issuerState", "relayAllowlist"],
+        "meshDeviceLinkResolveManual" => &["deviceSeed", "code", "relayAllowlist"],
+        "meshDeviceLinkIssue" => &[
+            "deviceSeed",
+            "requestId",
+            "relayAllowlist",
+            "lifetimeSeconds",
+        ],
+        "meshDeviceLinkStatus" | "meshDeviceLinkPersisted" => {
+            &["deviceSeed", "requestId", "issuerState", "relayAllowlist"]
+        }
+        "meshDeviceLinkRetire" => &[
+            "deviceSeed",
+            "requestId",
+            "savedPeer",
+            "issuerState",
+            "relayAllowlist",
+        ],
         "meshDeviceLinkClaimPrepare"
         | "meshDeviceLinkClaimConfirm"
         | "meshDeviceLinkClaimAcknowledge" => {
@@ -635,6 +649,7 @@ mod tests {
     #[test]
     fn device_link_cleanup_is_independent_and_rejects_account_authority() {
         for op in [
+            "meshDeviceLinkResolveManual",
             "meshDeviceLinkIssue",
             "meshDeviceLinkStatus",
             "meshDeviceLinkRetire",

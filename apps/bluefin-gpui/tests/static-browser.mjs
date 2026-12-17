@@ -92,7 +92,8 @@ try {
       }
       await page.setViewportSize({width:390,height:844})
       await page.emulateMedia({reducedMotion:'no-preference'})
-      await page.waitForFunction(() => getComputedStyle(document.querySelector('.identity'),'::after').animationName === 'tide')
+      assert.equal(await page.locator('#title').textContent(), 'bluefin')
+      assert.equal(await page.locator('.identity').evaluate(el => getComputedStyle(el, '::after').backgroundImage), 'none')
     }
     await checkGate()
     assert.match(await page.locator('link[rel="icon"][type="image/svg+xml"]').first().getAttribute('href'),/favicon\.svg$/)

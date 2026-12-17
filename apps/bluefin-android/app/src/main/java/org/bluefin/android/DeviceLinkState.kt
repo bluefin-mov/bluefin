@@ -88,20 +88,23 @@ internal data class DevicePeerRoute(val peer: DeviceLinkPeer, val relayUrls: Lis
     }
 }
 
-internal data class DeviceLinkInvite(val code: String, val link: String, val handle: String, val expiresAtUnixMs: Long) {
+internal data class DeviceLinkInvite(val code: String, val link: String, val handle: String, val expiresAtUnixMs: Long,
+    val manualCode: String? = null) {
     init {
         require(deviceLinkCode(code) && link == "bluefin://connect/" + code && meshTextFits(link))
         require(deviceLinkHex(handle) && expiresAtUnixMs > 0)
+        require(manualCode == null || normalizeDeviceLinkManualCode(manualCode) != null)
     }
     fun json() = JSONObject().put("code", code).put("link", link).put("handle", handle)
         .put("expiresAtUnixMs", expiresAtUnixMs).put("singleUse", true).put("intent", "deviceLink")
+        .put("manualCode", manualCode)
     companion object {
         fun parse(value: JSONObject): DeviceLinkInvite {
             require(value.getBoolean("singleUse") && value.getString("intent") == "deviceLink")
             val expiry = value.get("expiresAtUnixMs")
             require(expiry is Int || expiry is Long)
             return DeviceLinkInvite(value.getString("code"), value.getString("link"), value.getString("handle"),
-                (expiry as Number).toLong())
+                (expiry as Number).toLong(), if (value.isNull("manualCode")) null else value.getString("manualCode"))
         }
     }
 }

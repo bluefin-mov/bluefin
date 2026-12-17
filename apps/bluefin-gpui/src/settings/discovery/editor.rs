@@ -401,7 +401,7 @@ impl Editor {
                 }
             }
             Mode::Choose => {
-                rows.push(Row::text("Choose a Bluefin account", ""));
+                rows.push(Row::text("Choose a bluefin account", ""));
                 for (id, name) in &self.users {
                     if !draft.grants.iter().any(|g| g.user == *id) {
                         rows.push(button(name, "", Command::Account(*id)));
@@ -409,7 +409,7 @@ impl Editor {
                 }
             }
             Mode::Account(g) => {
-                rows.push(Row::text(&self.account(g.user), "Bluefin account"));
+                rows.push(Row::text(&self.account(g.user), "bluefin account"));
                 rows.push(field(
                     "Existing service account ID",
                     &g.account_label(),

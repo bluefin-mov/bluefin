@@ -8,3 +8,7 @@ pub(super) use bluefin_mesh_connect::account::compat::{
 #[cfg(test)]
 #[path = "mesh_connection_tests.rs"]
 mod adapter_tests;
+
+#[cfg(test)]
+#[path = "mesh_library_handoff_tests.rs"]
+mod handoff_tests;

@@ -2,6 +2,7 @@
 #[cfg(all(target_family = "wasm", feature = "static-site", feature = "web-admin"))]
 compile_error!("The static site must never include the server administration editor.");
 mod attached;
+mod availability;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod browser_files;
 mod catalog;
@@ -10,11 +11,13 @@ mod editions;
 mod guide;
 mod podcasts;
 mod public_search;
+mod quality;
 mod requests;
 mod search;
 mod shuffle;
 mod sing;
 mod sports;
+mod video;
 mod youtube;
 use guide::Guide;
 mod cinema;
@@ -212,6 +215,7 @@ struct Bluefin {
     finder: search::Finder,
     public_search: public_search::Directory,
     sing: sing::Panel,
+    music: sing::Music,
     player: Option<instance::Player>,
     playing: Option<Tile>,
     shuffle: shuffle::Queue,
@@ -302,6 +306,7 @@ impl Bluefin {
             finder: Default::default(),
             public_search: Default::default(),
             sing: Default::default(),
+            music: Default::default(),
             player: None,
             playing: None,
             shuffle: Default::default(),
@@ -316,6 +321,8 @@ impl Bluefin {
             materials: Default::default(),
             appearance: None,
         };
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Self::observe_grants(cx);
         root.launch_invitation();
         root
     }
@@ -512,6 +519,7 @@ impl Bluefin {
         self.playing = None;
         self.shuffle = Default::default();
         self.sing = Default::default();
+        self.music = Default::default();
         if let Some(frame) = self.frame.take() {
             let _ = w.drop_image(frame);
         }
@@ -568,7 +576,7 @@ impl Bluefin {
         );
         self.strip.apply(&mut nav, &self.order);
         let side = nav.side;
-        if self.sing_key(key, cx) {
+        if self.music_key(key, w, cx) || self.sing_key(key, cx) {
             cx.stop_propagation();
             return;
         }
@@ -576,6 +584,8 @@ impl Bluefin {
             match key {
                 "escape" | "back" => self.stop(w),
                 "space" | "enter" => p.toggle(),
+                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+                "left" | "right" => p.jump(if key == "left" { -10. } else { 10. }),
                 _ => return,
             }
         } else if self
@@ -586,6 +596,8 @@ impl Bluefin {
             self.request_key(key, cx);
         } else if self.reader.is_some() {
             self.reader_key(key, w, cx);
+        } else if self.detail.is_some() && self.availability_key(key, cx) {
+            // The focused provider action consumed this key.
         } else if let Some(item) = self.detail.as_ref() {
             let extra = !item.source_url.is_empty() && item.action != Action::Open;
             match key {
@@ -943,7 +955,7 @@ impl Bluefin {
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(if nav.compact { 21. } else { 26. }))
                         .child(fin(if nav.compact { 32. } else { 40. }, ink))
-                        .child("Bluefin"),
+                        .child("bluefin"),
                 );
         } else {
             rail = rail.flex_row().items_center().justify_between().w_full();
@@ -1268,7 +1280,7 @@ impl Bluefin {
             .child(self.button("libraries-enabled", if p.enabled { "Public libraries · On" } else { "Public libraries · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.enabled = !p.enabled; this.save_sources(p); this.changed(cx); })))
             .child(self.button("live-enabled", if p.live { "Free live TV & radio · On" } else { "Free live TV & radio · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.live = !p.live; this.save_sources(p); this.changed(cx); })))
             .child(div().pt_3().text_xl().font_weight(FontWeight::BOLD).child("Content country"))
-            .child(div().text_sm().child("Some editions, including Project Gutenberg, are available only in the United States. Choose the country where you use Bluefin."))
+            .child(div().text_sm().child("Some editions, including Project Gutenberg, are available only in the United States. Choose the country where you use bluefin."))
             .child(div().flex().flex_wrap().gap_2()
                 .child(self.button("country-none", if p.country == "unselected" { "✓ Not selected" } else { "Not selected" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "unselected".into(); this.save_sources(p); this.changed(cx); })))
                 .child(self.button("country-us", if p.country == "US" { "✓ United States" } else { "United States" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "US".into(); this.save_sources(p); this.changed(cx); })))
@@ -1718,7 +1730,7 @@ impl Bluefin {
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(23.))
                         .child(fin(33., ink))
-                        .child("Bluefin"),
+                        .child("bluefin"),
                 )
             })
             .when(!portrait, |d| {
@@ -2000,7 +2012,7 @@ impl Bluefin {
             header = header.child(
                 div()
                     .flex()
-                    .child(self.button("add-library", "Bluefin Connect", ink).on_click(
+                    .child(self.button("add-library", "bluefin Connect", ink).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.open_instance();
                             this.changed(cx)
@@ -2557,61 +2569,7 @@ impl Bluefin {
             w.request_animation_frame();
         }
         let tile = self.playing.as_ref().unwrap();
-        let mut view = div().flex().flex_col().size_full().gap_2().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .id("back")
-                        .cursor_pointer()
-                        .rounded_full()
-                        .px_4()
-                        .py_2()
-                        .bg(rgb(PERIWINKLE))
-                        .text_color(rgb(NAVY))
-                        .child("Back")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.stop(w);
-                            this.changed(cx);
-                        })),
-                )
-                .child(tile.title.clone()),
-        );
-        let mut screen = div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .items_center()
-            .justify_center();
-        if let Some(frame) = &self.frame {
-            screen = screen.child(
-                img(frame.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-        view = view
-            .child(screen)
-            .child(div().text_sm().child(message))
-            .child(div().text_xs().child(tile.credit.clone()));
-        #[cfg(not(target_family = "wasm"))]
-        if !finished {
-            view = view.child(
-                div()
-                    .id("pause")
-                    .cursor_pointer()
-                    .child(if paused { "Resume" } else { "Pause" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &this.player {
-                            p.toggle();
-                        }
-                        this.changed(cx);
-                    })),
-            );
-        }
-
+        let mut view = self.video_stage(tile, paused, finished, message, cx);
         if let Some(parent) = tile.parent.as_ref() {
             let siblings: Vec<_> = self
                 .items
@@ -2657,7 +2615,7 @@ impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.synchronize(cx);
         self.pairing_tick(w, cx);
-        self.advance_shuffle(w, cx);
+        self.music_tick(w, cx);
         #[cfg(target_family = "wasm")]
         {
             let editing = self.searching
@@ -2692,7 +2650,8 @@ impl Render for Bluefin {
         } else {
             22.
         });
-        let floating = !side
+        let floating = !self.music.docked()
+            && !side
             && !nav.top
             && self.detail.is_none()
             && !matches!(self.shelf, Shelf::Guide | Shelf::Sports)
@@ -2714,7 +2673,16 @@ impl Render for Bluefin {
             })
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"));
         if self.player.is_some() {
-            return root.child(self.playback(w, cx));
+            let playback = self.playback(w, cx);
+            return root
+                .when(self.music.expanded(), |d| {
+                    d.bg(rgb(NAVY))
+                        .pt(area.origin.y)
+                        .pb(bottom)
+                        .pl(area.origin.x)
+                        .pr(w.viewport_size().width - area.right())
+                })
+                .child(playback);
         }
         let material = self.materials[dark as usize]
             .get_or_init(|| decode(if dark { texture::NAVY } else { texture::SILVER }));
@@ -2759,6 +2727,7 @@ impl Render for Bluefin {
             )
             .into_any_element()
         };
+        let page = self.with_mini_player(page, w, cx);
         let change = (
             self.shelf,
             self.settings.title(),
@@ -3254,7 +3223,7 @@ fn remote_navigation_and_unicode_input_are_usable() {
             assert!(!root.in_menu);
             root.browse(Shelf::Settings);
             root.key(&event("enter"), w, cx);
-            assert_eq!(root.settings.title(), "Bluefin Connect");
+            assert_eq!(root.settings.title(), "bluefin Connect");
             root.key(&event("escape"), w, cx);
             root.key(&event("down"), w, cx);
             root.key(&event("enter"), w, cx);

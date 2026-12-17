@@ -31,7 +31,7 @@ struct MusicLyricsView: View {
             if embedded { content }
             else {
                 NavigationView {
-                    content.navigationTitle(playback.karaoke == nil ? "Lyrics" : "Sing")
+                    content.navigationTitle(playback.karaoke == nil ? "Lyrics" : "Karaoke")
                         .toolbar { ToolbarItem(placement: .primaryAction) { Button("Done") { dismiss() } } }
                 }.navigationViewStyle(.stack)
             }
@@ -50,7 +50,7 @@ struct MusicLyricsView: View {
                 if lyricRequest == request && !Task.isCancelled { failure = error.localizedDescription }
             }
         }
-        .onAppear { if opensSing { singingControls = true } }
+        .onAppear { if opensSing && playback.isKaraokeSong { singingControls = true } }
         .onChange(of: identity) { _ in
             following = true
             karaokeFailure = nil
@@ -165,14 +165,16 @@ struct MusicLyricsView: View {
                     Label(playback.isPlaying ? "Pause" : "Play", systemImage: playback.isPlaying ? "pause.fill" : "play.fill").frame(minHeight: 44)
                 }.accessibilityLabel(playback.isPlaying ? "Pause song" : "Play song")
                 Spacer()
-                Button { singingControls.toggle() } label: {
-                    Label("Sing", systemImage: "mic.fill").frame(minHeight: 44)
-                }.accessibilityValue(singingControls ? "Controls shown" : "Controls hidden")
+                if playback.isKaraokeSong {
+                    Button { singingControls.toggle() } label: {
+                        Label("Karaoke", systemImage: "mic.fill").frame(minHeight: 44)
+                    }.accessibilityValue(singingControls ? "Controls shown" : "Controls hidden")
+                }
                 #if os(tvOS)
                 Button(following ? "Browse lyrics" : "Follow lyrics") { following.toggle() }
                 #endif
             }
-            if singingControls {
+            if singingControls && playback.isKaraokeSong {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if store.session != nil && playback.isLibraryPlayback {

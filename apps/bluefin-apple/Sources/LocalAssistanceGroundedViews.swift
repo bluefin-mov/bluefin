@@ -450,7 +450,7 @@ struct LocalGroundedHelpView: View {
 
     var body: some View {
         List {
-            Section("Help with Bluefin") {
+            Section("Help with bluefin") {
                 TextField("What do you need help with?", text: $query)
                 LocalAssistanceSpeechInput(text: $query, context: store.accountContext)
                 LocalGroundedAction(title: "Find relevant help", fields: LocalGroundedInput.help(query),

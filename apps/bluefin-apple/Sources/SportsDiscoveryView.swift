@@ -262,7 +262,7 @@ private struct SportsDiscoveryPage: View {
     @ViewBuilder private func availability(_ value: SportsDiscoveryResponse) -> some View {
         if value.availability == "empty" { Text("No records were reported for this selection. Try another date or competition.") }
         if value.availability == "unsupported" {
-            Text("The provider returned this event in a format that Bluefin cannot currently present completely. This does not mean there are no events.")
+            Text("The provider returned this event in a format that bluefin cannot currently present completely. This does not mean there are no events.")
         }
         if value.availability == "partial" || (value.unsupportedRecords ?? 0) > 0 {
             Text("Some provider records could not be represented. Showing the records with verified identities.")

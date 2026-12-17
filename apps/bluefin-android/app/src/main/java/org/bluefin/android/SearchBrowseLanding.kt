@@ -30,7 +30,7 @@ private val searchBrowseDestinations = listOf(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Welcome to Bluefin", style = MaterialTheme.typography.labelLarge,
+                Text("Welcome to bluefin", style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface)
                 Text("Find something worth watching. Or listening to.",
                     style = if (television) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.headlineMedium,
@@ -39,7 +39,7 @@ private val searchBrowseDestinations = listOf(
             DeviceLinkLogo(connect, Modifier.width(if (television) 200.dp else 96.dp)
                 .height(if (television) 150.dp else 96.dp))
         }
-        Text("Explore public catalogs, find official services and bring your own library into Bluefin.",
+        Text("Explore public catalogs, find official services and bring your own library into bluefin.",
             style = MaterialTheme.typography.bodyLarge)
         controls()
     }

@@ -499,9 +499,9 @@ impl Library {
                     }
                     if can_load && (self.results.page.is_none() || !self.results.error.is_empty()) {
                         let title = if source.is_some() {
-                            "Browse in Bluefin"
+                            "Browse in bluefin"
                         } else {
-                            "Search YouTube in Bluefin"
+                            "Search YouTube in bluefin"
                         };
                         self.rows
                             .insert(0, tile("load", title, query, "Search", String::new()));

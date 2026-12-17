@@ -18,6 +18,7 @@ class DeviceLinkCoordinatorTest {
     private val other = DeviceLinkPeer("04".repeat(32), "05".repeat(32))
     private val invite = DeviceLinkInvite("MC1-LOCAL-SHAPE-FIXTURE", "bluefin://connect/MC1-LOCAL-SHAPE-FIXTURE",
         "06".repeat(32), 181_000)
+    private val manual = "01234-56789-ABCDE-FGHJK-MNPQRS"
     private class Store : MeshStore {
         var value = MeshRecord()
         var writes = 0
@@ -32,6 +33,8 @@ class DeviceLinkCoordinatorTest {
     }
     private inner class Port : DeviceLinkPort {
         var identityCalls = 0
+        var manualLookups = 0
+        var onResolve: () -> Unit = {}
         var issueCalls = 0
         val issuedLifetimes = mutableListOf<DeviceLinkCodeLifetime>()
         var loseIssue = false
@@ -52,6 +55,13 @@ class DeviceLinkCoordinatorTest {
         val appearances = mutableListOf<Boolean>()
         override fun identity(): String { identityCalls++; return seed }
         override fun inspect(code: String) = DeviceLinkInspection(invite.code, inspectionService, invite.expiresAtUnixMs)
+        override fun resolveManual(seed: String, code: String): DeviceLinkInspection {
+            assertEquals(this@DeviceLinkCoordinatorTest.seed, seed)
+            assertEquals(manual.replace("-", ""), code)
+            manualLookups++
+            onResolve()
+            return inspect(invite.code)
+        }
         override fun issue(seed: String, requestId: String, lifetime: DeviceLinkCodeLifetime): DeviceLinkReply {
             assertEquals(this@DeviceLinkCoordinatorTest.seed, seed); assertTrue(deviceLinkRequestId(requestId))
             issueCalls++
@@ -144,6 +154,100 @@ class DeviceLinkCoordinatorTest {
             assertEquals(request, store.profile()!!.outgoing!!.requestId)
             assertEquals(1, port.issueCalls)
         } finally { scope.cancel() }
+    }
+
+    @Test fun manualCodeSurvivesRefreshAndUpgradesOldJournalWithoutChangingQr() = runBlocking {
+        val store = Store(); val port = Port()
+        val first = coordinator(store, port)
+        first.showCode()
+        val request = store.profile()!!.outgoing!!.requestId
+        val issued = invite.copy(manualCode = manual)
+        port.statusReply = DeviceLinkReply.parse(JSONObject().put("state", "issued")
+            .put("invitation", issued.json()), true)
+        val resumed = coordinator(store, port)
+        assertEquals(issued, resumed.refresh().invitation)
+        assertEquals(issued, store.profile()!!.outgoing!!.invite)
+        assertEquals(request, store.profile()!!.outgoing!!.requestId)
+        resumed.qr(issued, false); resumed.qr(issued, true)
+        assertEquals(listOf(false, true), port.appearances)
+        assertEquals(1, port.issueCalls)
+        port.statusReply = DeviceLinkReply("issued", invitation = issued.copy(manualCode = "1".repeat(26)))
+        assertTrue(runCatching { resumed.refresh() }.isFailure)
+        assertEquals(issued, store.profile()!!.outgoing!!.invite)
+    }
+
+    @Test fun manualCodeResolvesOnceAndResumesTheFullClaimWithOriginalConsent() = runBlocking {
+        val store = Store(); val port = Port()
+        val scopes = listOf("original-library", "also-approved")
+        val consent = mutableListOf<List<String>>()
+        val state = DeviceLinkCoordinator(DeviceLinkLedger(store), port, clock = { 1_000 },
+            requestId = { "09".repeat(16) }, automaticObservation = false,
+            libraryConsentScopes = { scopes }, pairingStartedScopes = { _, values -> consent += values })
+        port.beforeClaim = { _, pending ->
+            assertEquals(invite.code, pending.code)
+            assertEquals(invite.code, store.profile()!!.incoming!!.code)
+            assertEquals(listOf(scopes), consent)
+        }
+        port.loseAck = true
+        assertTrue(runCatching { state.receiveManualCode("  ol234 56789-abcde-fghjk-mnpqrs ") }.isFailure)
+        assertEquals("acknowledging", store.profile()!!.incoming!!.phase)
+        port.loseAck = false
+        assertEquals(listOf(peer), coordinator(store, port).resume().peers)
+        assertEquals(1, port.manualLookups)
+        assertEquals(listOf("meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm",
+            "meshDeviceLinkClaimAcknowledge", "meshDeviceLinkClaimAcknowledge"), port.claims.map { it.first })
+        assertNull(store.profile()!!.incoming)
+    }
+
+    @Test fun manualLookupCannotFollowChangedConsentOrStartAnAccountClaim() = runBlocking {
+        val store = Store(); val port = Port()
+        var scope = "first"
+        val state = DeviceLinkCoordinator(DeviceLinkLedger(store), port, clock = { 1_000 },
+            automaticObservation = false, libraryConsentScope = { scope },
+            pairingStarted = { _, _ -> fail("Invalid input cannot start a pairing") })
+        port.onResolve = { scope = "other" }
+        assertTrue(runCatching { state.receiveManualCode(manual) }.isFailure)
+        assertTrue(runCatching { state.receiveManualCode(manual) { false } }.isFailure)
+        port.inspectionService = "bluefin/connect/1"
+        assertTrue(runCatching { state.receiveManualCode(manual) }.isFailure)
+        assertTrue(port.claims.isEmpty())
+        assertNull(store.profile()!!.incoming)
+    }
+
+    @Test fun statusRefreshDoesNotDismissAManualLookupFailure() = runBlocking {
+        val store = Store()
+        val port = Port().apply { onResolve = { error("Could not reach the other device.") } }
+        val ui = DeviceLinkUi(coordinator(store, port))
+        ui.receiveManualCode(manual) { true }
+        ui.refresh()
+        assertEquals("Could not reach the other device.", ui.problem)
+        assertNull(store.profile()!!.incoming)
+        assertTrue(port.claims.isEmpty())
+        port.onResolve = {}
+        ui.receiveManualCode(manual) { true }
+        assertNull(ui.problem)
+        assertEquals(listOf(peer), ui.view!!.peers)
+    }
+
+    @Test fun manualBridgeAcceptsOnlyDeviceIdentityAndCode() {
+        val operation = "meshDeviceLinkResolveManual"
+        val port = NativeDeviceLinkPort { op, fields ->
+            assertEquals(operation, op)
+            assertTrue(deviceLinkUsesRelays(op))
+            val input = deviceLinkRequestFields(op, fields)
+            assertEquals(setOf("deviceSeed", "code"), input.keys().asSequence().toSet())
+            assertEquals(seed, input.getString("deviceSeed"))
+            assertEquals(manual, input.getString("code"))
+            for (field in listOf("token", "mesh", "requestId", "relayAllowlist", "serverAddress")) {
+                assertTrue(runCatching { deviceLinkRequestFields(op, JSONObject(fields.toString()).put(field, "private")) }.isFailure)
+            }
+            invite.json().put("service", "bluefin/device-link/2").put("accountLinked", false)
+        }
+        assertEquals(invite.code, port.resolveManual(seed, manual).code)
+        assertNull(normalizeLibraryShortCode(manual))
+        assertNull(normalizeDeviceLinkManualCode("ABCD-EFGH"))
+        assertNull(normalizeDeviceLinkManualCode(invite.link))
+        assertNull(normalizeDeviceLinkManualCode("U".repeat(26)))
     }
 
     @Test fun selectingALifetimeDoesNotReplaceAnExistingCode() = runBlocking {

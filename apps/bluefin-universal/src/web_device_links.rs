@@ -7,7 +7,9 @@ use mesh_connect::{
     ConnectInvite, Error,
     browser::{
         DeviceIdentity, RelayPolicy,
-        device_link::{DeviceLinkHost, claim},
+        device_link::{
+            DeviceLinkHost, claim, manual_code, normalize_manual_code, resolve_manual_code,
+        },
         now_ms,
     },
     device_link::{ClaimAction, ClaimState, IssueState, SERVICE},
@@ -16,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
+    rc::{Rc, Weak},
     time::Duration,
 };
 use wasm_bindgen::prelude::*;
@@ -37,7 +40,7 @@ extern "C" {
     fn release_vault();
     #[cfg(not(feature = "tv-web-host"))]
     #[wasm_bindgen(catch, js_name=hasRememberedDeviceLinkVault)]
-    async fn has_remembered_vault() -> std::result::Result<bool, JsValue>;
+    async fn has_remembered_vault() -> std::result::Result<JsValue, JsValue>;
 }
 #[cfg_attr(
     not(feature = "tv-web-host"),
@@ -48,6 +51,7 @@ extern "C" {
     wasm_bindgen(module = "/tv-device-links-platform.js")
 )]
 extern "C" {
+    #[cfg(not(feature = "bundled-connect-policy"))]
     #[wasm_bindgen(catch,js_name=readMeshPolicy)]
     async fn read_policy() -> std::result::Result<JsValue, JsValue>;
 }
@@ -94,6 +98,11 @@ struct Policy {
     directory: Option<mesh_connect::connect_directory::ConnectDirectory>,
 }
 async fn relays() -> Result<Vec<String>> {
+    // Public static releases carry the exact peer relay allowlist with the
+    // authenticated application. No policy GET on the local issuance path.
+    #[cfg(feature = "bundled-connect-policy")]
+    let value = include_str!("../mesh-policy.json");
+    #[cfg(not(feature = "bundled-connect-policy"))]
     let value = read_policy()
         .await
         .map_err(|_| "The trusted application relay policy is unavailable.")?
@@ -151,11 +160,27 @@ impl Drop for Operation {
         BUSY.with(|b| b.set(false));
     }
 }
+
+/// Navigation can cancel a tap before the local commit. It never owns a socket.
+#[derive(Default)]
+pub struct ConnectScreen {
+    closed: Cell<bool>,
+}
+impl ConnectScreen {
+    pub fn entered() -> Self {
+        Self::default()
+    }
+    pub fn close(&self) {
+        self.closed.set(true);
+    }
+}
+
 struct Owner {
     profile: Profile,
     revision: u64,
     remember: bool,
     host: Option<DeviceLinkHost>,
+    screen: Weak<ConnectScreen>,
     resources: crate::web_peer_audio::Resources,
     protocols: crate::mesh_protocols::Manager,
     protocols_suspended: bool,
@@ -191,6 +216,7 @@ impl Owner {
             revision: record.revision,
             remember,
             host: None,
+            screen: Weak::new(),
             resources: Default::default(),
             protocols: Default::default(),
             protocols_suspended: false,
@@ -198,16 +224,8 @@ impl Owner {
         if fresh {
             owner.commit(owner.profile.clone()).await?;
         }
-        // The stored snapshot is the exact issuer authority, including a
-        // prepared reservation whose receipt may have been lost on shutdown.
-        if let Some(snapshot) = owner.profile.issuer_state.clone() {
-            let identity = DeviceIdentity::from_seed(owner.profile.seed).map_err(failure)?;
-            owner.host = Some(
-                DeviceLinkHost::restore(&identity, relays().await?, snapshot)
-                    .await
-                    .map_err(failure)?,
-            );
-        }
+        // Loading an invitation, including after a browser restart, is local.
+        // Only the background pump starts the transport.
         start_pump();
         crate::mesh::library_links::update_profile(
             owner.profile.clone(),
@@ -322,18 +340,24 @@ impl Owner {
         value["protocols"] = serde_json::to_value(self.protocols.snapshot())
             .map_err(|_| "The mesh status could not be displayed.")?;
         value["protocolsSuspended"] = self.protocols_suspended.into();
-        if let Some(host) = &self.host {
-            let status = host.status().map_err(failure)?;
+        if let Some(snapshot) = &self.profile.issuer_state {
+            let status = match &self.host {
+                Some(host) => host.status().map_err(failure)?,
+                None => snapshot
+                    .status(now_ms().map_err(failure)?)
+                    .map_err(failure)?,
+            };
             value["hostState"] =
                 serde_json::to_value(status.state).map_err(|_| "Invalid device status.")?;
             value["replaceable"] = status.replaceable.into();
             let short_code =
-                crate::mesh::library_links::published_short_code(host.invitation().invitation_id);
+                crate::mesh::library_links::published_short_code(snapshot.invitation.invitation_id);
             if matches!(status.state, IssueState::Issued) {
-                let invite = host.invitation();
+                let invite = &snapshot.invitation;
                 let code = invite.to_code().map_err(failure)?;
                 let link = invitation_url(&code)?;
                 value["invitation"] = json!({"code":code,"webLink":link,"expiresAtUnixMs":invite.expires_at_unix_ms,"singleUse":true});
+                value["invitation"]["manualCode"] = manual_code(invite).map_err(failure)?.into();
                 if let Some(short_code) = short_code {
                     value["invitation"]["shortCode"] = json!(short_code);
                 }
@@ -341,7 +365,7 @@ impl Owner {
         }
         Ok(value)
     }
-    async fn issue(&mut self, lifetime_seconds: u64) -> Result<()> {
+    async fn issue(&mut self, lifetime_seconds: u64, screen: Option<&ConnectScreen>) -> Result<()> {
         let consent_epoch = crate::mesh::library_links::consent_epoch();
         self.reconcile().await?;
         ensure_current()?;
@@ -357,45 +381,64 @@ impl Owner {
         if self.profile.peers.len() >= MAX_PEERS {
             return Err("Remove a linked device before adding another.".into());
         }
-        let relay_urls = relays().await?;
-        ensure_current()?;
         let identity = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
+        let cancelled = || screen.is_some_and(|screen| screen.closed.get());
+        if cancelled() {
+            return Ok(());
+        }
+        let snapshot =
+            DeviceLinkHost::local_invitation(&identity, relays().await?, lifetime_seconds)
+                .map_err(failure)?;
+        ensure_current()?;
         let mut next = self.profile.clone();
         let operation = *uuid::Uuid::new_v4().as_bytes();
         next.issue = Some(operation);
+        next.issuer_state = Some(snapshot);
+        // Consent is a local snapshot of eligible peers. Do not sign in or
+        // open a media session to prepare a device invitation.
         crate::mesh::library_links::capture(&next, operation, self.remember, consent_epoch).await?;
-        self.commit(next).await?;
-        ensure_current()?;
-        match DeviceLinkHost::issue_durable_with_lifetime(&identity, relay_urls, lifetime_seconds)
-            .await
-        {
-            Ok(host) => {
-                if let Err(error) = ensure_current() {
-                    host.retire().await;
-                    return Err(error);
-                }
-                self.host = Some(host);
-                self.persist_issuer().await
-            }
-            Err(error) => {
-                let mut next = self.profile.clone();
-                next.issue = None;
-                next.issuer_state = None;
-                self.commit(next).await?;
-                Err(failure(error))
-            }
+        if cancelled() {
+            return Ok(());
         }
+        self.commit(next).await?;
+        if cancelled() {
+            self.retire().await?;
+        }
+        Ok(())
+    }
+    async fn listen(&mut self) -> Result<()> {
+        if self.host.is_some() || self.profile.mesh_paused || self.protocols_suspended {
+            return Ok(());
+        }
+        let Some(snapshot) = self.profile.issuer_state.clone() else {
+            return Ok(());
+        };
+        let identity = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
+        self.host = Some(
+            DeviceLinkHost::restore(&identity, relays().await?, snapshot)
+                .await
+                .map_err(failure)?,
+        );
+        Ok(())
     }
     async fn retire(&mut self) -> Result<()> {
         if self.host.is_none()
             && self.profile.issue.is_some()
-            && self.profile.issuer_state.is_none()
+            && self
+                .profile
+                .issuer_state
+                .as_ref()
+                .is_none_or(|s| s.revision == 1)
         {
             // Explicit retirement of an older format cannot recreate its lost
             // process; it is distinct from silently replacing a saved claim.
             let mut next = self.profile.clone();
             next.issue = None;
+            next.issuer_state = None;
             self.commit(next).await?;
+        }
+        if self.host.is_none() && self.profile.issuer_state.is_some() {
+            self.listen().await?;
         }
         if let Some(host) = &self.host {
             host.seal(None).map_err(failure)?;
@@ -410,7 +453,17 @@ impl Owner {
                 "Close this device's displayed code before scanning another device.".into(),
             );
         }
-        let code = if mesh_connect::library_link::normalize_short_code(&code).is_ok() {
+        let code = if let Ok(key) = normalize_manual_code(&code) {
+            let device = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
+            let policy = RelayPolicy::allowlist(relays().await?).map_err(failure)?;
+            resolve_manual_code(&key, &device, policy)
+                .await
+                .map_err(|_| {
+                    "Could not reach the other device. Check the code and try again.".to_owned()
+                })?
+                .to_code()
+                .map_err(failure)?
+        } else if mesh_connect::library_link::normalize_short_code(&code).is_ok() {
             crate::mesh::library_links::resolve_short_code(&code, self.remember).await?
         } else {
             code
@@ -439,7 +492,9 @@ impl Owner {
                 .await?;
             self.commit(next).await?;
         }
-        self.advance().await
+        // The durable request is enough to render the waiting state. The
+        // page-owned pump continues even if the user leaves the Connect view.
+        Ok(())
     }
     async fn advance(&mut self) -> Result<()> {
         let Some(pending) = self.profile.pending.clone() else {
@@ -541,15 +596,17 @@ impl Owner {
         }
         Ok(())
     }
-    async fn execute(&mut self, command: Command) -> Result<Value> {
+    async fn execute(&mut self, command: Command, screen: Option<&ConnectScreen>) -> Result<Value> {
         match command {
-            Command::Status => self.reconcile().await?,
+            Command::Status => {
+                self.reconcile().await?;
+            }
             Command::Issue { lifetime_seconds } => {
                 let lifetime = mesh_connect::connect_window_seconds(lifetime_seconds.as_ref())
                     .map_err(
                         |_| "Choose a connection code duration between 30 seconds and 2 hours.",
                     )?;
-                self.issue(lifetime).await?;
+                self.issue(lifetime, screen).await?;
             }
             Command::Retire => self.retire().await?,
             Command::Claim { code } => self.begin(code).await?,
@@ -642,7 +699,10 @@ impl Owner {
                 self.commit(next).await?;
             }
         }
-        if !self.protocols_suspended {
+        // Connect needs the device journal and library handoff only. Do not
+        // gate its QR or status on unrelated gossip/blob polling and a second
+        // no-store policy fetch. The general protocol owner still polls below.
+        if screen.is_none() && !self.protocols_suspended {
             match relays().await {
                 Ok(relay_urls) => self.protocols.poll(&self.profile, relay_urls).await,
                 Err(error) => self.protocols.unavailable(error),
@@ -693,6 +753,7 @@ fn start_pump() {
             if !BUSY.with(Cell::get) {
                 if let Ok(_operation) = Operation::enter() {
                     if let Some(mut owner) = OWNER.with(|value| value.borrow_mut().take()) {
+                        let _ = owner.listen().await;
                         let _ = owner.reconcile().await;
                         if owner.profile.pending.is_some() {
                             let _ = owner.advance().await;
@@ -716,6 +777,13 @@ fn start_pump() {
 }
 
 pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {
+    dispatch_for_screen(input, remember, None).await
+}
+pub(crate) async fn dispatch_for_screen(
+    input: &str,
+    remember: bool,
+    screen: Option<&Rc<ConnectScreen>>,
+) -> Result<Value> {
     if input.len() > 65536 {
         return Err("Device request size limit.".into());
     }
@@ -742,7 +810,10 @@ pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {
     let result = if owner.remember != remember {
         Err("Keep the current device storage choice until this page closes.".into())
     } else {
-        owner.execute(command).await
+        if let Some(screen) = screen {
+            owner.screen = Rc::downgrade(screen);
+        }
+        owner.execute(command, screen.map(Rc::as_ref)).await
     };
     OWNER.with(|value| *value.borrow_mut() = Some(owner));
     result
@@ -751,7 +822,7 @@ pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {
 /// application never creates a new persistent identity by itself.
 #[cfg(not(feature = "tv-web-host"))]
 pub async fn restore_remembered() -> Result<Option<Value>> {
-    if !has_remembered_vault().await.unwrap_or(false) {
+    if !matches!(has_remembered_vault().await, Ok(value) if value.as_bool() == Some(true)) {
         return Ok(None);
     }
     dispatch(r#"{"operation":"status"}"#, true).await.map(Some)
@@ -830,6 +901,9 @@ pub async fn page_exit() {
         n0_future::time::sleep(Duration::from_millis(25)).await;
     }
     if let Some(mut owner) = OWNER.with(|value| value.borrow_mut().take()) {
+        if let Some(screen) = owner.screen.upgrade() {
+            screen.close();
+        }
         let _ = owner.persist_issuer().await;
         owner.resources.retire().await;
         owner.protocols.shutdown().await;

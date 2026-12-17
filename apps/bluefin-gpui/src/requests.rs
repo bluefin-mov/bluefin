@@ -2,7 +2,10 @@
 //! never has playback authority. Only its issuing account may fetch a form.
 use super::*;
 pub(super) mod catalog;
+mod listings;
 mod open;
+use crate::availability::{Kind, Link};
+use bluefin_catalog::CountryCode;
 use bluefin_contract::discovery::{ActionForm, ActionReceipt, DiscoveryPage, SubmitAction};
 use bluefin_contract::public_catalog::{CatalogId, CatalogRecord};
 use bluefin_universal::protocol::{self, Session};
@@ -11,6 +14,16 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub const SOURCE: &str = "bluefin-discovery";
+
+fn numeric(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 16
+        && !raw.starts_with('0')
+        && raw.bytes().all(|b| b.is_ascii_digit())
+}
+fn spotify_id(raw: &str) -> bool {
+    raw.len() == 22 && raw.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 
 #[derive(Clone)]
 enum Owner {
@@ -219,8 +232,11 @@ struct Panel {
     detail: Option<instance::Job<CatalogRecord>>,
     article: Option<instance::Job<String>>,
     related: Option<instance::Job<Vec<Tile>>>,
-    access: Option<instance::Job<Vec<catalog::Offer>>>,
-    offers: Vec<catalog::Offer>,
+    country: Option<CountryCode>,
+    access: Option<instance::Job<Vec<Link>>>,
+    offers: Vec<Link>,
+    all_offers: bool,
+    access_note: String,
     links: Vec<Tile>,
     local: Option<Tile>,
     matching: Option<instance::Job<Tile>>,
@@ -274,6 +290,67 @@ impl Panel {
             .unwrap_or(&text);
         format!("{}…", excerpt.trim_end_matches([' ', '.', ',']))
     }
+    fn visible_offers(&self) -> &[Link] {
+        if self.all_offers {
+            &self.offers
+        } else {
+            &self.offers[..self.offers.len().min(3)]
+        }
+    }
+    fn offer_controls(&self) -> usize {
+        self.visible_offers().len() + usize::from(self.offers.len() > 3)
+    }
+    fn poll_access(&mut self, before: &mut [String], cx: &mut Context<Bluefin>) {
+        let Some(job) = &mut self.access else {
+            return;
+        };
+        job.notify_on_completion(cx);
+        let Some(reply) = job.poll() else {
+            return;
+        };
+        self.access = None;
+        let mut results = reply.unwrap_or_default();
+        if let Some(check) = self
+            .offers
+            .iter()
+            .find(|l| matches!(l.kind, Kind::Prices(..)))
+        {
+            if results.is_empty() {
+                self.access_note = "Apple couldn’t confirm a price in this store.".into();
+                return;
+            }
+            // When the button is replaced, keep remote focus in this section.
+            if let Some(focused) = before.get_mut(self.cursor)
+                && *focused == check.label()
+            {
+                *focused = results[0].label();
+            }
+            self.offers
+                .retain(|l| !matches!(l.kind, Kind::Prices(..)) && l.name != "Apple TV");
+        }
+        // Retain useful fallbacks, but prefer an exact destination over a
+        // keyword search for the same provider.
+        self.offers.retain(|l| {
+            !results.iter().any(|r| {
+                r.name == l.name || (l.name == "JustWatch" && r.name == "TMDB · JustWatch")
+            })
+        });
+        results.append(&mut self.offers);
+        self.offers = results;
+    }
+    fn retain_focus(&mut self, before: &[String]) {
+        if self.cursor == 0 {
+            return;
+        }
+        let after = self.controls();
+        if before != after {
+            self.cursor = before
+                .get(self.cursor)
+                .and_then(|v| after.iter().position(|s| s == v))
+                .unwrap_or(0);
+            self.scroll.scroll_to_item(self.cursor);
+        }
+    }
     fn controls(&self) -> Vec<String> {
         let mut labels = vec!["Back".to_owned()];
         if !self.choosing {
@@ -293,7 +370,14 @@ impl Panel {
             if self.form.is_some() {
                 labels.push("Request options".into());
             }
-            labels.extend(self.offers.iter().map(|o| o.label.clone()));
+            labels.extend(self.visible_offers().iter().map(Link::label));
+            if self.offers.len() > 3 {
+                labels.push(if self.all_offers {
+                    "Fewer options".into()
+                } else {
+                    format!("{} more options", self.offers.len() - 3)
+                });
+            }
             labels.extend(
                 self.links
                     .iter()
@@ -396,7 +480,12 @@ impl Bluefin {
             state.history.clear();
             return;
         };
-        if state.panel.as_ref().is_none_or(|p| p.id != item.id) {
+        let country = CountryCode::parse(&self.preferences.country).ok();
+        if state
+            .panel
+            .as_ref()
+            .is_none_or(|p| p.id != item.id || p.country != country)
+        {
             let ticket = state
                 .rows
                 .iter()
@@ -414,15 +503,15 @@ impl Bluefin {
                         .find(|t| catalog::identity(t) == Some(id))
                 })
                 .cloned();
-            let country = self.preferences.country.clone();
             let access = id
                 .filter(|id| {
-                    matches!(id, CatalogId::TmdbMovie(_) | CatalogId::TmdbSeries(_))
-                        && country.len() == 2
+                    !matches!(id, CatalogId::TmdbPerson(_))
+                        && (item.shelf == Shelf::Music || country.is_some())
                 })
                 .map(|id| {
                     let o = owner.clone();
-                    instance::run(async move { o.offers(id, country).await })
+                    let region = country.clone();
+                    instance::run(async move { o.offers(id, region).await })
                 });
             state.panel = Some(Panel {
                 matching: id
@@ -433,6 +522,8 @@ impl Bluefin {
                     })
                     .map(|id| instance::run(Owner::exact_library(id))),
                 access,
+                offers: availability::options(item, country.as_ref()),
+                country,
                 local,
                 limit: 16,
                 preview: item.preview.clone(),
@@ -447,7 +538,7 @@ impl Bluefin {
             });
         }
         let Some(p) = &mut state.panel else { return };
-        let before = p.controls();
+        let mut before = if p.cursor == 0 { vec![] } else { p.controls() };
         if let Some(job) = &mut p.matching {
             job.notify_on_completion(cx);
             if let Some(result) = job.poll() {
@@ -472,13 +563,7 @@ impl Bluefin {
                 }
             }
         }
-        if let Some(job) = &mut p.access {
-            job.notify_on_completion(cx);
-            if let Some(reply) = job.poll() {
-                p.access = None;
-                p.offers = reply.unwrap_or_default();
-            }
-        }
+        p.poll_access(&mut before, cx);
         if let Some(job) = &mut p.loading {
             job.notify_on_completion(cx);
             if let Some(reply) = job.poll() {
@@ -491,14 +576,7 @@ impl Bluefin {
                 }
             }
         }
-        let after = p.controls();
-        if before != after && p.cursor > 0 {
-            p.cursor = before
-                .get(p.cursor)
-                .and_then(|v| after.iter().position(|s| s == v))
-                .unwrap_or(0);
-            p.scroll.scroll_to_item(p.cursor);
-        }
+        p.retain_focus(&before);
         if let Some(job) = &mut p.sending {
             job.notify_on_completion(cx);
             if let Some(reply) = job.poll() {
@@ -576,18 +654,32 @@ impl Bluefin {
                 }
                 offset -= 1;
             }
-            if let Some(offer) = panel.offers.get(offset) {
-                if (chrono::Utc::now().timestamp() as u64) < offer.expires {
-                    #[cfg(target_os = "tvos")]
-                    if !crate::television::publisher(&offer.url) {
-                        panel.note = "The provider couldn’t open on this TV.".into();
+            if let Some(offer) = panel.visible_offers().get(offset) {
+                if let Kind::Prices(id, media) = offer.kind {
+                    if panel.access.is_none() {
+                        panel.access_note.clear();
+                        panel.access = Some(instance::run(listings::prices(
+                            id,
+                            media,
+                            panel.country.clone(),
+                        )));
                     }
-                    #[cfg(not(target_os = "tvos"))]
-                    cx.open_url(&offer.url)
+                } else if let Err(message) = offer.open(cx) {
+                    panel.access_note = message.into();
                 }
                 return;
             }
-            offset -= panel.offers.len();
+            if offset < panel.offer_controls() {
+                panel.all_offers = !panel.all_offers;
+                panel.cursor = if panel.all_offers {
+                    index
+                } else {
+                    index - (panel.offers.len() - 3)
+                };
+                panel.scroll.scroll_to_item(panel.cursor);
+                return;
+            }
+            offset -= panel.offer_controls();
             let count = panel.links.len().min(panel.limit);
             if offset < count {
                 let mut next = panel.links[offset].clone();
@@ -812,7 +904,7 @@ impl Bluefin {
             + usize::from(p.collapsible())
             + usize::from(p.local.is_some())
             + usize::from(p.form.is_some());
-        let credits_start = offer_start + p.offers.len();
+        let credits_start = offer_start + p.offer_controls();
         for (i, label) in p.controls().into_iter().enumerate() {
             let id = p.id.clone();
             let expected = label.clone();
@@ -820,7 +912,10 @@ impl Bluefin {
                 .checked_sub(credits_start)
                 .filter(|&j| j < p.limit && !p.choosing)
                 .and_then(|j| p.links.get(j));
-            let offer = !p.choosing && (offer_start..credits_start).contains(&i);
+            let offer = i
+                .checked_sub(offer_start)
+                .filter(|_| !p.choosing)
+                .and_then(|j| p.visible_offers().get(j));
             let secondary = i == 0 || (i == 1 && p.collapsible() && !p.choosing);
             let focused = p.cursor == i && (self.television || i > 0);
             let mut button = div()
@@ -881,17 +976,22 @@ impl Bluefin {
                             .child(div().text_sm().child(t.subtitle.clone())),
                     )
                     .child("›");
-            } else if offer && let Some((name, access)) = label.rsplit_once(" · ") {
+            } else if let Some(link) = offer {
+                let check = matches!(link.kind, Kind::Prices(..));
                 button = button
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.to_owned()),
+                            .child(link.name.clone()),
                     )
-                    .child(div().text_sm().child(access.to_owned()))
-                    .child("↗");
+                    .child(div().text_sm().child(if check && p.access.is_some() {
+                        "Checking…".to_owned()
+                    } else {
+                        link.action.clone()
+                    }))
+                    .child(if check { "›" } else { "↗" });
             } else {
                 button = button.child(if i == 0 {
                     "‹  Back".to_string()
@@ -899,18 +999,21 @@ impl Bluefin {
                     label
                 });
             }
-            let heading = if offer && i == offer_start {
-                Some("Where to watch")
+            let heading = if offer.is_some() && i == offer_start {
+                Some(availability::heading(item, p.country.as_ref()))
             } else if credit.is_some() && i == credits_start {
-                Some(if person {
-                    "Filmography"
-                } else if item.category == "Franchises" {
-                    "In this collection"
-                } else if item.shelf == Shelf::Music {
-                    "Related music"
-                } else {
-                    "Cast & crew"
-                })
+                Some(
+                    if person {
+                        "Filmography"
+                    } else if item.category == "Franchises" {
+                        "In this collection"
+                    } else if item.shelf == Shelf::Music {
+                        "Related music"
+                    } else {
+                        "Cast & crew"
+                    }
+                    .to_owned(),
+                )
             } else {
                 None
             };
@@ -930,6 +1033,20 @@ impl Bluefin {
                             .child(h),
                     )
                 });
+            if offer.is_some() && i == offer_start && p.offers.iter().any(|l| l.kind == Kind::Offer)
+            {
+                let source = match catalog::identity(item) {
+                    Some(CatalogId::TmdbMovie(_) | CatalogId::TmdbSeries(_)) => {
+                        "Availability from TMDB and JustWatch"
+                    }
+                    _ if item.shelf == Shelf::Music => "iTunes Store prices may change",
+                    _ => "Apple TV prices may change",
+                };
+                row = row.child(div().text_xs().child(source));
+            }
+            if offer.is_some() && i == offer_start && !p.access_note.is_empty() {
+                row = row.child(div().text_sm().child(p.access_note.clone()));
+            }
             row = row.child(button);
             if i == 0 {
                 row = row.child(intro.take().unwrap().w_full());
@@ -944,6 +1061,153 @@ impl Bluefin {
 mod tests {
     use super::*;
     use bluefin_contract::discovery::ActionChoice;
+    #[test]
+    fn search_links_use_the_public_title_as_one_parameter_and_do_not_export_private_fields() {
+        let mut tile = tiles(
+            json!({"page":1,"totalPages":1,"results":[{"id":Uuid::from_u128(8),
+                "title":"Été / A&B?query=outside","kind":"movie","overview":"hidden summary",
+                "availability":"unknown","actions":[]}]}),
+            1,
+        )
+        .unwrap()
+        .0
+        .remove(0);
+        tile.subtitle = "secret token".into();
+        tile.source_url = "https://private.invalid/?key=secret".into();
+        let gb = CountryCode::parse("GB").unwrap();
+        let links = availability::options(&tile, Some(&gb));
+        assert_eq!(links.len(), 2);
+        assert!(
+            links[0]
+                .url
+                .starts_with("https://www.justwatch.com/uk/search?")
+        );
+        for link in links {
+            assert_eq!(link.kind, Kind::Search);
+            let url = url::Url::parse(&link.url).unwrap();
+            assert_eq!(url.query_pairs().count(), 1);
+            assert_eq!(url.query_pairs().next().unwrap().1, tile.title);
+        }
+        for shelf in [
+            Shelf::Music,
+            Shelf::Books,
+            Shelf::Audiobooks,
+            Shelf::Podcasts,
+            Shelf::YouTube,
+            Shelf::Live,
+        ] {
+            tile.shelf = shelf;
+            assert!(!availability::options(&tile, None).is_empty());
+        }
+        tile.shelf = Shelf::Movies;
+        for source in [
+            instance::LIBRARY,
+            instance::DEVICE,
+            attached::SOURCE,
+            plex_source::SOURCE,
+            "browser-files",
+            "unknown",
+        ] {
+            tile.source = source.into();
+            assert!(availability::options(&tile, None).is_empty());
+        }
+        tile.source = instance::LIBRARY.into();
+        tile.plan["identity"] = json!(CatalogId::TmdbMovie(603));
+        let links = availability::options(&tile, None);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://www.themoviedb.org/movie/603/watch");
+    }
+
+    #[test]
+    fn access_rows_are_collapsed_and_never_enter_request_confirmation() {
+        let mut panel = Panel {
+            offers: (0..5)
+                .map(|i| {
+                    Link::listing(&format!("Service {i}"), "Check availability", String::new())
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(panel.controls()[4], "2 more options");
+        assert_eq!(panel.offer_controls(), 4);
+        panel.all_offers = true;
+        assert_eq!(panel.offer_controls(), 6);
+        assert_eq!(panel.controls()[6], "Fewer options");
+        panel.choosing = true;
+        assert_eq!(panel.controls(), ["Back"]);
+        assert!(panel.submission().is_none());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "render-tests"))]
+    #[test]
+    fn remote_focus_reaches_ordinary_links_and_credits_after_the_offer_list_expands() {
+        let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+        let window = app.open_window(size(px(390.), px(844.)), |w,cx| cx.new(|cx| {
+            let mut ui = Bluefin::new(w,cx);
+            ui.preferences = Availability { enabled: true, country:"US".into(), ..Default::default() };
+            ui.browse(Shelf::Search);
+            ui.searching = false;
+            let mut tile = tiles(json!({"page":1,"totalPages":1,"results":[{"id":Uuid::from_u128(91),
+                "kind":"movie","title":"A title","overview":"","availability":"unknown","actions":[]}]}),1).unwrap().0.remove(0);
+            tile.source = "apple-books".into();
+            tile.shelf = Shelf::Books;
+            tile.action = Action::Open;
+            ui.detail = Some(tile);
+            ui.data_pending = false;
+            ui
+        })).unwrap();
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        window
+            .update(&mut app, |ui, _, cx| {
+                assert!(ui.availability_key("right", cx));
+                assert_eq!(ui.detail_choice, 1);
+                assert!(ui.availability_key("right", cx));
+                assert_eq!(ui.detail_choice, 2);
+                assert!(ui.availability_key("left", cx));
+                assert!(ui.availability_key("left", cx));
+                assert_eq!(ui.detail_choice, 0);
+                let tile = ui.detail.as_mut().unwrap();
+                tile.source = SOURCE.into();
+                tile.shelf = Shelf::Movies;
+                tile.action = Action::Browse;
+                let mut cast = tile.clone();
+                cast.id = "person-1".into();
+                cast.category = "People".into();
+                cast.title = "Performer".into();
+                ui.requests.panel = Some(Panel {
+                    id: tile.id.clone(),
+                    limit: 16,
+                    links: vec![cast],
+                    offers: (0..5)
+                        .map(|n| {
+                            Link::listing(&format!("Service {n}"), "Title page", String::new())
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        window
+            .update(&mut app, |ui, _, cx| {
+                for _ in 0..4 {
+                    ui.request_key("down", cx);
+                }
+                ui.request_key("enter", cx);
+                assert!(ui.requests.panel.as_ref().unwrap().all_offers);
+                for _ in 0..3 {
+                    ui.request_key("down", cx);
+                }
+                ui.request_key("enter", cx);
+                assert_eq!(ui.detail.as_ref().unwrap().title, "Performer");
+                ui.request_action(0, cx);
+                assert_eq!(ui.detail.as_ref().unwrap().title, "A title");
+            })
+            .unwrap();
+    }
+
     #[test]
     fn long_synopses_are_bounded_and_do_not_change_request_choices() {
         let mut panel = Panel {

@@ -50,7 +50,7 @@ struct HomeAssistantView: View {
                     TextField("https://home.example.com", text: $server).bluefinAddressInput()
                     SecureField("Home Assistant access token", text: $token)
                     if server.lowercased().hasPrefix("http:") { Toggle("Allow trusted local HTTP", isOn: $allowHttp) }
-                    Text("Use a Home Assistant token for the account whose media players you want to control. Bluefin saves it in this device's Keychain.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Use a Home Assistant token for the account whose media players you want to control. bluefin saves it in this device's Keychain.").font(.footnote).foregroundStyle(.secondary)
                     Button("Connect") { Task { await connect() } }.disabled(busy || server.isEmpty || token.isEmpty)
                 }
             } else {
@@ -86,7 +86,7 @@ struct HomeAssistantView: View {
                     }
                 }
                 Section {
-                    Text("Controls apply only to the device you select. Bluefin does not publish your library token or a private stream URL to Home Assistant.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Controls apply only to the device you select. bluefin does not publish your library token or a private stream URL to Home Assistant.").font(.footnote).foregroundStyle(.secondary)
                     Button("Disconnect Home Assistant") {
                         HomeAssistantVault.clear()
                         connection = nil

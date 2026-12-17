@@ -331,7 +331,7 @@ object PublicLivePreference {
                 Switch(access.directoryEnabled, { setting { PublicLivePreference.directory(context, it) } })
             }
             Text(notice, style = MaterialTheme.typography.bodySmall)
-            if (owner == null) TextButton(onClick = connect) { Text("Bluefin Connect") }
+            if (owner == null) TextButton(onClick = connect) { Text("bluefin Connect") }
         }
         if (searching) TextEntry(draft, { draft = it.take(120) }, "Find channels or programs", television, Modifier.fillMaxWidth(),
             imeAction = ImeAction.Search, submit = { search() })

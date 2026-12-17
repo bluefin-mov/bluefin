@@ -656,7 +656,7 @@ struct FreeLibraryItemDetail: View {
                                 } catch { downloadFailure = error.localizedDescription }
                             }
                         }.disabled(!available || downloading)
-                        Text("The download opens outside Bluefin. It is not saved to Bluefin's offline library.")
+                        Text("The download opens outside Bluefin. It is not saved to bluefin's offline library.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     #endif
@@ -1591,7 +1591,7 @@ private struct PodcastEpisodes: View {
                             settings.customSources = try ExternalLibraryPreferences.adding(
                                 .init(id: entry.source.id, descriptor: entry.descriptor), to: settings.customSources)
                         } catch { failure = error.localizedDescription }
-                    } label: { Label("Follow in Bluefin", systemImage: "plus.circle") }.bluefinActionStyle(primary: true)
+                    } label: { Label("Follow in bluefin", systemImage: "plus.circle") }.bluefinActionStyle(primary: true)
                     Text("Follow to add episodes from " + (show.feed?.host ?? "the publisher") + " to your library.")
                 } else if failure == nil { ProgressView() }
                 if let failure {

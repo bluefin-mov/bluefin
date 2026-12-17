@@ -68,7 +68,7 @@ internal fun destinationIcon(name: String): Int = when (name) {
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             DeviceLinkLogo(onLogo, Modifier.size(44.dp))
-            Text("Bluefin", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("bluefin", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         }
         (pins + "More").forEach { name ->
             val active = selected == name || (name == "More" && selected in destinations && selected !in pins)
@@ -119,7 +119,7 @@ internal fun destinationIcon(name: String): Int = when (name) {
                     if (expanded && selected == "Home") Text("Home", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     if (!expanded) Row(Modifier.align(Alignment.CenterStart), verticalAlignment = Alignment.CenterVertically) {
                         DeviceLinkLogo(onLogo, Modifier.size(48.dp))
-                        if (fullBrand) Text("Bluefin", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        if (fullBrand) Text("bluefin", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     }
                     Row(Modifier.align(Alignment.CenterEnd).clip(CircleShape)
                         .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .1f)), verticalAlignment = Alignment.CenterVertically) {

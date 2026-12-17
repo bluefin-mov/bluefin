@@ -80,8 +80,13 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
             serde_json::from_value(v["peerAddress"].clone()).map_err(|_| invalid())?;
         let registrations: Vec<Registration> = list(v, "registrations")?;
         let enrollment = mesh_connection::identity(v)?;
+        let network = hosts()
+            .lock()
+            .map_err(|_| invalid())?
+            .get(&endpoint_id)
+            .map(|h| h.host.neighborhood());
         let result = mesh_connection::runtime()?
-            .block_on(crate::native::library_link::exchange_with_available(
+            .block_on(crate::native::library_link::exchange_in_network(
                 &pairing,
                 &enrollment,
                 mesh_connection::policy(v)?,
@@ -89,6 +94,7 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 address,
                 registrations,
                 list(v, "availableRoutes")?,
+                network,
             ))
             .map_err(|error| error.to_string())?;
         return serde_json::to_value(result).map_err(|_| invalid());
@@ -96,7 +102,9 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
     let mut hosts = hosts().lock().map_err(|_| invalid())?;
     match operation {
         "meshLibraryLinkListen" => {
+            let _entered = mesh_connection::runtime()?.enter();
             let peers: Vec<Peer> = list(v, "peers")?;
+            let confirmed: Vec<Peer> = list(v, "confirmedPeers")?;
             let routes: Vec<LibraryRoute> = list(v, "routes")?;
             let offers: Option<Vec<PeerLibraryRoutes>> =
                 v.get("offers").map(|_| list(v, "offers")).transpose()?;
@@ -119,6 +127,9 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                     None => host.host.configure(peers, routes),
                 }
                 .map_err(|error| error.to_string())?;
+                host.host
+                    .confirmed_devices(&confirmed)
+                    .map_err(|e| e.to_string())?;
                 return Ok(json!({"listening":true,"address":host.host.address()}));
             }
             if hosts.len() >= 4 {
@@ -145,6 +156,8 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                     }
                 })
                 .map_err(|error| error.to_string())?;
+            host.confirmed_devices(&confirmed)
+                .map_err(|e| e.to_string())?;
             let response = json!({"listening":true,"address":host.address()});
             hosts.insert(endpoint_id, Host { host, relays });
             Ok(response)
@@ -158,7 +171,10 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 Some(host) => host.host.available().map_err(|error| error.to_string())?,
                 None => vec![],
             };
-            Ok(json!({"notices":notices,"available":available}))
+            let reachable = hosts
+                .get(&endpoint_id)
+                .map_or(0, |h| h.host.reachable_neighbors());
+            Ok(json!({"notices":notices,"available":available,"reachable":reachable}))
         }
         "meshLibraryLinkAcknowledge" => {
             let ids: Vec<String> = list(v, "registrationIds")?;

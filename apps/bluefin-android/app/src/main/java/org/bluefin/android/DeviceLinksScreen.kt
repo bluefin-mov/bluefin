@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -23,6 +24,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -45,24 +47,29 @@ import kotlinx.coroutines.withContext
 internal class DeviceLinkUi(private val coordinator: DeviceLinkCoordinator) {
     var view by mutableStateOf<DeviceLinkView?>(null); private set
     var busy by mutableStateOf(false); private set
-    var problem by mutableStateOf<String?>(null); private set
+    private var actionProblem by mutableStateOf<String?>(null)
+    private var refreshProblem by mutableStateOf<String?>(null)
+    val problem: String? get() = actionProblem ?: refreshProblem
     private val operations = Mutex()
     private var attached = true
     val isAttached get() = attached
     fun detach() { attached = false }
-    fun message(text: String) { if (attached) problem = meshErrorMessage(text) }
+    fun message(text: String) { if (attached) actionProblem = meshErrorMessage(text) }
+    fun clearMessage() { actionProblem = null }
     private suspend fun change(showBusy: Boolean = true, work: suspend () -> DeviceLinkView) = operations.withLock {
         if (!attached) return@withLock
-        if (showBusy) busy = true
+        if (showBusy) { busy = true; clearMessage() }
         try {
             val result = work()
-            if (attached) { view = result; problem = null }
+            // A refresh often queues behind slow lookup. It cannot dismiss the user's error.
+            if (attached) { view = result; refreshProblem = null }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) {
             if (attached) {
                 // Never leave an old QR visible after the host's custody becomes unknown.
                 view = view?.copy(invitation = null)
-                problem = meshErrorMessage(failure.message)
+                if (showBusy) actionProblem = meshErrorMessage(failure.message)
+                else refreshProblem = meshErrorMessage(failure.message)
             }
         } finally { if (attached) busy = false }
     }
@@ -71,6 +78,9 @@ internal class DeviceLinkUi(private val coordinator: DeviceLinkCoordinator) {
     suspend fun resume() = change { coordinator.resume() }
     suspend fun closeCode() = change { coordinator.closeCode() }
     suspend fun receive(code: String) = change { coordinator.receive(code) }
+    suspend fun receiveManualCode(code: String, stillCurrent: () -> Boolean) = change {
+        coordinator.receiveManualCode(code) { attached && stillCurrent() }
+    }
     suspend fun forget(peer: DeviceLinkPeer) = change { coordinator.forget(peer) }
     suspend fun clearExpiredClaim() = change { coordinator.clearExpiredClaim() }
 }
@@ -172,7 +182,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
     val coordinator = availability.getOrNull()
     if (coordinator == null) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Bluefin Connect", style = MaterialTheme.typography.headlineMedium)
+            Text("bluefin Connect", style = MaterialTheme.typography.headlineMedium)
             Text("Protected device links could not be opened. Retry after device storage is available.")
             Button(onClick = { storageRetry++ }) { Text("Retry protected storage") }
             TextButton(onClick = account) { Text("Connect a library account") }
@@ -218,7 +228,15 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
 
     suspend fun receive(raw: String) {
         val draft = memory.draft
+        state.clearMessage()
         try {
+            if (normalizeDeviceLinkManualCode(raw) != null) {
+                val owner = core.account
+                memory.clearNotice()
+                state.receiveManualCode(raw) { memory.draft.revision == draft.revision && core.account == owner }
+                if (state.isAttached && state.problem == null) memory.clearDraft(draft.revision)
+                return
+            }
             if (normalizeLibraryShortCode(raw) != null) {
                 core.libraryLinks.approveShortCode(raw)
                 if (state.isAttached && memory.draft.revision == draft.revision) memory.clearDraft(draft.revision)
@@ -342,14 +360,28 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
     }
     val controls: @Composable ColumnScope.(Boolean) -> Unit = { inlineCode ->
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Bluefin Connect", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
+            Text("bluefin Connect", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
             TextButton(onClick = done) { Text("Done") }
         }
         if (invite == null) {
-            Text("Scan a QR code or enter the eight characters from your other device.")
+            Text("Scan the QR code on your other device or enter the code below it.")
         } else {
             if (inlineCode) code()
-            Text("Scan this code with your other device to connect.")
+            val connectionCode = invite.manualCode ?: shortOffer?.takeIf { it.first == invite.handle }?.second
+            if (connectionCode != null) {
+                Text(connectionCode, style = MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Monospace)
+                TextButton(onClick = {
+                    val clip = ClipData.newPlainText("bluefin connection code", connectionCode)
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                        .setPrimaryClip(clip)
+                }) { Text("Copy connection code") }
+                Text("On your other device, scan the QR code or enter this code in bluefin Connect.")
+            } else {
+                Text("Scan this QR code with your other device to connect.")
+            }
         }
         if (libraryProgress.message.isNotEmpty()) Text(libraryProgress.message)
         libraryProgress.shortCode?.takeIf { invite == null }?.let {
@@ -365,15 +397,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }
         view?.notice?.let { Text(it) }
         if (invite != null) {
-            shortOffer?.takeIf { it.first == invite.handle }?.second?.let { short ->
-                Text(short, style = MaterialTheme.typography.headlineLarge)
-                val clipboardContext = LocalContext.current
-                TextButton(onClick = {
-                    (clipboardContext.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
-                        .setPrimaryClip(ClipData.newPlainText("Bluefin connection code", short))
-                }) { Text("Copy connection code") }
-            }
-            Text("You can leave this screen. Bluefin resumes when the devices are available.")
+            Text("You can leave this screen. bluefin resumes when the devices are available.")
             OutlinedButton(onClick = { scope.launch { state.closeCode() } }, enabled = !state.busy) { Text("Cancel one-time code") }
         } else {
             if (view?.pending != true) {
@@ -396,11 +420,11 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }
         HorizontalDivider()
         Text("Enter a code", style = MaterialTheme.typography.titleMedium)
-        TextEntry(memory.draft.code, { memory.editCode(it) }, "XXXX-XXXX or invitation link", television,
+        TextEntry(memory.draft.code, { state.clearMessage(); memory.editCode(it) }, "Connection code or invitation link", television,
             Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
         Button(onClick = { scope.launch { receive(memory.draft.code) } },
             enabled = !state.busy && !importing && memory.draft.code.isNotBlank()) { Text("Connect device") }
-        if (memory.draft.code.isNotEmpty()) TextButton(onClick = { memory.clearDraft() },
+        if (memory.draft.code.isNotEmpty()) TextButton(onClick = { state.clearMessage(); memory.clearDraft() },
             enabled = !state.busy && !importing) { Text("Use another code") }
         if (canCapture) OutlinedButton(onClick = cameraClick@{
             if (captureName != null || !memory.canLaunchImagePicker(pickerOwner)) return@cameraClick
@@ -423,7 +447,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                 state.message("The image picker could not open. Enter the connection code.")
             }
         }, enabled = !state.busy && !importing && captureName == null && !memory.imagePickerPending(pickerOwner)) { Text("Import QR image") }
-        if (!canCapture && !canImport) Text("Enter a connection code or open a Bluefin link on this device.")
+        if (!canCapture && !canImport) Text("Enter a connection code or open a bluefin link on this device.")
         HorizontalDivider()
         Text("Linked devices", style = MaterialTheme.typography.titleLarge)
         if (view?.peers?.isEmpty() == true) Text("No linked devices yet.")

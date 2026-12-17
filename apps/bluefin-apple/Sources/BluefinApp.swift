@@ -98,9 +98,9 @@ struct RootView: View {
         #if os(tvOS) && BLUEFIN_GPUI_TV
         .onAppear {
             #if BLUEFIN_GPUI_FIRST
-            if !ProcessInfo.processInfo.arguments.contains("--native") { GPUITelevision.shared.open(store:store) }
+            if !ProcessInfo.processInfo.arguments.contains("--native") { GPUITelevision.shared.open(store: store, nearby: nearby) }
             #else
-            if ProcessInfo.processInfo.arguments.contains("--gpui") { GPUITelevision.shared.open(store:store) }
+            if ProcessInfo.processInfo.arguments.contains("--gpui") { GPUITelevision.shared.open(store: store, nearby: nearby) }
             #endif
         }
         #endif
@@ -1705,7 +1705,7 @@ struct SportsLiveActivityButton: View {
                             Label("Update score in background", systemImage: "bell")
                         }
                         if live.backgroundState == .unavailable {
-                            Text("Background updates are unavailable. Scores refresh while Bluefin is open.")
+                            Text("Background updates are unavailable. Scores refresh while bluefin is open.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -1824,7 +1824,7 @@ private struct LibraryFeedback: ViewModifier {
                     .padding(.horizontal)
                 }
             }
-            .alert("Bluefin", isPresented: Binding(get: { active && store.error != nil },
+            .alert("bluefin", isPresented: Binding(get: { active && store.error != nil },
                 set: { if active && !$0 { store.error = nil } })) {
                 Button("OK") { store.error = nil }
             } message: { Text(store.error ?? "") }
@@ -2113,7 +2113,7 @@ struct LibraryTabs: View {
                 .buttonStyle(TVActionStyle(bar: true))
                 .padding(8)
                 .modifier(BluefinGlassSurface(cornerRadius: 48))
-                .accessibilityLabel("Bluefin Connect")
+                .accessibilityLabel("bluefin Connect")
                 .accessibilityIdentifier("top-connect")
             }
             .font(.system(size: 32, weight: .semibold, design: .rounded))
@@ -2216,10 +2216,10 @@ struct LibraryTabs: View {
                         Button { utility = .connect } label: {
                             HStack(spacing: 10) {
                                 BluefinMark().frame(width: 54, height: 54)
-                                Text("Bluefin").font(.system(.title3, design: .rounded).bold())
+                                Text("bluefin").font(.system(.title3, design: .rounded).bold())
                             }
                         }
-                        .accessibilityLabel("Bluefin Connect")
+                        .accessibilityLabel("bluefin Connect")
                         .accessibilityIdentifier("sidebar-bluefin-connect")
                         .padding(.bottom, 16)
                         ForEach(televisionCategories) { category in
@@ -2536,7 +2536,7 @@ struct LibraryTabs: View {
             }
             Menu {
                 Button { utility = .connect } label: {
-                    Label("Bluefin Connect", systemImage: "qrcode")
+                    Label("bluefin Connect", systemImage: "qrcode")
                 }
                 .accessibilityIdentifier("moreBluefinConnect")
                 Button { select(BluefinTabLayout.more) } label: { Label("All sections", systemImage: "square.grid.2x2") }
@@ -2569,11 +2569,11 @@ struct LibraryTabs: View {
             Button { utility = .connect } label: {
                 HStack(spacing: 5) {
                     BluefinMark().frame(width: compact ? 33 : 40, height: compact ? 33 : 40)
-                    Text("Bluefin").font(.system(compact ? .headline : .title3, design: .rounded).bold()).lineLimit(1).minimumScaleFactor(0.85)
+                    Text("bluefin").font(.system(compact ? .headline : .title3, design: .rounded).bold()).lineLimit(1).minimumScaleFactor(0.85)
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Bluefin Connect")
+            .accessibilityLabel("bluefin Connect")
             .accessibilityIdentifier("sidebar-bluefin-connect")
             .padding(.leading, compact ? 7 : 12).padding(.bottom, compact ? 2 : 12)
             ForEach(tabLayout.visible(compact: true)) { category in
@@ -2694,7 +2694,7 @@ struct LibrarySourcePicker: View {
     @ViewBuilder private var sections: some View {
         Section("Devices & libraries") {
             NavigationLink(destination: MeshConnectionsView()) {
-                Label("Bluefin Connect", systemImage: "qrcode")
+                Label("bluefin Connect", systemImage: "qrcode")
             }
             .accessibilityIdentifier("libraryBluefinConnect")
         }
@@ -3739,6 +3739,9 @@ private struct TVSettingStyle: ButtonStyle {
 #endif
 
 struct SettingsView: View {
+    #if os(tvOS) && BLUEFIN_GPUI_TV
+    @EnvironmentObject private var nearby: MeshNearbyBrowser
+    #endif
     private var version: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
@@ -3771,7 +3774,7 @@ struct SettingsView: View {
                 }
                 HStack(spacing: 32) {
                     Button { connect?() } label: {
-                        tile("Bluefin Connect", "Pair or share a library", "qrcode")
+                        tile("bluefin Connect", "Pair or share a library", "qrcode")
                     }.accessibilityIdentifier("connect")
                     NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
                         tile("Libraries & sources", "Media, feeds and providers", "rectangle.stack.badge.plus")
@@ -3850,11 +3853,11 @@ struct SettingsView: View {
                     Label("Libraries & sources", systemImage: "rectangle.stack.badge.plus")
                 }.accessibilityIdentifier("settingsLibrariesAndSources")
                 if let connect {
-                    Button(action: connect) { Label("Bluefin Connect", systemImage: "qrcode") }
+                    Button(action: connect) { Label("bluefin Connect", systemImage: "qrcode") }
                         .accessibilityIdentifier("connect")
                 } else {
                     NavigationLink(destination: MeshConnectionsView()) {
-                        Label("Bluefin Connect", systemImage: "qrcode")
+                        Label("bluefin Connect", systemImage: "qrcode")
                     }
                 }
                 if let openRooms {
@@ -3917,14 +3920,14 @@ struct SettingsView: View {
             if GPUIWebSession.isBundled { GPUISettingsSection() }
             #elseif os(tvOS) && BLUEFIN_GPUI_TV
             Section("Experimental") {
-                Button("Open Bluefin GPUI") { GPUITelevision.shared.open(store:store) }
+                Button("Open bluefin GPUI") { GPUITelevision.shared.open(store: store, nearby: nearby) }
                 Text("Browse connected and public media together. Press Back from the main menu to return to the Apple interface.")
             }
             #endif
-            Section("Bluefin") {
+            Section("bluefin") {
                 NavigationLink(destination: AuthorizedUseView()) { Label("Libraries and rights", systemImage: "checkmark.shield") }
                 if !version.isEmpty { LabeledContentCompat("Version", value: version) }
-                Text("Bluefin works with your own media, free sources and connected Bluefin, Ferrofin and Jellyfin libraries.").font(.footnote).foregroundStyle(.secondary)
+                Text("Bluefin works with your own media, free sources and connected bluefin, Ferrofin and Jellyfin libraries.").font(.footnote).foregroundStyle(.secondary)
                 NavigationLink("Software licenses", destination: SoftwareLicensesView())
                 Link("Project source", destination: URL(string: "https://github.com/bluefin-mov/bluefin")!)
             }

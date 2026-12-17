@@ -9,11 +9,11 @@ pub(super) const LIMIT: usize = 160;
 #[derive(Default)]
 pub(super) struct Queue {
     pub focus: Option<usize>,
-    pending: Vec<Target>,
+    pub(super) pending: Vec<Target>,
 }
 
 pub(super) fn song(tile: &Tile) -> bool {
-    tile.shelf == Shelf::Music
+    crate::sing::karaoke_song(tile)
         && tile.action == Action::Play
         && match tile.source.as_str() {
             attached::SOURCE | instance::DEVICE | instance::LIBRARY => tile.category == "Audio",
@@ -69,7 +69,7 @@ fn seasonal(tile: &Tile) -> bool {
 
 // The attached Apple app owns its audio session and queue. Do not switch
 // players or accounts halfway through an album.
-fn tracks<'a>(rows: &[&'a Tile], parent: Option<&Tile>, skip: bool) -> Vec<&'a Tile> {
+pub(super) fn tracks<'a>(rows: &[&'a Tile], parent: Option<&Tile>, skip: bool) -> Vec<&'a Tile> {
     let native = rows.iter().any(|t| t.source == attached::SOURCE && song(t));
     if skip && parent.is_some_and(|p| p.category == "MusicAlbum" && seasonal_title(&p.title)) {
         return Vec::new();

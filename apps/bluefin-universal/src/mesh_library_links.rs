@@ -4,7 +4,7 @@
 use super::*;
 use crate::device_link_journal::Profile;
 use mesh_connect::{
-    browser::library_link::{LibraryLinkHost, exchange_with_available as peer_exchange},
+    browser::library_link::{LibraryLinkHost, exchange_in_network as peer_exchange},
     device_link::Peer,
     library_link::{LibraryRoute, Registration, RegistrationNotice},
     protocol::DeviceAccessStatus,
@@ -196,6 +196,9 @@ async fn collect_authorities(store: &Store) -> Result<Vec<Authority>> {
             .map_err(|_| failure())?;
             values.push(authority(route, descriptor.clone(), saved.seed)?);
         }
+    }
+    if store.journal.receivers.is_empty() {
+        return Ok(values);
     }
     let seed = installation_identity().await?;
     for receiver in &store.journal.receivers {
@@ -508,6 +511,7 @@ thread_local! {
     static HOST: RefCell<Option<Rc<LibraryLinkHost>>> = const {RefCell::new(None)};
     static RUNNING: Cell<bool> = const {Cell::new(false)};
     static GENERATION: Cell<u64> = const {Cell::new(0)};
+    static DISCOVERY: RefCell<Option<futures_util::future::AbortHandle>> = const { RefCell::new(None) };
     static NEXT_PEER: Cell<usize> = const {Cell::new(0)};
     static LAST_PROGRESS:RefCell<String>=RefCell::new(String::new());
     static ACCOUNT_SUSPENDED:Cell<bool>=const {Cell::new(false)};
@@ -541,6 +545,17 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
                 || saved.remember != remember
         })
     });
+    // Only interrupt a background read. Enrollment mutations and signed
+    // receipts always finish against the revision which authorized them.
+    let pairing_changed = PROFILE.with(|saved| {
+        saved.borrow().as_ref().is_some_and(|saved| {
+            let pending = |p: &Profile| p.pending.as_ref().map(|v| (v.request_id, v.phase));
+            pending(&saved.profile) != pending(&profile) || saved.profile.issue != profile.issue
+        })
+    });
+    if changed || pairing_changed {
+        cancel_discovery();
+    }
     if changed {
         GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
     }
@@ -621,7 +636,13 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
                     }
                 });
 
-                n0_future::time::sleep(Duration::from_secs(2)).await;
+                let linking = PROFILE.with(|profile| {
+                    profile.borrow().as_ref().is_some_and(|p| {
+                        !p.suspended && !p.profile.mesh_paused && p.profile.pending.is_some()
+                    })
+                });
+                n0_future::time::sleep(Duration::from_millis(if linking { 350 } else { 2000 }))
+                    .await;
             }
             RUNNING.with(|value| value.set(false));
         });
@@ -635,7 +656,13 @@ pub(crate) fn resume_account() {
     ACCOUNT_SUSPENDED.with(|value| value.set(false));
     account_changed();
 }
+fn cancel_discovery() {
+    if let Some(handle) = DISCOVERY.with(|slot| slot.take()) {
+        handle.abort();
+    }
+}
 pub(crate) fn account_changed() {
+    cancel_discovery();
     GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
     HOST.with(|host| {
         if let Some(host) = host.borrow().as_ref() {
@@ -734,7 +761,7 @@ pub(crate) async fn capture(
         return Err("The account changed before consent was saved.".into());
     }
     ensure_storage(remember).await?;
-    let account = issuer(stamp).await?;
+
     current(stamp)?;
     if account_generation != PAIRING_GENERATION.with(Cell::get) {
         return Err("The account changed before consent was saved.".into());
@@ -749,7 +776,6 @@ pub(crate) async fn capture(
     if account_generation != PAIRING_GENERATION.with(Cell::get) {
         return Err("The account changed before consent was saved.".into());
     }
-    let _ = account;
     store.journal.handoffs.capture_many(
         crate::library_handoff::operation(operation),
         installation,
@@ -781,7 +807,7 @@ pub(crate) async fn bind(
         .listener_endpoint_id()
         .map_err(|_| failure())?;
     let mut store = Store::load().await?;
-    store.journal.handoffs.bind(
+    let mut changed = store.journal.handoffs.bind(
         &crate::library_handoff::operation(operation),
         installation,
         peer,
@@ -791,12 +817,23 @@ pub(crate) async fn bind(
         if route.peer != peer {
             return Err(failure());
         }
-        store.journal.provisional = Some(Provisional {
-            operation: crate::library_handoff::operation(operation),
-            route,
-        });
+        let operation = crate::library_handoff::operation(operation);
+        if !store
+            .journal
+            .provisional
+            .as_ref()
+            .is_some_and(|saved| saved.operation == operation && saved.route == route)
+        {
+            store.journal.provisional = Some(Provisional { operation, route });
+            changed = true;
+        }
     }
-    store.save().await
+    // The device confirmation loop can run many times during one NAS round trip.
+    // A no-op write invalidates the independent approved receiver's revision.
+    if changed {
+        store.save().await?;
+    }
+    Ok(())
 }
 pub(crate) async fn ready(profile: &Profile, operation: [u8; 16], peer: Peer) -> Result<bool> {
     let installation = DeviceIdentity::from_seed(profile.seed)
@@ -848,7 +885,9 @@ async fn tick() -> Result<()> {
     let enrollment = DeviceIdentity::from_seed(seed).map_err(|_| failure())?;
     let recipient_fingerprint = hex(&Sha256::digest(enrollment.public_key()));
     let pairing = DeviceIdentity::from_seed(owner.profile.seed).map_err(|_| failure())?;
-    let issuer = issuer(stamp).await?;
+    // Restore the selected session before advertising any scoped grants.
+    issuer(stamp).await?;
+    current(stamp)?;
     let mut store = Store::load().await?;
     let profile = library_profile(&owner, &store);
     let installation = pairing.listener_endpoint_id().map_err(|_| failure())?;
@@ -860,7 +899,6 @@ async fn tick() -> Result<()> {
         current(stamp)?;
         store.save().await?;
     }
-    let _ = issuer;
     let authorities = store.journal.authorities.clone();
     let available_sources = collect_authorities(&store).await?;
     let mut offers: Vec<mesh_connect::library_link::PeerLibraryRoutes> = vec![];
@@ -901,6 +939,8 @@ async fn tick() -> Result<()> {
         HOST.with(|value| *value.borrow_mut() = Some(host.clone()));
         host
     };
+    host.confirmed_devices(&owner.profile.peers)
+        .map_err(|_| failure())?;
     if let Some(offer) = &store.journal.offer {
         if let Some(code) = &offer.short_code {
             OFFER_CODE
@@ -1217,10 +1257,27 @@ async fn tick() -> Result<()> {
     // Lookup state is also resumed after the user closes its original sheet.
     let _ = resume_lookup().await;
     store = Store::load().await?;
+    // Prioritize the peer in the active ceremony. An old sleeping device
+    // must not consume the approval window. Keep a fair slot for recovery.
+    let priority = profile.pending.as_ref().map(|p| p.peer()).or_else(|| {
+        let operation = crate::library_handoff::operation(profile.issue?);
+        store
+            .journal
+            .handoffs
+            .intents
+            .iter()
+            .find(|intent| intent.operation == operation && !intent.cancelled)
+            .and_then(|intent| intent.peer)
+    });
     let next = NEXT_PEER.with(|value| {
-        let next = value.get() % profile.peers.len().max(1);
-        value.set(next + 1);
-        next
+        let turn = value.get();
+        value.set(turn.wrapping_add(1));
+        let count = profile.peers.len().max(1);
+        match priority.and_then(|p| profile.peers.iter().position(|peer| *peer == p)) {
+            Some(index) if profile.pending.is_some() || turn % 4 != 3 => index,
+            Some(_) => (turn / 4) % count,
+            None => turn % count,
+        }
     });
     for peer in profile.peers.iter().skip(next).take(1) {
         current(stamp)?;
@@ -1230,17 +1287,28 @@ async fn tick() -> Result<()> {
         let Ok(address) = route.address(mesh_connect::library_link::SERVICE) else {
             continue;
         };
-        let discovery = peer_exchange(
-            &pairing,
-            &enrollment,
-            policy().await?,
-            *peer,
-            address.clone(),
-            vec![],
-            vec![],
+        let policy_for_read = policy().await?;
+        current(stamp)?;
+        let (cancel, registration) = futures_util::future::AbortHandle::new_pair();
+        DISCOVERY.with(|slot| slot.replace(Some(cancel)));
+        let discovery = futures_util::future::Abortable::new(
+            peer_exchange(
+                &pairing,
+                &enrollment,
+                policy_for_read,
+                *peer,
+                address.clone(),
+                vec![],
+                vec![],
+                Some(host.neighborhood()),
+            ),
+            registration,
         )
         .await;
-        let Ok(discovery) = discovery else { continue };
+        DISCOVERY.with(|slot| slot.take());
+        let Ok(Ok(discovery)) = discovery else {
+            continue;
+        };
         current(stamp)?;
         let offered = discovery.routes;
         for route in &offered {
@@ -1340,6 +1408,7 @@ async fn tick() -> Result<()> {
                 address,
                 registrations,
                 available,
+                Some(host.neighborhood()),
             )
             .await;
             current(stamp)?;
@@ -1388,6 +1457,9 @@ async fn publish_offer(
     invitation: &ConnectInvite,
     stamp: u64,
 ) -> Result<()> {
+    if mesh_connect::browser::device_link::manual_code(invitation).is_ok() {
+        return Ok(());
+    }
     let Some(directory) = directory().await? else {
         return Ok(());
     };
@@ -1704,7 +1776,14 @@ pub(crate) async fn sources() -> Result<Value> {
                 "current":store.journal.selected_route.as_ref()==Some(&receiver.route.route_id)}));
         }
     }
-    Ok(json!({"libraries":entries,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}))
+    let reachable = HOST.with(|host| {
+        host.borrow()
+            .as_ref()
+            .map_or(0, |host| host.reachable_neighbors())
+    });
+    Ok(
+        json!({"libraries":entries,"reachable":reachable,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}),
+    )
 }
 pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
     if !valid_id(route_id) {
@@ -1714,9 +1793,14 @@ pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
     if let Some((session, _)) = restore_source(route_id, true).await? {
         current(stamp)?;
         let mut store = Store::load().await?;
-        store.journal.selected_route = Some(route_id.to_owned());
-        store.save().await?;
-        account_changed();
+        current(stamp)?;
+        // Concurrent reads of the current route (including automatic restore)
+        // must not invalidate a second verified open, or withdraw peer offers.
+        if store.journal.selected_route.as_deref() != Some(route_id) {
+            store.journal.selected_route = Some(route_id.to_owned());
+            store.save().await?;
+            account_changed();
+        }
         return Ok(session);
     }
     let vault = Vault::load().await?;
@@ -1757,9 +1841,11 @@ pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
     .await?;
     current(stamp)?;
     let mut store = Store::load().await?;
-    store.journal.selected_route = None;
-    store.save().await?;
-    account_changed();
+    current(stamp)?;
+    if store.journal.selected_route.take().is_some() {
+        store.save().await?;
+        account_changed();
+    }
     Ok(session)
 }
 pub(super) async fn remove_source(session: &Connected) -> Result<bool> {

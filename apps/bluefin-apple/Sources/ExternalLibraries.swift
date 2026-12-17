@@ -85,7 +85,7 @@ struct AddExternalLibraryView: View {
                 TextField("Name (optional)", text: $name)
                     .accessibilityIdentifier("externalLibraryName")
             } footer: {
-                Text("Add a public feed, book catalog, live TV playlist, or YouTube video, playlist, or channel. Use Bluefin Connect for a private Bluefin library.")
+                Text("Add a public feed, book catalog, live TV playlist, or YouTube video, playlist, or channel. Use Bluefin Connect for a private bluefin library.")
             }
             Section {
                 Button(adding ? "Adding source…" : "Add source") {
@@ -252,9 +252,9 @@ struct PodcastSearch: View {
                         List {
                             if let feed = show.feed {
                                 NavigationLink(destination: AddExternalLibraryView(kind: "rss", address: feed.absoluteString, title: show.collectionName)) {
-                                    Label("Follow in Bluefin", systemImage: "plus.circle")
+                                    Label("Follow in bluefin", systemImage: "plus.circle")
                                 }
-                                Text("Adding this show lets Bluefin load episodes from " + (feed.host ?? "the publisher") + ".")
+                                Text("Adding this show lets bluefin load episodes from " + (feed.host ?? "the publisher") + ".")
                             }
                             if let page = show.page { PublisherLink(title: "Open in Apple Podcasts", address: page.absoluteString) }
                         }.navigationTitle(show.collectionName).bluefinBackNavigation()

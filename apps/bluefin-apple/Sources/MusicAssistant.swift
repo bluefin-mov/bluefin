@@ -508,7 +508,7 @@ struct MusicAssistantView: View {
     var body: some View {
         BluefinForm {
             if !model.accountAvailable {
-                Section { Text("Sign in to your Bluefin account to save its Music Assistant connection.") }
+                Section { Text("Sign in to your bluefin account to save its Music Assistant connection.") }
             } else if !model.connected {
                 Section("Connect Music Assistant") {
                     TextField("https://music.example.com", text: $model.server).bluefinAddressInput()
@@ -516,7 +516,7 @@ struct MusicAssistantView: View {
                     if model.server.lowercased().hasPrefix("http:") {
                         Toggle("Allow trusted local HTTP", isOn: $model.allowHttp)
                     }
-                    Text("Create an access token in your Music Assistant profile. Bluefin keeps this connection in this device's Keychain for the current Bluefin account.")
+                    Text("Create an access token in your Music Assistant profile. Bluefin keeps this connection in this device's Keychain for the current bluefin account.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Connect") { model.connect() }
                         .disabled(model.busy || model.server.isEmpty || model.token.isEmpty)

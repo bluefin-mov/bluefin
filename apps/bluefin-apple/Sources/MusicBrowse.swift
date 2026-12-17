@@ -82,7 +82,7 @@ struct MusicHubView: View {
                 ToolbarItem(placement: .automatic) {
                     Menu {
                         if let connect {
-                            Button(action: connect) { Label("Bluefin Connect", systemImage: "qrcode") }
+                            Button(action: connect) { Label("bluefin Connect", systemImage: "qrcode") }
                                 .accessibilityIdentifier("musicBluefinConnect")
                         }
                         if let openSearch {

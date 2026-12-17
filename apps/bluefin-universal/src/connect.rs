@@ -1,9 +1,16 @@
 //! Typed UI boundary over the same device journal, pairing and approval
 //! transports used by Bluefin's existing desktop and web clients.
 use crate::protocol::{Result, Session};
-use mesh_connect::{ConnectInvite, QrAppearance, QrTheme, library_link::normalize_short_code};
+use mesh_connect::{
+    ConnectInvite, QrAppearance, QrRenderer, QrTheme, library_link::normalize_short_code,
+};
 #[cfg(target_arch = "wasm32")]
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+#[cfg(target_arch = "wasm32")]
+pub use crate::web_device_links::ConnectScreen;
 
 #[derive(Default)]
 pub struct Devices {
@@ -16,12 +23,15 @@ pub enum Action {
     Hide,
     Claim(String),
     Resume,
+    ClearExpired,
 }
 #[derive(Default)]
 pub struct View {
     pub pending: bool,
+    pub expired: bool,
     pub busy: bool,
     pub peers: Vec<String>,
+    pub reachable: usize,
     pub invitation: Option<ConnectInvite>,
     pub issuing: bool,
     pub short: Option<String>,
@@ -39,23 +49,52 @@ impl View {
             _ => self
                 .current
                 .as_deref()
-                .filter(|id| self.libraries.iter().any(|(key, _)| key == id)),
+                .filter(|id| self.libraries.iter().any(|(key, _)| key == id))
+                .or_else(|| self.libraries.first().map(|(id, _)| id.as_str())),
         }
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+use mesh_connect::browser::device_link::normalize_manual_code;
+#[cfg(not(target_arch = "wasm32"))]
+use mesh_connect::native::device_link::normalize_manual_code;
+
 pub fn device_code(input: &str) -> Result<String> {
+    if let Ok(key) = normalize_manual_code(input) {
+        return Ok(key);
+    }
     if let Ok(short) = normalize_short_code(input) {
         return Ok(short);
     }
     let invite = ConnectInvite::parse(input)
-        .map_err(|_| "Enter eight characters or paste a complete Bluefin invitation.")?;
+        .map_err(|_| "Enter the pairing code or paste the complete invitation link.")?;
     invite
         .require_service(mesh_connect::device_link::SERVICE)
-        .map_err(|_| "Use a Bluefin Connect device invitation.")?;
+        .map_err(|_| "Use a bluefin Connect device invitation.")?;
     invite
         .to_code()
-        .map_err(|_| "Invalid Bluefin invitation.".into())
+        .map_err(|_| "Invalid bluefin invitation.".into())
+}
+
+/// Compare the exact same capsule on two screens, including after QR import.
+/// Six digits cannot be mistaken by the transport for a directory lookup.
+pub fn comparison_code(invite: &ConnectInvite) -> Option<String> {
+    let capsule = Zeroizing::new(invite.to_bytes().ok()?);
+    let digest = Sha256::new()
+        .chain_update(b"bluefin/device-link/compare/v1\0")
+        .chain_update(&*capsule)
+        .finalize();
+    let value = u32::from_be_bytes(digest[..4].try_into().ok()?) % 1_000_000;
+    Some(format!("{:03} {:03}", value / 1000, value % 1000))
+}
+
+pub fn compare_received(input: &str) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    let invite = crate::web_device_links::preview(input).ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let invite = crate::desktop_device_links::preview(input).ok()?;
+    comparison_code(&invite)
 }
 
 pub fn image(invite: &ConnectInvite, dark: bool) -> Result<Vec<u8>> {
@@ -63,28 +102,49 @@ pub fn image(invite: &ConnectInvite, dark: bool) -> Result<Vec<u8>> {
 }
 
 pub fn render_invitation(invite: &ConnectInvite, dark: bool, expanded: bool) -> Result<Vec<u8>> {
+    invitation_renderer(invite)?
+        .png(&invitation_theme(dark, expanded))
+        .map_err(|_| "The invitation image is unavailable.".into())
+}
+
+/// Square RGB8 texture for a local view. Never cache it past the invitation.
+pub fn invitation_pixels(invite: &ConnectInvite, expanded: bool) -> Result<(u32, Vec<u8>)> {
+    let mut theme = invitation_theme(false, expanded);
+    theme.module_pixels = 4;
+    let pixels = invitation_renderer(invite)?
+        .rgb(&theme)
+        .map_err(|_| "The invitation image is unavailable.")?;
+    Ok((pixels.width(), pixels.into_raw()))
+}
+
+fn invitation_theme(dark: bool, expanded: bool) -> QrTheme {
     let appearance = if dark {
         QrAppearance::Dark
     } else {
         QrAppearance::Light
     };
-    let theme = if expanded {
+    if expanded {
         QrTheme::scan(appearance)
     } else {
         let mut branded = QrTheme::for_appearance(appearance);
         branded.module_pixels = 4;
         branded.quiet_zone_modules = 4;
         branded
-    };
+    }
+}
+
+fn invitation_renderer(invite: &ConnectInvite) -> Result<QrRenderer> {
+    let unavailable = |_| "The invitation image is unavailable.".to_owned();
     #[cfg(target_arch = "wasm32")]
     if let Some(location) = web_sys::window().map(|w| w.location())
         && let (Ok(origin), Ok(path)) = (location.origin(), location.pathname())
         && let Ok(base) = mesh_connect::launch::WebLaunchBase::parse(&format!("{origin}{path}"))
     {
-        return mesh_connect::qr_png_for_web(invite, &base, &theme)
-            .map_err(|_| "The invitation image is unavailable.".into());
+        let link = Zeroizing::new(base.invitation_url(invite).map_err(unavailable)?);
+        return QrRenderer::new(&link).map_err(unavailable);
     }
-    mesh_connect::qr_png(invite, &theme).map_err(|_| "The invitation image is unavailable.".into())
+    let code = Zeroizing::new(invite.to_code().map_err(unavailable)?.replace('-', ""));
+    QrRenderer::new(&code).map_err(unavailable)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -126,21 +186,30 @@ impl Devices {
             Action::Hide => owner.send(Command::Retire)?,
             Action::Claim(code) => owner.send(Command::Claim(device_code(&code)?))?,
             Action::Resume => owner.send(Command::Resume)?,
+            Action::ClearExpired => owner.send(Command::ClearExpired)?,
         };
         let state = owner.snapshot();
         let links = crate::desktop_library_links::status();
         Ok(View {
             pending: state.pending.is_some(),
+            expired: state.pending.as_ref().is_some_and(|(_, deadline)| {
+                crate::desktop_device_links::now_ms().is_ok_and(|now| now >= *deadline)
+            }),
             busy: state.busy,
             peers: state.peers.iter().map(label).collect(),
             issuing: state.invitation.is_some() || state.waiting_for_receipt,
+            short: state
+                .invitation
+                .as_ref()
+                .and_then(|invite| mesh_connect::native::device_link::manual_code(invite).ok())
+                .or(state.short_code),
             invitation: state.invitation,
-            short: state.short_code,
             message: if !state.error.is_empty() {
                 state.error
             } else {
                 links.message
             },
+            reachable: links.reachable,
             libraries: links.libraries,
         })
     }
@@ -154,6 +223,15 @@ impl Devices {
     /// Embedded and temporary clients keep the existing ephemeral behavior.
     #[cfg(target_arch = "wasm32")]
     pub async fn browser(action: Action, remember: bool) -> Result<View> {
+        Self::on_screen(action, remember, None).await
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub async fn on_screen(
+        action: Action,
+        remember: bool,
+        screen: Option<std::rc::Rc<ConnectScreen>>,
+    ) -> Result<View> {
         use serde_json::json;
         if remember {
             crate::mesh::select_connection_storage(true).await?;
@@ -164,13 +242,24 @@ impl Devices {
             Action::Hide => json!({"operation":"retire"}),
             Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?}),
             Action::Resume => json!({"operation":"resume"}),
+            Action::ClearExpired => json!({"operation":"clearExpired"}),
         };
-        let state = crate::web_device_links::dispatch(&command.to_string(), remember).await?;
+        let state = crate::web_device_links::dispatch_for_screen(
+            &command.to_string(),
+            remember,
+            screen.as_ref(),
+        )
+        .await?;
         let links = crate::mesh::library_links::sources()
             .await
             .unwrap_or_default();
         Ok(View {
             pending: !state["pending"].is_null(),
+            expired: state["pending"]["expiresAtUnixMs"]
+                .as_u64()
+                .is_some_and(|deadline| {
+                    mesh_connect::browser::now_ms().is_ok_and(|now| now >= deadline)
+                }),
             busy: false,
             peers: state["peers"]
                 .as_array()
@@ -182,8 +271,12 @@ impl Devices {
             invitation: state["invitation"]["code"]
                 .as_str()
                 .and_then(|v| crate::web_device_links::preview(v).ok()),
-            short: state["invitation"]["shortCode"].as_str().map(String::from),
+            short: state["invitation"]["manualCode"]
+                .as_str()
+                .or_else(|| state["invitation"]["shortCode"].as_str())
+                .map(String::from),
             message: links["progress"].as_str().unwrap_or_default().to_owned(),
+            reachable: links["reachable"].as_u64().unwrap_or_default() as usize,
             libraries: library_list(&links),
             current: links["libraries"]
                 .as_array()

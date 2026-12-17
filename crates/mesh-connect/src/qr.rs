@@ -280,6 +280,12 @@ impl QrRenderer {
         render_png(&self.code, theme)
     }
 
+    /// Render directly into a UI texture. Preserve the exact export geometry
+    /// without compressing transient invitation pixels into a PNG first.
+    pub fn rgb(&self, theme: &QrTheme) -> Result<RgbImage> {
+        render_rgb(&self.code, theme)
+    }
+
     /// Return the same branded geometry for resolution-independent native drawing.
     /// General unbranded themes are not part of this versioned artwork contract.
     pub fn vector(&self, theme: &QrTheme) -> Result<QrVectorPlan> {
@@ -743,7 +749,7 @@ fn paint_waves(image: &mut RgbImage, mark: &BrandMark, layout: &Layout, color: [
     }
 }
 
-fn render_png(qr: &QrCode, theme: &QrTheme) -> Result<Vec<u8>> {
+fn render_rgb(qr: &QrCode, theme: &QrTheme) -> Result<RgbImage> {
     theme.validate()?;
     let layout = Layout::new(qr.width(), theme)?;
     let functions = functional_patterns(qr);
@@ -788,6 +794,11 @@ fn render_png(qr: &QrCode, theme: &QrTheme) -> Result<Vec<u8>> {
             }
         }
     }
+    Ok(img)
+}
+
+fn render_png(qr: &QrCode, theme: &QrTheme) -> Result<Vec<u8>> {
+    let img = render_rgb(qr, theme)?;
     let mut bytes = Vec::new();
     image::codecs::png::PngEncoder::new_with_quality(
         &mut bytes,

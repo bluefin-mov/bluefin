@@ -6,10 +6,32 @@ struct BluefinLibraryIssuerScope: Codable, Equatable, Hashable {
     let server: String
     let userId: String
     let deviceId: String
+    // Older protected journals bind their route separately.
+    let serverIdentity: String?
 
     init?(_ session: AccountSession?) {
-        guard let session, let id = session.meshSessionId else { return nil }
+        guard let session, let id = session.meshSessionId, !id.isEmpty,
+              session.token.isEmpty, !session.allowHttp,
+              !session.deviceId.isEmpty, !session.userId.isEmpty else { return nil }
         sessionId = id; server = session.server; userId = session.userId; deviceId = session.deviceId
+        serverIdentity = session.meshServerIdentity
+    }
+
+    /// A new Connect action covers only the library selected on this screen.
+    /// Never infer authority from other saved accounts or the worker's last bound store.
+    @MainActor static func selected(in store: LibraryStore) throws -> [Self] {
+        guard !store.preview, !store.signingOut else { throw CancellationError() }
+        guard let selected = store.session else { return [] }
+        guard let scope = Self(selected), scope.serverIdentity.map(MeshServerIdentity.valid) == true else {
+            throw BluefinError.message("Reconnect this library with Bluefin Connect before sharing access.")
+        }
+        return [scope]
+    }
+
+    func matches(_ current: Self) -> Bool {
+        sessionId == current.sessionId && server == current.server &&
+            userId == current.userId && deviceId == current.deviceId &&
+            (serverIdentity == nil || serverIdentity == current.serverIdentity)
     }
 }
 
@@ -70,6 +92,12 @@ struct BluefinLibraryHandoffIntent: Codable {
                 $0.issuer != nil && $0.approvedRegistrationId == nil && $0.alreadyAvailable != true
         }
     }
+    func pendingScopes(requestId: String) throws -> [BluefinLibraryIssuerScope] {
+        try read().filter {
+            $0.requestId == requestId && $0.peer != nil && !$0.cancelled &&
+                $0.approvedRegistrationId == nil && $0.alreadyAvailable != true
+        }.compactMap(\.issuer)
+    }
     func cancel(requestId: String) throws { try cancel { $0.requestId == requestId } }
     func cancel(peer: BluefinDevicePeer) throws { try cancel { $0.peer == peer } }
     private func cancel(_ matches: (BluefinLibraryHandoffIntent) -> Bool) throws {
@@ -104,16 +132,18 @@ struct BluefinLibraryHandoffIntent: Codable {
 
     private func matches(_ value: BluefinLibraryHandoffIntent, peer: BluefinDevicePeer,
                          issuer: BluefinLibraryIssuerScope) -> Bool {
-        !value.cancelled && value.peer == peer && value.issuer == issuer
+        !value.cancelled && value.peer == peer && value.issuer?.matches(issuer) == true
     }
     func offeredPeers(_ peers: [BluefinDevicePeer], route: BluefinLibraryRoute,
                       issuer: AccountSession) throws -> [BluefinDevicePeer] {
-        guard let scope = BluefinLibraryIssuerScope(issuer), route.userId == scope.userId else { return [] }
+        guard let scope = BluefinLibraryIssuerScope(issuer), route.userId == scope.userId,
+              scope.serverIdentity == nil || scope.serverIdentity == MeshServerIdentity.digest(route.serverAddress) else { return [] }
         var values = try read()
         var changed = false
         let allowed = peers.filter { peer in
             var found = false
             for index in values.indices where matches(values[index], peer: peer, issuer: scope) {
+                guard values[index].approvedRegistrationId == nil, values[index].alreadyAvailable != true else { continue }
                 if let saved = values[index].route, !saved.sameLibrary(as: route) { continue }
                 if values[index].route == nil { values[index].route = route; changed = true }
                 found = true
@@ -126,7 +156,10 @@ struct BluefinLibraryHandoffIntent: Codable {
     /// Bind the independently verified enrollment key before sending account approval.
     /// A consumed intent cannot silently create a replacement session after revocation.
     func authorize(_ notice: BluefinLibraryNotice, issuer: AccountSession) throws -> Bool {
-        guard let scope = BluefinLibraryIssuerScope(issuer) else { return false }
+        guard let scope = BluefinLibraryIssuerScope(issuer),
+              [notice.registrationId, notice.requestId, notice.recipientFingerprint].allSatisfy({
+                  MeshServerIdentity.valid($0) && $0.contains(where: { $0 != "0" })
+              }) else { return false }
         var values = try read()
         var changed = false
         var allowed = false

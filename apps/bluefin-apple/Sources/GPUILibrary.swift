@@ -5,10 +5,32 @@ import UIKit
 /// An app presentation, never a session export. Only this object can turn
 /// the short-lived handles sent to the renderer back into native selections.
 @MainActor final class GPUILibrary {
+    // These are external handoffs only. Match the entire destination so a
+    // title search cannot append credentials or a second query parameter.
+    private static let availabilityLinks = [
+        #"\Ahttps://www\.themoviedb\.org/(?:movie|tv)/[1-9][0-9]{0,11}/watch(?:\?locale=[A-Z]{2})?\z"#,
+        #"\Ahttps://tv\.apple\.com/(?:[a-z]{2}/)?(?:movie|show)/umc\.cmc\.[a-z0-9]{22,25}\z"#,
+        #"\Ahttps://itunes\.apple\.com/[a-z]{2}/movie/id[1-9][0-9]{0,15}\z"#,
+        #"\Ahttps://(?:music|itunes)\.apple\.com/(?:[a-z]{2}/)?(?:song|artist)/(?:id)?[1-9][0-9]{0,15}\z"#,
+        #"\Ahttps://(?:music|itunes)\.apple\.com/(?:[a-z]{2}/)?album/(?:id)?[1-9][0-9]{0,15}(?:\?i=[1-9][0-9]{0,15})?\z"#,
+        #"\Ahttps://open\.spotify\.com/(?:track|artist|album)/[A-Za-z0-9]{22}\z"#,
+        #"\Ahttps://(?:listen\.)?tidal\.com/(?:browse/)?(?:track|artist|album)/[1-9][0-9]{0,15}\z"#,
+        #"\Ahttps://musicbrainz\.org/(?:artist|release|release-group|recording|work)/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z"#,
+        #"\Ahttps://(?:tv|music)\.apple\.com/(?:[a-z]{2}/)?search\?term=[A-Za-z0-9._*%+-]+\z"#,
+        #"\Ahttps://(?:www\.justwatch\.com/[a-z]{2}|bandcamp\.com|search\.worldcat\.org)/search\?q=[A-Za-z0-9._*%+-]+\z"#,
+        #"\Ahttps://play\.google\.com/store/search\?c=books&q=[A-Za-z0-9._*%+-]+\z"#,
+        #"\Ahttps://www\.youtube\.com/results\?search_query=[A-Za-z0-9._*%+-]+\z"#,
+        #"\Ahttps://open\.spotify\.com/search/[A-Za-z0-9._*%-]+\z"#
+    ]
+
     static func publisherAllowed(_ url: URL) -> Bool {
         guard url.absoluteString.utf8.count <= 2048, url.scheme == "https", url.user == nil,
-              url.password == nil, url.port == nil, url.fragment == nil, url.query == nil,
+              url.password == nil, url.port == nil, url.fragment == nil,
               !url.path.contains(".."), !url.path.contains("\\") else { return false }
+        if availabilityLinks.contains(where: { url.absoluteString.range(of: $0, options: .regularExpression) != nil }) {
+            return true
+        }
+        guard url.query == nil else { return false }
         if url.absoluteString.range(of: #"^https://(?:books\.apple\.com/[a-z]{2}/(?:audio)?book|podcasts\.apple\.com/[a-z]{2}/podcast)/id[1-9][0-9]{0,15}\z"#, options:.regularExpression) != nil { return true }
         guard let host = url.host, ProviderDestination.validated(name:host, rawURL:url.absoluteString) != nil else { return false }
         let paths: [String: [String]] = [

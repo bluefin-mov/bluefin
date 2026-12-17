@@ -33,6 +33,10 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
+#[path = "device_link_manual.rs"]
+mod manual;
+pub use manual::{manual_code, normalize_manual_code, resolve_manual_code};
+
 struct Authority {
     deadline: Instant,
     delivery_deadline: Instant,
@@ -42,6 +46,7 @@ struct Authority {
     route_policy: RelayPolicy,
     peer_address: Mutex<Option<ServerAddress>>,
     durable: bool,
+    manual_worker: Mutex<Option<JoinHandle<()>>>,
     revision: AtomicU64,
     persisted_revision: AtomicU64,
     active_receipts: AtomicU64,
@@ -134,18 +139,10 @@ impl DeviceLinkHost {
         Self::issue_endpoint(endpoint, lifetime_seconds, true).await
     }
 
-    async fn issue_endpoint(
-        endpoint: PqcEndpoint,
-        lifetime_seconds: u64,
-        durable: bool,
-    ) -> Result<Self> {
-        let address = match endpoint.ready_peer_address().await {
-            Ok(address) => address,
-            Err(error) => {
-                endpoint.close().await;
-                return Err(error);
-            }
-        };
+    fn new_invitation(address: ServerAddress, lifetime_seconds: u64) -> Result<ConnectInvite> {
+        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {
+            return Err(Error::InvalidFields);
+        }
         let invitation = ConnectInvite {
             authority_id: address.endpoint_id,
             authority_generation: 1,
@@ -164,6 +161,57 @@ impl DeviceLinkHost {
             direct_addresses: address.direct_addresses,
         };
         invitation.validate()?;
+        Ok(invitation)
+    }
+
+    /// Mint a durable issuer without constructing a socket or connecting to a
+    /// library. The independent receiver policy still validates every hint.
+    /// Commit this exact snapshot before restoring its listener.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn local_invitation(
+        identity: &DeviceIdentity,
+        relays: Vec<String>,
+        lifetime_seconds: u64,
+    ) -> Result<IssuerSnapshot> {
+        if relays.is_empty() || relays.len() > 2 {
+            return Err(Error::InvalidFields);
+        }
+        let policy = RelayPolicy::allowlist(relays)?;
+        let address = ServerAddress {
+            endpoint_id: identity.listener_endpoint_id()?,
+            server_certificate_sha256: identity.certificate_sha256(),
+            service: SERVICE.into(),
+            relay_urls: policy.allowed.into_iter().collect(),
+            direct_addresses: Vec::new(),
+        };
+        let snapshot = IssuerSnapshot {
+            version: 1,
+            invitation: Self::new_invitation(address, lifetime_seconds)?,
+            revision: 1,
+            enrollment: Enrollment::Open,
+            peer_address: None,
+            bind_address: None,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    async fn issue_endpoint(
+        endpoint: PqcEndpoint,
+        lifetime_seconds: u64,
+        durable: bool,
+    ) -> Result<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let address = endpoint.server_address()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let address = match endpoint.ready_peer_address().await {
+            Ok(address) => address,
+            Err(error) => {
+                endpoint.close().await;
+                return Err(error);
+            }
+        };
+        let invitation = Self::new_invitation(address, lifetime_seconds)?;
         let authority = Arc::new(Authority {
             invitation_id: invitation.invitation_id,
             secret: invitation.secret,
@@ -178,6 +226,7 @@ impl DeviceLinkHost {
             revision: AtomicU64::new(1),
             persisted_revision: AtomicU64::new(if durable { 0 } else { 1 }),
             active_receipts: AtomicU64::new(0),
+            manual_worker: Mutex::new(None),
         });
         #[cfg(not(target_arch = "wasm32"))]
         let bind_address = endpoint
@@ -188,6 +237,7 @@ impl DeviceLinkHost {
             .or_else(|| endpoint.endpoint.bound_sockets().into_iter().next());
         #[cfg(target_arch = "wasm32")]
         let bind_address = None;
+        authority.start_manual(&invitation);
         let worker = spawn(serve(endpoint.clone(), Arc::clone(&authority)));
         Ok(Self {
             invitation,
@@ -265,7 +315,9 @@ impl DeviceLinkHost {
             revision: AtomicU64::new(snapshot.revision),
             persisted_revision: AtomicU64::new(snapshot.revision),
             active_receipts: AtomicU64::new(0),
+            manual_worker: Mutex::new(None),
         });
+        authority.start_manual(&snapshot.invitation);
         let worker = spawn(serve(endpoint.clone(), authority.clone()));
         Ok(Self {
             invitation: snapshot.invitation,
@@ -387,6 +439,7 @@ impl DeviceLinkHost {
             .map_err(|_| Error::Closed)?;
         let before = *enrollment;
         enrollment.seal(saved_peer)?;
+        self.authority.stop_manual();
         if *enrollment != before {
             self.authority.revision.fetch_add(1, Ordering::AcqRel);
         }
@@ -395,6 +448,9 @@ impl DeviceLinkHost {
 
     pub async fn retire(mut self) {
         self.worker.abort();
+        if let Some(manual) = self.authority.stop_manual() {
+            let _ = manual.await;
+        }
         let _ = (&mut self.worker).await;
         self.endpoint.close().await;
     }
@@ -402,6 +458,7 @@ impl DeviceLinkHost {
 
 impl Drop for DeviceLinkHost {
     fn drop(&mut self) {
+        self.authority.stop_manual();
         self.worker.abort();
     }
 }
@@ -595,6 +652,10 @@ async fn accept(connection: &mut PqcConnection, authority: &Authority) -> Result
             at >= authority.deadline,
             at >= authority.delivery_deadline,
         )?;
+        if before == Enrollment::Open {
+            // Prepare reserves this invitation for the exact saved claimant.
+            authority.stop_manual();
+        }
         if enrollment.status(false).peer == Some(peer) {
             if let Some(address) = observed_peer_address(connection, &authority.route_policy, peer)
             {

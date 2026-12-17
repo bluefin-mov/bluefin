@@ -91,6 +91,9 @@ fn local_round_trip() {
             tile.source = instance::LIBRARY.to_owned();
             tile.category = "Audio".to_owned();
             tile.shelf = Shelf::Music;
+            tile.subtitle = "Audio".into();
+            tile.source_title = "Your library".into();
+            tile.plan = serde_json::Value::Null;
             tile.credit.clear();
 
             view.library.objects.insert(track.id, track.clone());
@@ -140,6 +143,90 @@ fn local_round_trip() {
     }
     wait!(|_: &Panel, out: &Output| out.center && out.status.position > 0.1);
     command!(Control::Play);
+    wait!(|_: &Panel, out: &Output| out.status.paused);
+    let seek = window
+        .update(&mut app, |view, _, _| view.music.seek.track.get().unwrap())
+        .unwrap();
+    for (phase, fraction) in [
+        (TouchPhase::Started, 0.2),
+        (TouchPhase::Moved, 0.6),
+        (TouchPhase::Ended, 0.4),
+    ] {
+        app.update_window(window.into(), |_, w, cx| {
+            w.dispatch_event(
+                PlatformInput::Touch(TouchEvent {
+                    id: TouchId(3),
+                    phase,
+                    position: gpui::point(
+                        seek.origin.x + seek.size.width * fraction,
+                        seek.center().y,
+                    ),
+                    predicted_position: None,
+                    force: None,
+                }),
+                cx,
+            );
+            w.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+    wait!(|_: &Panel, out: &Output| out.status.paused && (out.status.position - 12.).abs() < 0.2);
+    let session = window
+        .update(&mut app, |view, w, cx| {
+            let session = view
+                .music_output()
+                .unwrap()
+                .status
+                .plan
+                .unwrap()
+                .play_session;
+            assert!(view.music_key("escape", w, cx));
+            assert!(view.music.docked() && view.player.is_none());
+            view.browse(Shelf::Music);
+            view.data_pending = false;
+            assert!(!view.music_key("right", w, cx));
+            session
+        })
+        .unwrap();
+    app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+        .unwrap();
+    if let Some(dir) = std::env::var_os("QA_MUSIC_CAPTURE_DIR") {
+        app.capture_screenshot(window.into())
+            .unwrap()
+            .save(PathBuf::from(dir).join("music-mini.png"))
+            .unwrap();
+    }
+    window
+        .update(&mut app, |view, w, cx| {
+            view.music_button(Button::Play, w, cx)
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let state = window
+            .update(&mut app, |view, _, _| view.music_output().unwrap().status)
+            .unwrap();
+        if !state.paused && state.position > 12.1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mini player did not resume");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    window
+        .update(&mut app, |view, w, cx| {
+            view.music_button(Button::Play, w, cx);
+            view.music_button(Button::Expand, w, cx);
+            assert_eq!(
+                view.music_output()
+                    .unwrap()
+                    .status
+                    .plan
+                    .unwrap()
+                    .play_session,
+                session
+            );
+        })
+        .unwrap();
     wait!(|_: &Panel, out: &Output| out.status.paused);
     command!(Control::Sing);
     wait!(|p: &Panel, _: &Output| p.lyrics.timed() && !p.vocals);
@@ -286,13 +373,25 @@ fn local_round_trip() {
         app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
             .unwrap();
         let done = window
-            .update(&mut app, |view, _, _| {
-                let tile = view.playing.as_ref().expect("queue stopped unexpectedly");
-                assert_ne!(tile.title, "Christmas");
-                let player = view.player.as_ref().unwrap();
-                let output = player.music(tile).unwrap();
-                if output.status.position > 0.1 && heard.last() != Some(&tile.title) {
-                    heard.push(tile.title.clone());
+            .update(&mut app, |view, w, cx| {
+                let output = view.music_output().expect("queue stopped unexpectedly");
+                if output.status.position > 0.1
+                    && let Some(plan) = &output.status.plan
+                {
+                    let title = &plan.item.name;
+                    assert_ne!(title, "Christmas");
+                    if heard.last() != Some(title) {
+                        heard.push(title.clone());
+                        if heard.len() == 1 {
+                            assert!(view.music.shuffled);
+                            view.music_button(Button::Collapse, w, cx);
+                            view.browse(Shelf::Movies);
+                            view.library.rows.clear();
+                            view.library.objects.clear();
+                        } else {
+                            assert!(view.music.docked());
+                        }
+                    }
                 }
                 output.status.natural_completion
             })
@@ -315,4 +414,95 @@ fn local_round_trip() {
         })
         .unwrap();
     app.run_until_parked();
+}
+
+// Exercise layout without a network, decoder or a signed-in session.
+#[test]
+fn now_playing_keeps_seek_and_transport_in_view() {
+    struct Preview(gpui::Entity<Bluefin>, Tile);
+    impl Render for Preview {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |ui, cx| {
+                let mut out = Output::default();
+                out.status.duration = 171.;
+                out.status.quality.audio_codec = "pcm_s16le".to_owned();
+                out.status.quality.audio_bitrate = Some(512_000);
+                out.status.position = 53.;
+                out.status.paused = true;
+                let area = w.viewport_size();
+                ui.music.now_playing(&self.1, &out, area, ui.television, cx)
+            })
+        }
+    }
+    let capture = std::env::var_os("QA_MUSIC_CAPTURE_DIR").map(PathBuf::from);
+    let text = gpui_platform::bench_text_system();
+    let mut app = if capture.is_some() {
+        gpui::HeadlessAppContext::with_platform(
+            text,
+            Arc::new(()),
+            gpui_platform::current_headless_renderer,
+        )
+    } else {
+        gpui::HeadlessAppContext::new(text)
+    };
+    for (width, height) in [
+        (320., 568.),
+        (390., 844.),
+        (844., 390.),
+        (1180., 760.),
+        (1280., 720.),
+    ] {
+        let window = app
+            .open_window(size(px(width), px(height)), |w, cx| {
+                let mut tracks = catalog::load(&Availability {
+                    enabled: true,
+                    country: "US".into(),
+                    ..Default::default()
+                });
+                tracks.retain(shuffle::song);
+                let mut tile = tracks[0].clone();
+                tile.title = "Offshore".into();
+                tile.source_title = "Your library".into();
+                let view = cx.new(|cx| {
+                    let mut ui = Bluefin::new(w, cx);
+                    ui.television = width == 1280.;
+                    ui.data_pending = false;
+                    ui.music
+                        .queue(&tile, &tracks.iter().collect::<Vec<_>>(), &[]);
+                    ui.music.credits.artist = "The Tides".into();
+                    if width == 390. || width == 1180. {
+                        ui.music.credits.cover = Some(ui.spring.clone());
+                    }
+                    ui
+                });
+                cx.new(|_| Preview(view, tile))
+            })
+            .unwrap();
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        window
+            .update(&mut app, |preview, _, cx| {
+                let track = preview.0.read(cx).music.seek.track.get().unwrap();
+                assert!(
+                    track.size.width > px(160.)
+                        && track.origin.x >= px(0.)
+                        && track.right() <= px(width),
+                    "{width}x{height} {track:?}"
+                );
+                assert!(
+                    track.origin.y > px(60.) && track.bottom() <= px(height - 100.),
+                    "{width}x{height} {track:?}"
+                );
+            })
+            .unwrap();
+        if let Some(dir) = &capture {
+            app.capture_screenshot(window.into())
+                .unwrap()
+                .save(dir.join(format!("now-playing-{width}.png")))
+                .unwrap();
+        }
+        window
+            .update(&mut app, |_, w, _| w.remove_window())
+            .unwrap();
+    }
 }

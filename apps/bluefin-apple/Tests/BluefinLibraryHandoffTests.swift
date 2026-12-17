@@ -69,6 +69,40 @@ import XCTest
         XCTAssertTrue(try handoffs.offeredPeers([peer], route: route, issuer: issuer).isEmpty)
         XCTAssertFalse(try handoffs.authorize(notice(), issuer: issuer))
     }
+    func testSelectedScopeRequiresNativeAccessAndBindsTheOriginalNASBeforeDiscovery() throws {
+        let store = LibraryStore(loadSession: { nil })
+        XCTAssertTrue(try BluefinLibraryIssuerScope.selected(in: store).isEmpty)
+        store.session = issuer
+        XCTAssertThrowsError(try BluefinLibraryIssuerScope.selected(in: store))
+        var account = issuer
+        account.meshServerIdentity = MeshServerIdentity.digest(route.serverAddress)
+        store.session = account
+        let scopes = try BluefinLibraryIssuerScope.selected(in: store)
+        XCTAssertEqual(scopes, [try XCTUnwrap(BluefinLibraryIssuerScope(account))])
+        var saved: [BluefinLibraryHandoffIntent] = []
+        let handoffs = BluefinLibraryHandoffs(read: { saved }, write: { saved = $0 }, savedWork: {})
+        try handoffs.begin(request, scopes: scopes)
+        try handoffs.peerSaved(peer, requestId: request)
+        var changed = account
+        changed.meshServerIdentity = String(repeating: "d", count: 64)
+        XCTAssertTrue(try handoffs.offeredPeers([peer], route: route, issuer: changed).isEmpty)
+        let other = BluefinLibraryRoute(routeId: route.routeId, serverAddress: .object([
+            "service": .string("bluefin/connect/1"), "endpoint_id": route.serverAddress["endpoint_id"],
+            "server_certificate_sha256": .array(Array(repeating: .integer(42), count: 32))
+        ]), userId: route.userId, label: route.label)
+        XCTAssertTrue(try handoffs.offeredPeers([peer], route: other, issuer: account).isEmpty)
+        XCTAssertNil(saved.first?.route)
+        XCTAssertEqual(try handoffs.offeredPeers([peer], route: route, issuer: account), [peer])
+        XCTAssertFalse(try handoffs.authorize(notice(fingerprint: String(repeating: "0", count: 64)), issuer: account))
+        XCTAssertTrue(try handoffs.authorize(notice(), issuer: account))
+        try handoffs.approved(notice(), issuer: account)
+        XCTAssertTrue(try handoffs.offeredPeers([peer], route: route, issuer: account).isEmpty)
+        store.session?.token = "synthetic"
+        XCTAssertThrowsError(try BluefinLibraryIssuerScope.selected(in: store))
+        store.session = account
+        store.session?.allowHttp = true
+        XCTAssertThrowsError(try BluefinLibraryIssuerScope.selected(in: store))
+    }
     func testHandoffAloneAndProtectedReadFailureKeepBackgroundRecoveryPending() throws {
         var saved: [BluefinLibraryHandoffIntent] = []
         let handoffs = BluefinLibraryHandoffs(read: { saved }, write: { saved = $0 }, savedWork: {})

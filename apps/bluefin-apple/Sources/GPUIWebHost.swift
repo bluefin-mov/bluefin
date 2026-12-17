@@ -9,7 +9,7 @@ struct GPUISettingsSection: View {
     var body: some View {
         Section {
             Button { presented = true } label: {
-                Label("Open Bluefin GPUI", systemImage: "rectangle.on.rectangle")
+                Label("Open bluefin GPUI", systemImage: "rectangle.on.rectangle")
             }
             .accessibilityIdentifier("openGPUI")
             .fullScreenCover(isPresented: $presented) { GPUIHost() }
@@ -48,7 +48,7 @@ struct GPUIHost: View {
             }
             if failed {
                 Spacer()
-                Text("Bluefin GPUI couldn’t start. This view needs WebAssembly and accelerated graphics.")
+                Text("bluefin GPUI couldn’t start. This view needs WebAssembly and accelerated graphics.")
                     .multilineTextAlignment(.center).padding()
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()

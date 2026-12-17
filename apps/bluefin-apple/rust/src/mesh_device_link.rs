@@ -2,8 +2,9 @@
 
 use crate::{err, mesh_connection, text, Result};
 use bluefin_mesh_connect::{
+    device_link::IssuerSnapshot,
     native::device_link::{self, ClaimAction, DeviceLinkHost, IssueState, IssueStatus, Peer},
-    device_link::IssuerSnapshot, ConnectInvite, ServerAddress,
+    ConnectInvite, ServerAddress,
 };
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -29,10 +30,12 @@ impl Session {
         let status = self.status()?;
         let mut result = json!(status);
         let snapshot = match self {
-            Self::Open(host) => Some(host.snapshot().map_err(|_|unavailable())?),
-            Self::Settled {issuer_state,..} => issuer_state.clone(),
+            Self::Open(host) => Some(host.snapshot().map_err(|_| unavailable())?),
+            Self::Settled { issuer_state, .. } => issuer_state.clone(),
         };
-        if let Some(snapshot)=snapshot {result["issuerState"]=json!(snapshot);}
+        if let Some(snapshot) = snapshot {
+            result["issuerState"] = json!(snapshot);
+        }
         let address = match self {
             Self::Open(host) => host.peer_address().map_err(|_| unavailable())?,
             Self::Settled { peer_address, .. } => peer_address.clone(),
@@ -52,6 +55,7 @@ impl Session {
                 let code = invite.to_code().map_err(|_| unavailable())?;
                 result["invitation"] = json!({
                     "code": code,
+                    "manualCode": device_link::manual_code(invite).ok(),
                     "link": format!("bluefin://connect/{code}"),
                     "handle": mesh_connection::hex(&invite.invitation_id),
                     "singleUse": true,
@@ -110,6 +114,23 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
             "certificate_sha256": identity.certificate_sha256(),
         }));
     }
+    if operation == "meshDeviceLinkResolveManual" {
+        // Lookup grants no authority. Return exactly the same checked preview as
+        // a QR scan, before taking the issuer lock or starting a claim journal.
+        let code = device_link::normalize_manual_code(text(v, "code")?)
+            .map_err(|_| err("Check the connection code and try again."))?;
+        let policy = mesh_connection::policy(v)?;
+        let invite = mesh_connection::runtime()?
+            .block_on(device_link::resolve_manual_code(&code, &identity, policy))
+            .map_err(|_| {
+                err("Could not reach the other device. Check the code, keep Connect open there and try again, or scan its QR code.")
+            })?;
+        if invite.service != device_link::SERVICE || invite.account_hint.is_some() {
+            return Err(unavailable());
+        }
+        let code = invite.to_code().map_err(|_| unavailable())?;
+        return crate::mesh_onboarding::call(&json!({ "code": code }), "meshInviteDecode");
+    }
     let owner = identity.certificate_sha256();
     let runtime = mesh_connection::runtime()?;
     let request_id = request_id(v)?;
@@ -130,14 +151,19 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
         // A completed claim may contribute a generic peer route. An authenticated
         // Pending Confirm exposes a separate library-only route so the NAS grant can
         // become durable before the issuer sends the final pairing receipt.
-        let library_pending = matches!(action, ClaimAction::Confirm) && response["state"] == "pending";
+        let library_pending =
+            matches!(action, ClaimAction::Confirm) && response["state"] == "pending";
         if response["state"] == "confirmed" || library_pending {
             let peer: Peer =
                 serde_json::from_value(response["peer"].clone()).map_err(|_| unavailable())?;
             let relays: Vec<String> =
                 serde_json::from_value(v["relayAllowlist"].clone()).map_err(|_| unavailable())?;
             if let Some(address) = confirmed_invitation_address(&invite, peer, &relays) {
-                response[if library_pending { "libraryPeerAddress" } else { "peerAddress" }] = json!(address);
+                response[if library_pending {
+                    "libraryPeerAddress"
+                } else {
+                    "peerAddress"
+                }] = json!(address);
             }
         }
         return Ok(response);
@@ -148,16 +174,36 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
         .as_ref()
         .is_some_and(|slot| slot.owner == owner && slot.request_id == request_id);
     if !matching && v.get("issuerState").is_some_and(Value::is_object) {
-        if active.as_ref().is_some_and(|slot| slot.owner != owner || !slot.session.status().is_ok_and(|status|status.replaceable)) {
+        if active.as_ref().is_some_and(|slot| {
+            slot.owner != owner || !slot.session.status().is_ok_and(|status| status.replaceable)
+        }) {
             return Ok(state("busy"));
         }
-        let snapshot:IssuerSnapshot=serde_json::from_value(v["issuerState"].clone()).map_err(|_|unavailable())?;
-        let relays:Vec<String>=serde_json::from_value(v["relayAllowlist"].clone()).map_err(|_|unavailable())?;
-        if let Some(Active {session:Session::Open(host),..})=active.take() {runtime.block_on(host.retire());}
-        let host=runtime.block_on(DeviceLinkHost::restore(&identity,([0,0,0,0],0).into(),relays,snapshot))
-            .map_err(|_|unavailable())?;
-        *active=Some(Active {owner,request_id,session:Session::Open(host)});
-        matching=true;
+        let snapshot: IssuerSnapshot =
+            serde_json::from_value(v["issuerState"].clone()).map_err(|_| unavailable())?;
+        let relays: Vec<String> =
+            serde_json::from_value(v["relayAllowlist"].clone()).map_err(|_| unavailable())?;
+        if let Some(Active {
+            session: Session::Open(host),
+            ..
+        }) = active.take()
+        {
+            runtime.block_on(host.retire());
+        }
+        let host = runtime
+            .block_on(DeviceLinkHost::restore(
+                &identity,
+                ([0, 0, 0, 0], 0).into(),
+                relays,
+                snapshot,
+            ))
+            .map_err(|_| unavailable())?;
+        *active = Some(Active {
+            owner,
+            request_id,
+            session: Session::Open(host),
+        });
+        matching = true;
     }
     match operation {
         "meshDeviceLinkIssue" => {
@@ -201,10 +247,13 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
             Ok(response)
         }
         "meshDeviceLinkPersisted" => {
-            if !matching {return Ok(state("unavailable"));}
-            let snapshot:IssuerSnapshot=serde_json::from_value(v["issuerState"].clone()).map_err(|_|unavailable())?;
-            let slot=active.as_ref().ok_or_else(unavailable)?;
-            if let Session::Open(host)=&slot.session {
+            if !matching {
+                return Ok(state("unavailable"));
+            }
+            let snapshot: IssuerSnapshot =
+                serde_json::from_value(v["issuerState"].clone()).map_err(|_| unavailable())?;
+            let slot = active.as_ref().ok_or_else(unavailable)?;
+            if let Session::Open(host) = &slot.session {
                 match host.persisted(&snapshot) {
                     Ok(()) | Err(bluefin_mesh_connect::Error::InvalidMessage) => (),
                     Err(_) => return Err(unavailable()),
@@ -230,7 +279,7 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 let status = host.seal(saved).map_err(|_| unavailable())?;
                 if status.replaceable {
                     let peer_address = host.peer_address().map_err(|_| unavailable())?;
-                    let issuer_state=Some(host.snapshot().map_err(|_|unavailable())?);
+                    let issuer_state = Some(host.snapshot().map_err(|_| unavailable())?);
                     let old = std::mem::replace(
                         &mut slot.session,
                         Session::Settled {
@@ -291,6 +340,71 @@ fn claim_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    #[test]
+    fn manual_code_and_both_qr_appearances_use_the_same_offline_invitation() {
+        let identity = bluefin_mesh_connect::native::DeviceIdentity::from_seed([71; 32]).unwrap();
+        let runtime = mesh_connection::runtime().unwrap();
+        // A closed local port cannot provide relay registration or a directory.
+        let host = runtime
+            .block_on(DeviceLinkHost::issue_durable_with_lifetime(
+                &identity,
+                ([127, 0, 0, 1], 0).into(),
+                vec!["https://127.0.0.1:9/".into()],
+                900,
+            ))
+            .unwrap();
+        host.persisted(&host.snapshot().unwrap()).unwrap();
+        let session = Session::Open(host);
+        let issued = session.response().unwrap();
+        let invitation = &issued["invitation"];
+        let full = invitation["code"].as_str().unwrap();
+        let manual = invitation["manualCode"].as_str().unwrap();
+        let decoded = ConnectInvite::parse(full).unwrap();
+        assert!(manual == device_link::manual_code(&decoded).unwrap());
+        assert_eq!(
+            manual.split('-').map(str::len).collect::<Vec<_>>(),
+            [5, 5, 5, 5, 6]
+        );
+        for appearance in ["light", "dark"] {
+            let rendered = crate::call(&json!({
+                "operation": "meshInviteQr", "code": full, "appearance": appearance,
+            }))
+            .unwrap();
+            let png = STANDARD
+                .decode(rendered["pngBase64"].as_str().unwrap())
+                .unwrap();
+            let preview = crate::mesh_onboarding::image(&png).unwrap();
+            assert!(preview["code"] == full);
+            assert!(session.response().unwrap()["invitation"] == *invitation);
+        }
+        let Session::Open(host) = &session else {
+            unreachable!()
+        };
+        host.seal(None).unwrap();
+        assert!(session.response().unwrap().get("invitation").is_none());
+        if let Session::Open(host) = session {
+            runtime.block_on(host.retire());
+        }
+    }
+
+    #[test]
+    fn failed_manual_lookup_never_echoes_the_code_or_requires_a_claim_id() {
+        for code in ["ABCD-EFGH", "01234-56789-ABCDE-FGHJK-MNPQRS"] {
+            let result = crate::call(&json!({
+                "operation": "meshDeviceLinkResolveManual",
+                "deviceSeed": mesh_connection::hex(&[72; 32]),
+                "code": code,
+                "relayAllowlist": [],
+            }));
+            let Err(message) = result else {
+                panic!("Lookup must fail without a permitted relay")
+            };
+            assert!(!message.contains(code));
+            assert!(!message.contains("request ID"));
+        }
+    }
 
     #[test]
     fn confirmed_routes_preserve_exact_pins_and_only_approved_relays() {
@@ -342,7 +456,7 @@ mod tests {
                 replaceable: true,
             },
             peer_address: Some(address.clone()),
-            issuer_state:None,
+            issuer_state: None,
         };
         assert_eq!(settled.response().unwrap()["peerAddress"], json!(address));
         let unconfirmed = Session::Settled {
@@ -352,7 +466,7 @@ mod tests {
                 replaceable: true,
             },
             peer_address: Some(address),
-            issuer_state:None,
+            issuer_state: None,
         };
         assert!(unconfirmed.response().unwrap().get("peerAddress").is_none());
     }

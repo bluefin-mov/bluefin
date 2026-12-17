@@ -74,6 +74,33 @@ test('allowed media starts and acknowledged stop clears local output',async()=>{
   assert.equal(s.plays.length,1);assert(s.video.src.startsWith('/media/'));assert.equal(s.video.paused,false);
   await s.binding.stopMedia();assert.equal(s.video.src,'');assert.equal(s.video.paused,true);
 });
+test('quality follows the playing HLS fragment, not the next download or an old owner',async()=>{
+  const s=setup(),events={};
+  s.video.canPlayType=()=>'';
+  s.context.Hls=class {
+    static isSupported(){return true;}
+    static Events={FRAG_CHANGED:'changed',ERROR:'error'};
+    levels=[{videoCodec:'hvc1',audioCodec:'opus',bitrate:8000000},{videoCodec:'avc1'},
+      {videoCodec:'vp09',audioCodec:'opus',audioGroupIds:['separate']}];
+    currentLevel=1;
+    on(name,listener){events[name]=listener;}
+    loadSource(){} attachMedia(){} destroy(){}
+  };
+  const owner=await s.binding.startMedia('https://server.example/','',JSON.stringify({selection:{position:0},offset:0,hls:true}),false);
+  const quality=()=>JSON.parse(s.binding.sampleMedia(owner)).quality;
+  assert.equal(quality(),undefined);
+  events.changed(null,{frag:{type:'main',level:0,stats:{loaded:500000},duration:2}});
+  assert.deepEqual(quality(),{videoCodec:'hvc1',audioCodec:'opus',bitrate:2000000});
+  events.changed(null,{frag:{type:'main',level:1,stats:{loaded:500000},duration:0}});
+  assert.deepEqual(quality(),{videoCodec:'avc1',audioCodec:''});
+  events.changed(null,{frag:{type:'main',level:2,stats:{loaded:500000},duration:2}});
+  assert.deepEqual(quality(),{videoCodec:'vp09',audioCodec:''});
+  const next=await s.start();
+  events.changed(null,{frag:{type:'main',level:0,stats:{loaded:100000},duration:2}});
+  assert.equal(quality(),undefined);
+  assert.equal(JSON.parse(s.binding.sampleMedia(next)).quality,undefined);
+  await s.binding.stopMedia(next);
+});
 test('replacement cannot publish an old registration or clear the new player',async()=>{
   const s=setup({holdStart:true}),old=outcome(s.start());
   await until(()=>s.pending.length===1);

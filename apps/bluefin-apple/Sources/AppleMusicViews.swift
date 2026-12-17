@@ -46,7 +46,7 @@ struct AppleMusicOfferButton: View {
                 if store.appleMusic.connected && store.appleMusic.canPlay {
                     store.appleMusic.playCatalogURL(url, canOpen: canOpen)
                 } else { showingConnection = true }
-            } label: { Label("Play in Bluefin", systemImage: "play.circle.fill") }
+            } label: { Label("Play in bluefin", systemImage: "play.circle.fill") }
             .disabled(store.preview || store.signingOut || store.startingPlayback)
             .sheet(isPresented: $showingConnection) {
                 NavigationView {
@@ -133,7 +133,7 @@ private struct AppleMusicContent: View {
                 if let requestedURL, AppleMusicCatalogReference(url: requestedURL) != nil {
                     Section("Selected title") {
                         Button { if canOpen() { model.playCatalogURL(requestedURL, canOpen: canOpen) } } label: {
-                            Label("Play in Bluefin", systemImage: "play.fill")
+                            Label("Play in bluefin", systemImage: "play.fill")
                         }.disabled(!model.canPlay || model.changingPlayback || store.startingPlayback || !canOpen())
                         Link("Open in Apple Music", destination: requestedURL)
                     }
@@ -228,10 +228,10 @@ private struct AppleMusicContent: View {
                 Section {
                     VStack(alignment: .leading, spacing: 16) {
                         Image(systemName: "music.note.list").font(.system(size: 44)).foregroundStyle(.tint)
-                        Text("Your music, in Bluefin").font(.largeTitle.bold())
+                        Text("Your music, in bluefin").font(.largeTitle.bold())
                         Text("Connect Apple Music to browse your songs, albums, artists and playlists, then listen here.")
                             .font(.title3).foregroundStyle(.secondary)
-                        Text("Use the Apple Music account on this device. A Bluefin server connection isn't required.")
+                        Text("Use the Apple Music account on this device. A bluefin server connection isn't required.")
                             .foregroundStyle(.secondary)
                         Button { model.connect() } label: {
                             Label(model.checking ? "Checking Apple Music…" : "Connect Apple Music", systemImage: "person.crop.circle.badge.checkmark")
@@ -697,9 +697,9 @@ private struct AppleMusicAccountView: View {
                 }
             }
             Section("Playback and privacy") {
-                Text("Apple manages your sign-in and streaming. Library information stays on this device and is cleared when you disconnect or switch Bluefin accounts.")
-                Text("Apple Music uses Apple's player. Bluefin downloads, karaoke processing, room forwarding and audio effects do not apply to these streams.")
-                Text("Disconnect stops playback in Bluefin. To revoke system permission, use Media & Apple Music in this device's settings.")
+                Text("Apple manages your sign-in and streaming. Library information stays on this device and is cleared when you disconnect or switch bluefin accounts.")
+                Text("Apple Music uses Apple's player. bluefin downloads, karaoke processing, room forwarding and audio effects do not apply to these streams.")
+                Text("Disconnect stops playback in bluefin. To revoke system permission, use Media & Apple Music in this device's settings.")
                 Link("Open Apple Music", destination: URL(string: "https://music.apple.com/")!)
             }.font(.footnote).foregroundStyle(.secondary)
         }

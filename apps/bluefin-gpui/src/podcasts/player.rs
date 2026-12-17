@@ -105,7 +105,8 @@ impl Bluefin {
                         .min_w_0()
                         .truncate()
                         .child(tile.source_title.clone()),
-                ),
+                )
+                .child(crate::video::output_buttons()),
         );
         let mut body = div()
             .flex()
@@ -150,7 +151,19 @@ impl Bluefin {
                             .text_ellipsis()
                             .child(tile.title.clone()),
                     )
-                    .child(div().text_sm().child(tile.subtitle.clone())),
+                    .child(div().text_sm().child(tile.subtitle.clone()))
+                    .when_some(
+                        crate::quality::label(tile, self.player.as_ref()?),
+                        |d, format| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(PERIWINKLE))
+                                    .line_clamp(2)
+                                    .child(format),
+                            )
+                        },
+                    ),
             ),
         );
         if finished {

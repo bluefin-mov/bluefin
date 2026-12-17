@@ -13,15 +13,15 @@ struct AuthorizedUseView: View {
             }
             Section("Discovery and playback") {
                 Text("A title, guide entry or provider link does not prove subscription access, regional availability, recording permission or sharing rights. The server or provider authorizes access.")
-                Text("Some titles must open in the provider's app and require a separate subscription. Bluefin does not bypass DRM, payment, authentication, geographic restrictions or device limits.")
+                Text("Some titles must open in the provider's app and require a separate subscription. bluefin does not bypass DRM, payment, authentication, geographic restrictions or device limits.")
             }
             Section("Sharing and downloads") {
                 Text("Use downloads, recordings, karaoke processing, casting and SharePlay only when your permissions and provider terms allow them. Every participant uses their own authorized account.")
             }
             Section("Independent software") {
-                Text("Bluefin is independent of Apple, Jellyfin, Plex and connected providers. Their names identify compatibility. Media, artwork, lyrics and other third-party materials retain their owners' rights.")
-                Text("Bluefin does not bundle, install or require the arr applications. Optional integrations connect separate applications through supported interfaces.")
-                Text("Bluefin is provided as is, without warranty to the extent permitted by law. Third-party services can change or stop working. Your statutory rights still apply.")
+                Text("bluefin is independent of Apple, Jellyfin, Plex and connected providers. Their names identify compatibility. Media, artwork, lyrics and other third-party materials retain their owners' rights.")
+                Text("bluefin does not bundle, install or require the arr applications. Optional integrations connect separate applications through supported interfaces.")
+                Text("bluefin is provided as is, without warranty to the extent permitted by law. Third-party services can change or stop working. Your statutory rights still apply.")
                 NavigationLink("Software licenses", destination: SoftwareLicensesView())
                 Link("Project source", destination: URL(string: "https://github.com/bluefin-mov/bluefin")!)
             }

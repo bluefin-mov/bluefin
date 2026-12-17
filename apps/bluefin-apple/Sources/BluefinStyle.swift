@@ -331,7 +331,7 @@ struct BluefinTVBrandHeading: View {
     var body: some View {
         HStack(spacing: 14) {
             BluefinMark().frame(width: 56, height: 56)
-            Text("Bluefin")
+            Text("bluefin")
                 .font(.title2.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("homeHeading")

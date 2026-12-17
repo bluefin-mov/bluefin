@@ -65,10 +65,10 @@ import androidx.compose.ui.unit.dp
         title = { Text("Music services") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Connect Spotify and Apple Music in Bluefin’s browser workflow. Sign in to Bluefin separately in that browser.")
+                Text("Connect Spotify and Apple Music in Bluefin’s browser workflow. Sign in to bluefin separately in that browser.")
                 Text("This opens a web page. It does not connect those accounts to Android playback.")
                 if (television) Text("If this TV has no browser, open this address on your phone or computer.")
-                if (address == null) Text("Music services needs an HTTPS Bluefin server address.")
+                if (address == null) Text("Music services needs an HTTPS bluefin server address.")
                 else SelectionContainer { Text(address, style = MaterialTheme.typography.bodySmall) }
                 failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }

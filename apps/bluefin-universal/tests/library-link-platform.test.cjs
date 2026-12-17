@@ -9,7 +9,7 @@ function platform(){
   document:{addEventListener(){}},addEventListener(){},dispatchEvent:event=>events.push(event),
   CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},setTimeout,clearTimeout});
  vm.runInContext(source('mesh-platform.js').replace(/\bexport /g,'')+
-  '\nglobalThis.api={loadMeshLibraryLinks,saveMeshLibraryLinks,loadMeshVault,saveMeshVault,selectMeshStorage,clearEphemeralMeshVault,notifyLibraryLinked};',context);
+  '\nglobalThis.api={loadMeshApprovalOutbox,saveMeshApprovalOutbox,loadMeshLibraryLinks,saveMeshLibraryLinks,loadMeshVault,saveMeshVault,selectMeshStorage,clearEphemeralMeshVault,notifyLibraryLinked};',context);
  return {api:context.api,events};
 }
 test('library request custody retains exact receipt and rejects stale replacement independently of account',async()=>{
@@ -49,4 +49,18 @@ test('startup restoration never creates a persistent identity on a fresh browser
   '\nglobalThis.restore=hasRememberedDeviceLinkVault;',context);
  assert.equal(await context.restore(),false);
  assert.equal(opens,0);
+});
+test('Wasm None clears an empty journal without losing revision checks or sibling records',async()=>{
+ const {api}=platform();
+ for(const name of ['Vault','ApprovalOutbox','LibraryLinks']){
+  const save=api['saveMesh'+name], load=api['loadMesh'+name];
+  await save(0,undefined);
+  assert.deepEqual(JSON.parse(await load()),{revision:1,value:null});
+  await save(1,'active');
+  await assert.rejects(save(1,undefined),/changed/);
+  await assert.rejects(save(2,''));
+  assert.equal(JSON.parse(await load()).value,'active');
+  await save(2,undefined);
+  assert.deepEqual(JSON.parse(await load()),{revision:3,value:null});
+ }
 });

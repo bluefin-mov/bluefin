@@ -66,11 +66,11 @@ struct KaraokePreparationStatus: Decodable {
     var failureMessage: String {
         switch reason {
         case "timingRequired": return "Word-timed lyrics haven't been added for this track."
-        case "durationUnsupported": return "Your server cannot prepare Sing for a track this long."
-        case "unsupportedSource": return "This source isn't available for Sing preparation."
-        case "serverDisabled": return "Sing preparation isn't enabled on your server."
+        case "durationUnsupported": return "Your server cannot prepare Karaoke for a track this long."
+        case "unsupportedSource": return "This source isn't available for Karaoke preparation."
+        case "serverDisabled": return "Karaoke preparation isn't enabled on your server."
         case "busy": return "Your server is preparing another track. Try again shortly."
-        default: return "Your server couldn't prepare this track for Sing."
+        default: return "Your server couldn't prepare this track for Karaoke."
         }
     }
 }

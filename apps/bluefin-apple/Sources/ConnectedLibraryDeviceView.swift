@@ -30,7 +30,7 @@ struct ConnectedLibraryDeviceView: View {
     var body: some View {
         BluefinForm {
             Section {
-                Text("These controls manage the connected library’s Bluefin installation through your encrypted account. Administrator access is required.")
+                Text("These controls manage the connected library’s bluefin installation through your encrypted account. Administrator access is required.")
                 Text("Closing this screen leaves that device’s mesh services and approved groups running.").font(.footnote)
                 Button("Refresh connected device") { send("status") }.disabled(model.busy)
                 if model.busy { ProgressView("Updating connected device…") }

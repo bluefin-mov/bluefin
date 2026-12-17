@@ -5,12 +5,12 @@ use crate::search::Scope;
 use url::Url;
 
 const WIKI: &str = "https://en.wikipedia.org/w/api.php";
-const QUERY: &str = "https://query.wikidata.org/sparql";
+pub(super) const QUERY: &str = "https://query.wikidata.org/sparql";
 const OFFLINE: &str = "The public catalog is unavailable. Try again.";
 const BATCH: u32 = 24;
 
 #[cfg(not(target_family = "wasm"))]
-async fn read(url: Url) -> Result<Value, String> {
+pub(super) async fn read(url: Url) -> Result<Value, String> {
     let mut response = protocol::client()
         .get(url)
         .header("User-Agent", "Bluefin/1.0 (https://bluefin.mov)")
@@ -31,7 +31,7 @@ async fn read(url: Url) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|_| OFFLINE.into())
 }
 #[cfg(target_family = "wasm")]
-async fn read(url: Url) -> Result<Value, String> {
+pub(super) async fn read(url: Url) -> Result<Value, String> {
     host::open_record(url.as_str()).await
 }
 fn wiki() -> Url {
@@ -363,7 +363,13 @@ async fn links(q: u64, category: String) -> Result<Vec<Tile>, String> {
             else {
                 continue;
             };
-            let force = (!projects).then_some((Shelf::Collections, "People"));
+            let force = if matches!(category.as_str(), "Albums" | "Songs")
+                && roles.iter().any(|role| role == "Performer")
+            {
+                Some((Shelf::Music, "Artists"))
+            } else {
+                (!projects).then_some((Shelf::Collections, "People"))
+            };
             if let Some(mut t) = title_page(page, force) {
                 let year = t
                     .subtitle
@@ -427,7 +433,12 @@ impl Directory {
                         || p.links.iter().any(|t| t.preview.as_deref() == Some(url))
                 }))
     }
-    fn update_public(&mut self, item: Option<&Tile>, cx: &mut Context<Bluefin>) {
+    fn update_public(
+        &mut self,
+        item: Option<&Tile>,
+        country: Option<CountryCode>,
+        cx: &mut Context<Bluefin>,
+    ) {
         if let Some(job) = &mut self.metadata {
             job.notify_on_completion(cx);
             if let Some(reply) = job.poll() {
@@ -453,7 +464,11 @@ impl Directory {
         else {
             return;
         };
-        if self.panel.as_ref().is_none_or(|p| p.id != t.id) {
+        if self
+            .panel
+            .as_ref()
+            .is_none_or(|p| p.id != t.id || p.country != country)
+        {
             let category = t.category.clone();
             self.panel = Some(Panel {
                 id: t.id.clone(),
@@ -461,17 +476,21 @@ impl Directory {
                 limit: 16,
                 byline: t.subtitle.clone(),
                 article: Some(instance::run(summary(article))),
+                access: listings::start(id, &category, country.clone()),
+                offers: availability::options(t, country.as_ref()),
+                country,
                 related: Some(instance::run(links(id, category))),
                 ..Default::default()
             });
         }
         let Some(p) = &mut self.panel else { return };
+        let mut before = if p.cursor == 0 { vec![] } else { p.controls() };
+        p.poll_access(&mut before, cx);
         if let Some(job) = &mut p.article {
             job.notify_on_completion(cx);
             if let Some(reply) = job.poll() {
                 p.article = None;
                 p.overview = reply.unwrap_or_default();
-                p.cursor = 0;
             }
         }
         if let Some(job) = &mut p.related {
@@ -482,9 +501,9 @@ impl Directory {
                     Ok(rows) => p.links = rows,
                     Err(_) => p.note = "Related credits are unavailable right now.".into(),
                 }
-                p.cursor = 0;
             }
         }
+        p.retain_focus(&before);
     }
 }
 fn eligible(term: &str, scope: Scope) -> bool {
@@ -555,7 +574,11 @@ impl Bluefin {
             }
             return;
         }
-        state.update_public(self.detail.as_ref(), cx);
+        state.update_public(
+            self.detail.as_ref(),
+            CountryCode::parse(&self.preferences.country).ok(),
+            cx,
+        );
     }
 }
 #[cfg(test)]

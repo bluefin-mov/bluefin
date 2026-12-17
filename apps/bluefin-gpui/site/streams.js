@@ -32,6 +32,14 @@ export async function startStream(video, source) {
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       if (players.get(video) === owner) video.play().catch(() => {}) // Native controls stay available.
     })
+    hls.on(Hls.Events.FRAG_CHANGED, (_, {frag}) => {
+      if (players.get(video) !== owner || frag.type !== 'main') return
+      const level = hls.levels[frag.level]
+      const bytes = frag.stats?.loaded
+      const bitrate = bytes > 0 && frag.duration > 0 && level?.audioCodec && !level.audioGroupIds?.length
+        ? Math.round(8 * bytes / frag.duration) : undefined
+      video.__bluefinQuality = {videoCodec:level?.videoCodec, audioCodec:level?.audioCodec, bitrate}
+    })
     hls.loadSource(source)
     hls.attachMedia(video)
   } catch { failed() }

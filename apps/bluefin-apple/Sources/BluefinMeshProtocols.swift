@@ -395,7 +395,7 @@ struct BluefinMeshProtocolsView: View {
                      : "Starting this installation’s services…")
                 ForEach(mesh.status?.peers ?? []) { peer in
                     VStack(alignment: .leading) {
-                        Text("Bluefin · \(peer.id.prefix(8).uppercased())")
+                        Text("bluefin · \(peer.id.prefix(8).uppercased())")
                         Text(peer.label).foregroundStyle(.secondary)
                         if peer.last_error != nil { Text("The saved connection is retained. Retry when the peer is reachable.").font(.footnote) }
                     }
@@ -454,7 +454,7 @@ struct BluefinMeshProtocolsView: View {
                     .font(.footnote)
                 Picker("Recipient", selection: $recipient) {
                     Text("Choose a device").tag("")
-                    ForEach(links.peers) { peer in Text("Bluefin · \(peer.id.prefix(8).uppercased())").tag(peer.id) }
+                    ForEach(links.peers) { peer in Text("bluefin · \(peer.id.prefix(8).uppercased())").tag(peer.id) }
                 }
                 TextField("Note to share", text: $note)
                 Button("Share note") { perform { try await shareData(Data(note.utf8)) } }
@@ -464,7 +464,7 @@ struct BluefinMeshProtocolsView: View {
                 #endif
                 ForEach(mesh.status?.grants ?? []) { grant in
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("\(grant.size) bytes → Bluefin \(grant.peer.id.prefix(8).uppercased())")
+                        Text("\(grant.size) bytes → bluefin \(grant.peer.id.prefix(8).uppercased())")
                         Text("Expires \(Date(timeIntervalSince1970: Double(grant.expires_ms) / 1000).formatted(date: .omitted, time: .shortened))")
                             .font(.footnote).foregroundStyle(.secondary)
                         if let offer = mesh.offers.first(where: { $0.id == grant.id }), let code = try? offer.code() { codeView(code) }
