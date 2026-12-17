@@ -281,6 +281,23 @@ class DeviceLibraryLinksTest {
         assertFalse("Automatic sharing requires the pairing's durable account consent", port.operations.contains("meshDeviceAccessApprove"))
     }
 
+    @Test fun peerCodeNeedsNoDirectoryEvenWhenOneIsConfigured() = runBlocking {
+        val store = Store()
+        val port = Port()
+        val invitation = DeviceLinkInvite("MC1-SYNTHETIC", "bluefin://connect/MC1-SYNTHETIC",
+            "23".repeat(32), 9_999_999, "01234-56789-ABCDE-FGHJK-MNPQRS")
+        port.pairingValue = DeviceLibraryPairing(seed, emptyList(), emptyList(), invitation)
+        port.configuredDirectory = JSONObject().put("service", "bluefin/connect/1")
+        port.exchange = { operation, _, _ ->
+            assertEquals("meshLibraryLinkStatus", operation)
+            JSONObject().put("notices", JSONArray())
+        }
+        val links = DeviceLibraryLinks(store, port, automaticRecovery = false)
+        links.advance()
+        assertEquals(listOf("meshLibraryLinkListen", "meshLibraryLinkStatus"), port.operations)
+        assertNull(links.offerCode.value)
+    }
+
     @Test fun freshPublisherPersistsAndReplaysItsOwnIdentityWithoutAnAccount() = runBlocking {
         val store = Store()
         val port = Port()

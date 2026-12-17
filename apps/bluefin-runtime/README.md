@@ -63,6 +63,41 @@ matching ffmpeg and ffprobe binaries. Otherwise normal Ferrofin encoder
 discovery applies. The staging script creates a native directory. It does
 not install system libraries, sign an installer or bundle an OS runtime.
 
+## Create a Linux preview archive
+
+The [Linux launcher](linux/README.md) uses an isolated loopback network by
+default. The optional `--online` switch applies to one launch. Use this
+packager with a reviewed x86-64 pair from the same source as the two
+Cargo lockfiles. It never executes the supplied binaries. It ships the two
+executables, launcher, instructions, source references and notices. The
+recipient installs the media tools and system libraries separately.
+
+Use Python 3.11+, GNU binutils, grep, GNU tar, xz, the build's Rust toolchain
+with rust-docs, and cargo-about 0.9.3. Prepare a public `SOURCE.txt` with
+the corresponding source URLs, build commands and any local modifications.
+Run these commands from the repository root with a fresh output directory.
+
+```sh
+cargo fetch --locked --manifest-path apps/bluefin-runtime/Cargo.toml
+cargo fetch --locked --manifest-path apps/bluefin-gpui/Cargo.toml
+python3 -B apps/bluefin-runtime/linux/notices.py /path/to/notices
+python3 -B apps/bluefin-runtime/linux/package.py /path/to/out \
+  --notices /path/to/notices --source-info /path/to/SOURCE.txt \
+  --runtime /path/to/Bluefin/bluefin --gpui /path/to/Bluefin/bluefin-gpui
+```
+
+The packager strips symbols, selects the standard x86-64 loader and masks
+absolute checkout and Cargo directory prefixes in diagnostic strings.
+For additional build directories, repeat `--build-root /absolute/path`.
+A reviewed repository rename of equal byte length can be applied with
+`--previous-owner NAME`. The scanner catches some sensitive strings.
+Review the complete archive and dependency notices before distribution.
+Check both ELF dependency lists and glibc requirements against the Linux
+README. Extract the archive into a fresh directory, verify its SHA-256 and
+run the lifecycle test below with both `Bluefin/libexec/` binaries.
+Launch the top-level `Bluefin/bluefin` with a disposable profile to check
+the default network namespace. No command here signs or publishes a release.
+
 ## Test the lifecycle
 
 Run the unit tests and build the debug launcher from the repository root.

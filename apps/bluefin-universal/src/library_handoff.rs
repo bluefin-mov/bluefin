@@ -165,11 +165,12 @@ impl Book {
         operation: &str,
         installation: [u8; 32],
         peer: Peer,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !valid_peer(peer) {
             return Err(invalid());
         }
         let mut matched = false;
+        let mut changed = false;
         for intent in self
             .intents
             .iter_mut()
@@ -179,12 +180,13 @@ impl Book {
             if intent.cancelled || intent.peer.is_some_and(|saved| saved != peer) {
                 return Err(invalid());
             }
+            changed |= intent.peer.is_none();
             intent.peer = Some(peer);
         }
         if !matched {
             return Err(invalid());
         }
-        Ok(())
+        Ok(changed)
     }
     pub(crate) fn ready(
         &self,
@@ -416,7 +418,8 @@ mod tests {
         book.capture(op.clone(), [2; 32], None).unwrap();
         book.capture(op.clone(), [2; 32], Some(("later-account".into(), route())))
             .unwrap();
-        book.bind(&op, [2; 32], peer()).unwrap();
+        assert!(book.bind(&op, [2; 32], peer()).unwrap());
+        assert!(!book.bind(&op, [2; 32], peer()).unwrap());
         assert!(book.ready(&op, [2; 32], peer()).unwrap());
         assert!(
             book.offers([2; 32], &[peer()], Some("later-account"))

@@ -347,7 +347,7 @@ pub(crate) async fn public_read(input: &Value, signal: &AbortSignal) -> Result<V
             sports::complete(input, &data, (js_sys::Date::now() / 1000.) as u64)
         }
         operation if operation.starts_with("freeLibrary") => library(input, signal).await,
-        _ => Err("Connect a Bluefin library to use this feature.".into()),
+        _ => Err("Connect a bluefin library to use this feature.".into()),
     }
 }
 

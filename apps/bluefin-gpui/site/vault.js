@@ -47,8 +47,8 @@ export async function openProfile(draft, onConflict, discover = false) {
   const id = saved ? decode(saved.id) : draft?.id
   const credential = creating
     ? await navigator.credentials.create({ publicKey: {
-        ...options, rp: { id: rpId, name: 'Bluefin' },
-        user: { id: random(32), name: 'Bluefin ' + url64(random(5)), displayName: 'Bluefin' },
+        ...options, rp: { id: rpId, name: 'bluefin' },
+        user: { id: random(32), name: 'bluefin ' + url64(random(5)), displayName: 'bluefin' },
         pubKeyCredParams: [-7, -257].map(alg => ({ type: 'public-key', alg })),
         authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
         attestation: 'none'

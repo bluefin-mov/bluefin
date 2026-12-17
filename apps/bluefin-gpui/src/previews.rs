@@ -126,6 +126,33 @@ pub struct Cache {
     images: HashMap<String, Option<Arc<RenderImage>>>,
     pending: Vec<(String, Job<image::RgbaImage>)>,
     queue: VecDeque<String>,
+    nearby: VecDeque<String>,
+}
+fn near_viewport(bounds: gpui::Bounds<gpui::Pixels>, clip: gpui::Bounds<gpui::Pixels>) -> bool {
+    if clip.size.width <= gpui::px(0.) || clip.size.height <= gpui::px(0.) {
+        return false;
+    }
+    let mut ahead = clip;
+    let x = (clip.size.width * 0.6).min(gpui::px(550.));
+    let y = (clip.size.height * 0.8).min(gpui::px(620.));
+    ahead.origin.x -= x * 0.5;
+    ahead.origin.y -= y * 0.35;
+    ahead.size.width += x * 1.5;
+    ahead.size.height += y * 1.35;
+    bounds.intersects(&ahead)
+}
+#[test]
+fn prefetch_window_loads_adjacent_shelves_but_skips_distant_art() {
+    use gpui::{Bounds, point, px, size};
+    let clip = Bounds::new(point(px(0.), px(0.)), size(px(390.), px(700.)));
+    let near = |x, y| {
+        near_viewport(
+            Bounds::new(point(px(x), px(y)), size(px(120.), px(180.))),
+            clip,
+        )
+    };
+    assert!(near(415., 80.) && near(40., 810.));
+    assert!(!near(900., 0.) && !near(40., 1400.));
 }
 fn catalog_backdrop(url: &str) -> bool {
     url.starts_with("https://image.tmdb.org/t/p/w780/")
@@ -134,7 +161,7 @@ fn catalog_backdrop(url: &str) -> bool {
 impl Cache {
     #[cfg(all(test, feature = "render-tests"))]
     pub fn loading(&self) -> bool {
-        !self.pending.is_empty() || !self.queue.is_empty()
+        !self.pending.is_empty() || !self.queue.is_empty() || !self.nearby.is_empty()
     }
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
         self.image_url(tile.preview.as_deref()?)
@@ -147,11 +174,20 @@ impl Cache {
     }
     pub fn leave(&mut self) {
         self.queue.clear();
+        self.nearby.clear();
         self.pending.clear();
     }
     fn pump(&mut self, cx: &mut Context<Bluefin>) {
         while self.pending.len() < 4 {
-            let Some(url) = self.queue.pop_front() else {
+            // Visible work gets all four slots. Allow at most two speculative
+            // reads so a sudden scroll can start work without waiting.
+            let Some(url) = self.queue.pop_front().or_else(|| {
+                if self.pending.len() < 2 {
+                    self.nearby.pop_front()
+                } else {
+                    None
+                }
+            }) else {
                 break;
             };
             let key = url.clone();
@@ -209,8 +245,8 @@ impl Cache {
             || self.queue.iter().any(|k| k == key)
             || self.pending.iter().any(|(k, _)| k == key)
     }
-    // Offscreen shelves can contain hundreds of rows. Start requests only
-    // when an actual placeholder intersects the window's current clip.
+    // Keep a loading sentinel on queued neighbors. Crossing into the actual
+    // viewport promotes a waiting cover even if another rail was queued first.
     pub fn visible(&self, tile: &Tile, cx: &Context<Bluefin>) -> Option<impl IntoElement + use<>> {
         self.visible_url(tile.preview.clone()?, cx)
     }
@@ -231,7 +267,13 @@ impl Cache {
             gpui::canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
-                    if !bounds.intersects(&window.content_mask().bounds) {
+                    let clip = window.content_mask().bounds;
+                    let visible = bounds.intersects(&clip);
+                    if !visible
+                        && (super::attached::large_art(&url)
+                            || catalog_backdrop(&url)
+                            || !near_viewport(bounds, clip))
+                    {
                         return;
                     }
                     cx.defer(move |cx| {
@@ -253,6 +295,16 @@ impl Cache {
                             {
                                 return;
                             }
+                            if !visible {
+                                if view.previews.nearby.len() < 8
+                                    && !view.previews.nearby.contains(&url)
+                                {
+                                    view.previews.nearby.push_back(url);
+                                    view.previews.pump(cx);
+                                }
+                                return;
+                            }
+                            view.previews.nearby.retain(|item| item != &url);
                             if super::attached::large_art(&url) {
                                 view.previews
                                     .queue

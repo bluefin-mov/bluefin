@@ -285,7 +285,7 @@ struct ConnectedAppsView: View {
             } header: {
                 Text("Live TV and sports")
             } footer: {
-                Text("Open a provider to sign in and check access. Account connections supported inside Bluefin are managed separately.")
+                Text("Open a provider to sign in and check access. Account connections supported inside bluefin are managed separately.")
             }
             Section { NavigationLink("Libraries and rights", destination: AuthorizedUseView()) }
         }.navigationTitle("Streaming apps")

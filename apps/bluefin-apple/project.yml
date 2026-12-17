@@ -75,7 +75,7 @@ targets:
             CFBundleURLSchemes: [bluefin]
           - CFBundleURLName: Bluefin widget navigation
             CFBundleURLSchemes: [bluefin-widget]
-        CFBundleDisplayName: Bluefin
+        CFBundleDisplayName: bluefin
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
@@ -166,7 +166,7 @@ targets:
     info:
       path: tvOS-Info.plist
       properties:
-        CFBundleDisplayName: Bluefin
+        CFBundleDisplayName: bluefin
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
@@ -219,7 +219,7 @@ targets:
     info:
       path: TopShelf/Info.plist
       properties:
-        CFBundleDisplayName: Bluefin Top Shelf
+        CFBundleDisplayName: bluefin Top Shelf
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
@@ -276,7 +276,7 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: Bluefin secure connection
             CFBundleURLSchemes: [bluefin]
-        CFBundleDisplayName: Bluefin
+        CFBundleDisplayName: bluefin
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
@@ -330,7 +330,7 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: Bluefin secure connection
             CFBundleURLSchemes: [bluefin]
-        CFBundleDisplayName: Bluefin
+        CFBundleDisplayName: bluefin
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
@@ -385,7 +385,7 @@ targets:
     info:
       path: Watch/Info.plist
       properties:
-        CFBundleDisplayName: Bluefin
+        CFBundleDisplayName: bluefin
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"

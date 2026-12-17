@@ -107,6 +107,18 @@ import SwiftUI
     @Published private(set) var presentationRate: Float = 1
     @Published private(set) var source: MediaSource?
     @Published private(set) var selectedAudioStreamIndex: Int?
+    var isKaraokeSong: Bool {
+        guard item.Type == "Audio", publicLiveContext == nil else { return false }
+        if let source = freeLibraryItem {
+            guard source.kind == "audio",
+                  !["librivox", "internet-archive", "podcasts", "radio-browser"].contains(source.sourceId) else { return false }
+        }
+        return !(item.Genres ?? []).contains { genre in
+            let key = genre.lowercased().filter { $0.isLetter }
+            return ["audiobook", "podcast", "spokenword"].contains(where: { key.contains($0) })
+        }
+    }
+
     var audioSourceStream: MediaStream? {
         AudioQualitySummary.selectedStream(source: source, index: selectedAudioStreamIndex)
     }

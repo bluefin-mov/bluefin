@@ -50,7 +50,7 @@ function directions() {
   ]
   return [
     'In Chrome or Edge, click the install icon in the address bar, or open the browser menu.',
-    'Choose Install Bluefin or Install this site as an app. If your browser has no install option, bookmark this page.'
+    'Choose Install bluefin or Install this site as an app. If your browser has no install option, bookmark this page.'
   ]
 }
 

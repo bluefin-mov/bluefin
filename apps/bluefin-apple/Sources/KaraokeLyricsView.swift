@@ -145,7 +145,7 @@ struct KaraokeMicrophoneControls: View {
             Label(microphone.status, systemImage: microphone.isMonitoring ? "mic.fill" : "mic.slash.fill")
                 .font(.caption).foregroundStyle(microphone.isMonitoring ? BluefinStyle.accent : .secondary)
             #if os(iOS)
-            Text("For your TV, open Bluefin’s Sing controls on Apple TV and choose Connect iPhone microphone.")
+            Text("For your TV, open bluefin’s Karaoke controls on Apple TV and choose Connect iPhone microphone.")
                 .font(.caption).foregroundStyle(.secondary)
             #endif
         }.onDisappear { microphone.stop() }

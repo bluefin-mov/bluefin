@@ -1,12 +1,12 @@
 //! Bluefin native client core. Upstream attribution and GPL license remain at repository root.
-use reqwest::{Method, blocking::Client};
-use serde_json::{Value, json};
+use reqwest::{blocking::Client, Method};
+use serde_json::{json, Value};
 use std::{
-    ffi::{CString, c_char},
+    ffi::{c_char, CString},
     io::Read,
     sync::{
-        OnceLock,
         atomic::{AtomicUsize, Ordering},
+        OnceLock,
     },
     time::Duration,
 };
@@ -71,6 +71,7 @@ pub fn response_size_limit(operation: &str) -> usize {
     }
 }
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static INVITE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static HTTP_CLIENT: OnceLock<Result<Client>> = OnceLock::new();
 type Result<T> = std::result::Result<T, String>;
 fn err(s: &str) -> String {
@@ -326,7 +327,7 @@ impl<'a> Api<'a> {
         }
     }
 }
-use bluefin_mesh_connect::account::{MESH_PASSKEY_REQUIRED, mesh_passkey_required};
+use bluefin_mesh_connect::account::{mesh_passkey_required, MESH_PASSKEY_REQUIRED};
 fn response_json(response: reqwest::blocking::Response) -> Result<Value> {
     if !response.status().is_success() {
         return Err(format!(
@@ -935,6 +936,7 @@ pub fn call(v: &Value) -> Result<Value> {
     if matches!(
         op,
         "meshDeviceLinkPublicIdentity"
+            | "meshDeviceLinkResolveManual"
             | "meshDeviceLinkIssue"
             | "meshDeviceLinkStatus"
             | "meshDeviceLinkPersisted"
@@ -1458,10 +1460,10 @@ fn array_items(v: Value) -> Result<Value> {
         Err(err("Invalid home response"))
     }
 }
-struct Lease;
+struct Lease(&'static AtomicUsize);
 impl Drop for Lease {
     fn drop(&mut self) {
-        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 #[allow(deprecated)] // fetch_update supports Apple stable and NAS toolchains.
@@ -1536,7 +1538,19 @@ fn envelope(input: &[u8]) -> Value {
         ) {
             return call(&v);
         }
-        if ACTIVE
+        // Match Swift's bounded presentation queue. A pending network lookup
+        // must leave room to create, persist and render a local invitation.
+        let active = match v["operation"].as_str() {
+            Some(
+                "meshIdentityCreate"
+                | "meshDeviceLinkIssue"
+                | "meshDeviceLinkStatus"
+                | "meshDeviceLinkPersisted"
+                | "bluefinQr",
+            ) => &INVITE_ACTIVE,
+            _ => &ACTIVE,
+        };
+        if active
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 4).then_some(n + 1)
             })
@@ -1544,7 +1558,7 @@ fn envelope(input: &[u8]) -> Value {
         {
             return Err(err("Client busy"));
         }
-        let _lease = Lease;
+        let _lease = Lease(active);
         call(&v)
     })();
     match r {
@@ -1582,7 +1596,7 @@ pub fn decode_mesh_qr_image(input: &[u8]) -> Value {
     {
         return json!({"ok":false,"error":"Client busy"});
     }
-    let _lease = Lease;
+    let _lease = Lease(&ACTIVE);
     match mesh_onboarding::image(input) {
         Ok(value) => json!({"ok":true,"value":value}),
         Err(error) => json!({"ok":false,"error":error}),

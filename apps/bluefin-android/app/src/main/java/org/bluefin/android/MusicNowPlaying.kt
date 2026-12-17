@@ -62,10 +62,31 @@ import kotlinx.coroutines.launch
     }
 }
 
+internal fun audioQuality(mime: String?, bitrate: Int): String {
+    val codec = when (mime) {
+        "audio/mp4a-latm" -> "AAC"
+        "audio/mpeg" -> "MP3"
+        "audio/raw" -> "PCM"
+        "audio/opus" -> "Opus"
+        else -> mime?.takeIf { it.startsWith("audio/") }?.substringAfter('/')?.uppercase()
+    }
+    val rate = if (bitrate >= 1000) "${(bitrate.toLong() + 500) / 1000} kbps"
+        else if (bitrate > 0) "$bitrate bps" else null
+    return listOfNotNull(codec, rate).joinToString(" · ")
+}
+
+private fun Player.selectedAudioQuality(): String {
+    if (!isCommandAvailable(Player.COMMAND_GET_TRACKS)) return ""
+    val group = currentTracks.groups.singleOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected } ?: return ""
+    val index = (0 until group.length).singleOrNull { group.isTrackSelected(it) } ?: return ""
+    val format = group.getTrackFormat(index)
+    return audioQuality(format.sampleMimeType, format.averageBitrate)
+}
+
 private data class MusicDisplay(
     val title: String = "", val artist: String = "", val playing: Boolean = false,
     val position: Long = 0, val duration: Long = 0, val volume: Float = 1f,
-    val previous: Boolean = false, val next: Boolean = false
+    val previous: Boolean = false, val next: Boolean = false, val quality: String = ""
 )
 
 @Composable private fun musicDisplay(player: Player?): MusicDisplay {
@@ -78,7 +99,7 @@ private data class MusicDisplay(
                     player.currentPosition.coerceAtLeast(0),
                     player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0,
                     player.volume.coerceIn(0f, 1f), MusicService.current()?.canNavigate(-1) == true,
-                    MusicService.current()?.canNavigate(1) == true)
+                    MusicService.current()?.canNavigate(1) == true, player.selectedAudioQuality())
             }.onSuccess { value = it }
             delay(200)
         }
@@ -198,6 +219,7 @@ private fun musicTime(milliseconds: Long): String {
                 fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val artist = display.artist.ifBlank { subtitle }
             if (artist.isNotBlank()) Text(artist, style = MaterialTheme.typography.titleMedium)
+            if (display.quality.isNotBlank()) Text(display.quality, style = MaterialTheme.typography.bodyMedium)
             if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodySmall)
         }
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -205,7 +227,7 @@ private fun musicTime(milliseconds: Long): String {
                 TransportIcon(R.drawable.bluefin_collapse, "Collapse Now Playing", true, compact = true, action = collapse)
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                     if (track == null) Text("Now Playing", style = MaterialTheme.typography.titleMedium)
-                    else FilledTonalButton(onClick = { singing = !singing }) { Text(if (singing) "Done" else "Sing") }
+                    else FilledTonalButton(onClick = { singing = !singing }) { Text(if (singing) "Done" else "Karaoke") }
                 }
                 TransportIcon(R.drawable.bluefin_stop, "Stop music", true, compact = true, action = stop)
             }

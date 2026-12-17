@@ -16,7 +16,7 @@ struct IrohSettingsView: View {
         BluefinForm {
             Section("Account connection") {
                 if store.session?.meshSessionId != nil {
-                    Label("Library and playback use the Bluefin mesh", systemImage: "checkmark.shield")
+                    Label("Library and playback use the bluefin mesh", systemImage: "checkmark.shield")
                 } else {
                     Label("Library uses the server address", systemImage: "server.rack")
                 }

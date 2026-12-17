@@ -15,6 +15,7 @@ default = ["ui", "direct"]
 ui = ["dep:eframe", "dep:image"]
 direct = ["dep:bluefin-iroh-modern"]
 vega-device-links = []
+bundled-connect-policy = []
 # Verified installed TV origins use their own protected platform custody module.
 tv-web-host = []
 

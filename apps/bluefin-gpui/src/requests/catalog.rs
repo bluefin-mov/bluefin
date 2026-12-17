@@ -226,117 +226,299 @@ impl Owner {
             .filter(|t| identity(t) == Some(id))
             .ok_or_else(|| "No library match".into())
     }
-    pub(super) async fn offers(&self, id: Id, country: String) -> Result<Vec<Offer>, String> {
-        let (kind, key, ..) = path(id).ok_or("Missing identity")?;
-        let value=match self{
-            Self::Apple=>attached::request(json!({"op":"catalogOffers","kind":kind,"id":key,"source":"tmdb","country":country})).await?,
-            Self::Library(s)=>protocol::request(&s.base,&s.token,"GET","Bluefin/Catalog/Offers",&[("kind",kind.into()),("id",key.clone()),("source","tmdb".into()),("country",country.clone())],None).await?,
+    pub(super) async fn offers(
+        &self,
+        id: Id,
+        country: Option<CountryCode>,
+    ) -> Result<Vec<Link>, String> {
+        let (kind, key, shelf, _) = path(id).ok_or("Missing identity")?;
+        let source = match shelf {
+            Shelf::Music => "musicbrainz",
+            Shelf::Movies | Shelf::Series if country.is_some() => "tmdb",
+            _ => return Ok(vec![]),
         };
-        Ok(destinations(&value, kind, &key, &country))
+        let kind = if kind == "album" {
+            "releaseGroup"
+        } else {
+            kind
+        };
+        let value = match self {
+            Self::Apple => {
+                attached::request(json!({"op":"catalogOffers","kind":kind,"id":key,
+                "source":source,"country":country}))
+                .await?
+            }
+            Self::Library(s) => {
+                let mut params = vec![
+                    ("kind", kind.into()),
+                    ("id", key.clone()),
+                    ("source", source.into()),
+                ];
+                if let Some(code) = &country {
+                    params.push(("country", code.to_string()));
+                }
+                protocol::request(
+                    &s.base,
+                    &s.token,
+                    "GET",
+                    "Bluefin/Catalog/Offers",
+                    &params,
+                    None,
+                )
+                .await?
+            }
+        };
+        Ok(destinations(&value, kind, &key, country.as_ref()))
     }
 }
-pub(super) struct Offer {
-    pub label: String,
-    pub url: String,
-    pub expires: u64,
+
+fn unique_id<'a>(item: &'a Value, source: &str) -> Option<&'a str> {
+    let mut ids = item["identity"]["ids"].as_array()?.iter().filter(|entry| {
+        entry["source"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(source))
+    });
+    let id = ids.next()?["id"].as_str()?;
+    ids.next().is_none().then_some(id)
 }
-fn destinations(response: &Value, kind: &str, key: &str, country: &str) -> Vec<Offer> {
-    let matches = |r: &Value| {
-        r["country"] == country
-            && r["identity"]["kind"] == kind
-            && r["identity"]["ids"].as_array().is_some_and(|ids| {
-                ids.iter()
-                    .filter(|id| id["source"] == "tmdb")
-                    .map(|id| id["id"].as_str())
-                    .eq([Some(key)])
-            })
-    };
-    if response["schemaVersion"] != 1 || !matches(response) {
+
+fn destinations(
+    response: &Value,
+    kind: &str,
+    key: &str,
+    country: Option<&CountryCode>,
+) -> Vec<Link> {
+    let video = matches!(kind, "movie" | "series");
+    let source = if video { "tmdb" } else { "musicbrainz" };
+    let market = json!(country);
+    if response["schemaVersion"] != 1
+        || response["country"] != market
+        || response["identity"]["kind"] != kind
+        || unique_id(response, source) != Some(key)
+    {
         return vec![];
     }
     let now = chrono::Utc::now().timestamp() as u64;
     let mut seen = BTreeSet::new();
-    response["offers"]
+    let mut links = vec![];
+    for r in response["offers"]
         .as_array()
         .into_iter()
         .flatten()
         .take(300)
-        .filter_map(|r| {
-            if !matches(r)
-                || r["evidence"]["regionVerified"] != true
-                || r["evidence"]["availableSince"].as_u64().unwrap_or(0) > now
-            {
-                return None;
+    {
+        let exact = r["identity"]["kind"] == kind && unique_id(r, source) == Some(key);
+        // A release may only stand for an album through its explicit parent.
+        let edition = kind == "releaseGroup"
+            && r["identity"]["kind"] == "release"
+            && unique_id(r, "musicbrainz-release-group") == Some(key)
+            && unique_id(r, "musicbrainz")
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|id| !id.is_nil());
+        let evidence = &r["evidence"];
+        let regional =
+            country.is_some() && r["country"] == market && evidence["regionVerified"] == true;
+        let relationship = !video
+            && r["country"].is_null()
+            && evidence["regionVerified"] == false
+            && evidence["source"] == "musicbrainz";
+        if !(exact || edition)
+            || !(regional || relationship)
+            || !(evidence["availableSince"].is_null()
+                || evidence["availableSince"]
+                    .as_u64()
+                    .is_some_and(|t| t <= now))
+        {
+            continue;
+        }
+        let expires = if evidence["expiresAt"].is_null() {
+            u64::MAX
+        } else {
+            evidence["expiresAt"].as_u64().unwrap_or(0)
+        };
+        if expires <= now {
+            continue;
+        }
+        let Some(service) = r["service"]["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 80 && !s.chars().any(char::is_control))
+        else {
+            continue;
+        };
+        let action = match r["accessType"].as_str() {
+            _ if relationship => "Check availability",
+            Some("subscription") => "Subscription",
+            Some("free") => "Free",
+            Some("ads") => "With ads",
+            Some("rent") => "Rent",
+            Some("buy") => "Buy",
+            Some("addon") => "Add-on",
+            Some("other") if !video => "Store page",
+            _ => continue,
+        };
+        let Some(targets) = r["destinations"].as_array() else {
+            continue;
+        };
+        let direct = targets
+            .iter()
+            .take(16)
+            .filter(|d| d["kind"] == "title" || d["kind"] == "player")
+            .find_map(|d| destination(d["url"].as_str()?, service, kind, country, r));
+        let link = if let Some(url) = direct {
+            Link {
+                expires,
+                kind: if relationship || action == "Store page" {
+                    Kind::Listing
+                } else {
+                    Kind::Offer
+                },
+                ..Link::listing(service, action, url)
             }
-            let expires = r["evidence"]["expiresAt"].as_u64().unwrap_or(u64::MAX);
-            if expires <= now {
-                return None;
+        } else if video
+            && targets.is_empty()
+            && matches!(
+                evidence["source"].as_str(),
+                Some("tmdb" | "tmdb-watch-page")
+            )
+            && let Ok(id) = key.parse::<u64>()
+        {
+            // TMDB's API supplies provider names but no deep links. Its watch
+            // page is specific to this title and region and links onward.
+            let path = if kind == "movie" { "movie" } else { "tv" };
+            Link {
+                name: service.into(),
+                action: format!("{action} via TMDB"),
+                kind: Kind::Offer,
+                expires,
+                ..availability::watch_page(path, id, country)
             }
-            let service = r["service"]["name"].as_str()?.trim();
-            let access = match r["accessType"].as_str()? {
-                "subscription" => "Subscription",
-                "free" => "Free",
-                "ads" => "With ads",
-                "rent" => "Rent",
-                "buy" => "Buy",
-                _ => return None,
-            };
-            let label = format!("{service} · {access}");
-            if label.len() > 120 || seen.contains(&label) {
-                return None;
-            }
-            let url = r["destinations"]
-                .as_array()?
-                .iter()
-                .filter(|d| d["kind"] == "title" || d["kind"] == "player")
-                .find_map(|d| {
-                    let url = bluefin_catalog::tmdb_links::exact_destination(
-                        d["url"].as_str()?,
-                        service,
-                    )?;
-                    let mut u = url::Url::parse(&url).ok()?;
-                    // Retain the exact title path, excluding affiliate and tracking parameters.
-                    let path = u.path();
-                    if !match u.host_str()? {
-                        "tv.apple.com" => path.contains("/movie/") || path.contains("/show/"),
-                        "www.netflix.com" => {
-                            path.starts_with("/title/") || path.starts_with("/watch/")
-                        }
-                        "www.disneyplus.com" => {
-                            path.starts_with("/browse/")
-                                || path.starts_with("/movies/")
-                                || path.starts_with("/series/")
-                        }
-                        "www.hulu.com" => {
-                            path.starts_with("/movie/")
-                                || path.starts_with("/series/")
-                                || path.starts_with("/watch/")
-                        }
-                        "play.max.com" => path.starts_with("/movie/") || path.starts_with("/show/"),
-                        "www.paramountplus.com" => {
-                            path.starts_with("/movies/") || path.starts_with("/shows/")
-                        }
-                        "www.peacocktv.com" => path.starts_with("/watch/"),
-                        "tv.youtube.com" => {
-                            path.starts_with("/browse/") || path.starts_with("/watch/")
-                        }
-                        _ => false,
-                    } {
+        } else {
+            continue;
+        };
+        if seen.insert(link.label()) {
+            links.push(link);
+        }
+    }
+    links.sort_by_key(|l| l.kind != Kind::Offer);
+    links.truncate(24);
+    links
+}
+
+// Strip tracking and affiliate arguments, retaining only an identity-bearing
+// track selector. Never turn a search, sign-in, or arbitrary homepage into an offer.
+fn destination(
+    raw: &str,
+    service: &str,
+    kind: &str,
+    country: Option<&CountryCode>,
+    row: &Value,
+) -> Option<String> {
+    let url = bluefin_catalog::tmdb_links::exact_destination(raw, service)?;
+    let mut u = url::Url::parse(&url).ok()?;
+    let path = u.path();
+    let segments = path.trim_matches('/').split('/').collect::<Vec<_>>();
+    let host = u.host_str()?;
+    let video = matches!(kind, "movie" | "series");
+    let mut apple_path = None;
+    let mut track = None;
+    let valid = if video {
+        match host {
+            "tv.apple.com" => {
+                let format = if kind == "movie" { "movie" } else { "show" };
+                let parts = if segments.first().is_some_and(|s| s.len() == 2) {
+                    if country.is_some_and(|c| !c.as_str().eq_ignore_ascii_case(segments[0])) {
                         return None;
                     }
-                    u.set_query(None);
-                    u.set_fragment(None);
-                    Some(u.to_string())
-                })?;
-            seen.insert(label.clone());
-            Some(Offer {
-                label,
-                url,
-                expires,
-            })
-        })
-        .take(24)
-        .collect()
+                    &segments[1..]
+                } else {
+                    &segments[..]
+                };
+                parts.len() >= 2 && parts[0] == format
+            }
+            "www.netflix.com" => {
+                matches!(segments.as_slice(), ["title" | "watch", id] if numeric(id))
+                    && service.to_lowercase().contains("netflix")
+            }
+            "www.disneyplus.com" => {
+                path.starts_with("/browse/")
+                    || path.starts_with("/movies/")
+                    || path.starts_with("/series/")
+            }
+            "www.hulu.com" => {
+                path.starts_with("/movie/")
+                    || path.starts_with("/series/")
+                    || path.starts_with("/watch/")
+            }
+            "play.max.com" => path.starts_with("/movie/") || path.starts_with("/show/"),
+            "www.paramountplus.com" => path.starts_with("/movies/") || path.starts_with("/shows/"),
+            "www.peacocktv.com" => path.starts_with("/watch/"),
+            "tv.youtube.com" => path.starts_with("/browse/") || path.starts_with("/watch/"),
+            _ => false,
+        }
+    } else {
+        let entity = match kind {
+            "artist" => "artist",
+            "releaseGroup" | "release" => "album",
+            "recording" => "track",
+            _ => return None,
+        };
+        match host {
+            "open.spotify.com" if service == "Spotify" => {
+                matches!(segments.as_slice(), [part, id] if *part == entity && spotify_id(id))
+            }
+            "tidal.com" | "listen.tidal.com" if service == "Tidal" => {
+                matches!(segments.as_slice(), [part, id] | ["browse",part,id] if *part == entity && numeric(id))
+            }
+            "music.apple.com" | "itunes.apple.com"
+                if matches!(service, "Apple Music" | "iTunes Store") =>
+            {
+                let [region, part, .., id] = segments.as_slice() else {
+                    return None;
+                };
+                let market = CountryCode::parse(region).ok()?;
+                if country.is_some_and(|c| !c.as_str().eq_ignore_ascii_case(region)) {
+                    return None;
+                }
+                // Omit the changeable slug. The storefront, type and exact
+                // IDs are the only parts admitted by both mobile hosts.
+                apple_path = Some(format!("/{}/{part}/{id}", market.lower()));
+                let id = id.strip_prefix("id").unwrap_or(id);
+                if !numeric(id) {
+                    return None;
+                }
+                let target = if entity == "track" && *part == "album" {
+                    let mut selectors = u.query_pairs().filter(|(key, _)| key == "i");
+                    let value = selectors.next()?.1.into_owned();
+                    if !numeric(&value) || selectors.next().is_some() {
+                        return None;
+                    }
+                    track = Some(value);
+                    track.as_deref()?
+                } else if (*part == entity || entity == "track" && *part == "song")
+                    && !u.query_pairs().any(|(name, _)| name == "i")
+                {
+                    id
+                } else {
+                    return None;
+                };
+                row["evidence"]["source"] != "itunes" || unique_id(row, "itunes") == Some(target)
+            }
+            _ => false,
+        }
+    };
+    if !valid {
+        return None;
+    }
+    if let Some(path) = apple_path {
+        u.set_path(&path);
+    }
+    u.set_query(None);
+    u.set_fragment(None);
+    if let Some(id) = track {
+        u.query_pairs_mut().append_pair("i", &id);
+    }
+    Some(u.into())
 }
 impl Directory {
     pub fn allows_preview(&self, url: &str) -> bool {
@@ -510,10 +692,27 @@ mod tests {
         let mut response = json!({"schemaVersion":1,"country":"US","identity":identity,
             "offers":[{"identity":identity,"country":"US","service":{"name":"Netflix"},"accessType":"subscription",
              "evidence":{"regionVerified":true},"destinations":[{"kind":"title","url":"https://www.netflix.com/title/601?at=tracking"}]}]});
-        let check = |r: &Value| destinations(r, "movie", "603", "US");
+        let check =
+            |r: &Value| destinations(r, "movie", "603", Some(&CountryCode::parse("US").unwrap()));
         assert_eq!(check(&response)[0].url, "https://www.netflix.com/title/601");
-        assert!(destinations(&response, "series", "603", "US").is_empty());
-        assert!(destinations(&response, "movie", "603", "GB").is_empty());
+        assert!(
+            destinations(
+                &response,
+                "series",
+                "603",
+                Some(&CountryCode::parse("US").unwrap())
+            )
+            .is_empty()
+        );
+        assert!(
+            destinations(
+                &response,
+                "movie",
+                "603",
+                Some(&CountryCode::parse("GB").unwrap())
+            )
+            .is_empty()
+        );
         response["offers"][0]["evidence"]["expiresAt"] = json!(1);
         assert!(check(&response).is_empty());
         response["offers"][0]["evidence"]["expiresAt"] = Value::Null;
@@ -526,6 +725,100 @@ mod tests {
             assert!(check(&response).is_empty());
         }
     }
+    #[test]
+    fn musicbrainz_links_do_not_invent_terms_or_promote_an_unrelated_edition() {
+        let parent = "b28eb003-6292-453d-b934-607123a29e45";
+        let child = "b28eb003-6292-453d-b934-607123a29e46";
+        let mut body = json!({
+            "schemaVersion":1,"country":"GB","identity":{"kind":"releaseGroup","ids":[{"source":"musicbrainz","id":parent}]},
+            "offers":[{"country":null,"identity":{"kind":"release","ids":[{"source":"musicbrainz","id":child},
+                {"source":"musicbrainz-release-group","id":parent}]},"service":{"name":"Spotify"},
+                "accessType":"subscription","evidence":{"source":"musicbrainz","regionVerified":false},
+                "destinations":[{"kind":"title","url":"https://open.spotify.com/album/4jCfaVz7SkHjUGTAdIzOZK?si=token"}]}]
+        });
+        let parse = |data: &Value| {
+            destinations(
+                data,
+                "releaseGroup",
+                parent,
+                Some(&CountryCode::parse("GB").unwrap()),
+            )
+        };
+        let rows = parse(&body);
+        assert_eq!(rows[0].kind, Kind::Listing);
+        assert_eq!(rows[0].action, "Check availability");
+        assert_eq!(
+            rows[0].url,
+            "https://open.spotify.com/album/4jCfaVz7SkHjUGTAdIzOZK"
+        );
+        body["offers"][0]["identity"]["ids"][1]["id"] = json!(child);
+        assert!(parse(&body).is_empty());
+        body["offers"][0]["identity"]["ids"][1]["id"] = json!(parent);
+        for bad in [
+            "https://open.spotify.com/track/4jCfaVz7SkHjUGTAdIzOZK",
+            "https://open.spotify.com.invalid/album/4jCfaVz7SkHjUGTAdIzOZK",
+            "https://open.spotify.com/search/title",
+        ] {
+            body["offers"][0]["destinations"][0]["url"] = json!(bad);
+            assert!(parse(&body).is_empty());
+        }
+    }
+
+    #[test]
+    fn regional_track_purchases_keep_the_selector_and_drop_tracking() {
+        let id = "b28eb003-6292-453d-b934-607123a29e46";
+        let mut body = json!({"schemaVersion":1,"country":"GB",
+            "identity":{"kind":"recording","ids":[{"source":"musicbrainz","id":id}]},
+            "offers":[{"country":"GB","identity":{"kind":"recording","ids":[{"source":"musicbrainz","id":id},{"source":"itunes","id":"981"}]},
+            "service":{"name":"iTunes Store"},"accessType":"buy","evidence":{"regionVerified":true,"source":"itunes"},
+            "destinations":[{"kind":"title","url":"https://music.apple.com/gb/album/name/47?at=tracking&i=981#ads"}]}]});
+        let parse = |data: &Value| {
+            destinations(
+                data,
+                "recording",
+                id,
+                Some(&CountryCode::parse("GB").unwrap()),
+            )
+        };
+        let rows = parse(&body);
+        assert_eq!(rows[0].kind, Kind::Offer);
+        assert_eq!(rows[0].action, "Buy");
+        assert_eq!(rows[0].url, "https://music.apple.com/gb/album/47?i=981");
+        for bad in [
+            "https://music.apple.com/us/album/name/47?i=981",
+            "https://music.apple.com/gb/album/name/47?i=982",
+            "https://music.apple.com/gb/album/name/47",
+            "https://music.apple.com/gb/album/name/47?i=981&i=982",
+        ] {
+            body["offers"][0]["destinations"][0]["url"] = json!(bad);
+            assert!(parse(&body).is_empty());
+        }
+    }
+
+    #[test]
+    fn confirmed_provider_without_deep_link_goes_to_typed_regional_comparison() {
+        let identity = json!({"kind":"series","ids":[{"source":"tmdb","id":"42"}]});
+        let mut body = json!({"schemaVersion":1,"country":"CA","identity":identity,
+            "offers":[{"identity":identity,"country":"CA","service":{"name":"Example"},
+            "accessType":"subscription","evidence":{"source":"tmdb","regionVerified":true},"destinations":[]}]});
+        let parse = |data: &Value| {
+            destinations(
+                data,
+                "series",
+                "42",
+                Some(&CountryCode::parse("CA").unwrap()),
+            )
+        };
+        let rows = parse(&body);
+        assert_eq!(
+            rows[0].url,
+            "https://www.themoviedb.org/tv/42/watch?locale=CA"
+        );
+        assert_eq!(rows[0].action, "Subscription via TMDB");
+        body["offers"][0]["evidence"]["regionVerified"] = json!(false);
+        assert!(parse(&body).is_empty());
+    }
+
     #[cfg(all(target_os = "linux", feature = "render-tests"))]
     #[cfg(all(feature = "render-tests", target_os = "linux"))]
     #[test]
@@ -681,7 +974,10 @@ mod tests {
                         .iter()
                         .any(|t| identity(t) == Some(record.id))
                 );
-                let offers = owner.offers(record.id, "US".into()).await.unwrap();
+                let offers = owner
+                    .offers(record.id, CountryCode::parse("US").ok())
+                    .await
+                    .unwrap();
                 assert!(!offers.is_empty());
                 println!(
                     "{} titles, {} credits, {} related projects, {} exact handoffs",

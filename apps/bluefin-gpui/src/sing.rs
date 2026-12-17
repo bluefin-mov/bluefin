@@ -1,5 +1,5 @@
 //! Shared Now Playing view for songs. The selected player owns all transport
-//! commands. Sing never requests public lyric matches or stores voice samples.
+//! commands. Karaoke checks local lyrics first. LRCLIB requires queue consent.
 use super::*;
 use audio::Output;
 use bluefin_universal::{
@@ -10,7 +10,14 @@ use std::time::Duration;
 use uuid::Uuid;
 
 mod audio;
+pub(crate) use audio::karaoke_song;
+mod lrclib;
+mod lyric_sources;
 mod lyrics;
+mod music;
+mod now_playing;
+use music::Button;
+pub(super) use music::Music;
 #[cfg(not(target_os = "tvos"))]
 mod slider;
 
@@ -21,6 +28,9 @@ enum Control {
     Follow,
     Line(usize),
     Paste,
+    Online(bool),
+    Retry,
+    Source,
     Prepare,
     Cancel,
     Mic,
@@ -42,11 +52,11 @@ pub(super) struct Panel {
     slider: slider::Slider,
     monitor: audio::Monitor,
     lyrics: lyrics::Lyrics,
+    sources: lyric_sources::Sources,
     controls: Vec<Control>,
     focus: Option<Control>,
     notice: String,
-    paste: Option<gpui::Task<()>>,
-    wake: Option<gpui::Task<()>>,
+    paste: Option<(Uuid, gpui::Task<()>)>,
 }
 
 // The request ID belongs to the operation, even while waiting for the
@@ -61,6 +71,17 @@ impl Drop for Pending {
 }
 
 impl Panel {
+    // Only the mode and explicit queue consent survive a change of track.
+    // Dropping every outstanding job also retires late completions.
+    fn next_track(&mut self) {
+        let online = self.sources.online;
+        *self = Self {
+            open: self.open,
+            ..Self::default()
+        };
+        self.sources.online = online;
+    }
+
     fn sync(&mut self, player: &instance::Player, state: &Output, cx: &mut Context<Bluefin>) {
         if let instance::Player::Library(_, session) = player
             && let Some(plan) = &state.status.plan
@@ -72,14 +93,11 @@ impl Panel {
             let item = plan.item.id;
             let source = plan.media_source.clone();
             let s = session.clone();
-            *self = Self {
-                open: true,
-                owner: Some((item, source.clone())),
-                request: Some(instance::run(async move {
-                    Ok(sing::load(&s, item, &source).await)
-                })),
-                ..Default::default()
-            };
+            self.next_track();
+            self.owner = Some((item, source.clone()));
+            self.request = Some(instance::run(async move {
+                Ok(sing::load(&s, item, &source).await)
+            }));
         }
         if let Some(job) = &mut self.request {
             job.notify_on_completion(cx);
@@ -92,16 +110,10 @@ impl Panel {
                         self.vocals = song.vocals;
                         // A completed preparation replaces the center controls.
                         // Keep "Original" truthful until a lead level is selected.
-                        if self.vocals
-                            && self.center != 0
-                            && let Some(plan) = &state.status.plan
-                            && player.reduce(&plan.play_session, 0)
-                        {
+                        if self.vocals && self.center != 0 && player.reduce_for(state, 0) {
                             self.center = 0;
                         }
-                        if !song.lines.is_empty() {
-                            self.lyrics.replace(song.lines, cx);
-                        }
+                        self.library_lyrics(song, state.status.duration, cx);
                     }
                     Err(e) => self.notice = e,
                 }
@@ -144,24 +156,37 @@ impl Panel {
 
     fn paste(&mut self, duration: f64, cx: &mut Context<Bluefin>) {
         let clipboard = cx.read_from_clipboard_async();
-        self.paste = Some(cx.spawn(async move |weak, cx| {
-            let lines = clipboard
-                .await
-                .ok()
-                .flatten()
-                .and_then(|c| c.text())
-                .and_then(|text| lyrics::imported(&text, duration));
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(lines) = lines {
-                    this.sing.lyrics.replace(lines, cx);
-                    this.sing.notice = "Pasted lyrics stay on this device for this session.".into();
-                } else {
-                    this.sing.notice =
-                        "Copy timed LRC text for this song, then paste again.".into();
-                }
-                cx.notify();
-            });
-        }));
+        let id = Uuid::new_v4();
+        self.paste = Some((
+            id,
+            cx.spawn(async move |weak, cx| {
+                let lines = clipboard
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.text())
+                    .and_then(|text| lyric_sources::import(&text, duration));
+                let _ = weak.update(cx, |this, cx| {
+                    if this
+                        .sing
+                        .paste
+                        .as_ref()
+                        .is_none_or(|(pending, _)| *pending != id)
+                    {
+                        return;
+                    }
+                    if let Some(lines) = lines {
+                        this.sing.pasted_lyrics(lines, cx);
+                        this.sing.notice =
+                            "Pasted lyrics stay on this device for this track.".into();
+                    } else {
+                        this.sing.notice =
+                            "Copy timed LRC text for this song, then paste again.".into();
+                    }
+                    cx.notify();
+                });
+            }),
+        ));
     }
 
     fn controls(&self, state: &Output, slider: bool) -> Vec<(Control, String)> {
@@ -173,7 +198,12 @@ impl Panel {
             ));
             actions.push((
                 Control::Sing,
-                if self.open { "Close Sing" } else { "Sing" }.to_owned(),
+                if self.open {
+                    "Close Karaoke"
+                } else {
+                    "Karaoke"
+                }
+                .to_owned(),
             ));
         }
         if !self.open || state.status.finished {
@@ -182,9 +212,10 @@ impl Panel {
         if self.lyrics.browsing && self.lyrics.timed() {
             actions.push((Control::Follow, "Follow lyrics".into()));
         }
-        if self.lyrics.empty() && self.request.is_none() && state.status.duration > 0. {
+        if state.timed() {
             actions.push((Control::Paste, "Paste LRC".into()));
         }
+        self.lyric_controls(&mut actions);
         if self.preparing {
             actions.push((Control::Cancel, "Cancel preparation".into()));
         } else if self.can_prepare && state.status.duration > 0. && state.status.duration <= 300. {
@@ -324,10 +355,10 @@ impl Bluefin {
                 if state.status.busy {
                     return;
                 }
+                if panel.center > 0 {
+                    player.reduce_for(&state, 0);
+                }
                 if let Some(plan) = &state.status.plan {
-                    if panel.center > 0 {
-                        player.reduce(&plan.play_session, 0);
-                    }
                     if plan.sing.is_some()
                         && let instance::Player::Library(p, _) = player
                     {
@@ -345,6 +376,9 @@ impl Bluefin {
                 }
             }
             Control::Paste => panel.paste(state.status.duration, cx),
+            Control::Online(enabled) => panel.set_online(enabled),
+            Control::Retry => panel.retry_lyrics(player),
+            Control::Source => panel.open_source(cx),
             Control::Prepare => panel.prepare(player, cx),
             Control::Cancel => {
                 panel.request = None;
@@ -354,12 +388,10 @@ impl Bluefin {
                 panel.monitor.toggle(player)
             }
             Control::Center(n) if state.center && state.mix().is_none() && n <= 100 => {
-                if let Some(plan) = &state.status.plan {
-                    if player.reduce(&plan.play_session, n) {
-                        panel.center = n;
-                    } else {
-                        panel.notice = "The audio output could not reduce the center.".into();
-                    }
+                if player.reduce_for(&state, n) {
+                    panel.center = n;
+                } else {
+                    panel.notice = "The audio output could not reduce the center.".into();
                 }
             }
             Control::Lead(level) if !state.status.busy && state.mix() != level => {
@@ -379,7 +411,7 @@ impl Bluefin {
     }
 
     pub(super) fn sing_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        if self.player.is_none() || self.sing.controls.is_empty() {
+        if self.player.is_none() || !self.sing.open || self.sing.controls.is_empty() {
             return false;
         }
         let panel = &mut self.sing;
@@ -430,36 +462,30 @@ impl Bluefin {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        let state = self.music_output()?;
+        self.prepare_music(&state, cx);
         let (tile, player) = (self.playing.as_ref()?, self.player.as_ref()?);
-        let state = player.music(tile)?;
-        let compact = crate::visible_area(w).size.width < px(650.);
-        let short = crate::visible_area(w).size.height < px(480.);
-        let cover = self.artwork(tile);
-        let panel = &mut self.sing;
+        let area = crate::visible_area(w).size;
+        let compact = area.width < px(650.);
+        let short = area.height < px(480.);
         let status = &state.status;
-        if panel.open {
-            panel.sync(player, &state, cx);
+        if !self.sing.open || state.ended() {
+            if self.sing.open {
+                self.sing = Default::default();
+            }
+            return Some(
+                self.music
+                    .now_playing(tile, &state, area, self.television, cx),
+            );
         }
-        panel.monitor.pulse(
-            panel.open
-                && w.is_window_active()
-                && !status.paused
-                && !status.busy
-                && !status.finished,
-        );
-        if !status.finished && !status.paused {
+        let panel = &mut self.sing;
+        panel.sync(player, &state, cx);
+        panel.sync_lyrics(tile, player, &self.music.credits, &state, cx);
+        panel
+            .monitor
+            .pulse(w.is_window_active() && !status.paused && !status.busy);
+        if !status.paused && (panel.lyrics.timed() || panel.monitor.active()) {
             w.request_animation_frame();
-        } else if !status.finished && panel.wake.is_none() {
-            // Paused native players can resume externally or complete a mix
-            // while paused. Keep the view responsive without a busy frame loop.
-            let timer = cx.background_executor().timer(Duration::from_millis(200));
-            panel.wake = Some(cx.spawn(async move |weak, cx| {
-                timer.await;
-                let _ = weak.update(cx, |this, cx| {
-                    this.sing.wake = None;
-                    cx.notify();
-                });
-            }));
         }
         let slider = !cfg!(target_os = "tvos") && !self.television && !short;
         let actions = panel.controls(&state, slider);
@@ -468,32 +494,31 @@ impl Bluefin {
             .flex()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .id("sing-back")
-                    .cursor_pointer()
-                    .rounded_full()
-                    .px_3()
-                    .py_2()
-                    .min_h(px(44.))
-                    .flex()
-                    .items_center()
-                    .bg(rgb(PERIWINKLE))
-                    .text_color(rgb(NAVY))
-                    .child("Back")
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.stop(w);
-                        this.changed(cx);
-                    })),
-            )
+            .when(compact && !short && area.width >= px(450.), |d| {
+                d.child(self.music.cover(tile, 42.))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::BOLD)
-                    .child(tile.title.clone()),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .child(tile.title.clone()),
+                    )
+                    .when_some(crate::quality::label(tile, player), |d, text| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(PERIWINKLE))
+                                .truncate()
+                                .child(text),
+                        )
+                    }),
             );
+        header = header.child(crate::video::output_buttons());
         let mut controls = div()
             .flex()
             .flex_wrap()
@@ -544,26 +569,11 @@ impl Bluefin {
             .items_center()
             .justify_center()
             .gap_4();
-        if !panel.open || (!compact && !short) {
-            let side = f32::from(crate::visible_area(w).size.height)
-                .min(f32::from(crate::visible_area(w).size.width))
-                * if panel.open { 0.31 } else { 0.51 };
-            if let Some(cover) = cover {
-                body = body.child(
-                    img(cover)
-                        .size(px(side))
-                        .object_fit(ObjectFit::Contain)
-                        .rounded_xl(),
-                );
-            } else if !panel.open {
-                body = body.child(
-                    nav_icon(Shelf::Music)
-                        .size(px(side * 0.45))
-                        .text_color(rgb(PERIWINKLE)),
-                );
-            }
+        if !compact && !short {
+            let side = f32::from(area.height.min(area.width)) * 0.31;
+            body = body.child(self.music.cover(tile, side));
         }
-        if panel.open {
+        {
             let main = if panel.lyrics.empty() {
                 div()
                     .flex()
@@ -572,17 +582,9 @@ impl Bluefin {
                     .justify_center()
                     .gap_2()
                     .text_center()
-                    .child(if panel.request.is_some() {
-                        "Loading Sing…"
-                    } else {
-                        "No lyrics for this track"
-                    })
-                    .when(panel.request.is_none(), |d| {
-                        d.child(
-                            div()
-                                .text_sm()
-                                .child("Paste timed LRC lyrics to follow along."),
-                        )
+                    .child(panel.lyric_status(&state).to_owned())
+                    .when(state.timed() && !panel.loading_lyrics(), |d| {
+                        d.child(div().text_sm().child(panel.lyric_hint()))
                     })
             } else {
                 panel.lyrics.view(
@@ -629,6 +631,15 @@ impl Bluefin {
         {
             view = view.child(div().text_sm().child(status.message.clone()));
         } else if panel.open {
+            if let Some(note) = panel.lyric_note(&state) {
+                view = view.child(
+                    div()
+                        .text_center()
+                        .text_sm()
+                        .text_color(rgb(PERIWINKLE))
+                        .child(note.to_owned()),
+                );
+            }
             let detail = panel.detail(&state, slider);
             if !detail.is_empty() {
                 view = view.child(div().text_center().text_sm().child(detail));
@@ -653,31 +664,8 @@ impl Bluefin {
                     ));
             }
         }
-        let progress = (status.position / status.duration).clamp(0., 1.);
-        if status.duration > 0. && progress.is_finite() {
-            view = view.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .child(clock(status.position))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(5.))
-                            .rounded_full()
-                            .bg(rgba(0x8088a553))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(rgb(PERIWINKLE))
-                                    .w(gpui::relative(progress as f32)),
-                            ),
-                    )
-                    .child(clock(status.duration)),
-            );
+        if state.timed() {
+            view = view.child(self.music.timeline(&state, true, cx));
         }
         if !tile.credit.is_empty() {
             view = view.child(div().text_xs().truncate().child(tile.credit.clone()));

@@ -498,7 +498,9 @@ class MusicService : MediaLibraryService() {
                             .setUri(plan.streamUrl).apply { if (plan.mimeType != null) setMimeType(plan.mimeType) }
                             .setMediaMetadata(MediaMetadata.Builder().setTitle(plan.item.title)
                                 .setArtist(plan.item.creator).setAlbumTitle(item.title).build()).build())
-                        if (chapter.kind == "audio") singTrack = SingTrack(null, 0L)
+                        singTrack = if (item.kind == "audio" && chapter.kind == "audio" &&
+                            chapter.sourceId !in setOf("librivox", "internet-archive", "podcasts", "radio-browser"))
+                            SingTrack(null, 0L) else null
                         player.prepare(); player.play()
                         preparing = false
                         onUpdateNotification(session, true)

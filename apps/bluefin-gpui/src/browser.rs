@@ -84,6 +84,18 @@ extern "C" {
     fn start_stream(video: &HtmlVideoElement, url: &str);
     #[wasm_bindgen(js_name = bluefinStopStream)]
     fn stop_stream(video: &HtmlVideoElement);
+    #[wasm_bindgen(js_name = bluefinPlaying)]
+    pub fn playing(video: &web_sys::Element, title: &str, artist: &str, shareable: bool);
+    #[wasm_bindgen(js_name = bluefinStopped)]
+    pub fn stopped(video: &web_sys::Element);
+    #[wasm_bindgen(js_name = bluefinCanRoute)]
+    pub fn can_route() -> bool;
+    #[wasm_bindgen(js_name = bluefinRoute)]
+    pub fn route();
+    #[wasm_bindgen(js_name = bluefinCanShare)]
+    pub fn can_share() -> bool;
+    #[wasm_bindgen(js_name = bluefinShare)]
+    pub fn share();
 }
 // No viewing record or per-title data. Advance once per successful unlock.
 #[cfg(feature = "static-site")]
@@ -160,7 +172,7 @@ impl Player {
         video
             .set_attribute(
                 "style",
-                "position:fixed;inset:80px 2% auto;width:96%;height:calc(100% - 168px);z-index:10",
+                "position:fixed;left:0;top:calc(50% + (env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px)) / 2);transform:translateY(-50%);width:100%;height:auto;max-height:calc(100% - 136px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));z-index:10;object-fit:contain",
             )
             .map_err(|_| err)?;
         video.set_attribute("playsinline", "").map_err(|_| err)?;
@@ -176,6 +188,13 @@ impl Player {
             .ok_or(err)?
             .append_child(&video)
             .map_err(|_| err)?;
+        #[cfg(feature = "static-site")]
+        playing(
+            &video,
+            &item.title,
+            &item.subtitle,
+            !needs_hls && src.starts_with("https://"),
+        );
         #[cfg(feature = "static-site")]
         if needs_hls {
             start_stream(&video, src);
@@ -218,6 +237,7 @@ impl Drop for Player {
         let _ = self.0.pause();
         #[cfg(feature = "static-site")]
         {
+            stopped(&self.0);
             stop_stream(&self.0);
             super::browser_files::release_file(&self.0.src());
         }
@@ -234,7 +254,7 @@ fn store() -> Result<web_sys::Storage, String> {
         .ok()
         .filter(|v| v.is_object())
         .map(JsCast::unchecked_into)
-        .ok_or_else(|| "Unlock your Bluefin profile first.".into())
+        .ok_or_else(|| "Unlock your bluefin profile first.".into())
 }
 
 #[cfg(not(feature = "static-site"))]
@@ -417,7 +437,7 @@ pub(super) async fn public_read(
         .map_err(|_| "The source returned an invalid response")?;
     if !response.ok() {
         return Err(
-            "This source needs Bluefin's public service. Use Open source to visit the publisher."
+            "This source needs bluefin's public service. Use Open source to visit the publisher."
                 .into(),
         );
     }

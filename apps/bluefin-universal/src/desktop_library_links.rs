@@ -19,6 +19,7 @@ use zeroize::Zeroize;
 
 #[derive(Clone, Default)]
 pub(crate) struct View {
+    pub reachable: usize,
     pub message: String,
     pub codes: Vec<(String, String)>,
     pub libraries: Vec<(String, String)>,
@@ -366,6 +367,7 @@ fn commit<S: Store>(store: &mut S, journal: &Journal) -> Result<()> {
 }
 fn view(journal: &Journal, message: &str) -> View {
     View {
+        reachable: 0,
         message: message.into(),
         libraries: journal
             .receivers
@@ -608,6 +610,7 @@ fn finish_removals<S: Store, P: Port>(
 fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) -> Result<View> {
     let mut journal = saved(store)?;
     port.retain_authorities(&journal.authorities);
+    let confirmed = &context.peers;
     let context = &library_context(context, &journal);
     let installation = mesh_connect::native::DeviceIdentity::from_seed(context.seed)
         .map_err(|_| invalid())?
@@ -689,6 +692,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             }
         }
     }
+    let mut reachable = 0;
     let (notices, availability): (Vec<RegistrationNotice>, Vec<LibraryAvailabilityNotice>) =
         if context.peers.is_empty() {
             port.call(
@@ -700,7 +704,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
         } else {
             port.call(
                 "meshLibraryLinkListen",
-                json!({"pairingSeed":pairing_seed.as_str(),"peers":context.peers,"offers":offers}),
+                json!({"pairingSeed":pairing_seed.as_str(),"peers":context.peers,"confirmedPeers":confirmed,"offers":offers}),
                 None,
             )?;
             let status = port.call(
@@ -708,6 +712,7 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 json!({"pairingSeed":pairing_seed.as_str()}),
                 None,
             )?;
+            reachable = status["reachable"].as_u64().unwrap_or_default() as usize;
             (
                 serde_json::from_value(status["notices"].clone()).map_err(|_| invalid())?,
                 serde_json::from_value(
@@ -1159,10 +1164,10 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
                 ReceiveState::Pending | ReceiveState::Connecting | ReceiveState::Removing
             )
         });
-    Ok(view(
+    let mut report = view(
         &journal,
         if pending {
-            "Library access is saved. Bluefin will finish connecting automatically."
+            "Library access is saved. bluefin will finish connecting automatically."
         } else if exchange_error.is_some() {
             "Paired devices are offline. Connections will resume automatically."
         } else if journal
@@ -1174,7 +1179,9 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
         } else {
             ""
         },
-    ))
+    );
+    report.reachable = reachable;
+    Ok(report)
 }
 
 struct NativePort {

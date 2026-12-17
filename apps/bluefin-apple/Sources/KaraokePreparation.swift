@@ -45,7 +45,7 @@ import AVFoundation
                 case .cancelling: throw CancellationError()
                 case .queued, .preparing:
                     status(job.state == .queued ? "Waiting for your server" : "Preparing vocals on your server")
-                    guard ProcessInfo.processInfo.systemUptime < deadline else { throw BluefinError.message("Sing preparation took too long. Try again later.") }
+                    guard ProcessInfo.processInfo.systemUptime < deadline else { throw BluefinError.message("Karaoke preparation took too long. Try again later.") }
                     try await Task.sleep(nanoseconds: UInt64(job.retryAfterMilliseconds ?? 1000) * 1_000_000)
                     try Task.checkCancellation(); guard current() else { throw KaraokeError.stale }
                     job = try await RustBridge.call("karaokePreparationStatus", session: session, fields: jobFields)

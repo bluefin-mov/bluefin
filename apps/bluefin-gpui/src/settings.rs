@@ -1,6 +1,7 @@
 //! One set of controls for desktop, touch and remote. Server permissions are
 //! authoritative. Login details never enter the navigation preferences.
 mod discovery;
+mod server;
 
 use super::{
     instance::{self, Job},
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-const GROUPS: [(&str, &str); 7] = [
+const GROUPS: [(&str, &str); 11] = [
     ("General", "System/Configuration"),
     ("Playback & transcoding", "System/Configuration/encoding"),
     ("Metadata", "System/Configuration/metadata"),
@@ -23,6 +24,10 @@ const GROUPS: [(&str, &str); 7] = [
     ("Live TV & recordings", "System/Configuration/livetv"),
     ("Network", "System/Configuration/network"),
     ("Branding", "System/Configuration/branding"),
+    ("Library display", "System/Configuration"),
+    ("Resume playback", "System/Configuration"),
+    ("Streaming", "System/Configuration"),
+    ("Trickplay", "System/Configuration"),
 ];
 const INVENTORY: [(&str, &str); 5] = [
     ("Libraries", "Library/VirtualFolders"),
@@ -37,6 +42,8 @@ pub(super) enum Page {
     Overview,
     Pair,
     Sources,
+    Server,
+    Dashboard,
     Discovery,
     Plex,
     Login,
@@ -63,16 +70,22 @@ enum Op {
     Issue,
     ToggleQr,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    CopyCode,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
     CopyInvitation,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     ReadInvitation,
     Hide,
     Claim,
     Resume,
+    ClearExpired,
     Retry,
     Linked(String),
     Local,
     PublicSources,
+    Server,
+    Dashboard,
+    Web(server::Link),
     Discovery,
     Connection(discovery::Action),
     Plex,
@@ -110,6 +123,7 @@ enum Op {
     NativeView,
 }
 struct Row {
+    section: Option<&'static str>,
     label: String,
     value: String,
     op: Option<Op>,
@@ -117,6 +131,7 @@ struct Row {
 impl Row {
     fn action(label: &str, value: &str, op: Op) -> Self {
         Self {
+            section: None,
             label: label.into(),
             value: value.into(),
             op: Some(op),
@@ -124,6 +139,7 @@ impl Row {
     }
     fn text(label: &str, value: &str) -> Self {
         Self {
+            section: None,
             label: label.into(),
             value: value.into(),
             op: None,
@@ -154,6 +170,7 @@ pub struct Settings {
     local_login: bool,
     discovery_login: bool,
     discovery: discovery::Panel,
+    server: server::Panel,
     local_pending: bool,
     active_local: bool,
     local_admin: bool,
@@ -187,7 +204,7 @@ fn readable(key: &str) -> String {
     result
 }
 fn sensitive(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
+    let k = key.to_ascii_lowercase().replace(['_', '-'], "");
     [
         "secret",
         "password",
@@ -254,7 +271,7 @@ pub(super) async fn probe(base: &Url) -> Result<Change, String> {
     let info = protocol::request(base, "", "GET", "System/Info/Public", &[], None).await?;
     let complete = info["StartupWizardCompleted"]
         .as_bool()
-        .ok_or("This address did not return a Bluefin library.")?;
+        .ok_or("This address did not return a bluefin library.")?;
     Ok(Change::Probe(
         info["ServerName"].as_str().unwrap_or("Bluefin").to_owned(),
         !complete,
@@ -317,27 +334,13 @@ pub(super) async fn sign_in(
 async fn save(s: &Session, index: usize, before: Value, after: Value) -> Result<Change, String> {
     let path = GROUPS[index].1;
     let mut fresh = request(s, "GET", path, &[], None).await?;
-    if !fresh.is_object() || !before.is_object() || !after.is_object() {
-        return Err("This section is unavailable.".into());
-    }
-    for (key, value) in after.as_object().unwrap() {
-        if before.get(key) == Some(value) {
-            continue;
-        }
-        if !editable(key, &before[key]) || fresh.get(key) != before.get(key) {
-            return Err(format!(
-                "{} changed elsewhere. Reload before saving.",
-                readable(key)
-            ));
-        }
-        fresh[key] = value.clone();
-    }
+    server::merge(index, &mut fresh, &before, &after)?;
     request(s, "POST", path, &[], Some(fresh)).await?;
-    let saved = request(s, "GET", path, &[], None).await?;
+    let saved = server::configuration(index, request(s, "GET", path, &[], None).await?)?;
     for (key, value) in after.as_object().unwrap() {
         if before.get(key) != Some(value) && saved.get(key) != Some(value) {
             return Err(
-                "Bluefin returned a different value. Reload to review the saved settings.".into(),
+                "bluefin returned a different value. Reload to review the saved settings.".into(),
             );
         }
     }
@@ -373,6 +376,10 @@ impl Settings {
         }
     }
     pub fn leave(&mut self) {
+        // Drop a pending settings read so it cannot reopen a dismissed page.
+        if self.server.loading {
+            self.job = None;
+        }
         self.reset_editor();
         self.pairing.close();
         self.pin = None;
@@ -385,6 +392,7 @@ impl Settings {
         self.local_login = false;
         self.discovery_login = false;
         self.discovery = Default::default();
+        self.server = Default::default();
     }
     pub fn entering_code(&self) -> bool {
         self.field == Some(Field::Code)
@@ -403,7 +411,7 @@ impl Settings {
             _ => {}
         }
         if self.entering_code() {
-            if text.len() > 12 {
+            if text.len() > 32 || text.contains(':') || text.contains('/') {
                 "Invitation ready".into()
             } else {
                 text.to_uppercase()
@@ -425,9 +433,11 @@ impl Settings {
     }
     pub fn title(&self) -> &'static str {
         match self.page {
-            Page::Pair => "Bluefin Connect",
+            Page::Pair => "bluefin Connect",
             Page::Plex => "Plex",
             Page::Sources => "Sources",
+            Page::Server => "Server settings",
+            Page::Dashboard => "Web dashboard",
             Page::Discovery => "Search & requests",
             Page::Login => "Manual sign-in",
             Page::Folders => "Add a library",
@@ -472,6 +482,11 @@ impl Settings {
                     self.discovery.back_label()
                 } else if matches!(self.page, Page::Login | Page::Plex) {
                     "‹ Sources"
+                } else if matches!(
+                    self.page,
+                    Page::Dashboard | Page::Inventory(_) | Page::Config(_)
+                ) {
+                    "‹ Server settings"
                 } else {
                     "‹ Settings"
                 },
@@ -481,11 +496,20 @@ impl Settings {
         }
         match self.page {
             Page::Overview => {
-                rows.push(Row::action("Bluefin Connect", "Link a device", Op::Pair));
+                rows.push(Row::action("bluefin Connect", "Link a device", Op::Pair));
                 rows.push(Row::action(
                     "Sources",
                     "Libraries, search and live TV",
                     Op::Sources,
+                ));
+                rows.push(Row::action(
+                    "Server settings",
+                    if connected && self.admin {
+                        "Manage your library and dashboard"
+                    } else {
+                        "Administrator access required"
+                    },
+                    Op::Server,
                 ));
                 if connected {
                     rows.push(Row::text(&self.label, &self.name));
@@ -513,13 +537,13 @@ impl Settings {
                 {
                     rows.push(Row::action(
                         "Add to Home Screen",
-                        "Open Bluefin as an app",
+                        "Open bluefin as an app",
                         Op::InstallBrowser,
                     ));
                 }
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
-                    "Lock Bluefin",
+                    "Lock bluefin",
                     "Require your passkey to reopen this profile",
                     Op::LockBrowser,
                 ));
@@ -531,18 +555,13 @@ impl Settings {
                         Op::NativeView,
                     ));
                 }
-                if self.admin && connected {
-                    for (i, (label, _)) in INVENTORY.iter().enumerate() {
-                        rows.push(Row::action(label, "›", Op::Inspect(i)))
-                    }
-                    for (i, (label, _)) in GROUPS.iter().enumerate() {
-                        rows.push(Row::action(label, "›", Op::Open(i)))
-                    }
-                }
                 if connected && !self.active_local {
                     rows.push(Row::action("Sign out", "", Op::SignOut))
                 }
             }
+            Page::Server | Page::Dashboard => self
+                .server
+                .rows(&mut rows, self.page, connected, self.admin),
             Page::Sources => {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
@@ -551,7 +570,7 @@ impl Settings {
                     Op::AddFiles,
                 ));
                 rows.push(Row::action(
-                    "Bluefin Connect",
+                    "bluefin Connect",
                     "Link another device",
                     Op::Pair,
                 ));
@@ -592,7 +611,7 @@ impl Settings {
                     ));
                     if !self.local && instance::origin().is_some() {
                         rows.push(Row::action(
-                            "This Bluefin library",
+                            "This bluefin library",
                             "Legacy account",
                             Op::LocalLogin,
                         ));
@@ -625,7 +644,9 @@ impl Settings {
             }
             Page::Pair => {
                 let v = &self.pairing.view;
-                if v.issuing {
+                if self.pairing.preparing {
+                    rows.push(Row::action("Cancel", "", Op::Hide));
+                } else if v.issuing {
                     if v.invitation.is_some() {
                         rows.push(Row::action(
                             if self.pairing.expanded {
@@ -637,29 +658,38 @@ impl Settings {
                             Op::ToggleQr,
                         ));
                         #[cfg(all(target_family = "wasm", feature = "static-site"))]
-                        rows.push(Row::action("Copy invitation link", "", Op::CopyInvitation));
-                    }
-                    if let Some(code) = &v.short {
-                        rows.push(Row::text("One-time code", code));
+                        {
+                            if v.short.is_some() {
+                                rows.push(Row::action("Copy pairing code", "", Op::CopyCode));
+                            }
+                            rows.push(Row::action("Copy invitation link", "", Op::CopyInvitation));
+                        }
                     }
                     rows.push(Row::action("Stop sharing this code", "", Op::Hide));
+                } else if v.expired {
+                    rows.push(Row::action("Clear expired request", "", Op::ClearExpired));
                 } else if v.pending {
                     rows.push(Row::action("Resume connection", "", Op::Resume));
                 } else {
                     let code = &self.pairing.code;
                     rows.push(Row::action(
+                        "Show my QR code",
+                        "Single use · 30 min",
+                        Op::Issue,
+                    ));
+                    rows.push(Row::action(
                         if cfg!(all(target_family = "wasm", feature = "static-site")) {
-                            "Invitation link"
+                            "Enter code or link"
                         } else {
                             "Enter a code"
                         },
-                        if code.len() > 12 {
+                        if code.len() > 32 || code.contains(':') || code.contains('/') {
                             "Invitation ready"
                         } else if code.is_empty() {
                             if cfg!(all(target_family = "wasm", feature = "static-site")) {
                                 "Paste here"
                             } else {
-                                "XXXX-XXXX"
+                                "Pairing code"
                             }
                         } else {
                             code
@@ -675,16 +705,8 @@ impl Settings {
                         "From this device",
                         Op::ReadInvitation,
                     ));
-                    rows.insert(
-                        1,
-                        if self.pairing.preparing {
-                            Row::text("Creating your code…", "")
-                        } else {
-                            Row::action("Show my QR code", "Single use · 30 min", Op::Issue)
-                        },
-                    );
                 }
-                if v.busy {
+                if v.busy && !self.pairing.preparing {
                     rows.push(Row::text("Connecting…", ""));
                 }
                 if !self.pairing.error.is_empty() || !v.message.is_empty() {
@@ -695,6 +717,12 @@ impl Settings {
                 }
                 for label in &v.peers {
                     rows.push(Row::text(label, "Linked"));
+                }
+                if v.reachable > 0 {
+                    rows.push(Row::text(
+                        "Other devices on this network",
+                        &format!("{} online", v.reachable),
+                    ));
                 }
             }
             Page::Login => {
@@ -752,13 +780,14 @@ impl Settings {
                 ));
                 rows.push(Row::action("Media type", TYPES[self.kind].0, Op::CycleType));
                 rows.push(Row::action(
-                    "Folder on this Bluefin instance",
+                    "Folder on this bluefin instance",
                     &self.path,
                     Op::Edit(Field::Path),
                 ));
                 rows.push(Row::action("Add and scan", "", Op::SubmitFolder));
             }
             Page::Inventory(i) => {
+                rows.push(Row::action("Refresh", INVENTORY[i].0, Op::Inspect(i)));
                 if i == 0 {
                     rows.push(Row::action("Add a library folder", "", Op::AddLibrary));
                     rows.push(Row::action("Scan libraries", "", Op::Scan))
@@ -799,10 +828,19 @@ impl Settings {
                     }
                 }
             }
-            Page::Config(_) => {
+            Page::Config(i) => {
                 if self.original != self.draft {
-                    rows.push(Row::action("Save changes", "", Op::Save))
+                    rows.push(Row::action("Save changes", "", Op::Save));
                 }
+                rows.push(Row::action(
+                    "Reload from server",
+                    if self.original != self.draft {
+                        "Discard changes"
+                    } else {
+                        ""
+                    },
+                    Op::Open(i),
+                ));
                 for (k, v) in self
                     .draft
                     .as_object()
@@ -810,7 +848,7 @@ impl Settings {
                     .flatten()
                     .filter(|(k, _)| !sensitive(k))
                 {
-                    let label = readable(k);
+                    let label = server::field_label(k);
                     if editable(k, v) {
                         if let Some(flag) = v.as_bool() {
                             rows.push(Row::action(
@@ -869,6 +907,49 @@ impl Bluefin {
         self.marked = None;
         self.text_selection = 0..0;
     }
+    // An approval can arrive after dismissing Connect. A notification only
+    // wakes the saved, verified journal read. No identity comes from the event.
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    pub(super) fn observe_grants(cx: &mut Context<Self>) {
+        use futures_util::StreamExt;
+        use wasm_bindgen::{JsCast, closure::Closure};
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let (mut tx, mut rx) = futures_channel::mpsc::channel(1);
+        let wake = Closure::<dyn FnMut()>::new(move || {
+            let _ = tx.try_send(());
+        });
+        let event = "bluefin-library-linked";
+        if window
+            .add_event_listener_with_callback(event, wake.as_ref().unchecked_ref())
+            .is_err()
+        {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            while rx.next().await.is_some() {
+                if this
+                    .update(cx, |view, cx| {
+                        if view.library.session.is_none()
+                            && (view.settings.auto_connect || host::restore_connect())
+                        {
+                            view.settings.auto_connect = true;
+                            view.settings.pairing.action(DeviceAction::Status);
+                            view.changed(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ =
+                window.remove_event_listener_with_callback(event, wake.as_ref().unchecked_ref());
+        })
+        .detach();
+    }
+
     pub fn launch_invitation(&mut self) {
         #[cfg(target_family = "wasm")]
         if discovery::web_entry() {
@@ -895,20 +976,25 @@ impl Bluefin {
             self.selected = 3;
         }
     }
-    pub fn pairing_tick(&mut self, w: &Window, cx: &mut Context<Self>) {
+    pub fn pairing_tick(&mut self, _w: &Window, cx: &mut Context<Self>) {
         let visible = self.shelf == Shelf::Settings && self.settings.page == Page::Pair;
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         let restoring = self.settings.auto_connect;
         #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
         let restoring = false;
+        #[cfg(target_family = "wasm")]
+        if !visible && self.settings.pairing.retiring() {
+            #[cfg(feature = "static-site")]
+            {
+                self.settings.auto_connect = false;
+            }
+            self.settings.pairing.tick(false, cx);
+            return;
+        }
         if !visible && !restoring {
             return;
         }
-        let dark = matches!(
-            w.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
-        self.settings.pairing.tick(dark, cx);
+        self.settings.pairing.tick(visible, cx);
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         {
             let pairing = &self.settings.pairing;
@@ -916,11 +1002,11 @@ impl Bluefin {
             if !pairing.error.is_empty() {
                 self.settings.auto_connect = false;
                 if !visible {
-                    self.error = "Open Bluefin Connect to resume this library.".into();
+                    self.error = "Open bluefin Connect to resume this library.".into();
                 }
                 return;
             }
-            if !v.peers.is_empty() || !v.libraries.is_empty() {
+            if v.issuing || v.pending || !v.peers.is_empty() || !v.libraries.is_empty() {
                 if !host::restore_connect()
                     && let Err(e) = host::remember_connect(true)
                 {
@@ -941,9 +1027,8 @@ impl Bluefin {
                     if let Some(job) = &mut self.settings.job {
                         job.notify_on_completion(cx);
                     }
-                } else if !visible
-                    || self.library.session.is_some()
-                    || (!v.issuing && !v.libraries.is_empty())
+                } else if self.library.session.is_some()
+                    || (!visible && !v.issuing && !v.pending && v.libraries.is_empty())
                 {
                     self.settings.auto_connect = false;
                 }
@@ -951,6 +1036,9 @@ impl Bluefin {
         }
     }
     pub fn settings_tick(&mut self, cx: &mut Context<Self>) {
+        self.settings
+            .server
+            .tick(self.library.session.as_ref(), self.settings.admin, cx);
         if self.settings.page == Page::Discovery {
             self.discovery_tick(cx);
         }
@@ -961,6 +1049,7 @@ impl Bluefin {
             return;
         };
         self.settings.job = None;
+        let loading = std::mem::take(&mut self.settings.server.loading);
         let opening_local = std::mem::take(&mut self.settings.local_pending);
         match answer {
             Err(e) if self.shelf != Shelf::Settings => self.error = e,
@@ -1017,7 +1106,7 @@ impl Bluefin {
                     self.settings.label = "On this device".into();
                     self.settings.local_admin = admin;
                 } else if mesh::is_mesh(&s.token) {
-                    self.settings.label = "Bluefin Connect".into();
+                    self.settings.label = "bluefin Connect".into();
                     #[cfg(all(target_family = "wasm", feature = "static-site"))]
                     if let Err(e) = host::remember_connect(true) {
                         self.error = e;
@@ -1054,7 +1143,7 @@ impl Bluefin {
                         local: true,
                         admin: self.settings.local_admin,
                         local_admin: self.settings.local_admin,
-                        name: "Bluefin".into(),
+                        name: "bluefin".into(),
                         label: "On this device".into(),
                         ..Default::default()
                     };
@@ -1069,6 +1158,13 @@ impl Bluefin {
                 }
             }
             Ok(Change::Document(page, doc)) if self.shelf == Shelf::Settings => {
+                if !loading && matches!(page, Page::Config(_)) {
+                    self.settings.note = "Changes saved.".into();
+                    if self.settings.page != page {
+                        return;
+                    }
+                }
+                self.settings.server.scroll = ScrollHandle::new();
                 self.settings.page = page;
                 self.settings.original = doc.clone();
                 self.settings.draft = doc;
@@ -1091,6 +1187,27 @@ impl Bluefin {
         let s = self.library.session.clone();
         let model = &mut self.settings;
         match op {
+            Op::Server => {
+                model.server = server::Panel::new(s.as_ref(), model.admin);
+                model.page = Page::Server;
+                self.selected = if s.is_some() && model.admin { 1 } else { 2 };
+                self.reset_scroll();
+            }
+            Op::Dashboard => {
+                if model.page == Page::Server && model.server.dashboard(s.as_ref(), model.admin) {
+                    model.page = Page::Dashboard;
+                    self.selected = 1;
+                    self.reset_scroll();
+                }
+            }
+            Op::Web(link) => {
+                if matches!(model.page, Page::Server | Page::Dashboard)
+                    && !model.server.open(link, s.as_ref(), model.admin)
+                {
+                    model.note =
+                        "Couldn’t open this dashboard. Check your library connection.".into();
+                }
+            }
             Op::Discovery => self.open_discovery(),
             Op::Connection(action) => self.discovery_action(action),
             Op::Plex => {
@@ -1137,7 +1254,7 @@ impl Bluefin {
                 self.selected = 1;
                 self.scroll = ScrollHandle::new();
                 #[cfg(not(test))]
-                model.pairing.action(DeviceAction::Status);
+                model.pairing.open();
             }
             Op::Issue => {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -1149,19 +1266,33 @@ impl Bluefin {
             }
             Op::ToggleQr => model.pairing.expanded = !model.pairing.expanded,
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
-            Op::CopyInvitation => {
-                if let Some(invite) = &model.pairing.view.invitation
-                    && let Ok(code) = invite.to_code()
+            Op::CopyCode | Op::CopyInvitation => {
+                if model.pairing.remaining_minutes().is_some_and(|m| m > 0)
+                    && let Some(invite) = &model.pairing.view.invitation
                 {
+                    let (value, message) = if matches!(op, Op::CopyCode) {
+                        let Some(text) = model.pairing.view.short.as_deref() else {
+                            return;
+                        };
+                        (Zeroizing::new(text.to_owned()), "Code copied")
+                    } else {
+                        let Ok(text) = invite.to_code() else { return };
+                        let code = Zeroizing::new(text);
+                        (
+                            Zeroizing::new(format!(
+                                "https://bluefin.mov/#bluefin-connect={}",
+                                *code
+                            )),
+                            "Link copied",
+                        )
+                    };
                     model.job = Some(instance::run(async move {
-                        let link =
-                            Zeroizing::new(format!("https://bluefin.mov/#bluefin-connect={code}"));
-                        mesh::copy_code(&link)
+                        mesh::copy_code(&value)
                             .await
                             .map_err(|_| "Allow clipboard access or scan the QR instead.")?;
-                        Ok(Change::Message(
-                            "Link copied. Only share it with the device you trust.".into(),
-                        ))
+                        Ok(Change::Message(format!(
+                            "{message}. Only share it with a device you trust."
+                        )))
                     }));
                 }
             }
@@ -1187,7 +1318,14 @@ impl Bluefin {
                 }
                 model.pairing.action(DeviceAction::Hide)
             }
-            Op::Resume => model.pairing.action(DeviceAction::Resume),
+            Op::Resume => {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                {
+                    model.auto_connect = true;
+                }
+                model.pairing.action(DeviceAction::Resume)
+            }
+            Op::ClearExpired => model.pairing.action(DeviceAction::ClearExpired),
             Op::Retry => model.pairing.action(DeviceAction::Status),
             Op::Claim => {
                 let code = std::mem::take(&mut model.pairing.code);
@@ -1204,7 +1342,7 @@ impl Bluefin {
                         let user = request(&session, "GET", "Users/Me", &[], None).await?;
                         Ok(Change::SignedIn(
                             session,
-                            user["Name"].as_str().unwrap_or("Bluefin").to_owned(),
+                            user["Name"].as_str().unwrap_or("bluefin").to_owned(),
                             user["Policy"]["IsAdministrator"] == true,
                         ))
                     }));
@@ -1212,7 +1350,7 @@ impl Bluefin {
                 }
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 if code.len() <= 12 {
-                    model.note = "Use a full invitation link or QR image. Short codes require a shared directory.".into();
+                    model.note = "Enter all five groups of the pairing code, paste the full link or scan the QR.".into();
                     return;
                 }
                 match bluefin_universal::connect::device_code(&code) {
@@ -1230,7 +1368,7 @@ impl Bluefin {
                 model.job = Some(instance::run(async move {
                     let s = bluefin_universal::connect::open_library(id).await?;
                     let user = request(&s, "GET", "Users/Me", &[], None).await?;
-                    let name = user["Name"].as_str().unwrap_or("Bluefin").to_owned();
+                    let name = user["Name"].as_str().unwrap_or("bluefin").to_owned();
                     Ok(Change::SignedIn(
                         s,
                         name,
@@ -1264,12 +1402,15 @@ impl Bluefin {
                     model.discovery.scroll = ScrollHandle::new();
                     return;
                 }
-                let previous = if matches!(model.page, Page::Login | Page::Plex | Page::Discovery) {
-                    Page::Sources
-                } else {
-                    Page::Overview
+                let previous = match model.page {
+                    Page::Login | Page::Plex | Page::Discovery => Page::Sources,
+                    Page::Dashboard | Page::Config(_) | Page::Inventory(_) => Page::Server,
+                    _ => Page::Overview,
                 };
                 model.leave();
+                if previous == Page::Server {
+                    model.server = server::Panel::new(s.as_ref(), model.admin);
+                }
                 model.page = previous;
                 self.selected = 0;
                 self.reset_scroll();
@@ -1358,6 +1499,7 @@ impl Bluefin {
                 }
                 let old = model.original.clone();
                 let draft = model.draft.clone();
+                model.server.loading = matches!(op, Op::Open(_) | Op::Inspect(_));
                 let page = model.page;
                 let path = model.path.trim().to_owned();
                 let name = model.library.trim().to_owned();
@@ -1374,7 +1516,10 @@ impl Bluefin {
                         )),
                         Op::Open(i) => Ok(Change::Document(
                             Page::Config(i),
-                            request(&s, "GET", GROUPS[i].1, &[], None).await?,
+                            server::configuration(
+                                i,
+                                request(&s, "GET", GROUPS[i].1, &[], None).await?,
+                            )?,
                         )),
                         Op::Save => {
                             let Page::Config(i) = page else {
@@ -1450,7 +1595,14 @@ impl Bluefin {
             }
             _ => {}
         }
-        if self.settings.page == Page::Discovery {
+        if self.settings.page.server_list() {
+            let extra = usize::from(!self.settings.note.is_empty())
+                + usize::from(self.settings.job.is_some());
+            self.settings
+                .server
+                .scroll
+                .scroll_to_item(self.selected + extra);
+        } else if self.settings.page == Page::Discovery {
             // Discovery rows are a nested list, including the review and
             // account picker. Keep the selected control visible on a remote.
             let note = usize::from(!self.settings.note.is_empty());
@@ -1468,46 +1620,109 @@ impl Bluefin {
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let discovery = self.settings.page == Page::Discovery;
+        let scroll = if self.settings.page.server_list() {
+            Some(&self.settings.server.scroll)
+        } else if self.settings.page == Page::Discovery {
+            Some(&self.settings.discovery.scroll)
+        } else {
+            None
+        };
         let mut page = div()
             .id("settings-page")
             .flex()
             .flex_col()
             .gap_2()
             .pb_4()
-            .when(!discovery, |d| d.flex_none())
-            .when(discovery, |d| {
+            .when(scroll.is_none(), |d| d.flex_none())
+            .when_some(scroll, |d, scroll| {
                 d.flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.settings.discovery.scroll)
+                    .track_scroll(scroll)
             });
         if self.settings.page == Page::Pair {
             let pairing = &self.settings.pairing;
-            if !pairing.view.peers.is_empty()
-                && pairing.qr.is_none()
-                && pairing.view.libraries.is_empty()
-            {
+            let comparison = |label: &'static str, code: String| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(div().text_sm().child(label))
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(code),
+                    )
+            };
+            if pairing.preparing {
+                page = page.child(
+                    div()
+                        .text_sm()
+                        .text_center()
+                        .child("Creating your invitation…"),
+                );
+            } else if let Some(minutes) = pairing.remaining_minutes().filter(|m| *m > 0) {
+                if let Some(code) = &pairing.view.short {
+                    if code.len() > 12 {
+                        let mut groups = div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .justify_center();
+                        for group in code.split('-') {
+                            groups = groups.child(
+                                div()
+                                    .flex_none()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(group.to_owned()),
+                            );
+                        }
+                        page = page
+                            .child(div().text_center().text_sm().child("One-time pairing code"))
+                            .child(groups);
+                    } else {
+                        page = page.child(comparison("One-time code", code.clone()));
+                    }
+                } else if let Some(code) = &pairing.comparison {
+                    page = page.child(comparison("Compare after scanning", code.clone()));
+                }
+                page = page.child(div().text_sm().text_center().child(format!(
+                    "Scan or enter this code on your other device · {minutes} min left"
+                )));
+            } else if pairing.view.expired {
+                page = page.child(
+                    div()
+                        .text_sm()
+                        .child("This request expired. Clear it to start a new one."),
+                );
+            } else if pairing.view.issuing || pairing.view.pending {
+                page = page.child(
+                    div()
+                        .text_sm()
+                        .child("Request saved. Connection resumes when both devices are online."),
+                );
+            } else if let Some(code) = bluefin_universal::connect::compare_received(&pairing.code) {
+                page = page.child(comparison("Compare before connecting", code));
+            } else if !pairing.view.peers.is_empty() && pairing.view.libraries.is_empty() {
                 page =
                     page.child(div().text_sm().child(
                         "Device linked. Your library opens when its owner approves access.",
                     ));
-            } else if !pairing.view.pending && pairing.qr.is_none() {
+            } else if !pairing.view.pending {
                 page = page.child(div().text_sm().when(stage.width < 734., |d| d.text_center()).line_height(px(21.)).child(if cfg!(all(target_family = "wasm", feature = "static-site")) {
-                    "Show a code here, then scan it in Bluefin on your other device."
-                } else { "Enter the eight characters shown on your other device, or paste its invitation link." }));
-            } else if pairing.qr.is_some() {
-                page = page
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Scan with Bluefin on your other device"),
-                    )
-                    .child(div().text_sm().child(if pairing.expanded {
-                        "Single use · Expires in 30 minutes"
-                    } else {
-                        "Tap the fin for a larger code · Single use"
-                    }));
+                    "Show this device’s QR or enter the code from another bluefin device."
+                } else { "Enter the pairing code shown on your other device or paste its invitation link." }));
+            }
+            if !pairing.view.libraries.is_empty() && !pairing.view.pending && !pairing.view.issuing
+            {
+                page = page.child(div().text_sm().child(
+                    "Connect only devices you trust. They can request access to your linked libraries.",
+                ));
             }
             for message in [&pairing.error, &pairing.view.message] {
                 if !message.is_empty() {
@@ -1516,7 +1731,7 @@ impl Bluefin {
             }
         }
         if self.settings.page == Page::Plex {
-            page=page.child(div().text_sm().child("Approve access on Plex, then choose your library. Titles appear in Bluefin for this session and play in Plex Web."));
+            page=page.child(div().text_sm().child("Approve access on Plex, then choose your library. Titles appear in bluefin for this session and play in Plex Web."));
             if self.settings.pin.is_some() {
                 page = page.child(
                     self.button("plex-link", "Open plex.tv/link ↗", ink)
@@ -1612,7 +1827,7 @@ impl Bluefin {
                 .child(
                     div()
                         .relative()
-                        .when(discovery, |d| d.min_w_0().max_w_full())
+                        .when(scroll.is_some(), |d| d.min_w_0().max_w_full())
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(row.label),
                 );
@@ -1624,7 +1839,9 @@ impl Bluefin {
                     .child(
                         div()
                             .relative()
-                            .when(discovery, |d| d.min_w_0().max_w_full().overflow_hidden())
+                            .when(scroll.is_some(), |d| {
+                                d.min_w_0().max_w_full().overflow_hidden()
+                            })
                             .child(format!("{value}|")),
                     )
                     .child(
@@ -1646,7 +1863,7 @@ impl Bluefin {
                 cell = cell.child(
                     div()
                         .relative()
-                        .when(discovery, |d| d.min_w_0().max_w_full())
+                        .when(scroll.is_some(), |d| d.min_w_0().max_w_full())
                         .text_sm()
                         .child(row.value),
                 )
@@ -1686,7 +1903,26 @@ impl Bluefin {
                         this.changed(cx);
                     }));
             }
-            page = page.child(cell);
+            page = if let Some(heading) = row.section {
+                page.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_2()
+                        .child(
+                            div()
+                                .px_2()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child(heading),
+                        )
+                        .child(cell),
+                )
+            } else {
+                page.child(cell)
+            };
         }
         if self.settings.page == Page::Pair && !self.settings.pairing.view.pending {
             let split = stage.width >= 734.;
@@ -1779,6 +2015,22 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
+    fn pairing_preparation_can_be_cancelled_without_a_second_issue_or_claim() {
+        let mut s = Settings::default();
+        s.page = Page::Pair;
+        s.pairing.view.busy = true;
+        s.pairing.preparing = true;
+        let rows = s.rows(false, false, false);
+        assert!(matches!(rows[1].op, Some(Op::Hide)));
+        assert!(!rows.iter().any(|r| matches!(
+            r.op,
+            Some(Op::Issue | Op::Claim | Op::Edit(Field::Code) | Op::ToggleQr)
+        )));
+        s.leave();
+        assert!(!s.pairing.preparing);
+    }
+
+    #[test]
     fn connect_first_and_manual_credentials_only_in_sources() {
         let mut s = Settings::default();
         for signed_in in [false, true] {
@@ -1821,6 +2073,7 @@ mod tests {
     #[test]
     fn roles_and_credential_visibility() {
         let mut model = Settings::default();
+        model.page = Page::Server;
         assert!(
             !model
                 .rows(true, false, false)

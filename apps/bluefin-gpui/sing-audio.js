@@ -1,53 +1,141 @@
-// Web Audio binding for the GPUI player. No network, recording or storage.
-// Only the private, same-origin media worker may feed the stereo matrix.
-// Routing a cross-origin public stream through Web Audio can silence it.
+// GPUI Web Audio. No recording, storage or transfer of media samples.
+// This same module is also loaded in the audio rendering thread.
+if (typeof AudioWorkletProcessor !== 'undefined') {
+  registerProcessor('bluefin-center', class extends AudioWorkletProcessor {
+    static get parameterDescriptors() {
+      return [{name: 'amount', defaultValue: 0, minValue: 0, maxValue: .9}];
+    }
+    process([input], [[correction]], {amount}) {
+      // Only add a correction to the permanently connected original audio.
+      // A paused decoder can initially expose one silent placeholder channel.
+      if (input.length !== 2) {
+        if (!this.reported && input.some(channel => channel.some(sample => sample !== 0))) {
+          this.reported = true;
+          this.port.postMessage('unsupported');
+        }
+        return true;
+      }
+      const [left, right] = input;
+      for (let i = 0; i < correction.length; i++) {
+        correction[i] = -.5 * (left[i] + right[i]) * (amount.length === 1 ? amount[0] : amount[i]);
+      }
+      return true;
+    }
+  });
+}
+
 const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
 const matrices = new WeakMap();
-export function can_reduce(video) {
-  return !!(Context && video.__bluefinOutputOwner && video.readyState >= 2 &&
-    video.currentSrc.startsWith(location.origin + '/') && video.currentSrc.includes('/bluefin-media/'));
+
+// Never bind a cross-origin public stream to a MediaElementAudioSourceNode.
+// Browsers permanently silence such sources, even after a node is disconnected.
+function allowed(video, local) {
+  if (!Context || !globalThis.AudioWorkletNode || !('audioWorklet' in Context.prototype) ||
+      video.readyState < 2 || video.error || video.ended || video.videoWidth ||
+      video.remote?.state === 'connected' || video.webkitCurrentPlaybackTargetIsWireless) return false;
+  const src = video.currentSrc;
+  if (local) return !video.__bluefinOutputOwner && src.startsWith('blob:' + location.origin + '/');
+  return !!video.__bluefinOutputOwner && src.startsWith(location.origin + '/') &&
+    /\/bluefin-media\/[a-f0-9]{32}\/0$/.test(new URL(src).pathname);
 }
-export function reduce(video, amount) {
+
+function bypass(matrix) {
+  matrix.amount = 0;
+  const node = matrix.node;
+  if (node) {
+    matrix.node = null;
+    node.disconnect();
+    matrix.source.disconnect(node);
+    node.port.close();
+  }
+}
+
+function current(video, matrix) {
+  return matrix.owner === video.__bluefinOutputOwner && matrix.src === video.currentSrc;
+}
+
+export function failed_center(video) {
+  return matrices.get(video)?.failed === true;
+}
+export function can_reduce(video, local = false) {
+  const matrix = matrices.get(video);
+  if (matrix && !current(video, matrix)) {
+    bypass(matrix);
+    matrix.failed = false;
+    matrix.owner = video.__bluefinOutputOwner;
+    matrix.src = video.currentSrc;
+  }
+  return !matrix?.failed && allowed(video, local);
+}
+
+async function attach(video, matrix, local) {
+  try {
+    await matrix.ready;
+    if (!matrix.amount || matrix.node || matrix.failed || !current(video, matrix)) return;
+    const {context} = matrix;
+    if (!allowed(video, local) || context.state !== 'running') throw Error('Audio is unavailable');
+    const node = new AudioWorkletNode(context, 'bluefin-center', {
+      channelCountMode: 'max', outputChannelCount: [1],
+    });
+    const unavailable = () => {
+      if (matrix.node !== node) return;
+      bypass(matrix);
+      matrix.failed = true;
+    };
+    node.onprocessorerror = unavailable;
+    node.port.onmessage = unavailable;
+    node.parameters.get('amount').setTargetAtTime(matrix.amount, context.currentTime, .015);
+    // The dry connection survives bypass, processor failure and channel-count changes.
+    if (!matrix.source) {
+      matrix.source = context.createMediaElementSource(video);
+      matrix.source.connect(context.destination);
+    }
+    matrix.source.connect(node);
+    matrix.node = node;
+    node.connect(context.destination);
+  } catch {
+    if (!matrix.amount || !current(video, matrix)) return;
+    bypass(matrix);
+    matrix.failed = true;
+  }
+}
+
+export function reduce(video, amount, local = false) {
   if (!Number.isFinite(amount) || amount < 0 || amount > 1) return false;
   let matrix = matrices.get(video);
-  if (!amount && !matrix) return true;
-  if (amount && !can_reduce(video)) return false;
+  if (!amount) {
+    if (matrix) bypass(matrix);
+    return true;
+  }
+  if (!can_reduce(video, local)) return false;
   try {
     if (!matrix) {
       const context = new Context({latencyHint: 'interactive'});
-      // Avoid permanently rebinding the media element to a suspended context.
       if (context.state !== 'running') { context.close().catch(() => {}); return false; }
-      const split = context.createChannelSplitter(2);
-      const merge = context.createChannelMerger(2);
-      const gains = [];
-      for (let i = 0; i < 4; ++i) {
-        const gain = context.createGain();
-        gain.gain.value = i === 0 || i === 3 ? 1 : 0;
-        split.connect(gain, i >> 1);
-        gain.connect(merge, 0, i % 2);
-        gains.push(gain.gain);
-      }
-      merge.connect(context.destination);
-      // A media element can have only one source. Keep the bypass path
-      // connected between songs and reset it on every change of ownership.
-      const source = context.createMediaElementSource(video);
-      source.connect(context.destination);
-      matrix = { context, source, split, gains, enabled: false };
+      matrix = {context, ready: context.audioWorklet.addModule(import.meta.url)};
       matrices.set(video, matrix);
-      video.addEventListener('emptied', () => reduce(video, 0));
+      video.addEventListener('emptied', () => {
+        bypass(matrix);
+        matrix.failed = false;
+        // Each picked file owns a disposable element. The library instead
+        // reuses one element, which can only be connected to one context.
+        if (local && !video.hasAttribute('src')) context.close().catch(() => {});
+      });
       video.addEventListener('play', () => context.resume().catch(() => {}));
     }
-    const {context, source, split, gains} = matrix;
-    if (!!amount !== matrix.enabled) {
-      source.disconnect();
-      source.connect(amount ? split : context.destination);
-      matrix.enabled = !!amount;
+    matrix.amount = Math.min(.9, amount);
+    matrix.src = video.currentSrc;
+    matrix.owner = video.__bluefinOutputOwner;
+    if (matrix.node) {
+      matrix.node.parameters.get('amount').setTargetAtTime(matrix.amount, matrix.context.currentTime, .015);
+    } else {
+      attach(video, matrix, local);
     }
-    // Same mid/side attenuation as the native mpv filter.
-    const cross = amount / 2;
-    gains.forEach((g, i) => g.setTargetAtTime(i === 0 || i === 3 ? 1 - cross : -cross, context.currentTime, .015));
     return true;
-  } catch (_) { return false; }
+  } catch {
+    if (matrix) bypass(matrix);
+    return false;
+  }
 }
 
 let mic = null;
@@ -97,6 +185,8 @@ export async function mic_start(video) {
     if (mic === owner) { mic_stop(); failed = true; }
   }
 }
-addEventListener('pagehide', mic_stop);
-addEventListener('blur', mic_stop);
-document.addEventListener('visibilitychange', () => { if (document.hidden) mic_stop(); });
+if (typeof document !== 'undefined') {
+  addEventListener('pagehide', mic_stop);
+  addEventListener('blur', mic_stop);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) mic_stop(); });
+}

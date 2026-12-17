@@ -167,6 +167,7 @@ struct MediaStream: Codable, Hashable {
     var `Type`: String?
     var Codec: String?
     var BitDepth: Int?
+    var BitRate: Int?
     var SampleRate: Int?
     var Channels: Int?
     var Index: Int?

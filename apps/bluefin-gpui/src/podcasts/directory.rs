@@ -12,6 +12,17 @@ pub(crate) async fn search(url: url::Url) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE.into())
 }
 
+pub(crate) async fn store_item(
+    id: u64,
+    country: &bluefin_catalog::CountryCode,
+) -> Result<serde_json::Value, String> {
+    let bytes = read(&format!(
+        "https://itunes.apple.com/lookup?id={id}&country={country}"
+    ))
+    .await?;
+    serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE.into())
+}
+
 pub(super) fn lookup(show: &Listing) -> String {
     let suffix = match &show.origin {
         Origin::Reviewed(_) => String::new(),

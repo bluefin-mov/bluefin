@@ -1,4 +1,4 @@
-//! Native Sing uses the playing account, source and player clock. No timer advances the song.
+//! Native Karaoke uses the playing account, source and player clock. No timer advances the song.
 use super::{PlaybackCommand, PlaybackView};
 use crate::{
     playback::Plan,
@@ -85,7 +85,7 @@ impl Panel {
             self.clear();
         }
         if self.owner.is_none() {
-            if !ui.button("Sing").clicked() {
+            if !ui.button("Karaoke").clicked() {
                 return;
             }
             self.owner = Some(owner);
@@ -105,7 +105,7 @@ impl Panel {
                 amount,
             ))
         };
-        if ui.button("Close Sing").clicked() {
+        if ui.button("Close Karaoke").clicked() {
             reduce(0.0);
             if plan.sing.is_some() {
                 service.send(PlaybackCommand::LeadVocal(plan.play_session.clone(), None));

@@ -818,14 +818,14 @@ internal fun MeshConnect(
             }
             meshCanBegin(view) -> {
                 if (view.message.isNotBlank()) Text(view.message, style = MaterialTheme.typography.bodySmall)
-                Text("Connect with a Bluefin invitation", style = MaterialTheme.typography.titleLarge)
+                Text("Connect with a bluefin invitation", style = MaterialTheme.typography.titleLarge)
                 Text("Take a photo of the server’s QR code, import a photo or screenshot, or enter its connection code.")
                 if (television) {
                     TextEntry(state.code, state::editCode, "Connection code or Bluefin link", true,
                         Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
                 } else {
                     OutlinedTextField(state.code, state::editCode,
-                        label = { Text("Connection code or Bluefin link") },
+                        label = { Text("Connection code or bluefin link") },
                         modifier = Modifier.fillMaxWidth(), singleLine = true,
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii))
                 }
@@ -863,19 +863,19 @@ internal fun MeshConnect(
                 if (!canImport) Text("No image picker is available on this device. Enter the connection code.")
                 OutlinedButton(modifier = meshControlModifier(), onClick = { scope.launch { state.requestAccess() } },
                     enabled = !state.busy && selectedImage == null && state.code.isBlank()) { Text("Show this device’s QR code") }
-                Text("Bluefin creates and saves this device’s identity key automatically when you connect.")
+                Text("bluefin creates and saves this device’s identity key automatically when you connect.")
             }
             else -> {
                 Text(if (view.phase == "disconnecting") "Finish disconnecting" else "Continue your connection",
                     style = MaterialTheme.typography.titleLarge)
                 Text(view.message)
                 if (view.phase == "device_approval" && view.deviceRequest != null && view.attemptId != null) {
-                    Text("Scan this request on a Bluefin app already connected to your library, or import it on your NAS.")
+                    Text("Scan this request on a bluefin app already connected to your library, or import it on your NAS.")
                     MeshRequestQr(state, view.attemptId, television)
-                    Text("Approve this device there. Bluefin returns the approval here automatically.")
+                    Text("Approve this device there. bluefin returns the approval here automatically.")
                 }
                 if (view.phase == "legacy" || view.phase == "passkey") {
-                    Text("This older connection can recover an already-sent request. For a new connection, cancel it and use a fresh Bluefin Connect code.")
+                    Text("This older connection can recover an already-sent request. For a new connection, cancel it and use a fresh bluefin Connect code.")
                 }
                 OutlinedButton(modifier = meshControlModifier(), onClick = { scope.launch { state.resume() } }, enabled = !state.busy) {
                     Text("Resume connection")
@@ -892,7 +892,7 @@ internal fun MeshConnect(
     confirmDiscard?.let { attempt ->
         AlertDialog(onDismissRequest = { confirmDiscard = null },
             title = { Text("Cancel this connection?") },
-            text = { Text("If sign-in may already have completed, Bluefin will keep the attempt so you can resume it.") },
+            text = { Text("If sign-in may already have completed, bluefin will keep the attempt so you can resume it.") },
             confirmButton = {
                 TextButton(modifier = meshControlModifier(), onClick = {
                     confirmDiscard = null

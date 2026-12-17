@@ -56,6 +56,7 @@ struct BluefinLibraryApproval: Codable {
     let requestId: String
     let issuerSessionId: String
     var approved = false
+    var acknowledged: Bool? = nil
     var superseded: Bool? = nil
     var withdrawn: Bool? = nil
 }
@@ -70,10 +71,18 @@ struct BluefinLibraryManualApproval: Codable {
 
 enum BluefinShortCode {
     static func normalized(_ input: String) -> String? {
-        guard input.utf8.count <= 32, input.unicodeScalars.allSatisfy({ $0.isASCII }) else { return nil }
+        normalize(input, symbols: 8, limit: 32)
+    }
+
+    static func peer(_ input: String) -> String? {
+        normalize(input, symbols: 26, limit: 64)
+    }
+
+    private static func normalize(_ input: String, symbols: Int, limit: Int) -> String? {
+        guard input.utf8.count <= limit, input.unicodeScalars.allSatisfy({ $0.isASCII }) else { return nil }
         let value = input.uppercased().filter { !$0.isWhitespace && $0 != "-" }
             .map { $0 == "O" ? Character("0") : ($0 == "I" || $0 == "L" ? Character("1") : $0) }
-        guard value.count == 8, value.allSatisfy({ "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains($0) }) else { return nil }
+        guard value.count == symbols, value.allSatisfy({ "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains($0) }) else { return nil }
         return String(value)
     }
 }
@@ -114,9 +123,11 @@ struct BluefinLibraryPairingSnapshot {
     let routes: [BluefinMeshRoute]
     var invitation: MeshIssuedInvite? = nil
     var provisionalLibraryPeer: BluefinDevicePeer? = nil
+    /// Set only after the authenticated peer was durably saved, in either QR direction.
+    var handoffRequestId: String? = nil
     var libraryPeers: [BluefinDevicePeer] {
         guard let provisionalLibraryPeer, !peers.contains(provisionalLibraryPeer) else { return peers }
-        return peers + [provisionalLibraryPeer]
+        return [provisionalLibraryPeer] + peers
     }
 }
 
@@ -170,7 +181,8 @@ struct BluefinLibraryPairingSnapshot {
     }
     var originalAccount: (BluefinLibraryIssuerScope) throws -> AccountSession = { scope in
         let mesh = try MeshSessionVault.load(reference: scope.sessionId)
-        guard mesh.userId == scope.userId, mesh.deviceId == scope.deviceId else {
+        guard mesh.userId == scope.userId, mesh.deviceId == scope.deviceId,
+              scope.serverIdentity == nil || mesh.serverIdentity == scope.serverIdentity else {
             throw BluefinError.message("The original library cleanup owner changed.")
         }
         var account = AccountSession(server: scope.server, token: "", userId: scope.userId,
@@ -184,7 +196,8 @@ struct BluefinLibraryPairingSnapshot {
             guard !values.contains(where: { $0.meshSessionId == saved.id }),
                   try !MeshRevocationVault.contains(saved.id) else { continue }
             let mesh = try MeshSessionVault.load(reference: saved.id)
-            guard mesh.serverIdentity == saved.account.meshServerIdentity, mesh.userId == saved.account.userId else {
+            guard mesh.serverIdentity == saved.account.meshServerIdentity, mesh.userId == saved.account.userId,
+                  mesh.deviceId == saved.account.deviceId, mesh.sessionId == saved.id else {
                 throw BluefinError.message("A saved library identity changed.")
             }
             try RustBridge.admitMeshSession(mesh)
@@ -214,6 +227,8 @@ struct BluefinLibraryPairingSnapshot {
     private weak var store: LibraryStore?
     private var journal: BluefinLibraryJournal?
     private var running = false
+    private var lastPairingRequest: String?
+    private var discovery: (id: UUID, result: CheckedContinuation<MeshJSON, Error>)?
 
     var hasPendingWork: Bool {
         do {
@@ -228,15 +243,19 @@ struct BluefinLibraryPairingSnapshot {
         } catch { return true } // A protected-state read failure must retain future recovery.
     }
 
-    func pairingConsent() throws -> [BluefinLibraryIssuerScope] {
-        guard let store, !store.preview, !store.signingOut else { return [] }
-        return try io.accounts(store).compactMap { BluefinLibraryIssuerScope($0) }
-    }
     func beginPairing(_ requestId: String, scopes: [BluefinLibraryIssuerScope]) throws {
         try io.handoffs.begin(requestId, scopes: scopes)
     }
     func savedPairingPeer(_ peer: BluefinDevicePeer, requestId: String) throws {
         try io.handoffs.peerSaved(peer, requestId: requestId)
+        if lastPairingRequest != requestId {
+            lastPairingRequest = requestId
+            // An unrelated discovery can spend its whole transport timeout offline.
+            // Drop only that read. Every registration and NAS write retains its owner.
+            discovery?.result.resume(throwing: CancellationError())
+            discovery = nil
+            if !running { recovery.cancel() }
+        }
         resume()
     }
     func waitingForHandoff(_ requestId: String) throws -> Bool {
@@ -329,7 +348,7 @@ struct BluefinLibraryPairingSnapshot {
         if let directory = try io.directory() {
             let issuerId = store.session?.meshSessionId
             if !(saved.lookups ?? []).contains(where: { $0.shortCode == code && $0.state != "not_found" }) {
-                let scopes = try io.accounts(store).compactMap { BluefinLibraryIssuerScope($0) }
+                let scopes = try BluefinLibraryIssuerScope.selected(in: store)
                 let request = try await newRequest()
                 let identity = try await io.identity()
                 guard store.session?.meshSessionId == issuerId, !store.signingOut else { throw CancellationError() }
@@ -405,7 +424,7 @@ struct BluefinLibraryPairingSnapshot {
             status = "Connecting your devices…"
             let connected: Bool
             if io.isPeerSaved(peer) { connected = true }
-            else { connected = try await io.receivePeer(code, peer, lookups[index].issuerScopes ?? (try io.accounts(store).compactMap { BluefinLibraryIssuerScope($0) }.filter { $0.sessionId == lookups[index].issuerSessionId })) }
+            else { connected = try await io.receivePeer(code, peer, lookups[index].issuerScopes ?? []) }
             if connected {
                 lookups[index].state = "connected"; saved.lookups = lookups; try persist(saved)
                 status = "Devices linked. Connecting shared libraries…"
@@ -416,7 +435,10 @@ struct BluefinLibraryPairingSnapshot {
 
     private func publishOffer(_ initial: BluefinLibraryJournal, pairing: BluefinLibraryPairingSnapshot,
                               offered: [BluefinLibraryRoute], store: LibraryStore, context: UUID) async throws -> BluefinLibraryJournal {
-        guard let invite = pairing.invitation else { pairingCode = nil; pairingCodeHandle = nil; return initial }
+        guard let invite = pairing.invitation, invite.manualCode == nil else {
+            pairingCode = nil; pairingCodeHandle = nil
+            return initial
+        }
         guard let directory = try io.directory(), MeshServerIdentity.digest(directory) != nil else { return initial }
         var saved = initial
         var offers = saved.offers ?? []
@@ -544,6 +566,22 @@ struct BluefinLibraryPairingSnapshot {
         return id
     }
 
+    private func discover(_ fields: [String: Any]) async throws -> MeshJSON {
+        try await withCheckedThrowingContinuation { result in
+            let id = UUID()
+            discovery = (id, result)
+            Task {
+                guard discovery?.id == id else { return }
+                let reply: Result<MeshJSON, Error>
+                do { reply = .success(try await io.call("meshLibraryLinkExchange", fields, nil)) }
+                catch { reply = .failure(error) }
+                guard discovery?.id == id else { return }
+                discovery = nil
+                result.resume(with: reply)
+            }
+        }
+    }
+
     private func owns(_ store: LibraryStore, _ context: UUID, peer: BluefinDevicePeer? = nil) -> Bool {
         guard store.accountContext == context, !store.signingOut, !store.preview else { return false }
         guard let peer else { return true }
@@ -573,19 +611,32 @@ struct BluefinLibraryPairingSnapshot {
     /// One serialized durable pass. Exposed internally for the real boundary tests.
     func advance(pairing: BluefinLibraryPairingSnapshot, store: LibraryStore, context: UUID) async throws {
         guard !running, owns(store, context) else { return }
+        let startingRequest = lastPairingRequest
         running = true
         problem = nil
         defer { running = false }
         if journal == nil { journal = try io.load() }
         let settled = try await withdrawCancelled(journal ?? .init())
         let resumed = try resumeFirstLibrarySelection(settled, store: store)
-        var saved = try await advanceLookups(resumed, store: store, context: context)
-        saved = try await advanceManual(saved, store: store, context: context)
+        // The other end may still be waiting for our device-link receipt. It dials
+        // our library listener. Neither a directory lookup nor a reverse dial to a
+        // sleeping peer should block the NAS approval that releases that receipt.
+        let scopes = try pairing.handoffRequestId.map { try io.handoffs.pendingScopes(requestId: $0) } ?? []
+        var saved = resumed
+        if scopes.isEmpty {
+            saved = try await advanceLookups(saved, store: store, context: context)
+            saved = try await advanceManual(saved, store: store, context: context)
+        }
         guard saved.receivers.count <= 64, saved.approvals.count <= 256 else {
             throw BluefinError.message("Too many saved library connections.")
         }
-        let identity = try await io.identity()
-        let accounts = try io.accounts(store)
+        let accounts: [AccountSession]
+        if scopes.count == 1, let current = store.session, let selected = BluefinLibraryIssuerScope(current),
+           scopes[0].matches(selected) {
+            accounts = [current]
+        } else {
+            accounts = try io.accounts(store)
+        }
         guard owns(store, context) else { return }
         for index in saved.receivers.indices {
             if let session = saved.receivers[index].session,
@@ -600,13 +651,18 @@ struct BluefinLibraryPairingSnapshot {
         var knownLibraries: [(account: AccountSession, route: BluefinLibraryRoute)] = []
         for account in accounts where account.meshSessionId != nil {
             let route: BluefinLibraryRoute = try decoded(await io.call("meshLibraryLinkRoute", [:], account))
-            guard owns(store, context), route.userId == account.userId else { return }
+            guard owns(store, context) else { return }
+            guard route.userId == account.userId,
+                  account.meshServerIdentity == nil || account.meshServerIdentity == MeshServerIdentity.digest(route.serverAddress) else {
+                throw BluefinError.message("The library route does not match the original account.")
+            }
             knownLibraries.append((account, route))
         }
         let offered = knownLibraries.map(\.route)
         var offers: [BluefinLibraryOffer] = []
+        let confirmed = pairing.peers.filter(io.isPeerSaved)
         for known in knownLibraries {
-            for peer in try io.handoffs.offeredPeers(pairing.peers, route: known.route, issuer: known.account) {
+            for peer in try io.handoffs.offeredPeers(confirmed, route: known.route, issuer: known.account) {
                 if let index = offers.firstIndex(where: { $0.peer == peer }) {
                     offers[index] = .init(peer: peer, routes: offers[index].routes + [known.route])
                 } else { offers.append(.init(peer: peer, routes: [known.route])) }
@@ -616,6 +672,7 @@ struct BluefinLibraryPairingSnapshot {
         saved = try await publishOffer(saved, pairing: pairing, offered: offered, store: store, context: context)
         _ = try await io.call("meshLibraryLinkListen", [
             "pairingSeed": pairing.seed, "peers": try object(pairing.libraryPeers), "offers": try object(offers),
+            "confirmedPeers": try object(confirmed),
         ], nil)
         guard owns(store, context) else { return }
 
@@ -624,7 +681,7 @@ struct BluefinLibraryPairingSnapshot {
         if case .array = inbox["available"] {
             let available: [BluefinLibraryAvailableNotice] = try decoded(inbox["available"])
             for notice in available {
-                guard pairing.peers.contains(notice.peer),
+                guard confirmed.contains(notice.peer), io.isPeerSaved(notice.peer),
                       let issuer = knownLibraries.first(where: { $0.route.sameLibrary(as: notice.route) })?.account,
                       owns(store, context, peer: notice.peer),
                       try io.handoffs.available(notice, issuer: issuer) else { continue }
@@ -636,7 +693,8 @@ struct BluefinLibraryPairingSnapshot {
         }
         let notices: [BluefinLibraryNotice] = try decoded(inbox["notices"])
         for notice in notices {
-            guard pairing.peers.contains(notice.peer), offered.contains(where: { $0.sameLibrary(as: notice.route) }),
+            guard confirmed.contains(notice.peer), io.isPeerSaved(notice.peer),
+                  offers.contains(where: { $0.peer == notice.peer && $0.routes.contains(where: { $0.sameLibrary(as: notice.route) }) }),
                   let issuer = knownLibraries.first(where: { $0.route.sameLibrary(as: notice.route) })?.account,
                   let issuerId = issuer.meshSessionId, owns(store, context, peer: notice.peer),
                   try io.handoffs.authorize(notice, issuer: issuer) else { continue }
@@ -660,11 +718,16 @@ struct BluefinLibraryPairingSnapshot {
         }
         for index in saved.approvals.indices {
             let item = saved.approvals[index]
-            guard item.superseded != true, item.withdrawn != true,
-                  let issuer = knownLibraries.first(where: { $0.account.meshSessionId == item.issuerSessionId })?.account,
+            guard item.superseded != true, item.withdrawn != true, item.acknowledged != true,
+                  let issuer = knownLibraries.first(where: {
+                      $0.account.meshSessionId == item.issuerSessionId && $0.route.sameLibrary(as: item.notice.route)
+                  })?.account,
                   owns(store, context) else { continue }
-            guard offered.contains(where: { $0.sameLibrary(as: item.notice.route) }), pairing.peers.contains(item.notice.peer),
-                  owns(store, context, peer: item.notice.peer), try io.handoffs.authorize(item.notice, issuer: issuer) else {
+            // A paused mesh can temporarily hide the peer. Keep the original
+            // approval ID for a retry, but never submit it without a saved peer.
+            guard confirmed.contains(item.notice.peer), io.isPeerSaved(item.notice.peer),
+                  owns(store, context, peer: item.notice.peer) else { continue }
+            guard try io.handoffs.authorize(item.notice, issuer: issuer) else {
                 saved.approvals[index].superseded = true; try persist(saved); continue
             }
             if !item.approved {
@@ -678,14 +741,25 @@ struct BluefinLibraryPairingSnapshot {
                 saved.approvals[index].approved = true
                 try persist(saved)
             }
+            guard owns(store, context, peer: item.notice.peer), io.isPeerSaved(item.notice.peer),
+                  try io.handoffs.authorize(item.notice, issuer: issuer) else { return }
             try io.handoffs.approved(item.notice, issuer: issuer)
             _ = try await io.call("meshLibraryLinkAcknowledge", [
                 "pairingSeed": pairing.seed, "registrationIds": [item.notice.registrationId],
             ], nil)
+            saved.approvals[index].acknowledged = true
+            try persist(saved)
         }
         guard owns(store, context) else { return }
+        if !scopes.isEmpty, let request = pairing.handoffRequestId {
+            if try !io.handoffs.pending(requestId: request) {
+                status = "Library access approved. The other device can connect directly."
+            }
+            return
+        }
 
         // The NAS mailbox remains first even if the intermediary is sleeping.
+        let identity = try await io.identity()
         for index in saved.receivers.indices {
             var item = saved.receivers[index]
             guard !["connected", "denied"].contains(item.state),
@@ -760,6 +834,8 @@ struct BluefinLibraryPairingSnapshot {
         guard owns(store, context) else { return }
 
         for peer in pairing.libraryPeers {
+            // A pairing that arrived during an older sweep needs a fresh snapshot.
+            guard startingRequest == lastPairingRequest else { return }
             guard owns(store, context, peer: peer) else { continue }
             let route = pairing.routes.first { $0.peer == peer }
             let address = BluefinMeshAddress(endpoint_id: peer.endpointID,
@@ -775,11 +851,11 @@ struct BluefinLibraryPairingSnapshot {
             }
             let result: MeshJSON
             do {
-                let discovery = try await io.call("meshLibraryLinkExchange", [
+                let discovery = try await discover([
                     "pairingSeed": pairing.seed, "peer": try object(peer), "peerAddress": try object(address),
                     "deviceSeed": identity.deviceSeed, "registrations": [], "availableRoutes": [],
-                ], nil)
-                guard owns(store, context, peer: peer) else { return }
+                ])
+                guard startingRequest == lastPairingRequest, owns(store, context, peer: peer) else { return }
                 let currentRoutes: [BluefinLibraryRoute] = try decoded(discovery["routes"])
                 let active = Set(currentRoutes.map(\.routeId))
                 let currentRegistrations = registrations.filter { active.contains($0["routeId"]!) }
@@ -793,6 +869,7 @@ struct BluefinLibraryPairingSnapshot {
                     ], nil)
                 }
             } catch {
+                guard startingRequest == lastPairingRequest else { return }
                 if hasPendingWork { problem = "Waiting for a linked device. Saved library connections continue directly." }
                 continue
             }

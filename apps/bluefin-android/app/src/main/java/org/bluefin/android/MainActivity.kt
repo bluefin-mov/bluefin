@@ -843,7 +843,7 @@ open class MainActivity : ComponentActivity() {
             if (model.core.account != null) mesh.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (model.core.account != null && !model.cleanupPending && !model.core.cleanupPending) {
                 MusicServicesHandoff(model.core.account, television)
-                Text("Connected through the encrypted Bluefin mesh.")
+                Text("Connected through the encrypted bluefin mesh.")
                 Action("Sign out", !model.busy) { model.signOut(); done() }
             } else if (model.core.legacyAccountRetained) {
                 Text(model.core.cleanupMessage)

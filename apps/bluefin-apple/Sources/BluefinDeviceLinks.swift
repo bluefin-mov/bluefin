@@ -232,7 +232,9 @@ struct BluefinStorageBackup: Codable, Sendable {
         }
         return .init(seed: profile.seed, peers: peers,
             routes: (profile.meshRoutes ?? []).filter { peers.contains($0.peer) } + [provisional].compactMap { $0 },
-            invitation: invitation, provisionalLibraryPeer: provisional?.peer)
+            invitation: invitation, provisionalLibraryPeer: provisional?.peer,
+            handoffRequestId: profile.savedIssuePeer != nil ? profile.issueRequestId :
+                (profile.pendingClaim?.isComplete == true ? profile.pendingClaim?.requestId : nil))
     }
 
     func startMesh() async {
@@ -320,9 +322,8 @@ struct BluefinStorageBackup: Codable, Sendable {
         try writeProfile(current)
     }
 
-    func showCode() async {
+    func showCode(consent: [BluefinLibraryIssuerScope]) async {
         guard !busy, invitation == nil else { return }
-        let consent = Result { try BluefinLibraryLinks.shared.pairingConsent() }
         problem = nil
         busy = true
         defer { busy = false; resumeSavedConnections() }
@@ -342,7 +343,7 @@ struct BluefinStorageBackup: Codable, Sendable {
             current.issueRequestId = request
             current.savedIssuePeer = nil
             current.issuerState = nil
-            try BluefinLibraryLinks.shared.beginPairing(request, scopes: consent.get())
+            try BluefinLibraryLinks.shared.beginPairing(request, scopes: consent)
             try writeProfile(current)
             let status: Status = try await RustBridge.call("meshDeviceLinkIssue",
                 fields: ["deviceSeed": current.seed, "requestId": request,
@@ -381,8 +382,16 @@ struct BluefinStorageBackup: Codable, Sendable {
         invitation = nil
     }
 
-    func receive(_ code: String, consent original: [BluefinLibraryIssuerScope]? = nil) async throws {
-        let consent = Result { try original ?? BluefinLibraryLinks.shared.pairingConsent() }
+    func resolveManualCode(_ code: String) async throws -> MeshInvitePreview {
+        let current = try await identity()
+        if let ownCode = invitation?.manualCode, BluefinShortCode.peer(ownCode) == code {
+            throw BluefinError.message("Use the code displayed on your other Bluefin device.")
+        }
+        return try await RustBridge.call("meshDeviceLinkResolveManual",
+            fields: ["deviceSeed": current.seed, "code": code])
+    }
+
+    func receive(_ code: String, consent: [BluefinLibraryIssuerScope]) async throws {
         guard !busy else {
             throw BluefinError.message("Finish the active device link first.")
         }
@@ -411,7 +420,7 @@ struct BluefinStorageBackup: Codable, Sendable {
                 throw BluefinError.message("Remove an old linked device before adding another one.")
             }
             let request = Self.newRequest()
-            try BluefinLibraryLinks.shared.beginPairing(request, scopes: consent.get())
+            try BluefinLibraryLinks.shared.beginPairing(request, scopes: consent)
             current.pendingClaim = PendingClaim(requestId: request, code: code, phase: .preparing)
             try writeProfile(current)
         }
@@ -421,7 +430,8 @@ struct BluefinStorageBackup: Codable, Sendable {
 
     func resumeClaim() async throws {
         guard let code = profile?.pendingClaim?.code else { return }
-        try await receive(code)
+        // Only the original claim's persisted intent may authorize a library.
+        try await receive(code, consent: [])
     }
 
     func clearIncompleteClaim() throws {

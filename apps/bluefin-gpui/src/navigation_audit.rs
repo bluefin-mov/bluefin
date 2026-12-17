@@ -164,7 +164,7 @@ fn sweep(mut audit: Audit, expected: &[Entry]) {
             Entry::Connect => {
                 audit.read(|ui| {
                     assert_eq!(ui.shelf, Shelf::Settings);
-                    assert_eq!(ui.settings.title(), "Bluefin Connect");
+                    assert_eq!(ui.settings.title(), "bluefin Connect");
                     assert!(!ui.in_menu);
                 });
                 audit.press("escape");
@@ -318,7 +318,7 @@ fn settings_subpages_edit_cancel_and_public_source_rows() {
     a.leave(Shelf::Home);
     a.more(Shelf::Settings);
     a.press("enter");
-    a.read(|ui| assert_eq!(ui.settings.title(), "Bluefin Connect"));
+    a.read(|ui| assert_eq!(ui.settings.title(), "bluefin Connect"));
     // The first action displays a QR. Move to manual entry instead.
     a.press("down");
     a.press("enter");

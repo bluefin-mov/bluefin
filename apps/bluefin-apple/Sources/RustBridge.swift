@@ -78,11 +78,15 @@ enum RustBridge {
         }
     }
 
+    // Showing a code must also work while library requests exhaust ordinary admission.
+    private static let inviteAdmission = CoreAdmission()
+
     enum Admission: Sendable {
-        case ordinary(UUID), warm(UUID), local
+        case ordinary(UUID), invitation(UUID), warm(UUID), local
         func release() async {
             switch self {
             case .ordinary(let id): await CoreAdmission.shared.release(id)
+            case .invitation(let id): await RustBridge.inviteAdmission.release(id)
             case .warm(let id): await MeshWarmAdmission.shared.release(id)
             case .local: break
             }
@@ -92,6 +96,10 @@ enum RustBridge {
     static func acquireAdmission(for operation: String) async throws -> Admission {
         if operation == "meshWarmConnection" {
             return .warm(try await MeshWarmAdmission.shared.acquire())
+        }
+        if ["meshIdentityCreate", "meshDeviceLinkIssue", "meshDeviceLinkStatus",
+            "meshDeviceLinkPersisted", "bluefinQr"].contains(operation) {
+            return .invitation(try await inviteAdmission.acquire())
         }
         if cleanupOperations.contains(operation) || operation == "meshNetworkChanged" { return .local }
         return .ordinary(try await CoreAdmission.shared.acquire(artwork: operation == "meshImage"))
@@ -109,6 +117,9 @@ enum RustBridge {
         request["operation"] = operation
         let approvedRelays = Bundle.main.object(forInfoDictionaryKey: "BluefinMeshRelayAllowlist") as? [String] ?? []
         switch operation {
+        case "meshDeviceLinkResolveManual":
+            guard session == nil else { throw BluefinError.message("Device codes cannot use an account connection.") }
+            request["relayAllowlist"] = approvedRelays
         case "connectedLibraryDevice":
             guard let session, session.meshSessionId != nil, session.token.isEmpty, !session.allowHttp else {
                 throw BluefinError.message("Connect this library through Bluefin Connect before managing its device.")

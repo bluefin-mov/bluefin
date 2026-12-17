@@ -565,7 +565,7 @@ struct DeviceVideoLibraryView: View {
                     .disabled(busy)
                     .accessibilityIdentifier("addVideoFromFiles")
             } footer: {
-                Text("Bluefin keeps a link to each original. Cloud and network files may need a connection to play.")
+                Text("bluefin keeps a link to each original. Cloud and network files may need a connection to play.")
             }
             if busy { ProgressView("Opening files") }
             if let issue { Text(issue).foregroundStyle(.secondary) }
@@ -804,7 +804,7 @@ private struct DeviceMusicContent: View {
         .alert("Remove this local copy?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Cancel", role: .cancel) { removing = nil }
             Button("Remove") { if let track = removing { model.remove(track) }; removing = nil }
-        } message: { Text("This removes the imported copy from Bluefin. The original file you selected remains where it was.") }
+        } message: { Text("This removes the imported copy from bluefin. The original file you selected remains where it was.") }
     }
 }
 

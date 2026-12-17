@@ -15,7 +15,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const UNAVAILABLE: &str =
-    "This device’s local profile is unavailable. Use Bluefin Connect or sign in manually.";
+    "This device’s local profile is unavailable. Use bluefin Connect or sign in manually.";
 
 fn profile() -> Option<PathBuf> {
     let path = PathBuf::from(env::var_os("BLUEFIN_LOCAL_PROFILE")?);
@@ -142,7 +142,7 @@ pub(super) async fn open(base: Url) -> Result<(Session, String, bool), String> {
         sign_in(base, name, password, false).await?
     };
     match result {
-        Change::SignedIn(session, _, admin) => Ok((session, "Bluefin".into(), admin)),
+        Change::SignedIn(session, _, admin) => Ok((session, "bluefin".into(), admin)),
         _ => Err(UNAVAILABLE.into()),
     }
 }

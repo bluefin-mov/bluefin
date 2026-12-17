@@ -33,7 +33,8 @@ export async function loadMeshVault() {
   if (storageMode === 'persistent') return loadPersistentMeshVault();
   return JSON.stringify(memoryJournal);
 }
-export async function saveMeshVault(expected, serialized) {
+// wasm-bindgen passes undefined for an empty Option. Persist the same tombstone as null.
+export async function saveMeshVault(expected, serialized = null) {
   if (!Number.isSafeInteger(expected) || expected < 0 || expected >= Number.MAX_SAFE_INTEGER
       || (serialized !== null && (typeof serialized !== 'string' || !serialized.length
           || new TextEncoder().encode(serialized).byteLength > journalLimit))) throw Error('Invalid connection journal');
@@ -177,7 +178,7 @@ export async function loadMeshApprovalOutbox() {
   if (storageMode==='persistent') return loadPersistentRecord('approval-outbox','bluefin-mesh-approval-outbox-v1');
   return JSON.stringify(memoryOutbox);
 }
-export async function saveMeshApprovalOutbox(expected, serialized) {
+export async function saveMeshApprovalOutbox(expected, serialized = null) {
   if (!Number.isSafeInteger(expected)||expected<0||expected>=Number.MAX_SAFE_INTEGER||
       (serialized!==null&&(typeof serialized!=='string'||!serialized.length||new TextEncoder().encode(serialized).byteLength>journalLimit)))
     throw Error('Invalid saved approval delivery');
@@ -191,7 +192,7 @@ export async function loadMeshLibraryLinks() {
   if(storageMode==='persistent')return loadPersistentRecord('library-links','bluefin-library-links-v1');
   return JSON.stringify(memoryLibraryLinks);
 }
-export async function saveMeshLibraryLinks(expected,serialized) {
+export async function saveMeshLibraryLinks(expected, serialized = null) {
   if(!Number.isSafeInteger(expected)||expected<0||expected>=Number.MAX_SAFE_INTEGER||
       (serialized!==null&&(typeof serialized!=='string'||!serialized.length||new TextEncoder().encode(serialized).byteLength>journalLimit)))
     throw Error('Invalid saved library connection');

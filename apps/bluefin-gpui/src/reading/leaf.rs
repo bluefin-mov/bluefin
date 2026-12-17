@@ -1,25 +1,6 @@
 use super::*;
-use crate::motion;
-use gpui::{Point, relative};
-#[derive(Clone, Copy)]
-pub(super) struct Turn {
-    pub(super) from: Option<usize>,
-    pub(super) forward: bool,
-    pub(super) offset: Pixels,
-    pub(super) started: f64,
-    pub(super) fraction: f32,
-}
-impl Turn {
-    pub(super) fn new(from: Option<usize>, forward: bool) -> Self {
-        Self {
-            from,
-            forward,
-            offset: px(0.),
-            started: motion::now(),
-            fraction: 0.,
-        }
-    }
-}
+use binding::{INK, wash};
+use gpui::{Div, Point};
 
 #[derive(Default)]
 pub(super) struct Gesture {
@@ -38,31 +19,49 @@ fn distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
 
 impl Reader {
     #[cfg(not(target_os = "tvos"))]
-    fn contact(&mut self, e: &gpui::TouchEvent, bounds: Bounds<Pixels>) -> bool {
+    fn contact(
+        &mut self,
+        id: u64,
+        phase: gpui::TouchPhase,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+    ) -> bool {
         use gpui::TouchPhase::*;
+        let right = self.stride() == 2
+            && (if phase == Started {
+                position
+            } else {
+                self.touch.start
+            })
+            .x >= bounds.center().x;
+        let scroll = if right {
+            &self.right_scroll
+        } else {
+            &self.scroll
+        };
         let g = &mut self.touch;
-        if e.phase == Started {
-            if !bounds.contains(&e.position) || self.credits || !self.error.is_empty() {
+        if phase == Started {
+            if !bounds.contains(&position) || self.credits || !self.error.is_empty() {
                 return false;
             }
             if g.fingers.is_empty() {
-                g.start = e.position;
-                g.scroll = self.scroll.offset().y;
+                g.start = position;
+                g.scroll = scroll.offset().y;
                 self.turn_animation = None;
             }
             if g.fingers.len() == 1 {
-                g.initial = distance(e.position, g.fingers[0].1).max(12.);
+                g.initial = distance(position, g.fingers[0].1).max(12.);
                 g.scale = Some(self.zoom);
                 g.drag = 0.;
             }
-            g.fingers.push((e.id.0, e.position));
+            g.fingers.push((id, position));
             return true;
         }
-        let Some(i) = g.fingers.iter().position(|f| f.0 == e.id.0) else {
+        let Some(i) = g.fingers.iter().position(|f| f.0 == id) else {
             return false;
         };
-        g.fingers[i].1 = e.position;
-        if e.phase == Cancelled {
+        g.fingers[i].1 = position;
+        if phase == Cancelled {
             *g = Default::default();
             return true;
         }
@@ -71,7 +70,7 @@ impl Reader {
                 let ratio = distance(g.fingers[0].1, g.fingers[1].1) / g.initial;
                 g.scale = Some((self.zoom * ratio).clamp(0.78, 1.85));
             }
-            if e.phase == Ended {
+            if phase == Ended {
                 g.fingers.remove(i);
                 if g.fingers.is_empty() {
                     if !self.closed {
@@ -83,33 +82,38 @@ impl Reader {
             return true;
         }
         let width = f32::from(bounds.size.width).max(1.);
-        let dx = f32::from(e.position.x - g.start.x);
-        let dy = f32::from(e.position.y - g.start.y);
+        let dx = f32::from(position.x - g.start.x);
+        let dy = f32::from(position.y - g.start.y);
         if dx.abs() > dy.abs() * 1.15 {
             g.drag = (dx / width).clamp(-1., 1.);
         } else {
             g.drag = 0.;
             if !self.closed {
-                self.scroll.set_offset(gpui::point(
+                scroll.set_offset(gpui::point(
                     px(0.),
-                    (g.scroll + px(dy))
-                        .max(-self.scroll.max_offset().y)
-                        .min(px(0.)),
+                    (g.scroll + px(dy)).max(-scroll.max_offset().y).min(px(0.)),
                 ));
             }
         }
-        if e.phase == Ended {
+        if phase == Ended {
             let fraction = g.drag.abs();
             let tap = dx.hypot(dy) < 8.;
-            let x = f32::from(e.position.x - bounds.origin.x) / width;
+            let x = f32::from(position.x - bounds.origin.x) / width;
+            let forward = if tap { self.closed || x > 0.5 } else { dx < 0. };
             *g = Default::default();
             if (fraction * width) > (width * 0.14).min(56.)
                 || tap && (self.closed || !(0.28..0.72).contains(&x))
             {
-                self.turn(if tap { self.closed || x > 0.5 } else { dx < 0. });
+                self.turn(forward);
                 if let Some(turn) = self.turn_animation.as_mut() {
                     turn.fraction = fraction;
                 }
+            } else if fraction > 0.008 {
+                self.turn_animation = Some(Turn {
+                    fraction,
+                    retreat: true,
+                    ..Turn::new((!self.closed).then_some(self.page), forward)
+                });
             }
         }
         true
@@ -129,21 +133,51 @@ impl Reader {
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, _, w, _| {
-                        w.on_mouse_event(move |e: &gpui::TouchEvent, phase, w, cx| {
-                            if phase != gpui::DispatchPhase::Capture {
-                                return;
-                            }
+                        use gpui::{
+                            MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TouchEvent,
+                            TouchPhase::*,
+                        };
+                        let input = move |id, phase, pos, w: &mut Window, cx: &mut App| {
                             let _ = owner.update(cx, |this, cx| {
                                 if this
                                     .reader
                                     .as_mut()
-                                    .is_some_and(|reader| reader.contact(e, bounds))
+                                    .is_some_and(|r| r.contact(id, phase, pos, bounds))
                                 {
                                     w.prevent_default();
                                     cx.stop_propagation();
                                     cx.notify();
                                 }
                             });
+                        };
+                        let touch = input.clone();
+                        w.on_mouse_event(move |e: &TouchEvent, phase, w, cx| {
+                            if phase == gpui::DispatchPhase::Capture {
+                                touch(e.id.0, e.phase, e.position, w, cx);
+                            }
+                        });
+                        let down = input.clone();
+                        w.on_mouse_event(move |e: &MouseDownEvent, phase, w, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && e.button == MouseButton::Left
+                            {
+                                down(u64::MAX, Started, e.position, w, cx);
+                            }
+                        });
+                        let drag = input.clone();
+                        w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && e.pressed_button == Some(MouseButton::Left)
+                            {
+                                drag(u64::MAX, Moved, e.position, w, cx);
+                            }
+                        });
+                        w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && e.button == MouseButton::Left
+                            {
+                                input(u64::MAX, Ended, e.position, w, cx);
+                            }
                         });
                     },
                 )
@@ -152,277 +186,177 @@ impl Reader {
             )
         }
     }
-    pub(super) fn text_at(&self, index: usize) -> String {
-        self.pages
-            .get(index)
-            .map(|r| {
-                self.text[r.clone()]
-                    .trim_start_matches(['\r', '\n'])
-                    .trim_end()
-                    .replace('\r', "")
-            })
-            .unwrap_or_default()
+    fn typeset(&self, index: usize) -> (gpui::SharedString, gpui::StyledText) {
+        let page = self.pages[index].clone();
+        let raw = &self.text[page.clone()];
+        let trimmed = raw.trim_start_matches(['\r', '\n']);
+        let offset = page.start + raw.len() - trimmed.len();
+        let copy: gpui::SharedString = trimmed.trim_end().replace('\r', "").into();
+        let end = offset + copy.len();
+        let first = self.emphasis.partition_point(|span| span.end <= offset);
+        let emphasis = self.emphasis[first..]
+            .iter()
+            .take_while(|span| !self.plain && span.start < end)
+            .map(|span| {
+                (
+                    span.start.max(offset) - offset..span.end.min(end) - offset,
+                    gpui::HighlightStyle {
+                        font_style: Some(gpui::FontStyle::Italic),
+                        ..Default::default()
+                    },
+                )
+            });
+        let styled = gpui::StyledText::new(copy.clone()).with_highlights(emphasis);
+        (copy, styled)
     }
-    pub(super) fn page_leaf(
-        &self,
-        page: Option<usize>,
-        width: Pixels,
-        height: Pixels,
-        ink: u32,
-        live: bool,
-        offset: Pixels,
-    ) -> gpui::Div {
-        let layout = self.layout.unwrap();
+    pub(super) fn page_leaf(&self, l: PageLayout, index: usize, left: bool, live: bool) -> Div {
         let frame = div()
             .absolute()
             .left_0()
-            .top_0()
-            .w(width)
-            .h(height)
-            .overflow_hidden();
-        let navy = ink == SILVER;
-        if let Some(n) = page {
-            let mut text = div()
-                .id(if live { "book-text" } else { "turning-text" })
-                .size_full()
-                .text_size(layout.font)
-                .line_height(layout.line)
-                .when(!cfg!(target_os = "tvos"), |d| d.font_family("Lora"));
-            if live {
-                text = text
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&self.scroll);
-            } else {
-                text = text.relative().top(offset);
-            }
-            return frame
-                .rounded(px(7.))
-                .bg(rgb(if navy { NAVY } else { SILVER }))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba((ink << 8) | if navy { 12 } else { 4 })),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(24.))
-                        .right(px(24.))
-                        .top(px(23.))
-                        .bottom(px(22.))
-                        .overflow_hidden()
-                        .child(text.child(self.text_at(n))),
-                )
-                .child(spine(false))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right_0()
-                        .w(px(5.))
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(rgba((ink << 8) | 35))
-                        .bg(rgba((ink << 8) | 14)),
-                );
+            .top(px(EDGE))
+            .w(l.leaf)
+            .h(l.height)
+            .overflow_hidden()
+            .font_family(typeface())
+            .text_color(rgb(INK))
+            .child(binding::sheet(left));
+        if index >= self.pages.len() {
+            return frame;
         }
-        let aspect = self
-            .cover
-            .as_ref()
-            .map(|img| {
-                let s = img.size(0);
-                s.width.0 as f32 / s.height.0.max(1) as f32
-            })
-            .unwrap_or(0.66);
-        let book_w = (width - px(12.))
-            .min((height - px(16.)) * aspect)
-            .max(px(24.));
-        let book_h = book_w / aspect;
-        let mut face = div()
-            .relative()
-            .w(book_w)
-            .h(book_h)
-            .rounded(px(6.))
-            .overflow_hidden();
-        face = if let Some(image) = self.cover.as_ref() {
-            face.child(
-                img(image.clone())
-                    .w(book_w)
-                    .h(book_h)
-                    .object_fit(ObjectFit::Contain),
-            )
+        let second = l.columns == 2 && !left;
+        let offset = if left {
+            l.leaf - l.width - l.gutter
         } else {
-            face.child(jacket::jacket(&self.tile, book_w.into(), book_h.into()))
+            l.gutter
         };
-        frame.flex().items_center().justify_center().child(
-            div()
-                .relative()
-                .rounded(px(7.))
-                .bg(rgb(SILVER))
-                .pr(px(3.))
-                .pb(px(4.))
-                .shadow_lg()
-                .child(face.child(spine(true)))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(2.))
-                        .h(px(1.))
-                        .left(px(4.))
-                        .right(px(3.))
-                        .bg(rgba((NAVY << 8) | 83)),
-                ),
-        )
-    }
-    pub(super) fn spread(
-        &self,
-        width: Pixels,
-        height: Pixels,
-        ink: u32,
-        w: &mut Window,
-        cx: &Context<Bluefin>,
-    ) -> gpui::Div {
-        let current = (!self.closed).then_some(self.page);
-        let mut under = current;
-        let mut front = None;
-        if !motion::reduced(cx) {
-            let dx = self.touch.drag;
-            if dx.abs() > 0.012 {
-                if dx < 0. && (self.closed || self.page + 1 < self.pages.len()) {
-                    under = Some(if self.closed { 0 } else { self.page + 1 });
-                    front = Some((current, 1. + dx, self.scroll.offset().y));
-                } else if dx > 0. && !self.closed {
-                    front = Some((self.page.checked_sub(1), dx, px(0.)));
-                }
-            } else if let Some(turn) = self.turn_animation {
-                let t = (motion::now() - turn.started) as f32 / 360.;
-                if t < 1. {
-                    let f = turn.fraction + (1. - turn.fraction) * motion::ease(t);
-                    if turn.forward {
-                        front = Some((turn.from, 1. - f, turn.offset));
-                    } else {
-                        under = turn.from;
-                        front = Some((current, f, px(0.)));
-                    }
-                    w.request_animation_frame();
-                }
-            }
+        let handle = if second {
+            &self.right_scroll
+        } else {
+            &self.scroll
+        };
+        // While pinching, resize just the two visible pages. Paginate the whole
+        // book only on release, using the same pinned byte position.
+        let scale = self.touch.scale.or(self.touch.wheel).unwrap_or(self.zoom) / self.zoom;
+        let (copy, styled) = self.typeset(index);
+        let id = if live {
+            gpui::ElementId::from(if second {
+                "book-text-right"
+            } else {
+                "book-text"
+            })
+        } else {
+            gpui::ElementId::from(("turning-text", index))
+        };
+        let mut text = div()
+            .id(id)
+            .size_full()
+            .text_size(l.font * scale)
+            .line_height(l.line * scale);
+        if live {
+            text = text
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(handle)
+                .role(gpui::Role::Paragraph)
+                .aria_label(format!("Page {}", index + 1))
+                .aria_description(copy);
         }
+        let folio = (l.foot * 0.35).clamp(px(12.), px(18.));
+        let rule = |angle| {
+            div()
+                .h(px(1.))
+                .w(folio * 1.65)
+                .bg(wash(angle, 0x80552400, 0x8055248e))
+        };
+        frame
+            .child(
+                div()
+                    .absolute()
+                    .left(offset)
+                    .w(l.width)
+                    .top(l.top)
+                    .bottom(l.foot)
+                    .overflow_hidden()
+                    .child(text.child(styled)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(offset)
+                    .w(l.width)
+                    .h(l.foot)
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .text_color(rgb(0x765c3a))
+                    .text_size(folio)
+                    .child(rule(90.))
+                    .child((index + 1).to_string())
+                    .child(rule(270.)),
+            )
+    }
+
+    pub(super) fn open_book(&self, l: PageLayout, page: usize) -> Div {
+        let facing = l.columns == 2;
+        let current = !self.closed && self.page == page;
+        let mut book = div()
+            .absolute()
+            .inset_0()
+            .child(self.page_leaf(l, page, facing, current).left(px(EDGE)));
+        if facing {
+            book = book.child(
+                self.page_leaf(l, page + 1, false, current)
+                    .left(px(EDGE) + l.leaf),
+            );
+        }
+        book
+    }
+
+    pub(super) fn spread(&self, l: PageLayout, w: &mut Window, cx: &Context<Bluefin>) -> Div {
+        let turn = self.transition(w, cx);
         let mut scene = div()
             .relative()
-            .w(width)
-            .h(height)
-            .flex_none()
-            .overflow_hidden()
-            .child(self.page_leaf(under, width, height, ink, under == current, px(0.)));
-        if let Some((page, fraction, offset)) = front {
-            let crest = (std::f32::consts::PI * fraction).sin().max(0.);
-            let fold = (width * 0.22).min(px(105.)) * crest;
-            let end = width * fraction;
-            scene = scene
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(end)
-                        .overflow_hidden()
-                        .child(self.page_leaf(page, width, height, ink, false, offset)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(end - fold)
-                        .w(fold)
-                        .bg(linear_gradient(
-                            90.,
-                            linear_color_stop(rgba((NAVY << 8) | 0), 0.),
-                            linear_color_stop(rgba((NAVY << 8) | 151), 1.),
-                        )),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(height * 0.018 * crest)
-                        .bottom_0()
-                        .left(end - fold * 0.74)
-                        .w(fold * 0.74)
-                        .rounded_tl(px(18. * crest))
-                        .rounded_bl(px(8. * crest))
-                        .bg(linear_gradient(
-                            90.,
-                            linear_color_stop(
-                                rgb(if ink == NAVY { SILVER } else { PERIWINKLE }),
-                                0.,
-                            ),
-                            linear_color_stop(rgb(if ink == NAVY { PERIWINKLE } else { NAVY }), 1.),
-                        )),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(relative(fraction))
-                        .w(fold * 0.4)
-                        .bg(linear_gradient(
-                            90.,
-                            linear_color_stop(rgba((NAVY << 8) | 118), 0.),
-                            linear_color_stop(rgba(NAVY << 8), 1.),
-                        )),
-                );
+            .w(l.book_width())
+            .h(l.height + px(2. * EDGE))
+            .flex_none();
+        if !self.closed || turn.is_some() {
+            let progress = self.page as f32 / self.pages.len().max(1) as f32;
+            scene = scene.child(binding::case(l, progress));
         }
-        let zoom = self.touch.scale.or(self.touch.wheel);
-        scene
-            .when_some(zoom, |d, zoom| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .bg(rgb(PERIWINKLE))
-                                .text_color(rgb(NAVY))
-                                .rounded_full()
-                                .px_5()
-                                .py_3()
-                                .text_size(px(19. * zoom))
-                                .child(format!("Aa   {:.0}%", zoom * 100.)),
-                        ),
-                )
-            })
-            .child(Self::gesture_layer(cx))
+        scene = if let Some((from, to, t)) = turn {
+            scene.child(self.turning(l, from, to, t))
+        } else if self.closed {
+            scene.cursor_pointer().child(self.cover(l))
+        } else {
+            scene.child(self.open_book(l, self.page))
+        };
+        if let Some(zoom) = self
+            .touch
+            .scale
+            .or(self.touch.wheel)
+            .filter(|_| !self.closed)
+        {
+            scene = scene.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .bg(rgba(0x332417ed))
+                            .text_color(rgb(binding::PAPER))
+                            .rounded_full()
+                            .px_5()
+                            .py_3()
+                            .text_size(px(18.))
+                            .child(format!("Aa   {:.0}%", zoom * 100.)),
+                    ),
+            );
+        }
+        scene.child(Self::gesture_layer(cx))
     }
-}
-
-fn spine(cover: bool) -> gpui::Div {
-    div()
-        .absolute()
-        .left_0()
-        .top_0()
-        .bottom_0()
-        .w(px(if cover { 19. } else { 14. }))
-        .bg(linear_gradient(
-            90.,
-            linear_color_stop(rgba((NAVY << 8) | 137), 0.),
-            linear_color_stop(rgba(NAVY << 8), 1.),
-        ))
-        .child(
-            div()
-                .absolute()
-                .left(px(5.))
-                .top_0()
-                .bottom_0()
-                .w(px(1.))
-                .bg(rgba((SILVER << 8) | 85)),
-        )
 }

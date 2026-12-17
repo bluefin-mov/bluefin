@@ -166,7 +166,7 @@ struct BluefinShareMusicView: View {
     var body: some View {
         List {
             ForEach(links.musicShares(for: peer)) { active in
-                Section("Sharing with Bluefin \(peer.id.prefix(8).uppercased())") {
+                Section("Sharing with bluefin \(peer.id.prefix(8).uppercased())") {
                     Text(active.offer.item.title)
                     if active.isCurrent {
                         Text("Available until \(active.expiresAt.formatted(date: .omitted, time: .shortened)).")
@@ -177,7 +177,7 @@ struct BluefinShareMusicView: View {
                             copied = true
                         }.accessibilityIdentifier("bluefinCopySharedSong")
                         if #available(iOS 16, *) {
-                            ShareLink(item: active.code, subject: Text("Bluefin shared song")) {
+                            ShareLink(item: active.code, subject: Text("bluefin shared song")) {
                                 Label("Send song code", systemImage: "square.and.arrow.up")
                             }
                         }
@@ -213,7 +213,7 @@ struct BluefinShareMusicView: View {
                 change { try await links.shareMusic(track, to: peer, from: library) }
             }
         } message: { track in
-            Text("Share \(track.title) with Bluefin \(peer.id.prefix(8).uppercased()).")
+            Text("Share \(track.title) with bluefin \(peer.id.prefix(8).uppercased()).")
         }
     }
 

@@ -378,7 +378,7 @@ struct YouTubeVideoSheet: View {
                     }
                     Text(model.status).foregroundStyle(.secondary)
                     if model.preparation == nil && !model.requiresNewSelection {
-                        Text("Continue to accept YouTube’s Terms of Service and the Bluefin YouTube privacy notice below.")
+                        Text("Continue to accept YouTube’s Terms of Service and the bluefin YouTube privacy notice below.")
                         Button("Agree and continue with YouTube") {
                             model.prepare(library: library, url: url, publicSelection: publicSelection, canOpen: canOpen)
                         }.buttonStyle(.borderedProminent).disabled(model.busy || !canOpen())
@@ -387,11 +387,11 @@ struct YouTubeVideoSheet: View {
                     DisclosureGroup("Bluefin YouTube privacy notice", isExpanded: $privacyExpanded) {
                         VStack(alignment: .leading, spacing: 12) {
                             if publicSelection != nil, library.session == nil || library.preview {
-                                Text("Bluefin uses YouTube API Services. Its public eligibility service sends the selected video or playlist ID to Google to check embedding and Made for Kids status. This check uses no Bluefin account.")
+                                Text("Bluefin uses YouTube API Services. Its public eligibility service sends the selected video or playlist ID to Google to check embedding and Made for Kids status. This check uses no bluefin account.")
                             } else {
-                                Text("Bluefin uses YouTube API Services. Your connected Bluefin library sends the selected video or playlist IDs to Google to check embedding and Made for Kids status.")
+                                Text("Bluefin uses YouTube API Services. Your connected bluefin library sends the selected video or playlist IDs to Google to check embedding and Made for Kids status.")
                             }
-                            Text("YouTube’s player connects directly to Google and may receive your IP address, app identity, device information and cookies under Google’s Privacy Policy. Bluefin does not collect YouTube playback events, add these videos to your watch history, store Google credentials, or download their media. This applies to every video, including videos marked Made for Kids. Close the player to stop playback.")
+                            Text("YouTube’s player connects directly to Google and may receive your IP address, app identity, device information and cookies under Google’s Privacy Policy. bluefin does not collect YouTube playback events, add these videos to your watch history, store Google credentials, or download their media. This applies to every video, including videos marked Made for Kids. Close the player to stop playback.")
                             Link("YouTube Terms of Service", destination: URL(string: "https://www.youtube.com/t/terms")!)
                             Link("Google Privacy Policy", destination: URL(string: "https://policies.google.com/privacy")!)
                         }.padding(.top, 10)

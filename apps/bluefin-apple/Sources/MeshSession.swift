@@ -287,7 +287,11 @@ enum MeshAccountAdmission {
             throw BluefinError.message("The saved device connection does not match this account.")
         }
         try admit(connection)
-        return saved
+        // An older descriptor may only have the origin. Keep its verified NAS pin
+        // in memory so a new pairing captures the same authority as a fresh login.
+        var active = saved
+        active.meshServerIdentity = connection.serverIdentity
+        return active
     }
 }
 

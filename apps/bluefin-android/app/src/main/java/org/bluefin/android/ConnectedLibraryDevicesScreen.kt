@@ -117,7 +117,7 @@ import org.json.JSONObject
             Text("Connected library device", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
             TextButton(onClick = done) { Text("Done") }
         }
-        Text("Manage the connected library’s own Bluefin installation through your encrypted account. Administrator access is required.")
+        Text("Manage the connected library’s own bluefin installation through your encrypted account. Administrator access is required.")
         Text("Closing this screen leaves that installation’s mesh services and approved groups running.")
         OutlinedButton(onClick = { send("status") }, enabled = !busy) { Text("Refresh connected device") }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -203,7 +203,7 @@ import org.json.JSONObject
                 Button(onClick = { command("share", JSONObject().put("hash", selectedHash).put("peer", recipient)) }, enabled = !busy && p.imports.any { it.hash == selectedHash } && value.peers.any { it.id == recipient }) { Text("Share file with recipient") }
             }
             p.shares.forEach { grant ->
-                Text(grant.label, style = MaterialTheme.typography.titleMedium); Text("${grant.bytes} bytes → Bluefin ${grant.peer.take(12)}")
+                Text(grant.label, style = MaterialTheme.typography.titleMedium); Text("${grant.bytes} bytes → bluefin ${grant.peer.take(12)}")
                 Text("Expires ${DateFormat.getTimeInstance().format(Date(grant.expires))}"); ConnectedLibraryCode(grant.code)
                 OutlinedButton(onClick = { command("revoke", JSONObject().put("grant", grant.grant)) }, enabled = !busy) { Text("Revoke file grant") }
             }
@@ -216,7 +216,7 @@ import org.json.JSONObject
                 OutlinedButton(onClick = { command("cancelReceive") }, enabled = !busy) { Text("Cancel file receive") }
             } else Button(onClick = { command("receive", JSONObject().put("code", incoming.trim())) }, enabled = !busy && incoming.isNotBlank()) { Text("Receive file") }
             p.received?.let { received ->
-                Text("Verified file · ${received.size} bytes from Bluefin ${received.sender.take(12)}"); Text(received.hash, style = MaterialTheme.typography.bodySmall)
+                Text("Verified file · ${received.size} bytes from bluefin ${received.sender.take(12)}"); Text(received.hash, style = MaterialTheme.typography.bodySmall)
                 Text("Automatic refresh is paused while this result is held. Save, clear or explicitly refresh it.")
                 OutlinedButton(onClick = {
                     exportBytes?.fill(0); exportBytes = received.bytes(); pickerPending = true
@@ -237,7 +237,7 @@ import org.json.JSONObject
     val context = LocalContext.current
     Text(code, style = MaterialTheme.typography.bodySmall)
     TextButton(onClick = {
-        val clip = ClipData.newPlainText("Bluefin device code", code)
+        val clip = ClipData.newPlainText("bluefin device code", code)
         clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
         (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(clip)
     }) { Text("Copy code") }

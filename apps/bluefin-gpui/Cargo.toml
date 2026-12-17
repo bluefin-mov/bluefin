@@ -11,7 +11,7 @@ publish = false
 render-tests = ["gpui_platform/bench-support","gpui/test-support"]
 # Server-hosted web distribution only. Leave off for every packaged client.
 web-admin = []
-static-site = ["bluefin-catalog/guide"]
+static-site = ["bluefin-catalog/guide", "bluefin-universal/bundled-connect-policy"]
 
 [lib]
 crate-type = ["rlib", "cdylib"]

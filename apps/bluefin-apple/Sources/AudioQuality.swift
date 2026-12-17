@@ -13,12 +13,13 @@ struct AudioQualityView: View {
                     if let title = stream?.DisplayTitle ?? stream?.Title { Text(title) }
                     if stream == nil { Text("The selected source track has not been identified.").foregroundStyle(.secondary) }
                     LabeledContentCompat("Codec", value: stream?.Codec?.uppercased() ?? "Not supplied")
+                    if let rate = AudioQualitySummary.bitrate(stream) { LabeledContentCompat("Bitrate", value: rate) }
                     if !AudioQualitySummary.format(stream).isEmpty { Text(AudioQualitySummary.format(stream)) }
                     if let channels = stream?.Channels, channels > 0 { LabeledContentCompat("Channels", value: String(channels)) }
                     if let profile = stream?.Profile, !profile.isEmpty { Text(profile) }
                 }
                 Section("Playback") {
-                    Text(playback.karaoke != nil ? "Playing Sing stems" : playback.playMethod == "DirectPlay" ? "Playing the original source" : "Server conversion is active")
+                    Text(playback.karaoke != nil ? "Playing Karaoke stems" : playback.playMethod == "DirectPlay" ? "Playing the original source" : "Server conversion is active")
                     LabeledContentCompat("Audio processing", value: playback.audioProcessingStatus)
                 }
                 Section("Device output") {

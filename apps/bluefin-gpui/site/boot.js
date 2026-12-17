@@ -2,6 +2,16 @@ import './install.js'
 import { openProfile, profileExists } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
+import { controls } from './playback.js'
+const transport = controls(globalThis)
+globalThis.bluefinPlaying = transport.attach
+globalThis.bluefinStopped = transport.clear
+globalThis.bluefinCanRoute = transport.canRoute
+globalThis.bluefinRoute = transport.route
+globalThis.bluefinCanShare = transport.canShare
+globalThis.bluefinShare = transport.share
+globalThis.bluefinFileOpened = transport.fileOpened
+globalThis.bluefinFileClosed = transport.fileClosed
 globalThis.bluefinStartStream = startStream
 globalThis.bluefinStopStream = stopStream
 
@@ -114,12 +124,12 @@ async function enter(discover) {
     return
   }
   existing.hidden = true
-  label.textContent = 'Opening Bluefin…'
+  label.textContent = 'Opening bluefin…'
   hint.textContent = 'The first download may take a moment.'
   try {
     await start()
   } catch {
-    notice.textContent = 'Bluefin could not start. Check your connection and browser graphics support.'
+    notice.textContent = 'bluefin could not start. Check your connection and browser graphics support.'
     label.textContent = 'Reload'
     button.disabled = false
   }
@@ -138,5 +148,5 @@ try {
   }
 } catch {
   label.textContent = 'Storage unavailable'
-  notice.textContent = 'Allow site storage for Bluefin and reload.'
+  notice.textContent = 'Allow site storage for bluefin and reload.'
 }

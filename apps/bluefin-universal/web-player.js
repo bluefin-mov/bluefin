@@ -102,6 +102,22 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
       if(plan.hls&&!video.canPlayType('application/vnd.apple.mpegurl')){
         if(!globalThis.Hls?.isSupported())throw Error('This browser needs native HLS or MediaSource support');
         state.hls=new Hls({enableWorker:false,maxBufferLength:20,maxMaxBufferLength:40,backBufferLength:10,maxBufferSize:32*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:10000,fragLoadingMaxRetry:1,manifestLoadingMaxRetry:1});
+        // The playing fragment can lag several downloads behind the ABR
+        // decision. Use its bytes and media duration, never network speed.
+        state.hls.on(Hls.Events.FRAG_CHANGED,(_, {frag})=>{
+          if(current!==state||!owns(state)||frag.type!=='main')return;
+          const level=state.hls.levels[frag.level];
+          const separateAudio=level?.audioGroupIds?.length;
+          const bytes=frag.stats?.loaded;
+          // With alternate audio, the main fragment omits the separate
+          // audio bytes and its level may list multiple audio codecs.
+          const rate=!separateAudio && bytes>0 && frag.duration>0 ? bytes*8/frag.duration : 0;
+          state.quality={
+            videoCodec:level?.videoCodec||'',
+            audioCodec:separateAudio?'':level?.audioCodec||'',
+            bitrate:Number.isFinite(rate)&&rate>0?Math.round(rate):undefined
+          };
+        });
         state.hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal&&current===state&&owns(state)){state.failed=true;state.error='HLS playback failed';status(state.error);}});
         state.hls.loadSource(ack.route);state.hls.attachMedia(video);
       }else{video.src=ack.route;video.load();}
@@ -126,7 +142,7 @@ export function sampleMedia(owner) {
   const s=current;
   if(!s||s.owner!==owner||!owns(s))return JSON.stringify({position:0,duration:0,paused:true,loaded:false,eof:false,failed:false,error:null});
   const video=media();
-  return JSON.stringify({position:video.currentTime||0,duration:Number.isFinite(video.duration)?video.duration:0,paused:video.paused,loaded:s.loaded,eof:s.eof,failed:s.failed,error:s.error});
+  return JSON.stringify({position:video.currentTime||0,duration:Number.isFinite(video.duration)?video.duration:0,paused:video.paused,loaded:s.loaded,eof:s.eof,failed:s.failed,error:s.error,quality:s.quality});
 }
 export function controlMedia(owner,kind,value) {
   if(current?.owner!==owner||!owns(current))throw Error('This media source no longer owns playback.');

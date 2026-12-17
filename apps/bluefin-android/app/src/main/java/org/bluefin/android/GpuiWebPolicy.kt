@@ -23,7 +23,25 @@ private val wikiFields = setOf("action", "format", "formatversion", "origin", "p
     "pageids", "exintro", "explaintext", "exchars", "titles")
 private val podcastPage = Regex("""https://podcasts\.apple\.com/us/podcast/[A-Za-z0-9%_-]+/id[0-9]{1,12}(\?i=[0-9]{1,16})?""")
 private val storeLink = Regex("""https://(?:books\.apple\.com/[a-z]{2}/(?:audio)?book|podcasts\.apple\.com/[a-z]{2}/podcast)/id[1-9][0-9]{0,15}""")
+// These are explicit handoffs from the trusted page, never fetch targets.
+// A provider search accepts one encoded title and no arbitrary parameters.
+private val availabilityLinks = listOf(
+    Regex("""https://www\.themoviedb\.org/(?:movie|tv)/[1-9][0-9]{0,11}/watch(?:\?locale=[A-Z]{2})?"""),
+    Regex("""https://tv\.apple\.com/(?:[a-z]{2}/)?(?:movie|show)/umc\.cmc\.[a-z0-9]{22,25}"""),
+    Regex("""https://itunes\.apple\.com/[a-z]{2}/movie/id[1-9][0-9]{0,15}"""),
+    Regex("""https://(?:music|itunes)\.apple\.com/(?:[a-z]{2}/)?(?:song|artist)/(?:id)?[1-9][0-9]{0,15}"""),
+    Regex("""https://(?:music|itunes)\.apple\.com/(?:[a-z]{2}/)?album/(?:id)?[1-9][0-9]{0,15}(?:\?i=[1-9][0-9]{0,15})?"""),
+    Regex("""https://open\.spotify\.com/(?:track|artist|album)/[A-Za-z0-9]{22}"""),
+    Regex("""https://(?:listen\.)?tidal\.com/(?:browse/)?(?:track|artist|album)/[1-9][0-9]{0,15}"""),
+    Regex("""https://musicbrainz\.org/(?:artist|release|release-group|recording|work)/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"""),
+    Regex("""https://(?:tv|music)\.apple\.com/(?:[a-z]{2}/)?search\?term=[A-Za-z0-9._*%+-]+"""),
+    Regex("""https://(?:www\.justwatch\.com/[a-z]{2}|bandcamp\.com|search\.worldcat\.org)/search\?q=[A-Za-z0-9._*%+-]+"""),
+    Regex("""https://play\.google\.com/store/search\?c=books&q=[A-Za-z0-9._*%+-]+"""),
+    Regex("""https://www\.youtube\.com/results\?search_query=[A-Za-z0-9._*%+-]+"""),
+    Regex("""https://open\.spotify\.com/search/[A-Za-z0-9._*%-]+""")
+)
 private val podcastReads = listOf(
+    Regex("""https://itunes\.apple\.com/lookup\?id=[1-9][0-9]{0,15}&country=[A-Z]{2}"""),
     Regex("""https://itunes\.apple\.com/search\?term=(?:[A-Za-z0-9.*_+-]|%[0-9A-F]{2}){1,120}&country=[A-Z]{2}&media=(ebook|audiobook|podcast)&entity=\1&limit=(30|60|120|200)"""),
     Regex("""https://is[1-5]-ssl\.mzstatic\.com/image/thumb/[A-Za-z0-9._/-]+/(100x100bb|600x600bb)\.jpg"""),
     Regex("""https://image\.tmdb\.org/t/p/(w185|w342|w500|w780|w1280)/[A-Za-z0-9_-]{1,92}\.jpg"""),
@@ -114,6 +132,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val uri = URI(url)
         if (url.matches(Regex("""https://en\.wikipedia\.org/\?curid=[1-9][0-9]{0,11}"""))) return true
         if (podcastPage.matches(url) || storeLink.matches(url)) return true
+        if (url.length <= 2048 && availabilityLinks.any { it.matches(url) }) return true
         if (url.length <= 2048 && uri.rawQuery == null && uri.fragment == null &&
             !uri.path.contains("..") && !uri.path.contains('\\') && url.matches(Regex(
                 """https://(tv\.apple\.com/[a-z]{2}/(movie|show)|www\.netflix\.com/(title|watch)|www\.disneyplus\.com/(browse|movies|series)|www\.hulu\.com/(movie|series|watch)|play\.max\.com/(movie|show)|www\.paramountplus\.com/(movies|shows)|www\.peacocktv\.com/watch|tv\.youtube\.com/(browse|watch))/[A-Za-z0-9._~%/-]+"""

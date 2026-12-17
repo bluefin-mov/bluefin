@@ -1,0 +1,15 @@
+#!/bin/sh
+# Only an explicit choice on this launch permits non-loopback networking.
+set -eu
+app=$(dirname "$(readlink -f -- "$0")")/libexec/bluefin
+if [ "${1-}" = --online ]; then
+    shift
+    exec "$app" "$@"
+fi
+
+if ! command -v bwrap >/dev/null 2>&1; then
+    echo "Bluefin requires bubblewrap for offline mode. Install bubblewrap and retry." >&2
+    exit 1
+fi
+# Keep the user's display, audio and media paths. Only isolate networking.
+exec bwrap --unshare-net --bind / / -- "$app" "$@"

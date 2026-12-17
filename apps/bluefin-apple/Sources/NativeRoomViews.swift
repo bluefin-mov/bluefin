@@ -110,7 +110,7 @@ import UIKit
                 }
                 Spacer()
                 Button("Leave room") { Task { await rooms.leave() } }
-                    .accessibilityHint("Stops this player and returns to Bluefin.")
+                    .accessibilityHint("Stops this player and returns to bluefin.")
             }
             HStack(spacing: 18) {
                 Button { playback.seek(seconds: max(0, playback.lyricPositionSeconds - 15)) } label: {

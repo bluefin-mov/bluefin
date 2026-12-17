@@ -18,6 +18,22 @@ pub struct Selection {
 fn is_false(value: &bool) -> bool {
     !value
 }
+
+/// Metadata for the streams currently being decoded. Rates are in bits per
+/// second. An aggregate rate (e.g. a multiplexed HLS level) belongs to neither
+/// track individually.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Quality {
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub video_bitrate: Option<u64>,
+    pub audio_bitrate: Option<u64>,
+    pub video_index: Option<i32>,
+    pub audio_index: Option<i32>,
+    pub bitrate: Option<u64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Track {
@@ -30,11 +46,32 @@ pub struct Track {
     pub language: String,
     #[serde(default)]
     pub codec: String,
+    #[serde(
+        default,
+        skip_serializing,
+        alias = "Bitrate",
+        deserialize_with = "track_rate"
+    )]
+    pub bit_rate: Option<u64>,
+    #[serde(default, skip_serializing)]
+    pub is_default: Option<bool>,
     // Web Audio has no reliable channel count on a media element. Keep
     // this decoder hint local to the client when publishing a worker plan.
     #[serde(default, skip_serializing)]
     pub channels: Option<u32>,
 }
+
+// Optional display metadata should not cause a playable plan to be rejected.
+fn track_rate<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    let rate = Value::deserialize(de)?;
+    Ok(rate
+        .as_u64()
+        .or_else(|| rate.as_str()?.parse().ok())
+        .filter(|&bps| bps > 0))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
@@ -311,11 +348,19 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
     };
     let hls = url.path().ends_with(".m3u8");
     let offset = timeline_offset(&url, hls, method, item.kind == "Audio")?;
-    let tracks: Vec<Track> =
+    let mut tracks: Vec<Track> =
         serde_json::from_value(source.get("MediaStreams").cloned().unwrap_or(json!([])))
             .map_err(|_| "Invalid stream list")?;
     if tracks.len() > 256 {
         return Err("Too many media streams".into());
+    }
+    if let Some(index) = source["DefaultAudioStreamIndex"]
+        .as_i64()
+        .filter(|i| *i >= 0)
+    {
+        for track in tracks.iter_mut().filter(|t| t.kind == "Audio") {
+            track.is_default = Some(i64::from(track.index) == index);
+        }
     }
     for (kind, selected) in [("Audio", selection.audio), ("Subtitle", selection.subtitle)] {
         if let Some(index) = selected

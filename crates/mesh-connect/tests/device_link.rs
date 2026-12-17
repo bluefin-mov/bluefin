@@ -143,7 +143,7 @@ async fn a_standalone_qr_can_link_locally_while_the_relay_is_unavailable() {
     let recipient = DeviceIdentity::from_seed([28; 32]).unwrap();
     let host = tokio::time::timeout(
         std::time::Duration::from_secs(8),
-        DeviceLinkHost::issue(&issuer, ([127, 0, 0, 1], 0).into(), vec![relay]),
+        DeviceLinkHost::issue(&issuer, ([127, 0, 0, 1], 0).into(), vec![relay.clone()]),
     )
     .await
     .expect("a configured relay must not block a direct device link")
@@ -151,7 +151,10 @@ async fn a_standalone_qr_can_link_locally_while_the_relay_is_unavailable() {
     let link = format!("bluefin://connect/{}", host.invitation().to_code().unwrap());
     let png = qr_png_for_text(&link, &QrTheme::bluefin_light()).unwrap();
     let invitation = decode_qr_image(&png).unwrap();
-    assert!(invitation.relay_urls.is_empty());
+    // Retaining the configured hint lets a browser redeem this invitation
+    // when the relay comes online. A direct-only recipient still filters it.
+    assert_eq!(invitation.relay_urls, [relay]);
+    assert!(!invitation.direct_addresses.is_empty());
     let policy = RelayPolicy::direct_only;
     let request = [5; 16];
     let (prepared, owner) = claim(

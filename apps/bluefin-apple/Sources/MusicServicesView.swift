@@ -59,7 +59,7 @@ struct MusicServicesView: View {
                         }
                     }
                 } header: { Text("Playlist transfers") } footer: {
-                    Text("Copies and sync add approved songs to playlists Bluefin creates. Existing library changes stay yours.")
+                    Text("Copies and sync add approved songs to playlists bluefin creates. Existing library changes stay yours.")
                 }
             }
             if model.records.contains(where: { $0.sourceProvider == "spotify" }) {
@@ -74,7 +74,7 @@ struct MusicServicesView: View {
             if let message = model.problem ?? fileProblem { Section { Text(message).foregroundStyle(.secondary) } }
             if let completion = model.completion { Section { Label(completion, systemImage: "checkmark.circle") } }
             Section {
-                Text("Music connections are private to this Bluefin identity on this device. Playlist transfers copy song references, not audio.")
+                Text("Music connections are private to this bluefin identity on this device. Playlist transfers copy song references, not audio.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
@@ -207,7 +207,7 @@ private struct MusicServiceInformation: View {
                 #endif
             }
             Section {
-                Text("Bluefin shows a service as connected only after its official account API verifies access.")
+                Text("bluefin shows a service as connected only after its official account API verifies access.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }.navigationTitle(name)
@@ -240,7 +240,7 @@ private struct SpotifyServiceView: View {
                         .disabled(model.spotify.busy || model.busy)
                         .accessibilityIdentifier("spotifyConnect")
                 } else {
-                    Text("Spotify connection needs setup by the Bluefin instance owner.")
+                    Text("Spotify connection needs setup by the bluefin instance owner.")
                         .foregroundStyle(.secondary)
                     Text("Playlist-file import is available now. Spotify needs a registered app and an approved account before it can connect.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -344,7 +344,7 @@ private struct SpotifyServiceView: View {
 
     @ViewBuilder
     private var advancedSetupFields: some View {
-        Text("Use the public client ID and exact HTTPS return address registered for this Bluefin instance. Never enter a client secret.")
+        Text("Use the public client ID and exact HTTPS return address registered for this bluefin instance. Never enter a client secret.")
             .font(.footnote).foregroundStyle(.secondary)
         TextField("Public client ID", text: $publicClientID).disableAutocorrection(true)
         TextField("Registered HTTPS return address", text: $redirectURI).disableAutocorrection(true)
@@ -490,7 +490,7 @@ private struct MusicTransferRecordView: View {
                 }
                 if record.pending != nil {
                     Section("Verify the previous result") {
-                        Text("Bluefin stopped after an uncertain write. Check the result to avoid copying songs twice.")
+                        Text("bluefin stopped after an uncertain write. Check the result to avoid copying songs twice.")
                         Button("Check Apple Music result") { model.reconcile(recordID) }.disabled(model.busy)
                     }
                 } else if record.sourceProvider == "spotify" {
@@ -499,7 +499,7 @@ private struct MusicTransferRecordView: View {
                         Toggle("Check for additions automatically", isOn: Binding(
                             get: { record.keepAdditions }, set: { model.setAutomatic(recordID, enabled: $0) }))
                             .disabled(model.busy)
-                        Text("Bluefin checks while Music Services is open and asks you to review new matches. It preserves removals, ordering and your destination edits.")
+                        Text("bluefin checks while Music Services is open and asks you to review new matches. It preserves removals, ordering and your destination edits.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

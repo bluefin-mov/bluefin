@@ -1,6 +1,6 @@
 //! Narrow libmpv client/render ABI adapter. GL tickets lease a live core to the
 //! current-context UI owner; software fallback uses one bounded latest frame.
-use crate::protocol::Result;
+use crate::{playback::Quality, protocol::Result};
 use libloading::Library;
 use std::{
     ffi::{CString, c_char, c_int, c_void},
@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[repr(C)]
@@ -153,6 +153,40 @@ impl Api {
         // SAFETY: MPV_FORMAT_FLAG=3 writes one int to the provided pointer.
         unsafe { (self.get)(h, n.as_ptr(), 3, (&mut value as *mut i32).cast()) >= 0 && value != 0 }
     }
+
+    fn quality(&self, h: Handle) -> Quality {
+        // current-tracks follows the selected streams even when the first
+        // track differs, or a transcode renumbers or replaces the source.
+        let rate = |declared, measured| {
+            [declared, measured].into_iter().find_map(|name| {
+                self.number(h, name)
+                    .filter(|v| v.is_finite() && *v >= 1.)
+                    .map(|v| v.round() as u64)
+            })
+        };
+        let mut q = Quality {
+            audio_codec: self.text(h, "current-tracks/audio/codec"),
+            ..Default::default()
+        };
+        if !q.audio_codec.is_empty() {
+            q.audio_index = self
+                .number(h, "current-tracks/audio/ff-index")
+                .map(|n| n as i32);
+            q.audio_bitrate = rate("current-tracks/audio/demux-bitrate", "audio-bitrate");
+        }
+        if !self.flag(h, "current-tracks/video/albumart")
+            && !self.flag(h, "current-tracks/video/image")
+        {
+            q.video_codec = self.text(h, "current-tracks/video/codec");
+            if !q.video_codec.is_empty() {
+                q.video_index = self
+                    .number(h, "current-tracks/video/ff-index")
+                    .map(|n| n as i32);
+                q.video_bitrate = rate("current-tracks/video/demux-bitrate", "video-bitrate");
+            }
+        }
+        q
+    }
 }
 #[derive(Clone, Default)]
 pub struct Snapshot {
@@ -172,6 +206,7 @@ pub struct Snapshot {
     pub audio_channels: usize,
     pub sing_unavailable: bool,
     pub codec: String,
+    pub quality: Quality,
     pub hwdec: String,
     pub source_transfer: String,
     pub render_path: String,
@@ -501,6 +536,7 @@ impl Decoder {
             }
             let mut initial_seek = Some(position);
             let mut reducing_center = false;
+            let mut next_quality = Instant::now();
             while !end.load(Ordering::Acquire) {
                 for command in rx.try_iter() {
                     let result = match command {
@@ -617,6 +653,14 @@ impl Decoder {
                 )
                 .unwrap_or([0, 0]);
                 let codec = api.text(handle, "video-codec");
+                // A rolling packet rate only needs an occasional refresh. Read
+                // it on the decoder thread without holding the UI mutex.
+                let quality = (Instant::now() >= next_quality
+                    && (audio_rate.is_some() || video_width.is_some()))
+                .then(|| {
+                    next_quality = Instant::now() + Duration::from_millis(500);
+                    api.quality(handle)
+                });
                 let hwdec = api.text(handle, "hwdec-current");
                 let source_transfer = api.text(handle, "video-params/gamma");
                 let audio_channels = api
@@ -633,6 +677,9 @@ impl Decoder {
                     s.display_size = display_size;
                     s.audio_rate = audio_rate.unwrap_or(0.0) as usize;
                     s.codec = codec;
+                    if let Some(quality) = quality {
+                        s.quality = quality;
+                    }
                     s.hwdec = hwdec;
                     s.source_transfer = source_transfer;
                     s.render_path = if gpu.is_some() {

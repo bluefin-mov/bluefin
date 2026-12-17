@@ -1,4 +1,4 @@
-//! Authenticated, bounded Sing lyrics shared by the desktop and GPUI players.
+//! Authenticated, bounded Karaoke lyrics shared by the desktop and GPUI players.
 //! Timestamps are absolute source seconds. Cue ranges are UTF-8 byte offsets.
 use crate::protocol::{self, Session};
 use serde_json::{Value, json};
@@ -210,6 +210,8 @@ pub fn parse(data: &Value) -> Option<Vec<Line>> {
 #[derive(Default)]
 pub struct Song {
     pub lines: Vec<Line>,
+    /// A failed library read is different from a track with no stored lyrics.
+    pub lyrics_failed: bool,
     /// Source-matched, authorized stem manifest, including stem-only packages.
     pub vocals: bool,
     pub can_prepare: bool,
@@ -236,6 +238,7 @@ fn package(data: &Value, item: Uuid, source: &str) -> Song {
         && data["leadVocal"].is_object();
     Song {
         lines: lines.unwrap_or_default(),
+        lyrics_failed: false,
         vocals,
         can_prepare: false,
     }
@@ -258,7 +261,9 @@ pub async fn load(session: &Session, item: Uuid, source: &str) -> Song {
         .map(|v| package(v, item, source))
         .unwrap_or_default();
     if song.lines.is_empty() {
-        song.lines = protocol::request(
+        // This route reads the library's scanned sidecars and embedded tags.
+        // It never initiates a remote lyric search or modifies the library.
+        match protocol::request(
             &session.base,
             &session.token,
             "GET",
@@ -267,9 +272,13 @@ pub async fn load(session: &Session, item: Uuid, source: &str) -> Song {
             None,
         )
         .await
-        .ok()
-        .and_then(|v| parse(&v))
-        .unwrap_or_default();
+        {
+            Ok(data) => match parse(&data) {
+                Some(lines) => song.lines = lines,
+                None => song.lyrics_failed = true,
+            },
+            Err(error) => song.lyrics_failed = !error.contains("HTTP 404"),
+        }
     }
     if manifest.is_err_and(|e| e.contains("HTTP 404"))
         && source.parse::<Uuid>().is_ok_and(|id| !id.is_nil())
@@ -351,7 +360,7 @@ impl Preparation {
             _ => Err(match response["reason"].as_str() {
                 Some("durationUnsupported") => "This track is too long for vocal separation.",
                 Some("busy") => "The library is busy. Try again later.",
-                Some("timingRequired") => "This library needs supplied timing for Sing.",
+                Some("timingRequired") => "This library needs supplied timing for Karaoke.",
                 _ => "Could not prepare separate vocals for this track.",
             }
             .into()),
@@ -372,7 +381,7 @@ impl Preparation {
                 body,
             )
             .await
-            .map_err(|_| "Could not reach Sing on this library.".to_owned())
+            .map_err(|_| "Could not reach Karaoke on this library.".to_owned())
         };
         let mut response = request(
             "POST",

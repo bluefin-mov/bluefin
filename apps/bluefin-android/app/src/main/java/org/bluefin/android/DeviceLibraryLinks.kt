@@ -16,11 +16,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal fun normalizeLibraryShortCode(raw: String): String? {
-    if (raw.length > 32 || raw.any { it.code > 127 }) return null
+internal fun normalizeLibraryShortCode(raw: String): String? = normalizeConnectCode(raw, 8, 32)
+internal fun normalizeDeviceLinkManualCode(raw: String): String? = normalizeConnectCode(raw, 26, 64)
+
+private fun normalizeConnectCode(raw: String, symbols: Int, limit: Int): String? {
+    if (raw.length > limit || raw.any { it.code > 127 }) return null
     val value = raw.filter { it != '-' && !it.isWhitespace() }.uppercase()
         .map { when (it) { 'O' -> '0'; 'I', 'L' -> '1'; else -> it } }.joinToString("")
-    return value.takeIf { it.length == 8 && it.all { c -> c in "0123456789ABCDEFGHJKMNPQRSTVWXYZ" } }
+    return value.takeIf { it.length == symbols && it.all { c -> c in "0123456789ABCDEFGHJKMNPQRSTVWXYZ" } }
 }
 
 internal data class DeviceLibraryPairing(val seed: String, val peers: List<DeviceLinkPeer>, val routes: List<DevicePeerRoute>,
@@ -208,7 +211,7 @@ internal class DeviceLibraryLinks(
         left.optJSONArray("server_certificate_sha256")?.toString() == right.optJSONArray("server_certificate_sha256")?.toString()
 
     private suspend fun publishOffer(journal: JSONObject, pairing: DeviceLibraryPairing, owner: Account?, route: JSONObject?) {
-        val invitation = pairing.invitation ?: run { manualOffer.value = null; return }
+        val invitation = pairing.invitation?.takeIf { it.manualCode == null } ?: run { manualOffer.value = null; return }
         val directory = port.directory() ?: return
         val offers = journal.optJSONArray("offers") ?: JSONArray().also { journal.put("offers", it) }
         var index = entries(journal, "offers").indexOfFirst { it.getString("handle") == invitation.handle && it.getString("code") == invitation.code }
@@ -383,6 +386,7 @@ internal class DeviceLibraryLinks(
             route = knownLibraries.firstOrNull { it.first == owner }?.second
             publishOffer(journal, pairing, owner, route)
             port.call("meshLibraryLinkListen", JSONObject().put("pairingSeed", pairing.seed)
+                .put("confirmedPeers", JSONArray(pairing.peers.map { it.json() }))
                 .put("peers", JSONArray(pairing.libraryPeers.map { it.json() })).put("offers", offers))
             val status = port.call("meshLibraryLinkStatus", JSONObject().put("pairingSeed", pairing.seed))
             val availableNotices = status.optJSONArray("available") ?: JSONArray()

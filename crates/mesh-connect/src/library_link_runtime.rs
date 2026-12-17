@@ -26,7 +26,12 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "library_neighbors.rs"]
+mod neighbors;
+pub use neighbors::Neighborhood;
+
 struct State {
+    neighbors: neighbors::Neighbors,
     own: Peer,
     peers: Vec<Peer>,
     routes: Vec<LibraryRoute>,
@@ -77,6 +82,7 @@ impl State {
         }
     }
     fn prune(&mut self) {
+        self.neighbors.retain(&self.peers);
         self.notices = std::mem::take(&mut self.notices)
             .into_iter()
             .filter(|notice| {
@@ -250,6 +256,7 @@ pub struct LibraryLinkHost {
     address: ServerAddress,
     state: Arc<Mutex<State>>,
     worker: JoinHandle<()>,
+    probe_worker: Mutex<Option<JoinHandle<()>>>,
 }
 impl LibraryLinkHost {
     #[cfg(not(target_arch = "wasm32"))]
@@ -297,6 +304,7 @@ impl LibraryLinkHost {
             acknowledged: vec![],
             available: vec![],
             available_acknowledged: vec![],
+            neighbors: Default::default(),
         };
         if let Err(error) = state.configure(peers, routes) {
             endpoint.close().await;
@@ -309,6 +317,7 @@ impl LibraryLinkHost {
             address,
             state,
             worker,
+            probe_worker: Mutex::new(None),
         })
     }
     pub fn address(&self) -> &ServerAddress {
@@ -424,6 +433,9 @@ impl LibraryLinkHost {
         Ok(())
     }
     pub async fn retire(mut self) {
+        if let Ok(Some(task)) = self.probe_worker.get_mut().map(Option::take) {
+            task.abort();
+        }
         self.worker.abort();
         let _ = (&mut self.worker).await;
         self.endpoint.close().await;
@@ -431,6 +443,9 @@ impl LibraryLinkHost {
 }
 impl Drop for LibraryLinkHost {
     fn drop(&mut self) {
+        if let Ok(Some(task)) = self.probe_worker.get_mut().map(Option::take) {
+            task.abort();
+        }
         self.worker.abort();
     }
 }
@@ -465,9 +480,33 @@ pub async fn exchange_with_available(
     enrollment: &DeviceIdentity,
     policy: RelayPolicy,
     peer: Peer,
+    address: ServerAddress,
+    registrations: Vec<Registration>,
+    available_routes: Vec<String>,
+) -> Result<ExchangeResult> {
+    exchange_in_network(
+        pairing,
+        enrollment,
+        policy,
+        peer,
+        address,
+        registrations,
+        available_routes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_in_network(
+    pairing: &DeviceIdentity,
+    enrollment: &DeviceIdentity,
+    policy: RelayPolicy,
+    peer: Peer,
     mut address: ServerAddress,
     registrations: Vec<Registration>,
     available_routes: Vec<String>,
+    network: Option<Neighborhood>,
 ) -> Result<ExchangeResult> {
     if address.endpoint_id != peer.endpoint_id
         || address.server_certificate_sha256 != peer.certificate_sha256
@@ -487,7 +526,18 @@ pub async fn exchange_with_available(
     let endpoint = PqcEndpoint::client_with_policy(pairing, policy).await?;
     #[cfg(target_arch = "wasm32")]
     let endpoint = PqcEndpoint::device_client_with_policy(pairing, policy).await?;
-    let result = timeout(Duration::from_secs(35), async {
+    // A sleeping browser must not monopolize the queue ahead of an active
+    // handoff. Only bound background reads. Registration delivery, receipts
+    // and legacy clients retain the full exchange window.
+    let seconds = if network.is_some()
+        && request.registrations.is_empty()
+        && request.available_routes.is_empty()
+    {
+        8
+    } else {
+        35
+    };
+    let result = timeout(Duration::from_secs(seconds), async {
         let mut connection = endpoint.connect_server(&address).await?;
         let result = async {
             connection.send(&request).await?;
@@ -501,7 +551,15 @@ pub async fn exchange_with_available(
             }) {
                 return Err(Error::InvalidMessage);
             }
-            connection.send(&true).await?;
+            if let Some(network) = network.filter(|n| n.enabled(peer)) {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    network.exchange(&mut connection, peer),
+                )
+                .await;
+            } else {
+                connection.send(&true).await?;
+            }
             Ok(response)
         }
         .await;
@@ -542,12 +600,10 @@ async fn serve(endpoint: PqcEndpoint, state: Arc<Mutex<State>>) {
             Event::Completed => (),
             Event::Incoming(incoming) => {
                 let Ok(incoming) = *incoming else { break };
-                let admitted = state.lock().ok().is_some_and(|state| {
-                    state
-                        .peers
-                        .iter()
-                        .any(|peer| peer.endpoint_id == incoming.remote_endpoint_id())
-                });
+                let admitted = state
+                    .lock()
+                    .ok()
+                    .is_some_and(|state| state.known_endpoint(incoming.remote_endpoint_id()));
                 if !admitted || tasks.len() >= 8 {
                     incoming.refuse();
                     continue;
@@ -573,6 +629,19 @@ async fn accept(connection: &mut PqcConnection, state: &Mutex<State>) -> Result<
             .ok_or(Error::Authentication)?
             .certificate_sha256(),
     };
+    if !state
+        .lock()
+        .map_err(|_| Error::Closed)?
+        .peers
+        .contains(&peer)
+    {
+        return timeout(
+            Duration::from_secs(2),
+            neighbors::presence(connection, state, peer),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?;
+    }
     let request: Exchange = connection.receive().await?;
     let reply = state
         .lock()
@@ -580,7 +649,11 @@ async fn accept(connection: &mut PqcConnection, state: &Mutex<State>) -> Result<
         .accept(peer, &request)?;
     connection.send(&reply).await?;
     // Leave the reply readable until the receiver confirms it or closes.
-    let _ = timeout(Duration::from_secs(2), connection.receive::<bool>()).await;
+    let _ = timeout(
+        Duration::from_secs(2),
+        neighbors::receipt(connection, state, peer),
+    )
+    .await;
     Ok(())
 }
 
@@ -615,6 +688,7 @@ mod tests {
             acknowledged: vec![],
             available: vec![],
             available_acknowledged: vec![],
+            neighbors: Default::default(),
         }
     }
     #[test]

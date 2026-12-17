@@ -171,7 +171,7 @@ impl Panel {
             if !pairing::native_handoff() && instance::origin().is_some() {
                 rows.push(Row::action("Sign in to this server", "", Op::LocalLogin));
             }
-            rows.push(Row::action("Bluefin Connect", "Link a library", Op::Pair));
+            rows.push(Row::action("bluefin Connect", "Link a library", Op::Pair));
             return;
         }
         if self.pending.is_some() {
