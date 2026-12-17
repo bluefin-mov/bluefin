@@ -648,15 +648,19 @@ impl Settings {
                     rows.push(Row::action("Cancel", "", Op::Hide));
                 } else if v.issuing {
                     if v.invitation.is_some() {
-                        rows.push(Row::action(
-                            if self.pairing.expanded {
-                                "Show fin"
-                            } else {
-                                "Full-size QR"
-                            },
-                            "",
-                            Op::ToggleQr,
-                        ));
+                        // On touch the QR itself toggles between the two forms.
+                        // A remote also needs a focusable control for that action.
+                        if tv || !cfg!(all(target_family = "wasm", feature = "static-site")) {
+                            rows.push(Row::action(
+                                if self.pairing.expanded {
+                                    "Show fin"
+                                } else {
+                                    "Full-size QR"
+                                },
+                                "",
+                                Op::ToggleQr,
+                            ));
+                        }
                         #[cfg(all(target_family = "wasm", feature = "static-site"))]
                         {
                             if v.short.is_some() {
@@ -1667,20 +1671,23 @@ impl Bluefin {
             } else if let Some(minutes) = pairing.remaining_minutes().filter(|m| *m > 0) {
                 if let Some(code) = &pairing.view.short {
                     if code.len() > 12 {
-                        let mut groups = div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .justify_center();
-                        for group in code.split('-') {
-                            groups = groups.child(
-                                div()
-                                    .flex_none()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(group.to_owned()),
-                            );
+                        // Two stable rows keep actions in place when wide letters
+                        // replace narrow digits. Each group stays unbroken.
+                        let pieces = code.split('-').collect::<Vec<_>>();
+                        let mut groups = div().flex().flex_col().items_center().gap_1();
+                        for row in pieces.chunks(3) {
+                            let mut line = div().flex().gap_3().justify_center();
+                            for piece in row {
+                                line = line.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(if stage.width < 360. { 17. } else { 20. }))
+                                        .line_height(px(24.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child((*piece).to_owned()),
+                                );
+                            }
+                            groups = groups.child(line);
                         }
                         page = page
                             .child(div().text_center().text_sm().child("One-time pairing code"))
@@ -1692,7 +1699,7 @@ impl Bluefin {
                     page = page.child(comparison("Compare after scanning", code.clone()));
                 }
                 page = page.child(div().text_sm().text_center().child(format!(
-                    "Scan or enter this code on your other device · {minutes} min left"
+                    "Scan or type on your other device · {minutes} min left"
                 )));
             } else if pairing.view.expired {
                 page = page.child(
@@ -1787,8 +1794,13 @@ impl Bluefin {
                 && (self.television
                     || field
                     || !matches!(self.settings.page, Page::Overview | Page::Pair));
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            let copy_code = matches!(&row.op, Some(Op::CopyCode));
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+            let copy_code = false;
             let primary = self.settings.page == Page::Pair
-                && (matches!(&row.op, Some(Op::ToggleQr))
+                && (copy_code
+                    || matches!(&row.op, Some(Op::ToggleQr))
                     || if self.settings.pairing.code.is_empty() {
                         matches!(&row.op, Some(Op::Issue))
                     } else {

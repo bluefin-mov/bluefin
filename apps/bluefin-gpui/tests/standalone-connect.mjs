@@ -99,13 +99,29 @@ async function run() {
   await wait(1600)
   assert(link===await read(a),'Reload did not restore the same invitation')
   console.log('Same QR recovered after closing the issuing document')
+  let copied
+  if (manual) {
+    // Intercept writes inside this disposable page. Never read or write a
+    // person's system clipboard, even during the explicit live test.
+    await a.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      value: {async writeText(text) { globalThis.copyForTest = text }}
+    }))
+    await a.touchscreen.tap(106,600) // Copy pairing code
+    await a.waitForFunction(() => Boolean(globalThis.copyForTest), null, {timeout:3000})
+    copied = await a.evaluate(() => {
+      const text = globalThis.copyForTest
+      delete globalThis.copyForTest
+      return text
+    })
+    assert(copied === initial.key, 'Displayed code did not match the invitation')
+  }
   const b = await fresh(manual?'':link.slice(origin.length+1))
   if (manual) {
     await b.touchscreen.tap(307,29)
     await wait(900)
     await b.touchscreen.tap(119,585) // Enter code or link
     await wait(500)
-    await b.keyboard.insertText(initial.key.toLowerCase())
+    await b.keyboard.insertText(copied.toLowerCase())
     await wait(200)
     await b.keyboard.press('Enter')
     await wait(500)
