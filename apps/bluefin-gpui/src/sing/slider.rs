@@ -111,8 +111,16 @@ impl Slider {
         .inset_0();
         let fraction = gpui::relative(level);
         let seek = matches!(purpose, Purpose::Seek | Purpose::Recording);
-        let width = if seek { 32. } else { 20. };
-        let height = if seek && self.preview.is_none() {
+        let width = if matches!(purpose, Purpose::Seek) {
+            38.
+        } else if seek {
+            32.
+        } else {
+            20.
+        };
+        let height = if matches!(purpose, Purpose::Seek) {
+            24.
+        } else if seek && self.preview.is_none() {
             17.
         } else {
             20.
@@ -146,7 +154,7 @@ impl Slider {
                             .bg(rgb(if self.preview.is_some() {
                                 0xf3f6ff
                             } else {
-                                0xb7c1e5
+                                0x9099b5
                             })),
                     ),
             )

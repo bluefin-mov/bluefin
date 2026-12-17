@@ -15,7 +15,7 @@ export function chooseFiles() {
     input.multiple = true
     input.accept = [...types.keys(), 'lrc', 'elrc'].map(ext => '.' + ext).join(',')
     input.oncancel = () => resolve('[]')
-    input.onchange = () => {
+    input.onchange = async () => {
       const rows = []
       const player = document.createElement('video')
       // Only pair exact, unambiguous stems from this selection. A later
@@ -31,12 +31,20 @@ export function chooseFiles() {
         }
         const mime = types.get(ext)
         if (!file.size || !mime || !player.canPlayType(mime)) continue
+        // Stable only for matching media. The vault gets an opaque key,
+        // never a filename, a file handle or the sampled bytes.
         const id = crypto.randomUUID()
+        let resumeKey = id
+        try {
+          const sample = new Blob([String(file.size), file.slice(0,4096), file.slice(-4096)])
+          const hash = await crypto.subtle.digest('SHA-256', await sample.arrayBuffer())
+          resumeKey = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2,'0')).join('')
+        } catch { /* Keep the handle unique even if hashing is unavailable. */ }
         files.set(id, { file, mime })
         if (mime.startsWith('audio/') && ext !== 'm4b')
           songs.set(stem, songs.has(stem) ? null : id)
         const name = file.name.replace(/\.[^.]+$/, '').replace(/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/g, '').trim()
-        rows.push([id, name || 'Untitled', mime.startsWith('audio/'), ext === 'm4b'])
+        rows.push([id, name || 'Untitled', mime.startsWith('audio/'), ext === 'm4b', resumeKey])
       }
       for (const [stem, id] of songs) {
         if (id && sidecars.get(stem)) files.get(id).sidecar = sidecars.get(stem)

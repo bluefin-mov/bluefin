@@ -32,8 +32,9 @@ fn skip(player: &host::Player, target: f64) {
 
 #[cfg(not(target_os = "tvos"))]
 fn recording(tile: &Tile) -> bool {
-    matches!(tile.source.as_str(), SOURCE | crate::editions::ARCHIVE)
-        && tile.plan["item"]["kind"] == "audio"
+    tile.shelf == crate::Shelf::Audiobooks
+        || (matches!(tile.source.as_str(), SOURCE | crate::editions::ARCHIVE)
+            && tile.plan["item"]["kind"] == "audio")
 }
 
 impl Bluefin {
@@ -242,6 +243,37 @@ impl Bluefin {
             ),
         );
         if finished {
+            let rows = self.results();
+            let next = rows
+                .iter()
+                .position(|t| t.source == tile.source && t.id == tile.id)
+                .and_then(|i| {
+                    if tile.shelf == Shelf::Podcasts {
+                        i.checked_sub(1)
+                    } else {
+                        Some(i + 1)
+                    }
+                })
+                .and_then(|i| rows.get(i))
+                .filter(|t| {
+                    t.action == Action::Play && t.parent.is_some() && t.parent == tile.parent
+                })
+                .copied()
+                .cloned();
+            if let Some(target) = next {
+                let label = if tile.shelf == Shelf::Podcasts {
+                    "Next episode"
+                } else {
+                    "Next chapter"
+                };
+                page = page.child(self.button("next-recording", label, PAPER).on_click(
+                    cx.listener(move |ui, _, w, cx| {
+                        ui.stop(w);
+                        ui.activate(target.clone(), cx);
+                        ui.changed(cx);
+                    }),
+                ));
+            }
             return Some(page.child(div().text_center().child(message)));
         }
         let known = duration.is_finite() && duration > 0.;

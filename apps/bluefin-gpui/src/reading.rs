@@ -9,6 +9,7 @@ use turn::Turn;
 
 pub(super) struct Reader {
     tile: Tile,
+    bookmark: progress::Key,
     pending: Option<host::Pending>,
     error: String,
     text: String,
@@ -274,13 +275,16 @@ impl Reader {
         pending: Option<host::Pending>,
         error: String,
     ) -> Self {
+        let bookmark = progress::Key::new(&tile);
+        let anchor = bookmark.position() as usize;
         Self {
+            bookmark,
             cover,
-            closed: true,
+            closed: anchor == 0,
             zoom: 1.,
             turn_animation: None,
             touch: Default::default(),
-            anchor: 0,
+            anchor,
             tile,
             pending,
             error,
@@ -363,6 +367,21 @@ impl Reader {
         self.right_scroll.set_offset(Default::default());
     }
 
+    fn checkpoint(&self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let total = if self.plain {
+            self.original.as_ref().map_or(self.text.len(), String::len)
+        } else {
+            self.text.len()
+        };
+        self.bookmark.save(
+            (self.anchor as u64 * total as u64) / self.text.len() as u64,
+            total as u64,
+        );
+    }
+
     fn stride(&self) -> usize {
         self.layout.map_or(1, |l| l.columns)
     }
@@ -413,6 +432,7 @@ impl Reader {
             return;
         }
         self.anchor = self.pages[self.page].start;
+        self.checkpoint();
         self.turn_animation = Some(Turn::new(Some(old), forward));
         self.reset_scroll();
         if !forward && !self.closed {
@@ -481,6 +501,7 @@ impl Bluefin {
                         .map_or(0, |l| l.first(reader.pages.len().saturating_sub(1)))
                 };
                 reader.anchor = reader.pages.get(reader.page).map_or(0, |r| r.start);
+                reader.checkpoint();
                 reader.reset_scroll();
             }
             _ => {}

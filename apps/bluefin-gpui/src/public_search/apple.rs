@@ -1,6 +1,6 @@
 //! Store metadata only. Never follow a feed, sample, media or destination URL
-//! from a result. Shows open by ID, retaining bundled policy for reviewed IDs.
-use super::{Action, Shelf, Tile, podcasts};
+//! from a result.
+use super::{Action, Shelf, Tile};
 use serde_json::Value;
 use url::Url;
 
@@ -11,7 +11,6 @@ pub(super) fn url(shelf: Shelf, term: &str, country: &str, limit: usize) -> Resu
     let media = match shelf {
         Shelf::Books => "ebook",
         Shelf::Audiobooks => "audiobook",
-        Shelf::Podcasts => "podcast",
         _ => return Err(INVALID.into()),
     };
     let mut url = Url::parse("https://itunes.apple.com/search").map_err(|_| INVALID)?;
@@ -41,7 +40,7 @@ pub(super) fn page(
         .ok_or(INVALID)?;
     let rows = entries
         .iter()
-        .filter_map(|e| tile(shelf, country, e, podcasts::BROWSE_DIRECTORY))
+        .filter_map(|e| tile(shelf, country, e))
         .take(200)
         .collect();
     let next = (limit < 200 && entries.len() * 4 >= limit * 3).then(|| (limit * 2).min(200));
@@ -106,12 +105,7 @@ fn artwork(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-pub(super) fn tile(
-    shelf: Shelf,
-    country: &str,
-    entry: &Value,
-    browse_podcasts: bool,
-) -> Option<Tile> {
+pub(super) fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
     let (id, title, path) = match shelf {
         Shelf::Books if entry["kind"] == "ebook" => {
             (&entry["trackId"], &entry["trackName"], "book")
@@ -121,11 +115,6 @@ pub(super) fn tile(
             &entry["collectionName"],
             "audiobook",
         ),
-        Shelf::Podcasts
-            if entry["kind"] == "podcast" && entry["trackId"] == entry["collectionId"] =>
-        {
-            (&entry["collectionId"], &entry["collectionName"], "podcast")
-        }
         _ => return None,
     };
     let id = id
@@ -134,18 +123,6 @@ pub(super) fn tile(
     let title = text(title)?;
     let creator = text(&entry["artistName"])?;
     let (source, source_title, domain, key, category) = match shelf {
-        Shelf::Podcasts => {
-            if let Some(known) = podcasts::reviewed(id) {
-                return Some(known);
-            }
-            (
-                podcasts::SOURCE,
-                "Apple Podcasts",
-                "podcasts",
-                "show",
-                "Podcasts",
-            )
-        }
         Shelf::Books => (BOOKS, "Apple Books", "books", "ebook", "Text"),
         Shelf::Audiobooks => (BOOKS, "Apple Books", "books", "audiobook", "Audiobooks"),
         _ => return None,
@@ -158,7 +135,7 @@ pub(super) fn tile(
         match shelf {
             Shelf::Books => "Book",
             Shelf::Audiobooks => "Audiobook",
-            _ => "Podcast",
+            _ => return None,
         }
         .to_owned(),
     ];
@@ -167,17 +144,7 @@ pub(super) fn tile(
     {
         metadata.push(genre.to_owned());
     }
-    if shelf == Shelf::Podcasts {
-        if let Some(count) = entry["trackCount"]
-            .as_u64()
-            .filter(|n| (1..=1_000_000).contains(n))
-        {
-            metadata.push(format!(
-                "{count} {}",
-                if count == 1 { "episode" } else { "episodes" }
-            ));
-        }
-    } else if let Some(date) =
+    if let Some(date) =
         text(&entry["releaseDate"]).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
     {
         metadata.push(date.format("%Y").to_string());
@@ -203,11 +170,7 @@ pub(super) fn tile(
             .into_iter()
             .find_map(|key| artwork(entry[key].as_str()?)),
         parent: None,
-        action: if shelf == Shelf::Podcasts && browse_podcasts {
-            Action::Browse
-        } else {
-            Action::Open
-        },
+        action: Action::Open,
         countries: vec![],
         plan: Value::Null,
     })

@@ -612,7 +612,6 @@ impl Bluefin {
                     .child(main),
             );
         }
-        let material = self.materials[1].get_or_init(|| decode(texture::NAVY));
         let mut view = div()
             .size_full()
             .flex()
@@ -623,7 +622,11 @@ impl Bluefin {
             .rounded_xl()
             .p_2()
             .gap_2()
-            .child(texture::layer(material, 12.))
+            .bg(linear_gradient(
+                154.,
+                linear_color_stop(rgb(0x393f5d), 0.),
+                linear_color_stop(rgb(0x0c192b), 0.94),
+            ))
             .child(header)
             .child(body);
         if status.finished

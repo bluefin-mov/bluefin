@@ -3,8 +3,8 @@
 use super::*;
 use Button::*;
 
-const PAPER: u32 = 0xeaf0fb;
-const MUTED: u32 = 0xa7b5cd;
+const PAPER: u32 = 0xd0d5dc;
+const MUTED: u32 = 0x96a1b1;
 const LILAC: u32 = 0xb1baf0;
 
 fn wash(angle: f32, a: u32, b: u32) -> gpui::Background {
@@ -51,8 +51,12 @@ impl Music {
                 "M2 7h3c5 0 8 10 13 10h4m-3-3 3 3-3 3M2 17h3c1.7 0 3-1 4-2.3m6-5.4C16 8 17 7 18 7h4m-3-3 3 3-3 3"
             }
             Repeat => "M3 11V9a3 3 0 0 1 3-3h14m-3-3 3 3-3 3M21 13v2a3 3 0 0 1-3 3H4m3-3-3 3 3 3",
-            Sing => "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6",
-            Info => "M3 5h.3M3 12h.3M3 19h.3M8 5h13M8 12h13M8 19h13",
+            Favorite => "M12 2L15 8.6L22 9.3L16.8 14L18.2 21L12 17.5L5.8 21L7.2 14L2 9.3L9 8.6Z",
+            Sing => {
+                "M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-6l-5 4v-4H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3ZM8 12l2-3H8v1h2m4 2 2-3h-2v1h2"
+            }
+            Info => "M4 12h.2M12 12h.2M20 12h.2",
+            Queue => "M3 5h.3M3 12h.3M3 19h.3M8 5h13M8 12h13M8 19h13",
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Share => {
                 "M12 15V2m-5 5 5-5 5 5M7 10H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-2"
@@ -67,20 +71,20 @@ impl Music {
             Shuffle => self.shuffled,
             Repeat => self.repeat,
             Info => self.info,
+            Queue => self.up_next,
+            Favorite => self.favorite,
             _ => false,
         };
         let muted = matches!(kind, Shuffle | Repeat);
-        let solid = kind == Play || (self.multiple() && matches!(kind, Previous | Next));
+        let solid = (kind == Favorite && selected)
+            || kind == Play
+            || (self.multiple() && matches!(kind, Previous | Next));
         let size = match kind {
             Play => dim * 0.82,
             Previous | Next => dim * 0.72,
             _ => dim * 0.46,
         };
-        let label = match kind {
-            Sing => Some("Karaoke"),
-            Info => None,
-            _ => None,
-        };
+        let label = (kind == Stop).then_some("Stop playback");
         let jump = !self.multiple() && matches!(kind, Previous | Next);
         let ink = if selected {
             LILAC
@@ -103,7 +107,7 @@ impl Music {
             .when(label.is_some(), |d| d.px_2())
             .border_1()
             .border_color(rgba(0))
-            .when(matches!(kind, Collapse | Stop), |d| {
+            .when(matches!(kind, Collapse | Info), |d| {
                 d.bg(rgba(0x081523cc)).border_color(rgba(0xc1d4fe24))
             })
             .when(selected, |d| d.bg(rgba(0xb1baf029)))
@@ -224,7 +228,7 @@ impl Music {
             &tile.source_title
         };
         match crate::quality::status_label(tile, &out.status) {
-            Some(quality) if !name.is_empty() => format!("{quality}  ·  {name}"),
+            Some(quality) if !name.is_empty() => format!("{name} · {quality}"),
             Some(quality) => quality,
             None => name.clone(),
         }
@@ -338,7 +342,7 @@ impl Music {
                 .min(height - small - 2. * pad - 2. * gap)
                 .min(630.)
         } else {
-            (width - 2. * pad)
+            (width - 2. * pad - 12.)
                 .min(
                     height
                         - if short {
@@ -367,7 +371,7 @@ impl Music {
                     .text_size(px(if large { 15. } else { 12. }))
                     .child("N O W   P L A Y I N G"),
             )
-            .child(self.button(Stop, small, false, cx));
+            .child(self.button(Info, small, false, cx));
         let paused = out.status.paused || out.ended();
         let mut transport = div().flex().w_full().items_center().justify_between();
         if self.multiple() {
@@ -390,16 +394,13 @@ impl Music {
             .border_1()
             .border_color(rgba(0xa3b3d433))
             .bg(rgba(0x051222cb))
+            .child(self.button(Favorite, small, false, cx))
             .child(self.button(Sing, small, false, cx));
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         if host::can_route() {
             tools = tools.child(self.button(Route, small, false, cx));
         }
-        #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        if host::can_share() {
-            tools = tools.child(self.button(Share, small, false, cx));
-        }
-        tools = tools.child(self.button(Info, small, false, cx));
+        tools = tools.child(self.button(Queue, small, false, cx));
         let source = if !self.notice.is_empty() {
             self.notice.clone()
         } else if out.status.natural_completion {
@@ -418,8 +419,7 @@ impl Music {
             .flex()
             .flex_col()
             .w_full()
-            .items_center()
-            .text_center()
+            .items_start()
             .gap(px(if short { 1. } else { 5. }))
             .child(
                 div()
@@ -428,14 +428,18 @@ impl Music {
                     .text_size(px(title))
                     .line_height(px(title * 1.2))
                     .font_weight(FontWeight::BOLD)
-                    .child(tile.title.clone()),
+                    .child(if self.credits.title.is_empty() {
+                        tile.title.clone()
+                    } else {
+                        self.credits.title.clone()
+                    }),
             )
             .when(!byline.is_empty(), |d| {
                 d.child(
                     div()
                         .w_full()
                         .truncate()
-                        .text_color(rgb(0xbdc9dc))
+                        .text_color(rgb(0x94a0b0))
                         .text_size(px(title * 0.67))
                         .line_height(px(title * 0.86))
                         .font_weight(FontWeight::MEDIUM)
@@ -446,7 +450,7 @@ impl Music {
                 div()
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .mt(px(if height >= 760. && !wide { 13. } else { 0. }))
                     .max_w_full()
                     .gap_2()
                     .text_color(rgb(MUTED))
@@ -463,18 +467,74 @@ impl Music {
             .items_center()
             .justify_center()
             .w_full()
-            .max_w(px(if large { 520. } else { 426. }))
+            .max_w(px(if wide {
+                if large { 520. } else { 426. }
+            } else {
+                (width - 56.).max(240.).min(520.)
+            }))
             .min_w_0()
             .gap(px(if height < 700. && !wide { 7. } else { gap }))
             .child(labels)
             .child(self.timeline(out, short, cx))
             .child(transport)
             .child(tools);
-        let art = if self.info {
+        let art = if self.up_next {
+            let mut queue = div()
+                .id("music-queue")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().font_weight(FontWeight::BOLD).child("Playing queue"));
+            for (index, title, current) in self.tracks() {
+                queue = queue.child(
+                    div()
+                        .id(("queue-track", index))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(46.))
+                        .px_2()
+                        .rounded(px(10.))
+                        .when(current, |row| {
+                            row.bg(rgba(0xb1baf02a)).text_color(rgb(LILAC))
+                        })
+                        .child(if current {
+                            "▶".to_string()
+                        } else {
+                            (index + 1).to_string()
+                        })
+                        .child(div().min_w_0().truncate().child(title.to_owned()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !current {
+                                this.play_track(index);
+                            }
+                            this.music.up_next = false;
+                            cx.notify();
+                        })),
+                );
+            }
+            div()
+                .size(px(side))
+                .flex_none()
+                .rounded(px(18.))
+                .p_3()
+                .bg(rgba(0x05122290))
+                .child(queue)
+        } else if self.info {
             div().size(px(side)).p_3().flex_none().rounded(px(18.)).bg(rgba(0x05122290))
                 .child(div().id("track-details").size_full().overflow_y_scroll().flex().flex_col()
                     .text_center().gap_2().text_sm()
                     .child(div().font_weight(FontWeight::BOLD).child(tile.source_title.clone()))
+                    .child(self.button(Stop,small,false,cx))
+                    .map(|d|{
+                        #[cfg(all(target_family="wasm",feature="static-site"))]
+                        if host::can_share(){return d.child(self.button(Share,small,false,cx));}
+                        d
+                    })
                     .when(!tile.credit.is_empty(), |d| d.child(tile.credit.clone()))
                     .when_some(self.next_title(), |d, next| d.child(div().text_color(rgb(MUTED)).child(format!("Next  ·  {next}"))))
                     .child(div().text_color(rgb(MUTED)).child("Up and down seek 10 seconds. Space plays or pauses. M shows or hides the player.")))
@@ -505,7 +565,8 @@ impl Music {
             .items_center()
             .p(px(pad))
             .text_color(rgb(PAPER))
-            .bg(wash(156., 0x2a384e, 0x0d1b2b))
+            .bg(wash(155., 0x293547, 0x101c2b))
+            .when(!wide && height >= 800., |view| view.pt(px(38.)))
             .child(header)
             .child(body)
     }

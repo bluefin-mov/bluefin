@@ -130,6 +130,11 @@ try {
       }
       await page.waitForFunction(() => [...document.querySelectorAll('video')].some(v =>
         v.src.startsWith('blob:') && v.videoWidth && v.currentTime > 0.5),null,{timeout:7000})
+      const display = await page.evaluate(() => {
+        const clip = document.querySelector('video[src^="blob:"]')
+        return {native:document.fullscreenElement === clip, controls:clip.controls, inline:clip.hasAttribute('playsinline')}
+      })
+      assert.deepEqual(display,{native:true,controls:true,inline:false})
       assert.equal(received.length, before)
       assert(!JSON.stringify(await ctx.storageState()).includes(file.split('/').pop().split('.')[0]))
       await page.keyboard.press('Escape')

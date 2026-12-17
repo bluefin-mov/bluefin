@@ -236,7 +236,7 @@ matching library entry can play directly. Regional service links open the
 specific title where supported. The provider checks your subscription.
 
 The named online search button sends the query to the listed public catalogs
-only when selected. Books, audiobooks and podcasts can use the Apple directory.
+only when selected. Books and audiobooks can use the Apple directory.
 Internet Archive can supply authorized text and audio, including chapters.
 Availability depends on source preferences, region and publisher rights.
 If one directory fails, results from the others stay usable.
@@ -272,12 +272,27 @@ song or featured item to reach these controls.
 
 See [Sing playback and timing](SING.md) for supported audio paths and tests.
 
-Podcasts has a separate searchable index of 21 shows. Opening a show requests
-up to 30 recent episodes from the Apple directory. Supported enclosures stream
-from the publisher. Follow places a show in Following on this device.
-Play Latest opens its newest supported episode. Search inside a show filters
-episodes. Back restores the previous show query and position. Filtering the
-bundled index is local. Select **Search Apple Podcasts** for the broader directory.
+**Now Playing** shows available cover art, track information and a seek bar.
+Favorite a track, open the queue, select lyrics or collapse the player while
+browsing. Output selection depends on the browser and device.
+
+**Podcasts** searches a reviewed index of 21 shows locally. **Subscribe**
+adds a show to Following on this device. **Play Latest** opens the newest
+listed episode. Search inside a show filters episodes. Back restores the
+previous show query and position. Episodes stream directly from publishers.
+The browser uses reviewed snapshots of publisher feeds where cross-origin
+feed reads are restricted. Those lists update with the catalog.
+
+**TV Shows** and **Movies** each have Discover and All titles. Public TV
+includes classic series from the Internet Archive. Open a show to choose
+an episode. On the web, movie and episode playback uses the device's video
+controls. The browser can require a tap to enter full screen.
+
+**Continue** returns to books and on-demand media in the current profile.
+Books save a text position so changing the page size preserves your place.
+For series, podcasts and audiobooks, finish an installment to advance the
+selection when another is available. Reopen local files after a reload to
+restore access. Clearing the profile removes its local history.
 
 YouTube guest highlights use publisher feeds. Signed-in search requires a
 configured provider. Playback and sign-in use official YouTube surfaces.

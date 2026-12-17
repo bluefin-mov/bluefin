@@ -217,7 +217,8 @@ async function exercise(page, name, shot) {
   await page.waitForTimeout(800)
   await tap(128, 545)
   const video = name === 'video'
-  await afterResponse(/itunes\.apple\.com\/lookup\?/, () => video ? tap(102, 546) : tap(232, 701))
+  await (video ? tap(102, 546) : tap(232, 701))
+  await page.waitForTimeout(650)
   await shot('episodes')
   await play(140, video ? 259 : 234, video)
   await tap(51, video ? 259 : 234)

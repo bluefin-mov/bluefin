@@ -23,17 +23,14 @@ struct Search {
     query: String,
     country: String,
     books: bool,
-    podcasts: bool,
     archive: bool,
 }
 
 impl Search {
     fn new(origin: Shelf, scope: Shelf, query: &str, p: &Availability) -> Option<Self> {
         let query = query.trim();
-        if !matches!(
-            origin,
-            Shelf::Search | Shelf::Books | Shelf::Audiobooks | Shelf::Podcasts
-        ) || (origin != Shelf::Search && origin != scope)
+        if !matches!(origin, Shelf::Search | Shelf::Books | Shelf::Audiobooks)
+            || (origin != Shelf::Search && origin != scope)
             || query.is_empty()
             || query.len() > MAX_TERM_BYTES
             || query.chars().any(char::is_control)
@@ -43,27 +40,20 @@ impl Search {
         let print_or_audio = matches!(scope, Shelf::Books | Shelf::Audiobooks | Shelf::Search);
         let books = print_or_audio && p.source_enabled(apple::BOOKS);
         let archive = print_or_audio && p.source_enabled(editions::ARCHIVE);
-        let podcasts =
-            matches!(scope, Shelf::Podcasts | Shelf::Search) && p.source_enabled(podcasts::SOURCE);
-        (books || archive || podcasts).then(|| Self {
+        (books || archive).then(|| Self {
             origin,
             scope,
             query: query.into(),
             country: p.country.clone(),
             books,
-            podcasts,
             archive,
         })
     }
 
     fn label(&self) -> &'static str {
-        match (self.books, self.podcasts, self.archive) {
-            (true, true, true) => "Search Apple Books, Apple Podcasts & Internet Archive",
-            (true, true, false) => "Search Apple Books & Apple Podcasts",
-            (true, false, true) => "Search Apple Books & Internet Archive",
-            (false, true, true) => "Search Apple Podcasts & Internet Archive",
-            (true, false, false) => "Search Apple Books",
-            (false, true, false) => "Search Apple Podcasts",
+        match (self.books, self.archive) {
+            (true, true) => "Search Apple Books & Internet Archive",
+            (true, false) => "Search Apple Books",
             _ => "Search Internet Archive",
         }
     }
@@ -87,9 +77,6 @@ impl Search {
                 pages.push(Page::Archive(shelf, None));
             }
         }
-        if self.podcasts {
-            pages.push(Page::Apple(Shelf::Podcasts, 30));
-        }
         pages
     }
 }
@@ -103,7 +90,6 @@ impl Page {
     fn name(&self) -> &'static str {
         match self {
             Self::Archive(..) => "Internet Archive",
-            Self::Apple(Shelf::Podcasts, _) => "Apple Podcasts",
             Self::Apple(..) => "Apple Books",
         }
     }
@@ -155,19 +141,6 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
-    pub(super) fn podcast(&self, key: &str) -> Option<(&Tile, String)> {
-        let search = self.search.as_ref().filter(|s| s.podcasts)?;
-        let row = self.rows.iter().find(|row| {
-            row.id == key
-                && row.source == podcasts::SOURCE
-                && row.shelf == Shelf::Podcasts
-                && row.parent.is_none()
-                && row.action == Action::Browse
-        })?;
-        Some((row, search.storefront()))
-    }
-
     pub fn allows_preview(&self, url: &str) -> bool {
         self.rows
             .iter()
@@ -337,18 +310,13 @@ impl Bluefin {
         if let Some(parent) = self
             .parent
             .as_ref()
-            .filter(|t| t.source == editions::ARCHIVE)
+            .filter(|t| t.source == editions::ARCHIVE && t.shelf == Shelf::Audiobooks)
         {
             self.archive_audio_tick(parent.clone(), cx);
         } else {
             if self.public_search.search.is_some() || self.public_search.audio.is_some() {
                 let search = self.public_query(&self.preferences);
                 self.public_search.reconcile(search, &self.preferences);
-            }
-            if self.shelf == Shelf::Podcasts && self.public_search.search.is_some() {
-                // Replace the bundled directory's empty-state hint with the
-                // current online search status, even while results are loading.
-                self.podcasts.status.clear();
             }
         }
         let directory = &mut self.public_search;
@@ -364,11 +332,8 @@ impl Bluefin {
         selected: &Tile,
         cx: &mut Context<Self>,
     ) -> bool {
-        let listing = selected.source == apple::BOOKS
-            || (!podcasts::BROWSE_DIRECTORY
-                && selected.source == podcasts::SOURCE
-                && selected.action == Action::Open);
-        if !listing && selected.source != editions::ARCHIVE {
+        let listing = selected.source == apple::BOOKS;
+        if selected.shelf == Shelf::Series || (!listing && selected.source != editions::ARCHIVE) {
             // In-app shows go through the episode directory.
             return false;
         }

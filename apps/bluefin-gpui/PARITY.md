@@ -17,7 +17,8 @@ The [iPhone and iPad host](../bluefin-apple/Sources/GPUIWebHost.swift) bundles t
 | Sections | Public site | Apple apps and limits |
 | --- | --- | --- |
 | Home, Movies | Rotating features, portrait browsing, detail artwork, local files and public titles. The floating menu accepts the first tap during a fling. | Shared GPUI navigation. The [native library bridge](../bluefin-apple/Sources/GPUILibrary.swift) presents permitted video through AVKit. Artwork and title logos depend on the record. |
-| TV Shows, Collections | When unlinked, search for shows or franchises, set up public search, connect a device or open library sources. | Same choices in GPUI. Connected seasons, episodes and box sets depend on the selected library. |
+| TV Shows | Discover, genre rows, All titles, episode lists and resuming a show. The Internet Archive source supplies a public collection. | Shared GPUI browsing. Connected seasons and episodes depend on the selected library. |
+| Collections | When unlinked, search for franchises, set up public search, connect a device or open library sources. | Connected box sets depend on the selected library. |
 | Search | Local matches, explicit public catalog searches, credits, filmographies and regional offers where supplied. | Connected discovery and requests require the owning service and viewer permissions. A store search link does not verify availability. No purchase or live request was submitted. |
 | Live TV, Sports | Public schedules, logos, scores and playback where the publisher allows browser access. | Native hosts can also use authorized library broadcasts and recording operations. Schedule gaps and stream restrictions remain possible. DVR writes were excluded. |
 | Music | Now Playing, mini player, shuffle, verified quality when known and music-only [Karaoke](SING.md). | Output and mixing depend on the player. Timed lyrics need matching data. Center reduction can soften instruments. Isolated vocals need suitable stems. |

@@ -29,7 +29,18 @@ pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
     };
     let color = rgba((tint << 8) | alpha);
     let pane = div().absolute().inset_0().rounded(px(radius));
-    #[cfg(not(target_os = "tvos"))]
+    // On a tile-based GPU each backdrop copy can end a render pass. A
+    // translucent gradient keeps web controls in the current quad batch.
+    #[cfg(target_family = "wasm")]
+    return pane
+        .border_1()
+        .border_color(rgba((SILVER << 8) | 50))
+        .bg(linear_gradient(
+            150.,
+            linear_color_stop(rgba((tint << 8) | (alpha + 20)), 0.),
+            linear_color_stop(color, 1.),
+        ));
+    #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
     return pane.child(
         gpui::canvas(
             |_, _, _| (),
@@ -55,7 +66,7 @@ pub(super) fn progress(t: &Tile) -> Option<f32> {
         t.source.as_str(),
         attached::SOURCE | instance::LIBRARY | instance::DEVICE
     ) {
-        return None;
+        return super::progress::fraction(t);
     }
     let ticks = t.plan["progress"].as_u64()?;
     (1..1000).contains(&ticks).then_some(ticks as f32 / 1000.)

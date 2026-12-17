@@ -16,7 +16,11 @@ const player = new WebAssembly.Module(wasm)
 for (const section of ['name', 'producers', '.debug_info', '.debug_str']) {
   if (WebAssembly.Module.customSections(player, section).length) throw Error('Release contains development metadata: ' + section)
 }
-const compressed = gzipSync(wasm, { level: 9 })
+// An optional offline gzip filter (e.g. libdeflate-gzip -12 via a
+// wrapper) can spend more time at release without changing the decoder.
+const compressed = process.env.BLUEFIN_GZIP
+  ? execFileSync(process.env.BLUEFIN_GZIP, [], {input:wasm, maxBuffer:wasm.length * 2})
+  : gzipSync(wasm, { level: 9 })
 if (!gunzipSync(compressed).equals(wasm)) throw Error('Compressed module mismatch')
 mkdirSync(build, { recursive: true })
 writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)

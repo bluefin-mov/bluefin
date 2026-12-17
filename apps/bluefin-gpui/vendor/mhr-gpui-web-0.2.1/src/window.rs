@@ -330,6 +330,12 @@ impl WebWindow {
             let max_texture_dimension = inner.state.borrow().max_texture_dimension;
             // Scale both dimensions together if the GPU cannot allocate a
             // full-resolution surface. Never drop part of the logical viewport.
+            // A dense phone can otherwise shade nine backing pixels per CSS
+            // pixel on every pan. Budget raster work per viewport, independent
+            // of the refresh rate. Keep CSS geometry and pointer input exact.
+            let raster_budget = if inner.touch_input { 800_000.0 } else { 2_400_000.0 };
+            let scale = (raster_budget / (logical_width * logical_height).max(1.)).sqrt();
+            let dpr_f32 = dpr_f32.min(scale.max(1.0));
             let dpr_f32 = dpr_f32.min(max_texture_dimension as f32
                 / logical_width.max(logical_height).max(1.0));
             let clamped_width = (logical_width * dpr_f32).round().max(1.) as u32;

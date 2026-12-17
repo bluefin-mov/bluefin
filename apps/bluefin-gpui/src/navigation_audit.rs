@@ -313,9 +313,9 @@ fn search_facets_select_and_return_to_menu() {
 }
 
 #[test]
-fn unlinked_shelves_offer_scoped_search_connect_and_library_setup() {
+fn empty_collections_offer_scoped_search_connect_and_library_setup() {
     for (width, height, tv) in [(390., 844., false), (1280., 720., true)] {
-        for shelf in [Shelf::Series, Shelf::Collections] {
+        for shelf in [Shelf::Collections] {
             let mut a = Audit::new(width, height, tv);
             a.leave(Shelf::Home);
             a.more(shelf);

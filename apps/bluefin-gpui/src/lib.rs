@@ -6,18 +6,20 @@ mod attached;
 mod availability;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod browser_files;
-#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
-mod local_media;
 mod catalog;
 mod channels;
 mod editions;
 mod guide;
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+mod local_media;
 mod podcasts;
+mod progress;
 mod public_search;
 mod quality;
 mod requests;
 mod search;
 mod search_categories;
+mod series;
 mod shuffle;
 mod sing;
 mod sports;
@@ -166,6 +168,8 @@ impl Render for SectionDrag {
     }
 }
 struct Bluefin {
+    #[cfg(target_family = "wasm")]
+    dismiss_video: bool,
     data_pending: bool,
     #[cfg(test)]
     data_passes: usize,
@@ -250,6 +254,8 @@ impl Bluefin {
             ),
         };
         let mut root = Self {
+            #[cfg(target_family = "wasm")]
+            dismiss_video: false,
             data_pending: true,
             #[cfg(test)]
             data_passes: 0,
@@ -499,7 +505,7 @@ impl Bluefin {
             Action::Read => self.open_reader(tile),
             Action::Chapters | Action::Browse => {
                 self.parent = Some(tile);
-                self.selected = 0;
+                self.selected = progress::continuation(&self.results()).unwrap_or(0);
                 self.reset_scroll();
             }
             Action::Open => cx.open_url(&tile.source_url),
@@ -1121,6 +1127,7 @@ impl Bluefin {
             (instance::LIBRARY, _) => self.library.image(t),
             (instance::DEVICE, _) => self.on_device.image(t),
             (plex_source::SOURCE, _) => self.plex.images.get(&t.id).cloned(),
+            ("internet-archive", _) if t.shelf == Shelf::Series => self.previews.image(t),
             ("internet-archive", id) => self.editions[editions::index(t.shelf)?]
                 .images
                 .get(id)
@@ -1595,7 +1602,14 @@ impl Bluefin {
                 };
                 if let Some(art) = artwork {
                     cover = cover.bg(rgba((PERIWINKLE << 8) | 28));
-                    if artist {
+                    if t.shelf == Shelf::Series && t.source == editions::ARCHIVE {
+                        cover = cover.child(
+                            img(art)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(px(17.)),
+                        );
+                    } else if artist {
                         cover = cover.rounded_full().child(
                             img(art)
                                 .size_full()
@@ -2213,10 +2227,7 @@ impl Bluefin {
         if !self.attached.connected
             && self.library.session.is_none()
             && self.plex.server.is_none()
-            && matches!(
-                self.shelf,
-                Shelf::Collections | Shelf::Series | Shelf::Sports
-            )
+            && matches!(self.shelf, Shelf::Collections | Shelf::Sports)
         {
             header = header.child(
                 div()
@@ -2287,22 +2298,42 @@ impl Bluefin {
         if self.shelf == Shelf::Podcasts && self.parent.is_some() {
             header = header.child(self.podcast_controls(ink, cx));
         } else if self.parent.is_some() {
-            header = header
-                .child(
-                    self.button("back-books", "‹ Back", ink)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.up_folder();
-                            this.changed(cx);
-                        })),
-                )
-                .child(
-                    div().text_sm().child(
-                        self.parent
-                            .as_ref()
-                            .map(|t| t.subtitle.clone())
-                            .unwrap_or_default(),
-                    ),
-                );
+            let mut actions = div().flex().items_center().gap_2().child(
+                self.button("back-books", "‹ Back", ink)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.up_folder();
+                        this.changed(cx);
+                    })),
+            );
+            if let Some(i) = progress::continuation(&filtered)
+                && let Some(next) = filtered
+                    .get(i)
+                    .filter(|t| t.action == Action::Play)
+                    .copied()
+                    .cloned()
+            {
+                let label = if progress::fraction(&next).is_some() {
+                    "Resume"
+                } else if next.shelf == Shelf::Series {
+                    "Next episode"
+                } else {
+                    "Next chapter"
+                };
+                actions = actions.child(self.button("continue-child", label, ink).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.activate(next.clone(), cx);
+                        this.changed(cx);
+                    }),
+                ));
+            }
+            header = header.child(actions).child(
+                div().text_sm().child(
+                    self.parent
+                        .as_ref()
+                        .map(|t| t.subtitle.clone())
+                        .unwrap_or_default(),
+                ),
+            );
         } else if self.all_titles || !self.category.is_empty() || !self.source.is_empty() {
             let mut categories = Vec::new();
             for item in self.items.iter().chain(&self.podcasts.rows).filter(|t| {
@@ -2729,7 +2760,11 @@ impl Bluefin {
                         if item.source == requests::SOURCE {
                             "Details"
                         } else {
-                            if item.action == Action::Open {
+                            if matches!(item.action, Action::Play | Action::Read)
+                                && material::progress(item).is_some()
+                            {
+                                "Resume"
+                            } else if item.action == Action::Open {
                                 "Open"
                             } else {
                                 item.action.label()
@@ -2739,10 +2774,18 @@ impl Bluefin {
                     )
                     .px_3()
                     .when(episode, |d| {
-                        d.w(px(60.))
-                            .rounded_full()
-                            .bg(rgb(if selected { NAVY } else { material::LILAC }))
-                            .text_color(rgb(if selected { material::PAPER } else { NAVY }))
+                        d.w(px(if material::progress(item).is_some() {
+                            88.
+                        } else {
+                            60.
+                        }))
+                        .rounded_full()
+                        .bg(rgb(if selected { NAVY } else { material::LILAC }))
+                        .text_color(rgb(if selected {
+                            material::PAPER
+                        } else {
+                            NAVY
+                        }))
                     })
                     .flex_none()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2808,6 +2851,18 @@ impl Bluefin {
                 let _ = w.drop_image(old);
             }
         }
+        #[cfg(target_family = "wasm")]
+        if let instance::Player::Public(p) = player
+            && self
+                .playing
+                .as_ref()
+                .is_some_and(|t| matches!(t.shelf, Shelf::Movies | Shelf::Series))
+        {
+            p.observe_video(cx);
+        } else if !finished && !paused {
+            self.music.refresh(cx);
+        }
+        #[cfg(not(target_family = "wasm"))]
         if !finished && !paused {
             w.request_animation_frame();
         }
@@ -2824,28 +2879,49 @@ impl Bluefin {
                 if index > 0 {
                     let previous = siblings[index - 1].clone();
                     chapters = chapters.child(
-                        self.button("previous-chapter", "‹ Previous chapter", SILVER)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.stop(w);
-                                this.activate(previous.clone(), cx);
-                                this.changed(cx);
-                            })),
+                        self.button(
+                            "previous-chapter",
+                            if tile.shelf == Shelf::Series {
+                                "‹ Previous episode"
+                            } else {
+                                "‹ Previous chapter"
+                            },
+                            SILVER,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.stop(w);
+                            this.activate(previous.clone(), cx);
+                            this.changed(cx);
+                        })),
                     );
                 }
                 chapters = chapters.child(div().text_sm().child(format!(
-                    "Chapter {} of {}",
+                    "{} {} of {}",
+                    if tile.shelf == Shelf::Series {
+                        "Episode"
+                    } else {
+                        "Chapter"
+                    },
                     index + 1,
                     siblings.len()
                 )));
                 if index + 1 < siblings.len() {
                     let next = siblings[index + 1].clone();
                     chapters = chapters.child(
-                        self.button("next-chapter", "Next chapter ›", SILVER)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.stop(w);
-                                this.activate(next.clone(), cx);
-                                this.changed(cx);
-                            })),
+                        self.button(
+                            "next-chapter",
+                            if tile.shelf == Shelf::Series {
+                                "Next episode ›"
+                            } else {
+                                "Next chapter ›"
+                            },
+                            SILVER,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.stop(w);
+                            this.activate(next.clone(), cx);
+                            this.changed(cx);
+                        })),
                     );
                 }
                 view = view.child(chapters);
@@ -2856,6 +2932,11 @@ impl Bluefin {
 }
 impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_family = "wasm")]
+        if std::mem::take(&mut self.dismiss_video) {
+            self.stop(w);
+            self.data_pending = true;
+        }
         self.synchronize(cx);
         self.pairing_tick(w, cx);
         self.music_tick(w, cx);

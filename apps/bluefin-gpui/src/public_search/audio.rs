@@ -260,6 +260,8 @@ impl Bluefin {
                     .any(|r| r.parent.as_ref() == Some(&work.id))
                 {
                     self.archive_fallback(work);
+                } else if offset == 0 {
+                    self.selected = crate::progress::continuation(&self.results()).unwrap_or(0);
                 }
             }
             Load::Play(chapter)

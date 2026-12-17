@@ -129,6 +129,18 @@ pub(super) async fn scan(file: &impl Source, info: &mut Value, lyrics: bool) -> 
         at = end;
         let size = len - skip;
         if depth == path.len() {
+            if tag == b"covr" && size > 16 && size <= LIMIT as u64 && info["imageOffset"].is_null()
+            {
+                let head = file.read(body, 16).await?;
+                if u64::from(be(&head)?) == size
+                    && head.get(4..8)? == b"data"
+                    && matches!(be(head.get(8..)?)?, 13 | 14)
+                {
+                    info["imageOffset"] = (body + 16).into();
+                    info["imageBytes"] = (size - 16).into();
+                }
+                continue;
+            }
             let field = match tag {
                 b"\xa9lyr" => "lyrics",
                 b"\xa9nam" => "title",
