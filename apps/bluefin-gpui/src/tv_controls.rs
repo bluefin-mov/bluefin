@@ -1,0 +1,656 @@
+//! A small set of real buttons above both the GPU pass and the browser's
+//! video plane. All button geometry comes from the same cabinet projection.
+use super::{Update, presentation};
+use crate::{dismiss::Pull, room::Light};
+use futures_channel::mpsc::UnboundedSender;
+use gpui::{Bounds, Pixels};
+use std::{cell::Cell, rc::Rc};
+use wasm_bindgen::{JsCast, closure::Closure};
+use web_sys::{HtmlElement, HtmlVideoElement};
+
+const EXPANDED: &str = "data-tv-expanded";
+const OWNER: &str = "data-tv-fullscreen";
+const EVENTS: &[&str] = &[
+    "reveal",
+    "click",
+    "input",
+    "change",
+    "focusin",
+    "pointerdown",
+    "pointermove",
+    "pointerup",
+    "pointercancel",
+];
+
+pub(crate) fn expanded(v: &HtmlVideoElement) -> bool {
+    v.has_attribute(EXPANDED)
+}
+
+pub(crate) fn native(v: &HtmlVideoElement) -> bool {
+    v.owner_document()
+        .and_then(|d| d.fullscreen_element())
+        .is_some_and(|el| &el == <HtmlVideoElement as AsRef<web_sys::Element>>::as_ref(v))
+}
+
+pub(crate) fn collapse(video: &HtmlVideoElement) {
+    let _ = video.remove_attribute(EXPANDED);
+    if video.has_attribute(OWNER) {
+        let _ = video.remove_attribute(OWNER);
+        if let Some(d) = video.owner_document()
+            && d.fullscreen_element().is_some()
+            && d.fullscreen_element() == d.document_element()
+        {
+            d.exit_fullscreen();
+        }
+    }
+}
+
+fn expand(video: &HtmlVideoElement) {
+    if expanded(video) {
+        collapse(video);
+        return;
+    }
+    // iPhone can always fill the visible viewport even where the browser
+    // only permits a video element to enter system fullscreen.
+    let _ = video.set_attribute(EXPANDED, "");
+    if let Some(d) = video.owner_document()
+        && d.fullscreen_enabled()
+        && d.fullscreen_element().is_none()
+        && let Some(root) = d.document_element()
+    {
+        let _ = root.request_fullscreen();
+    }
+}
+
+struct Contact {
+    id: i32,
+    start: (f32, f32),
+    last: (f32, f32),
+    size: (f32, f32),
+    turn: Option<bool>,
+}
+
+fn method(video: &HtmlVideoElement, name: &str) -> Option<js_sys::Function> {
+    js_sys::Reflect::get(video, &name.into())
+        .ok()?
+        .dyn_into()
+        .ok()
+}
+
+fn notice(root: &HtmlElement, message: &str) {
+    if let Ok(Some(text)) = root.query_selector(".notice") {
+        text.set_text_content(Some(message));
+        flag(&text, "hidden", message.is_empty());
+    }
+}
+
+fn pip(v: &HtmlVideoElement, root: &HtmlElement) {
+    let video = v.clone();
+    let panel = root.clone();
+    let fallback = move || {
+        if method(&video, "webkitSetPresentationMode")
+            .is_none_or(|f| f.call1(&video, &"picture-in-picture".into()).is_err())
+        {
+            notice(&panel, "Picture in Picture is unavailable for this video.");
+        }
+    };
+    if let Some(f) = method(v, "requestPictureInPicture")
+        && let Ok(result) = f.call0(v)
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            if wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result))
+                .await
+                .is_err()
+            {
+                fallback();
+            }
+        });
+    } else {
+        fallback();
+    }
+}
+
+fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
+    if root.hidden() || root.has_attribute("data-away") || root.has_attribute("data-seek") {
+        return;
+    }
+    let total = v.duration();
+    let current = v.current_time();
+    let finite = total.is_finite() && total > 0.;
+    if let Ok(Some(group)) = root.query_selector(".seek") {
+        flag(&group, "hidden", !finite);
+    }
+    if !finite {
+        return;
+    }
+    let stamp = |seconds: f64| {
+        let n = seconds.max(0.) as u32;
+        if n >= 3600 {
+            format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
+        } else {
+            format!("{}:{:02}", n / 60, n % 60)
+        }
+    };
+    for (selector, text) in [
+        (".elapsed", stamp(current)),
+        (".remaining", format!("−{}", stamp(total - current))),
+    ] {
+        if let Ok(Some(label)) = root.query_selector(selector)
+            && label.text_content().as_deref() != Some(&text)
+        {
+            label.set_text_content(Some(&text));
+        }
+    }
+    if let Ok(Some(element)) = root.query_selector("input")
+        && let Some(seek) = element.dyn_ref::<web_sys::HtmlInputElement>()
+    {
+        seek.set_value_as_number(current * 1000. / total);
+    }
+}
+
+struct Idle {
+    timer: Cell<Option<i32>>,
+    fade: Closure<dyn FnMut()>,
+}
+impl Idle {
+    fn new(root: &HtmlElement, video: &HtmlVideoElement) -> Self {
+        let root = root.clone();
+        let video = video.clone();
+        Self {
+            timer: Cell::new(None),
+            fade: Closure::wrap(Box::new(move || {
+                if !video.paused()
+                    && !root.has_attribute("data-seek")
+                    && !root.has_attribute("data-grip")
+                {
+                    flag(&root, "data-away", true);
+                }
+            })),
+        }
+    }
+    fn cancel(&self) {
+        if let Some(id) = self.timer.take()
+            && let Some(w) = web_sys::window()
+        {
+            w.clear_timeout_with_handle(id);
+        }
+    }
+    fn reveal(&self, root: &HtmlElement, video: &HtmlVideoElement) {
+        self.cancel();
+        flag(root, "data-away", false);
+        update_time(root, video);
+        if !video.paused()
+            && let Some(w) = web_sys::window()
+        {
+            self.timer.set(
+                w.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    self.fade.as_ref().unchecked_ref(),
+                    3100,
+                )
+                .ok(),
+            );
+        }
+    }
+}
+impl Drop for Idle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+const MEDIA: &[&str] = &[
+    "timeupdate",
+    "playing",
+    "pause",
+    "durationchange",
+    "webkitendfullscreen",
+    "leavepictureinpicture",
+];
+pub(super) struct Controls {
+    root: HtmlElement,
+    video: HtmlVideoElement,
+    listener: Closure<dyn FnMut(web_sys::Event)>,
+}
+impl Controls {
+    pub(super) fn new(
+        video: &HtmlVideoElement,
+        title: &str,
+        tx: UnboundedSender<Update>,
+    ) -> Option<Self> {
+        let doc = video.owner_document()?;
+        let root: HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;
+        root.set_id("bf-tv");
+        let glass = super::store()
+            .ok()
+            .and_then(|s| s.get_item("bluefin.gpui.glass").ok().flatten())
+            .as_deref()
+            != Some("false");
+        flag(&root, "data-glass", glass);
+        root.set_hidden(true);
+        root.set_inner_html(include_str!("../assets/television.html"));
+        doc.body()?.append_child(&root).ok()?;
+        if let Ok(Some(name)) = root.query_selector(".name") {
+            name.set_text_content(Some(title));
+        }
+        #[cfg(feature = "static-site")]
+        if super::can_share()
+            && let Ok(Some(button)) = root.query_selector("[data-action=share]")
+        {
+            flag(&button, "hidden", false);
+        }
+        let idle = Rc::new(Idle::new(&root, video));
+        let panel = root.clone();
+        let v = video.clone();
+        let mut pull = Pull::default();
+        let mut drag: Option<Contact> = None;
+        let mut suppress = false;
+        let listener = Closure::wrap(Box::new(move |event: web_sys::Event| {
+            let kind = event.type_();
+            if kind == "timeupdate" || kind == "durationchange" {
+                update_time(&panel, &v);
+                return;
+            }
+            if kind == "reveal"
+                || kind == "playing"
+                || kind == "pause"
+                || kind == "webkitendfullscreen"
+                || kind == "leavepictureinpicture"
+            {
+                idle.reveal(&panel, &v);
+                return;
+            }
+            if kind == "fullscreenchange" {
+                idle.reveal(&panel, &v);
+                if expanded(&v) && !native(&v) {
+                    if doc.fullscreen_element().is_some() {
+                        let _ = v.set_attribute(OWNER, "");
+                    } else if v.has_attribute(OWNER) && !v.has_attribute("data-native-player") {
+                        collapse(&v);
+                    }
+                    let _ = tx.unbounded_send(Update::State);
+                }
+                return;
+            }
+            let Some(target) = event
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            else {
+                return;
+            };
+            if let Some(input) = target.dyn_ref::<web_sys::HtmlInputElement>() {
+                match kind.as_str() {
+                    "pointerdown" | "input" => {
+                        idle.cancel();
+                        flag(&panel, "data-seek", true);
+                    }
+                    "change" | "pointerup" | "pointercancel" => {
+                        if kind == "change" && v.duration().is_finite() {
+                            v.set_current_time(input.value_as_number() / 1000. * v.duration());
+                        }
+                        flag(&panel, "data-seek", false);
+                        if kind != "pointerup" {
+                            idle.reveal(&panel, &v);
+                        }
+                    }
+                    _ => (),
+                }
+                return;
+            }
+            let Some(action) = target.get_attribute("data-action") else {
+                return;
+            };
+            if kind == "focusin" {
+                if action != "show" {
+                    idle.reveal(&panel, &v);
+                }
+                return;
+            }
+            if kind == "pointermove"
+                && let Some(ev) = event.dyn_ref::<web_sys::PointerEvent>()
+                && ev.pointer_type() == "mouse"
+                && ev.buttons() == 0
+            {
+                idle.reveal(&panel, &v);
+                return;
+            }
+            if kind == "click" {
+                if std::mem::take(&mut suppress) && action == "show" {
+                    return;
+                }
+                if action == "show" {
+                    if panel.has_attribute("data-away") {
+                        idle.reveal(&panel, &v);
+                    } else {
+                        flag(&panel, "data-away", true);
+                    }
+                    return;
+                }
+                idle.reveal(&panel, &v);
+                notice(&panel, "");
+                if matches!(action.as_str(), "reset" | "move" | "skin") {
+                    flag(&panel, "data-rotate", false);
+                    if let Ok(Some(button)) = panel.query_selector("[data-action=rotate]") {
+                        let _ = button.set_attribute("aria-pressed", "false");
+                    }
+                }
+                let update = match action.as_str() {
+                    "minimize" => {
+                        collapse(&v);
+                        Update::Gesture(crate::dismiss::Drag::Release(true))
+                    }
+                    "pip" => {
+                        pip(&v, &panel);
+                        return;
+                    }
+                    #[cfg(feature = "static-site")]
+                    "share" => {
+                        super::share();
+                        return;
+                    }
+                    "airplay" => {
+                        #[cfg(feature = "static-site")]
+                        if super::can_route() {
+                            super::route();
+                            return;
+                        }
+                        if method(&v, "webkitShowPlaybackTargetPicker")
+                            .is_none_or(|f| f.call0(&v).is_err())
+                        {
+                            notice(&panel, "Use your device’s output selector for AirPlay.");
+                        }
+                        return;
+                    }
+                    "skin" => {
+                        flag(&panel, "data-rotate", false);
+                        Update::View(1)
+                    }
+                    "room" => Update::Room,
+                    "power" => Update::Light(Light::Power),
+                    "dim" => Update::Light(Light::Dim),
+                    "bright" => Update::Light(Light::Brighter),
+                    "hue" => Update::Light(Light::Color),
+                    "auto" => Update::Light(Light::Auto),
+                    "led" => Update::Light(Light::Led),
+                    "rotate" => {
+                        let rotate = !panel.has_attribute("data-rotate");
+                        flag(&panel, "data-rotate", rotate);
+                        let _ = target
+                            .set_attribute("aria-pressed", if rotate { "true" } else { "false" });
+                        if panel.has_attribute("data-adjust") {
+                            Update::Move
+                        } else {
+                            Update::State
+                        }
+                    }
+                    "expand" => {
+                        expand(&v);
+                        Update::State
+                    }
+                    "native" => {
+                        presentation::open(&v);
+                        Update::State
+                    }
+                    "play" => {
+                        presentation::toggle(&v);
+                        Update::State
+                    }
+                    "cc" => {
+                        super::captions::toggle(&v);
+                        Update::State
+                    }
+                    "move" => Update::Move,
+                    "lines" => Update::Lines,
+                    "curve" => Update::Curve,
+                    "reset" => Update::Reset,
+                    "in" => Update::Zoom(0.16),
+                    "out" => Update::Zoom(-0.16),
+                    _ => return,
+                };
+                let _ = tx.unbounded_send(update);
+                return;
+            }
+            if !target.class_name().contains("target") {
+                return;
+            }
+            let Some(e) = event.dyn_ref::<web_sys::PointerEvent>() else {
+                return;
+            };
+            let id = e.pointer_id();
+            let (x, y) = (e.client_x() as f32, e.client_y() as f32);
+            if kind == "pointerdown" && e.button() == 0 && drag.is_none() {
+                suppress = false;
+                flag(&panel, "data-grip", true);
+                let _ = target.set_pointer_capture(id);
+                let width = panel.client_width().max(1) as f32;
+                let height = panel.client_height().max(1) as f32;
+                drag = Some(Contact {
+                    id,
+                    start: (x, y),
+                    last: (x, y),
+                    size: (width, height),
+                    turn: None,
+                });
+                pull = Pull::default();
+                pull.player(id as u64, &kind, width * 0.5, height * 0.5, width, height);
+                return;
+            }
+            let Some(contact) = drag.as_mut() else {
+                return;
+            };
+            if id != contact.id {
+                return;
+            }
+            let (ax, ay) = contact.start;
+            let (w, h) = contact.size;
+            let (last_x, last_y) = contact.last;
+            let (dx, dy) = (x - ax, y - ay);
+            if contact.turn.is_none() && dx.abs().max(dy.abs()) >= 6. {
+                contact.turn = Some(dx.abs() > dy.abs() || panel.has_attribute("data-adjust"));
+                suppress = true;
+            }
+            if contact.turn == Some(true) && kind == "pointermove" {
+                if panel.has_attribute("data-rotate") || panel.has_attribute("data-adjust") {
+                    let _ = tx.unbounded_send(Update::Turn((x - last_x) / w, (y - last_y) / h));
+                }
+            } else if contact.turn == Some(false)
+                && let Some(action) =
+                    pull.player(id as u64, &kind, w * 0.5 + dx, h * 0.5 + dy, w, h)
+            {
+                if matches!(action, crate::dismiss::Drag::Release(true)) {
+                    collapse(&v);
+                }
+                let _ = tx.unbounded_send(Update::Gesture(action));
+            }
+            if kind == "pointermove" {
+                contact.last = (x, y);
+            } else {
+                flag(&panel, "data-grip", false);
+                if kind == "pointerup"
+                    && contact.turn == Some(true)
+                    && !panel.has_attribute("data-rotate")
+                    && !panel.has_attribute("data-adjust")
+                    && dx.abs() > 44.
+                    && dx.abs() > 1.4 * dy.abs()
+                {
+                    let _ = tx.unbounded_send(Update::View(if dx < 0. { 1 } else { -1 }));
+                }
+                if suppress && !panel.has_attribute("data-away") {
+                    idle.reveal(&panel, &v);
+                }
+                drag = None;
+            }
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        for name in EVENTS {
+            root.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref())
+                .ok()?;
+        }
+        video
+            .owner_document()?
+            .add_event_listener_with_callback("fullscreenchange", listener.as_ref().unchecked_ref())
+            .ok()?;
+        for name in MEDIA {
+            video
+                .add_event_listener_with_callback(name, listener.as_ref().unchecked_ref())
+                .ok()?;
+        }
+        Some(Self {
+            root,
+            listener,
+            video: video.clone(),
+        })
+    }
+}
+
+impl Drop for Controls {
+    fn drop(&mut self) {
+        if let Some(d) = self.root.owner_document() {
+            let _ = d.remove_event_listener_with_callback(
+                "fullscreenchange",
+                self.listener.as_ref().unchecked_ref(),
+            );
+        }
+        for name in MEDIA {
+            let _ = self
+                .video
+                .remove_event_listener_with_callback(name, self.listener.as_ref().unchecked_ref());
+        }
+        for name in EVENTS {
+            let _ = self
+                .root
+                .remove_event_listener_with_callback(name, self.listener.as_ref().unchecked_ref());
+        }
+        self.root.remove();
+    }
+}
+
+fn panel(v: &HtmlVideoElement) -> Option<HtmlElement> {
+    v.owner_document()?
+        .get_element_by_id("bf-tv")?
+        .dyn_into()
+        .ok()
+}
+pub(crate) fn hide(video: &HtmlVideoElement) {
+    if let Some(root) = panel(video) {
+        root.set_hidden(true);
+    }
+}
+
+fn flag(e: &web_sys::Element, key: &str, enabled: bool) {
+    if e.has_attribute(key) == enabled {
+        return;
+    }
+    if enabled {
+        let _ = e.set_attribute(key, "");
+    } else {
+        let _ = e.remove_attribute(key);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Options {
+    pub lines: bool,
+    pub curved: bool,
+    pub tube: bool,
+    pub model: bool,
+    pub pan: bool,
+    pub skin: &'static str,
+    pub lamp: u32,
+    pub level: u8,
+    pub auto: bool,
+    pub led: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Placement {
+    area: Bounds<Pixels>,
+    options: Options,
+    settings: [bool; 4],
+}
+thread_local! {
+    static LAST:Cell<Option<Placement>>=const {Cell::new(None)};
+}
+pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Options) {
+    let Some(root) = panel(video) else { return };
+    let paused = video.paused();
+    let active = video.has_attribute("data-cc-active");
+    let available = video.has_attribute("data-cc-available");
+    let full = expanded(video);
+    let placement = Placement {
+        area,
+        options,
+        settings: [paused, active, available, full],
+    };
+    let first = root.hidden();
+    if LAST.replace(Some(placement)) == Some(placement) && !first {
+        return;
+    }
+    let (left, top, width, height) = (
+        f32::from(area.left()),
+        f32::from(area.top()),
+        f32::from(area.size.width),
+        f32::from(area.size.height),
+    );
+    root.set_hidden(false);
+    if video.controls() {
+        video.set_controls(false);
+    }
+    for (name, on) in [
+        ("data-side", width > height),
+        ("data-expanded", full),
+        ("data-model", options.model),
+        ("data-tube", options.tube),
+        ("data-adjust", options.pan),
+        ("data-small", width < 395.),
+    ] {
+        flag(&root, name, on);
+    }
+    let _ = root.set_attribute(
+        "style",
+        &format!(
+            "left:{left}px;top:{top}px;width:{width}px;height:{height}px;--hue:#{:06x}",
+            options.lamp
+        ),
+    );
+    let button = |name: &str| {
+        root.query_selector(&format!("[data-action={name}]"))
+            .ok()
+            .flatten()
+    };
+    if let Some(e) = button("cc") {
+        flag(&e, "disabled", !available);
+    }
+    if let Some(e) = button("expand") {
+        let _ = e.set_attribute(
+            "aria-label",
+            if full {
+                "Exit full screen TV"
+            } else {
+                "Full screen TV"
+            },
+        );
+    }
+    for (name, on) in [
+        ("auto", options.auto),
+        ("led", options.led),
+        ("lines", options.lines),
+        ("curve", options.curved),
+        ("move", options.pan),
+        ("cc", active),
+        ("expand", full),
+    ] {
+        if let Some(e) = button(name) {
+            let _ = e.set_attribute("aria-pressed", if on { "true" } else { "false" });
+        }
+    }
+    for (name, text) in [
+        ("play", if paused { "Play" } else { "Pause" }),
+        ("skin", options.skin),
+        ("power", if options.level == 0 { "On" } else { "Off" }),
+    ] {
+        if let Some(e) = button(name) {
+            e.set_text_content(Some(text));
+        }
+    }
+    if first && let Ok(event) = web_sys::Event::new("reveal") {
+        let _ = root.dispatch_event(&event);
+    }
+}

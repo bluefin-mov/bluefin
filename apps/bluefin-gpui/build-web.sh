@@ -29,7 +29,7 @@ esac
 cargo +nightly build "${features[@]}" --profile web-release --locked --lib --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
-cp assets/cabinets/*.webp assets/cabinets/heritage.bin "$stage/"
+cp site/room-mic.js assets/cabinets/*.webp assets/cabinets/heritage.bin assets/cabinets/furnishings.bin "$stage/"
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
 printf '\nInter variable font\n' >> "$stage/font-notices.txt"
 cat assets/inter/OFL.txt >> "$stage/font-notices.txt"

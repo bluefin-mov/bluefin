@@ -121,6 +121,79 @@ async function exercise(page, name, shot) {
       }
     }
     if (video) {
+      const tv = page.locator('#bf-tv')
+      const button = action => tv.locator('.bar [data-action=' + action + ']')
+      await tv.waitFor({state:'visible'})
+      const control = async action => {
+        if (await tv.evaluate(e => e.hasAttribute('data-away'))) {
+          await tv.locator('.picture').tap()
+          await page.waitForTimeout(300)
+        }
+        await button(action).tap()
+      }
+      assert(!await active.evaluate(m => m.controls), 'Unexpected browser controls in TV mode')
+      const captions = m => Array.from(m.textTracks).filter(t => ['captions','subtitles'].includes(t.kind)).map(t => t.mode)
+      const modes = await active.evaluate(captions)
+      assert(!modes.includes('showing'), 'A new profile must start with captions off')
+      console.log(name, 'broadcast caption tracks', modes.length)
+      if (name === 'live') {
+        // Live playlists can add default tracks after the picture starts.
+        // Supply a cue when today's broadcaster has no subtitle rendition.
+        if (!modes.length) await active.evaluate(m => {
+          const track = m.addTextTrack('captions', 'Test', 'en')
+          track.addCue(new VTTCue(m.currentTime, m.currentTime + 30, 'Live caption'))
+          track.mode = 'showing'
+        })
+        await page.waitForFunction(() => document.querySelector('video[data-cc-available]'))
+        assert(!(await active.evaluate(captions)).includes('showing'))
+        await control('cc')
+        await page.waitForFunction(() => document.querySelector('video[data-cc-active]'))
+        await page.waitForTimeout(400)
+        assert.equal((await active.evaluate(captions)).filter(m => m === 'showing').length, 1)
+        await shot('captions')
+        assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.captions.v1')), 'on')
+        await control('cc')
+        await page.waitForFunction(() => !document.querySelector('video[data-cc-active]'))
+        assert(!(await active.evaluate(captions)).includes('showing'))
+        assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.captions.v1')), 'off')
+      }
+      if (name === 'video') {
+        // Exercise WebKit's two orderings without replacing the playing decoder.
+        await active.evaluate(m => {
+          const source = m.currentSrc
+          window.nativeVisits = 0
+          Object.defineProperty(m, 'webkitEnterFullscreen', {configurable:true, value() {
+            if (source !== m.currentSrc) throw Error('Changed decoder source')
+            window.nativeVisits++
+            m.dispatchEvent(new Event('webkitbeginfullscreen'))
+          }})
+        })
+        for (const late of [false, true]) {
+          await control('native')
+          await page.waitForFunction(() => document.querySelector('video[data-native-player]'))
+          await active.evaluate((m, late) => {
+            if (!late) m.pause()
+            m.dispatchEvent(new Event('webkitendfullscreen'))
+            if (late) setTimeout(() => m.pause(), 40)
+          }, late)
+          await page.waitForTimeout(550)
+          assert(await active.evaluate(m => !m.paused && !m.hasAttribute('data-native-player')))
+        }
+        assert.equal(await page.evaluate(() => window.nativeVisits), 2)
+        await active.evaluate(m => {delete m.webkitEnterFullscreen})
+        await control('lines')
+        await control('curve')
+        await control('expand')
+        await page.waitForFunction(() => document.querySelector('video[data-tv-expanded]'))
+        for (const [action, value] of [['lines','true'],['curve','false']]) {
+          assert.equal(await button(action).getAttribute('aria-pressed'), value)
+        }
+        assert.notEqual(await page.evaluate(() => document.fullscreenElement?.tagName), 'VIDEO')
+        await shot('expanded')
+        await control('expand')
+        await page.waitForFunction(() => !document.fullscreenElement && !document.querySelector('video[data-tv-expanded]'))
+        await page.waitForTimeout(500)
+      }
       // Exercise the extended canvas used behind mobile browser chrome.
       // A fixed video would drift down by exactly the document scroll.
       const before = await active.boundingBox()
@@ -140,8 +213,11 @@ async function exercise(page, name, shot) {
         assert(Math.abs(before.y - after.y) <= 2, 'Picture shifted away from the bezel')
       }
       await shot('extended')
+      await control('minimize')
+      await page.waitForTimeout(650)
+    } else {
+      await tap(44, 32)
     }
-    await tap(44, 32)
     if (video) {
       // Minimize keeps the same stream running. Only the explicit close stops it.
       const preview = await active.boundingBox()
@@ -229,13 +305,13 @@ async function exercise(page, name, shot) {
     const level = () => page.evaluate(() => window.outputLevel())
     const full = await level()
     await shot('radio')
-    await tap(246, 762) // Disable the VU meters.
+    await tap(295, 762) // Disable the VU meters.
     await drag(93, 506, 72)
     assert(Math.abs((await level()) / full - 0.5) < 0.03, 'Volume did not halve with meters off')
     await tap(93, 506)
     assert(await level() < 0.001, 'Mute did not silence the output')
     await tap(93, 506)
-    await tap(246, 762)
+    await tap(295, 762)
     assert(Math.abs((await level()) / full - 0.5) < 0.03, 'Unmute lost the gain setting')
     return shot('restored')
   }

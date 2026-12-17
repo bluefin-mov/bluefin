@@ -93,9 +93,64 @@ HTTPS with its ordinary client identity. Hosts may see the viewer’s IP
 address and browser details. These options never send fabricated headers,
 downgrade transport or bypass the directory removal list.
 
-Bluefin plays video inline using the browser’s media controls. Use the
-player’s caption menu for supplied tracks and its full-screen control to
-expand the video. Pull down from the middle to go back on touch screens.
+TV fills the available viewport. Tap to reveal or hide the controls.
+They fade away during playback. Swipe horizontally to change TVs, or use
+the button with the current TV name. Select **Rotate** or **Move** before
+dragging to adjust the 3D set. **Reset** restores the front view. Pull
+down to minimize. **Native** opens the device player, **PiP** requests
+Picture in Picture and the full screen icon keeps the Bluefin skin.
+Browser support for these presentation modes varies.
+
+In Music, swipe across the artwork in Now Playing to cycle through six
+receivers and back to the cover. The same song continues. The record
+sleeve uses the available cover, with an abstract print for missing art.
+The left knob adjusts volume where supported. Turn **Seek** to move
+through the song. The mini player keeps its standard layout.
+
+Select **Room** in a TV or receiver to load an interactive 3D room.
+Drag to look around, use the arrow keys to walk, or tap + and − to
+move closer and farther away. **Rear** turns the cabinet around.
+**Center** restores the starting view. **Back to player** or Escape
+returns to the same media. The room requires WebGL2. **Enter VR** and
+**View in AR** appear only when the browser reports WebXR support for
+the respective mode. The AR view places the cabinet in front of you.
+Some streams allow playback only in the regular player.
+
+Room light follows a local-time white light schedule by default. Turn
+**Auto** off for warm incandescent light near 2700 K, or choose a color. **LED** independently
+lights the wall from the edges of the video. Streams that disallow
+picture sampling use the room color. These controls affect the player
+only. They do not connect to physical lights.
+
+### Watch together
+
+Open the same title on each device. In **Room**, choose **Together**
+and **Host room**. Copy the code and share it privately with up to four
+guests. On each guest device, open **Together**, paste the code and
+choose **Join**. The host controls playback. Guests can walk around,
+change cabinets and adjust lighting. Use **Mic off** to start talking
+and **Mic on** to stop. Use **Together** and **Leave** to disconnect.
+Leaving the 3D view ends participation. The room closes with the host.
+
+Anyone with the code and matching media can enter while the host stays
+connected. Bluefin Connect uses temporary identities and encrypted relay
+connections. A room grants no library or device permissions. Each viewer
+plays their own authorized source. A salted title and rounded runtime
+comparison catches accidental mismatches but cannot distinguish editions
+with identical metadata. Timing depends on the network and media timeline.
+Non-seekable broadcasts can differ in delay. The host receives and relays
+positions, room actions and enabled voice audio. Bluefin does not record
+conversations. Only enable voice with people you trust.
+
+To test with two fresh Chromium profiles and generated media, install
+Playwright and FFmpeg and run `node tests/watch-together.mjs /tmp/bluefin-static`.
+The check uses a simulated microphone and contacts the configured relays.
+
+Live TV and videos start with closed captions off. Use **CC** or the
+native player’s track menu to change the setting. Bluefin remembers the
+on/off choice in the current profile. CC becomes available when the
+broadcaster supplies a selectable track. Text printed into the actual
+picture by a broadcaster cannot be switched off.
 
 ## Screen edges and full screen
 
@@ -187,8 +242,8 @@ Downloads require a supported file picker and permission from the publisher.
 The profile stores up to 128 recent on-demand positions using item and
 parent identifiers. Files chosen in the browser use a fingerprint of sampled
 bytes for resume. The file handle only lasts for the session. Live streams
-have no resume point. Video uses native browser controls and requests full
-screen where supported. Browsers can keep playback on the page instead.
+have no resume point. Video stays in the Bluefin player until the viewer
+chooses a different presentation mode.
 
 ## Hosting
 

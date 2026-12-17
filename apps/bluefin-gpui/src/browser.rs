@@ -133,7 +133,22 @@ pub fn home_turn() -> usize {
 }
 // Own the listeners for exactly one player lifetime. Browser media events
 // continue while the canvas is idle or a native fullscreen controller is up.
+#[path = "captions.rs"]
+mod captions;
+#[path = "presentation.rs"]
+pub(crate) mod presentation;
+#[path = "tv_controls.rs"]
+pub(crate) mod television;
+
 enum Update {
+    Room,
+    Light(crate::room::Light),
+    Turn(f32, f32),
+    Move,
+    Zoom(f32),
+    Reset,
+    Curve,
+    Lines,
     State,
     Exit,
     Gesture(super::dismiss::Drag),
@@ -141,6 +156,8 @@ enum Update {
 }
 
 struct Checkpoint {
+    _controls: Option<television::Controls>,
+    _captions: Option<captions::Captions>,
     #[cfg(not(feature = "static-site"))]
     output: std::rc::Rc<std::cell::Cell<f32>>,
     key: Option<super::progress::Key>,
@@ -162,6 +179,9 @@ impl Checkpoint {
         "fullscreenchange",
         "webkitbeginfullscreen",
         "webkitendfullscreen",
+        "webkitpresentationmodechanged",
+        "play",
+        "emptied",
         "keydown",
         "pointerdown",
         "pointermove",
@@ -203,6 +223,14 @@ impl Checkpoint {
         if television {
             let _ = media.style().set_property("touch-action", "none");
         }
+        let captions = if television {
+            captions::Captions::attach(media, tx.clone())
+        } else {
+            None
+        };
+        let controls = television
+            .then(|| television::Controls::new(media, &tile.title, tx.clone()))
+            .flatten();
         let sideways = std::cell::Cell::new(None);
         let swipe = std::cell::RefCell::new(super::dismiss::Pull::default());
         let origin = std::cell::Cell::new((0., 0., 0., 0.));
@@ -239,23 +267,14 @@ impl Checkpoint {
                 if (radio || television) && kind == "playing" && video.cross_origin().is_some() {
                     let _ = video.set_attribute("data-bluefin-sampled", "");
                 }
-                if kind == "webkitendfullscreen"
-                    || (kind == "fullscreenchange"
-                        && video
-                            .owner_document()
-                            .is_some_and(|d| d.fullscreen_element().is_none()))
-                {
-                    let _ = video.remove_attribute("data-native-player");
-                }
-                if kind == "webkitbeginfullscreen" {
-                    let _ = video.set_attribute("data-native-player", "fullscreen");
-                }
-                if kind == "fullscreenchange"
-                    && video
-                        .owner_document()
-                        .is_some_and(|d| d.fullscreen_element().is_some())
-                {
-                    let _ = video.focus();
+                if television {
+                    if matches!(
+                        kind.as_str(),
+                        "loadedmetadata" | "playing" | "webkitbeginfullscreen"
+                    ) {
+                        captions::sync(&video, false);
+                    }
+                    presentation::event(&video, &kind);
                 }
                 if let Some(event) = event.dyn_ref::<web_sys::PointerEvent>() {
                     if event.pointer_type() == "touch"
@@ -334,6 +353,8 @@ impl Checkpoint {
                             | "error"
                             | "fullscreenchange"
                             | "webkitendfullscreen"
+                            | "webkitbeginfullscreen"
+                            | "webkitpresentationmodechanged"
                     )
                 {
                     let _ = tx.unbounded_send(if dismiss { Update::Exit } else { Update::State });
@@ -346,6 +367,8 @@ impl Checkpoint {
                     | "playing"
                     | "fullscreenchange"
                     | "webkitendfullscreen"
+                    | "webkitbeginfullscreen"
+                    | "webkitpresentationmodechanged"
                     | "keydown" => (),
                     "loadedmetadata" => {
                         let start = target.position() as f64 / 1000.;
@@ -368,6 +391,8 @@ impl Checkpoint {
                 w.add_event_listener_with_callback("pagehide", listener.as_ref().unchecked_ref());
         }
         Some(Self {
+            _controls: controls,
+            _captions: captions,
             #[cfg(not(feature = "static-site"))]
             output,
             key: (!live).then_some(key),
@@ -379,6 +404,12 @@ impl Checkpoint {
         if let Some(key) = &self.key {
             Self::save(key, media);
         }
+        for attr in ["data-cc-choice", "data-cc-available", "data-cc-active"] {
+            let _ = media.remove_attribute(attr);
+        }
+        presentation::cancel(media);
+        television::collapse(media);
+        media.set_controls(true);
         clear_tube(media);
         reset_presentation(media);
         for kind in Self::EVENTS {
@@ -486,7 +517,7 @@ impl Player {
             .style()
             .set_property("touch-action", "pan-x pinch-zoom");
         let checkpoint = Checkpoint::attach(&video, item);
-        video.set_controls(true);
+        video.set_controls(!item.screen_media());
         video.set_autoplay(true);
         video
             .set_attribute("referrerpolicy", "no-referrer")
@@ -1067,6 +1098,14 @@ impl Checkpoint {
                             }
                             match update {
                                 Update::State => (),
+                                Update::Room => ui.enter_room(cx),
+                                Update::Light(key) => ui.room.adjust(key),
+                                Update::Zoom(step) => ui.room.studio.zoom_by(step),
+                                Update::Move => ui.room.studio.pan = !ui.room.studio.pan,
+                                Update::Reset => ui.room.studio.reset(),
+                                Update::Lines => ui.room.lines = !ui.room.lines,
+                                Update::Curve => ui.room.curved = !ui.room.curved,
+                                Update::Turn(dx, dy) => ui.room.studio.turn(dx, dy),
                                 Update::View(direction) => ui.room.change(direction),
                                 Update::Exit => ui.dismiss_video = true,
                                 Update::Gesture(drag) => ui.slide.input(drag, super::motion::now()),
@@ -1084,40 +1123,6 @@ impl Checkpoint {
     }
 }
 
-// This is a noninteractive optical layer. The video retains its own surface,
-// controls, subtitles, full screen, HDR and picture-in-picture support.
-// Enter fullscreen in the original tap event. Keep the decoder, text
-// tracks, audio route, playback position and presentation state intact.
-pub(super) fn open_native(video: &HtmlVideoElement) {
-    clear_tube(video);
-    let _ = video.set_attribute("data-native-player", "fullscreen");
-    video.set_controls(true);
-    let _ = video.style().remove_property("pointer-events");
-    for key in [
-        "webkitEnterFullscreen",
-        "requestFullscreen",
-        "webkitRequestFullscreen",
-    ] {
-        if let Ok(f) = js_sys::Reflect::get(video, &key.into())
-            && let Some(f) = f.dyn_ref::<js_sys::Function>()
-            && let Ok(result) = f.call0(video)
-        {
-            if let Ok(promise) = result.dyn_into::<js_sys::Promise>() {
-                let v = video.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
-                        let _ = v.set_attribute("data-native-player", "inline");
-                        if let Ok(e) = web_sys::Event::new("resize") {
-                            let _ = v.dispatch_event(&e);
-                        }
-                    }
-                });
-            }
-            return;
-        }
-    }
-    let _ = video.set_attribute("data-native-player", "inline");
-}
 pub(super) fn native_surface(video: &HtmlVideoElement) {
     if video.has_attribute("data-bluefin-surface") {
         let _ = video.remove_attribute("data-bluefin-surface");
@@ -1154,13 +1159,14 @@ pub(super) fn set_tube(
     raster: Option<super::room::Raster>,
     curved: bool,
     heritage: bool,
+    lamp: [f32; 4],
 ) {
     let Some(doc) = video.owner_document() else {
         return;
     };
     native_surface(video);
     let style = video.style();
-    if doc.fullscreen_element().is_some() {
+    if television::native(video) {
         clear_tube(video);
         return;
     }
@@ -1193,7 +1199,7 @@ pub(super) fn set_tube(
     let _ = style.set_property("clip-path", clip);
     let _ = style.set_property("background-color", "#05080a");
     let filter = if heritage {
-        "url(#bluefin-phosphor)"
+        "url(#bluefin-phosphor) url(#bluefin-bow)"
     } else {
         "url(#bluefin-bow)"
     };
@@ -1213,6 +1219,7 @@ pub(super) fn set_tube(
     });
     let css = glass.style();
     let _ = css.set_property("position", "absolute");
+    let _ = css.remove_property("transform");
     let _ = css.set_property("pointer-events", "none");
     let _ = css.set_property("z-index", "11");
     let _ = css.set_property("clip-path", clip);
@@ -1223,7 +1230,7 @@ pub(super) fn set_tube(
     } else {
         let _ = css.remove_property("filter");
     }
-    let _ = css.set_property("background", &format!("{lines}radial-gradient(ellipse 75% 78% at 50% 51%,transparent 45%,rgba(8,15,21,.09) 76%,rgba(3,6,9,.50) 94%),radial-gradient(ellipse 74% 32% at 26% -6%,rgba(230,247,255,.15),transparent 97%)"));
+    let _ = css.set_property("background", &format!("{lines}radial-gradient(ellipse 75% 78% at 50% 51%,transparent 45%,rgba(8,15,21,.09) 76%,rgba(3,6,9,.50) 94%),radial-gradient(ellipse 74% 32% at 26% -6%,rgba({:.0},{:.0},{:.0},{:.3}),transparent 97%)",255.*lamp[0],255.*lamp[1],255.*lamp[2],0.21*lamp[3]));
     if heritage {
         let _ = css.set_property(
             "box-shadow",
@@ -1236,6 +1243,18 @@ pub(super) fn set_tube(
         if let Ok(value) = style.get_property_value(key) {
             let _ = css.set_property(key, &value);
         }
+    }
+}
+
+pub(super) fn turn_tube(video: &HtmlVideoElement, cosine: f32) {
+    let transform = format!("scaleX({})", if cosine < 0.13 { 0. } else { cosine });
+    let _ = video.style().set_property("transform", &transform);
+    if let Some(glass) = video
+        .owner_document()
+        .and_then(|d| d.get_element_by_id("bluefin-tube-glass"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = glass.style().set_property("transform", &transform);
     }
 }
 

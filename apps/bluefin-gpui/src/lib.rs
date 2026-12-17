@@ -4,6 +4,7 @@
 compile_error!("The static site must never include the server administration editor.");
 mod attached;
 mod availability;
+mod backlight;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod browser_files;
 mod cabinets;
@@ -14,6 +15,7 @@ mod editions;
 mod guide;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod history;
+mod listening;
 mod live_probe;
 #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
 mod local_media;
@@ -32,6 +34,8 @@ mod search_categories;
 mod series;
 mod shuffle;
 mod sing;
+#[cfg(target_family = "wasm")]
+mod space;
 mod sports;
 #[cfg(target_family = "wasm")]
 mod turntable;
@@ -625,6 +629,7 @@ impl Bluefin {
         {
             self.library_video = None;
             self.cabinets.allow_retry();
+            self.room.gallery = None;
             self.room.studio = Default::default();
         }
         self.player = None;
@@ -697,6 +702,17 @@ impl Bluefin {
             return;
         }
         if self.music_key(key, w, cx) || self.sing_key(key, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        if matches!(key, "escape" | "back")
+            && self.player.is_some()
+            && self.expanded_tv()
+            && let Some(v) = self.video_element()
+        {
+            host::television::collapse(&v);
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -3095,6 +3111,14 @@ impl Bluefin {
         self.detail_scroll = ScrollHandle::new();
     }
     fn playback(&mut self, w: &mut Window, moving: bool, cx: &mut Context<Self>) -> gpui::Div {
+        self.room.refresh_light(cx);
+        #[cfg(target_family = "wasm")]
+        if let Some(gallery) = &self.room.gallery {
+            if gallery.open(self.room.lamp(), self.room.leds) {
+                return div().size_full();
+            }
+            self.room.gallery = None;
+        }
         if let Some(page) = self.podcast_playback(w, cx) {
             return page;
         }
@@ -3132,6 +3156,7 @@ impl Bluefin {
         let mut view = if tile.screen_media() && !self.television {
             let aspect = self.picture_aspect();
             self.room.select(&tile.id, aspect);
+            self.room.choose_tv_room();
             if self.room.heritage() {
                 self.cabinets.load(cabinets::Cabinet::Heritage, cx);
                 #[cfg(target_family = "wasm")]
@@ -3155,6 +3180,10 @@ impl Bluefin {
         } else {
             self.video_stage(tile, paused, finished, message, cx)
         };
+        #[cfg(target_family = "wasm")]
+        if self.tv_only(w) {
+            return view;
+        }
         if let Some(parent) = tile.parent.as_ref() {
             let siblings: Vec<_> = self
                 .items
@@ -3322,6 +3351,16 @@ impl Bluefin {
             && (self.shelf != Shelf::Guide || floating_guide || self.detail.is_some())
             && !playing
             && self.reader.is_none();
+        #[cfg(target_family = "wasm")]
+        let padding = if playing
+            && !self.television
+            && self.room.heritage()
+            && self.video_element().is_some()
+        {
+            px(0.)
+        } else {
+            padding
+        };
         let root = div()
             .when(!behind, |d| {
                 d.track_focus(&self.focus)
@@ -3359,7 +3398,7 @@ impl Bluefin {
                 return root
                     .relative()
                     .bg(rgb(0x020609))
-                    .child(div().absolute().inset_0().bg(self.room.wall()))
+                    .child(self.room.wall(&mut self.cabinets, w, cx))
                     .child(playback);
             }
             #[cfg(not(target_os = "tvos"))]

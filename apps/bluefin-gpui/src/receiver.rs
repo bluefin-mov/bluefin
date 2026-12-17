@@ -141,6 +141,14 @@ fn geometry(style: usize) -> usize {
         _ => style,
     }
 }
+fn interior(style: usize) -> cabinets::Cabinet {
+    use cabinets::Cabinet;
+    match geometry(style) {
+        0 => Cabinet::Den,
+        1 => Cabinet::Parlor,
+        _ => Cabinet::Loft,
+    }
+}
 fn finish(style: usize) -> Option<cabinets::Cabinet> {
     match style {
         4 => Some(cabinets::Cabinet::Walnut),
@@ -309,6 +317,8 @@ pub(super) struct Tuner {
     movement: Movement,
     needle: Option<Needle>,
     face: Option<(usize, usize)>,
+    #[cfg(target_family = "wasm")]
+    base: usize,
     gesture: Option<Gesture>,
     volume: Option<f32>,
     audible: Option<f32>,
@@ -357,6 +367,22 @@ fn best(w: f32, h: f32) -> usize {
         .unwrap()
 }
 impl Bluefin {
+    #[cfg(target_family = "wasm")]
+    pub(super) fn room_volume(&mut self, delta: f32) {
+        self.radio_volume(self.tuner.volume.unwrap_or(1.) + delta);
+    }
+    #[cfg(target_family = "wasm")]
+    pub(super) fn set_room_radio(&mut self, style: usize) {
+        if self.music.expanded() {
+            self.music.receiver = [4, 5, 0, 1, 2, 3]
+                .iter()
+                .position(|&s| s == style)
+                .unwrap_or_default()
+                + 1;
+        } else {
+            self.tuner.face = Some((self.tuner.base, style));
+        }
+    }
     pub(crate) fn radio_volume(&mut self, amount: f32) {
         let Some(instance::Player::Public(player)) = &self.player else {
             return;
@@ -448,6 +474,7 @@ impl Bluefin {
         style: usize,
         cx: &mut Context<Self>,
     ) -> bool {
+        let album = self.music.expanded();
         let face = FACES[geometry(style)];
         let scale = f32::from(bounds.size.width) / face.size.0;
         let local = p - bounds.origin;
@@ -466,6 +493,13 @@ impl Bluefin {
                 .iter()
                 .position(|&(a, b)| (x - a).hypot(y - b) < face.radius + 14.)
                 .unwrap_or(2);
+            if album && control == 2 {
+                return false;
+            }
+            #[cfg(not(target_os = "tvos"))]
+            if album {
+                self.music.album_drag = None;
+            }
             self.tuner.gesture = Some(Gesture {
                 id,
                 control,
@@ -509,6 +543,8 @@ impl Bluefin {
                         g.volume + g.turn / 4.7
                     };
                     self.radio_volume(amount);
+                } else if album {
+                    g.turn = g.turn.clamp(-4.7, 4.7);
                 } else if (g.turn / 0.52).round() != step {
                     self.detune();
                 }
@@ -519,6 +555,7 @@ impl Bluefin {
                 return false;
             }
         } else {
+            let seek = g.turn / 4.7;
             let toggle_mute = control == 0 && !g.moved && delta.x.abs().max(delta.y.abs()) < px(5.);
             let index = self
                 .tuner
@@ -532,6 +569,8 @@ impl Bluefin {
                     } else {
                         0.
                     });
+                } else if album && control == 1 {
+                    self.turn_record(seek);
                 } else if control == 1
                     && let Some(tile) = self.tuner.bank.get(index).cloned()
                 {
@@ -556,15 +595,21 @@ impl Bluefin {
         let ratio = freq.map_or(dial, |(n, _)| (n - first as f32) / (5 * step) as f32);
         (first, step, ratio)
     }
-    fn illuminated_scale(&self, face: Face, scale: f32, index: usize, dial: f32) -> gpui::Div {
+    fn illuminated_scale(
+        &self,
+        face: Face,
+        scale: f32,
+        index: Option<usize>,
+        dial: f32,
+    ) -> gpui::Div {
         let (x, y, width) = face.dial;
         let width = width as f32;
-        let station = &self.tuner.bank[index];
-        let freq = tuning_value(&station.title, &station.category);
+        let freq = index
+            .and_then(|i| self.tuner.bank.get(i))
+            .and_then(|s| tuning_value(&s.title, &s.category));
         let (first, step, ratio) = Self::scale_values(freq, dial);
-        let position = self
-            .tuner
-            .needle
+        let position = index
+            .and(self.tuner.needle)
             .map_or(ratio, |n| n.position(motion::now()));
         let offset = 16. + (width - 32.) * position;
         let lamp = |alpha, blur, spread| {
@@ -646,14 +691,27 @@ impl Bluefin {
         base: usize,
         width: f32,
         height: f32,
-        index: usize,
+        station: Option<usize>,
+        progress: f32,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let face = FACES[geometry(style)];
         let owner = cx.weak_entity();
         let scale = width / face.size.0;
         let range = self.tuner.bank.len().saturating_sub(1).max(1) as f32;
-        let dial = index as f32 / range;
+        let dial = station.map_or_else(
+            || {
+                (progress
+                    + self
+                        .tuner
+                        .gesture
+                        .as_ref()
+                        .filter(|g| g.control == 1)
+                        .map_or(0., |g| g.turn / 4.7))
+                .clamp(0., 1.)
+            },
+            |index| index as f32 / range,
+        );
         let mut body = div()
             .relative()
             .w(px(width))
@@ -666,7 +724,13 @@ impl Bluefin {
                 .size_full()
                 .object_fit(ObjectFit::Contain),
             )
-            .child(self.illuminated_scale(face, scale, index, dial));
+            .child(
+                self.room
+                    .spill()
+                    .when(geometry(style) == 0, |d| d.top(px(height * 0.15)))
+                    .rounded(px(scale * 14.)),
+            )
+            .child(self.illuminated_scale(face, scale, station, dial));
         let (x, y, gw, gh) = face.grille;
         let meter_w = if geometry(style) == 3 {
             368.
@@ -724,7 +788,7 @@ impl Bluefin {
             } else {
                 dial
             };
-            let angle = if i == 1 {
+            let angle = if i == 1 && station.is_some() {
                 let origin = self
                     .tuner
                     .bank
@@ -766,7 +830,9 @@ impl Bluefin {
                             * scale))
                         .w(px(98. * scale))
                         .child(if i != 0 {
-                            "TUNE".to_owned()
+                            if station.is_some() { "TUNE" } else { "SEEK" }.to_owned()
+                        } else if scale < 0.45 {
+                            "VOL".to_owned()
                         } else if self.tuner.volume == Some(0.) {
                             "MUTED".to_owned()
                         } else if self.tuner.device_volume {
@@ -788,6 +854,11 @@ impl Bluefin {
                     .left(px((center - 54.) * scale))
                     .w(px(108. * scale))
                     .top(px((face.knobs[0].1 - 12.) * scale))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(fin((12. * scale).clamp(8., 21.), SILVER))
                     .child("bluefin"),
             );
         }
@@ -842,31 +913,13 @@ impl Bluefin {
         )
     }
 
-    pub(super) fn receiver(&mut self, w: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let tile = self.playing.as_ref().unwrap();
-        let (paused, finished, _) = self.player.as_ref().unwrap().state();
-        if !self.tuner.bank.iter().any(|t| t.id == tile.id)
-            || (self.shelf == Shelf::Radio
-                && self
-                    .tuner
-                    .bank
-                    .first()
-                    .is_none_or(|t| t.category != tile.category))
-        {
-            self.tuner.bank = self.radio_presets(&tile.category);
-            if self.tuner.bank.is_empty() {
-                self.tuner.bank.push(tile.clone());
-            }
-        }
-        let count = self.tuner.bank.len();
-        let index = self.tuner.position(&tile.id).min(count - 1);
-        let station = &self.tuner.bank[index];
-        let area = visible_area(w);
-        let width = f32::from(area.size.width);
-        let height = f32::from(area.size.height);
-        let landscape = width > height * 1.3;
-        let available = (width - 42.).max(10.);
-        let h = (height - if landscape { 175. } else { 331. }).max(40.);
+    fn meter_levels(
+        &mut self,
+        w: &mut Window,
+        paused: bool,
+        finished: bool,
+        cx: &Context<Self>,
+    ) -> ([f32; 2], bool, bool) {
         #[cfg(target_family = "wasm")]
         let connecting = matches!(&self.player,Some(instance::Player::Public(p)) if !paused && !finished && p.0.ready_state()<3);
         #[cfg(not(target_family = "wasm"))]
@@ -915,6 +968,123 @@ impl Bluefin {
             [0.; 2]
         };
         let levels = self.tuner.movement.update(now, target);
+        if (running && volume > 0.)
+            || (self.room.meters && !motion::reduced(cx) && levels.iter().any(|n| *n > 0.008))
+        {
+            w.request_animation_frame();
+        }
+        (levels, simulated, connecting)
+    }
+
+    pub(super) fn album_receiver(
+        &mut self,
+        w: &mut Window,
+        side: f32,
+        paused: bool,
+        progress: f32,
+        jacket: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let style = [4, 5, 0, 1, 2, 3][self.music.receiver - 1];
+        #[cfg(target_family = "wasm")]
+        {
+            self.room.radio_style = style;
+        }
+        self.room.environment.scene = Some(interior(style));
+        if let Some(id) = finish(style) {
+            self.cabinets.load(id, cx);
+        }
+        let (levels, _, _) = self.meter_levels(w, paused, false, cx);
+        let stacked = geometry(style) >= 2 && side > 190.;
+        let room = (side - 48.).max(1.);
+        let (cw, ch) = if stacked {
+            fit(side * 0.96, room * 0.39, style)
+        } else {
+            fit(side * 0.46, room, style)
+        };
+        let width = if stacked {
+            ((room - ch - 4.) / 0.86).min(side)
+        } else {
+            (side * 0.52).min(room / 0.86)
+        };
+        let ground = |width: f32, height: f32| {
+            div()
+                .relative()
+                .w(px(width))
+                .h(px(height))
+                .flex_none()
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(width * 0.05))
+                        .w(px(width * 0.9))
+                        .h(px(3.))
+                        .rounded_full()
+                        .shadow(vec![
+                            gpui::BoxShadow::new(px(1.), px(1.), rgba(0x030201de).into())
+                                .blur_radius(px(7.))
+                                .spread_radius(px(1.5)),
+                        ]),
+                )
+        };
+        let sleeve = ground(width, width * 0.86)
+            .child(img(jacket).size_full().object_fit(ObjectFit::Contain));
+        let radio =
+            ground(cw, ch).child(self.cabinet(levels, style, style, cw, ch, None, progress, cx));
+        let scene = div()
+            .w_full()
+            .h(px(room))
+            .flex()
+            .justify_center()
+            .when(stacked, |d| d.items_center())
+            .when(!stacked, |d| {
+                d.items_end()
+                    .pb(px(((room - ch.max(width * 0.86)) * 0.22).max(0.)))
+            })
+            .gap(px(side * 0.012))
+            .when(stacked, |d| d.flex_col())
+            .child(sleeve)
+            .child(radio);
+        div()
+            .relative()
+            .size(px(side))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .child(scene)
+            .child(self.room.lights(self.preferences.glass, false, false, cx))
+    }
+
+    pub(super) fn receiver(&mut self, w: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let (paused, finished, _) = self.player.as_ref().unwrap().state();
+        let (levels, simulated, connecting) = self.meter_levels(w, paused, finished, cx);
+        let tile = self.playing.as_ref().unwrap();
+        if !self.tuner.bank.iter().any(|t| t.id == tile.id)
+            || (self.shelf == Shelf::Radio
+                && self
+                    .tuner
+                    .bank
+                    .first()
+                    .is_none_or(|t| t.category != tile.category))
+        {
+            self.tuner.bank = self.radio_presets(&tile.category);
+            if self.tuner.bank.is_empty() {
+                self.tuner.bank.push(tile.clone());
+            }
+        }
+        let count = self.tuner.bank.len();
+        let index = self.tuner.position(&tile.id).min(count - 1);
+        let station = &self.tuner.bank[index];
+        let area = visible_area(w);
+        let width = f32::from(area.size.width);
+        let height = f32::from(area.size.height);
+        let landscape = width > height * 1.3;
+        let available = (width - 42.).max(10.);
+        let h = (height - if landscape { 175. } else { 331. }).max(40.);
+        let now = motion::now();
         let frequency = tuning_value(&station.title, &station.category);
         let (_, _, position) = Self::scale_values(
             frequency,
@@ -937,25 +1107,33 @@ impl Bluefin {
         if needle.from != needle.target && now - needle.started < 158. {
             w.request_animation_frame();
         }
-        if (running && volume > 0.)
-            || (self.room.meters && !motion::reduced(cx) && levels.iter().any(|n| *n > 0.008))
-        {
-            w.request_animation_frame();
-        }
         let base = match best(available, h) {
             0 => 4,
             3 => 5,
             n => n,
         };
+        #[cfg(target_family = "wasm")]
+        {
+            self.tuner.base = base;
+        }
         let style = self
             .tuner
             .face
             .filter(|(orientation, _)| *orientation == base)
             .map_or(base, |(_, s)| s);
+        #[cfg(target_family = "wasm")]
+        {
+            self.room.radio_style = style;
+        }
+        self.room.environment.scene = Some(interior(style));
         if let Some(id) = finish(style) {
             self.cabinets.load(id, cx);
         }
         let (cw, ch) = fit(available, h, style);
+        self.room
+            .environment
+            .desk
+            .set(0.5 + ch * 0.46 / height.max(1.));
         let mut tr = 1.;
         if let Some((_, start)) = self.tuner.transfer {
             tr = motion::ease((motion::now() - start) as f32 / 210.);
@@ -1133,7 +1311,7 @@ impl Bluefin {
                             .flex_none()
                             .left(px((1. - tr) * 18.))
                             .opacity(tr)
-                            .child(self.cabinet(levels, style, base, cw, ch, index, cx)),
+                            .child(self.cabinet(levels, style, base, cw, ch, Some(index), 0., cx)),
                     )
                     .when(!landscape, |d| {
                         d.child(
@@ -1184,7 +1362,7 @@ impl Bluefin {
                     .flex_col()
                     .items_center()
                     .gap_1()
-                    .child(self.room.controls(true, cx))
+                    .child(self.room.controls(true, self.preferences.glass, cx))
                     .child(buttons),
             )
     }

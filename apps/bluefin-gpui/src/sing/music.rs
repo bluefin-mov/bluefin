@@ -95,6 +95,10 @@ async fn credits(
 #[derive(Default)]
 pub(crate) struct Music {
     dock: Option<Box<Dock>>,
+    pub(crate) receiver: usize,
+    pub(super) jacket: listening::Sleeve,
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) album_drag: Option<(Option<u64>, gpui::Point<gpui::Pixels>)>,
     list: Vec<Track>,
     order: Vec<usize>,
     index: usize,
@@ -136,6 +140,42 @@ pub(super) enum Button {
 }
 
 impl Music {
+    pub(crate) fn cycle_receiver(&mut self, step: isize) {
+        self.receiver = (self.receiver as isize + step).rem_euclid(7) as usize;
+    }
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) fn swipe_album(
+        &mut self,
+        id: Option<u64>,
+        phase: gpui::TouchPhase,
+        p: gpui::Point<gpui::Pixels>,
+    ) -> bool {
+        use gpui::TouchPhase::*;
+        if phase == Started {
+            if id.is_some() || self.album_drag.is_none() {
+                self.album_drag = self
+                    .sleeve
+                    .get()
+                    .filter(|b| b.contains(&p))
+                    .map(|_| (id, p));
+            }
+        } else if phase != Moved
+            && let Some((owner, start)) = self.album_drag
+            && id == owner
+        {
+            self.album_drag = None;
+            let delta = p - start;
+            if phase == Ended && delta.x.abs() > px(40.) && delta.x.abs() > delta.y.abs() * 1.65 {
+                self.cycle_receiver(if delta.x < px(0.) { 1 } else { -1 });
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn record_art(&self) -> Option<Arc<RenderImage>> {
+        self.credits.cover.clone()
+    }
     pub(crate) fn docked(&self) -> bool {
         self.dock.is_some()
     }
@@ -338,6 +378,10 @@ impl Bluefin {
     }
 
     pub(crate) fn dock_music(&mut self) {
+        #[cfg(target_family = "wasm")]
+        {
+            self.room.gallery = None;
+        }
         self.presented = false;
         self.pull = Default::default();
         self.slide = Default::default();
@@ -557,6 +601,12 @@ impl Bluefin {
         self.playing = Some(next);
     }
 
+    pub(crate) fn turn_record(&mut self, seek: f32) {
+        self.music_seek(|out| {
+            (out.status.position + out.status.duration * f64::from(seek))
+                .clamp(0., out.status.duration.max(0.))
+        });
+    }
     pub(super) fn music_seek(&mut self, position: impl FnOnce(&Output) -> f64) {
         if let Some(player) = self.player.as_ref()
             && let Some(out) = self.music_output()

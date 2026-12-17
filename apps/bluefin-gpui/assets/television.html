@@ -1,0 +1,137 @@
+<style>
+#bf-tv { position:absolute; z-index:12; pointer-events:none; user-select:none; -webkit-user-select:none; -webkit-tap-highlight-color:transparent; color-scheme:dark; font:600 13px/1.1 Inter,system-ui,sans-serif; color:#eef3fa }
+#bf-tv button { all:unset; box-sizing:border-box; display:flex; align-items:center; justify-content:center; color:inherit; cursor:pointer; pointer-events:auto; touch-action:manipulation; text-align:center }
+#bf-tv button:focus-visible { outline:2px solid #a4c4ff }
+
+#bf-tv .target { position:absolute; inset:0; cursor:pointer; touch-action:none }
+#bf-tv .target:active { cursor:pointerbing }
+#bf-tv .picture { cursor:pointer }
+#bf-tv .bar { position:absolute; box-sizing:border-box; display:flex; align-items:center; justify-content:center; flex-wrap:wrap; align-content:center; gap:5px }
+#bf-tv .group { display:flex; align-items:center; justify-content:center; gap:4px; padding:3px; border-radius:24px; background:linear-gradient(150deg,#192a3de6,#071523e6); box-shadow:inset 0 1px #ffffff20,0 3px 14px #0002 }
+#bf-tv .bar button { min-height:38px; min-width:38px; padding:0 10px; border-radius:24px; white-space:nowrap }
+#bf-tv .bar button:disabled { opacity:.45; cursor:default }
+#bf-tv .bar button[aria-pressed=true] { background:#c4cce2; color:#071828 }
+/* Two shared backdrops. Each control bends the highlight at its own rim.
+   The text remains outside the filter and nothing animates when idle. */
+#bf-tv[data-glass] .group {
+  background:linear-gradient(155deg,#27354a9c,#071729bf);
+  box-shadow:none;
+  -webkit-backdrop-filter:blur(9px) saturate(140%);
+  backdrop-filter:blur(9px) saturate(140%);
+}
+#bf-tv[data-glass] .bar button {
+  --tint:#a2acb014;
+  --glint:#eef3fa38;
+  --rim:#eef3fa79;
+  position:relative;
+  color:#f0f4fc;
+  background:
+    radial-gradient(110% 75% at 50% -16%,var(--glint),transparent 94%),
+    linear-gradient(158deg,#a2acb025,#07182850 63%,#8088a52e),var(--tint);
+  box-shadow:inset 0 1px 1px #ffffff23,inset 0 -1px 3px #93adde20,0 2px 4px #0003;
+  text-shadow:0 1px 2px #0718288c;
+  transition:transform .32s cubic-bezier(.2,1.6,.32,1),box-shadow .18s;
+}
+#bf-tv[data-glass] .bar button {border:1px solid #afc6d642;border-top-color:#edf6ff94;border-bottom-color:#bcc8f354}
+#bf-tv[data-glass] .bar button[aria-pressed=true] {
+  --tint:#8088a5b0;
+  --glint:#f4f7ffa6;
+  --rim:#ffffffd6;
+  box-shadow:inset 0 1px 3px #ffffff5e,inset 0 -2px 6px #a8bfff47,0 1px 10px #8088a52b;
+}
+#bf-tv[data-glass] .bar button:active:not(:disabled) {
+  --glint:#f7faffaa;
+  transform:scale(.93, .95);
+  transition:transform .08s;
+}
+@media(hover:hover) {
+  #bf-tv[data-glass] .bar button:not(:disabled):hover { --glint:#ebf1ff80; --rim:#f4f7ffc9 }
+}
+@media(prefers-reduced-motion:reduce) {
+  #bf-tv[data-glass] .bar button { transition:none!important; transform:none!important }
+}
+@media(prefers-reduced-transparency:reduce) {
+  #bf-tv[data-glass] .group { -webkit-backdrop-filter:none; backdrop-filter:none; background:#071828 }
+}
+#bf-tv .bar {inset:0;display:block;pointer-events:none;transition:opacity .23s ease,transform .25s ease}
+#bf-tv .group {pointer-events:auto;flex:none;background-color:#07132091}
+#bf-tv .head,#bf-tv .deck {position:absolute;display:flex;align-items:center;justify-content:center;gap:5px;left:5px;right:5px}
+#bf-tv .head {top:6px;justify-content:space-between}
+#bf-tv .name {flex:1;text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:15px;text-shadow:0 1px 6px #000,0 1px 2px #000}
+#bf-tv .deck {bottom:6px;flex-direction:column;max-height:calc(100% - 64px);overflow-y:auto;justify-content:safe end;scrollbar-width:none}
+#bf-tv .deck > .group {max-width:100%;box-sizing:border-box}
+#bf-tv .bar button {min-width:38px;min-height:40px;padding:0 9px;box-sizing:border-box}
+#bf-tv .bar svg {width:22px;height:22px;pointer-events:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+#bf-tv .bar button.zoom {font-size:19px}
+#bf-tv .bar .transport {min-width:60px}
+#bf-tv .deck {width:min(96%,430px);margin:auto}
+#bf-tv[data-side] .deck {width:min(73%,430px)}
+#bf-tv .bar .seek {width:96%;gap:10px;padding:4px 12px;font-variant-numeric:tabular-nums;font-size:12px}
+#bf-tv input {flex:1;min-width:30px;accent-color:#c3ccec;height:28px;margin:0;touch-action:none;cursor:pointer}
+#bf-tv .bar [data-action=hue]::after {content:"";width:19px;height:19px;border-radius:50%;background:var(--hue);box-shadow:inset 0 1px 3px #fff6,0 0 9px var(--hue)}
+#bf-tv .bar .lamp {gap:2px}
+#bf-tv .notice {border-radius:24px;background:#071828e0;padding:8px 12px;text-align:center}
+#bf-tv[data-away] .bar:not(:has(:focus-visible)) {opacity:0;transform:translateY(5px)}
+#bf-tv[data-away] .bar:not(:has(:focus-visible)) * {pointer-events:none}
+#bf-tv:not([data-model]) .model,#bf-tv:not([data-tube]) .effects,#bf-tv:not([data-tube]) .tube,#bf-tv [hidden] {display:none!important}
+#bf-tv[data-side] .deck {bottom:4px;left:64px;right:64px}
+#bf-tv[data-side] .group.lamp {position:absolute;left:5px;top:50%;transform:translateY(-45%);flex-direction:column}
+#bf-tv[data-side] .group.effects {position:absolute;right:5px;top:50%;transform:translateY(-44%);flex-direction:column;max-height:calc(100% - 84px);overflow-y:auto;justify-content:safe start;scrollbar-width:none}
+#bf-tv[data-side] .effects button {min-height:clamp(30px,8.8dvh,45px);font-size:12px;width:100%}
+#bf-tv[data-side] .lamp button {min-height:clamp(30px,9.2dvh,44px);width:100%}
+#bf-tv:not([data-side]) .bar {display:flex;flex-direction:column;justify-content:flex-end;gap:3px;flex-wrap:nowrap;padding:0 4px 5px}
+#bf-tv:not([data-side]) .deck {position:static;gap:3px;max-width:100%}
+#bf-tv[data-small] .bar button {padding:0 6px;font-size:12px;min-width:34px}
+#bf-tv[data-small] .bar .group {gap:2px}
+#bf-tv .effects button {padding:0 7px}
+#bf-tv .group.effects {max-width:100%;box-sizing:border-box;overflow:auto;scrollbar-width:none;justify-content:safe center}
+#bf-tv .group.effects .model {white-space:nowrap}
+#bf-tv .bar [data-action=expand] {width:42px;padding:0}
+#bf-tv .bar [data-action=minimize] {min-width:46px}
+#bf-tv[data-side] .head {top:2px}
+#bf-tv[data-side] .name {font-size:14px}
+#bf-tv .bar .group {box-shadow:inset 0 1px 1px #ffffff19,0 2px 8px #0003}
+@media(prefers-reduced-motion:reduce) {#bf-tv .bar {transition:none;transform:none!important}}
+video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#000d;color:white}
+</style>
+<button class="target picture" data-action="show" aria-label="Show or hide TV controls" tabindex="-1"></button>
+<div class="bar" role="group" aria-label="TV controls">
+  <div class="head">
+    <div class="group"><button data-action="minimize" aria-label="Minimize TV"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button></div>
+    <div class="name"></div>
+    <div class="group">
+      <button hidden data-action="share" aria-label="Share"><svg viewBox="0 0 24 24"><path d="M6 9H4v12h16V9h-2M12 15V2m-4 4 4-4 4 4"/></svg></button>
+      <button data-action="airplay" aria-label="AirPlay"><svg viewBox="0 0 24 24"><path d="M5 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-1M6 22l6-8 6 8Z"/></svg></button>
+    </div>
+  </div>
+  <div class="deck">
+    <div class="notice" role="status" hidden></div>
+    <div class="group seek" hidden><span class="elapsed"></span><input type="range" min="0" max="1000" value="0" aria-label="Seek"><span class="remaining"></span></div>
+    <div class="group">
+      <button class="transport" data-action="play">Pause</button>
+      <button data-action="cc" aria-label="Closed captions" disabled>CC</button>
+      <button data-action="room">Room</button>
+      <button data-action="pip" aria-label="Picture in Picture">PiP</button>
+      <button data-action="native">Native</button>
+      <button data-action="expand" aria-label="Full screen TV"><svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/></svg></button>
+    </div>
+  </div>
+  <div class="group effects">
+    <button class="tube" data-action="lines">Scan lines</button>
+    <button class="tube" data-action="curve">Curve</button>
+    <button class="model" data-action="rotate">Rotate</button>
+    <button class="model" data-action="move">Move</button>
+    <button class="model zoom" data-action="out" aria-label="Zoom out">−</button>
+    <button class="model zoom" data-action="in" aria-label="Zoom in">+</button>
+    <button class="model" data-action="reset">Reset</button>
+  </div>
+  <div class="group lamp">
+    <button data-action="skin" title="Next TV">Tube</button>
+    <button data-action="power" aria-label="Toggle room light">Off</button>
+    <button class="zoom" data-action="dim" aria-label="Dim room">−</button>
+    <button data-action="hue" aria-label="Room light color"></button>
+    <button class="zoom" data-action="bright" aria-label="Brighten room">+</button>
+    <button data-action="auto" title="Adapt white light to local time">Auto</button>
+    <button data-action="led" title="Match backlight to screen edges">LED</button>
+  </div>
+</div>

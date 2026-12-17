@@ -431,7 +431,7 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                 out.status.paused = true;
                 let area = w.viewport_size();
                 ui.music
-                    .now_playing(&self.1, &out, area, ui.television, false, cx)
+                    .now_playing(&self.1, &out, area, ui.television, false,None, cx)
             })
         }
     }

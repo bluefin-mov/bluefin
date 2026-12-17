@@ -332,3 +332,20 @@ pub mod web_match {
             })
     }
 }
+
+/// Watch invitations have separate keys and cannot authorize device links.
+#[cfg(target_arch = "wasm32")]
+pub mod watch {
+    pub use mesh_connect::browser::watch::{Channel, Meeting};
+    pub async fn open(code: Option<&str>, media: &str) -> Result<Meeting, &'static str> {
+        let relays = crate::web_device_links::relays()
+            .await
+            .map_err(|_| "Connect relays unavailable.")?;
+        Meeting::open(relays, code, media)
+            .await
+            .map_err(|error| match error {
+                mesh_connect::Error::InvalidCode => "Check the room code.",
+                _ => "Couldn’t reach Bluefin Connect. Check your network and try again.",
+            })
+    }
+}

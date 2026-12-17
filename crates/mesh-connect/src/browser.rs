@@ -602,3 +602,7 @@ impl Drop for PqcConnection {
         self.outer.close(0u32.into(), b"released");
     }
 }
+
+#[cfg(feature = "mesh-protocols")]
+#[path = "watch.rs"]
+pub mod watch;

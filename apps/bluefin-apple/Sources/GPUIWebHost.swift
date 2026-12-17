@@ -136,7 +136,7 @@ private struct GPUIWebView: UIViewRepresentable {
             })
         })()
         """
-    private static let cabinetImages: Set<String> = ["walnut.webp", "amplifier.webp", "heritage.webp"]
+    private static let cabinetImages: Set<String> = ["walnut.webp", "amplifier.webp", "heritage.webp", "den.webp", "parlor.webp", "loft.webp", "cinema.webp","nocturne.webp"]
     private static let core = [
         "index.html": "text/html", "bluefin_gpui.js": "text/javascript",
         "bluefin_gpui_bg.wasm": "application/wasm"
@@ -211,13 +211,14 @@ private struct GPUIWebView: UIViewRepresentable {
     // The web view gets a fresh origin for each account. Persist only device
     // layout and public channel/league choices. Never snapshot browser storage.
     static let preferenceKeys = ["bluefin.gpui.navigation.v1", "bluefin.gpui.shelves.v1", "bluefin.gpui.sports.v1", "bluefin.gpui.shows",
-                                 "bluefin.gpui.favoriteChannels", "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.skipHolidays",
+                                 "bluefin.gpui.favoriteChannels", "bluefin.gpui.captions.v1", "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.skipHolidays",
                                  "bluefin.freeLibraries.v1", "bluefin.freeTV.enabled"]
     private static let preferencePrefix = "bluefin.sharedUI."
 
     static func validated(_ key: String, _ raw: String) -> Bool {
         guard preferenceKeys.contains(key), raw.utf8.count <= 12_288 else { return false }
         switch key {
+        case "bluefin.gpui.captions.v1": return raw == "on" || raw == "off"
         case "bluefin.gpui.shows":
             guard raw.utf8.count <= 4096, let shows = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) else { return false }
             return shows.allSatisfy { $0.hasPrefix("show-") && (6...17).contains($0.utf8.count) && $0.utf8.dropFirst(5).allSatisfy { (48...57).contains($0) } }
@@ -394,9 +395,9 @@ private struct GPUIWebView: UIViewRepresentable {
         guard request.httpMethod == "GET", let url = request.url,
               url.absoluteString.hasPrefix(root.absoluteString) else { return nil }
         let name = String(url.absoluteString.dropFirst(root.absoluteString.count))
-        if Self.core[name] != nil || name == "heritage.bin" || Self.cabinetImages.contains(name) { return name }
+        if Self.core[name] != nil || (name == "heritage.bin" || name == "furnishings.bin") || Self.cabinetImages.contains(name) { return name }
         let snippet = #"^snippets/[A-Za-z0-9_-]+-[0-9a-f]{16}/[A-Za-z0-9_-]+\.js\z"#
-        guard name == "media-worker.js" || name.range(of: snippet, options: .regularExpression) != nil,
+        guard name == "media-worker.js" || name == "room-mic.js" || name.range(of: snippet, options: .regularExpression) != nil,
               Self.file(name) != nil else { return nil }
         return name
     }
@@ -409,7 +410,7 @@ private struct GPUIWebView: UIViewRepresentable {
             return
         }
         var headers = [
-            "Content-Type": Self.core[name] ?? (name == "heritage.bin" ? "application/octet-stream" : Self.cabinetImages.contains(name) ? "image/webp" : "text/javascript"),
+            "Content-Type": Self.core[name] ?? ((name == "heritage.bin" || name == "furnishings.bin") ? "application/octet-stream" : Self.cabinetImages.contains(name) ? "image/webp" : "text/javascript"),
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer"
