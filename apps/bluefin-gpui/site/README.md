@@ -9,6 +9,7 @@ are tracked before packaging. A source download can also be rebuilt without Git.
 cd apps/bluefin-gpui
 ./build-web.sh /tmp/bluefin-static --static-site
 node tests/static-browser.mjs /tmp/bluefin-static
+node tests/startup-recovery.mjs /tmp/bluefin-static
 ```
 
 The integration test requires Playwright and Chromium. It intercepts the official
@@ -22,6 +23,24 @@ On iPhone and iPad, Add to Home Screen explains the Safari Share action.
 The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector
 outline. Home-screen caches can keep the icon selected at installation.
 The browser follows changes to the system motion preference during a session.
+
+## Opening a profile
+
+After the passkey unlocks the profile, the browser verifies the size and
+SHA-256 of the compressed public player before decoding it. A single Cache
+Storage entry can hold the verified player between visits. Every read checks
+the current build digest again. Private preferences, library data and keys
+stay out of that cache. Cache access is optional.
+
+The download meter counts received bytes. After 12 seconds without data the
+app retries once. Streaming compilation can fall back to buffered compilation
+before starting the app. Once started, the site waits for the GPUI canvas
+and keyboard input. A failed download can be retried in place. After a failed
+initialization, reload to get a fresh WebAssembly instance. Keep site data
+intact to retain the enrolled profile and library grants.
+
+The recovery test exercises a stalled response, an unavailable cache, damaged
+assets, stalled compilation, an unresponsive runtime, and preference recovery.
 
 ## Search and listening
 

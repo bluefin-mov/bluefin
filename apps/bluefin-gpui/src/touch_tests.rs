@@ -107,6 +107,38 @@ fn phone_swipes_have_one_owner_and_navigation_accepts_the_first_tap() {
 }
 
 #[test]
+fn floating_menu_takes_the_first_tap_during_a_vertical_fling() {
+    let mut p = Phone::at(390., 720.);
+    // Deliver the fling and the next contact in one update, as on WebKit.
+    // A slow software draw between samples can miss the velocity window.
+    p.app
+        .update_window(p.window.into(), |_, w, cx| {
+            let mut touch = |id, phase, x, y| {
+                w.dispatch_event(
+                    PlatformInput::Touch(TouchEvent {
+                        id: TouchId(id),
+                        phase,
+                        position: point(px(x), px(y)),
+                        predicted_position: None,
+                        force: None,
+                    }),
+                    cx,
+                );
+            };
+            touch(1, TouchPhase::Started, 234., 566.);
+            for y in [476., 388.] {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                touch(1, TouchPhase::Moved, 234., y);
+            }
+            touch(1, TouchPhase::Ended, 234., 388.);
+            touch(2, TouchPhase::Started, 344., 678.);
+            touch(2, TouchPhase::Ended, 344., 678.);
+        })
+        .unwrap();
+    assert_eq!(p.read(|r| r.shelf), Shelf::More);
+}
+
+#[test]
 fn cancelling_a_touch_never_opens_a_card() {
     let mut p = Phone::new();
     let y = p.read(|r| f32::from(r.rails.handle("Movies").bounds().origin.y) + 45.);

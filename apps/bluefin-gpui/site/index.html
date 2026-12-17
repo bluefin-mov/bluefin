@@ -27,11 +27,13 @@
       <section aria-labelledby="title">
         <h1 id="title">bluefin</h1>
         <p id="hint">A private player for your movies, music, books, podcasts and live TV.</p>
+        <progress id="load-progress" aria-label="Opening bluefin" max="100" hidden></progress>
         <div class="actions">
           <button id="unlock" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8.6" cy="6.5" r="3.6"/><path d="M13 14.2a11 11 0 0 0-4.4-1C4.5 13.2 1.5 15.5 1.5 19v1h10.8"/><circle cx="18.5" cy="11.6" r="3.2"/><path d="M18.5 15v6.4l1.7-1.8-1.7-1.8 1.6-1.7"/></svg>
             <span>Checking passkey support…</span>
           </button>
+          <button id="restart" hidden>Lock and reload</button>
           <button id="existing" hidden>Use existing passkey</button>
         </div>
         <p role="status" id="notice"></p>

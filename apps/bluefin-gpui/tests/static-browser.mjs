@@ -214,6 +214,16 @@ try {
     await unlock()
     assert.deepEqual((await order()).slice(0,4),['Home','Live TV','Movies','TV Shows'])
     assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.test')),'private-value')
+    // Mirror the Apple host test. Only the full menu can reorder Home
+    // with Alt-Down. Tap before the vertical fling has time to settle.
+    await page.setViewportSize({width:390,height:720})
+    await page.waitForTimeout(650)
+    for (const [type,y] of [['touchStart',566],['touchMove',476],['touchMove',388],['touchEnd',0]]) {
+      await cdp.send('Input.dispatchTouchEvent', {type,touchPoints:y ? [{x:234,y,id:1}] : []})
+    }
+    await page.touchscreen.tap(344,678)
+    await page.keyboard.press('Alt+ArrowDown')
+    assert.deepEqual((await order()).slice(0,2),['Live TV','Home'],'First tap during momentum missed the floating menu')
     const tampered = await page.evaluate(() => {
       const value = JSON.parse(localStorage.getItem('bluefin.browser.v1'))
       value.ciphertext = (value.ciphertext[0] === 'A' ? 'B' : 'A') + value.ciphertext.slice(1)

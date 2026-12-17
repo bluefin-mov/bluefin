@@ -257,11 +257,11 @@ async function issue(page, name) {
   return code
 }
 
-async function verifyMedia(page, name) {
+async function verifyMedia(page, name, play = false) {
   stage = name + ' account, catalog and media'
   // Keep handles and descriptors inside the page. Drive the real worker's
   // WindowClient-bound media grant with the same range as mesh_restore_process.
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async play => {
     const [source] = await sources()
     const session = JSON.parse(await client.webLinkedLibraryOpen(source.id))
     const get = async (path, query = []) =>
@@ -281,24 +281,56 @@ async function verifyMedia(page, name) {
     channel.port1.close()
     if (!grant?.ok) throw Error('Media worker grant failed')
     const response = await fetch(grant.route, { headers: { Range: 'bytes=0-63' }, signal: AbortSignal.timeout(45000) })
+    const bytes = [...new Uint8Array(await response.arrayBuffer())]
+    if (play) {
+      // Decode the same grant in the recipient's window. A successful range
+      // read alone cannot prove that a browser can play the recording.
+      const video = document.createElement('video')
+      video.muted = true
+      video.playsInline = true
+      document.body.append(video)
+      let timer
+      try {
+        await new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(Error('No advancing video frames')), 45000)
+          video.onerror = () => reject(Error('Media error ' + video.error?.code))
+          let first
+          const frame = (_, info) => {
+            first ??= info.mediaTime
+            if (info.width > 0 && info.height > 0 && info.mediaTime >= first + 1) resolve()
+            else video.requestVideoFrameCallback(frame)
+          }
+          video.requestVideoFrameCallback(frame)
+          video.src = grant.route
+          video.play().catch(() => reject(Error('Playback refused')))
+        })
+      } finally {
+        clearTimeout(timer)
+        video.pause()
+        video.removeAttribute('src')
+        video.load()
+        video.remove()
+      }
+    }
     window.revoke = async () => {
       await client.webMeshLogout(session.handle)
       try { await get('Users/Me') } catch { return (await sources()).length === 0 }
       return false
     }
-    return { name: me.Name, status: response.status, bytes: [...new Uint8Array(await response.arrayBuffer())] }
-  })
+    return { name: me.Name, status: response.status, bytes }
+  }, play)
   assert.deepEqual(result, { name: user, status: 206, bytes: expected })
   console.log(name, 'verified account, fixture movie and 64 exact media bytes')
+  if (play) console.log(name, 'decoded more than a second of video without either issuing browser')
 }
 
-async function restore(page, name, count) {
+async function restore(page, name, count, play = false) {
   stage = name + ' reload'
   await page.reload({ waitUntil: 'domcontentloaded' })
   await unlock(page)
   await wait(2500)
   await until(() => page.evaluate(async n => platform.meshRemembered() && (await sources()).length === n, count))
-  if (count) await verifyMedia(page, name)
+  if (count) await verifyMedia(page, name, play)
 }
 
 const root = mkdtempSync(join(tmpdir(), 'bluefin-handoff-'))
@@ -326,7 +358,7 @@ try {
     await a.context().close()
   }
   await b.context().close()
-  await restore(c, 'C alone after reload', 1)
+  await restore(c, 'C alone after reload', 1, true)
   checkGrants(3)
   stage = 'C sign-out'
   assert(await c.evaluate(() => window.revoke()), 'Retired session still accessible')

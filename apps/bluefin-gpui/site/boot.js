@@ -1,4 +1,5 @@
 import './install.js'
+import { launch } from './startup.js'
 import { openProfile, profileExists } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
@@ -57,31 +58,69 @@ function ready() {
   existing.disabled = false
 }
 
-async function start() {
-  const asset = path => new URL(path, import.meta.url)
-  const [bindings, response] = await Promise.all([
-    import('./bluefin_gpui.js'),
-    fetch(asset('bluefin.wasm.bin'), { credentials: 'omit', mode: 'same-origin', redirect: 'error', integrity: 'MODULE_DIGEST' })
-  ])
-  if (!response.ok || !response.body) throw Error('Download failed')
-  const module_or_path = new Response(response.body.pipeThrough(new DecompressionStream('gzip')), {
-    headers: { 'Content-Type': 'application/wasm' }
-  })
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/media-worker.js', { scope: '/' }).catch(() => {
-      document.querySelector('#media-status').textContent = 'Secure media playback is unavailable in this browser.'
-    })
+const meter = document.querySelector('#load-progress')
+const restart = document.querySelector('#restart')
+const gate = document.querySelector('#gate')
+const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST'}
+let reload = false
+let closing = false
+
+const ui = {
+  stage(name, text) {
+    meter.removeAttribute('value')
+    hint.textContent = text
+    label.textContent = name === 'download' ? 'Opening bluefin…' : 'Starting bluefin…'
+  },
+  progress(bytes, total, attempt) {
+    if (attempt) hint.textContent = 'Reconnecting…'
+    if (bytes) hint.textContent = 'Downloading the player'
+    const percent = Math.floor(100 * bytes / total)
+    if (meter.hasAttribute('value') && meter.value === percent) return
+    meter.value = percent
+    label.textContent = (bytes / 1e6).toFixed(1) + ' of ' + (total / 1e6).toFixed(1) + ' MB'
   }
-  await bindings.default({ module_or_path })
-  document.querySelector('#gate').remove()
+}
+
+async function start(retry) {
+  button.disabled = true
+  existing.hidden = true
+  gate.setAttribute('data-opening', '')
+  meter.hidden = false
+  notice.textContent = ''
+  restart.hidden = true
+  const timer = setTimeout(() => { restart.hidden = false }, 6000)
+  const result = await launch(manifest, ui, retry)
+  clearTimeout(timer)
+  if (closing) return
+  if (result.ready) {
+    gate.remove()
+    return
+  }
+  gate.removeAttribute('data-opening')
+  meter.hidden = true
+  restart.hidden = false
+  reload = result.reload
+  hint.textContent = 'Your profile is saved on this device.'
+  notice.textContent = {
+    download: 'The download stopped. Check your connection and try again.',
+    interface: 'The app files did not load. Reload for the latest version.',
+    compile: 'The player could not start. Try again or reopen this tab.',
+    graphics: 'The graphics or controls did not start. Reload to try again.'
+  }[result.stage]
+  label.textContent = reload ? 'Reload' : 'Try again'
+  restart.hidden = reload
+  button.disabled = false
 }
 
 async function lock() {
+  if (closing) return
+  closing = true
   document.body.style.visibility = 'hidden'
   await vault?.flush()
   location.reload()
 }
 
+restart.addEventListener('click', lock)
 window.addEventListener('bluefin-lock', lock)
 window.addEventListener('storage', event => {
   if (vault && (!event.key || event.key === 'bluefin.browser.v1')) void lock()
@@ -96,7 +135,7 @@ existing.addEventListener('click', () => enter(true))
 
 async function enter(discover) {
   if (button.disabled) return
-  if (vault) return lock()
+  if (vault) return reload ? lock() : start(true)
   button.disabled = true
   existing.disabled = true
   label.textContent = 'Waiting for passkey…'
@@ -123,16 +162,12 @@ async function enter(discover) {
       'Couldn’t unlock this profile. Check your passkey and site storage, then try again.'
     return
   }
-  existing.hidden = true
-  label.textContent = 'Opening bluefin…'
-  hint.textContent = 'The first download may take a moment.'
-  try {
-    await start()
-  } catch {
-    notice.textContent = 'bluefin could not start. Check your connection and browser graphics support.'
-    label.textContent = 'Reload'
-    button.disabled = false
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/media-worker.js', { scope: '/' }).catch(() => {
+      document.querySelector('#media-status').textContent = 'Secure media playback is unavailable in this browser.'
+    })
   }
+  await start(false)
 }
 
 try {
