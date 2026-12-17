@@ -272,6 +272,34 @@ impl Owner {
     }
 }
 
+// Direct desktop clients can read the same public watch index as the
+// hosted service. A browser without a connected server keeps exact links.
+#[cfg(not(target_family = "wasm"))]
+pub(super) async fn watch(id: Id, country: CountryCode) -> Result<Vec<Link>, String> {
+    use bluefin_catalog::{CatalogIdentity, LookupRequest, MediaKind, WatchPageClient};
+    let (kind, key, ..) = path(id).ok_or("Invalid title")?;
+    let media = match id {
+        Id::TmdbMovie(_) => MediaKind::Movie,
+        Id::TmdbSeries(_) => MediaKind::Series,
+        _ => return Ok(Vec::new()),
+    };
+    let request = LookupRequest {
+        identity: CatalogIdentity {
+            kind: media,
+            ids: vec![bluefin_catalog::CatalogId {
+                source: "tmdb".into(),
+                id: key.clone(),
+            }],
+        },
+        country: Some(country.clone()),
+    };
+    let response = WatchPageClient::new()
+        .map_err(|_| "Watch index unavailable")?
+        .lookup(&request)
+        .await;
+    Ok(destinations(&json!(response), kind, &key, Some(&country)))
+}
+
 fn unique_id<'a>(item: &'a Value, source: &str) -> Option<&'a str> {
     let mut ids = item["identity"]["ids"].as_array()?.iter().filter(|entry| {
         entry["source"]

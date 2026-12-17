@@ -527,6 +527,10 @@ use wasm_bindgen::prelude::*;
 use web_sys::AbortSignal;
 #[wasm_bindgen(module = "/provider.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = canSaveMedia)]
+    pub fn can_save_media() -> bool;
+    #[wasm_bindgen(js_name = saveMedia)]
+    pub fn save_media(url: &str, authorization: &str, name: &str);
     #[wasm_bindgen(catch, js_name = providerBytes)]
     async fn fetch(url: &str, limit: usize, signal: &AbortSignal)
     -> Result<js_sys::Array, JsValue>;

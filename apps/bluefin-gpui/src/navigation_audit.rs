@@ -382,7 +382,7 @@ fn settings_subpages_edit_cancel_and_public_source_rows() {
     a.press("down");
     a.press("space");
     a.page(Shelf::Sources);
-    let last = bluefin_catalog::free_libraries::sources(Some("US")).len() + 4;
+    let last = markets::choices("US").len() + 4;
     for i in 1..=last {
         a.press("down");
         a.read(|ui| assert_eq!(ui.selected, i));

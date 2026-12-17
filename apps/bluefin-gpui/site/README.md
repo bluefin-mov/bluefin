@@ -71,6 +71,36 @@ intact to retain the enrolled profile and library grants.
 The recovery test exercises a stalled response, an unavailable cache, damaged
 assets, stalled compilation, an unresponsive runtime, and preference recovery.
 
+## Browse, availability and requests
+
+Movies, TV Shows, Music and Podcasts load one page of public titles at a
+time from Wikipedia. Books and Audiobooks include store listings alongside
+the Internet Archive and playable or readable editions. Choosing a tab or
+a topic sends a fixed catalog query. Private filenames and server labels
+stay out of those queries. Public libraries can be disabled by source under
+**Settings → Sources → Public libraries and live TV**. Select a content
+country there to check regional offers. A country preference does not
+grant access or bypass territorial restrictions.
+
+Open a title to check provider listings and comparison pages. An exact
+listing can be unavailable in the viewer’s region. A link marked Search
+opens a provider query. Only current, matching offers carry verified access
+types or prices. The static site can open regional comparisons directly.
+A connected library can supply regional offers and request options.
+Independent catalogs have gaps and change over time.
+
+A library administrator can set up Seerr on desktop or the server-hosted
+dashboard under **Settings → Sources → Search & requests → Set up Seerr**.
+Configure any Radarr and Sonarr services separately in Seerr. Keep service
+credentials on the owning server. The public site and paired clients use
+that library's account grants. Select Request options on an eligible title,
+choose any required seasons, review the request and confirm to submit.
+
+Compatible browsers can save eligible publisher files and authorized files
+from direct HTTPS library sessions. A download streams to the chosen file.
+It needs a file picker and a source that permits the request. A paired
+playback grant only authorizes playback.
+
 ## Search and listening
 
 On a standalone profile, typing filters the device library. Return or the

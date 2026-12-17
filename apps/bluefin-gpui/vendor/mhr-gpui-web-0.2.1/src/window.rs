@@ -86,6 +86,12 @@ pub(crate) struct WebWindowInner {
     pub(crate) touch_tap_candidate: Cell<Option<(i32, Point<Pixels>)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
+    // Maintain CSS geometry through the pan. Rebuild at resting density only
+    // after the last painted frame, including inertial motion.
+    still_scale: Cell<f32>,
+    motion: Cell<bool>,
+    restore_timer: Cell<Option<i32>>,
+    restore_callback: RefCell<Option<Closure<dyn FnMut()>>>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
 }
@@ -226,10 +232,21 @@ impl WebWindow {
             touch_tap_candidate: Cell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
+            still_scale: Cell::new(dpr),
+            motion: Cell::new(false),
+            restore_timer: Cell::new(None),
+            restore_callback: RefCell::new(None),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
         });
 
+        let weak = Rc::downgrade(&inner);
+        *inner.restore_callback.borrow_mut() = Some(Closure::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.restore_timer.set(None);
+                if inner.motion.replace(false) { inner.wake_frame_loop(); }
+            }
+        }));
         let raf_closure = inner.create_raf_closure();
         inner.wake_frame_loop();
 
@@ -338,6 +355,8 @@ impl WebWindow {
             let dpr_f32 = dpr_f32.min(scale.max(1.0));
             let dpr_f32 = dpr_f32.min(max_texture_dimension as f32
                 / logical_width.max(logical_height).max(1.0));
+            inner.still_scale.set(dpr_f32);
+            let dpr_f32 = if inner.motion.get() { dpr_f32.min(1.) } else { dpr_f32 };
             let clamped_width = (logical_width * dpr_f32).round().max(1.) as u32;
             let clamped_height = (logical_height * dpr_f32).round().max(1.) as u32;
 
@@ -433,6 +452,44 @@ impl WebWindowInner {
         Some(result)
     }
 
+    pub(crate) fn pan(&self) {
+        if self.still_scale.get() <= 1.0 { return; }
+        self.motion.set(true);
+        self.arm_restore();
+    }
+
+    fn arm_restore(&self) {
+        if let Some(timer) = self.restore_timer.take() {
+            self.browser_window.clear_timeout_with_handle(timer);
+        }
+        if let Some(callback) = self.restore_callback.borrow().as_ref() {
+            let id = self.browser_window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                callback.as_ref().unchecked_ref(), 175).ok();
+            self.restore_timer.set(id);
+        }
+    }
+
+    // One backing pixel per CSS pixel while panning bounds the number of
+    // fragments queued behind the finger. No timer drives presentation.
+    fn update_pan_scale(&self) -> bool {
+        let scale = self.still_scale.get();
+        let target = if self.motion.get() { scale.min(1.) } else { scale };
+        let size = {
+            let mut s = self.state.borrow_mut();
+            if target == s.scale_factor || s.bounds.size.width <= px(0.) || s.bounds.size.height <= px(0.) {
+                return false;
+            }
+            s.scale_factor = target;
+            s.bounds.size
+        };
+        self.pending_physical_size.set(Some((
+            (f32::from(size.width) * target).round().max(1.) as u32,
+            (f32::from(size.height) * target).round().max(1.) as u32,
+        )));
+        self.with_callback(|c| &mut c.resize, |f| f(size, target));
+        true
+    }
+
     fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
         let this = Rc::clone(self);
         let closure = Closure::new(move || {
@@ -441,12 +498,13 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
+            let resized = this.update_pan_scale();
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
                     callback(RequestFrameOptions {
-                        require_presentation: false,
-                        force_render: false,
+                        require_presentation: resized,
+                        force_render: resized,
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
@@ -585,6 +643,9 @@ impl WebWindowInner {
 
 impl Drop for WebWindow {
     fn drop(&mut self) {
+        if let Some(id) = self.inner.restore_timer.take() {
+            self.inner.browser_window.clear_timeout_with_handle(id);
+        }
         // Cancel the pending requestAnimationFrame callback before
         // `_raf_closure` is freed, and disconnect the resize observer before
         // `_resize_observer_closure` is freed; a late invocation of either
@@ -990,6 +1051,7 @@ impl PlatformWindow for WebWindow {
         }
 
         self.inner.state.borrow_mut().renderer.draw(scene);
+        if self.inner.motion.get() { self.inner.arm_restore(); }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

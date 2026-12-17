@@ -61,7 +61,13 @@ enum Field {
     Password,
     Library,
     Path,
-    #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+    #[cfg(any(
+        test,
+        feature = "web-admin",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
     Connection(discovery::Input),
     Option(String),
 }
@@ -190,6 +196,7 @@ pub(super) enum Change {
 }
 #[derive(Default)]
 pub struct Settings {
+    pub(super) market_page: Option<usize>,
     pub(super) public_from_settings: bool,
     page: Page,
     pin: Option<plex::Pin>,
@@ -451,7 +458,13 @@ impl Settings {
         self.field == Some(Field::Code)
     }
     pub fn input_mask(&self, text: &str) -> String {
-        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        #[cfg(any(
+            test,
+            feature = "web-admin",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         match self.field {
             Some(Field::Connection(discovery::Input::Address))
                 if text.contains(['@', '?', '#']) =>
@@ -505,7 +518,13 @@ impl Settings {
         self.field = None;
     }
     pub fn secret(&self) -> bool {
-        #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+        #[cfg(any(
+            test,
+            feature = "web-admin",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         if matches!(self.field, Some(Field::Connection(discovery::Input::Key))) {
             return true;
         }
@@ -519,7 +538,13 @@ impl Settings {
             Field::Password => self.password.to_string(),
             Field::Library => self.library.clone(),
             Field::Path => self.path.clone(),
-            #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+            #[cfg(any(
+                test,
+                feature = "web-admin",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))]
             Field::Connection(input) => self.discovery.value(*input),
             Field::Option(k) => self.draft[k]
                 .as_str()
@@ -640,7 +665,7 @@ impl Settings {
                 ));
                 rows.push(Row::action(
                     "Search & requests",
-                    "Connected catalog",
+                    "Seerr & automation",
                     Op::Discovery,
                 ));
                 if !pairing::native_handoff() {
@@ -948,7 +973,13 @@ impl Bluefin {
                 }
                 Field::Library => self.settings.library = v,
                 Field::Path => self.settings.path = v,
-                #[cfg(any(test, all(target_family = "wasm", feature = "web-admin")))]
+                #[cfg(any(
+                    test,
+                    feature = "web-admin",
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "windows"
+                ))]
                 Field::Connection(input) => {
                     if let Err(error) = self.settings.discovery.finish(input, v) {
                         self.settings.note = error.into();
@@ -1472,8 +1503,7 @@ impl Bluefin {
             }
             Op::Local => model.open_local(),
             Op::Login | Op::LocalLogin => {
-                model.discovery_login =
-                    model.page == Page::Discovery && matches!(op, Op::LocalLogin);
+                model.discovery_login = model.page == Page::Discovery;
                 model.discovery = Default::default();
                 model.page = Page::Login;
                 model.local_login = matches!(op, Op::LocalLogin);

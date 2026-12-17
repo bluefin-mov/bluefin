@@ -7,6 +7,8 @@ use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
+    #[cfg(target_family = "wasm")]
+    Download,
     Offer,
     Listing,
     Search,
@@ -38,6 +40,10 @@ impl Link {
     }
 
     pub fn open(&self, _cx: &mut Context<Bluefin>) -> Result<(), &'static str> {
+        #[cfg(target_family = "wasm")]
+        if self.kind == Kind::Download {
+            return Err("Choose an available file.");
+        }
         if self.expires <= chrono::Utc::now().timestamp() as u64 {
             return Err("This offer expired. Reopen the title to check again.");
         }
@@ -66,12 +72,12 @@ pub(super) fn watch_page(kind: &str, id: u64, country: Option<&CountryCode>) -> 
     if let Some(code) = country {
         url.push_str(&format!("?locale={code}"));
     }
-    Link::listing("TMDB · JustWatch", "Compare options", url)
+    Link::listing("TMDB · JustWatch", "Stream, rent or buy", url)
 }
 
 // Only public titles can become search terms. A private filename, source URL,
 // user-entered query, subtitle or server label must never leave via this path.
-fn public_title(tile: &Tile) -> Option<&str> {
+pub(super) fn public_title(tile: &Tile) -> Option<&str> {
     if !matches!(
         tile.source.as_str(),
         requests::SOURCE
@@ -96,9 +102,17 @@ fn public_title(tile: &Tile) -> Option<&str> {
     if tile.plan["wikidata"].is_u64()
         && let Some((name, suffix)) = title.rsplit_once(" (")
         && suffix.ends_with(')')
-        && ["film)", "TV series)", "album)", "song)", "band)", "singer)"]
-            .iter()
-            .any(|part| suffix.ends_with(part))
+        && [
+            "film)",
+            "TV series)",
+            "album)",
+            "song)",
+            "podcast)",
+            "band)",
+            "singer)",
+        ]
+        .iter()
+        .any(|part| suffix.ends_with(part))
     {
         title = name.trim();
     }
@@ -178,6 +192,17 @@ pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
                     query(&format!("https://www.justwatch.com/{market}/search"), "q"),
                 );
             }
+            search("Plex", query("https://watch.plex.tv/search", "q"));
+            if country.is_none_or(|c| c.as_str() == "US") {
+                let mut url = Url::parse("https://decider.com/search/").unwrap();
+                url.path_segments_mut()
+                    .unwrap()
+                    .pop_if_empty()
+                    .push(title)
+                    .push("");
+                search("Decider", url);
+                search("Reelgood", query("https://reelgood.com/search", "q"));
+            }
             search(
                 "Apple TV",
                 query(&format!("https://tv.apple.com{storefront}/search"), "term"),
@@ -199,6 +224,7 @@ pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
                 "Google Play Books",
                 query("https://play.google.com/store/search?c=books", "q"),
             );
+            search("Open Library", query("https://openlibrary.org/search", "q"));
             search("WorldCat", query("https://search.worldcat.org/search", "q"));
         }
         Shelf::Podcasts => {
@@ -215,7 +241,106 @@ pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
     links
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn library_download(
+    library: &instance::Library,
+    device: &instance::Library,
+    tile: &Tile,
+) -> Option<Link> {
+    let (session, _) = download_session(library, device, tile)?;
+    (!bluefin_universal::mesh::is_mesh(&session.token) && host::can_save_media()).then(|| Link {
+        kind: Kind::Download,
+        ..Link::listing("Download", "Save file", String::new())
+    })
+}
+
 impl Bluefin {
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn download_link(&self, tile: &Tile) -> Option<Link> {
+        if matches!(tile.source.as_str(), instance::LIBRARY | instance::DEVICE) {
+            return library_download(&self.library, &self.on_device, tile);
+        }
+        if !host::can_save_media() {
+            return None;
+        }
+        let available = tile.plan["item"]["permittedActions"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|a| a == "download"))
+            && self.preferences.download(tile).is_some();
+        available.then(|| Link {
+            kind: Kind::Download,
+            ..Link::listing("Download", "Save file", String::new())
+        })
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn download_session<'a>(
+    library: &'a instance::Library,
+    device: &'a instance::Library,
+    tile: &Tile,
+) -> Option<(&'a bluefin_universal::protocol::Session, uuid::Uuid)> {
+    let library = match tile.source.as_str() {
+        instance::LIBRARY => library,
+        instance::DEVICE => device,
+        _ => return None,
+    };
+    let id = uuid::Uuid::parse_str(&tile.id).ok()?;
+    let item = library.objects.get(&id)?;
+    (item.playable() && item.can_download).then_some((library.session.as_ref()?, id))
+}
+
+impl Bluefin {
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn save_file(&self, tile: &Tile) -> Result<(), &'static str> {
+        use bluefin_universal::protocol;
+        const DENIED: &str = "This file is unavailable for download.";
+        self.download_link(tile).ok_or(DENIED)?;
+        let (url, auth, ext) =
+            if let Some((session, id)) = download_session(&self.library, &self.on_device, tile) {
+                let url = protocol::api_url(&session.base, &format!("Items/{id}/Download"), &[])
+                    .map_err(|_| DENIED)?;
+                (
+                    url.to_string(),
+                    protocol::authorization(&session.token).map_err(|_| DENIED)?,
+                    "",
+                )
+            } else {
+                let plan = host::preferences()
+                    .ok()
+                    .and_then(|p| p.download(tile))
+                    .ok_or(DENIED)?;
+                let ext = match plan.mime_type.as_deref() {
+                    Some("video/mp4") => ".mp4",
+                    Some("video/webm") => ".webm",
+                    Some("audio/mpeg") => ".mp3",
+                    Some("text/plain") => ".txt",
+                    _ => "",
+                };
+                (plan.stream_url, String::new(), ext)
+            };
+        let name: String = tile
+            .title
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .take(72)
+            .collect();
+        let name = if name.trim().is_empty() {
+            "Media"
+        } else {
+            name.trim()
+        };
+        host::save_media(&url, &auth, &format!("{name}{ext}"));
+        Ok(())
+    }
+
+    fn follow_link(&self, link: &Link, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        #[cfg(target_family = "wasm")]
+        if link.kind == Kind::Download {
+            return self.save_file(self.detail.as_ref().ok_or("Choose a file.")?);
+        }
+        link.open(cx)
+    }
     fn detail_links(&self, tile: &Tile) -> Vec<Link> {
         if !matches!(
             tile.source.as_str(),
@@ -224,10 +349,13 @@ impl Bluefin {
         {
             return Vec::new();
         }
-        options(
+        let links = options(
             tile,
             CountryCode::parse(&self.preferences.country).ok().as_ref(),
-        )
+        );
+        #[cfg(target_family = "wasm")]
+        let links = self.download_link(tile).into_iter().chain(links).collect();
+        links
     }
 
     pub(super) fn availability_section(
@@ -245,6 +373,8 @@ impl Bluefin {
         for (index, link) in links.into_iter().enumerate() {
             let selected = self.detail_choice == start(tile) + index;
             let label = match link.kind {
+                #[cfg(target_family = "wasm")]
+                Kind::Download => "Download ↓".to_owned(),
                 Kind::Search => format!("Search {} ↗", link.name),
                 _ => format!("{} ↗", link.label()),
             };
@@ -267,7 +397,7 @@ impl Bluefin {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.detail.as_ref().is_some_and(|tile| {
                                 this.detail_links(tile).get(index) == Some(&link)
-                            }) && let Err(e) = link.open(cx)
+                            }) && let Err(e) = this.follow_link(&link, cx)
                             {
                                 this.error = e.into();
                                 this.changed(cx);
@@ -318,7 +448,7 @@ impl Bluefin {
             }
             "enter" | "space" => {
                 if let Some(link) = links.get(self.detail_choice - base)
-                    && let Err(e) = link.open(cx)
+                    && let Err(e) = self.follow_link(link, cx)
                 {
                     self.error = e.into();
                 }

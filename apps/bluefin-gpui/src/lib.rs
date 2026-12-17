@@ -36,6 +36,7 @@ mod host;
 mod host;
 mod instance;
 mod jacket;
+mod markets;
 mod material;
 mod motion;
 mod navigation;
@@ -374,6 +375,7 @@ impl Bluefin {
         self.finder = Default::default();
         self.public_search = Default::default();
         self.settings.public_from_settings = false;
+        self.settings.market_page = None;
         self.shelf = shelf;
         self.editing_menu = false;
         self.selected = 0;
@@ -785,7 +787,7 @@ impl Bluefin {
             }
             self.scroll.scroll_to_item(self.selected + 1);
         } else if self.shelf == Shelf::Sources {
-            let sources = bluefin_catalog::free_libraries::sources(Some(&self.preferences.country));
+            let sources = markets::choices(&self.preferences.country);
             match key {
                 "escape" | "back" | "left" if self.settings.public_from_settings => {
                     self.return_to_sources();
@@ -794,6 +796,7 @@ impl Bluefin {
                 "up" if self.selected == 0 => self.in_menu = true,
                 "up" => self.selected = self.selected.saturating_sub(1),
                 "down" => self.selected = (self.selected + 1).min(sources.len() + 4),
+                "right" if self.selected == 3 => self.next_market(),
                 "enter" | "space" => {
                     let mut p = self.preferences.clone();
                     match self.selected {
@@ -874,6 +877,9 @@ impl Bluefin {
                     self.browse(Shelf::Guide)
                 }
                 "tab" | "left" | "escape" => self.in_menu = true,
+                "pagedown" if let Some(offset) = self.requests.next_world() => {
+                    self.world_page(None, offset, cx)
+                }
                 "pagedown" if self.has_library_page() => self.next_library_page(cx),
                 "down" if self.selected + 1 >= count && self.has_library_page() => {
                     self.next_library_page(cx)
@@ -925,12 +931,7 @@ impl Bluefin {
                         "country-none" => self.selected == 2,
                         "country-us" => self.selected == 3,
                         "reload" => {
-                            self.selected
-                                == bluefin_catalog::free_libraries::sources(Some(
-                                    &self.preferences.country,
-                                ))
-                                .len()
-                                    + 4
+                            self.selected == markets::choices(&self.preferences.country).len() + 4
                         }
                         _ => false,
                     },
@@ -1428,6 +1429,7 @@ impl Bluefin {
                         d.child(div().px_4().py_2().child(format!("Current: {}", p.country)))
                     }),
             )
+            .child(self.market_controls(ink, cx))
             .child(
                 div()
                     .pt_3()
@@ -1435,10 +1437,7 @@ impl Bluefin {
                     .font_weight(FontWeight::BOLD)
                     .child("Libraries"),
             );
-        for (i, source) in bluefin_catalog::free_libraries::sources(Some(&p.country))
-            .into_iter()
-            .enumerate()
-        {
+        for (i, source) in markets::choices(&p.country).into_iter().enumerate() {
             let id = source.id.clone();
             let on = p.sources.get(&source.id).copied().unwrap_or(true);
             page = page.child(
@@ -1486,7 +1485,7 @@ impl Bluefin {
                             .text_color(rgb(material::secondary(ink)))
                             .child(source.description),
                     )
-                    .when_some(source.eligibility.reason, |d, reason| {
+                    .when_some(source.reason, |d, reason| {
                         d.child(
                             div()
                                 .text_sm()
@@ -1801,7 +1800,12 @@ impl Bluefin {
                         .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#).size(px(18.)).text_color(rgb(ink)))
                         .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.changed(cx);}))))
             };
-            let section = section.child(row);
+            let directory = rows
+                .first()
+                .is_some_and(|t| matches!(t.source.as_str(), requests::SOURCE | "apple-books"));
+            let section = section
+                .child(row)
+                .when(directory, |d| d.children(self.world_navigation(ink, cx)));
             if columns && index == 0 {
                 leading = Some(section.flex_1());
             } else if let Some(first) = leading.take() {
@@ -2060,7 +2064,11 @@ impl Bluefin {
                         .when(search, |d| {
                             d.child(self.button("search", "", ink).on_click(cx.listener(
                                 |this, _, _, cx| {
+                                    let scope = this.world_shelf();
                                     this.browse(Shelf::Search);
+                                    if let Some(shelf) = scope {
+                                        this.finder.scope = search::Scope::Media(shelf);
+                                    }
                                     this.changed(cx);
                                 },
                             )))
@@ -2353,6 +2361,7 @@ impl Bluefin {
                 .items
                 .iter()
                 .chain(&self.podcasts.rows)
+                .chain(&self.requests.rows)
                 .filter(|t| t.parent.is_none() && self.shelf.accepts_title(t))
             {
                 if !categories.contains(&item.category.as_str()) {
@@ -2394,6 +2403,7 @@ impl Bluefin {
             } else {
                 self.items
                     .iter()
+                    .chain(&self.requests.rows)
                     .find(|t| t.source == self.source)
                     .map_or(self.source.clone(), |t| t.source_title.clone())
             };
@@ -2418,12 +2428,14 @@ impl Bluefin {
                             bar.child(self.button("filter-source", source_label, ink).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     let mut sources = vec![String::new()];
-                                    for item in this.items.iter().filter(|t| {
-                                        t.parent.is_none()
-                                            && (this.shelf == Shelf::Home
-                                                || this.shelf == Shelf::Search
-                                                || t.shelf == this.shelf)
-                                    }) {
+                                    for item in
+                                        this.items.iter().chain(&this.requests.rows).filter(|t| {
+                                            t.parent.is_none()
+                                                && (this.shelf == Shelf::Home
+                                                    || this.shelf == Shelf::Search
+                                                    || t.shelf == this.shelf)
+                                        })
+                                    {
                                         if !sources.contains(&item.source) {
                                             sources.push(item.source.clone());
                                         }
@@ -2541,6 +2553,7 @@ impl Bluefin {
         if let Some(first) = self.feature(&filtered) {
             header = header.child(self.feature_card(first, stage, false, cx));
         }
+        header = header.children(self.world_controls(ink, cx));
         if self.category_grid() {
             return self.search_shortcuts(list.child(header), stage.width, ink, cx);
         }
@@ -2604,6 +2617,9 @@ impl Bluefin {
                             cx,
                         )),
                 )
+                .when(self.requests.rows.is_empty(), |d| {
+                    d.children(self.world_navigation(ink, cx))
+                })
                 .children(more_library)
                 .children(more_editions);
         }
@@ -2817,12 +2833,15 @@ impl Bluefin {
                 }));
             list = list.child(block.child(row));
         }
-        list.children(more_library).children(more_editions).child(
-            div()
-                .py_3()
-                .text_xs()
-                .child("Publisher credits and source permissions accompany every title."),
-        )
+        list.children(self.world_navigation(ink, cx))
+            .children(more_library)
+            .children(more_editions)
+            .child(
+                div()
+                    .py_3()
+                    .text_xs()
+                    .child("Publisher credits and source permissions accompany every title."),
+            )
     }
     fn request_guide(&mut self) {
         self.guide.programs.clear();

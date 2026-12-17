@@ -4,38 +4,58 @@ use super::*;
 use bluefin_catalog::MediaKind;
 use url::Url;
 
+pub(super) type Lookup = (Vec<Link>, Option<CatalogId>);
+
+fn token(id: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 pub(super) fn start(
     item: u64,
     category: &str,
     country: Option<CountryCode>,
-) -> Option<instance::Job<Vec<Link>>> {
+) -> Option<instance::Job<Lookup>> {
     let properties = match category {
-        "Movies" => "wdt:P4947 wdt:P9586 wdt:P6398 wdt:P1874",
-        "TV Shows" => "wdt:P4983 wdt:P9751 wdt:P1874",
-        "Artists" => "wdt:P1902 wdt:P2850",
-        "Albums" => "wdt:P2205 wdt:P2281",
-        "Songs" => "wdt:P2207 wdt:P10110",
+        "Movies" => {
+            "wdt:P4947 wdt:P9586 wdt:P6398 wdt:P1874 wdt:P1258 wdt:P6466 wdt:P7760 wdt:P6562 wdt:P7334 wdt:P8055 wdt:P14440 wdt:P7299 wdt:P13902"
+        }
+        "TV Shows" => {
+            "wdt:P4983 wdt:P9751 wdt:P1874 wdt:P1258 wdt:P6467 wdt:P7761 wdt:P8055 wdt:P14440 wdt:P13902"
+        }
+        "Artists" => "wdt:P1902 wdt:P2850 wdt:P434 wdt:P2722 wdt:P4576",
+        "Albums" => "wdt:P2205 wdt:P2281 wdt:P436 wdt:P2723 wdt:P4577",
+        "Songs" => "wdt:P2207 wdt:P10110 wdt:P4404 wdt:P2724 wdt:P4578",
+        "Podcasts" => "wdt:P11740 wdt:P5988",
         _ => return None,
     };
     let category = category.to_owned();
     Some(instance::run(async move {
         let mut url = Url::parse(open::QUERY).unwrap();
+        // A title can have dozens of different storefront editions. Drop just
+        // the ambiguous property before applying the bounded response limit.
         let query = format!(
-            "SELECT DISTINCT ?item ?property ?id WHERE {{ VALUES ?item {{ wd:Q{item} }} VALUES ?property {{ {properties} }} ?item ?property ?id . }} LIMIT 24"
+            "SELECT ?item ?property (SAMPLE(?raw) AS ?id) WHERE {{ VALUES ?item {{ wd:Q{item} }} VALUES ?property {{ {properties} }} ?item ?property ?raw . }} GROUP BY ?item ?property HAVING(COUNT(DISTINCT ?raw) = 1) LIMIT 24"
         );
         url.query_pairs_mut()
             .extend_pairs([("format", "json"), ("query", &query)]);
         let body = open::read(url).await?;
-        Ok(links(&body, item, &category, country.as_ref()))
+        Ok(resolve(&body, item, &category, country.as_ref()))
     }))
 }
 
+#[cfg(test)]
 fn links(body: &Value, item: u64, category: &str, country: Option<&CountryCode>) -> Vec<Link> {
+    resolve(body, item, category, country).0
+}
+fn resolve(body: &Value, item: u64, category: &str, country: Option<&CountryCode>) -> Lookup {
     let Some(rows) = body["results"]["bindings"]
         .as_array()
         .filter(|r| r.len() < 24)
     else {
-        return vec![];
+        return Default::default();
     };
     let subject = format!("http://www.wikidata.org/entity/Q{item}");
     let lookup = |prop: &str| {
@@ -48,6 +68,20 @@ fn links(body: &Value, item: u64, category: &str, country: Option<&CountryCode>)
         let id = found.next()?["id"]["value"].as_str()?;
         // Several editions may legitimately share an item. Never pick one by order.
         found.next().is_none().then_some(id)
+    };
+    let identity = match category {
+        "Movies" => lookup("P4947")
+            .filter(|v| numeric(v))
+            .and_then(|v| catalog::library_id("Movie", "tmdb", v)),
+        "TV Shows" => lookup("P4983")
+            .filter(|v| numeric(v))
+            .and_then(|v| catalog::library_id("Series", "tmdb", v)),
+        "Artists" => lookup("P434").and_then(|v| catalog::library_id("artist", "musicbrainz", v)),
+        "Albums" => {
+            lookup("P436").and_then(|v| catalog::library_id("releaseGroup", "musicbrainz", v))
+        }
+        "Songs" => lookup("P4404").and_then(|v| catalog::library_id("recording", "musicbrainz", v)),
+        _ => None,
     };
     let storefront = country.map_or_else(String::new, |c| format!("/{}", c.lower()));
     let mut output = vec![];
@@ -65,6 +99,93 @@ fn links(body: &Value, item: u64, category: &str, country: Option<&CountryCode>)
                     id.parse().unwrap(),
                     country,
                 ));
+            }
+            // An external identifier proves which listing to open. It says
+            // nothing about a subscription, current rights or local pricing.
+            let section = if movie { "m/" } else { "tv/" };
+            if let Some(slug) = lookup("P1258")
+                .and_then(|s| s.strip_prefix(section))
+                .filter(|s| token(s, 1, 128))
+            {
+                output.push(Link::listing(
+                    "Rotten Tomatoes",
+                    "Where to watch",
+                    format!("https://www.rottentomatoes.com/{section}{slug}"),
+                ));
+            }
+            if let Some(id) = lookup("P13902")
+                .and_then(|s| s.strip_prefix("entity-"))
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|id| !id.is_nil())
+            {
+                output.push(Link::listing(
+                    "Disney+",
+                    "Check availability",
+                    format!("https://www.disneyplus.com/browse/entity-{id}"),
+                ));
+            }
+            let (hulu, tubi, path) = if movie {
+                ("P6466", "P7760", "movie")
+            } else {
+                ("P6467", "P7761", "series")
+            };
+            if let Some(id) = lookup(tubi).filter(|s| numeric(s)) {
+                let path = if movie { "movies" } else { "series" };
+                output.push(Link::listing(
+                    "Tubi",
+                    "Check availability",
+                    format!("https://tubitv.com/{path}/{id}"),
+                ));
+            }
+            if let Some(id) = lookup(hulu)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|id| !id.is_nil())
+            {
+                output.push(Link::listing(
+                    "Hulu",
+                    "Check availability",
+                    format!("https://www.hulu.com/{path}/{id}"),
+                ));
+            }
+            if let Some(id) = lookup("P14440").filter(|s| token(s, 10, 32)) {
+                output.push(Link::listing(
+                    "Prime Video",
+                    "Check availability",
+                    format!("https://www.primevideo.com/detail/{id}"),
+                ));
+            } else if let Some(id) = lookup("P8055").filter(|s| {
+                s.len() == 10
+                    && s.bytes()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            }) {
+                output.push(Link::listing(
+                    "Prime Video",
+                    "US listing",
+                    format!("https://www.amazon.com/gp/video/detail/{id}"),
+                ));
+            }
+            if movie {
+                if let Some(id) = lookup("P7334").filter(|s| numeric(s)) {
+                    output.push(Link::listing(
+                        "Fandango at Home",
+                        "Check prices",
+                        format!("https://athome.fandango.com/content/browse/details/wd/{id}"),
+                    ));
+                }
+                if let Some(id) = lookup("P6562").filter(|s| token(s, 8, 48)) {
+                    output.push(Link::listing(
+                        "Google Play",
+                        "Check prices",
+                        format!("https://play.google.com/store/movies/details?id={id}"),
+                    ));
+                }
+                if let Some(id) = lookup("P7299").filter(|s| numeric(s)) {
+                    output.push(Link::listing(
+                        "MUBI",
+                        "Title page",
+                        format!("https://mubi.com/films/{id}"),
+                    ));
+                }
             }
             if let Some(id) = lookup(apple).filter(|id| {
                 id.strip_prefix("umc.cmc.").is_some_and(|key| {
@@ -103,12 +224,47 @@ fn links(body: &Value, item: u64, category: &str, country: Option<&CountryCode>)
                 ));
             }
         }
+        "Podcasts" => {
+            if let Some(id) = lookup("P11740").filter(|s| numeric(s)) {
+                output.push(Link::listing(
+                    "Podcast Index",
+                    "Show & feeds",
+                    format!("https://podcastindex.org/podcast/{id}"),
+                ));
+            }
+            if let Some(id) = lookup("P5988").filter(|s| numeric(s)) {
+                output.push(Link::listing(
+                    "Deezer",
+                    "Show page",
+                    format!("https://www.deezer.com/show/{id}"),
+                ));
+            }
+        }
         "Artists" | "Albums" | "Songs" => {
             let (spotify, apple, entity) = match category {
                 "Artists" => ("P1902", "P2850", "artist"),
                 "Albums" => ("P2205", "P2281", "album"),
                 _ => ("P2207", "P10110", "track"),
             };
+            let (deezer, tidal) = match category {
+                "Artists" => ("P2722", "P4576"),
+                "Albums" => ("P2723", "P4577"),
+                _ => ("P2724", "P4578"),
+            };
+            if let Some(id) = lookup(deezer).filter(|s| numeric(s)) {
+                output.push(Link::listing(
+                    "Deezer",
+                    "Check availability",
+                    format!("https://www.deezer.com/{entity}/{id}"),
+                ));
+            }
+            if let Some(id) = lookup(tidal).filter(|s| numeric(s)) {
+                output.push(Link::listing(
+                    "TIDAL",
+                    "Check availability",
+                    format!("https://tidal.com/browse/{entity}/{id}"),
+                ));
+            }
             if let Some(id) = lookup(spotify).filter(|id| spotify_id(id)) {
                 output.push(Link::listing(
                     "Spotify",
@@ -135,7 +291,7 @@ fn links(body: &Value, item: u64, category: &str, country: Option<&CountryCode>)
         }
         _ => {}
     }
-    output
+    (output, identity)
 }
 
 // Without a selected country, offer an explicitly labelled US store lookup,
@@ -358,7 +514,7 @@ mod tests {
         let us = store(None);
         let job = start(83495, "Movies", Some(us.clone())).unwrap();
         let now = std::time::Instant::now();
-        let listings = loop {
+        let (listings, _) = loop {
             if let Some(links) = job.poll() {
                 break links.unwrap();
             }
@@ -395,5 +551,62 @@ mod tests {
                 .unwrap();
             assert!(results.iter().any(|l| l.action.starts_with("Buy USD")));
         }
+    }
+}
+
+#[test]
+fn only_typed_provider_ids_make_destination_urls() {
+    let row = |p: &str, v: &str| {
+        json!({
+        "item":{"value":"http://www.wikidata.org/entity/Q2"},
+        "property":{"value":format!("http://www.wikidata.org/prop/direct/{p}")},
+        "id":{"type":"literal","value":v}})
+    };
+    let values = json!({"results":{"bindings":[row("P4947","42"), row("P7760","55"),row("P7761","88"),row("P1258","m/a-film"),row("P6466","00000000-0000-4000-8000-000000000001"),row("P8055","B008602KQI"),row("P6562","id?query=1"),row("P7334","7/redirect"),row("P7299","13"),row("P7299","14")]}});
+    let (movies, id) = resolve(&values, 2, "Movies", None);
+    assert_eq!(id, Some(CatalogId::TmdbMovie(42)));
+    assert_eq!(
+        movies.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        [
+            "TMDB · JustWatch",
+            "Rotten Tomatoes",
+            "Tubi",
+            "Hulu",
+            "Prime Video"
+        ]
+    );
+    assert!(movies.iter().all(|l| l.kind == Kind::Listing));
+    let (tv, id) = resolve(&values, 2, "TV Shows", None);
+    assert!(id.is_none());
+    assert!(tv.iter().any(|l| l.url == "https://tubitv.com/series/88"));
+    assert!(
+        !tv.iter()
+            .any(|l| l.name == "Hulu" || l.name == "Rotten Tomatoes")
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "Reads two region-specific public watch pages"]
+fn live_watch_pages() {
+    for (id, market) in [
+        (CatalogId::TmdbMovie(603), "US"),
+        (CatalogId::TmdbSeries(1396), "GB"),
+    ] {
+        let job = instance::run(catalog::watch(id, CountryCode::parse(market).unwrap()));
+        let start = std::time::Instant::now();
+        let links = loop {
+            if let Some(reply) = job.poll() {
+                break reply.unwrap();
+            }
+            assert!(start.elapsed().as_secs() < 25);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        eprintln!(
+            "{} offers in {market}: {:?}",
+            links.len(),
+            links.iter().take(4).map(|l| l.label()).collect::<Vec<_>>()
+        );
+        assert!(links.iter().any(|l| l.kind == Kind::Offer));
     }
 }

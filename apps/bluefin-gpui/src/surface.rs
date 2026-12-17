@@ -143,6 +143,16 @@ impl Bluefin {
 impl Bluefin {
     pub(super) fn grouped<'a>(&self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
         let mut groups = crate::catalog::shelves(tiles, self.shelf);
+        if let Some(i) = groups.iter().position(|(_, rows)| {
+            rows.first().is_some_and(|t| {
+                matches!(t.source.as_str(), crate::requests::SOURCE | "apple-books")
+            })
+        }) {
+            // Keep the first playable publisher row stationary when the
+            // podcast index arrives. Subscriptions and resume still lead.
+            let first = usize::from(self.shelf == crate::Shelf::Podcasts && i > 0);
+            groups[first..=i].rotate_right(1);
+        }
         self.podcast_groups(&mut groups);
         if self.shelf == crate::Shelf::Home
             && self.sort == crate::Sort::Featured
@@ -391,9 +401,10 @@ pub(super) fn bundled_film(tile: &Tile) -> Option<usize> {
     }
 }
 pub(super) fn poster_title(tile: &Tile) -> bool {
-    (tile.shelf == crate::Shelf::Series
-        && tile.parent.is_none()
-        && tile.action == crate::Action::Browse)
+    (tile.shelf.cinema() && tile.source == crate::requests::SOURCE)
+        || (tile.shelf == crate::Shelf::Series
+            && tile.parent.is_none()
+            && tile.action == crate::Action::Browse)
         || matches!(tile.category.as_str(), "Movie" | "Series")
         || (tile.category == "Films" && tile.action == crate::Action::Play)
 }

@@ -338,6 +338,26 @@ async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
     Ok(data)
 }
 
+// Query only the current account. A matching name never authorizes playback.
+pub(super) async fn lookup(
+    session: Session,
+    name: String,
+    expected: bluefin_contract::public_catalog::CatalogId,
+) -> Reply<Item> {
+    let results = catalog::search(&session, &name, &Default::default()).await?;
+    results
+        .shelves
+        .into_iter()
+        .flat_map(|s| s.page.items)
+        .find(|i| {
+            !i.id.is_nil()
+                && i.provider_ids.iter().any(|(provider, key)| {
+                    crate::requests::catalog::library_id(&i.kind, provider, key) == Some(expected)
+                })
+        })
+        .ok_or_else(|| "No library match".into())
+}
+
 fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Option<Tile> {
     let action = if item.folder() {
         Action::Browse
@@ -541,6 +561,15 @@ impl Library {
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
         self.images.get(&Uuid::parse_str(&tile.id).ok()?).cloned()
     }
+    pub(super) fn retain_match(&mut self, item: Item, shelf: Shelf) -> Option<Tile> {
+        let mut row = tile(&item, "In your library".into(), shelf, None)?;
+        if self.device {
+            row.source = DEVICE.into();
+        }
+        self.objects.insert(item.id, item);
+        Some(row)
+    }
+
     pub fn play(&self, tile: &Tile) -> Reply<Player> {
         let session = self
             .session

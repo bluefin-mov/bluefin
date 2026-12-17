@@ -4,10 +4,10 @@ use super::{Action, Shelf, Tile};
 use serde_json::Value;
 use url::Url;
 
-pub(super) const BOOKS: &str = "apple-books";
+pub(crate) const BOOKS: &str = "apple-books";
 const INVALID: &str = "The store returned an invalid page.";
 
-pub(super) fn url(shelf: Shelf, term: &str, country: &str, limit: usize) -> Result<Url, String> {
+pub(crate) fn url(shelf: Shelf, term: &str, country: &str, limit: usize) -> Result<Url, String> {
     let media = match shelf {
         Shelf::Books => "ebook",
         Shelf::Audiobooks => "audiobook",
@@ -26,7 +26,7 @@ pub(super) fn url(shelf: Shelf, term: &str, country: &str, limit: usize) -> Resu
 // Apple's documented limit is a result window, not a page number. Increase
 // the window on More and merge by ID. The store can return slightly more or
 // fewer entries than requested, including duplicate works.
-pub(super) fn page(
+pub(crate) fn page(
     shelf: Shelf,
     country: &str,
     limit: usize,
@@ -105,7 +105,7 @@ fn artwork(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-pub(super) fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
+pub(crate) fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
     let (id, title, path) = match shelf {
         Shelf::Books if entry["kind"] == "ebook" => {
             (&entry["trackId"], &entry["trackName"], "book")

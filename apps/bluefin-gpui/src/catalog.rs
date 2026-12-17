@@ -178,6 +178,22 @@ impl Availability {
                     && !self.hidden.contains(&format!("{}|{}", t.source, parent))
             })
     }
+    #[cfg(any(test, target_family = "wasm"))]
+    pub(super) fn download(&self, t: &Tile) -> Option<free::Plan> {
+        if !self.permits(t) || !matches!(t.action, Action::Play | Action::Read) {
+            return None;
+        }
+        let request = Request::parse(&json!({"operation":"freeLibraryPlan", "action":"download",
+            "sourceId":t.source,"itemId":t.id,"country":self.country,"enabled":true,"freeLibrariesEnabled":true})).ok()?;
+        let record = free::reviewed_records(&t.source)
+            .ok()?
+            .into_iter()
+            .find(|r| r.item.id == t.id)?;
+        let plan = free::playback_plan(&request, &record).ok()?;
+        (plan.stream_url.starts_with("https://") && t.plan["streamUrl"] == plan.stream_url)
+            .then_some(plan)
+    }
+
     pub fn book_request(&self, t: &Tile) -> Result<Value, String> {
         if t.action != Action::Read
             || t.shelf != Shelf::Books
@@ -944,6 +960,13 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
     let mut positions = std::collections::HashMap::new();
     for tile in tiles.iter().filter(|t| t.parent.is_none()) {
         let label: &str = match shelf {
+            _ if matches!(
+                tile.source.as_str(),
+                super::requests::SOURCE | "apple-books"
+            ) =>
+            {
+                &tile.source_title
+            }
             Shelf::Home
                 if matches!(
                     tile.source.as_str(),
@@ -1085,4 +1108,24 @@ fn publisher_complete_books_as_public_resources() {
         count += 1;
     }
     assert_eq!(count, 30);
+}
+
+#[test]
+fn downloads_require_a_fresh_publisher_grant_and_the_original_resource() {
+    let mut p = Availability {
+        enabled: true,
+        country: "US".into(),
+        ..Default::default()
+    };
+    let mut item = load(&p)
+        .into_iter()
+        .find(|t| t.shelf == Shelf::Movies && p.download(t).is_some())
+        .unwrap();
+    let url = p.download(&item).unwrap().stream_url;
+    assert_eq!(item.plan["streamUrl"], url);
+    p.hidden.push(item.id.clone());
+    assert!(p.download(&item).is_none());
+    p.hidden.clear();
+    item.plan["streamUrl"] = json!("https://example.org/other");
+    assert!(p.download(&item).is_none());
 }

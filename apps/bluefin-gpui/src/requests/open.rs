@@ -6,8 +6,8 @@ use url::Url;
 
 const WIKI: &str = "https://en.wikipedia.org/w/api.php";
 pub(super) const QUERY: &str = "https://query.wikidata.org/sparql";
-const OFFLINE: &str = "The public catalog is unavailable. Try again.";
-const BATCH: u32 = 24;
+pub(super) const OFFLINE: &str = "The public catalog is unavailable. Try again.";
+pub(super) const BATCH: u32 = 24;
 
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn read(url: Url) -> Result<Value, String> {
@@ -44,7 +44,7 @@ fn wiki() -> Url {
     ]);
     url
 }
-fn pages() -> Url {
+pub(super) fn pages() -> Url {
     let mut url = wiki();
     url.query_pairs_mut().extend_pairs([
         ("prop", "pageimages|pageprops|description"),
@@ -98,6 +98,9 @@ fn classify(title: &str, desc: &str) -> Option<(Shelf, &'static str)> {
     {
         return None;
     }
+    if desc.to_ascii_lowercase().ends_with("podcast") || title.ends_with("(podcast)") {
+        return Some((Shelf::Podcasts, "Podcasts"));
+    }
     if has(&[" franchise", "film series", "cinematic universe"]) {
         return Some((Shelf::Collections, "Franchises"));
     }
@@ -107,6 +110,9 @@ fn classify(title: &str, desc: &str) -> Option<(Shelf, &'static str)> {
         "tv series",
         "television show",
         "television sitcom",
+        "television program",
+        "television programme",
+        "tv sitcom",
         "animated series",
         "drama series",
         "web series",
@@ -168,7 +174,7 @@ fn classify(title: &str, desc: &str) -> Option<(Shelf, &'static str)> {
     }
     None
 }
-fn title_page(page: &Value, force: Option<(Shelf, &'static str)>) -> Option<Tile> {
+pub(super) fn title_page(page: &Value, force: Option<(Shelf, &'static str)>) -> Option<Tile> {
     let title = page["title"].as_str()?.trim();
     let desc = page["description"].as_str().unwrap_or_default();
     let q = number(page["pageprops"]["wikibase_item"].as_str()?)?;
@@ -203,6 +209,7 @@ fn term(query: &str, scope: Scope) -> String {
         Scope::Albums => " album",
         Scope::Songs => " song",
         Scope::Media(Shelf::Music) => " music",
+        Scope::Media(Shelf::Podcasts) => " podcast",
         Scope::Year | Scope::Genre | Scope::Studio => " films",
         _ => "",
     };
@@ -426,14 +433,19 @@ impl Directory {
         }
     }
     pub fn allows_public_image(&self, url: &str) -> bool {
-        image(url).as_deref() == Some(url)
-            && (self.rows.iter().any(|t| t.preview.as_deref() == Some(url))
-                || self.panel.as_ref().is_some_and(|p| {
-                    p.preview.as_deref() == Some(url)
-                        || p.links.iter().any(|t| t.preview.as_deref() == Some(url))
-                }))
+        (self.world.is_some()
+            && self
+                .rows
+                .iter()
+                .any(|t| t.source == "apple-books" && t.preview.as_deref() == Some(url)))
+            || image(url).as_deref() == Some(url)
+                && (self.rows.iter().any(|t| t.preview.as_deref() == Some(url))
+                    || self.panel.as_ref().is_some_and(|p| {
+                        p.preview.as_deref() == Some(url)
+                            || p.links.iter().any(|t| t.preview.as_deref() == Some(url))
+                    }))
     }
-    fn update_public(
+    pub(super) fn update_public(
         &mut self,
         item: Option<&Tile>,
         country: Option<CountryCode>,
@@ -446,7 +458,11 @@ impl Directory {
                 match reply {
                     Ok((rows, next)) => {
                         self.open_next = next;
-                        self.merge(rows);
+                        if self.world.is_some() {
+                            self.rows = rows;
+                        } else {
+                            self.merge(rows);
+                        }
                         self.status.clear();
                     }
                     Err(_) => {
@@ -476,15 +492,43 @@ impl Directory {
                 limit: 16,
                 byline: t.subtitle.clone(),
                 article: Some(instance::run(summary(article))),
-                access: listings::start(id, &category, country.clone()),
+                listings: listings::start(id, &category, country.clone()),
                 offers: availability::options(t, country.as_ref()),
                 country,
-                related: Some(instance::run(links(id, category))),
+                related: (t.shelf != Shelf::Podcasts).then(|| instance::run(links(id, category))),
                 ..Default::default()
             });
         }
         let Some(p) = &mut self.panel else { return };
         let mut before = if p.cursor == 0 { vec![] } else { p.controls() };
+        if let Some(job) = &mut p.listings {
+            job.notify_on_completion(cx);
+            if let Some(reply) = job.poll() {
+                p.listings = None;
+                if let Ok((links, identity)) = reply {
+                    p.merge_offers(links);
+                    p.resolved = identity;
+                    #[cfg(not(target_family = "wasm"))]
+                    if self.owner.is_none()
+                        && let Some(id) = identity
+                        && let Some(country) = p.country.clone()
+                    {
+                        p.regional = Some(instance::run(catalog::watch(id, country)));
+                    }
+                }
+            }
+        }
+        if self.owner.is_none()
+            && let Some(job) = &mut p.regional
+        {
+            job.notify_on_completion(cx);
+            if let Some(reply) = job.poll() {
+                p.regional = None;
+                if let Ok(offers) = reply {
+                    p.merge_offers(offers);
+                }
+            }
+        }
         p.poll_access(&mut before, cx);
         if let Some(job) = &mut p.article {
             job.notify_on_completion(cx);
@@ -520,7 +564,13 @@ fn eligible(term: &str, scope: Scope) -> bool {
                 | Scope::Artists
                 | Scope::Songs
                 | Scope::Albums
-                | Scope::Media(Shelf::Movies | Shelf::Series | Shelf::Music | Shelf::Collections)
+                | Scope::Media(
+                    Shelf::Movies
+                        | Shelf::Series
+                        | Shelf::Music
+                        | Shelf::Podcasts
+                        | Shelf::Collections
+                )
         )
 }
 impl Bluefin {
@@ -559,14 +609,15 @@ impl Bluefin {
     }
     pub(super) fn anonymous_tick(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.requests;
-        if state.owner.is_some()
+        if state.world.is_some()
+            || state.owner.is_some()
             || self.shelf != Shelf::Search
             || self.parent.is_some()
             || self.query.trim() != state.query
             || self.finder.scope != state.scope
             || !self.preferences.source_enabled("wikimedia")
         {
-            if state.owner.is_some() || !state.query.is_empty() {
+            if state.world.is_some() || state.owner.is_some() || !state.query.is_empty() {
                 *state = Directory::default();
             }
             if self.detail.as_ref().is_some_and(|t| t.source == SOURCE) {

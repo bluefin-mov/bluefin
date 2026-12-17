@@ -43,3 +43,33 @@ export function jpegText(bytes) {
   }
   return btoa(value)
 }
+
+// The browser owns the file handle and backpressure. The destination, grant
+// and media identity are checked in Rust before the picker is shown.
+export function canSaveMedia() {
+  return window.top === window && typeof window.showSaveFilePicker === 'function'
+}
+export async function saveMedia(url, authorization, suggestedName) {
+  try {
+    const target = new URL(url)
+    if (target.protocol !== 'https:' || target.username || target.password ||
+        target.hash || (authorization && (target.search ||
+        !/\/Items\/[0-9a-f-]{36}\/Download$/.test(target.pathname)))) throw Error()
+    const file = await window.showSaveFilePicker({ suggestedName })
+    const response = await fetch(target, {
+      credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+      headers: authorization ? { Authorization: authorization } : {}
+    })
+    if (response.status !== 200 || !response.body ||
+        /(?:html|json|xml)/i.test(response.headers.get('content-type') || '')) {
+      await response.body?.cancel()
+      throw Error()
+    }
+    let stream
+    try { stream = await file.createWritable() }
+    catch (error) { await response.body.cancel(); throw error }
+    await response.body.pipeTo(stream)
+  } catch (error) {
+    if (error?.name !== 'AbortError') window.alert('Couldn’t save this file. Check access and try again.')
+  }
+}
