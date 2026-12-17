@@ -1223,7 +1223,14 @@ impl Bluefin {
                                 .bg(rgba((ink << 8) | 18))
                                 .when_some(self.previews.visible(t, cx), |d, l| d.child(l))
                                 .when_some(self.artwork(t), |d, a| {
-                                    d.child(img(a).size_full().object_fit(ObjectFit::Contain))
+                                    d.child(
+                                        cinema::fitted(
+                                            a,
+                                            46.,
+                                            if t.shelf == Shelf::Music { 46. } else { 69. },
+                                        )
+                                        .rounded_md(),
+                                    )
                                 }),
                         )
                     })
