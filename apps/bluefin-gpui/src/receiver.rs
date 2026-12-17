@@ -53,7 +53,7 @@ fn meters(light: gpui::Rgba, levels: [f32; 2]) -> impl IntoElement {
                 let y = b.top() + height * 0.98;
                 let at = |angle: f32, length: f32| {
                     gpui::point(
-                        x + height * (length * angle.sin()),
+                        x + width * (length / 3. * angle.sin()),
                         y - height * (length * angle.cos()),
                     )
                 };
@@ -311,6 +311,8 @@ pub(super) struct Tuner {
     face: Option<(usize, usize)>,
     gesture: Option<Gesture>,
     volume: Option<f32>,
+    audible: Option<f32>,
+    device_volume: bool,
     bank: Vec<Tile>,
     transfer: Option<(usize, f64)>,
 }
@@ -321,6 +323,8 @@ struct Gesture {
     angle: f32,
     turn: f32,
     volume: f32,
+    linear: bool,
+    moved: bool,
 }
 impl Tuner {
     pub fn adjusting(&self) -> bool {
@@ -360,19 +364,36 @@ impl Bluefin {
         let amount = amount.clamp(0., 1.);
         #[cfg(target_family = "wasm")]
         {
-            player.0.set_volume(amount as f64);
-            if (player.0.volume() - amount as f64).abs() > 0.01
-                && !player.3.as_ref().is_some_and(|audio| audio.volume(amount))
-            {
-                self.tuner.volume = None;
-                return;
+            let media = &player.0;
+            let mixed = player.3.as_ref().is_some_and(|audio| {
+                audio.resume();
+                audio.mixer(media, amount)
+            });
+            if !mixed {
+                media.set_volume(amount as f64);
+            }
+            self.tuner.device_volume =
+                !mixed && amount > 0. && (media.volume() - f64::from(amount)).abs() > 0.001;
+            // Native mute remains available on devices where volume is
+            // read-only and the station doesn't permit a Web Audio graph.
+            if media.muted() != (amount == 0.) {
+                media.set_muted(amount == 0.);
             }
         }
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         player.0.send(bluefin_universal::service::Command::Volume(
             f64::from(amount) * 100.,
         ));
+        if amount > 0. {
+            self.tuner.audible = Some(amount);
+        }
         self.tuner.volume = Some(amount);
+    }
+
+    pub(super) fn restore_radio_volume(&mut self) {
+        if let Some(level) = self.tuner.volume {
+            self.radio_volume(level);
+        }
     }
 
     fn detune(&self) {
@@ -400,9 +421,6 @@ impl Bluefin {
             return;
         }
         self.activate(tile, cx);
-        if let Some(amount) = self.tuner.volume {
-            self.radio_volume(amount)
-        }
         self.detune();
         self.changed(cx);
     }
@@ -455,6 +473,8 @@ impl Bluefin {
                 turn: 0.,
                 angle: angle(control.min(1)),
                 volume: self.tuner.volume.unwrap_or(1.),
+                linear: (x - face.knobs[0].0).hypot(y - face.knobs[0].1) < face.radius * 0.52,
+                moved: false,
             });
             return control < 2;
         }
@@ -465,13 +485,29 @@ impl Bluefin {
         let control = g.control;
         if phase == TouchPhase::Moved {
             if control < 2 {
+                if !g.moved && delta.x.abs().max(delta.y.abs()) < px(3.) {
+                    return true;
+                }
+                g.moved = true;
                 let now = angle(control);
                 let diff = now - g.angle;
                 g.angle = now;
                 let step = (g.turn / 0.52).round();
                 g.turn += diff.sin().atan2(diff.cos());
                 if control == 0 {
-                    let amount = g.volume + g.turn / 4.7;
+                    // A drag starting close to the shaft has no reliable
+                    // polar angle. Use its dominant axis as a linear fader.
+                    let amount = if g.linear {
+                        let travel = if delta.y.abs() >= delta.x.abs() {
+                            -delta.y
+                        } else {
+                            delta.x
+                        };
+                        g.volume + f32::from(travel) / 144.
+                    } else {
+                        g.turn = g.turn.clamp(-4.7 * g.volume, 4.7 * (1. - g.volume));
+                        g.volume + g.turn / 4.7
+                    };
                     self.radio_volume(amount);
                 } else if (g.turn / 0.52).round() != step {
                     self.detune();
@@ -483,12 +519,20 @@ impl Bluefin {
                 return false;
             }
         } else {
+            let toggle_mute = control == 0 && !g.moved && delta.x.abs().max(delta.y.abs()) < px(5.);
             let index = self
                 .tuner
                 .position(self.playing.as_ref().map_or("", |t| t.id.as_str()));
             self.tuner.gesture = None;
             if phase == TouchPhase::Ended {
-                if control == 1
+                if toggle_mute {
+                    let restore = self.tuner.volume == Some(0.);
+                    self.radio_volume(if restore {
+                        self.tuner.audible.unwrap_or(1.)
+                    } else {
+                        0.
+                    });
+                } else if control == 1
                     && let Some(tile) = self.tuner.bank.get(index).cloned()
                 {
                     self.tune(tile, cx);
@@ -721,7 +765,15 @@ impl Bluefin {
                             + if geometry(style) >= 2 { 6. } else { 0.5 })
                             * scale))
                         .w(px(98. * scale))
-                        .child(if i == 0 { "VOL" } else { "TUNE" }),
+                        .child(if i != 0 {
+                            "TUNE".to_owned()
+                        } else if self.tuner.volume == Some(0.) {
+                            "MUTED".to_owned()
+                        } else if self.tuner.device_volume {
+                            "DEVICE VOL".to_owned()
+                        } else {
+                            format!("VOL {:.0}%", ratio * 100.)
+                        }),
                 );
         }
         if geometry(style) != 3 || !self.room.meters {
@@ -823,11 +875,25 @@ impl Bluefin {
             self.room.meters && !paused && !finished && !connecting && !motion::reduced(cx);
         let now = motion::now();
         #[cfg(target_family = "wasm")]
-        let (signal, volume) = if let Some(instance::Player::Public(p)) = &self.player
-            && running
-        {
-            let volume = if p.0.muted() { 0. } else { p.0.volume() as f32 };
-            let signal = p.3.as_ref().and_then(|audio| audio.levels(&p.0));
+        let (signal, volume) = if let Some(instance::Player::Public(p)) = &self.player {
+            let dial = self.tuner.volume.unwrap_or(1.);
+            let mixed = (running || self.tuner.volume.is_some())
+                && p.3.as_ref().is_some_and(|a| a.mixer(&p.0, dial));
+            if mixed {
+                self.tuner.device_volume = false;
+            }
+            let volume = if p.0.muted() {
+                0.
+            } else if mixed {
+                dial
+            } else {
+                p.0.volume() as f32
+            };
+            let signal = if mixed && running && volume > 0. {
+                p.3.as_ref().and_then(|a| a.levels())
+            } else {
+                None
+            };
             #[cfg(not(feature = "static-site"))]
             let volume = if signal.is_none() {
                 volume * p.output_volume()
@@ -842,7 +908,7 @@ impl Bluefin {
         let (signal, volume): (Option<[f32; 2]>, _) = (None, self.tuner.volume.unwrap_or(1.));
         // A sampled silent channel is a real zero. Animate only when there
         // is no measurement, and label that mode in the station readout.
-        let simulated = running && signal.is_none();
+        let simulated = running && volume > 0. && signal.is_none();
         let target = if running && volume > 0. {
             signal.unwrap_or_else(|| instruments::simulated(now, volume))
         } else {
@@ -986,6 +1052,14 @@ impl Bluefin {
             "Connecting to station…".into()
         } else if finished {
             "Signal unavailable · Try another station".into()
+        } else if self.tuner.volume == Some(0.) {
+            "Muted · Tap VOL to restore".to_owned()
+        } else if self.tuner.device_volume {
+            if simulated {
+                "Simulated VU · Use device volume".to_owned()
+            } else {
+                "Use device volume · Tap VOL to mute".to_owned()
+            }
         } else if self.tuner.adjusting()
             && self.tuner.gesture.as_ref().is_some_and(|g| g.control == 0)
         {

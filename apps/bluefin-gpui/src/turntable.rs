@@ -463,7 +463,7 @@ impl Studio {
             _ => false,
         }
     }
-    pub fn stage(&self, surface: Surface, cx: &Context<Bluefin>) -> gpui::Div {
+    pub fn stage(&self, surface: Surface, cabinet_width: f32, cx: &Context<Bluefin>) -> gpui::Div {
         let owner = cx.weak_entity();
         let adjusting = self.adjusting;
         let ratio = surface.video.video_width() as f32 / surface.video.video_height().max(1) as f32;
@@ -479,7 +479,7 @@ impl Studio {
                     let height = f32::from(bounds.size.height);
                     let projected =
                         surface.angle.cos().abs() + 0.49 / (0.61 + dw) * surface.angle.sin().abs();
-                    let fit = ((width - 24.) / projected.max(1.))
+                    let fit = (width.min(cabinet_width) / projected.max(1.))
                         .min(height * aspect)
                         .max(1.);
                     let size = (fit * scale).min(height * aspect).max(1.);

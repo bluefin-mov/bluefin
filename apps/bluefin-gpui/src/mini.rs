@@ -146,19 +146,9 @@ impl Bluefin {
                     gpui::canvas(
                         |_, _, _| (),
                         move |bounds, _, _, _| {
-                            let center = bounds.center() + drag;
-                            let dx = f32::from(center.x)
-                                - video.offset_left() as f32
-                                - video.client_width() as f32 * 0.5;
-                            let dy = f32::from(center.y) - video.offset_top() as f32;
-                            let scale = (80. / video.client_width().max(1) as f32)
-                                .min(45. / video.client_height().max(1) as f32);
-                            let css = video.style();
-                            let _ = css.set_property("pointer-events", "none");
-                            let _ = css.set_property("transform-origin", "50% 0");
-                            let _ = css.set_property("scale", &format!("{scale:.6}"));
-                            let _ = css.set_property("translate", &format!("{dx:.2}px {dy:.2}px"));
-                            let _ = css.set_property("border-radius", &format!("{}px", 9. / scale));
+                            let mut preview = bounds;
+                            preview.origin += drag;
+                            host::place_video(&video, preview, 10.);
                         },
                     )
                     .absolute()

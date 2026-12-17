@@ -17,6 +17,8 @@ pub(super) enum Drag {
 #[derive(Default)]
 pub(super) struct Slide {
     distance: f32,
+    #[cfg(target_family = "wasm")]
+    pub(super) preview: Option<(gpui::Point<gpui::Pixels>, f32)>,
     settling: Option<(f64, bool)>,
 }
 
@@ -270,8 +272,21 @@ impl Bluefin {
         let area = visible_area(w);
         let viewport = w.viewport_size();
         let width = f32::from(area.size.width);
-        let nav = Layout::new(&self.order, width, area.size.height.into(), self.television);
-        let margin = if nav.compact { 10. } else { 22. };
+        let mut nav = Layout::new(&self.order, width, area.size.height.into(), self.television);
+        self.strip.apply(&mut nav, &self.order);
+        let expanded = self.shelf == Shelf::Guide && self.guide.expanded && self.detail.is_none();
+        if expanded {
+            nav.side = false;
+            nav.top = false;
+            nav.compact = true;
+        }
+        let margin = if nav.compact {
+            10.
+        } else if nav.top {
+            32.
+        } else {
+            22.
+        };
         let rail = if nav.side {
             if nav.compact { 184. } else { 222. }
         } else {
@@ -279,7 +294,14 @@ impl Bluefin {
         };
         let dock = !self.television;
         let travel = if dock {
-            f32::from(area.bottom()) - margin - if nav.side || nav.top { 0. } else { 74. } - 62.
+            f32::from(area.bottom())
+                - margin
+                - if expanded || nav.side || nav.top {
+                    0.
+                } else {
+                    74.
+                }
+                - 62.
         } else {
             f32::from(viewport.height)
         }
@@ -288,10 +310,6 @@ impl Bluefin {
         let (y, done) = self.slide.sample(motion::now(), travel, reduced);
         if done || (y == 0. && self.slide.settling.is_some_and(|(_, close)| !close)) {
             self.slide = Default::default();
-            #[cfg(target_family = "wasm")]
-            if !done {
-                self.move_video(0., 0., 1., 0.);
-            }
             if done {
                 self.dock_music();
                 self.presented = false;
@@ -305,27 +323,6 @@ impl Bluefin {
         let progress = y / travel;
         let curve = motion::ease(progress * 3.);
         let radius = (26. - 6. * progress) * curve;
-        #[cfg(target_family = "wasm")]
-        {
-            // Move the native decoder's surface with the card. The first
-            // portion of the pull follows the finger without any easing.
-            let t = ((progress - 0.14) / 0.86).clamp(0., 1.);
-            let t = t * t * (3. - 2. * t);
-            let (center_x, center_y, end_scale) =
-                self.video_element().map_or((0., 0., 1.), |video| {
-                    let vw = video.client_width().max(1) as f32;
-                    let vh = video.client_height().max(1) as f32;
-                    (
-                        video.offset_left() as f32 + vw * 0.5,
-                        video.offset_top() as f32,
-                        (80. / vw).min(45. / vh).min(1.),
-                    )
-                });
-            let dx = (f32::from(area.left()) + rail + margin + 49. - center_x) * t;
-            let dy = y * (1. - t) + (travel + 31. - center_y) * t;
-            let scale = 1. - (1. - end_scale) * t;
-            self.move_video(dy, radius + 38. * t, scale, dx);
-        }
         if y <= 0. {
             return None;
         }
@@ -334,21 +331,37 @@ impl Bluefin {
         // Translate a fixed-size player inside a shrinking clip. Its controls
         // keep the same layout throughout the gesture.
         let page = self.scene(w, cx, Layer::Backdrop);
-        let player = self.scene(w, cx, Layer::Card);
         let landing = if dock {
             ((progress - 0.50) * 2.).clamp(0., 1.)
         } else {
             0.
         };
+        let inset = margin
+            * curve
+            * if self.page_bleeds(&nav) {
+                1. - landing
+            } else {
+                1.
+            };
+        let left = (f32::from(area.origin.x) + rail) * landing + inset;
+        let right = f32::from(viewport.width - area.right()) * landing + inset;
+        #[cfg(target_family = "wasm")]
+        {
+            // While the TV is visible, use its actual moving screen bounds.
+            // As it fades, converge on the preview at the top of the card.
+            let t = ((progress - 0.18) / 0.82).clamp(0., 1.);
+            self.slide.preview = (dock && t > 0.).then_some((
+                gpui::point(px(left + 48.), px(y + 31.)),
+                t * t * (3. - 2. * t),
+            ));
+        }
+        let player = self.scene(w, cx, Layer::Card);
         // Fade the controls before the travelling artwork crosses the header.
         let controls = if dock {
             1. - motion::ease((progress - 0.16) / 0.24)
         } else {
             1.
         };
-        let inset = margin * curve;
-        let left = (f32::from(area.origin.x) + rail) * landing + inset;
-        let right = f32::from(viewport.width - area.right()) * landing + inset;
         let height = if dock {
             (f32::from(viewport.height) * (1. - progress) + 62. * progress).max(62.)
         } else {
