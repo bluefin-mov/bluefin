@@ -1,7 +1,7 @@
 //! ISO 3166-1 choices. Coverage and rights are checked per provider.
 use super::*;
 
-const MARKETS: &[(&str, &str)] = &[
+pub(crate) const MARKETS: &[(&str, &str)] = &[
     ("AF", "Afghanistan"),
     ("AL", "Albania"),
     ("DZ", "Algeria"),
@@ -388,4 +388,89 @@ fn countries_and_source_switches_are_unique_and_valid() {
     let sources = choices("GB");
     let ids: std::collections::BTreeSet<_> = sources.iter().map(|row| &row.id).collect();
     assert_eq!(ids.len(), sources.len());
+}
+
+// Only an explicit user preference persists. Ask the same origin once, on
+// opening a public catalog, without cookies or any title or library data.
+#[derive(Default)]
+pub(super) struct Hint {
+    country: Option<bluefin_catalog::CountryCode>,
+    #[cfg(all(feature = "static-site", target_family = "wasm"))]
+    pending: Option<instance::Job<bluefin_catalog::CountryCode>>,
+    #[cfg(all(feature = "static-site", target_family = "wasm"))]
+    requested: bool,
+}
+
+impl Hint {
+    pub(super) fn country(&self, selected: &str) -> Option<bluefin_catalog::CountryCode> {
+        bluefin_catalog::CountryCode::parse(selected)
+            .ok()
+            .or_else(|| self.country.clone())
+            .or_else(|| suggested(selected))
+    }
+    #[cfg(all(feature = "static-site", target_family = "wasm"))]
+    pub(super) fn update(&mut self, start: bool, cx: &mut Context<Bluefin>) -> bool {
+        if start && !self.requested {
+            self.requested = true;
+            self.pending = Some(instance::run(async {
+                let code = host::market_hint()
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .ok_or("No suggested country")?;
+                bluefin_catalog::CountryCode::parse(&code).map_err(|_| "Unknown country".into())
+            }));
+        }
+        if let Some(job) = self.pending.as_mut() {
+            job.notify_on_completion(cx);
+            if let Some(result) = job.poll() {
+                self.pending = None;
+                self.country = result.ok();
+                return self.country.is_some();
+            }
+        }
+        false
+    }
+}
+
+// Used for discovery only. Locale is never an entitlement or a change to
+// the saved country used by public publishers.
+pub(crate) fn suggested(selected: &str) -> Option<bluefin_catalog::CountryCode> {
+    use bluefin_catalog::CountryCode;
+    if let Ok(code) = CountryCode::parse(selected) {
+        return Some(code);
+    }
+    #[cfg(target_family = "wasm")]
+    if let Some(tag) = web_sys::window().and_then(|w| w.navigator().language()) {
+        return region_from_locale(&tag);
+    }
+    None
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+fn region_from_locale(locale: &str) -> Option<bluefin_catalog::CountryCode> {
+    let mut parts = locale.split('-').skip(1);
+    let mut code = parts.next()?;
+    if code.len() == 4 {
+        code = parts.next()?;
+    }
+    MARKETS
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case(code))
+        .and_then(|(c, _)| bluefin_catalog::CountryCode::parse(c).ok())
+}
+
+#[test]
+fn suggestions_require_a_real_region_and_preserve_explicit_choices() {
+    assert_eq!(region_from_locale("zh-Hant-TW").unwrap().as_str(), "TW");
+    assert_eq!(region_from_locale("en-GB").unwrap().as_str(), "GB");
+    assert!(region_from_locale("fr").is_none());
+    assert!(region_from_locale("es-419").is_none());
+    assert!(region_from_locale("fr-u-ca-gregory").is_none());
+    let hint = Hint {
+        country: region_from_locale("en-CA"),
+        ..Default::default()
+    };
+    assert_eq!(hint.country("").unwrap().as_str(), "CA");
+    assert_eq!(hint.country("AU").unwrap().as_str(), "AU");
 }

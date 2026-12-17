@@ -194,13 +194,6 @@ pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
             }
             search("Plex", query("https://watch.plex.tv/search", "q"));
             if country.is_none_or(|c| c.as_str() == "US") {
-                let mut url = Url::parse("https://decider.com/search/").unwrap();
-                url.path_segments_mut()
-                    .unwrap()
-                    .pop_if_empty()
-                    .push(title)
-                    .push("");
-                search("Decider", url);
                 search("Reelgood", query("https://reelgood.com/search", "q"));
             }
             search(
@@ -351,7 +344,7 @@ impl Bluefin {
         }
         let links = options(
             tile,
-            CountryCode::parse(&self.preferences.country).ok().as_ref(),
+            self.market_hint.country(&self.preferences.country).as_ref(),
         );
         #[cfg(target_family = "wasm")]
         let links = self.download_link(tile).into_iter().chain(links).collect();

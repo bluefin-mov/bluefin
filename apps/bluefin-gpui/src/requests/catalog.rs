@@ -272,11 +272,9 @@ impl Owner {
     }
 }
 
-// Direct desktop clients can read the same public watch index as the
-// hosted service. A browser without a connected server keeps exact links.
-#[cfg(not(target_family = "wasm"))]
+// The public index never receives the library session or private search text.
 pub(super) async fn watch(id: Id, country: CountryCode) -> Result<Vec<Link>, String> {
-    use bluefin_catalog::{CatalogIdentity, LookupRequest, MediaKind, WatchPageClient};
+    use bluefin_catalog::{CatalogIdentity, LookupRequest, MediaKind};
     let (kind, key, ..) = path(id).ok_or("Invalid title")?;
     let media = match id {
         Id::TmdbMovie(_) => MediaKind::Movie,
@@ -293,10 +291,23 @@ pub(super) async fn watch(id: Id, country: CountryCode) -> Result<Vec<Link>, Str
         },
         country: Some(country.clone()),
     };
-    let response = WatchPageClient::new()
+    #[cfg(not(target_family = "wasm"))]
+    let response = bluefin_catalog::WatchPageClient::new()
         .map_err(|_| "Watch index unavailable")?
         .lookup(&request)
         .await;
+    #[cfg(target_family = "wasm")]
+    let response = {
+        let route = if kind == "movie" { "movie" } else { "tv" };
+        let (url, html) =
+            host::watch_page(&format!("/catalog/watch/{route}/{key}/{country}")).await?;
+        bluefin_catalog::tmdb_links::project_tmdb_watch_page(
+            &request,
+            &url,
+            &html,
+            chrono::Utc::now().timestamp() as u64,
+        )
+    };
     Ok(destinations(&json!(response), kind, &key, Some(&country)))
 }
 
@@ -550,6 +561,11 @@ fn destination(
 }
 impl Directory {
     pub fn allows_preview(&self, url: &str) -> bool {
+        if self.panel.as_ref().is_some_and(|p| {
+            p.art.logo.as_deref() == Some(url) || p.art.still.as_deref() == Some(url)
+        }) {
+            return true;
+        }
         artwork(url).is_some()
             && (self.rows.iter().any(|r| r.preview.as_deref() == Some(url))
                 || self.panel.as_ref().is_some_and(|p| {

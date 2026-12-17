@@ -260,6 +260,16 @@ pub struct Player(
     Option<web_sys::HtmlElement>,
 );
 impl Player {
+    fn play(media: &HtmlVideoElement) {
+        // Start within the user gesture. Exiting fullscreen or tapping
+        // Pause during buffering can cancel this promise before it settles.
+        // Media events and state() still surface actual stream failures.
+        if let Ok(started) = media.play() {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = wasm_bindgen_futures::JsFuture::from(started).await;
+            });
+        }
+    }
     pub fn observe_video(&self, cx: &mut gpui::Context<super::Bluefin>) {
         use futures_util::StreamExt;
         let Some(mut rx) = self.1.as_ref().and_then(|c| c.updates.borrow_mut().take()) else {
@@ -370,7 +380,7 @@ impl Player {
         if cinema {
             // iOS opens its system player on play without playsinline. Other
             // browsers require a fullscreen request inside the original gesture.
-            let _ = video.play();
+            Self::play(&video);
             let _ = video.request_fullscreen();
             let _ = video.focus();
         }
@@ -378,7 +388,7 @@ impl Player {
     }
     pub fn toggle(&self) {
         if self.0.paused() {
-            let _ = self.0.play();
+            Self::play(&self.0);
         } else {
             let _ = self.0.pause();
         }
@@ -527,6 +537,9 @@ use wasm_bindgen::prelude::*;
 use web_sys::AbortSignal;
 #[wasm_bindgen(module = "/provider.js")]
 extern "C" {
+    #[cfg(feature = "static-site")]
+    #[wasm_bindgen(catch, js_name = marketHint)]
+    pub async fn market_hint() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = canSaveMedia)]
     pub fn can_save_media() -> bool;
     #[wasm_bindgen(js_name = saveMedia)]
@@ -760,4 +773,25 @@ pub fn save_sports_order(order: &[String]) -> Result<(), String> {
         &serde_json::json!(order).to_string(),
         "Cannot save your sports",
     )
+}
+
+pub(super) async fn watch_page(path: &str) -> Result<(String, String), String> {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(module = "/provider.js")]
+    extern "C" {
+        #[wasm_bindgen(catch,js_name=watchPage)]
+        async fn page(path: &str, signal: &web_sys::AbortSignal) -> Result<js_sys::Array, JsValue>;
+    }
+    let guard =
+        RequestGuard(web_sys::AbortController::new().map_err(|_| "Watch index unavailable")?);
+    let data = page(path, &guard.0.signal())
+        .await
+        .map_err(|_| "Watch index unavailable")?;
+    Ok((
+        data.get(0).as_string().ok_or("Missing page identity")?,
+        data.get(1)
+            .as_string()
+            .filter(|s| s.len() <= 2_500_000)
+            .ok_or("Invalid watch page")?,
+    ))
 }

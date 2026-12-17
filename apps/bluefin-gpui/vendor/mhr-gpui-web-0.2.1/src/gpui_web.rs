@@ -1,12 +1,14 @@
 //! GPUI's browser platform uses one document-owned canvas and supports one top-level window.
-//! Browser WebGPU is preferred by default, with an automatic WebGL2 fallback. Applications can
-//! force either backend with `WebBackendPreference`. Opening a second top-level window, or
+//! Bluefin prefers hardware WebGPU and falls back to native Canvas 2D. Applications can
+//! request WebGPU or WebGL2 explicitly with `WebBackendPreference`. Opening a second top-level window, or
 //! reopening one after it closes, returns `WebWindowError`.
 
 pub mod canvas_fallback;
 
 pub use canvas_fallback::CanvasFontFallback;
 
+#[cfg(target_family = "wasm")]
+mod canvas_renderer;
 #[cfg(target_family = "wasm")]
 mod canvas_text;
 #[cfg(target_family = "wasm")]

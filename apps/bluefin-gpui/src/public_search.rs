@@ -29,8 +29,10 @@ struct Search {
 impl Search {
     fn new(origin: Shelf, scope: Shelf, query: &str, p: &Availability) -> Option<Self> {
         let query = query.trim();
-        if !matches!(origin, Shelf::Search | Shelf::Books | Shelf::Audiobooks)
-            || (origin != Shelf::Search && origin != scope)
+        if !matches!(
+            origin,
+            Shelf::Search | Shelf::Books | Shelf::Audiobooks | Shelf::Podcasts
+        ) || (origin != Shelf::Search && origin != scope)
             || query.is_empty()
             || query.len() > MAX_TERM_BYTES
             || query.chars().any(char::is_control)
@@ -40,7 +42,10 @@ impl Search {
         let print_or_audio = matches!(scope, Shelf::Books | Shelf::Audiobooks | Shelf::Search);
         let books = print_or_audio && p.source_enabled(apple::BOOKS);
         let archive = print_or_audio && p.source_enabled(editions::ARCHIVE);
-        (books || archive).then(|| Self {
+        let shows = cfg!(all(feature = "static-site", target_family = "wasm"))
+            && scope == Shelf::Podcasts
+            && p.source_enabled(podcasts::SOURCE);
+        (books || archive || shows).then(|| Self {
             origin,
             scope,
             query: query.into(),
@@ -51,6 +56,9 @@ impl Search {
     }
 
     fn label(&self) -> &'static str {
+        if self.scope == Shelf::Podcasts {
+            return "Search gPodder for publisher feeds";
+        }
         match (self.books, self.archive) {
             (true, true) => "Search Apple Books & Internet Archive",
             (true, false) => "Search Apple Books",
@@ -65,6 +73,9 @@ impl Search {
     }
 
     fn pages(&self) -> Vec<Page> {
+        if self.scope == Shelf::Podcasts {
+            return vec![Page::Shows];
+        }
         let mut pages = Vec::new();
         for shelf in [Shelf::Books, Shelf::Audiobooks] {
             if self.scope != Shelf::Search && self.scope != shelf {
@@ -82,6 +93,7 @@ impl Search {
 }
 
 enum Page {
+    Shows,
     Apple(Shelf, usize),
     Archive(Shelf, Option<String>),
 }
@@ -89,6 +101,7 @@ enum Page {
 impl Page {
     fn name(&self) -> &'static str {
         match self {
+            Self::Shows => "gPodder",
             Self::Archive(..) => "Internet Archive",
             Self::Apple(..) => "Apple Books",
         }
@@ -96,6 +109,7 @@ impl Page {
 
     fn start(&self, search: &Search, prefs: &Availability) -> Result<host::Pending, String> {
         match self {
+            Self::Shows => Ok(instance::run(podcasts::index::search(search.query.clone()))),
             Self::Apple(shelf, limit) => {
                 let url = apple::url(*shelf, &search.query, &search.storefront(), *limit)?;
                 Ok(instance::run(podcasts::directory::search(url)))
@@ -116,6 +130,7 @@ impl Page {
         body: &Value,
     ) -> Result<(Vec<Tile>, Option<Page>), String> {
         match self {
+            Self::Shows => Ok((podcasts::index::rows(body)?, None)),
             Self::Apple(shelf, limit) => {
                 let (rows, next) = apple::page(*shelf, &search.storefront(), *limit, body)?;
                 Ok((rows, next.map(|n| Self::Apple(*shelf, n))))
@@ -216,6 +231,7 @@ impl Directory {
             let more = match &next {
                 // Country, license and hidden-title filters can leave a full
                 // provider page empty. Keep its cursor unless the cache is full.
+                Page::Shows => false,
                 Page::Apple(..) => true,
                 Page::Archive(shelf, _) => {
                     self.rows
@@ -337,6 +353,10 @@ impl Bluefin {
             // In-app shows go through the episode directory.
             return false;
         }
+        let detail_open = self
+            .detail
+            .as_ref()
+            .is_some_and(|t| t.id == selected.id && t.source == selected.source);
         self.close_detail();
         let current = self
             .results()
@@ -355,6 +375,7 @@ impl Bluefin {
             return true;
         };
         match tile.action {
+            Action::Open if listing && !detail_open => self.show_search_detail(tile),
             Action::Open => {
                 #[cfg(target_os = "tvos")]
                 if !crate::television::publisher(&tile.source_url) {

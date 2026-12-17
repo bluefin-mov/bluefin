@@ -80,6 +80,8 @@ impl Bluefin {
         if !follows.remove(&parent.id) {
             follows.insert(parent.id.clone());
         }
+        #[cfg(target_family = "wasm")]
+        index::remember(parent, follows.contains(&parent.id))?;
         host::save_podcast_follows(follows)?;
         self.preferences.podcast_follows = prefs.podcast_follows;
         // A show just moved to or from the first rail. The old scroll offset

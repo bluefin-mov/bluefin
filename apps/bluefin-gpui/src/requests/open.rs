@@ -183,6 +183,16 @@ pub(super) fn title_page(page: &Value, force: Option<(Shelf, &'static str)>) -> 
         return None;
     }
     let (shelf, category) = force.or_else(|| classify(title, desc))?;
+    // The catalog supplies these before image downloads. Reserving the row
+    // from this metadata avoids shifting targets as thumbnails arrive.
+    let dimensions = page["thumbnail"]["width"]
+        .as_u64()
+        .zip(page["thumbnail"]["height"].as_u64())
+        .filter(|(w, h)| (1..=16384).contains(w) && (1..=16384).contains(h));
+    let mut plan = json!({"wikidata":q,"article":page_id});
+    if let Some((w, h)) = dimensions {
+        plan["wideArt"] = json!(w > h);
+    }
     Some(Tile {
         id: format!("wiki-{q}"),
         source: SOURCE.into(),
@@ -198,7 +208,7 @@ pub(super) fn title_page(page: &Value, force: Option<(Shelf, &'static str)>) -> 
         credit: "Wikipedia contributors · CC BY-SA 4.0 · Wikidata".into(),
         parent: None,
         countries: vec![],
-        plan: json!({"wikidata":q,"article":page_id}),
+        plan,
     })
 }
 fn term(query: &str, scope: Scope) -> String {
@@ -508,7 +518,7 @@ impl Directory {
                 if let Ok((links, identity)) = reply {
                     p.merge_offers(links);
                     p.resolved = identity;
-                    #[cfg(not(target_family = "wasm"))]
+                    p.comparison.video = comparison::Regions::for_title(identity).video;
                     if self.owner.is_none()
                         && let Some(id) = identity
                         && let Some(country) = p.country.clone()
@@ -627,7 +637,7 @@ impl Bluefin {
         }
         state.update_public(
             self.detail.as_ref(),
-            CountryCode::parse(&self.preferences.country).ok(),
+            self.market_hint.country(&self.preferences.country),
             cx,
         );
     }
@@ -648,6 +658,19 @@ mod tests {
         assert!(image("https://upload.wikimedia.org.local/wikipedia/en/a.png").is_none());
         page["pageprops"]["wikibase_item"] = json!("Q1 ?x");
         assert!(title_page(&page, None).is_none());
+    }
+    #[test]
+    fn catalog_frame_comes_from_the_publisher_before_pixels_arrive() {
+        let mut page = json!({"pageid":37,"title":"Test series","pageprops":{"wikibase_item":"Q37"},"thumbnail":{"width":640,"height":360}});
+        let tile = |p: &Value| title_page(p, Some((Shelf::Series, "Series"))).unwrap();
+        let landscape = tile(&page);
+        page["thumbnail"]["width"] = json!(240);
+        let poster = tile(&page);
+        assert!(surface::landscape_row(&[&landscape]));
+        assert!(!surface::landscape_row(&[&poster]));
+        assert!(!surface::landscape_row(&[&poster, &landscape]));
+        page["thumbnail"]["height"] = json!(0);
+        assert!(!surface::landscape_row(&[&tile(&page)]));
     }
     #[test]
     fn roles_merge_by_person_id_not_by_name() {

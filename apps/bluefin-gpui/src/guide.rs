@@ -632,9 +632,11 @@ impl Bluefin {
             self.owner(&t.source).and_then(|lib| lib.airing(&t.id))
         }
     }
+    pub(super) fn programme_time(&self, t: &Tile) -> Option<(i64, i64)> {
+        bounds(&self.listing_for(t)?)
+    }
     pub(super) fn airing_now(&self, t: &Tile) -> bool {
-        self.listing_for(t)
-            .and_then(|p| bounds(&p))
+        self.programme_time(t)
             .is_some_and(|(a, b)| (a..b).contains(&Utc::now().timestamp()))
     }
     pub(super) fn future_show(&self, t: &Tile) -> bool {

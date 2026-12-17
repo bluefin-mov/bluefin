@@ -42,6 +42,48 @@ fn status(row: &Value) -> String {
         _ => detail.to_owned(),
     }
 }
+// Broadcast networks schedule multiple games on the same day. Never use
+// a network name alone to tune or present a recording action.
+fn covers_game(c: &Value, title: &str, (start, end): (i64, i64)) -> bool {
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(text(c, "date")) else {
+        return false;
+    };
+    let at = at.timestamp();
+    if !(start..end).contains(&at) || start.abs_diff(at) > 3600 {
+        return false;
+    }
+    let words = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let title = words(title);
+    let [first, second] = list(c, "participants") else {
+        return false;
+    };
+    let names = [first, second].map(|p| words(text(p, "name")));
+    names[0] != names[1]
+        && names
+            .iter()
+            .all(|name| !name.is_empty() && title.windows(name.len()).any(|part| part == name))
+}
+
+#[test]
+fn broadcast_requires_two_teams_and_the_scheduled_start() {
+    let game = serde_json::json!({"date":"2026-01-01T00:00:00Z",
+        "participants":[{"name":"Red City"},{"name":"Blue Lake"}]});
+    let time = (1767225600, 1767232800);
+    assert!(covers_game(&game, "Live · Blue Lake at Red City", time));
+    assert!(!covers_game(&game, "Red City v Blue Lakes", time));
+    assert!(!covers_game(
+        &game,
+        "Blue Lake at Red City",
+        (time.1, time.1 + 7200)
+    ));
+    assert!(!covers_game(&game, "Game day · Red City", time));
+}
+
 fn team(c: &Value, side: &str) -> String {
     let Some(p) = list(c, "participants").iter().find(|p| p["side"] == side) else {
         return String::new();
@@ -725,8 +767,8 @@ impl View<'_, '_> {
             self.read(row);
         }
         let offers = list(&p.base["coverage"], "offers");
+        self.heading("Where to watch");
         if !offers.is_empty() {
-            self.heading("Listed for this event");
             let mut names = Vec::new();
             for offer in offers {
                 let name = text(offer, "broadcaster");
@@ -734,7 +776,39 @@ impl View<'_, '_> {
                     names.push(name);
                 }
             }
-            self.message(names.join("  ·  "));
+            if !names.is_empty() {
+                self.message(names.join("  ·  "));
+            }
+        }
+        let mut matched = false;
+        for t in self
+            .app
+            .results()
+            .into_iter()
+            .filter(|t| t.shelf == Shelf::Sports)
+        {
+            if !self
+                .app
+                .programme_time(t)
+                .is_some_and(|time| covers_game(c, &t.title, time))
+            {
+                continue;
+            }
+            let action = if self.app.airing_now(t) {
+                "Tune in"
+            } else if self.app.future_show(t) {
+                "View recording options"
+            } else {
+                continue;
+            };
+            let button = self
+                .button(Command::Broadcast(t.source.clone(), t.id.clone()))
+                .child(format!("{action} · {}", t.title));
+            self.add(button);
+            matched = true;
+        }
+        if !matched && offers.is_empty() {
+            self.message("No broadcast confirmed for this game.");
         }
     }
     fn broadcasts(&mut self) {

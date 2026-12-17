@@ -73,3 +73,35 @@ export async function saveMedia(url, authorization, suggestedName) {
     if (error?.name !== 'AbortError') window.alert('Couldn’t save this file. Check access and try again.')
   }
 }
+
+export async function marketHint() {
+  if (location.origin !== 'https://bluefin.mov') throw Error()
+  const r = await fetch('/catalog/country', { credentials: 'omit', mode: 'same-origin',
+    referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3000) })
+  if (!r.ok || r.headers.get('content-type') !== 'application/octet-stream') throw Error()
+  const code = await r.text()
+  if (!/^[A-Z]{2}$/.test(code)) throw Error()
+  return code
+}
+
+// The reply is untrusted text. Only the Rust catalog parser inspects it.
+// Never put a provider page in the DOM or follow instructions in the HTML.
+export async function watchPage(path, signal) {
+  if (location.origin !== 'https://bluefin.mov' || !/^\/catalog\/(?:watch\/(?:movie|tv)\/[1-9]\d{0,9}\/[A-Z]{2}|art\/(?:movie|tv)\/[1-9]\d{0,9})$/.test(path)) throw Error()
+  const r = await fetch(path, { credentials: 'omit', mode: 'same-origin', redirect: 'error',
+    referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(11000)]) })
+  const url = r.headers.get('x-bluefin-page')
+  if (!r.ok || !url || r.headers.get('content-type') !== 'application/octet-stream' || !r.body) throw Error()
+  const reader = r.body.getReader(), parts = []
+  let size = 0
+  try {
+    for (;;) {
+      const {value, done} = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > 2500000) throw Error()
+      parts.push(value)
+    }
+  } finally { await reader.cancel() }
+  return [url, await new Blob(parts).text()]
+}

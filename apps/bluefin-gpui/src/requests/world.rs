@@ -12,14 +12,53 @@ pub(super) struct Browse {
 
 fn topics(shelf: Shelf) -> &'static [&'static str] {
     match shelf {
-        Shelf::Movies | Shelf::Series => &[
-            "Explore",
+        Shelf::Movies => &[
+            "All genres",
             "Drama",
             "Comedy",
             "Thriller",
             "Sci-fi",
             "Animation",
             "Documentary",
+            "Horror",
+            "Romance",
+            "Action",
+            "Disney",
+            "Pixar",
+            "Warner Bros.",
+            "Universal",
+            "Paramount",
+            "A24",
+            "Studio Ghibli",
+            "Netflix",
+            "Prime Video",
+            "Apple TV+",
+            "Disney+",
+            "Hulu",
+        ],
+        Shelf::Series => &[
+            "All genres",
+            "Drama",
+            "Comedy",
+            "Thriller",
+            "Sci-fi",
+            "Animation",
+            "Documentary",
+            "Mystery",
+            "Crime",
+            "Reality",
+            "BBC",
+            "HBO",
+            "NBC",
+            "CBS",
+            "ABC",
+            "FX",
+            "AMC",
+            "Netflix",
+            "Prime Video",
+            "Apple TV+",
+            "Disney+",
+            "Hulu",
         ],
         Shelf::Music => &[
             "Albums",
@@ -50,7 +89,12 @@ impl Browse {
 
     fn query(self) -> Option<String> {
         let topic = match *topics(self.shelf).get(self.topic)? {
-            "Explore" | "Albums" | "Songs" => "",
+            "All genres" | "Explore" | "Albums" | "Songs" => "",
+            "Netflix" => "Netflix",
+            "Universal" => "Universal Pictures",
+            "Disney" => "Walt Disney Pictures",
+            "Prime Video" if self.shelf == Shelf::Movies => "Amazon MGM Studios",
+            "Prime Video" => "Amazon Prime Video",
             "Sci-fi" => "science fiction",
             name => name,
         };
@@ -64,6 +108,21 @@ impl Browse {
         };
         if self.shelf == Shelf::Music {
             return Some(format!(r#"hastemplate:"Infobox {kind}" {kind} -hastemplate:"Infobox film" -hastemplate:"Infobox television" {topic}"#).trim_end().into());
+        }
+        // Match a studio or original broadcaster on the work's own page.
+        // Rights and regional offers are checked separately in its detail.
+        if self.shelf.cinema() && self.topic >= 10 {
+            let field = if self.shelf == Shelf::Series {
+                "network"
+            } else if self.topic >= 17 {
+                "distributor"
+            } else {
+                "studio"
+            };
+            let term = topic.replace('+', r"\+").replace('.', r"\.");
+            return Some(format!(
+                r#"hastemplate:"Infobox {kind}" "{topic}" insource:/{field}[^\n=]*=[^\n]*{term}/i"#
+            ));
         }
         let prefix = if self.shelf == Shelf::Podcasts {
             "podcast "
@@ -174,7 +233,8 @@ impl Bluefin {
         } else {
             "wikimedia"
         };
-        (!topics(shelf).is_empty()
+        (!self.my_library()
+            && !topics(shelf).is_empty()
             && self.parent.is_none()
             && self.query.is_empty()
             && self.marked.is_none()
@@ -191,7 +251,7 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.requests;
-        let country = CountryCode::parse(&self.preferences.country).ok();
+        let country = self.market_hint.country(&self.preferences.country);
         if state.world.is_none_or(|page| page.shelf != shelf)
             || state.market != country
             || !match (&owner, &state.owner) {
@@ -244,7 +304,10 @@ impl Bluefin {
         ink: u32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
-        let page = self.requests.world?;
+        let page = self
+            .requests
+            .world
+            .filter(|p| self.world_shelf() == Some(p.shelf))?;
         let mut bar = div()
             .id("explore-topics")
             .flex()
@@ -267,7 +330,10 @@ impl Bluefin {
     }
 
     pub(crate) fn world_navigation(&self, ink: u32, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let page = self.requests.world?;
+        let page = self
+            .requests
+            .world
+            .filter(|p| self.world_shelf() == Some(p.shelf))?;
         let mut bar = div()
             .flex()
             .flex_wrap()
