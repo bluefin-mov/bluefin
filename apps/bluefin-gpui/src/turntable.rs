@@ -2,7 +2,7 @@
 //! owns playback. No decoded video bytes ever pass through Wasm memory.
 use super::*;
 use g::util::DeviceExt;
-use gpui::{DispatchPhase, MouseButton, Pixels, Point, TouchPhase};
+use gpui::Pixels;
 use gpui_wgpu::{overlay, wgpu as g};
 use std::{
     cell::{Cell, RefCell},
@@ -11,21 +11,24 @@ use std::{
 use wasm_bindgen::JsCast;
 use web_sys::HtmlVideoElement;
 
+#[path = "cabinet_pose.rs"]
+mod cabinet_pose;
+
 #[derive(Default)]
 pub(super) struct Studio {
     pub model: Option<Rc<Model>>,
     loading: bool,
-    pub adjusting: bool,
     pub pan: bool,
-
     pub angle: f32,
     pub zoom: f32,
     pub offset: [f32; 2],
-    drag: Option<(Option<u64>, Point<Pixels>)>,
 }
 impl Studio {
+    pub fn needs_model(&self) -> bool {
+        overlay::available() || self.angle != 0. || self.zoom != 0. || self.offset != [0.; 2]
+    }
     pub fn load(&mut self, cx: &mut Context<Bluefin>) {
-        if self.model.is_some() || self.loading || !overlay::available() {
+        if self.model.is_some() || self.loading || !self.needs_model() {
             return;
         }
         self.loading = true;
@@ -39,15 +42,12 @@ impl Studio {
         .detach();
     }
     pub fn reset(&mut self) {
+        self.pan = false;
         self.offset = [0.; 2];
         self.angle = 0.;
         self.zoom = 0.;
-        self.drag = None;
     }
     pub fn leave(&mut self) {
-        self.adjusting = false;
-
-        self.pan = false;
         self.reset();
         if let Some(model) = &self.model {
             model.pending.set(false);
@@ -60,6 +60,7 @@ pub(super) struct Model {
     verts: Vec<u8>,
     image: Vec<u8>,
     gpu: RefCell<Option<Pass>>,
+    pose: RefCell<Option<cabinet_pose::Pose>>,
     pending: Cell<bool>,
 }
 impl Model {
@@ -81,26 +82,27 @@ impl Model {
             verts: data[8..8 + n].to_vec(),
             image: webp.to_vec(),
             gpu: Default::default(),
+            pose: Default::default(),
             pending: Default::default(),
         })
     }
     pub fn permitted(video: &HtmlVideoElement) -> bool {
-        let w = video.video_width();
-        let h = video.video_height();
-        let url = video.current_src();
-        w > 0
-            && h > 0
-            && w <= 4096
-            && h <= 4096
+        video.video_width() > 0
+            && video.video_height() > 0
             && video.ready_state() >= 2
-            && (url.starts_with("blob:") || video.cross_origin().is_some())
             && !video.has_attribute("data-native-player")
             && !video.has_attribute("data-stream-failed")
             && !video.has_attribute("data-mesh-failed")
-            && overlay::available()
-            && video
-                .owner_document()
-                .is_some_and(|d| d.fullscreen_element().is_none())
+            && !host::television::native(video)
+    }
+    // An opaque broadcaster can forbid sampling without preventing the
+    // rest of the television from using the GPU.
+    pub fn samples(video: &HtmlVideoElement) -> bool {
+        overlay::available()
+            && !video.has_attribute("data-cc-active")
+            && video.video_width() <= 4096
+            && video.video_height() <= 4096
+            && (video.current_src().starts_with("blob:") || video.cross_origin().is_some())
     }
     // Wake GPUI for new decoded frames only. The callback does not keep the
     // player or element alive when a source is removed.
@@ -141,6 +143,8 @@ pub(super) struct Surface {
     pub angle: f32,
     pub lines: bool,
     pub curve: bool,
+    pub lamp: [f32; 4],
+    pub leds: bool,
 }
 impl Surface {
     pub fn submit(self, rect: Bounds<Pixels>, scale: f32) {
@@ -151,7 +155,9 @@ impl Surface {
             if !self.video.is_connected() || !Model::permitted(&self.video) {
                 return;
             }
-            let size = [self.video.video_width(), self.video.video_height()];
+            let source = [self.video.video_width(), self.video.video_height()];
+            let sample = Model::samples(&self.video);
+            let size = if sample { source } else { [1, 1] };
             let dest = target.texture();
             let mut slot = self.model.gpu.borrow_mut();
             if slot.as_ref().is_none_or(|p| {
@@ -169,7 +175,7 @@ impl Surface {
             };
             let w = dest.width() as f32;
             let h = dest.height() as f32;
-            let ratio = size[0] as f32 / size[1] as f32;
+            let ratio = source[0] as f32 / source[1] as f32;
             let (extra_w, extra_h) = super::room::extension(ratio);
             let data = [
                 2. * pos[0] / w - 1.,
@@ -182,19 +188,26 @@ impl Surface {
                 f32::from(self.curve),
                 extra_w,
                 extra_h,
-                if matches!(size[1], 288 | 576 | 1152) {
-                    288.
-                } else {
-                    240.
-                },
+                super::room::Raster::new(
+                    source[1],
+                    width * (0.27 + extra_h) / (0.61 + extra_w),
+                    1.,
+                )
+                .fields,
                 f32::from(self.lines),
+                self.lamp[0],
+                self.lamp[1],
+                self.lamp[2],
+                self.lamp[3],
             ];
-            let mut bytes = [0u8; 48];
+            let mut bytes = [0u8; 64];
             for (b, x) in bytes.chunks_exact_mut(4).zip(data) {
                 b.copy_from_slice(&x.to_le_bytes())
             }
             queue.write_buffer(&p.view, 0, &bytes);
-            if p.last != self.video.current_time() || p.source.as_ref() != Some(&self.video) {
+            if sample
+                && (p.last != self.video.current_time() || p.source.as_ref() != Some(&self.video))
+            {
                 queue.copy_external_image_to_texture(
                     &g::CopyExternalImageSourceInfo {
                         source: g::ExternalImageSource::HTMLVideoElement(self.video.clone()),
@@ -241,6 +254,9 @@ impl Surface {
             pass.set_pipeline(&p.pipeline);
             pass.set_bind_group(0, &p.bind, &[]);
             pass.set_vertex_buffer(0, p.mesh.slice(..));
+            if sample && self.leds {
+                pass.draw(0..6, 1..129);
+            }
             pass.draw(0..(self.model.verts.len() / 16) as u32, 0..1);
         }));
     }
@@ -318,7 +334,7 @@ impl Pass {
                 compilation_options: Default::default(),
                 targets: &[Some(g::ColorTargetState {
                     format: target.format(),
-                    blend: None,
+                    blend: Some(g::BlendState::ALPHA_BLENDING),
                     write_mask: g::ColorWrites::ALL,
                 })],
             }),
@@ -372,7 +388,7 @@ impl Pass {
         };
         let mesh = buffer(&model.verts, g::BufferUsages::VERTEX);
         let view = buffer(
-            &[0; 48],
+            &[0; 64],
             g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
         );
         let bind = d.create_bind_group(&g::BindGroupDescriptor {
@@ -417,55 +433,19 @@ impl Pass {
 }
 
 impl Studio {
-    fn input(
-        &mut self,
-        id: Option<u64>,
-        phase: TouchPhase,
-        p: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-    ) -> bool {
-        if !self.adjusting {
-            return false;
-        }
-        match phase {
-            TouchPhase::Started if self.drag.is_none() && bounds.contains(&p) => {
-                self.drag = Some((id, p));
-                true
-            }
-            TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Cancelled => {
-                let Some((owner, last)) = self.drag else {
-                    return false;
-                };
-                if id != owner {
-                    return false;
-                }
-                if phase == TouchPhase::Moved {
-                    let dx = f32::from(p.x - last.x);
-                    let dy = f32::from(p.y - last.y);
-                    if self.pan {
-                        self.offset[0] = (self.offset[0]
-                            + dx / f32::from(bounds.size.width).max(1.))
-                        .clamp(-0.48, 0.48);
-                        self.offset[1] = (self.offset[1]
-                            + dy / f32::from(bounds.size.height).max(1.))
-                        .clamp(-0.48, 0.48);
-                    } else {
-                        self.angle = (self.angle
-                            - dx / f32::from(bounds.size.width).max(1.) * std::f32::consts::TAU)
-                            .rem_euclid(std::f32::consts::TAU);
-                    }
-                    self.drag = Some((id, p));
-                } else {
-                    self.drag = None;
-                }
-                true
-            }
-            _ => false,
+    pub fn zoom_by(&mut self, step: f32) {
+        self.zoom = (self.zoom + step).clamp(-0.52, 1.24);
+    }
+    pub fn turn(&mut self, dx: f32, dy: f32) {
+        if self.pan {
+            self.offset[0] = (self.offset[0] + dx).clamp(-0.48, 0.48);
+            self.offset[1] = (self.offset[1] + dy).clamp(-0.48, 0.48);
+        } else {
+            self.angle =
+                (self.angle - dx * std::f32::consts::TAU).rem_euclid(std::f32::consts::TAU);
         }
     }
-    pub fn stage(&self, surface: Surface, cabinet_width: f32, cx: &Context<Bluefin>) -> gpui::Div {
-        let owner = cx.weak_entity();
-        let adjusting = self.adjusting;
+    pub fn stage(&self, surface: Surface, cabinet_width: f32) -> gpui::Div {
         let ratio = surface.video.video_width() as f32 / surface.video.video_height().max(1) as f32;
         let (dw, dh) = super::room::extension(ratio);
         let aspect = (0.61 + dw) / (0.467 + dh);
@@ -479,7 +459,8 @@ impl Studio {
                     let height = f32::from(bounds.size.height);
                     let projected =
                         surface.angle.cos().abs() + 0.49 / (0.61 + dw) * surface.angle.sin().abs();
-                    let fit = (width.min(cabinet_width) / projected.max(1.))
+                    let fit = (width / projected.max(1.))
+                        .min(cabinet_width)
                         .min(height * aspect)
                         .max(1.);
                     let size = (fit * scale).min(height * aspect).max(1.);
@@ -492,109 +473,55 @@ impl Studio {
                     rect.origin.x += px((width - size) * 0.5 + ox);
                     rect.origin.y += px(oy);
                     rect.size.width = px(size);
-                    surface.submit(rect, w.scale_factor());
-                    if !adjusting {
-                        return;
+                    if !Model::samples(&surface.video) {
+                        // Project the decoder plane onto the front of the cabinet
+                        // without requesting access to any protected pixels.
+                        let unit = size / (0.61 + dw);
+                        let cosine = surface.angle.cos();
+                        let screen_size =
+                            gpui::size(px((0.36 + dw) * unit), px((0.27 + dh) * unit));
+                        let center = rect.center()
+                            + gpui::point(
+                                px(unit * (-0.065402 * cosine - 0.19 * surface.angle.sin())),
+                                px(-0.030781 * unit),
+                            );
+                        let aperture = Bounds::new(
+                            center - gpui::point(screen_size.width * 0.5, screen_size.height * 0.5),
+                            screen_size,
+                        );
+                        host::place_video(&surface.video, aperture, 0.);
+                        let raster = surface.lines.then(|| {
+                            room::Raster::new(
+                                surface.video.video_height(),
+                                f32::from(screen_size.height),
+                                w.scale_factor(),
+                            )
+                        });
+                        host::set_tube(&surface.video, raster, surface.curve, true, surface.lamp);
+                        host::turn_tube(&surface.video, cosine);
                     }
-                    let contact = move |id: Option<u64>,
-                                        phase: TouchPhase,
-                                        p: Point<Pixels>,
-                                        w: &mut Window,
-                                        cx: &mut App| {
-                        if owner
-                            .update(cx, |ui, cx| {
-                                let used = ui.room.studio.input(id, phase, p, bounds);
-                                if used {
-                                    cx.notify();
-                                }
-                                used
-                            })
-                            .unwrap_or(false)
-                        {
-                            w.prevent_default();
-                            cx.stop_propagation()
+                    if overlay::available() {
+                        surface.submit(rect, w.scale_factor());
+                    } else {
+                        let mut cached = surface.model.pose.borrow_mut();
+                        if cached.is_none() {
+                            *cached = cabinet_pose::Pose::new(&surface.model.image);
                         }
-                    };
-                    let finger = contact.clone();
-                    w.on_mouse_event(move |e: &gpui::TouchEvent, phase, w, cx| {
-                        if phase == DispatchPhase::Capture {
-                            finger(Some(e.id.0), e.phase, e.position, w, cx)
+                        if let Some(pose) = cached.as_mut() {
+                            pose.paint(
+                                &surface.model.verts,
+                                surface.angle,
+                                ratio,
+                                rect,
+                                surface.lamp,
+                                w,
+                            );
                         }
-                    });
-                    let down = contact.clone();
-                    w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, w, cx| {
-                        if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                            down(None, TouchPhase::Started, e.position, w, cx)
-                        }
-                    });
-                    let up = contact.clone();
-                    w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, w, cx| {
-                        if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                            up(None, TouchPhase::Ended, e.position, w, cx)
-                        }
-                    });
-                    w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
-                        if phase == DispatchPhase::Capture
-                            && e.pressed_button == Some(MouseButton::Left)
-                        {
-                            contact(None, TouchPhase::Moved, e.position, w, cx)
-                        }
-                    });
+                    }
                 },
             )
             .absolute()
             .inset_0(),
         )
-    }
-    pub fn controls(&self, cx: &mut Context<Bluefin>) -> gpui::Div {
-        let chip = |label: &'static str, active: bool| {
-            div()
-                .id(label)
-                .cursor_pointer()
-                .rounded_full()
-                .text_sm()
-                .h(px(40.))
-                .min_w(px(37.))
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(if active {
-                    rgb(PERIWINKLE)
-                } else {
-                    rgba(0x131f2eee)
-                })
-                .text_color(if active {
-                    rgb(NAVY)
-                } else {
-                    rgb(material::PAPER)
-                })
-                .child(label)
-        };
-        let mut row = div().flex().items_center().h(px(40.)).gap_1();
-        for (i, name) in ["Turn", "Move", "−", "+", "Reset", "Done"]
-            .into_iter()
-            .enumerate()
-        {
-            row = row.child(
-                chip(name, (i == 0 && !self.pan) || (i == 1 && self.pan)).on_click(cx.listener(
-                    move |ui, _, _, cx| {
-                        let s = &mut ui.room.studio;
-                        match i {
-                            0 | 1 => s.pan = i == 1,
-                            2 => s.zoom = (s.zoom - 0.16).max(-0.52),
-                            3 => s.zoom = (s.zoom + 0.16).min(1.24),
-                            4 => s.reset(),
-                            _ => {
-                                s.adjusting = false;
-                                s.drag = None;
-                            }
-                        }
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-        row
     }
 }

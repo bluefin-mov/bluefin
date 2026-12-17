@@ -1,0 +1,56 @@
+<style>
+#bf-room{position:fixed;inset:0;z-index:36;background:#06080c;touch-action:none;user-select:none;-webkit-user-select:none;color:#f6f4ef;font:600 13px/1.25 Inter,system-ui,sans-serif}
+#bf-room canvas{display:block!important;width:100%!important;height:100%!important;position:absolute!important;inset:0!important;cursor:grab;touch-action:none}
+#bf-room canvas:active{cursor:grabbing}
+#bf-room section{width:auto;position:absolute;left:max(6px,env(safe-area-inset-left));right:max(6px,env(safe-area-inset-right));display:flex;gap:5px;align-items:center;justify-content:center;flex-wrap:wrap;transition:opacity .25s ease;pointer-events:none}
+#bf-room section:first-of-type{top:max(8px,env(safe-area-inset-top));justify-content:space-between}
+#bf-room section:last-of-type{bottom:max(10px,env(safe-area-inset-bottom))}
+#bf-room div{display:flex;gap:2px;border-radius:28px;background:#07182894;backdrop-filter:blur(13px) saturate(130%);-webkit-backdrop-filter:blur(13px) saturate(130%);padding:3px;pointer-events:auto}
+#bf-room button{appearance:none;cursor:pointer;color:inherit;font:inherit;padding:0 10px;height:41px;min-width:37px;border-radius:24px;border:1px solid #c3d3e22b;border-top-color:#dce9ff9e;background:linear-gradient(150deg,#abbcd334,#17223221)}
+#bf-room button span{pointer-events:none}
+#bf-room button:active,#bf-room [aria-pressed=true]{background:#8088a581}
+#bf-room button[hidden],#bf-room:not([data-tv]) [data-tv],#bf-room[data-tv] [data-radio]{display:none}
+#bf-room[data-idle] section:not(:has(:focus-visible)){opacity:0}
+#bf-room[data-idle] section:not(:has(:focus-visible)) *{pointer-events:none}
+#bf-room p{position:absolute;left:50%;top:24%;transform:translate(-50%,-50%);padding:10px 15px;max-width:83%;width:max-content;pointer-events:none;border-radius:18px;background:#071828c9;text-align:center}
+#bf-room p:empty{display:none}
+@media(max-width:430px){#bf-room button{font-size:12px;padding:0 7px;min-width:32px}}
+@media(prefers-reduced-motion:reduce){#bf-room section{transition:none}}
+#bf-room aside{display:none;position:absolute;z-index:2;left:50%;top:50%;transform:translate(-50%,-50%);width:min(94%,358px);max-height:94%;overflow:auto;touch-action:pan-y;border-radius:24px;padding:17px;color:#f5f4f1;background:#091725ee;border:1px solid #c5d9ec45;box-shadow:0 12px 50px #0007;text-align:center}
+#bf-room[data-party] aside{display:block}
+#bf-room aside strong,#bf-room aside span,#bf-room aside output{display:block;margin-bottom:9px}
+#bf-room aside strong{font-size:18px}
+#bf-room aside span{font-weight:400;line-height:1.4;color:#d7dbe4}
+#bf-room input{width:100%;background:#020712a3;border:1px solid #ffffff40;color:white;border-radius:12px;padding:10px;user-select:text;-webkit-user-select:text;font-size:16px;margin-bottom:11px}
+#bf-room aside button{margin:3px}
+#bf-room:not([data-owner]) [data-key=copy],#bf-room[data-connected] [data-new],#bf-room[data-connected]:not([data-owner]) input,#bf-room:not([data-connected]) [data-key=leave],#bf-room:not([data-count]) [data-key=mic],#bf-room:not([data-speaking]) .open-mic,#bf-room[data-speaking] .closed-mic{display:none}
+#bf-room[data-speaking] [data-key=mic]{background:#9b3730}
+#bf-room[data-speaking] section:first-of-type{opacity:1}
+#bf-room[data-speaking] section:first-of-type *{pointer-events:auto}
+#bf-room [data-key=party]{min-width:78px}
+@media(max-width:440px){#bf-room section:first-of-type{justify-content:center}#bf-room button{height:39px}}
+#bf-room[data-count="1"] [data-key=mic]{display:none}
+#bf-room button[disabled]{cursor:default;color:#c4ccda}
+@media(min-width:650px) and (orientation:landscape){
+#bf-room section:first-of-type{justify-content:flex-start}
+#bf-room section:first-of-type div:last-child{margin-left:auto}
+}
+</style>
+<canvas aria-label="Listening room. Drag to look around. Arrow keys walk."></canvas>
+<section><div><button data-key="close">Back to player</button></div>
+<div><button data-key="party">Together</button><button data-key="mic"><span class="closed-mic">Mic off</span><span class="open-mic">Mic on</span></button></div>
+<div><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button><button data-key="home">Center</button></div></section>
+<aside aria-label="Watch together">
+<strong>Bluefin Connect</strong>
+<span>Open the same title on each device. Share the private code with up to four guests. Everyone can move and adjust the room. Voice is off until you turn on your mic.</span>
+<input aria-label="Private room code" maxlength="150" placeholder="Paste a room code" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off">
+<output aria-live="polite"></output>
+<button data-new data-key="host">Host room</button><button data-new data-key="join">Join</button><button data-key="copy">Copy code</button><button data-key="leave">Leave</button><button data-key="party">Done</button>
+</aside>
+<p role="status">Loading room…</p>
+<section>
+<div><button data-key="reverse" aria-label="Previous cabinet">‹</button><button data-key="play">Pause</button><button data-key="next" aria-label="Next cabinet">›</button><button data-key="spin">Rear</button><button data-key="near" aria-label="Step closer">+</button><button data-key="far" aria-label="Step back">−</button></div>
+<div data-tv><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button><button data-key="led">LED</button><button data-key="native">Native</button></div>
+<div data-radio><button data-key="quieter">Vol −</button><button data-key="louder">Vol +</button></div>
+<div><button data-key="power">Lights</button><button data-key="dim" aria-label="Dim room">−</button><button data-key="color">Color</button><button data-key="bright" aria-label="Brighten room">+</button><button data-key="auto">Auto</button></div>
+</section>

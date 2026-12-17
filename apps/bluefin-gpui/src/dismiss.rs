@@ -159,6 +159,33 @@ pub(super) fn listener(cx: &Context<Bluefin>) -> gpui::Div {
         gpui::canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
+                let mouse = owner.clone();
+                let album = move |phase, p, cx: &mut gpui::App| {
+                    mouse
+                        .update(cx, |ui, cx| {
+                            if ui.music.expanded()
+                                && ui.can_pull_player()
+                                && !ui.tuner.adjusting()
+                                && ui.music.swipe_album(None, phase, p)
+                            {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                };
+                let down = album.clone();
+                w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture && e.button == gpui::MouseButton::Left
+                    {
+                        down(gpui::TouchPhase::Started, e.position, cx)
+                    }
+                });
+                w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture && e.button == gpui::MouseButton::Left
+                    {
+                        album(gpui::TouchPhase::Ended, e.position, cx)
+                    }
+                });
                 w.on_mouse_event(move |e: &gpui::TouchEvent, phase, w, cx| {
                     if phase != gpui::DispatchPhase::Capture {
                         return;
@@ -176,13 +203,24 @@ pub(super) fn listener(cx: &Context<Bluefin>) -> gpui::Div {
                             return;
                         }
                         if ui.player.is_some() && (ui.scrubbing() || ui.tuner.adjusting()) {
+                            ui.music.album_drag = None;
                             ui.pull = Pull::default();
                             return;
                         }
                         #[cfg(target_family = "wasm")]
-                        if ui.room.studio.adjusting && ui.room.heritage() {
+                        if ui.room.studio.pan && ui.room.heritage() && !ui.music.expanded() {
                             ui.pull = Pull::default();
                             ui.room.swipe = None;
+                            return;
+                        }
+                        if ui.music.expanded()
+                            && ui.can_pull_player()
+                            && ui.music.swipe_album(Some(e.id.0), e.phase, e.position)
+                        {
+                            ui.pull = Pull::default();
+                            w.prevent_default();
+                            cx.stop_propagation();
+                            cx.notify();
                             return;
                         }
                         if ui.playing.as_ref().is_some_and(|t| t.screen_media()) {

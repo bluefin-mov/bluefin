@@ -41,6 +41,7 @@ impl Display {
 // limit rather than aliasing a subpixel raster into broad moiré bands.
 #[derive(Clone, Copy)]
 pub(super) struct Raster {
+    pub fields: f32,
     pub pitch: f32,
     pub shade: f32,
 }
@@ -50,14 +51,22 @@ impl Raster {
             288 | 576 | 1152 => 288.,
             _ => 240.,
         };
-        let pitch = height.max(1.) / lines;
+        // Below the original field resolution group adjacent lines into
+        // one beam. A minimum of three device samples resolves the bright
+        // core and the two shoulders without shimmering or vanishing.
+        let fields = f32::min(lines, (height * density.max(1.) / 3.).floor().max(1.));
+        let pitch = height.max(1.) / fields;
         let samples = pitch * density.max(1.);
         let aperture = std::f32::consts::PI / samples.max(1.);
         let modulation = 2. * (-2. * (std::f32::consts::PI * 0.335).powi(2)).exp();
         let contrast = modulation * aperture.sin() / aperture;
         let fade = ((samples - 1.7) / 0.65).clamp(0., 1.);
         let shade = (1. - ((1. - contrast) / (1. + contrast)).powf(1. / 2.2)) * fade;
-        Self { pitch, shade }
+        Self {
+            fields,
+            pitch,
+            shade,
+        }
     }
 }
 
@@ -116,21 +125,32 @@ fn auditorium() -> Arc<gpui::Image> {
     }).clone()
 }
 
-const HUES: [u32; 5] = [0xffb458, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
+// Approximate 2700 K blackbody, normalized to the sRGB gamut.
+const HUES: [u32; 5] = [0xffa75b, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
 pub(super) struct Room {
     #[cfg(target_family = "wasm")]
     pub(super) studio: crate::turntable::Studio,
     pub output_help: bool,
+    pub environment: listening::Environment,
+    #[cfg(target_family = "wasm")]
+    pub gallery: Option<crate::space::Gallery>,
+    #[cfg(target_family = "wasm")]
+    pub radio_style: usize,
     hue: usize,
     level: u8,
     previous: u8,
+    auto_white: bool,
+    daylight: u32,
+    clock: Option<gpui::Task<()>>,
+    pub leds: bool,
+    pub halo: crate::backlight::Halo,
     current: String,
     automatic: Display,
     view: Display,
     manual: bool,
-    lines: bool,
+    pub(super) lines: bool,
     #[cfg(target_family = "wasm")]
-    curved: bool,
+    pub(super) curved: bool,
     pub swipe: Option<(u64, f32, f32)>,
     pub meters: bool,
     #[cfg(target_family = "wasm")]
@@ -139,9 +159,19 @@ pub(super) struct Room {
 impl Default for Room {
     fn default() -> Self {
         Self {
+            environment: Default::default(),
+            #[cfg(target_family = "wasm")]
+            gallery: None,
+            #[cfg(target_family = "wasm")]
+            radio_style: 4,
             hue: 0,
             level: 3,
             previous: 3,
+            daylight: HUES[0],
+            auto_white: true,
+            clock: None,
+            leds: false,
+            halo: Default::default(),
             #[cfg(target_family = "wasm")]
             studio: Default::default(),
             output_help: false,
@@ -164,22 +194,150 @@ impl Tile {
         self.shelf == Shelf::Live || self.shelf.cinema() || self.plan["item"]["kind"] == "movie"
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum Light {
+    Power,
+    Dim,
+    Color,
+    Brighter,
+    Auto,
+    Led,
+}
 impl Room {
+    pub(crate) fn adjust(&mut self, key: Light) {
+        match key {
+            Light::Power => {
+                if self.level == 0 {
+                    self.level = self.previous
+                } else {
+                    self.previous = self.level;
+                    self.level = 0
+                }
+            }
+            Light::Dim => self.level = self.level.saturating_sub(1),
+            Light::Brighter => self.level = (self.level + 1).min(5),
+            Light::Color => {
+                self.auto_white = false;
+                self.hue = (self.hue + 1) % HUES.len();
+                self.level = self.level.max(1);
+            }
+            Light::Auto => {
+                self.auto_white = !self.auto_white;
+                self.clock = None;
+                if self.auto_white && self.level == 0 {
+                    self.level = self.previous;
+                }
+            }
+            Light::Led => {
+                self.leds = !self.leds;
+                self.halo.clear();
+            }
+        }
+    }
+
+    // Local wall clock only. No location, account or smart-home access.
+    fn white_at(minute: u32) -> u32 {
+        let points = [
+            (0, 0xff8a3a_u32),
+            (330, 0xff8a3a),
+            (420, HUES[0]),
+            (600, 0xffdec1),
+            (780, 0xfff4ea),
+            (960, 0xffe3cb),
+            (1170, HUES[0]),
+            (1350, 0xff8a3a),
+            (1440, 0xff8a3a),
+        ];
+        for pair in points.windows(2) {
+            let ((start, a), (end, b)) = (pair[0], pair[1]);
+            if minute <= end {
+                let f = (minute - start) as f32 / (end - start) as f32;
+                let t = f * f * (3. - 2. * f);
+                let blend = |shift: u32| {
+                    let value = |v: u32| ((v >> shift) & 255) as f32;
+                    ((value(a) * (1. - t) + value(b) * t).round() as u32) << shift
+                };
+                return blend(16) | blend(8) | blend(0);
+            }
+        }
+        HUES[0]
+    }
+    pub fn refresh_light(&mut self, cx: &mut Context<Bluefin>) {
+        if !self.auto_white || self.level == 0 || self.clock.is_some() {
+            return;
+        }
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        self.daylight = Self::white_at(now.hour() * 60 + now.minute());
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs((60 - now.second()).into()));
+        self.clock = Some(cx.spawn(async move |weak, cx| {
+            timer.await;
+            weak.update(cx, |ui, cx| {
+                ui.room.clock = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+    #[cfg(target_family = "wasm")]
+    pub fn skin_index(&self) -> usize {
+        Display::ALL
+            .iter()
+            .position(|view| *view == self.view)
+            .unwrap_or_default()
+    }
     pub(super) fn heritage(&self) -> bool {
         self.view == Display::Heritage
     }
     pub fn color(&self) -> u32 {
-        HUES[self.hue]
+        if self.auto_white {
+            self.daylight
+        } else {
+            HUES[self.hue]
+        }
     }
     pub fn light(&self, alpha: u32) -> gpui::Rgba {
         rgba((self.color() << 8) | (alpha * self.level as u32 / 5))
     }
-    pub fn wall(&self) -> gpui::Background {
-        linear_gradient(
-            147.,
-            linear_color_stop(self.light(87), 0.),
-            linear_color_stop(self.light(8), 0.91),
-        )
+    pub fn lamp(&self) -> [f32; 4] {
+        let c = self.color();
+        [
+            ((c >> 16) & 255) as f32 / 255.,
+            ((c >> 8) & 255) as f32 / 255.,
+            (c & 255) as f32 / 255.,
+            self.level as f32 / 5.,
+        ]
+    }
+    pub fn wall(
+        &self,
+        cabinets: &mut cabinets::Cabinets,
+        w: &Window,
+        cx: &mut Context<Bluefin>,
+    ) -> gpui::Div {
+        self.environment.wall(self.lamp(), cabinets, w, cx)
+    }
+    pub fn choose_tv_room(&mut self) {
+        use cabinets::Cabinet;
+        self.environment.scene = Some(match self.view {
+            Display::Heritage => Cabinet::Den,
+            Display::Tube => Cabinet::Parlor,
+            Display::Studio => Cabinet::Loft,
+            _ => Cabinet::Cinema,
+        });
+    }
+    pub fn spill(&self) -> gpui::Div {
+        let dim = (5 - self.level) as u32;
+        div()
+            .absolute()
+            .inset_0()
+            .bg(linear_gradient(
+                142.,
+                linear_color_stop(self.light(58), 0.),
+                linear_color_stop(rgba(0x05091300 | (22 + dim * 24)), 1.),
+            ))
+            .child(div().absolute().inset_0().bg(rgba(0x05091200 | dim * 14)))
     }
     pub fn change(&mut self, direction: isize) {
         #[cfg(target_family = "wasm")]
@@ -194,6 +352,7 @@ impl Room {
     }
     pub fn select(&mut self, id: &str, aspect: f32) {
         if self.current != id {
+            self.halo.clear();
             self.manual = false;
             #[cfg(target_family = "wasm")]
             self.studio.leave();
@@ -204,85 +363,28 @@ impl Room {
             self.view = self.automatic;
         }
     }
-    pub fn controls(&self, radio: bool, cx: &Context<Bluefin>) -> gpui::Div {
-        let step = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(40.))
-                .min_w(px(40.))
-                .rounded_full()
-                .cursor_pointer()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(material::PAPER))
-                .hover(|d| d.bg(rgba((SILVER << 8) | 40)))
-                .child(label)
-        };
-        let mut row = div()
-            .flex()
+    fn step(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
             .flex_none()
+            .flex()
             .items_center()
+            .justify_center()
+            .h(px(40.))
+            .min_w(px(36.))
             .rounded_full()
-            .px_1()
-            .bg(rgba(0x071828cf))
-            .child(
-                step("lights", if self.level == 0 { "On" } else { "Off" }).on_click(cx.listener(
-                    |ui, _, _, cx| {
-                        ui.room.level = if ui.room.level == 0 {
-                            ui.room.previous
-                        } else {
-                            ui.room.previous = ui.room.level;
-                            0
-                        };
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                step("dimmer", "−")
-                    .text_lg()
-                    .on_click(cx.listener(|ui, _, _, cx| {
-                        ui.room.level = ui.room.level.saturating_sub(1);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("hue")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(40.))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .size(px(23.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(rgb(self.color()))
-                            .bg(self.light(255)),
-                    )
-                    .on_click(cx.listener(|ui, _, _, cx| {
-                        ui.room.hue = (ui.room.hue + 1) % HUES.len();
-                        ui.room.level = ui.room.level.max(1);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                step("brighter", "+")
-                    .text_lg()
-                    .on_click(cx.listener(|ui, _, _, cx| {
-                        ui.room.level = (ui.room.level + 1).min(5);
-                        cx.notify();
-                    })),
-            );
+            .cursor_pointer()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(material::PAPER))
+            .hover(|d| d.bg(rgba((SILVER << 8) | 40)))
+            .child(label)
+    }
+    pub fn controls(&self, radio: bool, glass: bool, cx: &Context<Bluefin>) -> gpui::Div {
+        let mut row = self.lights(glass, false, !radio, cx);
         if radio {
             row = row.child(
-                step("meters", "Meters")
+                Self::step("meters", "Meters")
                     .px_2()
                     .when(self.meters, |d| d.text_color(rgb(self.color())))
                     .on_click(cx.listener(|ui, _, _, cx| {
@@ -293,7 +395,7 @@ impl Room {
             #[cfg(target_family = "wasm")]
             {
                 row = row.child(
-                    step("static", "Hiss")
+                    Self::step("static", "Hiss")
                         .px_1()
                         .when(self.hiss, |d| d.text_color(rgb(self.color())))
                         .on_click(cx.listener(|ui, _, _, cx| {
@@ -304,7 +406,7 @@ impl Room {
             }
         } else {
             row = row.child(
-                step("views", self.view.label())
+                Self::step("views", self.view.label())
                     .px_2()
                     .on_click(cx.listener(|ui, _, _, cx| {
                         ui.room.change(1);
@@ -314,9 +416,118 @@ impl Room {
         }
         row
     }
+    pub(crate) fn lights(
+        &self,
+        glass: bool,
+        vertical: bool,
+        video: bool,
+        cx: &Context<Bluefin>,
+    ) -> gpui::Div {
+        let row =
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded_full()
+                .when(vertical, |d| d.flex_col().py_1())
+                .when(!vertical, |d| d.px_1())
+                .relative()
+                .when(glass, |d| d.child(material::navigation(1000., SILVER)))
+                .when(!glass, |d| d.bg(rgba(0x071828cf)))
+                .child(
+                    Self::step("lights", if self.level == 0 { "On" } else { "Off" }).on_click(
+                        cx.listener(|ui, _, _, cx| {
+                            ui.room.adjust(Light::Power);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    Self::step("dimmer", "−")
+                        .text_lg()
+                        .on_click(cx.listener(|ui, _, _, cx| {
+                            ui.room.adjust(Light::Dim);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("hue")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(40.))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .size(px(23.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(rgb(self.color()))
+                                .bg(self.light(255)),
+                        )
+                        .on_click(cx.listener(|ui, _, _, cx| {
+                            ui.room.adjust(Light::Color);
+                            cx.notify();
+                        })),
+                )
+                .child(Self::step("brighter", "+").text_lg().on_click(cx.listener(
+                    |ui, _, _, cx| {
+                        ui.room.adjust(Light::Brighter);
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    Self::step("auto-white", "Auto")
+                        .min_w(px(44.))
+                        .when(self.auto_white, |d| {
+                            d.bg(rgba(0xffffff21)).text_color(rgb(self.color()))
+                        })
+                        .on_click(cx.listener(|ui, _, _, cx| {
+                            ui.room.adjust(Light::Auto);
+                            cx.notify();
+                        })),
+                )
+                .when(video, |d| {
+                    d.child(
+                        Self::step("backlight", "LED")
+                            .min_w(px(40.))
+                            .when(self.leds, |d| {
+                                d.bg(rgba(0xffffff28)).text_color(rgb(0xb5f3fc))
+                            })
+                            .on_click(cx.listener(|ui, _, _, cx| {
+                                ui.room.adjust(Light::Led);
+                                cx.notify();
+                            })),
+                    )
+                });
+        #[cfg(target_family = "wasm")]
+        let row = row.when(!video, |d| {
+            d.child(
+                Self::step("listen-room", "Room")
+                    .px_1()
+                    .on_click(cx.listener(|ui, _, _, cx| ui.enter_room(cx))),
+            )
+        });
+        row
+    }
 }
 
 impl Bluefin {
+    #[cfg(target_family = "wasm")]
+    pub(super) fn tv_only(&self, w: &Window) -> bool {
+        let _ = w;
+        self.video_element().is_some_and(|v| {
+            v.get_attribute("data-native-player").as_deref() != Some("inline")
+                && !v.has_attribute("data-stream-failed")
+                && v.error().is_none()
+        })
+    }
+    #[cfg(target_family = "wasm")]
+    pub(super) fn expanded_tv(&self) -> bool {
+        self.video_element()
+            .is_some_and(|v| host::television::expanded(&v))
+    }
     pub(super) fn picture_aspect(&self) -> f32 {
         #[cfg(target_family = "wasm")]
         if let Some(v) = self.video_element() {
@@ -351,7 +562,11 @@ impl Bluefin {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .bg(rgba((NAVY << 8) | 166))
+                .relative()
+                .when(self.preferences.glass, |d| {
+                    d.child(material::navigation(1000., SILVER))
+                })
+                .when(!self.preferences.glass, |d| d.bg(rgba((NAVY << 8) | 166)))
                 .text_lg()
                 .child(label)
         };
@@ -443,12 +658,28 @@ impl Bluefin {
             };
         let hints = height > 490.;
         let show_controls = hints || tube || self.room.manual;
-        let max_w = (width - 24. - rim * 2. - speaker).max(1.);
-        let max_h =
-            (height - 126. - if show_controls { 44. } else { 0. } - extra - rim * 2.).max(1.);
+        #[cfg(target_family = "wasm")]
+        let web_set = self.tv_only(w) && !failed;
+        #[cfg(not(target_family = "wasm"))]
+        let web_set = false;
+        let (max_w, max_h) = if web_set {
+            (
+                (width - rim * 2. - speaker).max(1.),
+                (height - rim * 2. - if panel { 13. } else { 0. }).max(1.),
+            )
+        } else {
+            (
+                (width - 24. - rim * 2. - speaker).max(1.),
+                (height - 126. - if show_controls { 44. } else { 0. } - extra - rim * 2.).max(1.),
+            )
+        };
         let (dx, dy) = extension(ratio);
         let (dw, dh) = (dx * 2000., dy * 2000.);
         let (cab_w, cab_h) = fit(max_w, max_h, (1220. + dw) / (934. + dh));
+        self.room
+            .environment
+            .desk
+            .set(0.5 + (cab_h * 0.49 - if web_set { 0. } else { 54. }) / height.max(1.));
         let unit = cab_w / (1220. + dw);
         let has_cabinet = heritage.is_some();
         let (sw, sh) = if has_cabinet {
@@ -474,16 +705,15 @@ impl Bluefin {
         let _ = moving;
         #[cfg(target_family = "wasm")]
         if let Some(video) = self.video_element() {
+            let lamp = self.room.lamp();
             let preview = if moving { self.slide.preview } else { None };
             screen = screen.child(
                 gpui::canvas(
                     |_, _, _| (),
-                    move |b, _, _, _| {
+                    move |b, _, _window, _| {
                         let native = video.get_attribute("data-native-player");
                         if native.as_deref() == Some("fullscreen")
-                            || video
-                                .owner_document()
-                                .is_some_and(|d| d.fullscreen_element().is_some())
+                            || host::television::native(&video)
                         {
                             host::clear_tube(&video);
                             return;
@@ -509,7 +739,7 @@ impl Bluefin {
                                     web_sys::window().map_or(1., |w| w.device_pixel_ratio() as f32),
                                 )
                             });
-                            host::set_tube(&video, raster, curved, has_cabinet);
+                            host::set_tube(&video, raster, curved, has_cabinet, lamp);
                         } else {
                             host::clear_tube(&video);
                         }
@@ -602,7 +832,7 @@ impl Bluefin {
                         .left(px(119.197 * unit))
                         .child(screen),
                 )
-                .child(frame)
+                .child(frame.child(self.room.spill()))
                 .child(
                     knob("cabinet-display", 150.).on_click(cx.listener(|ui, _, _, cx| {
                         ui.room.change(1);
@@ -642,6 +872,16 @@ impl Bluefin {
                     ))
                 })
                 .child(screen);
+            if rim >= 5. && view != Display::Plain {
+                let mark = (rim * 0.87).min(17.);
+                set = set.relative().child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.))
+                        .left(px((sw + rim * 2. - mark) * 0.5))
+                        .child(fin(mark, SILVER)),
+                );
+            }
             if tube {
                 let mut grille = div()
                     .flex()
@@ -759,19 +999,20 @@ impl Bluefin {
         let can_project = !moving
             && !failed
             && has_cabinet
+            && self.room.studio.needs_model()
             && self.room.studio.model.is_some()
             && self
                 .video_element()
                 .as_ref()
                 .is_some_and(turntable::Model::permitted);
         #[cfg(target_family = "wasm")]
-        let projecting = can_project;
-        #[cfg(target_family = "wasm")]
-        if projecting
+        if can_project
             && let (Some(model), Some(video)) = (&self.room.studio.model, self.video_element())
         {
-            host::mesh_surface(&video);
-            model.wake(&video, cx);
+            if turntable::Model::samples(&video) {
+                host::mesh_surface(&video);
+                model.wake(&video, cx);
+            }
             set = self.room.studio.stage(
                 turntable::Surface {
                     model: model.clone(),
@@ -779,12 +1020,91 @@ impl Bluefin {
                     angle: self.room.studio.angle,
                     lines,
                     curve: curved,
+                    lamp: self.room.lamp(),
+                    leds: self.room.leds,
                 },
                 cab_w,
-                cx,
             );
         } else if let Some(video) = self.video_element() {
             host::native_surface(&video);
+            if !web_set || moving || video.has_attribute("data-native-player") {
+                host::television::hide(&video);
+                video.set_controls(!web_set || video.has_attribute("data-native-player"));
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        let direct = can_project
+            && self
+                .video_element()
+                .as_ref()
+                .is_some_and(turntable::Model::samples);
+        #[cfg(not(target_family = "wasm"))]
+        let (direct, can_project) = (false, false);
+        if self.room.leds && !direct && !failed && !moving {
+            let (gw, gh) = if has_cabinet {
+                (cab_w, cab_h)
+            } else if theater {
+                (sw / 0.816, sh / 0.732)
+            } else {
+                (sw + 2. * rim + speaker, sh + 2. * rim)
+            };
+            let light = self.backlight(gw, gh, cx);
+            set = div()
+                .relative()
+                .when(can_project, |d| d.size_full())
+                .when(!can_project, |d| d.flex_none())
+                .child(light)
+                .child(set);
+        }
+        #[cfg(target_family = "wasm")]
+        if web_set && let Some(video) = self.video_element() {
+            let base = if has_cabinet {
+                cab_h
+            } else if theater {
+                sh / 0.732
+            } else {
+                sh + 2. * rim
+            };
+            self.room
+                .environment
+                .desk
+                .set(0.5 + base * 0.49 / height.max(1.));
+            let options = host::television::Options {
+                lines,
+                curved,
+                tube,
+                model: has_cabinet,
+                pan: self.room.studio.pan,
+                skin: view.label(),
+                lamp: self.room.color(),
+                level: self.room.level,
+                auto: self.room.auto_white,
+                led: self.room.leds,
+            };
+            return div()
+                .size_full()
+                .flex()
+                .relative()
+                .items_center()
+                .justify_center()
+                .child(set)
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |_, _, w, _| {
+                            if moving
+                                || video.has_attribute("data-native-player")
+                                || host::television::native(&video)
+                            {
+                                host::television::hide(&video);
+                            } else {
+                                host::television::place(&video, visible_area(w), options);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
         }
         let mut extras = div()
             .flex()
@@ -792,8 +1112,8 @@ impl Bluefin {
             .justify_center()
             .gap_2()
             .flex_none()
-            .h(px(36.));
-        if tube {
+            .h(px(if web_set { 100. } else { 36. }));
+        if tube && !(cfg!(target_family = "wasm") && has_cabinet) {
             extras = extras.child(
                 div()
                     .id("scanlines")
@@ -818,7 +1138,7 @@ impl Bluefin {
             );
         }
         #[cfg(target_family = "wasm")]
-        if tube {
+        if tube && !(cfg!(target_family = "wasm") && has_cabinet) {
             extras = extras.child(
                 div()
                     .id("curvature")
@@ -831,7 +1151,7 @@ impl Bluefin {
                     .text_sm()
                     .bg(rgba(0x151e2bee))
                     .text_color(rgb(if curved { self.room.color() } else { SILVER }))
-                    .child("Curve")
+                    .child(if curved { "Curve on" } else { "Curve off" })
                     .on_click(cx.listener(|ui, _, _, cx| {
                         ui.room.curved = !ui.room.curved;
                         cx.notify();
@@ -868,74 +1188,27 @@ impl Bluefin {
             extras = extras.child(div().text_sm().child("Playback unavailable"));
         }
         #[cfg(target_family = "wasm")]
-        if can_project {
-            if self.room.studio.adjusting {
-                extras = self.room.studio.controls(cx);
-            } else {
-                let button = |id: &'static str, title: &'static str| {
-                    div()
-                        .id(id)
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .h(px(36.))
-                        .px_2()
-                        .text_sm()
-                        .bg(rgba(0x151e2bee))
-                        .child(title)
-                };
-                if projecting {
-                    extras = extras.child(button("placement", "3D").on_click(cx.listener(
-                        |ui, _, _, cx| {
-                            ui.room.studio.adjusting = true;
-                            cx.notify();
-                        },
-                    )));
-                }
-            }
-        }
-        #[cfg(target_family = "wasm")]
         if has_cabinet
-            && !self.room.studio.adjusting
             && !moving
             && let Some(video) = self.video_element()
+            && video.get_attribute("data-native-player").as_deref() == Some("inline")
         {
-            if video.get_attribute("data-native-player").as_deref() == Some("inline") {
-                extras = extras.child(
-                    div()
-                        .id("return-television")
-                        .cursor_pointer()
-                        .px_2()
-                        .h(px(36.))
-                        .flex()
-                        .items_center()
-                        .rounded_full()
-                        .bg(rgb(NAVY))
-                        .child("Back to TV")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let _ = video.remove_attribute("data-native-player");
-                            cx.notify();
-                        })),
-                );
-            } else {
-                set = div()
-                    .relative()
-                    .when(projecting, |d| d.size_full())
-                    .child(set)
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .id("watch-in-player")
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                host::open_native(&video);
-                                cx.notify();
-                            })),
-                    );
-            }
+            extras = extras.child(
+                div()
+                    .id("return-television")
+                    .cursor_pointer()
+                    .px_2()
+                    .h(px(36.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(rgb(NAVY))
+                    .child("Back to TV")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = video.remove_attribute("data-native-player");
+                        cx.notify();
+                    })),
+            );
         }
         let stage = div()
             .size_full()
@@ -944,7 +1217,7 @@ impl Bluefin {
             .items_center()
             .text_color(rgb(material::PAPER))
             .relative()
-            .child(heading.relative())
+            .child(heading.relative().when(web_set, |d| d.px_2()))
             .child(
                 div()
                     .relative()
@@ -966,9 +1239,15 @@ impl Bluefin {
                     .gap_1()
                     .flex_none()
                     .items_center()
-                    .child(self.room.controls(false, cx))
+                    .child(self.room.controls(false, self.preferences.glass, cx))
                     .child(action("tv-pause", if paused { "▶" } else { "Ⅱ" }).on_click(
                         cx.listener(|ui, _, _, cx| {
+                            #[cfg(target_family = "wasm")]
+                            if let Some(video) = ui.video_element() {
+                                host::presentation::toggle(&video);
+                                cx.notify();
+                                return;
+                            }
                             if let Some(p) = &ui.player {
                                 p.toggle();
                             }
@@ -1043,7 +1322,10 @@ mod tests {
         assert_eq!(ntsc.pitch, pal.pitch);
         assert_eq!(ntsc.shade, pal.shade);
         assert!((0.1..0.22).contains(&ntsc.shade));
-        assert_eq!(Raster::new(480, 160., 1.).shade, 0.);
+        let small = Raster::new(480, 160., 1.);
+        assert!(small.pitch >= 3. && small.shade > 0.1);
+        assert_eq!(small.fields, 53.);
+        assert_eq!(ntsc.fields, 240.);
         assert!(Raster::new(480, 160., 3.).shade > 0.);
         assert!(Raster::new(576, 480., 2.).pitch < ntsc.pitch);
     }
@@ -1089,4 +1371,12 @@ mod tests {
         room.select("b", 4. / 3.);
         assert_eq!(room.view, Display::Heritage);
     }
+}
+
+#[test]
+fn adaptive_white_follows_local_time_and_returns_to_night() {
+    assert_eq!(Room::white_at(0), Room::white_at(1439));
+    assert_eq!(Room::white_at(420), HUES[0]);
+    assert!(Room::white_at(780) > Room::white_at(420));
+    assert!(Room::white_at(420) > Room::white_at(1350));
 }

@@ -291,15 +291,10 @@ impl Music {
             )
     }
 
-    pub(super) fn now_playing(
-        &self,
-        tile: &Tile,
-        out: &Output,
+    pub(super) fn layout(
         area: gpui::Size<gpui::Pixels>,
         tv: bool,
-        moving: bool,
-        cx: &Context<Bluefin>,
-    ) -> gpui::Div {
+    ) -> (f32, f32, bool, bool, bool, f32, f32, f32, f32) {
         let (width, height) = (f32::from(area.width), f32::from(area.height));
         let wide = width > height && width >= 580.;
         let short = height < 530.;
@@ -319,22 +314,6 @@ impl Music {
             16.
         };
         let small = if large { 56. } else { 44. };
-        let play = if short {
-            50.
-        } else if large {
-            82.
-        } else {
-            66.
-        };
-        let title = if short {
-            22.
-        } else if large {
-            40.
-        } else if width < 370. {
-            26.
-        } else {
-            31.
-        };
         let side = if wide {
             (width * 0.42)
                 .min(height - small - 2. * pad - 2. * gap)
@@ -354,6 +333,38 @@ impl Music {
                 .min(520.)
         }
         .max(42.);
+        (width, height, wide, short, large, pad, gap, small, side)
+    }
+    pub(super) fn now_playing(
+        &self,
+        tile: &Tile,
+        out: &Output,
+        area: gpui::Size<gpui::Pixels>,
+        tv: bool,
+        moving: bool,
+        room: Option<(gpui::Div, gpui::Div)>,
+        cx: &Context<Bluefin>,
+    ) -> gpui::Div {
+        let (width, height, wide, short, large, pad, gap, small, side) = Self::layout(area, tv);
+        let (backdrop, receiver) = room
+            .map(|(wall, art)| (Some(wall), Some(art)))
+            .unwrap_or_default();
+        let play = if short {
+            50.
+        } else if large {
+            82.
+        } else {
+            66.
+        };
+        let title = if short {
+            22.
+        } else if large {
+            40.
+        } else if width < 370. {
+            26.
+        } else {
+            31.
+        };
         let header = div()
             .flex()
             .w_full()
@@ -537,7 +548,7 @@ impl Music {
                     .when_some(self.next_title(), |d, next| d.child(div().text_color(rgb(MUTED)).child(format!("Next  ·  {next}"))))
                     .child(div().text_color(rgb(MUTED)).child("Up and down seek 10 seconds. Space plays or pauses. M shows or hides the player.")))
         } else {
-            let art = self.cover(tile, side);
+            let art = receiver.unwrap_or_else(|| self.cover(tile, side));
             #[cfg(not(target_os = "tvos"))]
             let art = if moving && self.sleeve.get().is_some() {
                 // Preserve layout while the same image travels to the dock.
@@ -576,7 +587,11 @@ impl Music {
             .items_center()
             .p(px(pad))
             .text_color(rgb(PAPER))
-            .when(!moving, |d| d.bg(wash(155., 0x293547, 0x101c2b)))
+            .relative()
+            .when(!moving && backdrop.is_none(), |d| {
+                d.bg(wash(155., 0x293547, 0x101c2b))
+            })
+            .when_some(backdrop, |d, b| d.child(b))
             .when(!wide && height >= 800., |view| view.pt(px(38.)))
             .child(header)
             .child(body)

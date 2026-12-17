@@ -1,0 +1,154 @@
+//! WebXR objects are retrieved through feature detection so builds also
+//! work on stable web-sys and browsers without immersive sessions.
+use super::*;
+use js_sys::{Array, Function, Object, Promise, Reflect};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+pub fn get(value: &JsValue, key: &str) -> Option<JsValue> {
+    Reflect::get(value, &key.into())
+        .ok()
+        .filter(|v| !v.is_null() && !v.is_undefined())
+}
+pub fn call(value: &JsValue, key: &str, arg: &JsValue) -> Result<JsValue, JsValue> {
+    get(value, key)
+        .ok_or("WebXR")?
+        .dyn_into::<Function>()?
+        .call1(value, arg)
+}
+fn navigator() -> Option<JsValue> {
+    get(&web_sys::window()?.navigator(), "xr")
+}
+async fn resolve(value: JsValue) -> Result<JsValue, JsValue> {
+    JsFuture::from(Promise::resolve(&value)).await
+}
+
+pub struct Session {
+    pub session: JsValue,
+    pub reference: JsValue,
+    pub layer: JsValue,
+    pub ar: bool,
+    select: Closure<dyn FnMut()>,
+    ended: Closure<dyn FnMut()>,
+}
+impl Session {
+    pub fn end(&self) {
+        let _ = call(&self.session, "end", &JsValue::UNDEFINED);
+    }
+    pub fn request(&self, cb: &JsValue) {
+        let _ = call(&self.session, "requestAnimationFrame", cb);
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Ok(target) = self.session.clone().dyn_into::<web_sys::EventTarget>() {
+            let _ = target.remove_event_listener_with_callback(
+                "select",
+                self.select.as_ref().unchecked_ref(),
+            );
+            let _ = target
+                .remove_event_listener_with_callback("end", self.ended.as_ref().unchecked_ref());
+        }
+    }
+}
+
+pub fn detect(s: &Rc<Scene>) {
+    let Some(xr) = navigator() else { return };
+    for (kind, key) in [("immersive-vr", "vr"), ("immersive-ar", "ar")] {
+        let Ok(p) = call(&xr, "isSessionSupported", &kind.into()) else {
+            continue;
+        };
+        let weak = Rc::downgrade(s);
+        spawn_local(async move {
+            if resolve(p).await.ok().and_then(|v| v.as_bool()) == Some(true)
+                && let Some(s) = weak.upgrade()
+                && let Some(b) = s.button(key)
+            {
+                let _ = b.remove_attribute("hidden");
+            }
+        });
+    }
+}
+
+async fn attach(s: &Rc<Scene>, session: &JsValue, ar: bool) -> Result<Session, JsValue> {
+    let context = s
+        .renderer
+        .borrow()
+        .as_ref()
+        .ok_or("not ready")?
+        .context()
+        .clone();
+    if let Ok(ready) = call(&context, "makeXRCompatible", &JsValue::UNDEFINED) {
+        resolve(ready).await?;
+    }
+    let reference = resolve(call(session, "requestReferenceSpace", &"local".into())?).await?;
+    let constructor = get(&js_sys::global(), "XRWebGLLayer")
+        .ok_or("WebGL layer")?
+        .dyn_into::<Function>()?;
+    let args = Array::of2(session, &context);
+    let layer = Reflect::construct(&constructor, &args)?;
+    let state = Object::new();
+    Reflect::set(&state, &"baseLayer".into(), &layer)?;
+    call(session, "updateRenderState", &state)?;
+    let weak = Rc::downgrade(s);
+    let select = Closure::<dyn FnMut()>::new(move || {
+        if let Some(s) = weak.upgrade() {
+            host::presentation::toggle(&s.video);
+        }
+    });
+    let weak = Rc::downgrade(s);
+    let ended = Closure::<dyn FnMut()>::new(move || {
+        let weak = weak.clone();
+        spawn_local(async move {
+            if let Some(s) = weak.upgrade() {
+                s.xr.borrow_mut().take();
+                s.frame.set(None);
+                s.wake();
+            }
+        });
+    });
+    let target = session.clone().dyn_into::<web_sys::EventTarget>()?;
+    target.add_event_listener_with_callback("select", select.as_ref().unchecked_ref())?;
+    target.add_event_listener_with_callback("end", ended.as_ref().unchecked_ref())?;
+    Ok(Session {
+        session: session.clone(),
+        reference,
+        layer,
+        ar,
+        select,
+        ended,
+    })
+}
+
+pub fn launch(s: &Rc<Scene>, ar: bool) {
+    if s.xr.borrow().is_some() || s.renderer.borrow().is_none() {
+        return;
+    }
+    let kind = if ar { "immersive-ar" } else { "immersive-vr" };
+    let Some(start) = navigator().and_then(|xr| call(&xr, "requestSession", &kind.into()).ok())
+    else {
+        s.status("Immersive mode is unavailable here.");
+        return;
+    };
+    let weak = Rc::downgrade(s);
+    spawn_local(async move {
+        let result = resolve(start).await;
+        let Some(s) = weak.upgrade() else {
+            if let Ok(session) = result {
+                let _ = call(&session, "end", &JsValue::UNDEFINED);
+            }
+            return;
+        };
+        if let Ok(session) = result {
+            if let Ok(layer) = attach(&s, &session, ar).await
+                && !s.closed.get()
+            {
+                s.cancel_frame();
+                *s.xr.borrow_mut() = Some(layer);
+                s.wake();
+                return;
+            }
+            let _ = call(&session, "end", &JsValue::UNDEFINED);
+        }
+        s.status("Couldn’t enter immersive mode. You can still drag to look around.");
+    });
+}

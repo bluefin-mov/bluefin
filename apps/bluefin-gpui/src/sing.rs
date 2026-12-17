@@ -465,7 +465,6 @@ impl Bluefin {
     ) -> Option<gpui::Div> {
         let state = self.music_output()?;
         self.prepare_music(&state, cx);
-        let (tile, player) = (self.playing.as_ref()?, self.player.as_ref()?);
         let area = crate::visible_area(w).size;
         let compact = area.width < px(650.);
         let short = area.height < px(480.);
@@ -474,11 +473,51 @@ impl Bluefin {
             if self.sing.open {
                 self.sing = Default::default();
             }
-            return Some(
-                self.music
-                    .now_playing(tile, &state, area, self.television, moving, cx),
-            );
+            let room =
+                if self.music.receiver != 0 && !moving && !self.music.info && !self.music.up_next {
+                    let side = Music::layout(area, self.television).8;
+                    let name = &self.playing.as_ref()?.title;
+                    let lamp = self.room.lamp();
+                    let jacket = self.music.jacket.texture(
+                        self.music.credits.cover.as_ref(),
+                        name,
+                        side * 0.65,
+                        lamp,
+                        w,
+                    );
+                    let progress = if state.timed() {
+                        (status.position / status.duration).clamp(0., 1.) as f32
+                    } else {
+                        0.
+                    };
+                    let receiver = self.album_receiver(
+                        w,
+                        side,
+                        status.paused || status.busy || state.ended(),
+                        progress,
+                        jacket,
+                        cx,
+                    );
+                    self.room.environment.desk.set(if area.width > area.height {
+                        0.76
+                    } else {
+                        0.417
+                    });
+                    Some((self.room.wall(&mut self.cabinets, w, cx), receiver))
+                } else {
+                    None
+                };
+            return Some(self.music.now_playing(
+                self.playing.as_ref()?,
+                &state,
+                area,
+                self.television,
+                moving,
+                room,
+                cx,
+            ));
         }
+        let (tile, player) = (self.playing.as_ref()?, self.player.as_ref()?);
         let panel = &mut self.sing;
         panel.sync(player, &state, cx);
         panel.sync_lyrics(tile, player, &self.music.credits, &state, cx);

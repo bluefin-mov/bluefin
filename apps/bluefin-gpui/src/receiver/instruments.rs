@@ -29,7 +29,7 @@ pub(crate) fn broadcast_level(samples: &[f32]) -> f32 {
 /// Decorative modulation for unsampled broadcasts. Sample the same smooth
 /// envelope at any refresh rate. Both channels share the main dynamics, with
 /// smaller independent accents. No input samples or audio nodes are needed.
-pub(super) fn simulated(millis: f64, volume: f32) -> [f32; 2] {
+pub(crate) fn simulated(millis: f64, volume: f32) -> [f32; 2] {
     fn envelope(t: f64, seed: u32) -> f32 {
         let random = |n: u32| {
             let x = (n ^ seed).wrapping_mul(0x9e37_79b9);

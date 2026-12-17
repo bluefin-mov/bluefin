@@ -140,6 +140,7 @@ impl Bluefin {
             pip = method(&video, "requestPictureInPicture").is_some()
                 || method(&video, "webkitSetPresentationMode").is_some();
             if resting {
+                host::television::hide(&video);
                 host::clear_tube(&video);
                 let drag = self.mini_pull.drag;
                 preview = preview.child(

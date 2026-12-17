@@ -66,8 +66,9 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
             MODULE.file -> MODULE
             WASM.file -> WASM
             WORKER.file -> WORKER
-            "heritage.bin" -> GpuiRoute(path, "application/octet-stream")
-            "walnut.webp", "amplifier.webp", "heritage.webp" -> GpuiRoute(path, "image/webp")
+            "room-mic.js" -> GpuiRoute(path, "text/javascript")
+            "heritage.bin", "furnishings.bin" -> GpuiRoute(path, "application/octet-stream")
+            "walnut.webp", "amplifier.webp", "heritage.webp", "den.webp", "parlor.webp", "loft.webp", "cinema.webp", "nocturne.webp" -> GpuiRoute(path, "image/webp")
             else -> if (snippet.matches(path)) GpuiRoute(path, "text/javascript") else DENY
         }
     }
