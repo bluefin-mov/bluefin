@@ -465,7 +465,11 @@ impl Bluefin {
         #[cfg(all(feature = "static-site", target_family = "wasm"))]
         if self.market_hint.update(
             self.preferences.country.is_empty()
-                && (world.is_some() || (self.shelf == Shelf::Search && self.detail.is_some())),
+                && (world.is_some()
+                    || (self.shelf == Shelf::Search && self.detail.is_some())
+                    || (self.preferences.live
+                        && self.preferences.directory
+                        && matches!(self.shelf, Shelf::Guide | Shelf::Live))),
             cx,
         ) {
             // Do not reset the selected topic or close an open title when

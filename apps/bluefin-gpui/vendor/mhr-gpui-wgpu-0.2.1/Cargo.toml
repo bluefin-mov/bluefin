@@ -197,7 +197,7 @@ features = ["HtmlCanvasElement"]
 
 [target.'cfg(target_family = "wasm")'.dependencies.wgpu]
 version = "29.0.4"
-features = ["webgl"]
+features = ["webgpu", "webgl"]
 
 [lints.clippy]
 dbg_macro = "deny"

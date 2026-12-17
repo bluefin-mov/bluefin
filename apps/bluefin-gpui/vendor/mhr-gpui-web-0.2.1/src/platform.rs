@@ -16,7 +16,10 @@ use gpui::{
     PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
     WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
-use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
+use gpui_wgpu::{
+    PreparedWebGraphics, WebBackendPreference, WgpuAtlas, WgpuContext, WgpuRenderer,
+    WgpuSurfaceConfig, wgpu,
+};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -81,7 +84,7 @@ impl PlatformGestures for WebGestures {
 
 struct PreparedWebWindow {
     canvas: web_sys::HtmlCanvasElement,
-    gpu: Option<(WgpuContext, wgpu::Surface<'static>)>,
+    gpu: Option<Box<WgpuRenderer>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -250,28 +253,116 @@ async fn hardware_webgpu(window: &web_sys::Window) -> Option<bool> {
     Some(!fallback)
 }
 
+// A browser GPU process can stop responding without rejecting its promise.
+// Only startup waits on this timer. No timer is installed for presentation.
+async fn graphics_deadline<T>(
+    window: &web_sys::Window,
+    task: impl Future<Output = T>,
+) -> Option<T> {
+    use futures::future::{Either, select};
+    let (send, timeout) = oneshot::channel();
+    let callback = Closure::once(move || {
+        let _ = send.send(());
+    });
+    let Ok(timer) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        4000,
+    ) else {
+        return Some(task.await);
+    };
+    let result = match select(std::pin::pin!(task), timeout).await {
+        Either::Left((result, _)) => Some(result),
+        Either::Right(_) => None,
+    };
+    window.clear_timeout_with_handle(timer);
+    result
+}
+
+async fn prepare_renderer(
+    canvas: &web_sys::HtmlCanvasElement,
+    backend: WebBackendPreference,
+    auto: bool,
+    restore: Option<Arc<WgpuAtlas>>,
+) -> Result<Box<WgpuRenderer>> {
+    let PreparedWebGraphics { context, surface } =
+        WgpuContext::new_web_with_backend(canvas, backend, !auto).await?;
+    // Browser shader and pipeline validation is asynchronous. Keep fallback
+    // possible until the surface and renderer have both passed validation.
+    let validation = context
+        .device
+        .push_error_scope(wgpu::ErrorFilter::Validation);
+    let memory = context
+        .device
+        .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let renderer = WgpuRenderer::new_from_surface(
+        &context,
+        surface,
+        WgpuSurfaceConfig {
+            // configure() writes the canvas dimensions. An existing window
+            // may never get a new ResizeObserver event after device loss.
+            size: if restore.is_some() {
+                gpui::Size {
+                    width: gpui::DevicePixels(canvas.width() as i32),
+                    height: gpui::DevicePixels(canvas.height() as i32),
+                }
+            } else {
+                Default::default()
+            },
+            transparent: false,
+            preferred_present_mode: None,
+        },
+    );
+    let memory = memory.pop();
+    let validation = validation.pop();
+    anyhow::ensure!(
+        memory.await.is_none()
+            && validation.await.is_none()
+            && !context.device_lost()
+            && context.errors().observe_error(&mut 0).is_none(),
+        "Browser graphics initialization failed"
+    );
+    let mut renderer = Box::new(renderer?);
+    if let Some(atlas) = restore {
+        renderer.restore_web_atlas(&context, atlas);
+    }
+    Ok(renderer)
+}
+
+pub(crate) async fn restore_webgpu(
+    window: &web_sys::Window,
+    canvas: &web_sys::HtmlCanvasElement,
+    atlas: Arc<WgpuAtlas>,
+) -> Option<Box<WgpuRenderer>> {
+    // A live canvas is already bound to WebGPU. Keep its input listeners,
+    // unlock state and media session intact across a GPU process restart.
+    graphics_deadline(window, async {
+        if hardware_webgpu(window).await != Some(true) {
+            return None;
+        }
+        prepare_renderer(canvas, WebBackendPreference::WebGpu, true, Some(atlas))
+            .await
+            .ok()
+    })
+    .await
+    .flatten()
+}
+
 async fn initialize_graphics(
     browser_window: &web_sys::Window,
     preference: WebBackendPreference,
 ) -> anyhow::Result<PreparedWebWindow> {
     let mut canvas = WebWindow::prepare_canvas(browser_window)?;
     let auto = preference == WebBackendPreference::Auto;
-    let gpu = if auto {
-        hardware_webgpu(browser_window).await
-    } else {
-        None
-    };
-    // An adapter explicitly marked as a fallback can route both APIs to
-    // the same software rasterizer. Avoid paying that cost at phone density.
-    let candidates = if !auto {
-        [Some(preference), None]
-    } else if gpu == Some(false) {
-        [None, None]
-    } else {
+    let candidates = if auto {
+        // Software WebGPU does not rule out hardware WebGL2. Check each
+        // independently, keeping the browser's default GPU power policy.
+        let hardware = graphics_deadline(browser_window, hardware_webgpu(browser_window)).await;
         [
-            gpu.map(|_| WebBackendPreference::WebGpu),
+            (hardware == Some(Some(true))).then_some(WebBackendPreference::WebGpu),
             Some(WebBackendPreference::WebGl),
         ]
+    } else {
+        [Some(preference), None]
     };
     for backend in candidates.into_iter().flatten() {
         if auto && backend == WebBackendPreference::WebGl {
@@ -294,11 +385,17 @@ async fn initialize_graphics(
                 break;
             }
         }
-        match WgpuContext::new_web(&canvas, backend).await {
-            Ok(PreparedWebGraphics { context, surface }) => {
+        let attempt = graphics_deadline(
+            browser_window,
+            prepare_renderer(&canvas, backend, auto, None),
+        )
+        .await
+        .unwrap_or_else(|| Err(anyhow::anyhow!("Browser graphics initialization timed out")));
+        match attempt {
+            Ok(renderer) => {
                 return Ok(PreparedWebWindow {
                     canvas,
-                    gpu: Some((context, surface)),
+                    gpu: Some(renderer),
                 });
             }
             Err(error) if !auto => {

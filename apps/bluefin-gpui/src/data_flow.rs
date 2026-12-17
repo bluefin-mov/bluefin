@@ -45,6 +45,7 @@ impl Bluefin {
             .chain(&self.attached.rows)
             .chain(&self.on_device.rows)
             .chain(&self.plex.rows)
+            .filter(|t| t.shelf != Shelf::Live || self.guide.directory.ready(t))
             .filter(|t| !self.my_library() || self.library_member(t))
     }
 
@@ -218,6 +219,7 @@ impl Bluefin {
                     && (self.category.is_empty() || self.category == t.category)
                     && self.shelf.accepts_title(t)
             }))
+            .filter(|t| t.shelf != Shelf::Live || self.guide.directory.ready(t))
             .filter(|t| !self.my_library() || self.library_member(t))
             .filter(|t| {
                 self.my_library()

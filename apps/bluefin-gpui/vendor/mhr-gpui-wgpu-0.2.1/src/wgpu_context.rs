@@ -29,6 +29,8 @@ pub struct WgpuContext {
 #[derive(Default)]
 pub struct DeviceErrorState {
     lost: AtomicBool,
+    #[cfg(target_family = "wasm")]
+    on_loss: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     last_error: Mutex<(u64, Option<String>)>,
 }
 
@@ -39,8 +41,12 @@ impl DeviceErrorState {
             let errors = Arc::clone(&errors);
             move |reason, message| {
                 log::error!("wgpu device lost: reason={reason:?}, message={message}");
-                if reason != wgpu::DeviceLostReason::Destroyed {
+                if cfg!(target_family = "wasm") || reason != wgpu::DeviceLostReason::Destroyed {
                     errors.lost.store(true, Ordering::Relaxed);
+                    #[cfg(target_family = "wasm")]
+                    if let Some(notify) = errors.on_loss.lock().take() {
+                        notify();
+                    }
                 }
             }
         });
@@ -54,6 +60,15 @@ impl DeviceErrorState {
     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).
     pub fn device_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn on_loss(&self, notify: impl FnOnce() + Send + 'static) {
+        if self.device_lost() {
+            notify();
+        } else {
+            *self.on_loss.lock() = Some(Box::new(notify));
+        }
     }
 
     fn record(&self, error: String) {
@@ -373,14 +388,15 @@ impl WgpuContext {
         canvas: &web_sys::HtmlCanvasElement,
         preference: WebBackendPreference,
     ) -> anyhow::Result<PreparedWebGraphics> {
-        Self::new_web_with_backend(canvas, preference).await
+        Self::new_web_with_backend(canvas, preference, true).await
     }
 
     #[cfg(target_family = "wasm")]
     #[allow(clippy::arc_with_non_send_sync)]
-    async fn new_web_with_backend(
+    pub async fn new_web_with_backend(
         canvas: &web_sys::HtmlCanvasElement,
         preference: WebBackendPreference,
+        allow_software: bool,
     ) -> anyhow::Result<PreparedWebGraphics> {
         let backends = match preference {
             WebBackendPreference::Auto => wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
@@ -405,20 +421,23 @@ impl WgpuContext {
                 anyhow::anyhow!("Failed to create browser graphics surface: {error}")
             })?;
 
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                // Let the OS select an efficient GPU for this display.
-                power_preference: wgpu::PowerPreference::None,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "Failed to request a {preference:?} adapter compatible with the canvas: {error}"
-                )
-            })?;
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        };
+        let mut adapter = instance.request_adapter(&options).await.map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to request a {preference:?} adapter compatible with the canvas: {error}"
+            )
+        })?;
         let adapter_info = adapter.get_info();
+        // A WebGL implementation can accept failIfMajorPerformanceCaveat
+        // even when wgpu-hal recognizes the renderer as a software rasterizer.
+        anyhow::ensure!(
+            allow_software || adapter_info.device_type != wgpu::DeviceType::Cpu,
+            "Software graphics adapter"
+        );
         let backend = match adapter_info.backend {
             wgpu::Backend::BrowserWebGpu => WgpuBackend::BrowserWebGpu,
             wgpu::Backend::Gl => WgpuBackend::Gl,
@@ -430,14 +449,17 @@ impl WgpuContext {
         };
 
         let (device, queue, dual_source_blending, color_texture_format) =
-            Self::create_device(&adapter).await?;
+            match Self::create_device(&adapter).await {
+                Err(_) if adapter_info.backend == wgpu::Backend::BrowserWebGpu => {
+                    // An adapter is single-use. Retry a rejected device with a
+                    // fresh adapter and no above-default resolution requirements.
+                    adapter = instance.request_adapter(&options).await?;
+                    Self::request_device(&adapter, false).await?
+                }
+                result => result?,
+            };
         let errors = DeviceErrorState::install(&device);
-        log::info!(
-            "Browser graphics initialized: requested={preference:?}, selected={backend:?}, \
-             adapter={:?}, limits={:?}, dual_source_blending={dual_source_blending}",
-            adapter_info.name,
-            device.limits(),
-        );
+        log::debug!("Browser graphics device created: {backend:?}");
 
         let context = Self {
             instance,
@@ -455,14 +477,22 @@ impl WgpuContext {
     async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
-        let dual_source_blending = adapter
-            .features()
-            .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        Self::request_device(adapter, true).await
+    }
+
+    async fn request_device(
+        adapter: &wgpu::Adapter,
+        _full_resolution: bool,
+    ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
+        let dual_source_blending = cfg!(not(target_family = "wasm"))
+            && adapter
+                .features()
+                .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
 
         let mut required_features = wgpu::Features::empty();
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
-        } else {
+        } else if cfg!(not(target_family = "wasm")) {
             log::warn!(
                 "Dual-source blending not available on this GPU. \
                 Subpixel text antialiasing will be disabled."
@@ -471,14 +501,27 @@ impl WgpuContext {
 
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
         #[cfg(target_family = "wasm")]
-        let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
-            wgpu::Limits::downlevel_webgl2_defaults()
-                .using_resolution(adapter.limits())
-                .using_alignment(adapter.limits())
-        } else {
-            wgpu::Limits::downlevel_defaults()
-                .using_resolution(adapter.limits())
-                .using_alignment(adapter.limits())
+        let required_limits = {
+            // Only the 2D canvas and atlas need the adapter's full resolution.
+            // The WebGPU vertex stage reads one storage buffer. WebGL2 uses
+            // a texture instead. Neither shader path dispatches compute work.
+            let supported = adapter.limits();
+            let mut limits =
+                wgpu::Limits::downlevel_webgl2_defaults().using_alignment(supported.clone());
+            limits.max_texture_dimension_2d = if _full_resolution {
+                supported.max_texture_dimension_2d
+            } else {
+                supported
+                    .max_texture_dimension_2d
+                    .min(wgpu::Limits::default().max_texture_dimension_2d)
+            };
+            if adapter.get_info().backend == wgpu::Backend::BrowserWebGpu {
+                limits.max_storage_buffers_per_shader_stage = 1;
+                limits.max_storage_buffer_binding_size = supported
+                    .max_storage_buffer_binding_size
+                    .min(wgpu::Limits::downlevel_defaults().max_storage_buffer_binding_size);
+            }
+            limits
         };
         #[cfg(not(target_family = "wasm"))]
         let required_limits = wgpu::Limits::downlevel_defaults()

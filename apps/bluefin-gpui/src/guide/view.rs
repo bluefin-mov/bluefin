@@ -80,7 +80,7 @@ impl Grid {
         }
     }
 
-    fn ruler(self) -> gpui::Div {
+    fn ruler(self, status: String) -> gpui::Div {
         let mut times = div()
             .relative()
             .flex()
@@ -115,7 +115,20 @@ impl Grid {
                 },
             )))
             .child(times)
+            .child(
+                div()
+                    .flex_none()
+                    .pr_1()
+                    .text_color(self.tint(205))
+                    .child(status),
+            )
     }
+}
+
+fn visible_rows(count: usize, offset: f32, height: f32, pitch: f32) -> std::ops::Range<usize> {
+    let first = (offset / pitch).floor() as usize;
+    let end = ((offset + height) / pitch).ceil() as usize;
+    first.saturating_sub(3).min(count)..end.saturating_add(3).min(count)
 }
 
 fn icon(name: &str, filled: bool) -> gpui::Svg {
@@ -207,8 +220,17 @@ impl Bluefin {
             .items_center()
             .rounded_full()
             .bg(grid.tint(21))
+            .relative()
+            .when(self.preferences.glass, |d| {
+                d.child(material::moving_glass(
+                    1000.,
+                    grid.ink,
+                    -f32::from(self.guide.scroll.offset().y),
+                    cx,
+                ))
+            })
             .child(button("earlier", "").on_click(step(-1)))
-            .child(button("now", "Now").on_click(step(0)))
+            .child(button("now", "Live").on_click(step(0)))
             .child(button("later", "").on_click(step(1)));
         let tools = div()
             .flex()
@@ -224,17 +246,42 @@ impl Bluefin {
                 ),
             )
             .child(
-                button("guide-explore", if labels { "Explore" } else { "" }).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.browse(Shelf::Live);
-                        this.changed(cx)
+                button(
+                    "guide-explore",
+                    if labels || (335.0..535.).contains(&grid.width) {
+                        "Explore"
+                    } else {
+                        ""
                     },
-                )),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.browse(Shelf::Live);
+                    this.changed(cx)
+                })),
             );
         let reload = button("guide-refresh", "").on_click(cx.listener(|this, _, _, cx| {
             this.refresh_guide();
             this.changed(cx)
         }));
+        let expand = self
+            .button(
+                "guide-space",
+                if self.guide.expanded {
+                    "Done"
+                } else {
+                    "Expand"
+                },
+                grid.ink,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.guide.expanded {
+                    this.close_expanded_guide();
+                } else {
+                    this.guide.expanded = true;
+                }
+                this.searching = false;
+                this.changed(cx);
+            }));
         let search = div()
             .flex_1()
             .min_w_0()
@@ -254,13 +301,18 @@ impl Bluefin {
                         .items_center()
                         .gap_2()
                         .child(search)
-                        .child(reload),
+                        .child(reload)
+                        .child(expand),
                 );
         }
-        row.child(timeline).child(tools).child(search).child(reload)
+        row.child(timeline)
+            .child(tools)
+            .child(search)
+            .child(reload)
+            .child(expand)
     }
 
-    fn logo(&self, t: &Tile, w: f32, h: f32, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn logo(&self, t: &Tile, w: f32, h: f32, cx: &Context<Self>) -> gpui::Div {
         let mut logo = div()
             .relative()
             .flex_none()
@@ -721,10 +773,87 @@ impl Bluefin {
         }
         let now = Utc::now().timestamp();
         let grid = Grid::new(stage, self.television, ink, self.guide.start(now), now);
+        let overlay = stage.guide_insets;
+        let (top, bottom) = overlay.unwrap_or_default();
         page = page.child(self.guide_controls(grid, cx));
+        if self.preferences.directory && stage.height > 420. && !self.searching {
+            let mut genres = div()
+                .id("live-genres")
+                .flex()
+                .flex_none()
+                .gap_2()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis();
+            if let Some(name) = &self.guide.genre {
+                genres = genres.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(px(40.))
+                        .px_3()
+                        .rounded_full()
+                        .bg(rgb(SILVER))
+                        .text_color(rgb(NAVY))
+                        .child(explore::title(name)),
+                );
+            }
+            for (i, (label, query)) in [
+                ("All", ""),
+                ("News", "news"),
+                ("Sports", "sports"),
+                ("Movies", "movies"),
+                ("Music", "music"),
+                ("Kids", "kids"),
+                ("Entertainment", "entertainment"),
+                ("Documentary", "documentary"),
+                ("Culture", "culture"),
+                ("Science", "science"),
+                ("Weather", "weather"),
+                ("Education", "education"),
+                ("Travel", "travel"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = self.guide.genre.is_none() && self.query == query;
+                genres = genres.child(
+                    div()
+                        .id(("live-genre", i))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(px(40.))
+                        .px_3()
+                        .rounded_full()
+                        .text_sm()
+                        .cursor_pointer()
+                        .bg(if active {
+                            rgba((SILVER << 8) | 240)
+                        } else {
+                            grid.tint(20)
+                        })
+                        .when(active, |d| d.text_color(rgb(NAVY)))
+                        .child(label)
+                        .on_click(cx.listener(move |ui, _, w, cx| {
+                            ui.guide.genre = None;
+                            ui.query = query.to_owned();
+                            ui.text_selection = query.len()..query.len();
+                            ui.marked = None;
+                            ui.selected = 0;
+                            ui.guide.scroll = ScrollHandle::new();
+                            ui.searching = false;
+                            w.dismiss_virtual_keyboard();
+                            ui.changed(cx);
+                        })),
+                );
+            }
+            page = page.child(genres);
+        }
         let channels: Vec<_> = self.channels().collect();
         let selected = self.selected.min(channels.len().saturating_sub(1));
         if !grid.small
+            && overlay.is_none()
             && stage.height >= 600.
             && let Some(channel) = channels.get(selected)
         {
@@ -753,16 +882,83 @@ impl Bluefin {
         if !self.guide.directory.message.is_empty() {
             messages.push(&self.guide.directory.message)
         }
-        if self.guide.directory.loading() && !channels.is_empty() {
-            messages.push("Loading public channels…")
-        }
+
         if !self.error.is_empty() {
             messages.push(&self.error)
         }
         if let Some(msg) = messages.last() {
             page = page.child(div().text_sm().child(msg.to_string()))
         }
-        page = page.child(grid.ruler());
+        let count = channels.len();
+        let dir = &self.guide.directory;
+        let loading = dir.loading() || self.library.busy() || self.on_device.busy();
+        let checking = dir.checking();
+        let more_owned =
+            self.library.has_more() || self.on_device.has_more() || self.attached.has_more();
+        let more = dir.more() || more_owned;
+        let status = if loading {
+            "Loading…".to_string()
+        } else if checking {
+            format!("{} ready…", count)
+        } else if more {
+            format!("{}+ live", count)
+        } else {
+            format!("{} live", count)
+        };
+        let offset = (-f32::from(self.guide.scroll.offset().y)).max(0.);
+        let toolbar = if grid.width < 535. { 102. } else { 52. };
+        let genres = if self.preferences.directory && stage.height > 420. && !self.searching {
+            46.
+        } else {
+            0.
+        };
+        let notices = if messages.is_empty() { 0. } else { 28. };
+        let head = if overlay.is_some() {
+            top + toolbar + genres + 38. + notices
+        } else {
+            0.
+        };
+        let mut timeline = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .when(overlay.is_some(), |d| d.px_2())
+            .on_scroll_wheel(cx.listener(move |ui, e: &gpui::ScrollWheelEvent, w, cx| {
+                let delta = e.delta.pixel_delta(w.line_height());
+                let dx = if e.modifiers.shift && delta.x == px(0.) {
+                    delta.y
+                } else {
+                    delta.x
+                };
+                if dx == px(0.) || (!e.modifiers.shift && dx.abs() <= delta.y.abs()) {
+                    return;
+                }
+                let seconds = (-f32::from(dx) * grid.span() as f32
+                    / (grid.width - grid.rail).max(80.))
+                .round() as i64;
+                let now = Utc::now().timestamp();
+                let start = ui.guide.start(now);
+                // Snap when a swipe crosses the live boundary. A subsequent
+                // deliberate drag can still reveal the previous half hour.
+                let target = start + seconds;
+                let home = slot(now);
+                let target = if start != home && (start - home).signum() != (target - home).signum()
+                {
+                    home
+                } else {
+                    target
+                };
+                ui.guide.seek(target, now);
+                ui.guide.star = false;
+                if slot(start) != slot(ui.guide.start(now)) {
+                    ui.changed(cx)
+                } else {
+                    cx.notify()
+                }
+                cx.stop_propagation();
+            }));
+        page = page.child(grid.ruler(status));
         let mut list = div()
             .id("guide-rows")
             .flex()
@@ -772,8 +968,27 @@ impl Bluefin {
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.guide.scroll)
-            .gap_1();
-        for (i, channel) in channels.iter().enumerate() {
+            .pt(px(head))
+            .pb(px(
+                bottom + if self.guide.cursor.is_some() { 68. } else { 0. }
+            ));
+        let pitch = grid.row + 4.;
+        self.guide.pitch.set(pitch);
+        self.guide.insets.set(head + bottom);
+        let height = f32::from(self.guide.scroll.bounds().size.height);
+        let first = (offset - head).max(0.);
+        let window = visible_rows(
+            count,
+            first,
+            if height > 0. { height } else { stage.height },
+            pitch,
+        );
+        // The spacers preserve scroll range and native momentum. Only the
+        // visible guide and a small overscan need text, logos and hitboxes.
+        let spacer = |rows: usize| div().flex_none().h(px(rows as f32 * pitch));
+        list = list.child(spacer(window.start));
+        for i in window.clone() {
+            let channel = channels[i];
             let active =
                 i == selected && !self.in_menu && self.guide.toolbar.is_none() && !self.searching;
             list = list.child(
@@ -782,17 +997,50 @@ impl Bluefin {
                     .flex()
                     .items_center()
                     .flex_none()
-                    .h(px(grid.row))
+                    .h(px(pitch))
+                    .pb(px(4.))
                     .child(self.guide_station(channel, i, grid, active, cx))
                     .child(self.guide_lane(channel, i, grid, active && !self.guide.star, cx)),
             );
+        }
+        list = list.child(spacer(count - window.end));
+        let near_end = first + height + 4. * pitch >= count as f32 * pitch;
+        // Bound speculative work if a country has very few playable feeds.
+        // A manual continuation remains available even with zero results.
+        if more
+            && !checking
+            && !loading
+            && !self.guide.favorites
+            && near_end
+            && (offset > 0. || dir.rows.len() <= bluefin_catalog::public_live_directory::PAGE_SIZE)
+            && (count > 0 || dir.more())
+        {
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |ui, cx| {
+                    if ui.shelf != Shelf::Guide || ui.player.is_some() {
+                        return;
+                    }
+                    if ui.guide.directory.more() {
+                        ui.guide.directory.load(&ui.preferences);
+                    }
+                    ui.attached.next();
+                    ui.library.next();
+                    ui.on_device.next();
+                    ui.changed(cx);
+                });
+            });
         }
         if channels.is_empty() {
             list = list.child(div().py_3().child(
                 if self.guide.directory.loading() || self.library.busy() || self.on_device.busy() {
                     "Loading channels…"
+                } else if self.guide.directory.checking() {
+                    "Checking live broadcasts…"
                 } else if self.guide.favorites {
                     "Select the star next to a channel to add it to Favorites."
+                } else if self.guide.directory.no_signal() {
+                    "No matching stream is available right now. Try another category or refresh."
                 } else if !self.query.is_empty() {
                     "No matching channels."
                 } else {
@@ -800,12 +1048,12 @@ impl Bluefin {
                 },
             ));
         }
-        if self.guide.directory.more() {
+        if dir.more() && !checking && !loading {
             list = list.child(
                 self.button(
                     "more-public",
                     format!(
-                        "More public channels · {} of {}",
+                        "More channels · {} of {} listed",
                         self.guide.directory.rows.len(),
                         self.guide.directory.total
                     ),
@@ -828,13 +1076,87 @@ impl Bluefin {
                     })),
             );
         }
-        page.child(list)
+        timeline = timeline.child(list);
+        page = if overlay.is_some() {
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(timeline)
+                .child(material::veil(head, ink, offset))
+                .child(
+                    page.absolute()
+                        .top(px(top))
+                        .left_0()
+                        .right_0()
+                        .flex_none()
+                        .block_mouse_except_scroll(),
+                )
+        } else {
+            page.relative().child(timeline)
+        };
+        if self.guide.cursor.is_some() {
+            page = page.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(bottom + 12.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("jump-live")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(46.))
+                            .w(px(104.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgba((SILVER << 8) | 130))
+                            .bg(rgba((NAVY << 8) | 220))
+                            .text_color(rgb(SILVER))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .occlude()
+                            .when(self.preferences.glass, |d| {
+                                d.child(material::moving_glass(24., SILVER, offset, cx))
+                            })
+                            .child("Now")
+                            .on_click(cx.listener(|ui, _, w, cx| {
+                                w.stop_touch_momentum();
+                                ui.guide.advance(0);
+                                ui.guide.star = false;
+                                ui.changed(cx);
+                            })),
+                    ),
+            );
+        }
+        page
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_window_and_now_do_not_depend_on_catalog_size() {
+        assert_eq!(visible_rows(0, 0., 600., 75.), 0..0);
+        assert_eq!(visible_rows(10000, 7500., 600., 75.), 97..111);
+        assert_eq!(visible_rows(10000, 749625., 600., 75.), 9992..10000);
+        let mut guide = Guide::default();
+        let now = 1800 * 12345 + 10;
+        guide.last_slot = Some(slot(now) + 2 * STEP);
+        guide.seek(now + 7 * STEP, now);
+        assert_eq!(guide.cursor, guide.last_slot);
+        guide.seek(slot(now), now);
+        assert_eq!(guide.cursor, None);
+    }
 
     #[test]
     fn transparent_logos_get_a_contrasting_plate() {

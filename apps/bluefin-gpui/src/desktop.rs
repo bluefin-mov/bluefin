@@ -209,3 +209,64 @@ pub fn save_sports_order(order: &[String]) -> Result<(), String> {
     prefs.gpui_sports_order = Some(order.to_vec());
     save_preferences(&prefs)
 }
+
+// Validate public HLS on the same pinned addresses for the entire chain.
+// No ambient proxy, credentials, redirects, keys or second DNS resolution.
+pub(super) async fn playable_stream(source: String) -> Result<bool, String> {
+    use super::live_probe::{self, Target};
+    use bluefin_catalog::{external_sources::public_url, external_sources_http::resolve_public};
+    use std::time::Duration;
+    let check = async {
+        let mut url = public_url(&source).ok()?;
+        let addresses = resolve_public(&url).await.ok()?;
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .resolve_to_addrs(url.host_str()?, &addresses)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        let mut media = false;
+        for _ in 0..4 {
+            let mut request = client.get(url.clone());
+            let limit = if media {
+                request = request.header(reqwest::header::RANGE, "bytes=0-2047");
+                2048
+            } else {
+                256 * 1024
+            };
+            let mut response = request.send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(part) = response.chunk().await.ok()? {
+                if media {
+                    bytes.extend_from_slice(&part[..part.len().min(limit - bytes.len())]);
+                    if bytes.len() == limit {
+                        break;
+                    }
+                } else if part.len() > limit - bytes.len() {
+                    return None;
+                } else {
+                    bytes.extend_from_slice(&part);
+                }
+            }
+            if media {
+                return Some(live_probe::media_prefix(&bytes));
+            }
+            match live_probe::next(&url, &bytes)? {
+                Target::Playlist(next) => url = next,
+                Target::Media(next) => {
+                    url = next;
+                    media = true;
+                }
+            }
+        }
+        None
+    };
+    Ok(matches!(
+        tokio::time::timeout(Duration::from_secs(5), check).await,
+        Ok(Some(true))
+    ))
+}

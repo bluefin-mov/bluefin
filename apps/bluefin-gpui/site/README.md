@@ -9,6 +9,7 @@ are tracked before packaging. A source download can also be rebuilt without Git.
 cd apps/bluefin-gpui
 ./build-web.sh /tmp/bluefin-static --static-site
 node tests/static-browser.mjs /tmp/bluefin-static
+node tests/graphics-backends.mjs /tmp/bluefin-static
 node tests/startup-recovery.mjs /tmp/bluefin-static
 ```
 
@@ -51,12 +52,63 @@ outline. Home-screen caches can keep the icon selected at installation.
 The browser follows changes to the system motion preference during a session.
 Rendering follows the browser’s animation callbacks. A visible canvas keeps
 the same device-pixel density during a gesture and at rest, subject to the
-device’s texture limits. GPUI uses wgpu with WebGPU when the browser supplies
-an adapter that it does not flag as a fallback. If WebGPU is unavailable,
-the app tries WebGL 2 with the browser's performance-caveat check. A reported
-software WebGPU adapter or unavailable GPU path selects a Rust Canvas 2D
+device’s texture limits. GPUI prefers wgpu’s WebGPU backend in a secure
+context. It uses the browser’s preferred canvas format and power policy,
+with one storage buffer per shader stage and no optional device features.
+A rejected device request gets one fresh adapter with standard resolution
+limits. Bluefin validates the pipelines before attaching the window.
+A lost WebGPU device can be recreated on the same canvas with a fresh atlas.
+
+If WebGPU is unavailable, marked as software, or fails initialization, Bluefin
+tries WebGL 2 independently. It checks the browser’s performance caveat and
+wgpu’s software adapter classification. The final fallback is a Rust Canvas 2D
 renderer with cached glyph masks and images. The browser decides how to
-accelerate that canvas. No adapter information is stored or sent.
+accelerate that canvas. No adapter information is persisted or sent.
+
+The graphics test uses a Chromium software adapter with controlled responses
+to exercise startup, recovery and rotation. For hardware verification, check
+queue submissions and the adapter fallback flag on a real device.
+
+## Live TV
+
+Choose **Explore** for broadcaster regions and category rows, or **Expand**
+for a full-height guide. The suggested country comes first. **All channels**
+includes the other regions. Directory and category totals count distinct
+feeds before availability checks. The guide count reflects channels ready
+to view. Scroll down for more, swipe across the schedule to browse time,
+and tap **Now** to return without changing stations.
+
+Opening Live TV contacts the public directory and broadcasters directly.
+Bluefin checks up to four public streams at a time, following short HLS
+playlist chains and checking a small media prefix. It tries other published
+renditions of the same feed when available. A station can still go offline,
+use an unsupported codec, or restrict playback. Use Refresh to check again.
+Connected tuners retain their server's access controls and are not opened
+in the background. Guide data and captions depend on the broadcaster.
+
+Under **Explore → Options**, review and apply optional checks for HTTP
+listings, requested referring sites and player-specific listings. They
+start off. Each option covers its entire category. Bluefin only attempts
+HTTPS with its ordinary client identity. Hosts may see the viewer’s IP
+address and browser details. These options never send fabricated headers,
+downgrade transport or bypass the directory removal list.
+
+Bluefin plays video inline using the browser’s media controls. Use the
+player’s caption menu for supplied tracks and its full-screen control to
+expand the video. Pull down from the middle to go back on touch screens.
+
+## Screen edges and full screen
+
+On touch Safari the document has a single scroll snap position so WebKit can
+show the page behind its translucent bars. The canvas keeps a stable backing
+size while the usable control area follows viewport and safe-area changes.
+The Home artwork can extend behind the status area. The header and tabs
+stay inside it. Installed web apps use the standalone viewport.
+
+On browsers that expose the Fullscreen API, choose **Full screen** in
+**More**. This action includes native video and dialogs in the same
+document. In iPhone Safari, use **Share → Add to Home Screen** and enable
+**Open as Web App** to launch without Safari’s toolbar.
 
 ## Opening a profile
 
