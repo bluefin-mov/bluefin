@@ -61,7 +61,7 @@ fn decode(b: &[u8]) -> Pose {
     let v = |i| i16::from_le_bytes([b[i], b[i + 1]]) as f32 / 1000.;
     [
         v(0).clamp(-2.4, 2.4),
-        v(2).clamp(-1.02, 1.36),
+        v(2).clamp(-0.81, 1.36),
         v(4).clamp(-6.3, 6.3),
     ]
 }
@@ -214,7 +214,7 @@ impl Party {
             if self.host {
                 "You control playback. Everyone can walk and adjust the room."
             } else {
-                "Following the host. Use + and − to walk, or change the lighting."
+                "Following the host. Tap Closer or Step back to move around."
             },
         );
         s.wake();

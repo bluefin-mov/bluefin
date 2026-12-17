@@ -3354,8 +3354,8 @@ impl Bluefin {
         #[cfg(target_family = "wasm")]
         let padding = if playing
             && !self.television
-            && self.room.heritage()
-            && self.video_element().is_some()
+            && self.playing.as_ref().is_some_and(Tile::screen_media)
+            && self.tv_only(w)
         {
             px(0.)
         } else {

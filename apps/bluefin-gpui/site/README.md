@@ -94,11 +94,17 @@ address and browser details. These options never send fabricated headers,
 downgrade transport or bypass the directory removal list.
 
 TV fills the available viewport. Tap to reveal or hide the controls.
-They fade away during playback. Swipe horizontally to change TVs, or use
-the button with the current TV name. Select **Rotate** or **Move** before
-dragging to adjust the 3D set. **Reset** restores the front view. Pull
-down to minimize. **Native** opens the device player, **PiP** requests
-Picture in Picture and the full screen icon keeps the Bluefin skin.
+Playback controls fade while you watch. For videos with a duration, use
+the timeline or skip ten seconds in either direction. Swipe horizontally
+to switch TVs or open **TV style** to choose a set and adjust its picture.
+For the 3D tube, choose **Rotate** or **Move**, drag the set, then tap
+**Done**. **Reset** restores the front view. **Lighting** controls the
+room brightness, color and backlight. Tap an open panel's button or
+the picture to return to playback controls.
+
+Pull down to minimize. **Device player** opens the system player. The
+inset rectangle beside AirPlay requests Picture in Picture. The four
+corners beside Play toggle full screen with the Bluefin TV.
 Browser support for these presentation modes varies.
 
 In Music, swipe across the artwork in Now Playing to cycle through six
@@ -107,9 +113,9 @@ sleeve uses the available cover, with an abstract print for missing art.
 The left knob adjusts volume where supported. Turn **Seek** to move
 through the song. The mini player keeps its standard layout.
 
-Select **Room** in a TV or receiver to load an interactive 3D room.
-Drag to look around, use the arrow keys to walk, or tap + and − to
-move closer and farther away. **Rear** turns the cabinet around.
+Select **3D Room** on a TV or **Room** on a receiver to load an interactive 3D room.
+Drag to look around, use the arrow keys to walk, or tap **Closer** or
+**Step back**. **Rear** turns the cabinet around.
 **Center** restores the starting view. **Back to player** or Escape
 returns to the same media. The room requires WebGL2. **Enter VR** and
 **View in AR** appear only when the browser reports WebXR support for
@@ -117,7 +123,7 @@ the respective mode. The AR view places the cabinet in front of you.
 Some streams allow playback only in the regular player.
 
 Room light follows a local-time white light schedule by default. Turn
-**Auto** off for warm incandescent light near 2700 K, or choose a color. **LED** independently
+**Auto** off for warm incandescent light near 2700 K, or choose a color. **Backlight** on a TV or **LED** on a receiver independently
 lights the wall from the edges of the video. Streams that disallow
 picture sampling use the room color. These controls affect the player
 only. They do not connect to physical lights.

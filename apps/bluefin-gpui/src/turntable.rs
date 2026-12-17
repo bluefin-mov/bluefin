@@ -445,30 +445,15 @@ impl Studio {
                 (self.angle - dx * std::f32::consts::TAU).rem_euclid(std::f32::consts::TAU);
         }
     }
-    pub fn stage(&self, surface: Surface, cabinet_width: f32) -> gpui::Div {
+    pub fn stage(&self, surface: Surface, pose: &room::Stand) -> gpui::Div {
         let ratio = surface.video.video_width() as f32 / surface.video.video_height().max(1) as f32;
         let (dw, dh) = super::room::extension(ratio);
-        let aspect = (0.61 + dw) / (0.467 + dh);
-        let scale = 1. + self.zoom;
-        let [x, y] = self.offset;
+        let (ox, oy, size) = (pose.x, pose.y, pose.size);
         div().size_full().relative().child(
             gpui::canvas(
                 |_, _, _| (),
                 move |bounds, _, w, _| {
                     let width = f32::from(bounds.size.width);
-                    let height = f32::from(bounds.size.height);
-                    let projected =
-                        surface.angle.cos().abs() + 0.49 / (0.61 + dw) * surface.angle.sin().abs();
-                    let fit = (width / projected.max(1.))
-                        .min(cabinet_width)
-                        .min(height * aspect)
-                        .max(1.);
-                    let size = (fit * scale).min(height * aspect).max(1.);
-                    let ox = (x * width).clamp(-width * 0.4, width * 0.4);
-                    let oy = (y * height).clamp(
-                        -(height - size / aspect).max(0.) * 0.5,
-                        (height - size / aspect).max(0.) * 0.5,
-                    );
                     let mut rect = bounds;
                     rect.origin.x += px((width - size) * 0.5 + ox);
                     rect.origin.y += px(oy);
