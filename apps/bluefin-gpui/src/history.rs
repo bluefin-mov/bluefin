@@ -14,6 +14,7 @@ struct Route {
     title: Option<String>,
     reader: bool,
     player: bool,
+    room: bool,
     settings: &'static str,
 }
 impl Route {
@@ -27,6 +28,7 @@ impl Route {
             title: app.detail.as_ref().map(|t| t.id.clone()),
             reader: app.reader.is_some(),
             player: app.player.is_some(),
+            room: app.room.gallery.is_some(),
             settings: if app.shelf == Shelf::Settings {
                 app.settings.title()
             } else {
@@ -147,6 +149,7 @@ impl Bluefin {
             if self.data_pending
                 || self.trail.entries.is_empty()
                 || self.trail.entries[self.trail.at].route.player != self.player.is_some()
+                || self.trail.entries[self.trail.at].route.room != self.room.gallery.is_some()
             {
                 let route = Route::current(self);
                 self.trail.save(Entry {
@@ -170,10 +173,16 @@ impl Bluefin {
         self.searching = false;
         self.marked = None;
         w.stop_touch_momentum();
+        if !target.room {
+            self.room.gallery = None;
+        }
         if self.player.is_some() && !target.player {
             self.dock_music();
         } else if target.player && self.music.docked() {
             self.restore_player();
+        }
+        if target.room && target.player && self.player.is_some() {
+            self.enter_room(cx);
         }
         if !target.reader {
             self.reader = None;

@@ -91,6 +91,16 @@ async function client(name){
   return s
  }
  window.positions=[]
+ if(window.GPUQueue){
+   const write=GPUQueue.prototype.writeBuffer
+   GPUQueue.prototype.writeBuffer=function(buffer,offset,src,...rest){
+     if(src.byteLength===304){
+       const values=new Float32Array(src.buffer,src.byteOffset,72)
+       for(let i=52;i<72;i+=4) if(values[i+3]===1) window.positions.push([values[i],values[i+1]])
+     }
+     return write.call(this,buffer,offset,src,...rest)
+   }
+ }
  const uniform=WebGL2RenderingContext.prototype.uniform4f
  WebGL2RenderingContext.prototype.uniform4f=function(location,x,z,yaw,visible){
    if (visible===1) window.positions.push([x,z])
@@ -119,8 +129,17 @@ async function client(name){
  await page.waitForFunction(()=>document.querySelector('#bf-room p')?.textContent==='')
  console.log(name,'ready')
  async function hit(k){
-  if(await root.evaluate(e=>e.hasAttribute('data-idle')))await page.touchscreen.tap(185,350)
-  await root.locator('[data-key='+k+']').first().tap()
+  await page.bringToFront()
+  // Let the host recover its controls even when a background tab has
+  // delayed the first animation frame until after the idle timeout.
+  if (await root.evaluate(e=>e.hasAttribute('data-idle'))) await page.touchscreen.tap(185,350)
+  await page.mouse.move(140,305)
+  await page.mouse.move(168,311)
+  const button = key => root.locator('[data-key='+key+']:visible').first()
+  const drawer = k==='power' ? 'lighting' : ['near','far'].includes(k) ? 'view' : ''
+  if(drawer) await button(drawer).tap()
+  await button(k).tap()
+  if(drawer) await button(drawer).tap()
  }
  await hit('party')
  const status=async()=>root.locator('output').textContent()
@@ -128,7 +147,7 @@ async function client(name){
 }
 try{
  const [a,b]=await Promise.all([client('host'),client('guest')])
- await b.root.locator('input').fill('invalid')
+ await b.root.locator('aside input').fill('invalid')
  await b.hit('join')
  await b.page.waitForFunction(()=>document.querySelector('#bf-room output').textContent.includes('Check the room code'))
  await a.hit('host')
@@ -137,12 +156,12 @@ try{
   catch(e){console.log("status",await p.status());throw e}
  }
  await check(a,'#bf-room[data-owner]')
- const code=await a.root.locator('input').inputValue()
+ const code=await a.root.locator('aside input').inputValue()
  assert.equal(code.length,133)
  console.log('invitation created')
  await a.hit('party')
  await a.video.evaluate(v=>v.currentTime=12)
- await b.root.locator('input').fill(code);await b.hit('join')
+ await b.root.locator('aside input').fill(code);await b.hit('join')
  await check(b,'#bf-room[data-count="2"]');await check(a,'#bf-room[data-count="2"]')
  await b.page.waitForFunction(()=>[...document.querySelectorAll('video')].some(v=>v.paused&&Math.abs(v.currentTime-12)<0.1))
  console.log('PASS paused sync')
@@ -160,7 +179,10 @@ try{
  await a.page.waitForTimeout(1700)
  const measure=async()=>Promise.all([a,b].map(p=>p.video.evaluate(v=>v.currentTime)))
  let times=await measure();console.log('running',times)
- await a.hit('play')
+ // Exercise keyboard pause after the playback controls auto-hide. Starting
+ // the synchronized session above exercises the touch path.
+ await a.page.bringToFront()
+ await a.root.locator('[data-key=play]:visible').first().press('Space')
  await b.page.waitForFunction(()=>[...document.querySelectorAll('video')].some(v=>v.paused&&v.currentTime>12.2))
  await a.page.waitForTimeout(1300)
  times=await measure();console.log('paused',times)

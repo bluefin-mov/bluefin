@@ -102,7 +102,7 @@ For the 3D tube, choose **Rotate** or **Move**, drag the set, then tap
 room brightness, color and backlight. Tap an open panel's button or
 the picture to return to playback controls.
 
-Pull down to minimize. **Device player** opens the system player. The
+Pull down to minimize. **Native** opens the system player. The
 inset rectangle beside AirPlay requests Picture in Picture. The four
 corners beside Play toggle full screen with the Bluefin TV.
 Browser support for these presentation modes varies.
@@ -113,20 +113,33 @@ sleeve uses the available cover, with an abstract print for missing art.
 The left knob adjusts volume where supported. Turn **Seek** to move
 through the song. The mini player keeps its standard layout.
 
-Select **3D Room** on a TV or **Room** on a receiver to load an interactive 3D room.
-Drag to look around, use the arrow keys to walk, or tap **Closer** or
-**Step back**. **Rear** turns the cabinet around.
-**Center** restores the starting view. **Back to player** or Escape
-returns to the same media. The room requires WebGL2. **Enter VR** and
-**View in AR** appear only when the browser reports WebXR support for
-the respective mode. The AR view places the cabinet in front of you.
-Some streams allow playback only in the regular player.
+Choose **Enter room** on a TV or **Room** on a receiver. Drag from the
+couch to look around. Pinch or scroll to zoom. Under **View**, **Center**
+restores the initial view. Choose **Walk around** for free movement with
+the arrow keys or **Sit down** to return. Choose **Player** or use browser
+Back to leave the room. The same media element keeps playing.
 
-Room light follows a local-time white light schedule by default. Turn
-**Auto** off for warm incandescent light near 2700 K, or choose a color. **Backlight** on a TV or **LED** on a receiver independently
-lights the wall from the edges of the video. Streams that disallow
-picture sampling use the room color. These controls affect the player
-only. They do not connect to physical lights.
+**TV style** opens the room list. **Auto** follows the decoded picture as
+the source changes. Portrait video opens in the studio, square and classic
+formats in the den, widescreen in the OLED lounge and scope formats in the
+auditorium. A manual selection lasts for the current title. **Rear** turns
+the cabinet. A song with timed lyrics offers **Karaoke room** in Sing.
+
+The browser uses the shared WebGPU device when available, with a WebGL2
+fallback. **Enter VR** and **View in AR** require WebXR support and frames
+the browser can put on a texture. Some streams require the browser's own
+video surface. The AR view places the cabinet in front of you.
+
+**Lighting** adjusts virtual lights. **Daylight** follows local time.
+**Auto dim** lowers the room light during playback and restores it when
+paused. **Video LEDs** uses colors from the picture edges. In the OLED
+lounge the coves, fluted panels and low console share that control.
+With the lights and LEDs off, the picture itself still lights the seated
+OLED room. The ceiling, furniture and floor respond independently to six
+regions of the picture. The city remains lit outside. When
+the browser restricts frame access, **Edge glow** uses a browser filter
+on the original picture where supported. Independent strip colors require
+access to the video texture. These controls do not operate physical lights.
 
 ### Watch together
 
@@ -301,8 +314,12 @@ The build rejects any file above the 25 MiB asset limit.
 ## Checking the hosted app
 
 After unlocking, open **bluefin Connect** from Home. Either browser can
-choose **Show my QR code**. A fresh profile can generate its own single-use
-invitation offline. The default expiry is 30 minutes. Share it privately.
+tap the fin on **Invite a device**. Set the expiry before creating the
+invitation. It defaults to 30 minutes and accepts 30 seconds through 24
+hours. Each invitation can be claimed once. Use **Share private link**
+on supported devices or copy the link for a trusted recipient. The
+recipient reviews the invitation and chooses **Connect**. A device link
+does not grant access to a library.
 
 - **Short code**. Type or paste the eight characters on the other screen and
   select **Connect**. Keep Connect open and online on both devices. Only
@@ -325,6 +342,7 @@ belong to the browser profile. A synced passkey alone cannot recover a
 different browser's private grants.
 
 The [navigation inventory](../NAVIGATION.md) maps shared screens and actions.
+Set `BLUEFIN_QA_ROOMS=1` to include room playback and receiver changes.
 Run `node tests/media-matrix.mjs /tmp/bluefin-static` with Playwright and
 Chromium for the opt-in publisher checks. This test contacts public services.
 Schedule gaps, geographic restrictions, codecs and catalog ordering can

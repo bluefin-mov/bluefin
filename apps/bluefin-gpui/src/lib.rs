@@ -3115,9 +3115,12 @@ impl Bluefin {
         #[cfg(target_family = "wasm")]
         if let Some(gallery) = &self.room.gallery {
             if gallery.open(self.room.lamp(), self.room.leds) {
-                return div().size_full();
+                if gallery.ready() {
+                    return div().size_full();
+                }
+            } else {
+                self.room.gallery = None;
             }
-            self.room.gallery = None;
         }
         if let Some(page) = self.podcast_playback(w, cx) {
             return page;

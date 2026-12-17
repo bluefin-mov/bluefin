@@ -136,6 +136,35 @@ async function exercise(page, name, shot) {
       const modes = await active.evaluate(captions)
       assert(!modes.includes('showing'), 'A new profile must start with captions off')
       console.log(name, 'broadcast caption tracks', modes.length)
+      if (process.env.BLUEFIN_QA_ROOMS) {
+        const room=page.locator('#bf-room')
+        const decoder=await active.elementHandle()
+        const before=await decoder.evaluate(v=>[v.currentTime,v.currentSrc,v.videoWidth/v.videoHeight])
+        await control('room')
+        await page.locator('#bf-room[data-ready][data-seated]').waitFor({timeout:18000})
+        const driver=await room.locator('canvas').getAttribute('data-renderer')
+        assert(['webgpu','webgl2'].includes(driver))
+        const expected=before[2]<1?'Studio':before[2]<1.56?'Vintage TV':before[2]<2?'OLED':'Cinema'
+        assert.equal(await room.locator('.name').textContent(),expected)
+        await page.waitForFunction(([m,t])=>!m.paused && m.currentTime>t+.35,[decoder,before[0]])
+        await shot('room')
+        if (name==='video') {
+          if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(193,319)
+          await room.locator('[data-key=picture]').tap()
+          const choose = room.locator('select[data-key=choose]')
+          await choose.selectOption({ label:'Flat screen' })
+          await page.waitForFunction(()=>document.querySelector('#bf-room .name')?.textContent==='Flat screen')
+          await room.locator('[data-key=match]').tap()
+          await page.waitForFunction(n=>document.querySelector('#bf-room .name')?.textContent===n,expected)
+          assert.equal(await room.locator('[data-key=match]').getAttribute('aria-pressed'),'true')
+        }
+        const mode=await room.evaluate(r=>r.hasAttribute('data-composite')?'compositor':'texture')
+        console.log('Room playback',name,driver,mode,expected)
+        await page.goBack()
+        await room.waitFor({state:'detached'})
+        await tv.waitFor({state:'visible'})
+        assert(await decoder.evaluate((v,src)=>v.isConnected && !v.paused && v.currentSrc===src,before[1]))
+      }
       if (name === 'live') {
         // Live playlists can add default tracks after the picture starts.
         // Supply a cue when today's broadcaster has no subtitle rendition.
@@ -197,6 +226,13 @@ async function exercise(page, name, shot) {
         assert(!await button('lines').isVisible())
         await control('picture')
         assert.equal(await button('picture').getAttribute('aria-expanded'), 'true')
+        // Auto selects a flat screen for widescreen sources. CRT effects
+        // are specific to tube cabinets and remain independently adjustable.
+        for (let i=0; i<6 && !await button('lines').isVisible(); i++) {
+          const previous = await button('skin').textContent()
+          await control('previous')
+          await page.waitForFunction(label=>document.querySelector('#bf-tv [data-action=skin]').textContent!==label,previous)
+        }
         await control('lines')
         await control('curve')
         await control('lighting')
@@ -262,7 +298,7 @@ async function exercise(page, name, shot) {
     // Generate a left-only test signal and intercept the directory and
     // broadcast locally. No station or microphone is needed for this test.
     const rate = 24000
-    const wave = Buffer.alloc(44 + rate * 4 * 24)
+    const wave = Buffer.alloc(44 + rate * 4 * (process.env.BLUEFIN_QA_ROOMS ? 180 : 24))
     wave.write('RIFF')
     wave.writeUInt32LE(wave.length - 8, 4)
     wave.write('WAVEfmt ', 8)
@@ -337,7 +373,29 @@ async function exercise(page, name, shot) {
     await tap(93, 506)
     await tap(295, 762)
     assert(Math.abs((await level()) / full - 0.5) < 0.03, 'Unmute lost the gain setting')
-    return shot('restored')
+    await shot('restored')
+    if (process.env.BLUEFIN_QA_ROOMS) {
+      await tap(238,763)
+      const room=page.locator('#bf-room[data-ready]')
+      await room.waitFor({timeout:18000})
+      const change=async k=>room.locator('[data-key='+k+']').tap()
+      if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(188,313)
+      await change('picture')
+      const styles=new Set()
+      for(let i=0;i<10;i++){
+        const name=await room.locator('.name').textContent()
+        styles.add(name)
+        await shot('radio-room-'+i)
+        assert(await level()>0.001,'Radio stopped during a room change')
+        await change('next')
+        await page.waitForFunction(n=>document.querySelector('#bf-room .name')?.textContent!==n,name)
+      }
+      assert.equal(styles.size,10)
+      await change('close')
+      await room.waitFor({state:'detached'})
+      assert(await level()>0.001,'Radio stopped leaving room')
+    }
+    return
   }
 
   if (name === 'discovery') {

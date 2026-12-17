@@ -148,8 +148,8 @@ impl Bluefin {
     }
 
     pub(super) fn backlight(&self, width: f32, height: f32, cx: &mut Context<Self>) -> gpui::Div {
-        // Protected pictures stay on the native decoder. Only spill the
-        // selected room white or accent if no pixels are available.
+        // Native surfaces can use a compositor glow over this low
+        // intensity wall color when a stream has no readable texture.
         let edges = self.edge_colors(cx).unwrap_or([[self.room.color(); N]; 4]);
         let cache = self.room.halo.cache.clone();
         let (dw, dh) = (width * 1.76, height * 1.96);

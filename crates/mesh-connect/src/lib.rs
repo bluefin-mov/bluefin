@@ -47,6 +47,18 @@ pub use error::{Error, Result};
 pub const DEFAULT_CONNECT_WINDOW_SECONDS: u64 = 30 * 60;
 pub const MAX_CONNECT_WINDOW_SECONDS: u64 = 2 * 60 * 60;
 
+/// A peer invitation may last longer than a library or account approval.
+pub const MAX_DEVICE_INVITE_SECONDS: u64 = 24 * 60 * 60;
+pub fn device_invite_seconds(value: Option<&serde_json::Value>) -> Result<u64> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_CONNECT_WINDOW_SECONDS);
+    };
+    value
+        .as_u64()
+        .filter(|seconds| (30..=MAX_DEVICE_INVITE_SECONDS).contains(seconds))
+        .ok_or(Error::InvalidFields)
+}
+
 /// Read the duration requested by a Connect adapter before starting a listener.
 pub fn connect_window_seconds(value: Option<&serde_json::Value>) -> Result<u64> {
     let Some(value) = value else {

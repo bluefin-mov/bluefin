@@ -20,8 +20,16 @@ impl Display {
         Self::Studio,
         Self::Tube,
     ];
-    fn automatic(_aspect: f32) -> Self {
-        Self::Heritage
+    fn automatic(aspect: f32) -> Self {
+        if aspect < 1.0 {
+            Self::Studio
+        } else if aspect < 1.56 {
+            Self::Heritage
+        } else if aspect < 2.0 {
+            Self::Panel
+        } else {
+            Self::Theater
+        }
     }
     fn label(self) -> &'static str {
         match self {
@@ -169,45 +177,6 @@ fn fit(width: f32, height: f32, ratio: f32) -> (f32, f32) {
     (w, w / ratio)
 }
 
-// Folded curtains, proscenium, aisle lamps and upholstered seats are
-// rasterized once. Size the opening separately from the artwork.
-fn auditorium() -> Arc<gpui::Image> {
-    use std::fmt::Write;
-    static ART: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-    ART.get_or_init(|| {
-        let mut svg=String::from(r##"<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1440" viewBox="0 0 1000 600" preserveAspectRatio="none">
-        <defs>
-        <linearGradient id="fold"><stop stop-color="#150608"/><stop offset=".31" stop-color="#782033"/><stop offset=".56" stop-color="#50101b"/><stop offset="1" stop-color="#0e0508"/></linearGradient>
-        <linearGradient id="seat" x2="0" y2="1"><stop stop-color="#983c40"/><stop offset=".09" stop-color="#4a101c"/><stop offset=".66" stop-color="#170a11"/><stop offset="1" stop-color="#060408"/></linearGradient>
-        <radialGradient id="spill"><stop stop-color="#647080"/><stop offset=".87" stop-color="#151119"/><stop offset="1" stop-color="#07060a"/></radialGradient>
-        </defs>
-        <rect width="1000" height="600" fill="url(#spill)"/>
-        <path d="M0 516Q500 485 1000 516V600H0Z" fill="#0f090d"/>
-        <path d="M0 520Q500 493 1000 520" stroke="#b57439" stroke-width="4" fill="none"/>"##);
-        for side in ["","translate(1000 0) scale(-1 1)"] {
-            write!(svg,r##"<g transform="{side}">"##).unwrap();
-            for n in 0..5 {
-                let x=n*17;
-                write!(svg,r##"<path d="M{x} 0 h23 q-35 282 -4 512 l-21 4 Z" fill="url(#fold)"/>"##).unwrap();
-            }
-            for n in 0..3 {
-                let x=15+n*23;
-                write!(svg,r##"<circle cx="{x}" cy="523" r="4" fill="#ffc077"/>"##).unwrap();
-            }
-            svg.push_str("</g>");
-        }
-        for (count,y,step) in [(15,540,70),(12,570,90)] {
-            for i in 0..count {
-                let x=(1000-(count-1)*step)/2+i*step;
-                write!(svg,r##"<g transform="translate({x} {y}) scale({})"><rect x="-33" width="66" height="78" rx="16" fill="url(#seat)" stroke="#13090b" stroke-width="3"/><path d="M-24 14 Q0 6 24 14" stroke="#812533" fill="none"/></g>"##,step as f32/70.).unwrap();
-            }
-        }
-        svg.push_str("</svg>");
-        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg,svg.into_bytes()))
-    }).clone()
-}
-
-// Approximate 2700 K blackbody, normalized to the sRGB gamut.
 const HUES: [u32; 5] = [0xffa75b, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
 pub(super) struct Room {
     #[cfg(target_family = "wasm")]
@@ -225,11 +194,16 @@ pub(super) struct Room {
     daylight: u32,
     clock: Option<gpui::Task<()>>,
     pub leds: bool,
+    pub led_choice: bool,
     pub halo: crate::backlight::Halo,
     current: String,
     automatic: Display,
     view: Display,
-    manual: bool,
+    pub(super) manual: bool,
+    #[cfg(target_family = "wasm")]
+    pub(super) edition: Option<usize>,
+    #[cfg(target_family = "wasm")]
+    pub(super) radio_edition: Option<(usize, usize)>,
     pub(super) lines: bool,
     #[cfg(target_family = "wasm")]
     pub(super) curved: bool,
@@ -253,6 +227,7 @@ impl Default for Room {
             auto_white: true,
             clock: None,
             leds: false,
+            led_choice: false,
             halo: Default::default(),
             #[cfg(target_family = "wasm")]
             studio: Default::default(),
@@ -261,6 +236,10 @@ impl Default for Room {
             automatic: Display::Panel,
             view: Display::Panel,
             manual: false,
+            #[cfg(target_family = "wasm")]
+            edition: None,
+            #[cfg(target_family = "wasm")]
+            radio_edition: None,
             lines: false,
             #[cfg(target_family = "wasm")]
             curved: true,
@@ -311,6 +290,7 @@ impl Room {
                 }
             }
             Light::Led => {
+                self.led_choice = true;
                 self.leds = !self.leds;
                 self.halo.clear();
             }
@@ -364,6 +344,13 @@ impl Room {
         }));
     }
     #[cfg(target_family = "wasm")]
+    pub fn auto_index(ratio: f32) -> usize {
+        Display::ALL
+            .iter()
+            .position(|v| *v == Display::automatic(ratio))
+            .unwrap_or(1)
+    }
+    #[cfg(target_family = "wasm")]
     pub fn skin_index(&self) -> usize {
         Display::ALL
             .iter()
@@ -406,6 +393,7 @@ impl Room {
             Display::Heritage => Cabinet::Den,
             Display::Tube => Cabinet::Parlor,
             Display::Studio => Cabinet::Loft,
+            Display::Theater => Cabinet::Auditorium,
             _ => Cabinet::Cinema,
         });
     }
@@ -430,7 +418,11 @@ impl Room {
             .unwrap_or_default();
         self.view = Display::ALL
             [(index as isize + direction).rem_euclid(Display::ALL.len() as isize) as usize];
-        self.manual = self.view != self.automatic;
+        self.manual = true;
+        #[cfg(target_family = "wasm")]
+        {
+            self.edition = None;
+        }
     }
     pub fn select(&mut self, id: &str, aspect: f32) {
         if self.current != id {
@@ -438,6 +430,10 @@ impl Room {
             self.manual = false;
             #[cfg(target_family = "wasm")]
             self.studio.leave();
+            #[cfg(target_family = "wasm")]
+            {
+                self.edition = None;
+            }
             self.current = id.to_owned();
         }
         self.automatic = Display::automatic(aspect);
@@ -724,7 +720,7 @@ impl Bluefin {
                     6.
                 }
             }
-            Display::Theater => 2.,
+            Display::Theater => 0.,
             Display::Plain => 0.,
         };
         let speaker = if tube && heritage.is_none() {
@@ -769,12 +765,17 @@ impl Bluefin {
         }
         let unit = cab_w / (1220. + dw);
         let has_cabinet = heritage.is_some();
+        let stage = if web_set {
+            width.min(height * 1.80)
+        } else {
+            max_w.min(max_h * 1.65)
+        };
         let (sw, sh) = if has_cabinet {
             ((720. + dw) * unit, (540. + dh) * unit)
         } else if view == Display::Studio {
             fit(max_w.min(820.), max_h, ratio)
         } else if theater {
-            fit(max_w * 0.816, max_h * 0.732, ratio)
+            fit(stage * 0.754, stage * 0.376, ratio)
         } else {
             fit(max_w, max_h, ratio)
         };
@@ -939,7 +940,7 @@ impl Bluefin {
                 .items_center()
                 .rounded(px(if tube { rim * 1.35 } else { rim * 0.65 }))
                 .p(px(rim))
-                .when(view != Display::Plain, |d| {
+                .when(view != Display::Plain && !theater, |d| {
                     d.shadow(vec![
                         gpui::BoxShadow::new(px(0.), px(11.), rgba(0x000000c4).into())
                             .blur_radius(px(18.)),
@@ -1018,22 +1019,54 @@ impl Bluefin {
                             .shadow_md(),
                     );
             } else if theater {
-                set = div()
+                use cabinets::Cabinet;
+                let art = self.cabinets.image(Cabinet::Auditorium);
+                let h = (stage * 2.25).min(if web_set { height } else { max_h });
+                // The camera plate is cropped symmetrically, never stretched.
+                let mut auditorium = div()
                     .relative()
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(sw / 0.816 + 4.))
-                    .h(px(sh / 0.732 + 4.))
-                    .child(
-                        img(auditorium())
+                    .w(px(stage))
+                    .h(px(h))
+                    .overflow_hidden()
+                    .bg(rgb(0x030408))
+                    .when_some(art, |d, art| {
+                        d.child(
+                            img(art)
+                                .absolute()
+                                .left(px(0.))
+                                .top(px((h - stage * 2.25) * 0.5))
+                                .w(px(stage))
+                                .h(px(stage * 2.25)),
+                        )
+                    })
+                    .child(self.room.spill());
+                if self.room.leds && !moving && !failed {
+                    auditorium = auditorium.child(
+                        div()
                             .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Fill),
-                    )
-                    .child(set.relative().top(px(-sh * 0.067)));
+                            .w(px(stage * 0.756))
+                            .h(px(stage * 0.378))
+                            .left(px(stage * 0.122))
+                            .top(px((h - stage * 0.378) * 0.5))
+                            .child(self.backlight(stage * 0.756, stage * 0.378, cx)),
+                    );
+                }
+                set = auditorium.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(stage * 0.756))
+                        .h(px(stage * 0.378))
+                        .bg(rgb(0x010101))
+                        .child(set),
+                );
             }
             set
         };
@@ -1137,11 +1170,9 @@ impl Bluefin {
                 .is_some_and(turntable::Model::samples);
         #[cfg(not(target_family = "wasm"))]
         let (direct, can_project) = (false, false);
-        if self.room.leds && !direct && !failed && !moving {
+        if self.room.leds && !direct && !failed && !moving && !theater {
             let (gw, gh) = if has_cabinet {
                 (cab_w, cab_h)
-            } else if theater {
-                (sw / 0.816, sh / 0.732)
             } else {
                 (sw + 2. * rim + speaker, sh + 2. * rim)
             };
@@ -1161,7 +1192,7 @@ impl Bluefin {
                 // Face, two 1px borders and the pedestal.
                 (sh * 0.5 + rim + 5., sw * 0.37, 0.)
             } else if theater {
-                (sh / 1.464, 0., 0.)
+                (stage * 0.19, 0., 0.)
             } else {
                 (sh * 0.5 + rim + 1., sw + 2. * rim + speaker, 0.)
             };
@@ -1408,6 +1439,31 @@ impl Bluefin {
 mod tests {
     use super::*;
     #[test]
+    fn auto_uses_decoded_shape_and_keeps_overrides_local_to_the_title() {
+        for (ratio, display) in [
+            (9. / 16., Display::Studio),
+            (1., Display::Heritage),
+            (4. / 3., Display::Heritage),
+            (1.375, Display::Heritage),
+            (16. / 9., Display::Panel),
+            (1.85, Display::Panel),
+            (2., Display::Theater),
+            (2.39, Display::Theater),
+            (2.76, Display::Theater),
+        ] {
+            assert_eq!(Display::automatic(ratio), display);
+        }
+        let mut r = Room::default();
+        r.select("first", 16. / 9.);
+        r.select("first", 4. / 3.);
+        assert_eq!(r.view, Display::Heritage);
+        r.change(1);
+        r.select("first", 2.39);
+        assert_eq!(r.view, Display::Panel);
+        r.select("second", 2.39);
+        assert_eq!(r.view, Display::Theater);
+    }
+    #[test]
     fn heritage_has_mapped_tube_faces_and_bounded_atlas() {
         let bytes = include_bytes!("../assets/cabinets/heritage.bin");
         assert_eq!(&bytes[..4], b"BFTV");
@@ -1479,9 +1535,9 @@ mod tests {
         let mut room = Room::default();
         for (i, (w, h, view)) in [
             (640., 480., Display::Heritage),
-            (1920., 1080., Display::Heritage),
-            (1920., 804., Display::Heritage),
-            (720., 1280., Display::Heritage),
+            (1920., 1080., Display::Panel),
+            (1920., 804., Display::Theater),
+            (720., 1280., Display::Studio),
         ]
         .into_iter()
         .enumerate()

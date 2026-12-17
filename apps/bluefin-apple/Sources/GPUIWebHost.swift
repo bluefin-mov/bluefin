@@ -136,7 +136,7 @@ private struct GPUIWebView: UIViewRepresentable {
             })
         })()
         """
-    private static let cabinetImages: Set<String> = ["walnut.webp", "amplifier.webp", "heritage.webp", "den.webp", "parlor.webp", "loft.webp", "cinema.webp","nocturne.webp"]
+    private static let cabinetImages: Set<String> = ["walnut.webp", "amplifier.webp", "heritage.webp", "den-360.webp", "parlor-360.webp", "loft-360.webp", "cinema-360.webp", "auditorium-360.webp", "oled-360.webp", "waterfront.webp", "still-life.webp", "den.webp", "parlor.webp", "loft.webp", "cinema.webp","nocturne.webp"]
     private static let core = [
         "index.html": "text/html", "bluefin_gpui.js": "text/javascript",
         "bluefin_gpui_bg.wasm": "application/wasm"

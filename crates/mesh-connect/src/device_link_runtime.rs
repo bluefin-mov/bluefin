@@ -1,6 +1,6 @@
 //! Transport adapters for the same durable /2 enrollment state machine.
 use super::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy};
-use crate::MAX_CONNECT_WINDOW_SECONDS;
+use crate::MAX_DEVICE_INVITE_SECONDS;
 use crate::device_link::{
     Claim, DELIVERY_RETENTION_MS, Enrollment, MAX_CONNECTIONS, Receipt, Reservation,
     validate_claim_window,
@@ -89,7 +89,7 @@ impl DeviceLinkHost {
         relays: Vec<String>,
         lifetime_seconds: u64,
     ) -> Result<Self> {
-        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {
+        if !(30..=MAX_DEVICE_INVITE_SECONDS).contains(&lifetime_seconds) {
             return Err(Error::InvalidFields);
         }
         let endpoint = PqcEndpoint::bind_server(identity, bind, relays, SERVICE).await?;
@@ -107,7 +107,7 @@ impl DeviceLinkHost {
         relays: Vec<String>,
         lifetime_seconds: u64,
     ) -> Result<Self> {
-        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {
+        if !(30..=MAX_DEVICE_INVITE_SECONDS).contains(&lifetime_seconds) {
             return Err(Error::InvalidFields);
         }
         let endpoint = PqcEndpoint::device_server(identity, relays, SERVICE).await?;
@@ -122,7 +122,7 @@ impl DeviceLinkHost {
         relays: Vec<String>,
         lifetime_seconds: u64,
     ) -> Result<Self> {
-        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {
+        if !(30..=MAX_DEVICE_INVITE_SECONDS).contains(&lifetime_seconds) {
             return Err(Error::InvalidFields);
         }
         let endpoint = PqcEndpoint::bind_server(identity, bind, relays, SERVICE).await?;
@@ -134,7 +134,7 @@ impl DeviceLinkHost {
         relays: Vec<String>,
         lifetime_seconds: u64,
     ) -> Result<Self> {
-        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {
+        if !(30..=MAX_DEVICE_INVITE_SECONDS).contains(&lifetime_seconds) {
             return Err(Error::InvalidFields);
         }
         let endpoint = PqcEndpoint::device_server(identity, relays, SERVICE).await?;
@@ -142,7 +142,7 @@ impl DeviceLinkHost {
     }
 
     fn new_invitation(address: ServerAddress, lifetime_seconds: u64) -> Result<ConnectInvite> {
-        if !(30..=MAX_CONNECT_WINDOW_SECONDS).contains(&lifetime_seconds) {
+        if !(30..=MAX_DEVICE_INVITE_SECONDS).contains(&lifetime_seconds) {
             return Err(Error::InvalidFields);
         }
         let invitation = ConnectInvite {
@@ -304,11 +304,11 @@ impl DeviceLinkHost {
             invitation_id: snapshot.invitation.invitation_id,
             secret: snapshot.invitation.secret,
             deadline: Instant::now()
-                + Duration::from_millis(remaining.min(MAX_CONNECT_WINDOW_SECONDS * 1_000)),
+                + Duration::from_millis(remaining.min(MAX_DEVICE_INVITE_SECONDS * 1_000)),
             delivery_deadline: Instant::now()
                 + Duration::from_millis(
                     delivery_remaining
-                        .min(MAX_CONNECT_WINDOW_SECONDS * 1_000 + DELIVERY_RETENTION_MS),
+                        .min(MAX_DEVICE_INVITE_SECONDS * 1_000 + DELIVERY_RETENTION_MS),
                 ),
             enrollment: Mutex::new(snapshot.enrollment),
             route_policy: endpoint.relay_policy.clone(),

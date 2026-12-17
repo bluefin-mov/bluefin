@@ -596,7 +596,7 @@ impl Owner {
         }
     }
     async fn issue(&mut self, bind: std::net::SocketAddr, lifetime_seconds: u64) -> Result<()> {
-        mesh_connect::connect_window_seconds(Some(&lifetime_seconds.into())).map_err(failure)?;
+        mesh_connect::device_invite_seconds(Some(&lifetime_seconds.into())).map_err(failure)?;
         #[cfg(not(test))]
         let original_account = crate::mesh::library_authorizer();
         self.reconcile().await?;

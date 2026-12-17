@@ -26,7 +26,7 @@ mkdirSync(build, { recursive: true })
 writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)
 rmSync(raw)
 rmSync(join(stage, 'README.md'))
-for (const name of ['walnut.webp', 'amplifier.webp', 'heritage.webp', 'den.webp', 'parlor.webp', 'loft.webp', 'cinema.webp', 'nocturne.webp', 'furnishings.bin', 'heritage.bin']) renameSync(join(stage, name), join(build, name))
+for (const name of ['walnut.webp', 'amplifier.webp', 'heritage.webp', 'den-360.webp', 'parlor-360.webp', 'loft-360.webp', 'cinema-360.webp', 'auditorium-360.webp', 'oled-360.webp', 'waterfront.webp', 'still-life.webp', 'den.webp', 'parlor.webp', 'loft.webp', 'cinema.webp', 'nocturne.webp', 'furnishings.bin', 'heritage.bin']) renameSync(join(stage, name), join(build, name))
 for (const name of ['snippets', 'bluefin_gpui.js', 'room-mic.js']) renameSync(join(stage, name), join(build, name))
 for (const name of ['vault.js', 'startup.js', 'style.css', 'streams.js', 'install.js', 'playback.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {

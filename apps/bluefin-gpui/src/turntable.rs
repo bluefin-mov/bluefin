@@ -261,7 +261,7 @@ impl Surface {
         }));
     }
 }
-fn texture(
+pub(super) fn texture(
     d: &g::Device,
     size: g::Extent3d,
     format: g::TextureFormat,
@@ -278,7 +278,7 @@ fn texture(
         view_formats: &[],
     })
 }
-fn depth(d: &g::Device, t: &g::Texture) -> g::TextureView {
+pub(super) fn depth(d: &g::Device, t: &g::Texture) -> g::TextureView {
     texture(
         d,
         t.size(),

@@ -28,6 +28,7 @@ pub struct Pairing {
     pub comparison: Option<String>,
     pub expanded: bool,
     pub preparing: bool,
+    pub duration: Option<u64>,
     refresh_scheduled: bool,
     refresh: bool,
 }
@@ -110,7 +111,7 @@ impl Pairing {
                 if let Some(screen) = self.screen.replace(Default::default()) {
                     screen.close();
                 }
-                if matches!(self.after_status, Some(Action::Show)) {
+                if matches!(self.after_status, Some(Action::Show(_))) {
                     self.after_status = None;
                     return;
                 }
@@ -134,7 +135,7 @@ impl Pairing {
         #[cfg(target_family = "wasm")]
         if self.job.is_none() {
             self.view.busy = !matches!(action, Action::Status);
-            self.preparing = matches!(action, Action::Show);
+            self.preparing = matches!(action, Action::Show(_));
             let operation = connect::Devices::on_screen(
                 action,
                 cfg!(feature = "static-site"),
@@ -147,7 +148,7 @@ impl Pairing {
         {
             // A background refresh must never eat an explicit tap. Retain one
             // action only, never replaying duplicate approval presses.
-            self.preparing = matches!(action, Action::Show);
+            self.preparing = matches!(action, Action::Show(_));
             self.after_status = Some(action);
         }
     }
@@ -179,6 +180,7 @@ impl Pairing {
         self.view = View::default();
         self.error.clear();
         self.code = Zeroizing::default();
+        self.duration = None;
     }
     pub fn tick(&mut self, visible: bool, cx: &mut Context<super::Bluefin>) {
         #[cfg(target_family = "wasm")]

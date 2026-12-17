@@ -612,7 +612,7 @@ impl Owner {
                 self.reconcile().await?;
             }
             Command::Issue { lifetime_seconds } => {
-                let lifetime = mesh_connect::connect_window_seconds(lifetime_seconds.as_ref())
+                let lifetime = mesh_connect::device_invite_seconds(lifetime_seconds.as_ref())
                     .map_err(
                         |_| "Choose a connection code duration between 30 seconds and 2 hours.",
                     )?;

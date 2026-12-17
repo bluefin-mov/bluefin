@@ -42,6 +42,10 @@ impl Environment {
     ) -> gpui::Div {
         use cabinets::Cabinet;
         let scene = self.scene.unwrap_or(Cabinet::Den);
+        if matches!(scene, Cabinet::Auditorium) {
+            cabinets.load(scene, cx);
+            return div().absolute().inset_0().bg(rgb(0x030408));
+        }
         cabinets.load(scene, cx);
         cabinets.load(Cabinet::Nocturne, cx);
         // The calibrated contact line keeps the top of the console under

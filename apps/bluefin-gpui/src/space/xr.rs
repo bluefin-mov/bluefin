@@ -27,6 +27,7 @@ pub struct Session {
     pub reference: JsValue,
     pub layer: JsValue,
     pub ar: bool,
+    flat: Option<render::Renderer>,
     select: Closure<dyn FnMut()>,
     ended: Closure<dyn FnMut()>,
 }
@@ -70,13 +71,35 @@ pub fn detect(s: &Rc<Scene>) {
 }
 
 async fn attach(s: &Rc<Scene>, session: &JsValue, ar: bool) -> Result<Session, JsValue> {
-    let context = s
+    // XRWebGLLayer requires WebGL. Allocate its context only after the
+    // user requests immersion. Keep the flat WebGPU surface for return.
+    let active = s
         .renderer
         .borrow()
         .as_ref()
-        .ok_or("not ready")?
-        .context()
-        .clone();
+        .and_then(render::Renderer::context);
+    let mut replacement = None;
+    let context = if let Some(gl) = active {
+        gl
+    } else {
+        let canvas = s
+            .root
+            .owner_document()
+            .ok_or("document")?
+            .create_element("canvas")?
+            .dyn_into::<HtmlCanvasElement>()?;
+        let scene = cabinets::resource("furnishings.bin").await.ok_or("room")?;
+        let print = cabinets::resource("nocturne.webp").await.ok_or("art")?;
+        let model = if s.screen {
+            cabinets::model().await.ok_or("model")?
+        } else {
+            Vec::new()
+        };
+        let gl = render::Renderer::compatibility(&canvas, scene, model, &print, s.art.as_deref())?;
+        let context = gl.context().ok_or("WebGL2")?;
+        replacement = Some(gl);
+        context
+    };
     if let Ok(ready) = call(&context, "makeXRCompatible", &JsValue::UNDEFINED) {
         resolve(ready).await?;
     }
@@ -100,7 +123,12 @@ async fn attach(s: &Rc<Scene>, session: &JsValue, ar: bool) -> Result<Session, J
         let weak = weak.clone();
         spawn_local(async move {
             if let Some(s) = weak.upgrade() {
-                s.xr.borrow_mut().take();
+                if let Some(mut session) = s.xr.borrow_mut().take()
+                    && let Some(flat) = session.flat.take()
+                {
+                    s.renderer.replace(Some(flat));
+                    s.finish.set(None);
+                }
                 s.frame.set(None);
                 s.wake();
             }
@@ -109,7 +137,12 @@ async fn attach(s: &Rc<Scene>, session: &JsValue, ar: bool) -> Result<Session, J
     let target = session.clone().dyn_into::<web_sys::EventTarget>()?;
     target.add_event_listener_with_callback("select", select.as_ref().unchecked_ref())?;
     target.add_event_listener_with_callback("end", ended.as_ref().unchecked_ref())?;
+    let flat = replacement.and_then(|renderer| {
+        s.finish.set(None);
+        s.renderer.replace(Some(renderer))
+    });
     Ok(Session {
+        flat,
         session: session.clone(),
         reference,
         layer,

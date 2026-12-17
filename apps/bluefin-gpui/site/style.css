@@ -228,7 +228,13 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
 #connect-dialog a {font-weight:600}
 #connect-dialog button.primary {background:#bbc7f4;color:var(--navy);font-weight:675;min-height:50px}
 #connect-dialog #pair-close {width:44px;height:44px;min-height:44px;margin:0;padding:8px;border-radius:50%}
-#connect-dialog #pair-show {margin-top:0}
+#connect-dialog #pair-show {margin:0 auto 9px;flex-direction:column;gap:5px;padding:10px;font-size:1.04rem;letter-spacing:-.02em;border-radius:24px;background:linear-gradient(155deg,#33455e,#0e2236);color:#e8ecf9;box-shadow:inset 0 1px #e1edff30}
+#connect-dialog #pair-fin {display:block;width:86px;height:86px;object-fit:contain}
+#connect-dialog .expiry {display:flex;align-items:center;justify-content:space-between;gap:8px;padding-left:10px}
+#connect-dialog select {font:inherit;font-size:16px;color:inherit;background:var(--tile);border:1px solid var(--ring);border-radius:14px;min-height:44px;padding:0 10px}
+#connect-dialog option {color:CanvasText;background:Canvas}
+#connect-dialog #pair-custom {margin-top:8px}
+#connect-dialog #pair-system {margin:0 auto 10px}
 #connect-dialog .split {display:flex; align-items:center; gap:12px; margin:14px 0; opacity:.75;font-size:.84rem}
 #connect-dialog .split::before,#connect-dialog .split::after {content:"";height:1px;flex:1;background:var(--ring)}
 #connect-dialog label {display:block; text-align:left; font-size:.84rem; font-weight:600; margin:11px 0 6px}

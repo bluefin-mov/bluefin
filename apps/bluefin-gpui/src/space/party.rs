@@ -7,8 +7,8 @@ use std::rc::Weak;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 pub const COUNT: usize = 5;
 const VOICE: usize = 2400;
-const ACTIONS: [&str; 8] = [
-    "power", "dim", "bright", "color", "auto", "led", "next", "reverse",
+const ACTIONS: [&str; 9] = [
+    "power", "dim", "bright", "color", "auto", "led", "next", "reverse", "match",
 ];
 type Pose = [f32; 3];
 
@@ -253,7 +253,7 @@ impl Party {
             bytes.extend([
                 slot as u8,
                 s.kind.get() as u8,
-                s.led.get() as u8,
+                s.backlight() as u8,
                 s.video.paused() as u8,
                 live as u8,
             ]);
@@ -327,7 +327,10 @@ impl Party {
             }
             b = &b[15..];
         } else {
-            if b.len() < 33 + COUNT * 7 || !(1..COUNT).contains(&(b[0] as usize)) || b[1] >= 6 {
+            if b.len() < 33 + COUNT * 7
+                || !(1..COUNT).contains(&(b[0] as usize))
+                || b[1] as usize >= if s.screen { OPTIONS } else { 10 }
+            {
                 return false;
             }
             let (pos, rate, echo) = (number(&b[9..]), number(&b[17..]), number(&b[25..]));
