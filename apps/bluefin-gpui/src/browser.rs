@@ -254,7 +254,11 @@ impl Checkpoint {
         }
     }
 }
-pub struct Player(pub(super) HtmlVideoElement, Option<Checkpoint>);
+pub struct Player(
+    pub(super) HtmlVideoElement,
+    Option<Checkpoint>,
+    Option<web_sys::HtmlElement>,
+);
 impl Player {
     pub fn observe_video(&self, cx: &mut gpui::Context<super::Bluefin>) {
         use futures_util::StreamExt;
@@ -325,7 +329,13 @@ impl Player {
                 "position:fixed;left:0;top:calc(50% + (env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px)) / 2);transform:translateY(-50%);width:100%;height:auto;max-height:calc(100% - 136px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));z-index:10;object-fit:contain",
             )
             .map_err(|_| err)?;
-        let cinema = matches!(item.shelf, Shelf::Movies | Shelf::Series);
+        let cinema = item.shelf.cinema();
+        // Native controls take keyboard focus. Keep the original GPUI input
+        // receiver so Back and remote navigation work after fullscreen exits.
+        let return_focus = doc
+            .active_element()
+            .filter(|e| cinema && e.tag_name() == "TEXTAREA")
+            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
         if !cinema {
             video.set_attribute("playsinline", "").map_err(|_| err)?;
         }
@@ -354,7 +364,7 @@ impl Player {
         #[cfg(feature = "static-site")]
         if needs_hls {
             start_stream(&video, src);
-            return Ok(Self(video, checkpoint));
+            return Ok(Self(video, checkpoint, return_focus));
         }
         video.set_src(src);
         if cinema {
@@ -364,7 +374,7 @@ impl Player {
             let _ = video.request_fullscreen();
             let _ = video.focus();
         }
-        Ok(Self(video, checkpoint))
+        Ok(Self(video, checkpoint, return_focus))
     }
     pub fn toggle(&self) {
         if self.0.paused() {
@@ -404,6 +414,15 @@ impl Drop for Player {
         let _ = self.0.remove_attribute("src");
         self.0.load();
         self.0.remove();
+        if let Some(receiver) = self.2.take()
+            && receiver.is_connected()
+            && receiver
+                .owner_document()
+                .and_then(|d| d.active_element())
+                .is_none_or(|active| active.tag_name() == "BODY")
+        {
+            let _ = receiver.focus();
+        }
     }
 }
 

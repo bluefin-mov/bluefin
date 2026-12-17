@@ -284,9 +284,13 @@ The browser uses reviewed snapshots of publisher feeds where cross-origin
 feed reads are restricted. Those lists update with the catalog.
 
 **TV Shows** and **Movies** each have Discover and All titles. Public TV
-includes classic series from the Internet Archive. Open a show to choose
-an episode. On the web, movie and episode playback uses the device's video
+includes classic series from the Internet Archive. **Play** starts a film or
+the first available episode of a public show. **Resume** continues playback.
+Use **Details → Episodes** to pick another episode. Connected libraries can
+require season selection. On the web, playback uses the device's video
 controls. The browser can require a tap to enter full screen.
+Home and Search also include film extras and unclassified video files.
+These stay out of the movie and show indexes.
 
 **Continue** returns to books and on-demand media in the current profile.
 Books save a text position so changing the page size preserves your place.

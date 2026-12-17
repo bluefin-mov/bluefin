@@ -1,6 +1,7 @@
 //! Reviewed classic TV episodes, separate from films. Each record contains
 //! the Internet Archive identifier and exact file, never a search result.
-//! Artwork is the item's /services/img thumbnail for each first episode.
+//! Artwork comes from each first episode's Archive thumbnails. Sherlock
+//! Holmes uses the 180-second still rather than a cropped title card.
 use super::{
     catalog::{Action, Availability, Shelf, Tile},
     editions::ARCHIVE,
@@ -14,6 +15,32 @@ const COVERS: &[&[u8]] = covers!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
 pub(super) fn cover(url: &str) -> Option<&'static [u8]> {
     let index = url.strip_prefix("bluefin-series:")?.parse::<usize>().ok()?;
     COVERS.get(index).copied()
+}
+
+// A reviewed show has its episode list locally. Connected folders still need
+// the owning provider to resolve seasons and authorize individual episodes.
+pub(super) fn direct(tile: &Tile) -> bool {
+    tile.shelf == Shelf::Series
+        && tile.source == ARCHIVE
+        && tile.action == Action::Browse
+        && tile.parent.is_none()
+}
+
+pub(super) fn playback<'a>(show: &Tile, catalog: &'a [Tile]) -> Option<&'a Tile> {
+    if !direct(show) {
+        return None;
+    }
+    let episodes: Vec<_> = catalog
+        .iter()
+        .filter(|ep| {
+            ep.source == show.source
+                && ep.shelf == show.shelf
+                && ep.action == Action::Play
+                && ep.parent.as_deref() == Some(&show.id)
+        })
+        .collect();
+    let index = super::progress::continuation(&episodes).unwrap_or(0);
+    episodes.get(index).copied()
 }
 
 pub(super) fn extend(items: &mut Vec<Tile>, prefs: &Availability) {

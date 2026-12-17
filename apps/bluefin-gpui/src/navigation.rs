@@ -89,7 +89,7 @@ impl Bluefin {
     // When all sources are disabled or empty, public catalog
     // search works before pairing. Keep folders, filters and retries intact.
     pub(super) fn needs_library(&self) -> bool {
-        matches!(self.shelf, Shelf::Series | Shelf::Collections)
+        (self.shelf.cinema() || self.shelf == Shelf::Collections)
             && self.parent.is_none()
             && self.source.is_empty()
             && self.category.is_empty()
@@ -127,18 +127,25 @@ impl Bluefin {
         ink: u32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let series = self.shelf == Shelf::Series;
         let lookup = if !self.preferences.source_enabled("wikimedia") {
             "Set up public search"
-        } else if series {
-            "Search TV shows"
         } else {
-            "Search franchises"
+            match self.shelf {
+                Shelf::Series => "Search TV shows",
+                Shelf::Movies => "Search movies",
+                _ => "Search franchises",
+            }
         };
-        let caption = if series {
-            "Find a show by name, or connect your library to browse seasons and play episodes."
-        } else {
-            "Look up a film series, or connect your library to open your own box sets and collections."
+        let caption = match self.shelf {
+            Shelf::Series => {
+                "Find a TV show by name, or connect your library to browse and play shows."
+            }
+            Shelf::Movies => {
+                "Find a movie by name, or connect your library to browse and play movies."
+            }
+            _ => {
+                "Look up a film series, or connect your library to open your own box sets and collections."
+            }
         };
         let mut actions = div().flex().flex_col().gap_2().w_full().max_w(px(410.));
         for (i, (label, icon)) in [

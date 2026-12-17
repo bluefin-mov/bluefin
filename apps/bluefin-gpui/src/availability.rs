@@ -330,5 +330,6 @@ impl Bluefin {
 }
 
 fn start(tile: &Tile) -> usize {
-    1 + usize::from(!tile.source_url.is_empty() && tile.action != Action::Open)
+    1 + usize::from(series::direct(tile))
+        + usize::from(!tile.source_url.is_empty() && tile.action != Action::Open)
 }

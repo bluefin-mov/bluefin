@@ -34,8 +34,8 @@ This inventory covers the shared view in this app, its two web entry points and 
 | # | Menu entry and Rust shelf | Sections and primary choices |
 | --- | --- | --- |
 | 1 | Home · Home | Featured selection, previous/next for rotating samples, connected and on-device rows by source label (including Continue Watching when supplied), public media by shelf, Film extras and Live TV & radio. Connect and optional Add media outside the top bar. A large non-top header provides All titles / Discover. |
-| 2 | Movies · Movies | Featured film, Open movies, publisher or library rows, portrait posters, extras, playback and source links. |
-| 3 | TV Shows · Series | Featured show, Discover, genre rows and All titles → show → seasons or episodes → episode playback. Public episodes are available without pairing when the Internet Archive source is enabled. |
+| 2 | Movies · Movies | Discover and All titles → featured film or poster → Play, Resume or Details. |
+| 3 | TV Shows · Series | Discover and All titles → featured show or poster → Play, Resume or Details. Details → Episodes selects another episode. Connected providers can require season selection. |
 | 4 | Live TV · Guide | Opens the schedule. Explore → Explore live (Live) → Live TV guide. See [Live TV](#live-tv). |
 | 5 | Music · Music | Featured item, Artists → albums, Albums → tracks, Music videos, Playlists and rows by source. Play, Shuffle, Holiday songs and music-only Karaoke controls. |
 | 6 | Sports · Sports | Competition tabs, scoreboard, sport and league directory, event, contest, play log, statistics and related broadcasts. See [Sports](#sports). |
