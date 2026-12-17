@@ -1,4 +1,5 @@
 //! Version 1 Bluefin server/client wire contract. Contains no server authority.
+#![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

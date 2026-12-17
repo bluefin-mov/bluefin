@@ -152,19 +152,7 @@ fn local(data: &serde_json::Value, duration: f64) -> Local {
 
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 async fn file_lyrics(id: String, duration: f64) -> Result<Local, String> {
-    use wasm_bindgen::prelude::*;
-    #[wasm_bindgen(module = "/site/lyrics.js")]
-    extern "C" {
-        #[wasm_bindgen(catch, js_name = readLyrics)]
-        async fn read(id: &str) -> Result<JsValue, JsValue>;
-    }
-    const FAILED: &str = "This file’s lyrics could not be read.";
-    let raw = read(&id)
-        .await
-        .map_err(|_| FAILED)?
-        .as_string()
-        .ok_or(FAILED)?;
-    let data = serde_json::from_str(&raw).map_err(|_| FAILED)?;
+    let data = crate::local_media::selected(&id).await?;
     Ok(local(&data, duration))
 }
 

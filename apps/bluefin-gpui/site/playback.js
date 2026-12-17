@@ -1,6 +1,5 @@
 // One active element owns OS controls. No Cast script or background device scan.
-import {localQuality} from './quality.js'
-export function controls(browser) {
+export function controls(browser, localQuality) {
   const files = new Map()
   function fileOpened(url, file) { if (url.startsWith('blob:')) files.set(url,file) }
   function fileClosed(url) { files.delete(url) }

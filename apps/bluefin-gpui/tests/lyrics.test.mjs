@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chooseFiles, openFile, releaseFile } from '../site/files.js'
-import { readLyrics } from '../site/lyrics.js'
+import { chooseFiles, openFile, releaseFile, lyricFiles } from '../site/files.js'
 import { fetchLyrics } from '../lyrics.js'
 
 const file = (name, data = 'audio') => new File([data], name)
@@ -20,18 +19,19 @@ async function pick(...files) {
     globalThis.document = before
   }
 }
-async function read(id) { return JSON.parse(await readLyrics(id)) }
+// Parsing the selected blobs is covered by local_media in the Rust suite.
+const sidecar = id => lyricFiles(id)[1]
 
 test('local LRC is paired within one selection and never uses a filename as metadata', async () => {
   const [one, two] = await pick(file('Private Demo.LRC', '\uFEFF' + line),
     file('Private Demo.mp3'), file('Other.wav'))
-  assert.deepEqual(await read(one), { lyrics:[line] })
-  assert.deepEqual(await read(two), { lyrics:[] })
+  assert.equal(await sidecar(one).text(), line)
+  assert.equal(sidecar(two), undefined)
   const [later] = await pick(file('Private Demo.mp3'))
-  assert.deepEqual(await read(later), { lyrics:[] })
-  assert.deepEqual(await read('missing'), { lyrics:[] })
+  assert.equal(sidecar(later), undefined)
+  assert.equal(sidecar('missing'), undefined)
   const [utf16] = await pick(file('A.wav'), file('A.elrc', Buffer.from('\uFEFF' + line, 'utf16le')))
-  assert.deepEqual(await read(utf16), { lyrics:[line] })
+  assert.equal(sidecar(utf16).name, 'A.elrc')
 })
 
 test('duplicate songs, conflicting or oversized sidecars and audiobooks are excluded', async () => {
@@ -39,7 +39,7 @@ test('duplicate songs, conflicting or oversized sidecars and audiobooks are excl
     file('B.flac'), file('B.lrc', line), file('B.elrc', line),
     file('C.mp3'), file('C.lrc', 'a'.repeat(131073)), file('D.m4b'), file('D.lrc', line))
   assert.equal(ids.length, 5)
-  for (const id of ids) assert.deepEqual(await read(id), { lyrics:[] })
+  for (const id of ids) assert.equal(sidecar(id), undefined)
 })
 
 test('only the playing blob is reported and released to local playback', async () => {
@@ -56,43 +56,6 @@ test('only the playing blob is reported and released to local playback', async (
   } finally {
     delete globalThis.bluefinFileOpened
     delete globalThis.bluefinFileClosed
-  }
-})
-
-const be = n => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b }
-const concat = (...values) => Buffer.concat(values.map(v => typeof v === 'string' ? Buffer.from(v) : v))
-const frame = (key, value) => concat(key, be(value.length), '\0\0', value)
-function id3(...frames) {
-  const data = concat(...frames)
-  const size = Buffer.from([0, 0, data.length >> 7, data.length & 127])
-  return concat('ID3\x03\0\0', size, data)
-}
-test('ID3 tags supply real artist and title, plain USLT, TXXX LRC and millisecond SYLT', async () => {
-  const mp3 = id3(frame('TIT2', concat('\x03Offshore')), frame('TPE1', concat('\x03The Tides')),
-    frame('USLT', concat('\x03eng\0Plain lyrics')), frame('TXXX', concat('\x03lyrics\0', line)),
-    frame('SYLT', concat('\x03eng\x02\x01\0Sea\0', be(2250), 'Wind\0', be(90000))))
-  const [song] = await pick(file('Private.mp3', mp3), file('Private.lrc', 'Other'))
-  assert.deepEqual(await read(song), {
-    title:'Offshore', artist:'The Tides',
-    lyrics:['Other', 'Plain lyrics', line, '[0:02.250]Sea\n[1:30.000]Wind']
-  })
-  const [broken] = await pick(file('B.mp3', mp3.subarray(0, 12)), file('B.lrc', line))
-  assert.deepEqual(await read(broken), { lyrics:[line] })
-})
-
-test('FLAC, Opus and M4A metadata keep actual timed text', async () => {
-  const fields = ['ARTIST=Band', 'TITLE=Song', 'LYRICS=' + line]
-  const comments = concat(be(0), be(fields.length).reverse(), ...fields.map(s => concat(be(s.length).reverse(), s)))
-  const flac = concat('fLaC', be(0x84000000 + comments.length), comments)
-  const opus = concat('OggS', Buffer.alloc(22), Buffer.from([2, 8, comments.length + 8]),
-    'OpusHead', 'OpusTags', comments)
-  const atom = (key, data) => concat(be(data.length + 8), Buffer.from(key, 'latin1'), data)
-  const entry = (key, text) => atom(key, atom('data', concat(be(1), be(0), text)))
-  const list = atom('ilst', concat(entry('©nam','Song'), entry('©ART','Band'), entry('©lyr',line)))
-  const m4a = concat(atom('ftyp', be(0)), atom('mdat', Buffer.alloc(1024 * 1024)),
-    atom('moov', atom('udta', atom('meta', concat(be(0), list)))))
-  for (const id of await pick(file('A.flac', flac), file('B.opus', opus), file('C.m4a', m4a))) {
-    assert.deepEqual(await read(id), { title:'Song', artist:'Band', lyrics:[line] })
   }
 })
 

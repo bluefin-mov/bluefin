@@ -1,10 +1,13 @@
 //! Shared GPUI surface. Source policy, identities and playback stay in Bluefin's shared core.
+#![cfg_attr(target_family = "wasm", forbid(unsafe_code))]
 #[cfg(all(target_family = "wasm", feature = "static-site", feature = "web-admin"))]
 compile_error!("The static site must never include the server administration editor.");
 mod attached;
 mod availability;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod browser_files;
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+mod local_media;
 mod catalog;
 mod channels;
 mod editions;

@@ -23,7 +23,7 @@ writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)
 rmSync(raw)
 rmSync(join(stage, 'README.md'))
 for (const name of ['snippets', 'bluefin_gpui.js']) renameSync(join(stage, name), join(build, name))
-for (const name of ['vault.js', 'startup.js', 'style.css', 'streams.js', 'install.js', 'playback.js', 'quality.js']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['vault.js', 'startup.js', 'style.css', 'streams.js', 'install.js', 'playback.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }
