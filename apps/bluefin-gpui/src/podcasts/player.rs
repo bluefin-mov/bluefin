@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui::Window;
 #[cfg(not(target_os = "tvos"))]
-use gpui::{FontWeight, ObjectFit, StyledImage, div, img, prelude::*, px, rgb, rgba};
+use gpui::{FontWeight, div, prelude::*, px, rgb, rgba};
 
 #[cfg(not(target_os = "tvos"))]
 fn clock(seconds: f64) -> String {
@@ -172,12 +172,9 @@ impl Bluefin {
             .gap(px(if !short && height > 620. { 24. } else { 12. }))
             .when(!side_by_side, |d| d.flex_col());
         if let Some(art) = self.artwork(tile) {
-            body = body.child(
-                img(art)
-                    .size(px(edge))
-                    .rounded(px(if short { 12. } else { 20. }))
-                    .object_fit(ObjectFit::Contain),
-            );
+            body = body.child(div().relative().size(px(edge)).flex_none().child(
+                crate::cinema::fitted(art, edge, edge).rounded(px(if short { 12. } else { 20. })),
+            ));
         } else {
             body = body.child(
                 div()

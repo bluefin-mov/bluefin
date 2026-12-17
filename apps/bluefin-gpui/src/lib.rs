@@ -2717,30 +2717,19 @@ impl Bluefin {
             if episode {
                 row = row.min_h(px(92.));
             } else if let Some(art) = self.artwork(item) {
+                let width = if portrait { 58. } else { 84. };
+                let height = if item.source == requests::SOURCE {
+                    86.
+                } else {
+                    54.
+                };
                 row = row.child(
-                    img(art)
-                        .w(px(if portrait { 58. } else { 84. }))
-                        .h(px(if item.source == requests::SOURCE {
-                            86.
-                        } else {
-                            54.
-                        }))
-                        .object_fit(
-                            if item.source == requests::SOURCE
-                                || matches!(
-                                    item.shelf,
-                                    Shelf::Music
-                                        | Shelf::Books
-                                        | Shelf::Podcasts
-                                        | Shelf::Audiobooks
-                                )
-                            {
-                                ObjectFit::Contain
-                            } else {
-                                ObjectFit::Cover
-                            },
-                        )
-                        .rounded_md(),
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(px(width))
+                        .h(px(height))
+                        .child(cinema::fitted(art, width, height).rounded_md()),
                 );
             } else {
                 row = row.child(

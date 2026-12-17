@@ -219,14 +219,18 @@ fn caption(t: &Tile) -> String {
     .into()
 }
 
+fn fit_size(iw: f32, ih: f32, w: f32, h: f32) -> (f32, f32) {
+    let scale = (w / iw).min(h / ih);
+    (iw * scale, ih * scale)
+}
+
 // GPUI can expand a percentage-sized image to its intrinsic aspect ratio
 // before object-fit runs. Specify BOTH dimensions, centered inside the slot,
 // so even 4:3 and 2.39:1 art cannot overlap the copy or hit a parent clip.
 pub(super) fn fitted(art: Arc<RenderImage>, w: f32, h: f32) -> gpui::Img {
     let size = art.size(0);
     let (iw, ih) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
-    let scale = (w / iw).min(h / ih);
-    let (width, height) = (iw * scale, ih * scale);
+    let (width, height) = fit_size(iw, ih, w, h);
     img(art)
         .absolute()
         .left(px((w - width) * 0.5))
@@ -1162,6 +1166,21 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn artwork_fills_one_axis_without_losing_edges_or_stretching() {
+        for (iw, ih, w, h) in [
+            (180., 233., 342., 342.),
+            (900., 900., 44., 44.),
+            (1600., 900., 58., 86.),
+            (1024., 768., 202., 151.5),
+            (1920., 800., 390., 219.),
+        ] {
+            let (width, height) = fit_size(iw, ih, w, h);
+            assert!(width <= w + 0.001 && height <= h + 0.001);
+            assert!((width - w).abs() < 0.001 || (height - h).abs() < 0.001);
+            assert!((width / height - iw / ih).abs() < 0.0001);
+        }
+    }
     #[test]
     fn shade_preserves_dark_stills_and_protects_copy_on_light_stills() {
         assert_eq!(shade_for_level(0), 22);
