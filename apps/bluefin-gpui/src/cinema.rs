@@ -268,7 +268,13 @@ fn shade_for_level(level: u32) -> u32 {
     alpha.clamp(22, 166)
 }
 
-fn synopsis_copy(text: &str, width: f32, size: f32, lines: usize, cx: &Context<Bluefin>) -> String {
+pub(super) fn synopsis_copy(
+    text: &str,
+    width: f32,
+    size: f32,
+    lines: usize,
+    cx: &Context<Bluefin>,
+) -> String {
     let mut face = gpui::font(if cfg!(target_family = "wasm") {
         "Inter"
     } else {
@@ -806,7 +812,7 @@ impl Bluefin {
             .when(!separate, |d| d.rounded(px(28.)).overflow_hidden().h(px(height)).pl(px(inset)))
             .when(separate, |d| d.pt(px(frame.art_height)))
             .when(stage.stacked && !video, |d| d.pt(px(frame.art_height)))
-            .when(!separate && video, |d| d.bg(rgb(NAVY)).text_color(rgb(SILVER)))
+            .when(!separate && video, |d| d.bg(rgb(NAVY)).text_color(rgb(material::PAPER)))
             .when(!video, |d| d.justify_center())
             .when(video && !separate, |d| {
                 d.when(stage.full_screen, |d| d.rounded_none())
@@ -830,7 +836,7 @@ impl Bluefin {
                         .justify_center().rounded_full().cursor_pointer()
                         .when(separate, |d| d.child(div().absolute().inset(px(5.)).rounded_full().bg(rgba((NAVY<<8)|123))))
                         .hover(|d| d.bg(rgba((NAVY << 8) | 175)))
-                        .child(gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(19.)).text_color(rgb(SILVER)))
+                        .child(gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(19.)).text_color(rgb(material::PAPER)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.rotate_feature(forward);
                             this.feature_choice = 0;
@@ -860,7 +866,7 @@ impl Bluefin {
             || !self.television
                 && action.is_some()
                 && (self.in_menu || self.rail_focus.is_some() && self.detail.is_none());
-        let ink = if bright { NAVY } else { SILVER };
+        let ink = if bright { NAVY } else { material::PAPER };
         div()
             .id(id)
             .relative()
@@ -894,7 +900,16 @@ impl Bluefin {
                     bright,
                 ))
             })
-            .when(focused, |d| d.border_2().border_color(rgb(PERIWINKLE)))
+            .when(bright, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(if tight { 20. } else { 24. }))
+                        .bg(rgba(0xe3e8ffaf)),
+                )
+            })
+            .when(focused, |d| d.border_2().border_color(rgb(material::PAPER)))
             .hover(|s| s.opacity(0.91))
             .active(|s| s.opacity(0.72))
             .when_some(action, |d, kind| {

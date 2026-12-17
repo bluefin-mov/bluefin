@@ -3,6 +3,18 @@ use super::Bluefin;
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
 use std::ops::Range;
 
+pub(super) fn touch_first() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        // Keep in step with the GPUI host's virtual keyboard policy.
+        web_sys::window()
+            .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+            .is_some_and(|query| query.matches())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    false
+}
+
 pub fn byte_offset(text: &str, utf16: usize) -> usize {
     let mut units = 0;
     for (byte, ch) in text.char_indices() {

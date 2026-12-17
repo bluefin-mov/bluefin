@@ -111,7 +111,7 @@ impl View<'_, '_> {
             .min_h(px(44.))
             .min_w(px(44.))
             .gap_2()
-            .rounded_lg()
+            .rounded(px(17.))
             .border_2()
             .border_color(if selected { rgb(ink) } else { rgba(0) })
             .bg(rgba((ink << 8) | 17))
@@ -182,7 +182,9 @@ impl View<'_, '_> {
             for key in &s.favorites {
                 let tab = self
                     .pill(Command::League(key.clone()), s.label(key))
-                    .when(key == id, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)));
+                    .when(key == id, |d| {
+                        d.bg(rgb(material::LILAC)).text_color(rgb(NAVY))
+                    });
                 tabs = tabs.child(tab);
             }
             let more = self.pill(Command::More, "More…");
@@ -345,7 +347,11 @@ impl View<'_, '_> {
         let url = text(person, "logo");
         let allowed = !url.is_empty() && self.app.sports.allows_preview(url);
         if allowed && let Some(image) = self.app.previews.image_url(url) {
-            crest = crest.child(img(image).size_full().object_fit(ObjectFit::Contain));
+            // Hold a pale backing even for navy or black team marks.
+            crest = crest
+                .rounded_full()
+                .bg(rgb(0xe5ebf4))
+                .child(img(image).size(px(31.)).object_fit(ObjectFit::Contain));
         } else {
             let initials = person["abbreviation"]
                 .as_str()
@@ -379,7 +385,7 @@ impl View<'_, '_> {
             line = line.child(
                 div()
                     .flex_none()
-                    .text_xl()
+                    .text_size(px(if detail { 28. } else { 23. }))
                     .font_weight(FontWeight::BOLD)
                     .child(score.to_owned()),
             );
@@ -412,6 +418,11 @@ impl View<'_, '_> {
                 .child(
                     div()
                         .text_sm()
+                        .text_color(rgb(if live {
+                            self.ink
+                        } else {
+                            material::secondary(self.ink)
+                        }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(status(game)),
                 ),
@@ -487,8 +498,24 @@ impl View<'_, '_> {
                         .min_w_0()
                         .flex_1()
                         .py_3()
+                        .rounded(px(20.))
+                        .bg(linear_gradient(
+                            113.,
+                            linear_color_stop(
+                                rgba(
+                                    (PERIWINKLE << 8)
+                                        | if game["status"]["state"] == "in" {
+                                            91
+                                        } else {
+                                            53
+                                        },
+                                ),
+                                0.,
+                            ),
+                            linear_color_stop(rgba((self.ink << 8) | 15), 1.),
+                        ))
                         .child(panel)
-                        .child(div().text_xl().child("›"));
+                        .child(material::chevron(self.ink));
                     row = row.child(card);
                 }
             }

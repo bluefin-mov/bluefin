@@ -633,3 +633,7 @@ mod tests {
         host.retire().await;
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+#[path = "device_link_match.rs"]
+pub mod web_match;

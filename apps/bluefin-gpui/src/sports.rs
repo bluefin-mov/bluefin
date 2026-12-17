@@ -130,13 +130,30 @@ impl Page {
         self.focus = (0, 0);
         true
     }
-    fn accept(&mut self, v: Value, detail: bool) -> bool {
+    fn accept(&mut self, mut v: Value, detail: bool) -> bool {
         if !matches_selection(&self.input(detail), &v)
             || !current_enough(if detail { self.displayed() } else { &self.base }, &v)
         {
             return false;
         }
         if detail {
+            // A summary can omit the logo from the scoreboard. Reuse only the
+            // same team's image from the exact game selected on this page.
+            if v["contest"]["kind"] == "teamMatch"
+                && v["identity"] == self.base["identity"]
+                && let Some(teams) = v["contest"]["participants"].as_array_mut()
+            {
+                let base = list(&self.base["contest"], "participants");
+                for team in teams {
+                    if text(team, "logo").is_empty()
+                        && let Some(old) = base
+                            .iter()
+                            .find(|old| old["id"] == team["id"] && old["side"] == team["side"])
+                    {
+                        team["logo"] = old["logo"].clone();
+                    }
+                }
+            }
             self.summary = v;
         } else {
             self.base = v;

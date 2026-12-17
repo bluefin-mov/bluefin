@@ -101,23 +101,29 @@ The build rejects any file above the 25 MiB asset limit.
 
 ## Checking the hosted app
 
-The static build has no preconfigured library or private invitation directory.
-After unlocking, use the plus button to open files in this tab. Open
-**bluefin Connect → Show my QR code** on either device. The QR and a grouped
-26-character code are created locally from one invitation, even when offline.
-They expire after 30 minutes by default. Keep them private. On the other
-device, scan the QR, open the invitation link, or select **Enter code or link**,
-enter the groups and select **Connect**. The grouped code uses authenticated
-peer lookup through the app relays. It needs no central directory.
+After unlocking, open **bluefin Connect** from Home. Either browser can
+choose **Show my QR code**. A fresh profile can generate its own single-use
+invitation offline. The default expiry is 30 minutes. Share it privately.
 
-Both apps need to be online together briefly to exchange receipts. You can
-leave the Connect screen. If a browser closes mid-pairing, reopen it and unlock
-the same profile before expiry. Once the owner authorizes a library, each
-device receives its own session and connects to that library independently.
-A peer link alone grants no account access. When a remembered grant is
-available, bluefin verifies the selected account with its host.
-The local encrypted Connect stores are scoped to this browser profile.
-A synced passkey by itself cannot recover another device's private grants.
+- **Short code**. Type or paste the eight characters on the other screen and
+  select **Connect**. Keep Connect open and online on both devices. Only
+  choose **They match** if the second set of characters matches on both
+  screens. The short code locates a temporary iroh listener. Both approvals
+  are required to deliver the invitation over that specific connection.
+- **Image**. Use **Save QR** to download the PNG. Select **Open QR image**
+  on the other browser, choose the image, then select **Connect**. You can
+  also drop or paste an image. The browser reads the image locally.
+- **Private invitation**. Use **Copy link**, or expand **Invitation link and
+  longer code** to select the link or copy the 26-character code. These and
+  the QR image can authorize a link. Keep them out of logs, reports and
+  public screenshots. Use **Stop sharing** to withdraw an open invitation.
+
+A complete invitation can be saved while its issuer is offline. Unlock
+the same profiles before expiry so the devices can exchange receipts.
+After approval each new library session connects directly to its host.
+A device link alone grants no library access. The encrypted Connect stores
+belong to the browser profile. A synced passkey alone cannot recover a
+different browser's private grants.
 
 The [navigation inventory](../NAVIGATION.md) maps shared screens and actions.
 Run `node tests/media-matrix.mjs /tmp/bluefin-static` with Playwright and
@@ -130,8 +136,15 @@ station separately if a channel currently has no listing.
 ### Two-browser pairing checks
 
 Run `node tests/standalone-connect.mjs /tmp/bluefin-static` with Playwright
-and zxing-wasm installed. Add `--manual` to exercise the code field and the
-Connect button. Substitute `--live` for the directory to check production.
-The test uses isolated virtual passkeys. It disables the network during issue,
-decodes the displayed QR, checks recovery after reload and confirms reciprocal
-receipts with zero linked libraries. It never prints the code.
+and zxing-wasm installed. Substitute `--live` for the directory to check
+production with isolated profiles and virtual passkeys. Codes stay out of
+test logs. Run each case independently.
+
+| Flags | What the test exercises |
+| --- | --- |
+| `--short --type --continuous` | Type the eight characters without first reloading and confirm the match on both screens. |
+| `--short --clipboard` | Use Chromium's in-memory clipboard on headless Linux. |
+| `--short --decline` | Declining on either screen prevents linking. |
+| `--image` | Download and decode the PNG, reject an invalid file, import the PNG and confirm. |
+| `--manual` or `--paste` | Type the longer code or paste an invitation link. |
+| `--resume` | Save the request, reopen the original profile and finish linking from Home. |

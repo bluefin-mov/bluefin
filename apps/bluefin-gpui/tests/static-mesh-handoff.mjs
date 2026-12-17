@@ -4,6 +4,8 @@
 // BLUEFIN_TEST_SERVER_SHA256 and BLUEFIN_TEST_RELAY_URL. BLUEFIN_TEST_FFMPEG
 // and BLUEFIN_TEST_FFPROBE may point to local test tools.
 // node tests/static-mesh-handoff.mjs <static-site build directory>
+// BLUEFIN_LIVE_RELEASE=1 runs the same synthetic test on the verified public
+// release. Only the built-in fixture and freshly generated identities are used.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
@@ -28,6 +30,10 @@ reader.prepareZXingModule({ overrides: {
 } })
 
 const env = process.env
+const live = env.BLUEFIN_LIVE_RELEASE === '1'
+// The fixture owner always supplies the first full enrollment invitation.
+// For both later links, optionally exercise the in-page short-code flow.
+const useShortCode = env.BLUEFIN_TEST_SHORT_WEB === '1'
 const site = resolve(process.argv[2])
 const relay = env.BLUEFIN_TEST_RELAY_URL
 const allowed = ['https://use1-1.relay.n0.iroh.link./', 'https://usw1-1.relay.n0.iroh.link./']
@@ -151,7 +157,7 @@ for (const rule of readFileSync(join(site, '_headers'), 'utf8').split('\n').slic
 const mime = { '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html',
   '.css': 'text/css', '.png': 'image/png', '.json': 'application/json', '.woff2': 'font/woff2' }
 
-async function startBrowser() {
+async function serveLocalWorker() {
   const key = join(root, 'tls.key'), cert = join(root, 'tls.crt')
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', key, '-out', cert],
@@ -166,10 +172,22 @@ async function startBrowser() {
   }).listen(0, '127.0.0.1')
   await once(worker, 'listening')
   origin = 'https://localhost:' + worker.address().port
+  return '--ignore-certificate-errors-spki-list=' + createHash('sha256').update(spki).digest('base64')
+}
+
+async function startBrowser() {
+  // The live run uses the real worker, origin and normal certificate checks.
+  const routing = []
+  if (live) {
+    origin = 'https://bluefin.mov'
+    if (env.BLUEFIN_EDGE_IP) routing.push('--host-resolver-rules=MAP bluefin.mov ' + env.BLUEFIN_EDGE_IP)
+  } else {
+    routing.push(await serveLocalWorker())
+  }
   browser = await chromium.launch({ args: [
     '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl',
     '--ignore-gpu-blocklist', '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--disable-vulkan-surface',
-    '--ignore-certificate-errors-spki-list=' + createHash('sha256').update(spki).digest('base64'),
+    ...routing,
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'
   ] })
 }
@@ -181,6 +199,10 @@ async function unlock(page) {
   await page.locator('canvas').first().waitFor({ timeout: 20000 })
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
   const assets = '/assets/' + readdirSync(join(site, 'assets'))[0]
+  if (live) {
+    assert.equal(await page.evaluate(() => new URL(document.scripts[0].src).pathname.split('/')[2]),
+      assets.split('/')[2], 'Deployed build changed during the test')
+  }
   const universal = readdirSync(join(site, assets, 'snippets')).find(dir => dir.startsWith('bluefin-universal-'))
   await page.evaluate(async ([assets, universal]) => {
     window.client = await import(assets + '/bluefin_gpui.js')
@@ -189,7 +211,7 @@ async function unlock(page) {
   }, [assets, universal])
 }
 
-async function receive(name, code, count) {
+async function receive(name, code, count, issuer) {
   stage = name + ' profile unlock'
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: 'dark'
@@ -201,6 +223,7 @@ async function receive(name, code, count) {
         req.headers().cookie || req.postData()) return route.abort()
     const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
     if (!existsSync(join(site, path))) return route.abort()
+    if (live) return route.continue()
     return route.fulfill({ path: join(site, path), headers, contentType: mime[extname(path)] || 'application/octet-stream' })
   })
   const page = await context.newPage()
@@ -217,13 +240,26 @@ async function receive(name, code, count) {
     else failures.push(name + ' unexpected websocket')
   })
   page.on('pageerror', () => failures.push(name + ' uncaught browser error'))
-  await page.goto(origin + '/#bluefin-connect=' + code)
+  await page.goto(origin + (issuer && useShortCode ? '/' : '/#bluefin-connect=' + code))
   assert(page.url() === origin + '/', 'Launch fragment was not removed')
   await unlock(page)
   stage = name + ' approval'
-  // The canvas initially selects Connect for a received invitation.
-  await wait(2300)
-  await page.keyboard.press('Enter')
+  if (issuer && useShortCode) {
+    await wait(1400)
+    await page.touchscreen.tap(307, 29)
+    const field = page.locator('#pair-entry')
+    await field.tap({timeout:10000})
+    await page.keyboard.type(code, {delay:40})
+    await page.locator('#pair-submit').tap()
+    await Promise.all([issuer, page].map(p => p.locator('#pair-yes').waitFor({timeout:30000})))
+    const [first, second] = await Promise.all([issuer, page].map(p => p.locator('#pair-digits').innerText()))
+    assert(first.length === 9 && first === second, 'Comparison mismatch')
+    await page.locator('#pair-yes').tap()
+    await issuer.locator('#pair-yes').tap()
+    console.log(name, 'entered the short code and both screens confirmed the same comparison')
+  } else {
+    await page.locator('#pair-accept').tap({timeout:12000})
+  }
   await until(() => page.evaluate(async first => {
     if (bluefinPreferences.getItem('bluefin.gpui.rememberLinks') !== 'true' || (await sources()).length !== 1) return false
     const journal = JSON.parse(await platform.loadMeshLibraryLinks())
@@ -240,11 +276,16 @@ async function receive(name, code, count) {
 
 async function issue(page, name) {
   stage = name + ' QR issuance'
-  await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
-  await wait(1300)
+  if (!useShortCode || name !== 'A') await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
+  await page.locator('#pair-show').waitFor({timeout:10000})
   await page.setViewportSize({ width: 1366, height: 850 })
-  await wait(1400)
-  await page.keyboard.press('Enter') // Show my QR code
+  await page.locator('#pair-show').tap()
+  await page.locator('#pair-qr[src]').waitFor({timeout:6000})
+  if (useShortCode) {
+    const short = await page.locator('#pair-code').inputValue()
+    assert(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(short), 'Missing short code')
+    return short
+  }
   let code
   await until(async () => {
     const image = new Uint8Array(await page.screenshot())
@@ -328,7 +369,13 @@ async function restore(page, name, count, play = false) {
   stage = name + ' reload'
   await page.reload({ waitUntil: 'domcontentloaded' })
   await unlock(page)
-  await wait(2500)
+  const early = useShortCode && name.startsWith('A ')
+  await wait(early ? 1200 : 2500)
+  if (early) {
+    await page.touchscreen.tap(307, 29)
+    await page.locator('#pair-show').waitFor({timeout:5500})
+    console.log('A opened Connect while its saved library was restoring')
+  }
   await until(() => page.evaluate(async n => platform.meshRemembered() && (await sources()).length === n, count))
   if (count) await verifyMedia(page, name, play)
 }
@@ -342,10 +389,10 @@ try {
   timer.unref()
   const a = await receive('A', first, 1)
   await restore(a, 'A after reload', 1)
-  const b = await receive('B', await issue(a, 'A'), 2)
+  const b = await receive('B', await issue(a, 'A'), 2, a)
   const introduce = env.BLUEFIN_TEST_ALL_ONLINE === "1"
   if (!introduce) await a.context().close()
-  const c = await receive('C', await issue(b, 'B'), 3)
+  const c = await receive('C', await issue(b, 'B'), 3, b)
   if (introduce) {
     stage = 'A and C authenticate one another through B'
     await until(async () => {

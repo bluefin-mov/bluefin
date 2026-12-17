@@ -390,7 +390,16 @@ fn settings_subpages_edit_cancel_and_public_source_rows() {
     a.press("down");
     a.read(|ui| assert_eq!(ui.selected, last));
     a.press("left");
-    a.read(|ui| assert!(ui.in_menu));
+    a.read(|ui| {
+        assert_eq!(ui.shelf, Shelf::Settings);
+        assert_eq!(ui.settings.title(), "Sources");
+        assert_eq!(ui.selected, 2, "Return focus to Public libraries");
+        assert!(!ui.in_menu);
+    });
+    a.press("enter");
+    a.page(Shelf::Sources);
+    a.press("escape");
+    a.read(|ui| assert_eq!(ui.settings.title(), "Sources"));
 }
 
 #[test]
@@ -427,5 +436,32 @@ fn directional_entry_and_cancellation_keep_the_selected_card() {
         a.page(Shelf::Movies);
         a.press("up");
         a.read(|ui| assert!(ui.in_menu));
+    }
+}
+
+#[test]
+fn search_categories_follow_the_rendered_column_count() {
+    // Both reach Podcasts. Width after subtracting navigation is what matters.
+    for (width, height, tv, keys) in [
+        (390., 844., false, &["down", "down"][..]),
+        (844., 390., false, &["down", "right"][..]),
+        (1280., 720., true, &["right", "right", "right", "right"][..]),
+    ] {
+        let mut a = Audit::new(width, height, tv);
+        a.press("/");
+        a.press("down");
+        for key in keys {
+            a.press(key);
+        }
+        a.read(|ui| assert_eq!(ui.selected, 4, "{width}"));
+        if tv {
+            // Up from any column of the first row must reach the filters.
+            a.press("up");
+            a.read(|ui| assert!(ui.finder.cursor.is_some()));
+            a.press("down");
+            a.read(|ui| assert!(ui.finder.cursor.is_none() && ui.selected == 4));
+        }
+        a.press("enter");
+        a.page(Shelf::Podcasts);
     }
 }

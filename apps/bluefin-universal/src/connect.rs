@@ -297,3 +297,38 @@ pub async fn open_library(id: String) -> Result<Session> {
         crate::mesh::library_links::open_source(&id).await
     }
 }
+
+/// A locator is public. The match prompts apply only to the two live browser
+/// screens. A confirmed result still goes through the durable device journal.
+#[cfg(all(target_arch = "wasm32", feature = "bundled-connect-policy"))]
+pub mod web_match {
+    use super::*;
+    use mesh_connect::browser::{RelayPolicy, device_link::web_match as transport};
+    use std::future::Future;
+
+    pub use transport::pairing_locator;
+    async fn policy() -> Result<RelayPolicy> {
+        RelayPolicy::allowlist(crate::web_device_links::relays().await?)
+            .map_err(|_| "Connection relays unavailable.".into())
+    }
+    pub async fn offer<F: Future<Output = bool>>(
+        invite: ConnectInvite,
+        confirm: impl Fn(String) -> F,
+    ) -> Result<()> {
+        transport::offer_matching(invite, policy().await?, confirm)
+            .await
+            .map_err(|_| "Short code unavailable. Use the QR or invitation link.".into())
+    }
+    pub async fn find<F: Future<Output = bool>>(
+        locator: &str,
+        confirm: impl FnOnce(String) -> F,
+    ) -> Result<String> {
+        transport::find_matching(locator, policy().await?, confirm)
+            .await
+            .and_then(|invite| invite.to_code())
+            .map_err(|_| {
+                "Couldn’t match the two screens. Check the code and try again, or use the QR image."
+                    .into()
+            })
+    }
+}

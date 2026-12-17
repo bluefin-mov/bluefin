@@ -2,15 +2,22 @@
 //! native audio while video and AVKit retain their normal presentation.
 use super::*;
 #[cfg(not(target_os = "tvos"))]
-use crate::{NAVY, PERIWINKLE, SILVER};
+use crate::{
+    NAVY,
+    material::{LILAC, PAPER},
+};
 use gpui::Window;
 #[cfg(not(target_os = "tvos"))]
-use gpui::{FontWeight, ObjectFit, StyledImage, div, img, prelude::*, px, rgb};
+use gpui::{FontWeight, ObjectFit, StyledImage, div, img, prelude::*, px, rgb, rgba};
 
 #[cfg(not(target_os = "tvos"))]
 fn clock(seconds: f64) -> String {
     let s = seconds as u64;
-    format!("{}:{:02}", s / 60, s % 60)
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 #[cfg(not(target_os = "tvos"))]
@@ -23,7 +30,42 @@ fn skip(player: &host::Player, target: f64) {
         .send(bluefin_universal::service::Command::Seek(target));
 }
 
+#[cfg(not(target_os = "tvos"))]
+fn recording(tile: &Tile) -> bool {
+    matches!(tile.source.as_str(), SOURCE | crate::editions::ARCHIVE)
+        && tile.plan["item"]["kind"] == "audio"
+}
+
 impl Bluefin {
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) fn recording_seek(&self, target: impl FnOnce(f64, f64) -> f64) {
+        let Some(instance::Player::Public(player)) = &self.player else {
+            return;
+        };
+        if !self.playing.as_ref().is_some_and(recording) {
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        let (now, duration) = (player.0.current_time(), player.0.duration());
+        #[cfg(not(target_family = "wasm"))]
+        let (now, duration) = {
+            let status = player.0.snapshot();
+            (status.position, status.duration)
+        };
+        if duration.is_finite() && duration > 0. {
+            let requested = target(now, duration);
+            if requested.is_finite() {
+                skip(player, requested.clamp(0., duration));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.playing.as_ref().is_some_and(recording)
+            && matches!(self.player, Some(instance::Player::Public(_)))
+    }
+
     #[cfg(target_os = "tvos")]
     pub(crate) fn podcast_playback(
         &mut self,
@@ -40,9 +82,7 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let tile = self.playing.as_ref()?;
-        if !matches!(tile.source.as_str(), SOURCE | crate::editions::ARCHIVE)
-            || tile.plan["item"]["kind"] != "audio"
-        {
+        if !recording(tile) {
             return None;
         }
         let instance::Player::Public(player) = self.player.as_ref()? else {
@@ -85,42 +125,56 @@ impl Bluefin {
         }
         let size = crate::visible_area(w).size;
         let short = size.height < px(475.);
-        let edge = f32::from(size.height).min(size.width.into()) * if short { 0.34 } else { 0.54 };
-        let mut page = div().flex().flex_col().size_full().gap_2().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    self.button("podcasts-back", "‹ Back", SILVER)
-                        .min_h(px(44.))
-                        .on_click(cx.listener(|ui, _, w, cx| {
-                            ui.stop(w);
-                            ui.changed(cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(tile.source_title.clone()),
-                )
-                .child(crate::video::output_buttons()),
-        );
+        let side_by_side = short || size.width > size.height && size.width >= px(640.);
+        let height = f32::from(size.height);
+        let width = f32::from(size.width);
+        let edge = if side_by_side {
+            (width * 0.34).min((height - 216.).max(78.))
+        } else {
+            (width * 0.77).min((height - 402.).max(96.))
+        }
+        .min(448.);
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_2()
+            .text_color(rgb(PAPER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        self.button("podcasts-back", "‹ Back", PAPER)
+                            .min_h(px(44.))
+                            .on_click(cx.listener(|ui, _, w, cx| {
+                                ui.stop(w);
+                                ui.changed(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(tile.source_title.clone()),
+                    )
+                    .child(crate::video::output_buttons()),
+            );
         let mut body = div()
             .flex()
             .flex_1()
             .min_h_0()
             .items_center()
             .justify_center()
-            .gap_3()
-            .when(!short, |d| d.flex_col());
+            .gap(px(if !short && height > 620. { 24. } else { 12. }))
+            .when(!side_by_side, |d| d.flex_col());
         if let Some(art) = self.artwork(tile) {
             body = body.child(
                 img(art)
                     .size(px(edge))
-                    .rounded_xl()
+                    .rounded(px(if short { 12. } else { 20. }))
                     .object_fit(ObjectFit::Contain),
             );
         } else {
@@ -142,23 +196,44 @@ impl Bluefin {
                     .flex_col()
                     .min_w_0()
                     .gap_2()
-                    .when(!short, |d| d.text_center())
+                    .max_w(px(530.))
+                    .when(!side_by_side, |d| d.text_center())
+                    .when(side_by_side, |d| d.flex_1())
                     .child(
                         div()
-                            .text_xl()
+                            .text_size(px(if short {
+                                16.
+                            } else if height < 610. {
+                                18.
+                            } else {
+                                22.
+                            }))
+                            .line_height(px(if short {
+                                20.
+                            } else if height < 610. {
+                                23.
+                            } else {
+                                28.
+                            }))
                             .font_weight(FontWeight::BOLD)
-                            .line_clamp(3)
+                            .line_clamp(if short || height < 610. { 2 } else { 3 })
                             .text_ellipsis()
                             .child(tile.title.clone()),
                     )
-                    .child(div().text_sm().child(tile.subtitle.clone()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .line_clamp(if short { 1 } else { 2 })
+                            .text_color(rgb(0xbbc7d8))
+                            .child(tile.subtitle.clone()),
+                    )
                     .when_some(
                         crate::quality::label(tile, self.player.as_ref()?),
                         |d, format| {
                             d.child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(PERIWINKLE))
+                                    .text_color(rgb(LILAC))
                                     .line_clamp(2)
                                     .child(format),
                             )
@@ -172,16 +247,32 @@ impl Bluefin {
         let known = duration.is_finite() && duration > 0.;
         let mut controls = div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
-            .gap_2()
-            .flex_wrap();
+            .gap(px(if short { 12. } else { 20. }));
         if known {
-            page = page.child(div().text_sm().text_center().child(format!(
-                "{} / {}",
-                clock(position),
-                clock(duration)
-            )));
+            let (track, shown) = self.recording_bar((position / duration).clamp(0., 1.) as f32, cx);
+            let elapsed = f64::from(shown) * duration;
+            let times = div()
+                .text_xs()
+                .text_color(rgb(0xbbc7d8))
+                .flex()
+                .justify_between()
+                .px_3()
+                .child(clock(elapsed.round()))
+                .child(format!("−{}", clock((duration - elapsed).round())));
+            page = page.child(
+                div().flex_none().flex().justify_center().child(
+                    div()
+                        .max_w(px(590.))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex().items_center().child(track))
+                        .when(!short, |d| d.child(times.mt(px(-8.)))),
+                ),
+            );
         }
         for (id, label, delta) in [
             ("podcast-rewind", "−15 s", -15.0),
@@ -192,15 +283,22 @@ impl Bluefin {
                 continue;
             }
             controls = controls.child(
-                self.button(id, label, SILVER)
-                    .min_h(px(44.))
-                    .when(delta == 0., |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
+                div().id(id).flex_none().flex().justify_center().items_center().cursor_pointer()
+                    .size(px(if short {44.} else if delta==0. {60.} else {54.})).rounded_full()
+                    .active(|d|d.opacity(0.72))
+                    .when(delta==0., |d|d.bg(rgb(PAPER))
+                        .child(gpui::svg().size(px(26.)).text_color(rgb(NAVY)).data(if paused{
+                            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 4q0-2 2-1l14 8q2 1 0 2L7 21q-2 1-2-1z"/></svg>"#.as_slice()
+                        }else{
+                            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="3" width="6" height="18" rx="2"/><rect x="14" y="3" width="6" height="18" rx="2"/></svg>"#.as_slice()
+                        })))
+                    .when(delta!=0., |d|d.bg(rgba(0xd8e6ff15)).text_sm().font_weight(FontWeight::SEMIBOLD).child(label))
                     .on_click(cx.listener(move |ui, _, _, cx| {
                         if let Some(instance::Player::Public(p)) = &ui.player {
                             if delta == 0. {
                                 p.toggle();
                             } else {
-                                skip(p, (position + delta).clamp(0., duration));
+                                ui.recording_seek(|at,_| at+delta);
                             }
                             cx.notify();
                         }
@@ -208,8 +306,13 @@ impl Bluefin {
             );
         }
         Some(
-            page.child(controls)
-                .child(div().text_xs().text_center().child(tile.credit.clone())),
+            page.child(controls).child(
+                div()
+                    .text_xs()
+                    .text_center()
+                    .text_color(rgb(0xc1cbda))
+                    .child(tile.credit.clone()),
+            ),
         )
     }
 }
