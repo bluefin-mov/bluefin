@@ -99,7 +99,10 @@ pub(super) fn open(tile: &Tile, session: Option<&Session>) -> Result<Option<inst
     let video = parse_public_selection(&tile.source_url).filter(|s| s.kind == PublicKind::Video);
     // Hand off account pages and native hosts synchronously while the
     // originating click still has browser user activation.
-    if route(&tile.source_url, video.is_some()).map_err(|_| ERROR)? {
+    // Standalone Home has no service to verify embedding eligibility.
+    // Open the official release directly during the initiating gesture.
+    let can_prepare = !super::is_release(tile) || session.is_some() || base().is_some();
+    if route(&tile.source_url, video.is_some() && can_prepare).map_err(|_| ERROR)? {
         return Ok(None);
     }
     let selected = video.ok_or(ERROR)?;

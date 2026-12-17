@@ -358,13 +358,13 @@ fn remote_select_opens_the_focused_game_and_back_restores_the_board() {
                 .as_array_mut()
                 .unwrap()
                 .reverse();
-            let _ = root.sports_page(1280., SILVER, cx);
+            let _ = root.sports_page(1280., None, SILVER, cx);
             assert_eq!(root.sports.page.focus.1, 1);
             root.sports.page.base["events"]
                 .as_array_mut()
                 .unwrap()
                 .reverse();
-            let _ = root.sports_page(1280., SILVER, cx);
+            let _ = root.sports_page(1280., None, SILVER, cx);
             assert_eq!(root.sports.page.focus, focus);
             root.sports_key("right", cx);
             assert_eq!(root.sports.page.focus.1, 1);

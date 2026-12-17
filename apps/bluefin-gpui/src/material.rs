@@ -41,7 +41,47 @@ pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
             linear_color_stop(color, 1.),
         ));
     #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
-    return pane.child(
+    return lens(pane, radius, color);
+    #[cfg(target_os = "tvos")]
+    pane.border_1()
+        .border_color(rgba((SILVER << 8) | 75))
+        .bg(gradient(158., tint, alpha, alpha / 3, 0., 1.))
+}
+
+// One backdrop per bar. Labels, icons and the moving selection are painted
+// afterwards, so they stay sharp and never trigger a copy for each tab.
+// On surfaces without copy support the same quad is a translucent tint.
+pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
+    #[cfg(target_os = "tvos")]
+    return glass(radius, ink, false);
+    #[cfg(not(target_os = "tvos"))]
+    {
+        let light = ink == NAVY;
+        let tint = if light {
+            (PAPER << 8) | 198
+        } else {
+            (NAVY << 8) | 177
+        };
+        let pane = div().absolute().inset_0().rounded(px(radius));
+        lens(pane, radius, rgba(tint)).child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius))
+                .border_1()
+                .border_color(rgba((SILVER << 8) | 60))
+                .bg(linear_gradient(
+                    149.,
+                    linear_color_stop(rgba((SILVER << 8) | 36), 0.),
+                    linear_color_stop(rgba((SILVER << 8) | 16), 1.),
+                )),
+        )
+    }
+}
+
+#[cfg(not(target_os = "tvos"))]
+fn lens(pane: gpui::Div, radius: f32, color: gpui::Rgba) -> gpui::Div {
+    pane.child(
         gpui::canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -54,11 +94,7 @@ pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
         )
         .absolute()
         .inset_0(),
-    );
-    #[cfg(target_os = "tvos")]
-    pane.border_1()
-        .border_color(rgba((SILVER << 8) | 75))
-        .bg(gradient(158., tint, alpha, alpha / 3, 0., 1.))
+    )
 }
 
 pub(super) fn progress(t: &Tile) -> Option<f32> {

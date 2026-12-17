@@ -460,6 +460,7 @@ impl Bluefin {
     pub(super) fn sing_playback(
         &mut self,
         w: &mut Window,
+        moving: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let state = self.music_output()?;
@@ -475,7 +476,7 @@ impl Bluefin {
             }
             return Some(
                 self.music
-                    .now_playing(tile, &state, area, self.television, cx),
+                    .now_playing(tile, &state, area, self.television, moving, cx),
             );
         }
         let panel = &mut self.sing;

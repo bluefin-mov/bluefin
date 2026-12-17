@@ -643,3 +643,57 @@ fn measure_large_library_scroll() {
         );
     }
 }
+
+#[test]
+fn home_rotation_includes_the_official_release_without_a_catalog_row() {
+    let mut phone = Phone::new();
+    phone
+        .window
+        .update(&mut phone.app, |ui, _, cx| {
+            ui.feature_index = 0;
+            ui.rotate_feature(false);
+            let tile = ui.feature(&ui.results()).unwrap();
+            assert!(youtube::is_release(tile));
+            assert_eq!(
+                tile.source_url,
+                "https://www.youtube.com/watch?v=LDU_Txk06tM"
+            );
+            assert!(tile.preview.is_none());
+            assert!(!ui.results().into_iter().any(youtube::is_release));
+            let target = surface::Target::from(tile);
+            ui.select_target(&target, true, cx);
+            assert!(ui.detail.as_ref().is_some_and(youtube::is_release));
+            ui.changed(cx);
+        })
+        .unwrap();
+    phone.draw();
+    phone
+        .window
+        .update(&mut phone.app, |ui, _, _| {
+            assert!(ui.release_art.get().is_some_and(Option::is_some));
+            ui.close_detail();
+            ui.rotate_feature(true);
+            assert_eq!(ui.feature(&ui.results()).unwrap().id, "sample-bunny");
+            ui.preferences.sources.insert("youtube".into(), false);
+            ui.rotate_feature(false);
+            assert!(!youtube::is_release(ui.feature(&ui.results()).unwrap()));
+            assert!(ui.home_release().is_none());
+        })
+        .unwrap();
+}
+
+#[test]
+fn first_tap_after_a_sheet_claims_an_existing_touch_still_works() {
+    let mut phone = Phone::new();
+    let bounds = phone.read(|ui| ui.rails.handle("Movies").bounds());
+    let x = f32::from(bounds.origin.x) + 120.;
+    let y = f32::from(bounds.origin.y + bounds.size.height) - 22.;
+    phone.tap(x, y);
+    assert!(phone.read(|ui| ui.detail.is_some()));
+    phone.input(TouchPhase::Started, 193., 325.);
+    phone.input(TouchPhase::Moved, 195., 466.);
+    phone.input(TouchPhase::Ended, 196., 477.);
+    assert!(phone.read(|ui| ui.detail.is_none()));
+    phone.tap(x, y);
+    assert!(phone.read(|ui| ui.detail.is_some()));
+}

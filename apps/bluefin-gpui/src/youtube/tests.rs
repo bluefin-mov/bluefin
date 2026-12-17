@@ -260,3 +260,20 @@ fn account_search_and_public_catalog_use_separate_transport_authority() {
         });
     server.join().unwrap();
 }
+
+#[test]
+fn home_selection_requires_the_exact_public_upload_and_current_permissions() {
+    let mut prefs = prefs();
+    let mut selected = featured_release(&prefs).unwrap().clone();
+    let parsed = parse_public_selection(&selected.source_url).unwrap();
+    assert_eq!(parsed.id, selected.id);
+    assert_eq!(parsed.kind, PublicKind::Video);
+    assert!(is_release(&selected));
+    selected.source_url.push_str("&list=unrelated");
+    assert!(!is_release(&selected));
+    prefs.hidden.push(format!("youtube|{CRAB_ID}"));
+    assert!(featured_release(&prefs).is_none());
+    prefs.hidden.clear();
+    prefs.enabled = false;
+    assert!(featured_release(&prefs).is_none());
+}

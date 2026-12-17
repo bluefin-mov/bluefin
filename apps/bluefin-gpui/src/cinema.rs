@@ -246,6 +246,10 @@ pub(super) fn is_video(tile: &Tile) -> bool {
     tile.shelf.cinema() || tile.shelf == Shelf::YouTube || tile.category == "MusicVideo"
 }
 
+pub(super) fn source_action(tile: &Tile) -> bool {
+    !tile.source_url.is_empty() && tile.action != Action::Open && !youtube::is_release(tile)
+}
+
 pub(super) fn primary(tile: &Tile) -> Action {
     if series::direct(tile) {
         Action::Play
@@ -413,7 +417,7 @@ impl Bluefin {
         if self.shelf != Shelf::Home || !self.rotatable(first) {
             return Some(first);
         }
-        let candidates = tiles.iter().copied().filter(|t| self.rotatable(t)).take(12);
+        let candidates = self.feature_candidates(tiles);
         let count = candidates.clone().count();
         candidates.into_iter().nth(self.feature_index % count)
     }
@@ -424,13 +428,20 @@ impl Bluefin {
         surface::bundled_film(t).is_some_and(|i| i < 3) && t.action == Action::Play
     }
 
-    pub(super) fn rotate_feature(&mut self, forward: bool) {
-        let count = self
-            .results()
-            .into_iter()
+    fn feature_candidates<'a, 'b: 'a>(
+        &self,
+        tiles: &'a [&'b Tile],
+    ) -> impl Iterator<Item = &'b Tile> + Clone {
+        tiles
+            .iter()
+            .copied()
             .filter(|t| self.rotatable(t))
-            .take(12)
-            .count();
+            .take(11)
+            .chain(self.home_release())
+    }
+
+    pub(super) fn rotate_feature(&mut self, forward: bool) {
+        let count = self.feature_candidates(&self.results()).count();
         if count > 1 {
             self.feature_index =
                 (self.feature_index % count + if forward { 1 } else { count - 1 }) % count;
@@ -598,7 +609,16 @@ impl Bluefin {
     ) -> impl IntoElement {
         let video = is_video(t);
         let separate = video && stage.width < 590.;
-        let visual = self.feature_visual(t);
+        let visual = if youtube::is_release(t) && self.shelf == Shelf::Home {
+            let image = self.release_art.get_or_init(|| {
+                cx.svg_renderer()
+                    .render_single_frame(include_bytes!("../assets/crab-rave.svg"), 1.)
+                    .ok()
+            });
+            (None, image.clone())
+        } else {
+            self.feature_visual(t)
+        };
         let pending = visual.0.as_deref().is_some_and(|url| {
             !self.previews.failed(url) && self.previews.image_url(url).is_none()
         });
@@ -653,9 +673,10 @@ impl Bluefin {
                 self.feature_choice
             })
         };
-        let has_source = !t.source_url.is_empty() && t.action != Action::Open;
+        let has_source = source_action(t);
         let action = primary(t);
         let label = match action {
+            Action::Play if youtube::is_release(t) && self.shelf == Shelf::Home => "YouTube",
             Action::Play | Action::Read
                 if t.source_title.eq_ignore_ascii_case("Continue Watching")
                     || material::progress(t).is_some() =>
@@ -945,7 +966,8 @@ impl Bluefin {
         } else {
             height - visible + (visible * 0.084).clamp(16., 68.)
         };
-        let carousel = !detail && self.shelf == Shelf::Home && self.rotatable(t);
+        let carousel =
+            !detail && self.shelf == Shelf::Home && (self.rotatable(t) || youtube::is_release(t));
 
         div()
             .id(if detail { "detail-stage" } else { "hero" })
@@ -970,7 +992,7 @@ impl Bluefin {
             .when_some(logo_load, |d, layer| d.child(layer))
             .child(copy)
             .when(carousel, |d| {
-                let count = self.results().into_iter().filter(|x| self.rotatable(x)).take(12).count();
+                let count = self.feature_candidates(&self.results()).count();
                 if count < 2 { return d; }
                 let mut controls = div().absolute()
                     .when(separate, |d| d.top(px(((frame.art_height - 44.) * 0.5).max(0.))).left(px(5.)).right(px(5.)).justify_between())
@@ -1075,6 +1097,7 @@ impl Bluefin {
     pub(super) fn title_page(
         &self,
         stage: Stage,
+        insets: Option<(gpui::Pixels, gpui::Pixels)>,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1093,6 +1116,7 @@ impl Bluefin {
             .restrict_scroll_to_axis()
             .gap_4()
             .when(!stage.full_screen, |d| d.p_2().px(px(stage.bleed.max(8.))))
+            .when_some(insets, |d, (start, end)| d.pt(start + px(8.)).pb(end))
             .child(self.feature_card(tile, stage, true, cx));
         let mut meta = div().flex().flex_wrap().items_center().gap_3().child(
             self.button("close-detail", "‹ Back", ink)

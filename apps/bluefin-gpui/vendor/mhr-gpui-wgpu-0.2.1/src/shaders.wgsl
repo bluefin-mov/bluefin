@@ -610,8 +610,14 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let normal = grad/max(length(grad),0.001);
     let origin = max(q.bounds.origin,vec2<f32>(0.0));
     let extent = min(globals.viewport_size, q.bounds.origin + q.bounds.size) - origin;
-    let edge = 1.0-smoothstep(0.0, min(11.0*scale,radius), depth);
-    let p = input.position.xy - origin - normal*edge*edge*scale*6.0;
+    // A circular bevel bends the backdrop towards the center. Its slope
+    // reaches zero where it joins the flat face. Keep the displacement in
+    // logical points so the same lens works at any device pixel ratio.
+    let bevel = min(radius, 15.0*scale);
+    let slope = 1.0 - clamp(depth/max(bevel, 0.001), 0.0, 1.0);
+    let edge = slope*slope;
+    let bend = bevel * (1.0 - sqrt(max(1.0 - 0.96*edge, 0.0)));
+    let p = input.position.xy - origin - normal*bend;
     // Five bilinear samples retain the center and a soft edge without
     // running a nine-tap blur for every pixel of every translucent control.
     let diagonal = vec2<f32>(1.95,-1.95)*scale;
@@ -619,7 +625,9 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
         + (lens_sample(p+diagonal.xx,extent) + lens_sample(p-diagonal.xx,extent)
         + lens_sample(p+diagonal,extent) + lens_sample(p-diagonal,extent)) * 0.17;
     let tint = input.background_solid;
-    let base = mix(field,tint.rgb,tint.a);
+    // Transmit more of the displaced image at the rim. The quieter
+    // flat face keeps light icons readable over text and posters.
+    let base = mix(field,tint.rgb,tint.a * (1.0 - 0.48*edge));
     let highlight = max(0.,dot(normal,vec2<f32>(-0.46,-0.8879)));
     let bounce = max(0.,dot(normal,vec2<f32>(0.62,0.7846)));
     let rim = 1.-smoothstep(0.0,1.25*scale,depth);

@@ -36,9 +36,34 @@ pub(super) struct Strip {
     measured: f32,
     slots: usize,
     side: bool,
-    shift: Option<(f64, usize, usize)>,
+    shift: Shift,
     last: Option<Entry>,
     focus: Option<(f64, f32)>,
+}
+
+// Keep the displayed position of every moving neighbor when a finger
+// crosses another slot before the previous movement has finished.
+#[derive(Default)]
+struct Shift {
+    start: f64,
+    from: Vec<f32>,
+}
+
+impl Shift {
+    fn at(&self, slot: usize, now: f64) -> f32 {
+        let to = slot as f32;
+        let Some(&from) = self.from.get(slot) else {
+            return to;
+        };
+        from + (to - from) * motion::ease(((now - self.start) / 138.) as f32)
+    }
+
+    fn move_slot(&mut self, now: f64, count: usize, from: usize, to: usize, finger: f32) {
+        self.from = (0..count).map(|i| self.at(i, now)).collect();
+        self.from.remove(from);
+        self.from.insert(to, finger);
+        self.start = now;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +80,27 @@ struct Press {
     sliding: bool,
     lifted: bool,
     edge_at: f64,
+}
+
+impl Press {
+    // Keep the point the user grabbed under the finger, even off center.
+    fn dragged(&self, stride: f32, slots: usize) -> f32 {
+        (self.index as f32 - self.origin + (self.last - self.start) / stride)
+            .clamp(0., slots.saturating_sub(1) as f32)
+    }
+
+    fn edge(&self, stride: f32, slots: usize) -> f32 {
+        if (self.last - self.start).abs() < 7. {
+            return 0.;
+        }
+        if self.last < stride * 0.27 {
+            -1.
+        } else if self.last > stride * (slots as f32 - 0.27) {
+            1.
+        } else {
+            0.
+        }
+    }
 }
 
 fn position(point: Point<Pixels>, side: bool) -> f32 {
@@ -132,25 +178,21 @@ impl Strip {
         p.last = point;
         if p.lifted {
             let now = motion::now();
-            let end = stride * self.slots as f32;
-            let direction = if point < stride * 0.22 {
-                -1.
-            } else if point > end - stride * 0.22 {
-                1.
-            } else {
-                0.
-            };
+            let direction = p.edge(stride, self.slots);
             if direction == 0. {
-                p.edge_at = now + 285.;
+                p.edge_at = now + 175.;
             } else if now >= p.edge_at {
-                self.offset = (self.offset + direction).clamp(0., max);
-                p.edge_at = now + 305.;
+                let next = (self.offset + direction).clamp(0., max);
+                if next != self.offset {
+                    self.snap = Some((now, self.offset - next));
+                    self.offset = next;
+                }
+                p.edge_at = now + 210.;
             }
-            let to = (point / stride + self.offset)
-                .floor()
-                .clamp(0., (count - 1) as f32) as usize;
+            let finger = p.dragged(stride, self.slots) + self.offset;
+            let to = finger.round().clamp(0., (count - 1) as f32) as usize;
             if p.destination != to {
-                self.shift = Some((now, p.destination, to));
+                self.shift.move_slot(now, count, p.destination, to, finger);
                 p.destination = to;
             }
         } else if delta.abs() > 7. || p.sliding {
@@ -202,6 +244,8 @@ impl Bluefin {
             }
 
             strip.wheel = 0.;
+            strip.offset = origin.round();
+            strip.snap = Some((down, origin - strip.offset));
             strip.press = Some(Press {
                 cross: position(point, !strip.side),
                 cancelled: false,
@@ -214,7 +258,7 @@ impl Bluefin {
                 destination: index,
                 lifted: false,
                 sliding: false,
-                edge_at: down + 665.,
+                edge_at: down + 550.,
             });
             let delay = cx
                 .background_executor()
@@ -251,14 +295,27 @@ impl Bluefin {
             }
             if phase != TouchPhase::Moved {
                 let p = strip.press.take().unwrap();
-                strip.shift = None;
                 if phase == TouchPhase::Cancelled || p.cancelled {
+                    strip.shift.from.clear();
                     strip.offset = p.origin.round();
                     strip.snap = None;
                 } else if p.lifted {
+                    let now = motion::now();
+                    let finger = p.dragged(stride, strip.slots) + strip.visible_offset(now);
+                    strip.shift.move_slot(
+                        now,
+                        self.order.len(),
+                        p.destination,
+                        p.destination,
+                        finger,
+                    );
                     if p.destination != p.index {
                         let saved = self.selected;
+                        let tab = self.order[p.index];
                         self.reorder(p.index, p.destination as isize - p.index as isize);
+                        if self.order[p.destination] != tab {
+                            self.strip.shift.from.clear();
+                        }
                         if self.shelf != Shelf::More {
                             self.selected = saved;
                         }
@@ -266,8 +323,9 @@ impl Bluefin {
                 } else if p.sliding {
                     let from = strip.offset;
                     let mut destination = from.round();
-                    if destination == p.origin && (from - p.origin).abs() > 0.28 {
-                        destination = p.origin + (from - p.origin).signum();
+                    if destination == p.origin.round() && (from - p.origin).abs() > 0.28 {
+                        destination = (p.origin.round() + (from - p.origin).signum())
+                            .clamp(0., self.order.len().saturating_sub(strip.slots) as f32);
                     }
                     strip.offset = destination;
                     strip.snap = Some((motion::now(), from - destination));
@@ -316,9 +374,9 @@ impl Bluefin {
         if let Some(p) = strip.press.filter(|p| p.lifted) {
             if strip.measured > 0. {
                 strip.update(p.last, strip.measured, count);
-                if (p.last < strip.measured * 0.22 && strip.offset > 0.)
-                    || (p.last > strip.measured * (slots as f32 - 0.22)
-                        && strip.offset < (count - slots) as f32)
+                let edge = p.edge(strip.measured, slots);
+                if (edge < 0. && strip.offset > 0.)
+                    || (edge > 0. && strip.offset < count.saturating_sub(slots) as f32)
                 {
                     w.request_animation_frame();
                 }
@@ -327,10 +385,19 @@ impl Bluefin {
         let now = motion::now();
         let origin = strip.tween(w, reduce, now);
         let lifted = strip.press.filter(|p| p.lifted);
-        let mut tabs = self.order.clone();
-        if let Some(p) = lifted {
-            let tab = tabs.remove(p.index);
-            tabs.insert(p.destination, tab);
+        let mut preview;
+        let tabs = if let Some(p) = lifted {
+            preview = self.order.clone();
+            let tab = preview.remove(p.index);
+            preview.insert(p.destination, tab);
+            &preview
+        } else {
+            &self.order
+        };
+        if reduce || now - strip.shift.start >= 138. {
+            strip.shift.from.clear();
+        } else if !strip.shift.from.is_empty() {
+            w.request_animation_frame();
         }
         let mut viewport = div()
             .relative()
@@ -372,8 +439,10 @@ impl Bluefin {
                     .h_full()
             }
         };
-        if let Some(active) = tabs.iter().position(|s| Entry::Page(*s) == current) {
-            let mut at = active as f32;
+        if let Some(active) = tabs.iter().position(|s| Entry::Page(*s) == current)
+            && lifted.is_none_or(|p| p.destination != active)
+        {
+            let mut at = strip.shift.at(active, now);
             if let Some((start, from)) = strip.focus {
                 let t = (now - start) as f32 / 155.;
                 if !reduce && t < 1. && (at - from).abs() < slots as f32 && lifted.is_none() {
@@ -405,37 +474,16 @@ impl Bluefin {
                 ),
             );
         }
-        let mut indices: Vec<_> = (0..tabs.len()).collect();
-        if let Some(p) = lifted {
-            indices.retain(|i| *i != p.destination);
-            indices.push(p.destination);
-        }
-        // A reorder animates several labels, but requires only one wakeup.
-        let shift = strip.shift.and_then(|(start, from, to)| {
-            let t = (now - start) as f32 / 120.;
-            (!reduce && t < 1.).then(|| {
-                w.request_animation_frame();
-                (from, to, 1. - motion::ease(t))
-            })
-        });
-        for i in indices {
+        // Paint the lifted item last so its label never passes behind a neighbor.
+        let raised = lifted.map(|p| p.destination);
+        for i in (0..tabs.len()).filter(|i| Some(*i) != raised).chain(raised) {
             let tab = tabs[i];
-            let mut at = i as f32 - origin;
-            let dragging = lifted.is_some_and(|p| p.destination == i);
-            if dragging {
-                if let Some(p) = lifted
-                    && strip.measured > 0.
-                {
-                    at = (p.last / strip.measured - 0.5).clamp(0., slots as f32 - 1.);
-                }
-            } else if let Some((from, to, distance)) = shift {
-                if (from..to).contains(&i) {
-                    at += distance;
-                }
-                if (to..from).contains(&i) {
-                    at -= distance;
-                }
-            }
+            let dragging = raised == Some(i);
+            let at = if let Some(p) = lifted.filter(|_| dragging && strip.measured > 0.) {
+                p.dragged(strip.measured, slots)
+            } else {
+                strip.shift.at(i, now) - origin
+            };
             if at <= -1. || at >= slots as f32 {
                 continue;
             }
@@ -456,7 +504,13 @@ impl Bluefin {
                 })
                 .when(!side, |d| d.flex_col().justify_center().gap_1())
                 .when(dragging, |d| {
-                    d.bg(rgb(SILVER)).border_2().border_color(rgb(PERIWINKLE))
+                    d.bg(linear_gradient(
+                        152.,
+                        linear_color_stop(rgb(material::PAPER), 0.),
+                        linear_color_stop(rgb(material::LILAC), 1.),
+                    ))
+                    .border_1()
+                    .border_color(rgb(material::PAPER))
                 })
                 .when(!selected && !dragging, |d| {
                     d.hover(|d| d.bg(rgba((ink << 8) | 24)))
@@ -609,6 +663,30 @@ mod tests {
             assert!((strip.visible_offset(start) - before).abs() < 0.0001);
             assert_eq!(strip.visible_offset(start + 150.), 2.);
         }
+    }
+
+    #[test]
+    fn reversing_mid_drag_continues_from_each_visible_position() {
+        let mut shift = Shift::default();
+        shift.move_slot(10., 14, 1, 3, 2.7);
+        let left = shift.at(1, 45.);
+        let right = shift.at(2, 45.);
+        assert!(left > 1. && left < 2.);
+        shift.move_slot(45., 14, 3, 1, 1.4);
+        assert_eq!(shift.at(2, 45.), left);
+        assert_eq!(shift.at(3, 45.), right);
+        assert_eq!(shift.at(3, 200.), 3.);
+    }
+
+    #[test]
+    fn holding_at_the_edge_does_not_move_a_tab_until_dragged() {
+        let mut p = started().press.unwrap();
+        p.start = 2.;
+        p.index = 0;
+        p.last = 2.;
+        assert_eq!(p.edge(80., 4), 0.);
+        p.last += 32.;
+        assert_eq!(p.dragged(80., 4), 0.4);
     }
 
     #[test]

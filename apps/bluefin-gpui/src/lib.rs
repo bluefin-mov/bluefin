@@ -176,6 +176,7 @@ struct Bluefin {
     #[cfg(target_family = "wasm")]
     library_video: Option<host::LibraryVideo>,
     pull: dismiss::Pull,
+    slide: dismiss::Slide,
     extra_checks: u8,
     data_pending: bool,
     #[cfg(test)]
@@ -237,6 +238,7 @@ struct Bluefin {
     playing: Option<Tile>,
     shuffle: shuffle::Queue,
     frame: Option<Arc<RenderImage>>,
+    release_art: std::cell::OnceCell<Option<Arc<RenderImage>>>,
     film_posters: [std::cell::OnceCell<Arc<RenderImage>>; 4],
     bunny: std::cell::LazyCell<Arc<RenderImage>>,
     sintel: std::cell::LazyCell<Arc<RenderImage>>,
@@ -267,6 +269,7 @@ impl Bluefin {
             #[cfg(target_family = "wasm")]
             library_video: None,
             pull: Default::default(),
+            slide: Default::default(),
             #[cfg(target_family = "wasm")]
             extra_checks: host::saved_checks(),
             #[cfg(not(target_family = "wasm"))]
@@ -338,6 +341,7 @@ impl Bluefin {
             playing: None,
             shuffle: Default::default(),
             frame: None,
+            release_art: Default::default(),
             film_posters: Default::default(),
             bunny: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/bunny.webp"))),
             sintel: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/sintel.jpg"))),
@@ -561,6 +565,8 @@ impl Bluefin {
         }
     }
     fn stop(&mut self, w: &mut Window) {
+        self.slide = Default::default();
+        self.pull = Default::default();
         #[cfg(target_family = "wasm")]
         {
             self.library_video = None;
@@ -662,7 +668,7 @@ impl Bluefin {
             // The focused provider action consumed this key.
         } else if let Some(item) = self.detail.as_ref() {
             let episodes = series::direct(item);
-            let source = !item.source_url.is_empty() && item.action != Action::Open;
+            let source = cinema::source_action(item);
             let last = usize::from(episodes) + usize::from(source);
             match key {
                 "escape" | "back" => self.close_detail(),
@@ -1034,9 +1040,9 @@ impl Bluefin {
             .rounded(px(radius))
             .p(px(6.))
             .gap(px(3.))
-            .bg(tint(if self.preferences.glass { 7 } else { 16 }))
+            .when(!self.preferences.glass, |d| d.bg(tint(16)))
             .when(self.preferences.glass, |d| {
-                d.child(material::glass(radius, ink, false))
+                d.child(material::navigation(radius, ink))
             });
         if nav.side {
             rail = rail
@@ -2153,13 +2159,13 @@ impl Bluefin {
         {
             return div()
                 .id("live-explore")
-                .when_some(scroll_insets, |d, (start, end)| d.pt(start).pb(end))
+                .when_some(scroll_insets, |d, (start, _)| d.pt(start))
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .child(self.explore_tv(stage, ink, cx));
+                .child(self.explore_tv(stage, scroll_insets.map(|(_, end)| end), ink, cx));
         }
         if self.shelf == Shelf::Guide {
             return div()
@@ -2947,11 +2953,11 @@ impl Bluefin {
         self.detail_choice = 0;
         self.detail_scroll = ScrollHandle::new();
     }
-    fn playback(&mut self, w: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn playback(&mut self, w: &mut Window, moving: bool, cx: &mut Context<Self>) -> gpui::Div {
         if let Some(page) = self.podcast_playback(w, cx) {
             return page;
         }
-        if let Some(sing) = self.sing_playback(w, cx) {
+        if let Some(sing) = self.sing_playback(w, moving, cx) {
             return sing;
         }
         let player = self.player.as_ref().unwrap();
@@ -3065,6 +3071,25 @@ impl Render for Bluefin {
                 w.dismiss_virtual_keyboard();
             }
         }
+        #[cfg(not(target_os = "tvos"))]
+        if let Some(layer) = self.moving_player(w, cx) {
+            return layer;
+        }
+        self.scene(w, cx, Layer::Resting)
+    }
+}
+
+#[derive(PartialEq)]
+enum Layer {
+    Resting,
+    Backdrop,
+    Card,
+}
+
+impl Bluefin {
+    fn scene(&mut self, w: &mut Window, cx: &mut Context<Self>, layer: Layer) -> gpui::Div {
+        let behind = layer == Layer::Backdrop;
+        let playing = self.player.is_some() && !behind;
         let dark = matches!(
             self.appearance.unwrap_or_else(|| w.appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -3084,10 +3109,8 @@ impl Render for Bluefin {
             self.television,
         );
         self.strip.apply(&mut nav, &self.order);
-        let expanded_guide = self.shelf == Shelf::Guide
-            && self.guide.expanded
-            && self.player.is_none()
-            && self.detail.is_none();
+        let expanded_guide =
+            self.shelf == Shelf::Guide && self.guide.expanded && !playing && self.detail.is_none();
         if expanded_guide {
             nav.side = false;
             nav.top = false;
@@ -3106,21 +3129,26 @@ impl Render for Bluefin {
             && !side
             && !nav.top
             && !self.television
-            && (expanded_guide || size.width < px(790.) || size.height < px(540.));
+            && (expanded_guide
+                || size.width < px(790.)
+                || size.height < px(540.)
+                || search_input::touch_first());
         let floating = !self.music.docked()
+            && !(behind && self.music.expanded())
             && !side
             && !nav.top
-            && self.detail.is_none()
-            && (floating_guide || !matches!(self.shelf, Shelf::Guide | Shelf::Sports))
-            && self.player.is_none()
+            && (self.shelf != Shelf::Guide || floating_guide || self.detail.is_some())
+            && !playing
             && self.reader.is_none();
         let root = div()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
+            .when(!behind, |d| {
+                d.track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::key))
+            })
             .size_full()
             .overflow_hidden()
             .flex()
-            .when(self.player.is_some(), |d| d.bg(rgb(canvas)))
+            .when(playing && layer != Layer::Card, |d| d.bg(rgb(canvas)))
             .text_color(rgb(ink))
             .gap_3()
             .pl(padding + area.origin.x)
@@ -3130,26 +3158,30 @@ impl Render for Bluefin {
             })
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"));
         #[cfg(not(target_os = "tvos"))]
-        let root = if self.dismissible() {
+        let root = if layer != Layer::Resting {
+            root
+        } else if self.dismissible() {
             root.relative().child(dismiss::listener(cx))
         } else {
             self.pull = Default::default();
             root
         };
-        if self.player.is_some() {
-            let playback = self.playback(w, cx);
+        if playing {
+            let playback = self.playback(w, layer == Layer::Card, cx);
             #[cfg(not(target_os = "tvos"))]
             let root = root.when(self.is_recording(), |d| {
-                d.bg(linear_gradient(
-                    165.,
-                    linear_color_stop(rgb(0x273a53), 0.),
-                    linear_color_stop(rgb(NAVY), 0.93),
-                ))
+                d.when(layer != Layer::Card, |d| {
+                    d.bg(linear_gradient(
+                        165.,
+                        linear_color_stop(rgb(0x273a53), 0.),
+                        linear_color_stop(rgb(NAVY), 0.93),
+                    ))
+                })
                 .text_color(rgb(material::PAPER))
             });
             return root
                 .when(self.music.expanded(), |d| {
-                    d.bg(rgb(NAVY))
+                    d.when(layer != Layer::Card, |d| d.bg(rgb(NAVY)))
                         .pt(area.origin.y)
                         .pb(bottom)
                         .pl(area.origin.x)
@@ -3188,6 +3220,8 @@ impl Render for Bluefin {
         } else {
             root
         };
+        let scroll_insets =
+            floating.then_some((padding + area.origin.y, bottom + padding + px(78.)));
         if floating && floating_guide {
             stage.guide_insets = Some((
                 (padding + area.origin.y).into(),
@@ -3208,12 +3242,13 @@ impl Render for Bluefin {
             .as_ref()
             .is_some_and(|t| t.source == requests::SOURCE)
         {
-            self.request_page(stage.width, stage.bleed, ink, cx)
+            self.request_page(stage.width, stage.bleed, scroll_insets, ink, cx)
                 .into_any_element()
         } else if self.detail.is_some() {
-            self.title_page(stage, ink, cx).into_any_element()
+            self.title_page(stage, scroll_insets, ink, cx)
+                .into_any_element()
         } else if self.shelf == Shelf::Sports {
-            self.sports_page(size.width.into(), ink, cx)
+            self.sports_page(size.width.into(), scroll_insets, ink, cx)
                 .into_any_element()
         } else {
             self.library(
@@ -3222,13 +3257,14 @@ impl Render for Bluefin {
                 size.width < px(580.),
                 nav.top,
                 ink,
-                floating.then_some((padding + area.origin.y, bottom + padding + px(78.))),
+                scroll_insets,
                 cx,
             )
             .into_any_element()
         };
         let page = if floating
             && self.shelf == Shelf::Home
+            && self.detail.is_none()
             && self.parent.is_none()
             && size.width < px(580.)
             && size.height > px(420.)
@@ -3258,7 +3294,18 @@ impl Render for Bluefin {
         } else {
             page
         };
-        let page = self.with_mini_player(page, w, cx);
+        let page = if behind && self.music.expanded() {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .pb(px(70.))
+                .child(page)
+                .into_any_element()
+        } else {
+            self.with_mini_player(page, w, cx)
+        };
         let change = (
             self.shelf,
             self.settings.title(),
@@ -3289,6 +3336,7 @@ impl Render for Bluefin {
             root.flex_col().child(menu).child(page)
         } else if floating
             && self.shelf == Shelf::Search
+            && self.detail.is_none()
             && self.searching
             && size.height < px(540.)
             && search_input::touch_first()
@@ -3296,7 +3344,14 @@ impl Render for Bluefin {
             // Keep the results accessible in the space above the software
             // keyboard. Done, a result tap or dismissing it brings back tabs.
             root.flex_col().child(page)
-        } else if floating {
+        } else {
+            // Every bottom bar shares these bounds, including Details, Sports
+            // and the mini player. Fixed panes reserve space in their parent.
+            let root = if floating {
+                root
+            } else {
+                root.pb(bottom + padding + px(74.))
+            };
             // Scroll to the canvas edge. The bar floats above the content but
             // reserves enough trailing space to reach the very last control.
             let x = padding + ((size.width - padding * 2. - px(580.)) * 0.5).max(px(0.));
@@ -3307,14 +3362,10 @@ impl Render for Bluefin {
                     .right(x + w.viewport_size().width - area.right())
                     .bottom(bottom + padding)
                     .rounded_full()
-                    .bg(rgba(
-                        (canvas << 8) | if self.preferences.glass { 225 } else { 255 },
-                    ))
+                    .when(!self.preferences.glass, |d| d.bg(rgb(canvas)))
                     .occlude()
                     .child(menu),
             )
-        } else {
-            root.flex_col().child(page).child(menu)
         };
         root.when(shade > 0, |d| {
             d.child(div().absolute().inset_0().bg(rgba((canvas << 8) | shade)))

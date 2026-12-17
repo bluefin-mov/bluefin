@@ -297,6 +297,7 @@ impl Music {
         out: &Output,
         area: gpui::Size<gpui::Pixels>,
         tv: bool,
+        moving: bool,
         cx: &Context<Bluefin>,
     ) -> gpui::Div {
         let (width, height) = (f32::from(area.width), f32::from(area.height));
@@ -536,7 +537,20 @@ impl Music {
                     .when_some(self.next_title(), |d, next| d.child(div().text_color(rgb(MUTED)).child(format!("Next  ·  {next}"))))
                     .child(div().text_color(rgb(MUTED)).child("Up and down seek 10 seconds. Space plays or pauses. M shows or hides the player.")))
         } else {
-            self.cover(tile, side)
+            let art = self.cover(tile, side);
+            #[cfg(not(target_os = "tvos"))]
+            let art = if moving && self.sleeve.get().is_some() {
+                // Preserve layout while the same image travels to the dock.
+                div().size(px(side)).flex_none()
+            } else {
+                let rect = self.sleeve.clone();
+                art.child(
+                    gpui::canvas(|_, _, _| (), move |bounds, _, _, _| rect.set(Some(bounds)))
+                        .absolute()
+                        .inset_0(),
+                )
+            };
+            art
         };
         let body = div()
             .flex()
@@ -562,7 +576,7 @@ impl Music {
             .items_center()
             .p(px(pad))
             .text_color(rgb(PAPER))
-            .bg(wash(155., 0x293547, 0x101c2b))
+            .when(!moving, |d| d.bg(wash(155., 0x293547, 0x101c2b)))
             .when(!wide && height >= 800., |view| view.pt(px(38.)))
             .child(header)
             .child(body)

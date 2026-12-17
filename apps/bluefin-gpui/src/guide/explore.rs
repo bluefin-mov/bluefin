@@ -34,6 +34,7 @@ impl Bluefin {
     pub(crate) fn explore_tv(
         &self,
         stage: cinema::Stage,
+        bottom: Option<gpui::Pixels>,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -49,7 +50,9 @@ impl Bluefin {
             .gap_2()
             .px_2();
         if let Some(draft) = self.guide.edit_checks {
-            return self.channel_options(draft, ink, cx);
+            return self
+                .channel_options(draft, ink, cx)
+                .when_some(bottom, |d, end| d.pb(end));
         }
         let header = div()
             .flex()
@@ -150,6 +153,7 @@ impl Bluefin {
         }
         let mut list = div()
             .id("explore-rows")
+            .when_some(bottom, |d, end| d.pb(end))
             .flex()
             .flex_col()
             .flex_1()

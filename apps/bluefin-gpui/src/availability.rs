@@ -124,6 +124,10 @@ pub(super) fn public_title(tile: &Tile) -> Option<&str> {
 
 pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
     let mut links = Vec::new();
+    if youtube::is_release(tile) {
+        // The primary action already targets this exact publisher upload.
+        return links;
+    }
     // The identity, never a fuzzy title match, is enough to open the exact
     // comparison page. A provider listing alone is no evidence of an offer.
     match (tile.shelf, requests::catalog::identity(tile)) {
@@ -453,6 +457,5 @@ impl Bluefin {
 }
 
 fn start(tile: &Tile) -> usize {
-    1 + usize::from(series::direct(tile))
-        + usize::from(!tile.source_url.is_empty() && tile.action != Action::Open)
+    1 + usize::from(series::direct(tile)) + usize::from(cinema::source_action(tile))
 }

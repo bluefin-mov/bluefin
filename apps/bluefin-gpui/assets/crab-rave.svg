@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="800" height="450" viewBox="0 0 800 450">
+  <title>Crabs at sunset</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#0b4466"/><stop offset=".47" stop-color="#ff8e71"/><stop offset=".68" stop-color="#ffcf80"/><stop offset="1" stop-color="#ac536b"/>
+    </linearGradient>
+    <linearGradient id="sea" x2="0" y2="1">
+      <stop stop-color="#098e9d"/><stop offset="1" stop-color="#102e5c"/>
+    </linearGradient>
+    <linearGradient id="shell" x2=".25" y2="1">
+      <stop stop-color="#ffb73e"/><stop offset=".38" stop-color="#ff542e"/><stop offset="1" stop-color="#a91640"/>
+    </linearGradient>
+    <radialGradient id="sun"><stop stop-color="#fff7ab"/><stop offset="1" stop-color="#ffac4a" stop-opacity="0"/></radialGradient>
+    <g id="side">
+      <path fill="#9c1531" d="M-32-6L-78-18-105 8-75-9-38 17M-34 0L-80 8-91 48-69 19-24 24M-20 17L-53 36-42 65-39 43 0 25"/>
+      <path fill="#ff6439" d="M-32-6L-78-18-105 8-76-13-36 6M-36-1L-80 8-91 48-75 13-26 9M-20 13L-54 36-42 65-47 37 0 23"/>
+      <path d="M-38-9Q-97-21-95-67" fill="none" stroke="#bd1733" stroke-width="14"/>
+      <path d="M-46-14Q-88-30-95-69" fill="none" stroke="#ff6e34" stroke-width="6"/>
+      <path fill="url(#shell)" d="M-96-46C-140-55-143-112-100-130L-91-86-65-117Q-41-64-96-46"/>
+      <path fill="#fff18f" d="M-128-80Q-131-106-102-124L-103-116Q-120-108-128-80"/>
+      <path fill="#c82e34" d="M-32-15L-38-48H-25L-17-18"/>
+      <circle cx="-32" cy="-49" r="11" fill="#3a1730"/>
+      <circle cx="-28" cy="-53" r="3.5" fill="#ffe89f"/>
+    </g>
+    <g id="crab">
+      <use xlink:href="#side"/><use xlink:href="#side" transform="scale(-1 1)"/>
+      <path fill="url(#shell)" d="M-66-16Q0-53 66-16Q56 41 0 35Q-56 41-66-16"/>
+      <path fill="#ff9d34" d="M-48 8Q0 32 48 8Q31 32 0 30Q-31 32-48 8"/>
+      <path fill="#ffcb54" d="M-64-16Q0-53 64-16Q-6-40-58-11"/>
+      <path fill="#8f1d35" d="M-17-6Q0 3 17-6Q1 13-17-6"/>
+    </g>
+    <g id="palm" fill="#0b2e43">
+      <path d="M0 280Q32 124-15 0Q16 100-29 280"/>
+      <path d="M-10 0Q-74-69-141 31L-86 11-70-9-77 10-10 0Q-72-13-83 79L-45 45-41 28-40 41-10 0Q36 10 48 73L65 47Q45 3-10 0Q70-28 128 19L95-18 75-21 86-25Q35-57-10 0Q28-81 55-95Q-15-86-10 0Q-18-85-93-65Z"/>
+    </g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0H800V450H0Z"/>
+  <circle fill="url(#sun)" cx="504" cy="169" r="275"/>
+  <circle fill="#fff1b0" cx="504" cy="169" r="119"/>
+  <path fill="#ffc888" opacity=".75" d="M56 105L305 88 368 96 290 108M302 131L469 113 488 121M572 73L714 54 745 70M485 163L689 145 723 163"/>
+  <path fill="#27506a" d="M0 136L75 152 126 135 251 197 308 187 406 218H0M800 147L729 169 689 160 598 218H800"/>
+  <path fill="url(#sea)" d="M0 212H800V450H0Z"/>
+  <path fill="#ffc775" d="M339 212H671L538 219 619 224 450 231 537 236 384 243 425 228 368 225 471 217"/>
+  <path fill="#71e2ce" d="M0 234L272 245 122 247 313 264 0 257M800 219L637 231 759 230 800 239M800 255Q542 261 268 286L800 295"/>
+  <path fill="#f99872" d="M0 309Q430 304 800 258V450H0Z"/>
+  <use xlink:href="#palm" transform="translate(106 29) rotate(24) scale(1.32)"/>
+  <use xlink:href="#palm" transform="translate(729 34) rotate(-13) scale(.9)"/>
+  <path fill="#0b2e43" d="M0 223Q75 207 221 286L0 321M800 211Q750 216 685 263L800 263"/>
+  <g fill="#743451"><ellipse cx="547" cy="328" rx="155" ry="10"/><ellipse cx="299" cy="295" rx="70" ry="5"/><ellipse cx="724" cy="307" rx="69" ry="5"/></g>
+  <use xlink:href="#crab" transform="translate(297 262) scale(.5) rotate(12)"/>
+  <use xlink:href="#crab" transform="translate(731 280) scale(.43) rotate(-13)"/>
+  <use xlink:href="#crab" transform="translate(541 236) rotate(-9) scale(1.27)"/>
+</svg>
