@@ -10,6 +10,31 @@ pub const ACCENT: &[u8] =
     include_bytes!("../../bluefin-universal/assets/material/bluefin_periwinkle.png");
 
 pub fn layer(tile: &Arc<RenderImage>, radius: f32) -> impl IntoElement {
+    repeat(tile, radius, None)
+}
+
+// Both page textures are opaque. Compute the light theme's wash once when
+// decoding the tile, so scrolling needs only one full-screen paint.
+pub fn page_tile(dark: bool) -> Arc<RenderImage> {
+    if dark {
+        return super::decode(NAVY);
+    }
+    let mut tile = image::load_from_memory(SILVER)
+        .expect("silver texture")
+        .to_rgba8();
+    for pixel in tile.pixels_mut() {
+        for (component, wash) in pixel.0.iter_mut().zip([247u16, 249, 255]) {
+            *component = ((u16::from(*component) * 30 + wash * 225 + 127) / 255) as u8;
+        }
+    }
+    super::image_for(tile)
+}
+
+pub fn page(tile: &Arc<RenderImage>, fallback: u32) -> impl IntoElement {
+    repeat(tile, 0., Some(fallback))
+}
+
+fn repeat(tile: &Arc<RenderImage>, radius: f32, fallback: Option<u32>) -> impl IntoElement {
     let tile = tile.clone();
     canvas(
         |_, _, _| (),
@@ -24,10 +49,10 @@ pub fn layer(tile: &Arc<RenderImage>, radius: f32) -> impl IntoElement {
             while y < bounds.bottom() {
                 let mut x = bounds.origin.x;
                 while x < bounds.right() {
-                    // Crop, never fit or stretch. The solid semantic color underneath
-                    // is also the fallback if an atlas allocation fails.
+                    // Controls have their own solid fill. The page needs a
+                    // fallback only if its atlas allocation fails.
                     let image = Bounds::new(point(x, y), step);
-                    let _ = window.paint_image(
+                    let result = window.paint_image(
                         bounds,
                         image,
                         Corners::all(px(radius)),
@@ -35,6 +60,12 @@ pub fn layer(tile: &Arc<RenderImage>, radius: f32) -> impl IntoElement {
                         0,
                         false,
                     );
+                    if result.is_err()
+                        && let Some(color) = fallback
+                    {
+                        window.paint_quad(gpui::fill(bounds, gpui::rgb(color)));
+                        return;
+                    }
                     x += step.width;
                 }
                 y += step.height;
@@ -73,6 +104,13 @@ fn reference_material_matches_all_platforms() {
         }
         let data = image::load_from_memory(bytes).unwrap().to_rgb8();
         let (w, h) = data.dimensions();
+        assert!(
+            image::load_from_memory(bytes)
+                .unwrap()
+                .to_rgba8()
+                .pixels()
+                .all(|p| p.0[3] == 255)
+        );
         for (i, center) in color.to_be_bytes()[1..].iter().enumerate() {
             let mut channel: Vec<_> = data.pixels().map(|p| p[i]).collect();
             channel.sort_unstable();

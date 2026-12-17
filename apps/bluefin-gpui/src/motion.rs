@@ -21,7 +21,12 @@ pub fn reduced(cx: &App) -> bool {
 pub fn now() -> f64 {
     #[cfg(target_family = "wasm")]
     {
-        js_sys::Date::now()
+        // Use the browser's monotonic, sub-millisecond clock even when a
+        // display offers more than one frame per 10 ms.
+        thread_local! {
+            static CLOCK: Option<web_sys::Performance> = web_sys::window().and_then(|w| w.performance());
+        }
+        CLOCK.with(|clock| clock.as_ref().map_or_else(js_sys::Date::now, |c| c.now()))
     }
     #[cfg(not(target_family = "wasm"))]
     {
@@ -111,10 +116,10 @@ impl Transition {
             self.start = Some(now());
         }
         if let Some(start) = self.start {
-            let progress = (now() - start) as f32 / 185.;
+            let progress = (now() - start) as f32 / 135.;
             if !reduced(cx) && progress < 1. {
                 w.request_animation_frame();
-                return (56. * (1. - ease(progress))) as u32;
+                return (42. * (1. - ease(progress))) as u32;
             }
             self.start = None;
         }

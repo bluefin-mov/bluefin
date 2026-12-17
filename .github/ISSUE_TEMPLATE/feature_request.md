@@ -1,15 +1,14 @@
 ---
 name: Feature request
-about: A capability Ferrofin is missing
+about: Suggest a change to a Bluefin client or the server
 labels: enhancement
 ---
 
-**What you want**
-<!-- The capability, and the client/workflow that needs it. -->
+## Objective
+<!-- What are you trying to do and where? -->
 
-**Is it in Jellyfin?**
-<!-- If yes, link the Jellyfin API operation or docs — Ferrofin ports Jellyfin's surface, so
-     "Jellyfin does X" is the strongest case. If it's beyond Jellyfin's API, say so. -->
+## Proposed behavior
+<!-- Describe the result you would like to see. Use public or fictional examples. -->
 
-**Anything else**
-<!-- Alternatives you considered, links, prior art. -->
+## Acceptance criteria
+<!-- How could someone verify the feature works? Include any compatibility needs. -->

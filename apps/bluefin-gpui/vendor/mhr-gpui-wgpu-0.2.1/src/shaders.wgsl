@@ -551,6 +551,7 @@ struct QuadVarying {
     @location(3) @interpolate(flat) background_solid: vec4<f32>,
     @location(4) @interpolate(flat) background_color0: vec4<f32>,
     @location(5) @interpolate(flat) background_color1: vec4<f32>,
+    @location(6) @interpolate(flat) plain_fill: u32,
 }
 
 @vertex
@@ -572,6 +573,14 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
     out.quad_id = instance_id;
+    // Resolve this once per vertex rather than fetching the entire quad
+    // from storage for every pixel of a background or transition.
+    let radii = quad.corner_radii;
+    let widths = quad.border_widths;
+    out.plain_fill = select(0u, 1u, quad.background.tag == 0u &&
+        radii.top_left == 0.0 && radii.top_right == 0.0 &&
+        radii.bottom_left == 0.0 && radii.bottom_right == 0.0 &&
+        widths.top == 0.0 && widths.right == 0.0 && widths.bottom == 0.0 && widths.left == 0.0);
     out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
     return out;
 }
@@ -603,11 +612,12 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let extent = min(globals.viewport_size, q.bounds.origin + q.bounds.size) - origin;
     let edge = 1.0-smoothstep(0.0, min(11.0*scale,radius), depth);
     let p = input.position.xy - origin - normal*edge*edge*scale*6.0;
-    let step = vec2<f32>(1.85,0.)*scale;
-    var field = lens_sample(p,extent) * 0.24;
-    field += (lens_sample(p+step,extent)+lens_sample(p-step,extent)+lens_sample(p+step.yx,extent)+lens_sample(p-step.yx,extent))*0.12;
-    let diagonal = vec2<f32>(2.7,2.7)*scale;
-    field += (lens_sample(p+diagonal,extent)+lens_sample(p-diagonal,extent)+lens_sample(p+diagonal*vec2<f32>(-1.,1.),extent)+lens_sample(p+diagonal*vec2<f32>(1.,-1.),extent))*0.07;
+    // Five bilinear samples retain the center and a soft edge without
+    // running a nine-tap blur for every pixel of every translucent control.
+    let diagonal = vec2<f32>(1.95,-1.95)*scale;
+    let field = lens_sample(p,extent) * 0.32
+        + (lens_sample(p+diagonal.xx,extent) + lens_sample(p-diagonal.xx,extent)
+        + lens_sample(p+diagonal,extent) + lens_sample(p-diagonal,extent)) * 0.17;
     let tint = input.background_solid;
     let base = mix(field,tint.rgb,tint.a);
     let highlight = max(0.,dot(normal,vec2<f32>(-0.46,-0.8879)));
@@ -628,6 +638,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
+    if input.plain_fill != 0u {
+        return blend_color(input.background_solid, 1.0);
+    }
     let quad = load_quad(input.quad_id);
 
     let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
@@ -1334,40 +1347,50 @@ struct PolychromeSprite {
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
-    @location(1) @interpolate(flat) sprite_id: u32,
-    @location(3) clip_distances: vec4<f32>,
+    @location(1) @interpolate(flat) rect: vec4<f32>,
+    @location(2) @interpolate(flat) radii: vec4<f32>,
+    @location(3) @interpolate(flat) opacity: f32,
+    @location(4) @interpolate(flat) grayscale: u32,
 }
 
 @vertex
 fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PolySpriteVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let sprite = load_poly_sprite(instance_id);
-
+    // Crop before rasterization. A partially visible backdrop or adjacent
+    // poster must retain its original UVs and rounded corners.
+    let b = sprite.bounds;
+    let mask = sprite.content_mask;
+    let pos = clamp(b.origin + unit_vertex * b.size, mask.origin, mask.origin + mask.size);
+    let uv = (pos - b.origin) / max(b.size, vec2<f32>(0.0001));
+    let r = sprite.corner_radii;
     var out = PolySpriteVarying();
-    out.position = to_device_position(unit_vertex, sprite.bounds);
-    out.tile_position = to_tile_position(unit_vertex, sprite.tile);
-    out.sprite_id = instance_id;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
+    out.position = to_device_position_impl(pos);
+    out.tile_position = to_tile_position(uv, sprite.tile);
+    out.rect = vec4<f32>(b.origin, b.size);
+    out.radii = vec4<f32>(r.top_left, r.top_right, r.bottom_right, r.bottom_left);
+    out.opacity = sprite.opacity;
+    out.grayscale = sprite.grayscale;
     return out;
 }
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position);
-    // Alpha clip after using the derivatives.
-    if (any(input.clip_distances < vec4<f32>(0.0))) {
-        return vec4<f32>(0.0);
+    var color = textureSample(t_sprite, s_sprite, input.tile_position);
+    if (input.grayscale != 0u) {
+        color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
-
-    let sprite = load_poly_sprite(input.sprite_id);
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-
-    var color = sample;
-    if (sprite.grayscale != 0u) {
-        let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
-        color = vec4<f32>(vec3<f32>(grayscale), sample.a);
+    let r = input.radii;
+    let half_size = input.rect.zw * 0.5;
+    let center = input.position.xy - input.rect.xy - half_size;
+    let inset = half_size - abs(center);
+    let radius = pick_corner_radius(center, Corners(r.x, r.y, r.z, r.w));
+    // Only the corner squares need a distance calculation.
+    if min(inset.x, inset.y) >= 0.5 && max(inset.x, inset.y) >= radius {
+        return blend_color(color, input.opacity);
     }
-    return blend_color(color, sprite.opacity * saturate(0.5 - distance));
+    let distance = quad_sdf_impl(vec2<f32>(radius) - inset, radius, half_size);
+    return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
 // --- surfaces --- //

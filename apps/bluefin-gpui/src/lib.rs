@@ -223,11 +223,11 @@ struct Bluefin {
     shuffle: shuffle::Queue,
     frame: Option<Arc<RenderImage>>,
     film_posters: [std::cell::OnceCell<Arc<RenderImage>>; 4],
-    bunny: Arc<RenderImage>,
-    sintel: Arc<RenderImage>,
-    spring: Arc<RenderImage>,
-    pride: Arc<RenderImage>,
-    pride_solo: Arc<RenderImage>,
+    bunny: std::cell::LazyCell<Arc<RenderImage>>,
+    sintel: std::cell::LazyCell<Arc<RenderImage>>,
+    spring: std::cell::LazyCell<Arc<RenderImage>>,
+    pride: std::cell::LazyCell<Arc<RenderImage>>,
+    pride_solo: std::cell::LazyCell<Arc<RenderImage>>,
     selection: Arc<RenderImage>,
     materials: [std::sync::OnceLock<Arc<RenderImage>>; 2],
     appearance: Option<WindowAppearance>,
@@ -314,11 +314,15 @@ impl Bluefin {
             shuffle: Default::default(),
             frame: None,
             film_posters: Default::default(),
-            bunny: decode(include_bytes!("../assets/bunny.webp")),
-            sintel: decode(include_bytes!("../assets/sintel.jpg")),
-            spring: decode(include_bytes!("../assets/spring.jpg")),
-            pride: decode(include_bytes!("../assets/pride-audiobook.jpg")),
-            pride_solo: decode(include_bytes!("../assets/pride-audiobook-solo.jpg")),
+            bunny: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/bunny.webp"))),
+            sintel: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/sintel.jpg"))),
+            spring: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/spring.jpg"))),
+            pride: std::cell::LazyCell::new(|| {
+                decode(include_bytes!("../assets/pride-audiobook.jpg"))
+            }),
+            pride_solo: std::cell::LazyCell::new(|| {
+                decode(include_bytes!("../assets/pride-audiobook-solo.jpg"))
+            }),
             selection: decode(texture::ACCENT),
             materials: Default::default(),
             appearance: None,
@@ -1484,6 +1488,7 @@ impl Bluefin {
         portrait: bool,
         ink: u32,
         stage_width: f32,
+        viewport: Option<surface::Viewport>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut page = div()
@@ -1507,7 +1512,10 @@ impl Bluefin {
             && groups[1].1.iter().all(|t| t.shelf == Shelf::Music);
         let mut leading = None;
         for (index, (title, rows)) in groups.into_iter().enumerate() {
-            let rail = self.rails.handle(&title);
+            let surface::Rail {
+                scroll: rail,
+                heading,
+            } = self.rails.layout(&title);
             let destination = rows.first().map(|t| t.shelf).filter(|s| {
                 self.shelf == Shelf::Home
                     && *s != Shelf::Home
@@ -1530,7 +1538,15 @@ impl Bluefin {
             } else {
                 surface::card_width(book, compact, portrait)
             };
-            let range = surface::visible_range(&rail, rows.len(), ideal);
+            let distant = viewport.is_some_and(|page| page.distant(rail.bounds(), true));
+            let range = if distant {
+                // A single child retains both dimensions of the scrollable
+                // content, so a vertical trip never rewinds a horizontal rail.
+                row = row.h(rail.bounds().size.height);
+                0..0
+            } else {
+                surface::visible_range(&rail, rows.len(), ideal)
+            };
             let remaining = rows.len() - range.end;
             if range.start > 0 {
                 row = row.child(surface::spacer(range.start, ideal));
@@ -1733,14 +1749,29 @@ impl Bluefin {
             if remaining > 0 {
                 row = row.child(surface::spacer(remaining, ideal));
             }
-            let section = div().flex().flex_col().w_full().min_w_0().flex_none().gap(px(11.))
+            let section = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .gap(px(11.));
+            let section = if distant && heading.get() > px(0.) {
+                section.child(div().flex_none().h(heading.get()))
+            } else {
+                section.on_children_prepainted(move |bounds, _, _| {
+                    if let Some(title) = bounds.first() {
+                        heading.set(title.size.height);
+                    }
+                })
                 .child(div().id(("section",index)).flex().items_center().gap(px(6.))
                     .text_size(px(if compact {22.} else {26.})).line_height(px(32.)).font_weight(FontWeight::BOLD)
                     .child(title)
                     .when_some(destination, |d,shelf| d.cursor_pointer().hover(|d| d.opacity(0.78))
                         .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#).size(px(18.)).text_color(rgb(ink)))
                         .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.changed(cx);}))))
-                .child(row);
+            };
+            let section = section.child(row);
             if columns && index == 0 {
                 leading = Some(section.flex_1());
             } else if let Some(first) = leading.take() {
@@ -2508,6 +2539,7 @@ impl Bluefin {
                 );
         }
         list = list.child(header);
+        let viewport = self.rails.viewport(&self.scroll, stage.width, stage.height);
         if discovery && !filtered.is_empty() {
             return list
                 .child(
@@ -2515,7 +2547,15 @@ impl Bluefin {
                         .flex_none()
                         .w_full()
                         .when(stage.full_screen, |d| d.px_10())
-                        .child(self.discovery(&filtered, compact, portrait, ink, stage.width, cx)),
+                        .child(self.discovery(
+                            &filtered,
+                            compact,
+                            portrait,
+                            ink,
+                            stage.width,
+                            viewport,
+                            cx,
+                        )),
                 )
                 .children(more_library)
                 .children(more_editions);
@@ -2541,7 +2581,19 @@ impl Bluefin {
             } else {
                 item.shelf.title()
             };
-            if previous != Some(section)
+            let new_section = previous != Some(section);
+            previous = Some(section);
+            // Keep one child per result for keyboard scroll_to_item. The
+            // header occupies index zero and section headings live in blocks.
+            if !selected
+                && let Some(viewport) = viewport
+                && let Some(bounds) = self.scroll.bounds_for_item(index + 1)
+                && viewport.distant(bounds, false)
+            {
+                list = list.child(div().flex_none().h(bounds.size.height));
+                continue;
+            }
+            if new_section
                 && (self.shelf == Shelf::Home || self.shelf == Shelf::Search)
                 && self.sort == Sort::Featured
             {
@@ -2553,7 +2605,6 @@ impl Bluefin {
                         .child(section),
                 );
             }
-            previous = Some(section);
             let tile = surface::Target::from(*item);
             let action_tile = tile.clone();
             let mut row = div()
@@ -2856,7 +2907,7 @@ impl Render for Bluefin {
             .size_full()
             .overflow_hidden()
             .flex()
-            .bg(rgb(canvas))
+            .when(self.player.is_some(), |d| d.bg(rgb(canvas)))
             .text_color(rgb(ink))
             .gap_3()
             .pl(padding + area.origin.x)
@@ -2886,14 +2937,8 @@ impl Render for Bluefin {
                 })
                 .child(playback);
         }
-        let material = self.materials[dark as usize]
-            .get_or_init(|| decode(if dark { texture::NAVY } else { texture::SILVER }));
-        let root = root
-            .relative()
-            .child(texture::layer(material, 0.))
-            .when(!dark, |d| {
-                d.child(div().absolute().inset_0().bg(rgba(0xf7f9ffe1)))
-            });
+        let material = self.materials[dark as usize].get_or_init(|| texture::page_tile(dark));
+        let root = root.relative().child(texture::page(material, canvas));
         let stage = cinema::Stage::new(size.width.into(), size.height.into(), &nav);
         if self.reader.is_some() {
             return root.child(self.reader(w, ink, cx));

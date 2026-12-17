@@ -8,6 +8,9 @@ The package includes the library, build script, resources, documentation
 and license. The manifest omits standalone test and example targets.
 
 * gestures.rs lets a new drag interrupt inertia and choose its own axis.
+  Browser contacts carry the age of the pointer sample into velocity
+  estimation. Widely spaced motion can still glide after release, while
+  a stationary hold or a small nudge after a pause clears the old velocity.
 * window.rs tracks which scroll area moved, so controls outside that area
   can be activated on the first tap during inertia.
 * elements/div.rs reports the moving area and bounds the scroll offset
@@ -33,6 +36,9 @@ and circles retain circular ends. The glass pass samples a bounded copy of the
 scene. Solid tints remain available on other renderers. An additional local
 shadow protects title contrast on wide art without dimming the entire image.
 An empty SVG layout skips atlas allocation until the next measured frame.
+The GPU clips color images before rasterization and interpolates the original
+texture coordinates. Flat fills bypass the general shape path. The glass pass
+uses five bilinear samples.
 
 Raw contact listeners run before gesture recognition. The reader and the
 sliding navigation strip claim only contacts beginning inside their bounds

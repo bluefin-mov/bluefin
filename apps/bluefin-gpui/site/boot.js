@@ -72,8 +72,8 @@ const ui = {
     label.textContent = name === 'download' ? 'Opening bluefin…' : 'Starting bluefin…'
   },
   progress(bytes, total, attempt) {
-    if (attempt) hint.textContent = 'Reconnecting…'
-    if (bytes) hint.textContent = 'Downloading the player'
+    const message = bytes ? 'Downloading the player' : attempt ? 'Reconnecting…' : ''
+    if (message && hint.textContent !== message) hint.textContent = message
     const percent = Math.floor(100 * bytes / total)
     if (meter.hasAttribute('value') && meter.value === percent) return
     meter.value = percent

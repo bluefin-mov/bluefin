@@ -273,6 +273,7 @@ impl WebWindowInner {
                     phase: TouchPhase::Started,
                     position,
                     predicted_position: None,
+                    sample_age: sample_age(&event),
                     force: None,
                 }));
                 // Keyboard and IME focus intentionally do not change here:
@@ -346,6 +347,7 @@ impl WebWindowInner {
                     phase: TouchPhase::Ended,
                     position,
                     predicted_position: None,
+                    sample_age: sample_age(&event),
                     force: None,
                 }));
 
@@ -458,6 +460,7 @@ impl WebWindowInner {
                     phase: TouchPhase::Cancelled,
                     position: pointer_position_in_element(&event),
                     predicted_position: None,
+                    sample_age: sample_age(&event),
                     force: None,
                 }));
             } else {
@@ -587,6 +590,7 @@ impl WebWindowInner {
                     phase: TouchPhase::Moved,
                     position,
                     predicted_position: predicted_pointer_position(&event, position),
+                    sample_age: sample_age(&event),
                     force: None,
                 }));
                 return;
@@ -1365,6 +1369,20 @@ fn compute_key_char(
     }
 
     None
+}
+
+// DOM timestamps share performance.now()'s origin. Ignore legacy epoch
+// timestamps and never allow an invalid sample to poison the gesture clock.
+fn sample_age(event: &web_sys::PointerEvent) -> std::time::Duration {
+    thread_local! {
+        static CLOCK: Option<web_sys::Performance> = web_sys::window().and_then(|w| w.performance());
+    }
+    let age = CLOCK.with(|clock| clock.as_ref().map_or(0., |c| c.now() - event.time_stamp()));
+    if age.is_finite() && age > 0. {
+        std::time::Duration::from_secs_f64(age.min(1000.) / 1000.)
+    } else {
+        std::time::Duration::ZERO
+    }
 }
 
 fn pointer_position_in_element(event: &web_sys::PointerEvent) -> Point<Pixels> {

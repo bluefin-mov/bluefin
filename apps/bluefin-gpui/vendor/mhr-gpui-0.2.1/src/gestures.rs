@@ -468,11 +468,10 @@ const MOMENTUM_STOP_VELOCITY: f32 = 10.;
 /// reflect an earlier part of the gesture, not the speed at release.
 const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
 
-/// A pause between samples longer than this means the finger stopped:
-/// anything before the pause describes an earlier motion, not the release
-/// (Flutter's `kAssumePointerMoveStoppedMilliseconds`). Touch hardware
-/// reports movement every 8–16ms while the finger is in motion.
-const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
+/// Coalesced motion samples on a loaded renderer can be several frames
+/// apart. A stationary finger at release must still cancel momentum.
+const RELEASE_PAUSE: Duration = Duration::from_millis(85);
+const NUDGE_GAP: Duration = Duration::from_millis(40);
 
 const VELOCITY_MAX_SAMPLES: usize = 20;
 
@@ -595,6 +594,12 @@ impl TouchGestureRecognizer {
         event: &TouchEvent,
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+        // Only velocity uses the sample clock. Momentum and long presses
+        // start on the dispatch clock so a delayed event never jumps ahead.
+        #[cfg(target_family = "wasm")]
+        let sampled = now.checked_sub(event.sample_age).unwrap_or(now);
+        #[cfg(not(target_family = "wasm"))]
+        let sampled = now;
         let mut recognized = SmallVec::new();
         match event.phase {
             TouchPhase::Started => {
@@ -610,7 +615,7 @@ impl TouchGestureRecognizer {
                 };
                 if matches!(self.state, TouchGestureState::Idle) {
                     let mut velocity_tracker = VelocityTracker::default();
-                    velocity_tracker.push(now, event.position);
+                    velocity_tracker.push(sampled, event.position);
                     let touch = ActiveTouch {
                         id: event.id,
                         start_position: event.position,
@@ -648,7 +653,7 @@ impl TouchGestureRecognizer {
                     long_press_offered,
                     touch_drag_offered,
                 } if touch.id == event.id => {
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(sampled, event.position);
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
@@ -700,7 +705,7 @@ impl TouchGestureRecognizer {
                     if raw_delta != Point::default() {
                         touch.last_movement = raw_delta;
                     }
-                    touch.velocity_tracker.push(now, event.position);
+                    touch.velocity_tracker.push(sampled, event.position);
                     touch.last_position = event.position;
                     let mut target = event.predicted_position.unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
@@ -797,7 +802,7 @@ impl TouchGestureRecognizer {
                             .velocity_tracker
                             .latest_sample_time()
                             .is_none_or(|latest| {
-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
+                                sampled.saturating_duration_since(latest) > RELEASE_PAUSE
                             });
                     let mut velocity = if finger_stopped {
                         Point::default()
@@ -1085,15 +1090,22 @@ impl VelocityTracker {
         let mut times_seconds: SmallVec<[f64; VELOCITY_MAX_SAMPLES]> = SmallVec::new();
         let mut horizontal: SmallVec<[f64; VELOCITY_MAX_SAMPLES]> = SmallVec::new();
         let mut vertical: SmallVec<[f64; VELOCITY_MAX_SAMPLES]> = SmallVec::new();
-        let mut previous_time = *newest_time;
+        let mut previous: Option<(Instant, Point<Pixels>)> = None;
         for (time, position) in self.samples.iter().rev() {
-            let age = newest_time.duration_since(*time);
-            if age > VELOCITY_WINDOW
-                || previous_time.duration_since(*time) > VELOCITY_ASSUME_STOPPED_GAP
-            {
+            let age = newest_time.saturating_duration_since(*time);
+            if age > VELOCITY_WINDOW {
                 break;
             }
-            previous_time = *time;
+            if let Some((later, point)) = previous {
+                let gap = later.saturating_duration_since(*time);
+                if gap.is_zero() {
+                    continue;
+                }
+                if gap > NUDGE_GAP && (point - *position).magnitude() <= 8. {
+                    break;
+                }
+            }
+            previous = Some((*time, *position));
             times_seconds.push(-age.as_secs_f64());
             horizontal.push(f64::from(f32::from(position.x)));
             vertical.push(f64::from(f32::from(position.y)));

@@ -14,12 +14,22 @@ scrolling axis. A new drag can interrupt momentum and choose another axis.
 The visible cards and their immediate neighbors retain full shelf spacing.
 Actions resolve the current source and media ID at activation time. Data jobs
 wake the view on completion. Pure scroll frames skip source reconciliation.
+The first layout measures wrapped headings and rows. Subsequent frames keep
+the measured space for distant content, including horizontal shelf offsets.
+The browser drives animation with its display clock. Short glides use time
+between input samples and stop requesting frames once settled.
 
 For input regression coverage, run
 `cargo test --locked --features render-tests --lib`. The phone tests feed touch
 events through GPUI window dispatch and inspect offsets, selection, cancellation,
 card identity, and the number of source passes. The Apple host suite also
 exercises touch input against the packaged WebAssembly release.
+
+For a local comparison, run
+`cargo test --locked --features render-tests --lib measure_large_library_scroll -- --ignored --nocapture`
+on both revisions with the same profile and host. The test times 32 warmed
+headless draws in each layout with 1,000 synthetic titles. It excludes the
+initial layout, GPU presentation and display scheduling.
 
 The shared surface reads the production device source preferences and reviewed
 public catalog. Home, Movies, Music, Books, Audiobooks, Live TV, Search and

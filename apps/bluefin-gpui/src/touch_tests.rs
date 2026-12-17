@@ -428,3 +428,115 @@ fn music_shuffle_does_not_trap_remote_or_override_explicit_selection() {
     dispatch(&mut p, "up");
     assert!(p.read(|r| r.in_menu && r.shuffle.focus.is_none()));
 }
+
+fn library_phone(count: usize, all: bool) -> Phone {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |root, _, cx| {
+            let sample = root
+                .items
+                .iter()
+                .find(|t| t.id == "sample-bunny")
+                .unwrap()
+                .clone();
+            root.items.clear();
+            root.library.rows = (0..count)
+                .map(|i| {
+                    let mut tile = sample.clone();
+                    tile.id = format!("sample-{i}");
+                    tile.source = instance::LIBRARY.into();
+                    tile.source_title = format!("Collection {}", i / 10);
+                    tile.title = format!("Example movie {i}");
+                    tile
+                })
+                .collect();
+            root.reset_scroll();
+            root.all_titles = all;
+            cx.notify();
+        })
+        .unwrap();
+    p
+}
+
+#[test]
+fn long_jumps_preserve_extents_and_first_tap_matches_the_new_view() {
+    for all in [true, false] {
+        let mut p = library_phone(150, all);
+        p.draw();
+        p.draw();
+        let total = p.read(|r| r.scroll.max_offset().y);
+        assert!(total > px(1500.));
+        let first = p.read(|r| r.rails.handle("Collection 0"));
+        if !all {
+            first.set_offset(point(px(-96.), px(0.)));
+        }
+        for y in [-total, px(0.), -total] {
+            p.window
+                .update(&mut p.app, |r, _, cx| {
+                    r.scroll.set_offset(point(px(0.), y));
+                    cx.notify();
+                })
+                .unwrap();
+            p.draw();
+            assert_eq!(p.read(|r| r.scroll.max_offset().y), total);
+            if !all {
+                assert_eq!(first.offset().x, px(-96.));
+            }
+        }
+        let (x, y, expected) = if all {
+            let row = p.read(|r| r.scroll.bounds_for_item(150).unwrap());
+            (100., f32::from(row.center().y - total), "sample-149")
+        } else {
+            let row = p.read(|r| r.rails.handle("Collection 14").bounds());
+            (
+                f32::from(row.left()) + 120.,
+                f32::from(row.bottom()) - 22.,
+                "sample-140",
+            )
+        };
+        assert!((0.0..844.).contains(&y));
+        p.tap(x, y);
+        assert_eq!(
+            p.read(|r| r.detail.as_ref().map(|t| t.id.clone()))
+                .as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+#[ignore = "local before/after timing, run with --ignored --nocapture"]
+fn measure_large_library_scroll() {
+    let mut p = library_phone(1000, true);
+    for all in [true, false] {
+        p.window
+            .update(&mut p.app, |root, _, cx| {
+                root.reset_scroll();
+                root.all_titles = all;
+                cx.notify();
+            })
+            .unwrap();
+        p.draw();
+        p.draw();
+        let total = p.read(|r| r.scroll.max_offset().y);
+        assert!(total > px(10000.));
+        let mut elapsed = vec![];
+        for i in 1..=32 {
+            p.window
+                .update(&mut p.app, |r, _, cx| {
+                    r.scroll.set_offset(point(px(0.), px(-40. * i as f32)));
+                    cx.notify();
+                })
+                .unwrap();
+            let start = std::time::Instant::now();
+            p.draw();
+            elapsed.push(start.elapsed().as_micros());
+            assert_eq!(p.read(|r| r.scroll.max_offset().y), total);
+        }
+        elapsed.sort_unstable();
+        println!(
+            "1000 titles, all_titles={all}, median {} us, p90 {} us",
+            elapsed[16], elapsed[28]
+        );
+    }
+}

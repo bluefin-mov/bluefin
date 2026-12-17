@@ -880,8 +880,9 @@ fn reading_shelf(t: &Tile) -> &'static str {
 /// Work-level shelves never flatten audiobook children into unrelated titles.
 pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Tile>)> {
     let mut groups: Vec<(String, Vec<&Tile>)> = Vec::new();
+    let mut positions = std::collections::HashMap::new();
     for tile in tiles.iter().filter(|t| t.parent.is_none()) {
-        let label = match shelf {
+        let label: &str = match shelf {
             Shelf::Home
                 if matches!(
                     tile.source.as_str(),
@@ -891,35 +892,34 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
                         | super::attached::SOURCE
                 ) =>
             {
-                tile.source_title.clone()
+                &tile.source_title
             }
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
-            Shelf::Home if tile.source == super::browser_files::SOURCE => tile.source_title.clone(),
-            Shelf::Home if tile.shelf == Shelf::Live => "Live TV & radio".into(),
+            Shelf::Home if tile.source == super::browser_files::SOURCE => &tile.source_title,
+            Shelf::Home if tile.shelf == Shelf::Live => "Live TV & radio",
             Shelf::Movies if tile.category == "Films" && tile.action == Action::Play => {
-                "Open movies".into()
+                "Open movies"
             }
             Shelf::Home if tile.shelf == Shelf::Movies && tile.action == Action::Open => {
-                "Film extras".into()
+                "Film extras"
             }
-            Shelf::Home => tile.shelf.title().to_owned(),
+            Shelf::Home => tile.shelf.title(),
             Shelf::Music => match tile.category.as_str() {
                 "MusicArtist" => "Artists",
                 "MusicAlbum" => "Albums",
                 "MusicVideo" => "Music videos",
                 "Playlist" => "Playlists",
                 _ => &tile.source_title,
-            }
-            .to_owned(),
-            Shelf::Books | Shelf::Audiobooks => reading_shelf(tile).into(),
-            Shelf::Live | Shelf::YouTube | Shelf::Podcasts => tile.category.clone(),
-            _ => tile.source_title.clone(),
+            },
+            Shelf::Books | Shelf::Audiobooks => reading_shelf(tile),
+            Shelf::Live | Shelf::YouTube | Shelf::Podcasts => &tile.category,
+            _ => &tile.source_title,
         };
-        if let Some((_, rows)) = groups.iter_mut().find(|(name, _)| *name == label) {
-            rows.push(tile);
-        } else {
-            groups.push((label, vec![tile]));
-        }
+        let index = *positions.entry(label).or_insert_with(|| {
+            groups.push((label.to_owned(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(tile);
     }
     groups
 }

@@ -43,7 +43,7 @@ impl Reader {
             let turn = self.turn_animation?;
             let end = if turn.retreat { 0. } else { 1. };
             let time =
-                (motion::now() - turn.started) as f32 / (110. + 275. * (end - turn.fraction).abs());
+                (motion::now() - turn.started) as f32 / (65. + 165. * (end - turn.fraction).abs());
             if time >= 1. {
                 return None;
             }

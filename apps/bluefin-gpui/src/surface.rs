@@ -1,22 +1,80 @@
 //! Scrolling and interaction state owned by a single browse page.
 use crate::{Bluefin, Tile};
-use gpui::{Context, ScrollHandle, Styled, div, px};
-use std::{cell::RefCell, collections::HashMap, ops::Range};
+use gpui::{Bounds, Context, Pixels, ScrollHandle, Styled, div, px};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+};
+
+#[derive(Clone, Default)]
+pub(super) struct Rail {
+    pub scroll: ScrollHandle,
+    pub heading: Rc<Cell<Pixels>>,
+}
 
 #[derive(Default)]
-pub(super) struct Rails(RefCell<HashMap<String, ScrollHandle>>);
+pub(super) struct Rails {
+    handles: RefCell<HashMap<String, Rail>>,
+    measured: Cell<Option<(f32, f32, Pixels)>>,
+}
 impl Rails {
     pub fn clear(&mut self) {
-        self.0.get_mut().clear();
+        self.handles.get_mut().clear();
+        self.invalidate();
+    }
+    pub fn invalidate(&self) {
+        self.measured.set(None);
+    }
+
+    // The first layout measures real rows, including wrapped titles. During
+    // scrolling keep their exact extents, but omit expensive offscreen children.
+    pub fn viewport(&self, page: &ScrollHandle, width: f32, height: f32) -> Option<Viewport> {
+        let offset = page.offset().y;
+        let (w, h, previous) = self.measured.replace(Some((width, height, offset)))?;
+        let bounds = page.bounds();
+        if w != width || h != height || bounds.size.height <= px(0.) {
+            return None;
+        }
+        Some(Viewport {
+            bounds,
+            offset,
+            previous,
+        })
     }
     pub fn handle(&self, name: &str) -> ScrollHandle {
-        let mut rows = self.0.borrow_mut();
-        if let Some(handle) = rows.get(name) {
-            return handle.clone();
+        self.layout(name).scroll
+    }
+    pub fn layout(&self, name: &str) -> Rail {
+        let mut rows = self.handles.borrow_mut();
+        if let Some(rail) = rows.get(name) {
+            return rail.clone();
         }
-        let handle = ScrollHandle::new();
-        rows.insert(name.to_owned(), handle.clone());
-        handle
+        rows.entry(name.to_owned()).or_default().clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Viewport {
+    bounds: Bounds<Pixels>,
+    offset: Pixels,
+    previous: Pixels,
+}
+
+impl Viewport {
+    // Rail bounds already include the page's last painted offset. Direct
+    // children in bounds_for_item are measured before scrolling instead.
+    pub fn distant(&self, bounds: Bounds<Pixels>, rail: bool) -> bool {
+        let shift = if rail {
+            self.offset - self.previous
+        } else {
+            self.offset
+        };
+        let margin = px(240.);
+        bounds.size.height > px(0.)
+            && (bounds.bottom() + shift < self.bounds.top() - margin
+                || bounds.top() + shift > self.bounds.bottom() + margin)
     }
 }
 

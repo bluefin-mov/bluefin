@@ -12,7 +12,10 @@ const stage = process.argv[2]
 const build = join(stage, 'assets', 'build')
 const raw = join(stage, 'bluefin_gpui_bg.wasm')
 const wasm = readFileSync(raw)
-if (!WebAssembly.validate(wasm)) throw Error('Invalid WebAssembly')
+const player = new WebAssembly.Module(wasm)
+for (const section of ['name', 'producers', '.debug_info', '.debug_str']) {
+  if (WebAssembly.Module.customSections(player, section).length) throw Error('Release contains development metadata: ' + section)
+}
 const compressed = gzipSync(wasm, { level: 9 })
 if (!gunzipSync(compressed).equals(wasm)) throw Error('Compressed module mismatch')
 mkdirSync(build, { recursive: true })

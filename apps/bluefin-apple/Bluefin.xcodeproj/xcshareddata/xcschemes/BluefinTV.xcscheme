@@ -50,6 +50,17 @@
                ReferencedContainer = "container:Bluefin.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "2ACB1381ACBB2CE647D8F62A"
+               BuildableName = "BluefinTVUITests.xctest"
+               BlueprintName = "BluefinTVUITests"
+               ReferencedContainer = "container:Bluefin.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>
