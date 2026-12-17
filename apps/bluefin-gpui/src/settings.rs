@@ -1576,6 +1576,10 @@ impl Bluefin {
             }
         }
     }
+    pub(super) fn open_library_sources(&mut self) {
+        self.browse(Shelf::Settings);
+        self.settings_op(Op::Sources);
+    }
     pub fn open_instance(&mut self) {
         if pairing::handoff() {
             return;

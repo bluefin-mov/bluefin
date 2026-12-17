@@ -782,6 +782,20 @@ impl Bluefin {
             self.scroll.scroll_to_item(self.selected);
         } else if self.shelf == Shelf::Guide {
             self.guide_key(key, bounds.width < px(580.), cx);
+        } else if self.needs_library() && self.results().is_empty() {
+            match key {
+                "tab" | "left" | "escape" | "back" => self.in_menu = true,
+                "up" if self.selected == 0 => self.in_menu = true,
+                "up" => self.selected -= 1,
+                "down" => self.selected = (self.selected + 1).min(2),
+                "enter" | "space" => self.library_choice(self.selected),
+                _ => return,
+            }
+            if key == "down" {
+                self.scroll.scroll_to_bottom();
+            } else if key == "up" {
+                self.scroll.set_offset(Default::default());
+            }
         } else {
             if self.shuffle_key(key, cx)
                 || self.finder_key(key, cx)
@@ -963,6 +977,9 @@ impl Bluefin {
         let sliding = !nav.top && !cfg!(target_os = "tvos");
         #[cfg(not(target_os = "tvos"))]
         if sliding {
+            if !nav.side {
+                rail = rail.child(strip::floating_menu_input());
+            }
             rail = rail.child(self.strip_control(nav, ink, w, cx));
         }
         let active = nav.current(self.shelf);
@@ -1888,6 +1905,9 @@ impl Bluefin {
                 .child(self.sources(ink, cx));
         }
         let filtered = self.results();
+        if filtered.is_empty() && self.needs_library() {
+            return list.child(header).child(self.library_start(stage, ink, cx));
+        }
         if let Some(controls) = self.shuffle_bar(&filtered, ink, cx) {
             header = header.child(controls);
         }

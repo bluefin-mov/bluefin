@@ -30,6 +30,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 #media:not([hidden]) { position: fixed; left: 0; top: calc(50% + (env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 2); transform: translateY(-50%); width: 100%; height: auto; max-height: calc(100% - 136px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); object-fit: contain; z-index: 10; background: var(--navy) }
 #media-status:not(:empty) { position: fixed; bottom: calc(80px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); width: min(90%, 32rem); padding: 12px 16px; border: 1px solid var(--edge); border-radius: 16px; text-align: center; z-index: 11; color: var(--silver); background: var(--navy) }
 #gate {
+  position: fixed; inset: 0; z-index: 12;
   height: 100%; height: 100dvh; overflow: auto; isolation: isolate;
   container-type: size;
   background: var(--paper);
@@ -144,3 +145,19 @@ a { color: inherit }
 .desktop-download footer { gap: .8rem }
 
 body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !important; width: 100% !important; height: 100% !important; max-height: none !important }
+
+
+#load-progress {
+  display: block; width: 100%; height: 5px; margin: 0 auto 1rem; border: 0;
+  appearance: none; -webkit-appearance: none; border-radius: 8px;
+  background: #8088a534; accent-color: var(--accent); overflow: hidden;
+}
+#load-progress::-webkit-progress-bar { background: transparent }
+#load-progress::-webkit-progress-value { background: var(--accent); border-radius: 8px }
+#load-progress::-moz-progress-bar { background: var(--accent); border-radius: 8px }
+#gate[data-opening] #unlock { background: none; color: var(--ink); border: none; box-shadow: none; min-height: 1.5rem; padding: 0; font-variant-numeric: tabular-nums; opacity: 1 }
+#gate[data-opening] #unlock svg, #load-progress:indeterminate { display: none }
+@media (prefers-reduced-motion: no-preference) {
+  #gate[data-opening] .signature { animation: breathe 2s ease-in-out infinite alternate }
+  @keyframes breathe { to { transform: translateY(-3px); opacity: .82 } }
+}

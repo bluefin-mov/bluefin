@@ -20,7 +20,7 @@ writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)
 rmSync(raw)
 rmSync(join(stage, 'README.md'))
 for (const name of ['snippets', 'bluefin_gpui.js']) renameSync(join(stage, name), join(build, name))
-for (const name of ['vault.js', 'style.css', 'streams.js', 'install.js', 'playback.js', 'quality.js']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['vault.js', 'startup.js', 'style.css', 'streams.js', 'install.js', 'playback.js', 'quality.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }
@@ -37,7 +37,8 @@ for (const name of ['hls.light.min.js', 'hls.LICENSE']) {
   copyFileSync(join('../bluefin-universal/vendor', name), join(build, name))
 }
 const digest = 'sha256-' + createHash('sha256').update(compressed).digest('base64')
-writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest))
+writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest)
+  .replace('MODULE_BYTES', String(compressed.length)).replace('MODULE_UNPACKED', String(wasm.length)))
 execFileSync('python3', ['site/source.py', join(build, 'source.tar.gz')])
 const hash = createHash('sha256')
 for (const name of readdirSync(build, { recursive: true }).sort()) {

@@ -4,6 +4,28 @@ use super::*;
 use crate::motion;
 use gpui::{DispatchPhase, MouseButton, Pixels, Point, TouchPhase};
 
+// The shelf extends behind the floating menu. Its rectangular scroll bounds
+// include the ellipsis as well as the draggable strip. Use the painted menu
+// bounds so a new contact anywhere on it immediately belongs to navigation.
+#[cfg(not(target_os = "tvos"))]
+pub(super) fn floating_menu_input() -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            window.on_mouse_event(move |e: &gpui::TouchEvent, phase, window, _| {
+                if phase == DispatchPhase::Capture
+                    && e.phase == TouchPhase::Started
+                    && bounds.contains(&e.position)
+                {
+                    window.stop_touch_momentum();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 #[derive(Default)]
 pub(super) struct Strip {
     offset: f32,

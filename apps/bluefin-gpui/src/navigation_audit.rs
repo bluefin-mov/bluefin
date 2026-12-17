@@ -313,6 +313,33 @@ fn search_facets_select_and_return_to_menu() {
 }
 
 #[test]
+fn unlinked_shelves_offer_scoped_search_connect_and_library_setup() {
+    for (width, height, tv) in [(390., 844., false), (1280., 720., true)] {
+        for shelf in [Shelf::Series, Shelf::Collections] {
+            let mut a = Audit::new(width, height, tv);
+            a.leave(Shelf::Home);
+            a.more(shelf);
+            a.read(|ui| assert!(ui.needs_library() && ui.results().is_empty()));
+            a.press("enter");
+            a.page(Shelf::Search);
+            a.read(|ui| assert_eq!(ui.finder.scope, search::Scope::Media(shelf)));
+            a.leave(Shelf::Search);
+            a.more(shelf);
+            a.press("down");
+            a.press("down");
+            a.press("enter");
+            a.read(|ui| assert_eq!(ui.settings.title(), "Sources"));
+            a.press("escape");
+            a.leave(Shelf::Settings);
+            a.more(shelf);
+            a.press("down");
+            a.press("enter");
+            a.read(|ui| assert_eq!(ui.settings.title(), "bluefin Connect"));
+        }
+    }
+}
+
+#[test]
 fn settings_subpages_edit_cancel_and_public_source_rows() {
     let mut a = Audit::new(1180., 760., false);
     a.leave(Shelf::Home);

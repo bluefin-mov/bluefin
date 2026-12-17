@@ -6181,6 +6181,12 @@ impl Window {
         self.touch_prediction_enabled = enabled;
     }
 
+    /// Stop a fling behind a stationary overlay. Call during raw touch capture
+    /// so the recognizer can still deliver the new tap to the overlay.
+    pub fn stop_touch_momentum(&mut self) {
+        self.touch_gestures.stop_momentum();
+    }
+
     /// Runs the portable gesture recognizer over a raw touch event and
     /// dispatches whatever it resolves (scroll steps, synthesized taps)
     /// through the ordinary mouse-event path.
