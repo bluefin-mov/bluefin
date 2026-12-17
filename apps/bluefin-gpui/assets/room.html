@@ -35,6 +35,20 @@
 #bf-room section:first-of-type{justify-content:flex-start}
 #bf-room section:first-of-type div:last-child{margin-left:auto}
 }
+#bf-room .controls {gap:5px}
+#bf-room .controls div {align-items:center}
+#bf-room .controls [data-key=play] {min-width:54px;background:#e1ebf8;color:#091725}
+#bf-room .controls [data-key=reverse],#bf-room .controls [data-key=next]{font-size:20px}
+#bf-room .controls .style {padding:0 4px;min-width:36px;text-align:center}
+#bf-room .controls [data-key=power]+button {margin-left:4px}
+#bf-room .controls [data-key=dim],#bf-room .controls [data-key=bright]{font-size:17px}
+#bf-room .controls [data-key=power]{margin-right:-3px}
+@media(max-width:370px){#bf-room .controls button{padding:0 5px;min-width:30px;font-size:11px}}
+@media(orientation:landscape) and (max-height:510px){
+  #bf-room .controls {gap:3px}
+  #bf-room .controls button {padding:0 5px;min-width:32px;height:40px;font-size:12px}
+  #bf-room .controls .style {min-width:26px;padding:0 1px}
+}
 </style>
 <canvas aria-label="Listening room. Drag to look around. Arrow keys walk."></canvas>
 <section><div><button data-key="close">Back to player</button></div>
@@ -48,9 +62,21 @@
 <button data-new data-key="host">Host room</button><button data-new data-key="join">Join</button><button data-key="copy">Copy code</button><button data-key="leave">Leave</button><button data-key="party">Done</button>
 </aside>
 <p role="status">Loading room…</p>
-<section>
-<div><button data-key="reverse" aria-label="Previous cabinet">‹</button><button data-key="play">Pause</button><button data-key="next" aria-label="Next cabinet">›</button><button data-key="spin">Rear</button><button data-key="near" aria-label="Step closer">+</button><button data-key="far" aria-label="Step back">−</button></div>
-<div data-tv><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button><button data-key="led">LED</button><button data-key="native">Native</button></div>
-<div data-radio><button data-key="quieter">Vol −</button><button data-key="louder">Vol +</button></div>
-<div><button data-key="power">Lights</button><button data-key="dim" aria-label="Dim room">−</button><button data-key="color">Color</button><button data-key="bright" aria-label="Brighten room">+</button><button data-key="auto">Auto</button></div>
+<section class="controls">
+<div role="group" aria-label="Playback">
+  <button data-key="play">Pause</button>
+  <button data-tv data-key="lines">Scan lines</button><button data-tv data-key="curve">Curve</button>
+  <button data-tv data-key="native">Device player</button>
+  <button data-radio data-key="quieter">Vol −</button><button data-radio data-key="louder">Vol +</button>
+</div>
+<div role="group" aria-label="Cabinet and viewpoint">
+  <button data-key="reverse" aria-label="Previous cabinet">‹</button>
+  <span class="style">TV</span>
+  <button data-key="next" aria-label="Next cabinet">›</button>
+  <button data-key="spin">Rear</button><button data-key="near">Closer</button><button data-key="far">Step back</button>
+</div>
+<div role="group" aria-label="Room lighting">
+  <button data-key="power">Lights</button><button data-key="dim" aria-label="Dim room">−</button><button data-key="bright" aria-label="Brighten room">+</button>
+  <button data-key="color">Color</button><button data-key="auto">Auto</button><button data-tv data-key="led">Backlight</button>
+</div>
 </section>

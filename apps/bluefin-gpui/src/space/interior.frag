@@ -6,8 +6,8 @@ flat in int m;
 uniform vec3 eye;
 uniform sampler2D atlas, printTex, decoder, recordArt, chassis, interiorMap;
 uniform int finishId;
-uniform vec4 lamp;
-uniform float time, amplitude;
+uniform vec4 lamp, feet;
+uniform float time, amplitude, spin;
 uniform bool cabinet, hasPicture, led, lines, curved;
 out vec4 color;
 
@@ -118,12 +118,12 @@ void main(){
             float edge=smoothstep(.0,.09,min(at.x,1.-at.x))*smoothstep(.0,.08,.61-at.y);
             a=mix(a,texture(interiorMap,clamp(at,.002,.998)).rgb*1.45,edge);
         }
-        if(m==17&&p.y>.719&&p.y<.725&&p.z< -1.1&&abs(N.y)>.95){
-            vec2 st=vec2(.5+p.x*.337,desk+(p.z+1.66)*.058);
+        if(m==17&&abs(p.y-.722)<.002&&N.y>.95&&abs(p.x)<1.42&&p.z<0.){
+            vec2 st=vec2(.5+p.x*.337,desk+(p.z+1.59)*.045);
             a=texture(interiorMap,st).rgb*1.38;
             shine=.18;
         }
-        if(m==24&&p.y<.655&&p.z< -1.09&&p.z> -1.13){
+        if(m==24&&p.y<.655&&abs(p.x)<1.42&&p.z<0.){
             vec2 st=vec2(.5+p.x*.342,.737+.23*uv.y);
             a=texture(interiorMap,st).rgb*1.85;
         }
@@ -139,7 +139,16 @@ void main(){
         floorAO-=.75*blob((p.xz-vec2(0.,1.89))*vec2(1.54,3.3));
         floorAO-=.84*blob((p.xz-vec2(0.,-1.68))*vec2(1.06,2.7));
     }
-    if(abs(p.y-.722)<.002)floorAO*=1.-.82*blob((p.xz-vec2(0.,-1.59))*vec2(1.9,3.6));
+    if(!cabinet && abs(p.y-.722)<.002 && N.y>.95){
+        // Transform the table into cabinet space so contact stays under
+        // both feet as the set rotates. No extra textures or shadow pass.
+        float c=cos(spin),s=sin(spin);
+        vec2 local=mat2(c,s,-s,c)*(p.xz-vec2(0.,-1.59));
+        vec2 q=abs(local-vec2(0.,feet.y));
+        vec2 foot=max(abs(q-vec2(feet.x,0.))-feet.zw,vec2(0.));
+        vec2 body=max(q-vec2(feet.x+feet.z,feet.w),vec2(0.));
+        floorAO*=(1.-.76*blob(body*11.))*(1.-.94*blob(foot*90.));
+    }
     if(m==32&&p.z< -2.49){
         vec2 border=abs(vec2(p.x,p.y-2.411))-vec2(.894,.491);
         floorAO*=1.-.82*exp(-25.*length(max(border,vec2(0.))));

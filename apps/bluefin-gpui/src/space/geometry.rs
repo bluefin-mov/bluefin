@@ -25,6 +25,8 @@ const PRINT: f32 = 34.;
 #[derive(Default)]
 pub struct Mesh {
     pub data: Vec<u8>,
+    // Local foot centres, half-width and half-depth for contact shadows.
+    pub feet: [f32; 4],
     pub split: i32,
     pub actor: i32,
 }
@@ -270,13 +272,15 @@ impl Mesh {
             );
         }
         self.front([0., 2.434, -2.416], 1.602, 0.801, ART, WHITE);
-        self.block([0., 0.403, -1.654], [2.76, 0.566, 1.04], WOOD, wood);
-        self.block([0., 0.696, -1.654], [2.83, 0.052, 1.08], WOOD, wood);
+        // Centre the slab on the turntable and support the full swept
+        // radius of the cabinet feet even halfway through a reversal.
+        self.block([0., 0.403, -1.59], [2.76, 0.566, 1.28], WOOD, wood);
+        self.block([0., 0.696, -1.59], [2.83, 0.052, 1.38], WOOD, wood);
         for i in -1..=1 {
             let x = i as f32 * 0.913;
-            self.block([x, 0.389, -1.124], [0.88, 0.479, 0.032], WOOD, wood);
-            self.front([x, 0.389, -1.106], 0.797, 0.41, GRILLE, frame);
-            self.block([x, 0.561, -1.084], [0.106, 0.018, 0.034], METAL, frame);
+            self.block([x, 0.389, -0.94], [0.88, 0.479, 0.032], WOOD, wood);
+            self.front([x, 0.389, -0.922], 0.797, 0.41, GRILLE, frame);
+            self.block([x, 0.561, -0.90], [0.106, 0.018, 0.034], METAL, frame);
         }
         for k in [-1., 1.] {
             for z in [-1.23, -2.] {
@@ -308,6 +312,7 @@ impl Mesh {
         let len = u32::from_le_bytes(model.get(4..8)?.try_into().ok()?) as usize;
         let (dw, dh) = crate::room::extension(ratio);
         let unit = (1.37 / (0.61 + dw)).min(0.91 / (0.467 + dh));
+        self.feet = [0.240 + dw * 0.5, -0.036, 0.032, 0.148].map(|n| n * unit);
         for v in model.get(8..8 + len)?.chunks_exact(16) {
             let [x, y, z] = [0, 2, 4].map(|i| short(v, i) / 10000.);
             let glass = word(v, 6) == 1;
@@ -325,7 +330,7 @@ impl Mesh {
             };
             let p = [
                 (x + dw * sx) * unit,
-                (z + 0.22841 + dh * (sy + 0.5)) * unit,
+                (z + crate::room::FOOT + dh * (sy + 0.5)) * unit,
                 -y * unit,
             ];
             let uv = if glass {
@@ -371,11 +376,12 @@ impl Mesh {
         };
         let z = depth * 0.5;
         let y = height * 0.5 + 0.035;
+        self.feet = [width * 0.348, 0., 0.037, depth * 0.455];
         let shell = if screen && kind != 5 { 0x22252b } else { wood };
         for k in [-1., 1.] {
             self.block(
-                [k * width * 0.348, 0.021, 0.],
-                [0.074, 0.042, depth * 0.91],
+                [k * self.feet[0], 0.021, 0.],
+                [2. * self.feet[2], 0.042, 2. * self.feet[3]],
                 PLASTIC,
                 0x18181b,
             );

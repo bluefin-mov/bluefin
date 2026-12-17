@@ -75,6 +75,17 @@ impl Scene {
         }
     }
     fn sync(&self) {
+        if self.screen {
+            for key in ["lines", "curve"] {
+                if let Some(b) = self.button(key) {
+                    if matches!(self.kind.get(), 0 | 5) {
+                        let _ = b.remove_attribute("hidden");
+                    } else {
+                        let _ = b.set_attribute("hidden", "");
+                    }
+                }
+            }
+        }
         for (key, text) in [
             ("play", if self.video.paused() { "Play" } else { "Pause" }),
             (
@@ -248,7 +259,7 @@ impl Scene {
         self.eye.set([
             (x + forward * a + right * b).clamp(-2.4, 2.4),
             y,
-            (z - forward * b + right * a).clamp(-1.02, 1.36),
+            (z - forward * b + right * a).clamp(-0.81, 1.36),
         ]);
     }
     fn reset(&self) {
@@ -431,6 +442,8 @@ impl Gallery {
         root.set_inner_html(include_str!("../assets/room.html"));
         if screen {
             root.set_attribute("data-tv", "").ok()?;
+        } else if let Ok(Some(label)) = root.query_selector(".style") {
+            label.set_text_content(Some("Radio"));
         }
         let canvas = root
             .query_selector("canvas")

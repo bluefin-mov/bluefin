@@ -110,6 +110,33 @@ fn pip(v: &HtmlVideoElement, root: &HtmlElement) {
     }
 }
 
+fn tray(root: &HtmlElement, selected: &str) {
+    for name in ["playback", "picture", "lighting"] {
+        let active = selected == name;
+        if let Ok(Some(group)) = root.query_selector(&format!("#bf-{name}")) {
+            flag(&group, "hidden", !active);
+        }
+        if name != "playback"
+            && let Ok(Some(b)) = root.query_selector(&format!("[data-action={name}]"))
+        {
+            let _ = b.set_attribute("aria-expanded", if active { "true" } else { "false" });
+        }
+    }
+    flag(root, "data-edit", selected != "playback");
+}
+
+// Reflect the decoder state immediately, including changes initiated by
+// system controls, before the next GPUI layout or video frame.
+fn playback_state(root: &HtmlElement, video: &HtmlVideoElement) {
+    let paused = video.paused();
+    flag(root, "data-paused", paused);
+    if let Ok(Some(button)) = root.query_selector("[data-action=play]") {
+        let label = if paused { "Play" } else { "Pause" };
+        let _ = button.set_attribute("aria-label", label);
+        let _ = button.set_attribute("title", label);
+    }
+}
+
 fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
     if root.hidden() || root.has_attribute("data-away") || root.has_attribute("data-seek") {
         return;
@@ -117,12 +144,22 @@ fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
     let total = v.duration();
     let current = v.current_time();
     let finite = total.is_finite() && total > 0.;
+    flag(root, "data-seekable", finite);
     if let Ok(Some(group)) = root.query_selector(".seek") {
         flag(&group, "hidden", !finite);
     }
     if !finite {
         return;
     }
+    display_time(root, current, total);
+    if let Ok(Some(element)) = root.query_selector("input")
+        && let Some(seek) = element.dyn_ref::<web_sys::HtmlInputElement>()
+    {
+        seek.set_value_as_number(current * 1000. / total);
+    }
+}
+
+fn display_time(root: &HtmlElement, current: f64, total: f64) {
     let stamp = |seconds: f64| {
         let n = seconds.max(0.) as u32;
         if n >= 3600 {
@@ -141,11 +178,6 @@ fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
             label.set_text_content(Some(&text));
         }
     }
-    if let Ok(Some(element)) = root.query_selector("input")
-        && let Some(seek) = element.dyn_ref::<web_sys::HtmlInputElement>()
-    {
-        seek.set_value_as_number(current * 1000. / total);
-    }
 }
 
 struct Idle {
@@ -162,6 +194,7 @@ impl Idle {
                 if !video.paused()
                     && !root.has_attribute("data-seek")
                     && !root.has_attribute("data-grip")
+                    && !root.has_attribute("data-edit")
                 {
                     flag(&root, "data-away", true);
                 }
@@ -236,6 +269,7 @@ impl Controls {
             && let Ok(Some(button)) = root.query_selector("[data-action=share]")
         {
             flag(&button, "hidden", false);
+            flag(&root, "data-share", true);
         }
         let idle = Rc::new(Idle::new(&root, video));
         let panel = root.clone();
@@ -255,6 +289,7 @@ impl Controls {
                 || kind == "webkitendfullscreen"
                 || kind == "leavepictureinpicture"
             {
+                playback_state(&panel, &v);
                 idle.reveal(&panel, &v);
                 return;
             }
@@ -281,15 +316,22 @@ impl Controls {
                     "pointerdown" | "input" => {
                         idle.cancel();
                         flag(&panel, "data-seek", true);
+                        if kind == "input" && v.duration().is_finite() {
+                            let time = input.value_as_number() / 1000. * v.duration();
+                            display_time(&panel, time, v.duration());
+                        }
                     }
-                    "change" | "pointerup" | "pointercancel" => {
+                    // Arm the fade timer without overwriting a pending change.
+                    "pointerup" => {
+                        idle.reveal(&panel, &v);
+                        flag(&panel, "data-seek", false);
+                    }
+                    "change" | "pointercancel" => {
                         if kind == "change" && v.duration().is_finite() {
                             v.set_current_time(input.value_as_number() / 1000. * v.duration());
                         }
                         flag(&panel, "data-seek", false);
-                        if kind != "pointerup" {
-                            idle.reveal(&panel, &v);
-                        }
+                        idle.reveal(&panel, &v);
                     }
                     _ => (),
                 }
@@ -298,6 +340,14 @@ impl Controls {
             let Some(action) = target.get_attribute("data-action") else {
                 return;
             };
+            if kind == "pointerdown" && action != "show" {
+                idle.reveal(&panel, &v);
+                return;
+            }
+            if matches!(kind.as_str(), "pointerup" | "pointercancel") && action != "show" {
+                idle.reveal(&panel, &v);
+                return;
+            }
             if kind == "focusin" {
                 if action != "show" {
                     idle.reveal(&panel, &v);
@@ -317,7 +367,10 @@ impl Controls {
                     return;
                 }
                 if action == "show" {
-                    if panel.has_attribute("data-away") {
+                    if panel.has_attribute("data-edit") {
+                        tray(&panel, "playback");
+                        idle.reveal(&panel, &v);
+                    } else if panel.has_attribute("data-away") {
                         idle.reveal(&panel, &v);
                     } else {
                         flag(&panel, "data-away", true);
@@ -326,7 +379,18 @@ impl Controls {
                 }
                 idle.reveal(&panel, &v);
                 notice(&panel, "");
-                if matches!(action.as_str(), "reset" | "move" | "skin") {
+                if matches!(action.as_str(), "picture" | "lighting") {
+                    let open = target.get_attribute("aria-expanded").as_deref() == Some("true");
+                    tray(&panel, if open { "playback" } else { &action });
+                    return;
+                }
+                if matches!(
+                    action.as_str(),
+                    "minimize" | "room" | "native" | "pip" | "rotate" | "move"
+                ) {
+                    tray(&panel, "playback");
+                }
+                if matches!(action.as_str(), "reset" | "move" | "skin" | "previous") {
                     flag(&panel, "data-rotate", false);
                     if let Ok(Some(button)) = panel.query_selector("[data-action=rotate]") {
                         let _ = button.set_attribute("aria-pressed", "false");
@@ -359,9 +423,26 @@ impl Controls {
                         }
                         return;
                     }
-                    "skin" => {
+                    "previous" => Update::View(-1),
+                    "skin" => Update::View(1),
+                    "rewind" | "forward" => {
+                        let end = v.duration();
+                        if end.is_finite() && end > 0. {
+                            let step = if action == "forward" { 10. } else { -10. };
+                            v.set_current_time((v.current_time() + step).clamp(0., end));
+                            update_time(&panel, &v);
+                        }
+                        return;
+                    }
+                    "done" => {
                         flag(&panel, "data-rotate", false);
-                        Update::View(1)
+                        if let Ok(Some(b)) = panel.query_selector("[data-action=rotate]") {
+                            let _ = b.set_attribute("aria-pressed", "false");
+                        }
+                        if !panel.has_attribute("data-adjust") {
+                            return;
+                        }
+                        Update::Move
                     }
                     "room" => Update::Room,
                     "power" => Update::Light(Light::Power),
@@ -391,6 +472,7 @@ impl Controls {
                     }
                     "play" => {
                         presentation::toggle(&v);
+                        playback_state(&panel, &v);
                         Update::State
                     }
                     "cc" => {
@@ -595,11 +677,14 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
     }
     for (name, on) in [
         ("data-side", width > height),
+        ("data-wide", width > height && width >= 520.),
         ("data-expanded", full),
         ("data-model", options.model),
         ("data-tube", options.tube),
         ("data-adjust", options.pan),
-        ("data-small", width < 395.),
+        ("data-small", width < 426.),
+        ("data-tiny", width < 367.),
+        ("data-short", width > height && width < 700.),
     ] {
         flag(&root, name, on);
     }
@@ -618,6 +703,7 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
     if let Some(e) = button("cc") {
         flag(&e, "disabled", !available);
     }
+    playback_state(&root, video);
     if let Some(e) = button("expand") {
         let _ = e.set_attribute(
             "aria-label",
@@ -642,12 +728,26 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
         }
     }
     for (name, text) in [
-        ("play", if paused { "Play" } else { "Pause" }),
         ("skin", options.skin),
-        ("power", if options.level == 0 { "On" } else { "Off" }),
+        (
+            "power",
+            if options.level == 0 {
+                "Lights on"
+            } else {
+                "Lights off"
+            },
+        ),
     ] {
         if let Some(e) = button(name) {
             e.set_text_content(Some(text));
+        }
+    }
+    if let Ok(Some(e)) = root.query_selector(".brightness") {
+        e.set_text_content(Some(&format!("Brightness {}%", options.level * 20)));
+    }
+    for (key, disabled) in [("dim", options.level == 0), ("bright", options.level == 5)] {
+        if let Some(e) = button(key) {
+            flag(&e, "disabled", disabled);
         }
     }
     if first && let Ok(event) = web_sys::Event::new("reveal") {

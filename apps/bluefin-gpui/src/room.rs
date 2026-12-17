@@ -75,6 +75,88 @@ impl Raster {
 pub(super) fn extension(ratio: f32) -> (f32, f32) {
     ((0.27 * ratio - 0.36).max(0.), (0.36 / ratio - 0.27).max(0.))
 }
+// The mesh and front render have a 467 mm frame. The feet are
+// 228.4 mm below its centre, before extending the vertical rails.
+#[cfg(any(target_family = "wasm", test))]
+pub(super) const FOOT: f32 = 0.2284;
+
+#[cfg(any(target_family = "wasm", test))]
+pub(super) struct Stand {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub shadow_x: f32,
+    pub span: f32,
+    pub bottom: f32,
+    pub rest: f32,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+fn stand(
+    [width, height]: [f32; 2],
+    ratio: f32,
+    cabinet_width: f32,
+    angle: f32,
+    zoom: f32,
+    offset: [f32; 2],
+) -> Stand {
+    let (dw, dh) = extension(ratio);
+    let (sin, cos) = angle.sin_cos();
+    let frame = 0.61 + dw;
+    let projected = cos.abs() + 0.52 / frame * sin.abs();
+    let fit = (width / projected.max(1.)).min(cabinet_width);
+    let foot = (FOOT + dh * 0.5) / frame;
+    let rest = cabinet_width * foot;
+    let size = (fit * (1. + zoom))
+        .min((height * 0.5 + rest) / (2. * foot))
+        .max(1.);
+    // Rotating changes the projected width. Scale about the feet, never
+    // about the middle of the tube. A deliberate move can slide it on the top.
+    let travel = width.min(height) * 0.024;
+    let bottom = rest
+        + (offset[1] * height)
+            .clamp(-travel, travel)
+            .max(size * 2. * foot - rest - height * 0.5);
+    let unit = size / frame;
+    Stand {
+        x: offset[0].clamp(-0.4, 0.4) * width,
+        y: bottom - size * foot,
+        size,
+        // Feet span -112 to +183 mm on the depth axis.
+        shadow_x: unit * 0.0355 * sin,
+        span: unit * ((0.544 + dw) * cos.abs() + 0.295 * sin.abs()),
+        bottom,
+        rest,
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn contact_shadow(x: f32, y: f32, span: f32) -> gpui::Div {
+    // A shared alpha mask keeps the soft penumbra even on implementations
+    // that draw GPUI box shadows as solid quads. Only its bounds move.
+    static MASK: std::sync::OnceLock<Arc<RenderImage>> = std::sync::OnceLock::new();
+    let mask = MASK.get_or_init(|| {
+        image_for(image::RgbaImage::from_fn(128, 32, |col, row| {
+            let u = ((col as f32 + 0.5) / 64. - 1.).abs();
+            let v = (row as f32 + 0.5) / 16. - 1.;
+            let falloff = |edge: f32, width: f32, depth: f32| {
+                let d = (u - edge).max(0.) / width;
+                (-(d * d + (v / depth).powi(2))).exp()
+            };
+            let alpha = 127. * falloff(0.76, 0.09, 0.16) + 108. * falloff(0.64, 0.19, 0.52);
+            image::Rgba([6, 4, 4, alpha as u8])
+        }))
+    });
+    let depth = (span * 0.046).clamp(6., 30.);
+    div()
+        .absolute()
+        .left(px(x - span * 0.60))
+        .top(px(y - depth))
+        .w(px(span * 1.20))
+        .h(px(depth * 2.))
+        .child(img(mask.clone()).size_full().object_fit(ObjectFit::Fill))
+}
+
 fn aspect(w: f32, h: f32) -> f32 {
     if w > 0. && h > 0. && (w / h).is_finite() {
         w / h
@@ -665,7 +747,10 @@ impl Bluefin {
         let (max_w, max_h) = if web_set {
             (
                 (width - rim * 2. - speaker).max(1.),
-                (height - rim * 2. - if panel { 13. } else { 0. }).max(1.),
+                (height * if view == Display::Plain { 1. } else { 0.92 }
+                    - rim * 2.
+                    - if panel { 10. } else { 2. })
+                .max(1.),
             )
         } else {
             (
@@ -676,10 +761,12 @@ impl Bluefin {
         let (dx, dy) = extension(ratio);
         let (dw, dh) = (dx * 2000., dy * 2000.);
         let (cab_w, cab_h) = fit(max_w, max_h, (1220. + dw) / (934. + dh));
-        self.room
-            .environment
-            .desk
-            .set(0.5 + (cab_h * 0.49 - if web_set { 0. } else { 54. }) / height.max(1.));
+        if !web_set {
+            self.room
+                .environment
+                .desk
+                .set(0.5 + (cab_h * 0.49 - 54.) / height.max(1.));
+        }
         let unit = cab_w / (1220. + dw);
         let has_cabinet = heritage.is_some();
         let (sw, sh) = if has_cabinet {
@@ -1006,6 +1093,16 @@ impl Bluefin {
                 .as_ref()
                 .is_some_and(turntable::Model::permitted);
         #[cfg(target_family = "wasm")]
+        let pose = {
+            let studio = &self.room.studio;
+            let (angle, zoom, offset) = if can_project {
+                (studio.angle, studio.zoom, studio.offset)
+            } else {
+                (0., 0., [0.; 2])
+            };
+            stand([width, height], ratio, cab_w, angle, zoom, offset)
+        };
+        #[cfg(target_family = "wasm")]
         if can_project
             && let (Some(model), Some(video)) = (&self.room.studio.model, self.video_element())
         {
@@ -1023,7 +1120,7 @@ impl Bluefin {
                     lamp: self.room.lamp(),
                     leds: self.room.leds,
                 },
-                cab_w,
+                &pose,
             );
         } else if let Some(video) = self.video_element() {
             host::native_surface(&video);
@@ -1058,17 +1155,24 @@ impl Bluefin {
         }
         #[cfg(target_family = "wasm")]
         if web_set && let Some(video) = self.video_element() {
-            let base = if has_cabinet {
-                cab_h
+            let (contact, span, x) = if has_cabinet {
+                (pose.bottom, pose.span, pose.x + pose.shadow_x)
+            } else if panel {
+                // Face, two 1px borders and the pedestal.
+                (sh * 0.5 + rim + 5., sw * 0.37, 0.)
             } else if theater {
-                sh / 0.732
+                (sh / 1.464, 0., 0.)
             } else {
-                sh + 2. * rim
+                (sh * 0.5 + rim + 1., sw + 2. * rim + speaker, 0.)
             };
+            // The room covers the overscan behind browser chrome. The
+            // player itself is centred in the visible part of that canvas.
+            let center = visible_area(w).center();
+            let rest = if has_cabinet { pose.rest } else { contact };
             self.room
                 .environment
                 .desk
-                .set(0.5 + base * 0.49 / height.max(1.));
+                .set((f32::from(center.y) + rest) / f32::from(w.viewport_size().height).max(1.));
             let options = host::television::Options {
                 lines,
                 curved,
@@ -1087,6 +1191,13 @@ impl Bluefin {
                 .relative()
                 .items_center()
                 .justify_center()
+                .when(!moving && view != Display::Plain && !theater, |d| {
+                    d.child(contact_shadow(
+                        width * 0.5 + x,
+                        height * 0.5 + contact,
+                        span,
+                    ))
+                })
                 .child(set)
                 .child(
                     gpui::canvas(
@@ -1312,7 +1423,41 @@ mod tests {
             glass += kind;
         }
         assert_eq!(glass, 162);
+        let lowest = bytes[8..8 + n]
+            .chunks_exact(16)
+            .map(|v| i16::from_le_bytes([v[4], v[5]]))
+            .min()
+            .unwrap();
+        assert_eq!(-lowest as f32 / 10000., FOOT);
         assert_eq!(&bytes[8 + n + 8..8 + n + 12], b"WEBP");
+    }
+    #[test]
+    fn rotating_or_zooming_does_not_lift_the_set_off_the_counter() {
+        for [width, height] in [[390., 844.], [844., 390.], [320., 568.], [1024., 768.]] {
+            for ratio in [4. / 3., 16. / 9., 9. / 16., 2.39] {
+                let (dw, dh) = extension(ratio);
+                let (cabinet, _) = fit(width, height * 0.92 - 2., (0.61 + dw) / (0.467 + dh));
+                let expected = (FOOT + dh * 0.5) * cabinet / (0.61 + dw);
+                for i in 0..36 {
+                    for zoom in [-0.52, 0., 0.32, 1.24] {
+                        let pose = stand(
+                            [width, height],
+                            ratio,
+                            cabinet,
+                            (i as f32 * 10.).to_radians(),
+                            zoom,
+                            [0.; 2],
+                        );
+                        let feet = pose.y + pose.size * (FOOT + dh * 0.5) / (0.61 + dw);
+                        assert!((feet - expected).abs() < 0.001);
+                        assert!((pose.rest - expected).abs() < 0.001);
+                        assert!((pose.bottom - feet).abs() < 0.001);
+                        assert!(pose.x == 0. && pose.span > 2. * pose.shadow_x.abs());
+                        assert!(feet < height * 0.5);
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn raster_scales_with_fields_and_rejects_pixel_aliases() {

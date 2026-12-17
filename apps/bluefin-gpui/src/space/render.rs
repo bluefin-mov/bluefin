@@ -88,6 +88,7 @@ impl Renderer {
             "eye",
             "lamp",
             "spin",
+            "feet",
             "amplitude",
             "hasPicture",
             "led",
@@ -295,6 +296,7 @@ impl Renderer {
         {
             let mesh = geometry::Mesh::build(&kit, k, s.screen, ratio, s.record, &self.tv);
             self.set = Some(key);
+            gl.uniform4fv_with_f32_array(self.uniforms.get("feet"), &mesh.feet);
             self.split = mesh.split;
             self.count = mesh.count();
             self.actor = mesh.actor;
