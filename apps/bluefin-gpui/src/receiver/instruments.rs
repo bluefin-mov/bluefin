@@ -4,7 +4,7 @@
 //! sine is 0 VU. The right-hand mechanical stop is +3 VU.
 #[derive(Default)]
 pub(super) struct Movement {
-    last: f64,
+    last: Option<f64>,
     position: [f32; 2],
     velocity: [f32; 2],
 }
@@ -17,6 +17,13 @@ pub(crate) fn rectified(samples: &[f32]) -> f32 {
     let voltage = samples.iter().map(|x| x.abs()).sum::<f32>() / samples.len() as f32;
     // Sine peak at full travel is 10^((-18 + 3)/20).
     voltage * std::f32::consts::FRAC_PI_2 / 0.177_827_94
+}
+
+// A 9 dB input pad on the meter branch gives compressed broadcasts room
+// above nominal level. Do not attenuate the audio sent to the speakers.
+#[cfg(any(test, target_family = "wasm"))]
+pub(crate) fn broadcast_level(samples: &[f32]) -> f32 {
+    rectified(samples) * 0.354_813_4
 }
 
 /// Decorative modulation for unsampled broadcasts. Sample the same smooth
@@ -42,8 +49,7 @@ impl Movement {
     pub(super) fn update(&mut self, now: f64, signal: [f32; 2]) -> [f32; 2] {
         // Exact damped oscillator with a held input. These poles solve
         // y(0.300) = 0.99 and exp(-decay * PI / frequency) = 0.0125.
-        let dt = ((now - self.last) * 0.001).clamp(0., 2.) as f32;
-        self.last = now;
+        let dt = ((now - self.last.replace(now).unwrap_or(now)) * 0.001).clamp(0., 2.) as f32;
         let decay = 10.981_361;
         let frequency = 7.872_833;
         let k = decay * decay + frequency * frequency;
@@ -155,6 +161,28 @@ mod tests {
             assert_eq!(vu.update(2800., [0., 0.])[0], 0.);
         }
     }
+    #[test]
+    fn loud_broadcasts_leave_travel_and_the_dial_changes_the_measured_level() {
+        let tone = |peak: f32| {
+            let wave: Vec<_> = (0..4800)
+                .map(|i| peak * (i as f32 * std::f32::consts::TAU / 48.).sin())
+                .collect();
+            broadcast_level(&wave)
+        };
+        let loud = tone(0.44);
+        assert!((0.85..0.90).contains(&loud));
+        assert!((tone(0.22) - loud * 0.5).abs() < 0.001);
+        assert_eq!(tone(0.), 0.);
+        let mut vu = Movement::default();
+        assert_eq!(vu.update(30000., [loud, 0.]), [0., 0.]);
+        assert!(vu.update(30300., [loud, 0.])[0] > 0.8);
+        // Release starts with forward velocity. For a 300 ms pulse the
+        // response at 600 ms is step(0.6) - step(0.3).
+        let residual = vu.update(30600., [0., 0.])[0] / loud;
+        assert!((residual - 0.011903).abs() < 0.0001);
+        assert_eq!(vu.update(30700., [0., 0.]), [0., 0.]);
+    }
+
     #[test]
     fn simulated_stereo_tracks_volume_and_settles_when_silent() {
         let mut movement = Movement::default();

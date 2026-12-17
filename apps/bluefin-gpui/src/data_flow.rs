@@ -93,6 +93,7 @@ impl Bluefin {
                         match host::Player::new(&tile) {
                             Ok(player) => {
                                 self.player = Some(instance::Player::Public(player));
+                                self.restore_radio_volume();
                                 self.playing = Some(tile);
                             }
                             Err(e) => self.error = e,

@@ -470,18 +470,17 @@ impl Bluefin {
             .flex_none()
             .overflow_hidden()
             .bg(rgb(0x000000));
-        // The drag compositor owns the native video's transform while
-        // the card moves. Applying the translated card bounds too would
-        // move the picture twice as far as the user's finger.
         #[cfg(not(target_family = "wasm"))]
         let _ = moving;
         #[cfg(target_family = "wasm")]
-        if !moving && let Some(video) = self.video_element() {
+        if let Some(video) = self.video_element() {
+            let preview = if moving { self.slide.preview } else { None };
             screen = screen.child(
                 gpui::canvas(
                     |_, _, _| (),
                     move |b, _, _, _| {
-                        if video.has_attribute("data-native-player")
+                        let native = video.get_attribute("data-native-player");
+                        if native.as_deref() == Some("fullscreen")
                             || video
                                 .owner_document()
                                 .is_some_and(|d| d.fullscreen_element().is_some())
@@ -489,16 +488,20 @@ impl Bluefin {
                             host::clear_tube(&video);
                             return;
                         }
-                        let rect = [b.left(), b.center().y, b.size.width, b.size.height];
-                        let style = video.style();
-                        for (key, value) in ["left", "top", "width", "height"].iter().zip(rect) {
-                            let v = format!("{:.2}px", f32::from(value));
-                            if style.get_property_value(key).ok().as_deref() != Some(&v) {
-                                let _ = style.set_property(key, &v);
-                            }
+                        if let Some((end, t)) = preview {
+                            host::clear_tube(&video);
+                            let center = b.center() + (end - b.center()) * t;
+                            let width = b.size.width + (px(80.) - b.size.width) * t;
+                            let height = b.size.height + (px(45.) - b.size.height) * t;
+                            let bounds = Bounds::new(
+                                center - gpui::point(width * 0.5, height * 0.5),
+                                size(width, height),
+                            );
+                            host::place_video(&video, bounds, 10. + (1. - t) * 8.);
+                            return;
                         }
-                        let _ = style.set_property("max-height", "none");
-                        if tube {
+                        host::place_video(&video, b, 0.);
+                        if tube && native.is_none() {
                             let raster = lines.then(|| {
                                 Raster::new(
                                     video.video_height(),
@@ -777,6 +780,7 @@ impl Bluefin {
                     lines,
                     curve: curved,
                 },
+                cab_w,
                 cx,
             );
         } else if let Some(video) = self.video_element() {

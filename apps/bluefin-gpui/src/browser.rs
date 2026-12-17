@@ -507,14 +507,14 @@ impl Player {
             &item.subtitle,
             !needs_hls && src.starts_with("https://"),
         );
-        #[cfg(feature = "static-site")]
-        if needs_hls {
-            start_stream(&video, src);
-            return Ok(Self(video, checkpoint, return_focus, None));
-        }
         let radio = (item.shelf == Shelf::Radio)
             .then(super::radio_audio::RadioAudio::open)
             .flatten();
+        #[cfg(feature = "static-site")]
+        if needs_hls {
+            start_stream(&video, src);
+            return Ok(Self(video, checkpoint, return_focus, radio));
+        }
         if (radio.is_some() || (item.screen_media() && src.starts_with("https://"))) && !playlist {
             video.set_cross_origin(Some("anonymous"));
         }
@@ -1160,11 +1160,7 @@ pub(super) fn set_tube(
     };
     native_surface(video);
     let style = video.style();
-    if doc.fullscreen_element().is_some()
-        || style
-            .get_property_value("scale")
-            .is_ok_and(|s| !s.is_empty())
-    {
+    if doc.fullscreen_element().is_some() {
         clear_tube(video);
         return;
     }
@@ -1216,9 +1212,8 @@ pub(super) fn set_tube(
         format!("repeating-linear-gradient(180deg,rgba(0,0,0,{a:.4}) 0,rgba(0,0,0,{q:.4}) {:.4}px,transparent {half:.4}px,rgba(0,0,0,{q:.4}) {:.4}px,rgba(0,0,0,{a:.4}) {pitch:.4}px),",pitch*0.25,pitch*0.75)
     });
     let css = glass.style();
-    let _ = css.set_property("position", "fixed");
+    let _ = css.set_property("position", "absolute");
     let _ = css.set_property("pointer-events", "none");
-    let _ = css.set_property("transform", "translateY(-50%)");
     let _ = css.set_property("z-index", "11");
     let _ = css.set_property("clip-path", clip);
     // The raster and video use the same deflection coordinates. Keep
@@ -1247,10 +1242,7 @@ pub(super) fn set_tube(
 fn reset_presentation(video: &HtmlVideoElement) {
     let css = video.style();
     let _ = css.remove_property("pointer-events");
-    let _ = css.remove_property("translate");
     let _ = css.remove_property("border-radius");
-    let _ = css.remove_property("scale");
-    let _ = css.remove_property("transform-origin");
 }
 impl super::Bluefin {
     pub(super) fn video_element(&self) -> Option<HtmlVideoElement> {
@@ -1260,22 +1252,29 @@ impl super::Bluefin {
         };
         (!element.hidden()).then(|| element.clone())
     }
-    pub(super) fn move_video(&self, y: f32, radius: f32, scale: f32, x: f32) {
-        let Some(video) = self.video_element() else {
-            return;
-        };
-        if video.hidden() {
-            return;
-        }
-        if scale == 1. && y == 0. {
-            reset_presentation(&video);
-        } else {
-            clear_tube(&video);
-            let css = video.style();
-            let _ = css.set_property("scale", &format!("{scale:.5}"));
-            let _ = css.set_property("transform-origin", "50% 0");
-            let _ = css.set_property("translate", &format!("{x:.2}px {y:.2}px"));
-            let _ = css.set_property("border-radius", &format!("{radius:.2}px"));
-        }
+}
+
+// GPUI reports bounds in canvas CSS pixels. The canvas starts at the document
+// origin, including when Safari scrolls it behind the browser bars. Keep the
+// decoder and glass in that same space. A fixed layer would add scrollY twice.
+pub(super) fn place_video(video: &HtmlVideoElement, b: gpui::Bounds<gpui::Pixels>, radius: f32) {
+    let css = video.style();
+    let _ = css.set_property("position", "absolute");
+    let _ = css.set_property("transform", "none");
+    let _ = css.set_property("max-height", "none");
+    let _ = css.set_property("object-fit", "contain");
+    for (key, value) in [
+        ("left", b.left()),
+        ("top", b.top()),
+        ("width", b.size.width),
+        ("height", b.size.height),
+        ("border-radius", gpui::px(radius)),
+    ] {
+        let _ = css.set_property(key, &format!("{:.2}px", f32::from(value)));
+    }
+    if radius > 0. {
+        let _ = css.set_property("pointer-events", "none");
+    } else if !video.has_attribute("data-bluefin-tube") {
+        let _ = css.remove_property("pointer-events");
     }
 }

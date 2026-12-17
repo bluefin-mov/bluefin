@@ -364,8 +364,6 @@ impl Bluefin {
     }
     pub(crate) fn restore_player(&mut self) {
         self.expand_music();
-        #[cfg(target_family = "wasm")]
-        self.move_video(0., 0., 1., 0.);
     }
 
     #[cfg(target_family = "wasm")]

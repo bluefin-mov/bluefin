@@ -585,6 +585,9 @@ impl Bluefin {
             Action::Play => match host::Player::new(&tile) {
                 Ok(p) => {
                     self.player = Some(instance::Player::Public(p));
+                    if tile.shelf == Shelf::Radio {
+                        self.restore_radio_volume();
+                    }
                     self.playing = Some(tile);
                 }
                 Err(e) => self.error = e,
@@ -3257,6 +3260,15 @@ enum Layer {
 }
 
 impl Bluefin {
+    fn page_bleeds(&self, nav: &Layout) -> bool {
+        !nav.side
+            && !nav.top
+            && self.detail.as_ref().map_or_else(
+                || matches!(self.shelf, Shelf::Home | Shelf::Movies | Shelf::Series),
+                |t| t.source == requests::SOURCE || cinema::is_video(t),
+            )
+    }
+
     fn scene(&mut self, w: &mut Window, cx: &mut Context<Self>, layer: Layer) -> gpui::Div {
         let behind = layer == Layer::Backdrop;
         let playing = self.player.is_some() && !behind;
@@ -3389,12 +3401,7 @@ impl Bluefin {
         };
         // Keep controls aligned with the rails, but allow title art to
         // reach both safe-area edges in single-column layouts.
-        let bleed = !side
-            && !nav.top
-            && self.detail.as_ref().map_or_else(
-                || matches!(self.shelf, Shelf::Home | Shelf::Movies | Shelf::Series),
-                |t| t.source == requests::SOURCE || cinema::is_video(t),
-            );
+        let bleed = self.page_bleeds(&nav);
         let root = if bleed {
             stage.bleed = f32::from(padding) + 8.;
             root.pl(area.origin.x)
@@ -3411,10 +3418,11 @@ impl Bluefin {
             ));
         }
         if expanded_guide {
+            let guide = self.guide_view(stage, ink, cx).into_any_element();
             return root
                 .flex_col()
                 .gap_0()
-                .child(self.guide_view(stage, ink, cx));
+                .child(self.with_mini_player(guide, w, cx));
         }
         let menu = self
             .nav(&nav, if full { material::PAPER } else { ink }, w, cx)

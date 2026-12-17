@@ -1,5 +1,5 @@
 // Opt-in Chromium integration with live public publishers. No signed-in browser profile.
-// BLUEFIN_QA_CAPTURE=/existing/private/dir node tests/media-matrix.mjs <static build> [browse discovery books audio podcasts video live sports]
+// BLUEFIN_QA_CAPTURE=/existing/private/dir node tests/media-matrix.mjs <static build> [browse discovery books audio podcasts video live sports radio]
 // GPUI draws a canvas. Tap positions below are CSS pixels at 390 x 844 in the default navigation order.
 // Publisher availability, featured titles, and broadcast schedules vary. Screenshots are optional.
 import assert from 'node:assert/strict'
@@ -120,11 +120,35 @@ async function exercise(page, name, shot) {
         assert(await active.evaluate(m => !m.paused), 'Resume did not restart playback')
       }
     }
+    if (video) {
+      // Exercise the extended canvas used behind mobile browser chrome.
+      // A fixed video would drift down by exactly the document scroll.
+      const before = await active.boundingBox()
+      await page.evaluate(() => {
+        const css = document.styleSheets[0]
+        for (const rule of [
+          'html body { height: auto; overflow: visible }',
+          'html body > canvas { height: calc(100lvh + 136px) !important }'
+        ]) css.insertRule(rule, css.cssRules.length)
+        window.scrollTo(0, 68)
+        window.dispatchEvent(new Event('resize'))
+      })
+      await page.waitForTimeout(500)
+      assert.equal(await page.evaluate(() => scrollY), 68)
+      const after = await active.boundingBox()
+      if (await active.evaluate(m => !m.dataset.bluefinSurface)) {
+        assert(Math.abs(before.y - after.y) <= 2, 'Picture shifted away from the bezel')
+      }
+      await shot('extended')
+    }
     await tap(44, 32)
     if (video) {
       // Minimize keeps the same stream running. Only the explicit close stops it.
       const preview = await active.boundingBox()
-      assert(preview && preview.width <= 90 && preview.y > 600)
+      assert(preview && Math.abs(preview.x - 18) <= 1 && Math.abs(preview.y - 706) <= 1)
+      assert.equal(preview.width, 80)
+      assert.equal(preview.height, 45)
+      await shot('mini')
       await page.waitForTimeout(550)
       assert(await active.evaluate((m, t) => !m.paused && m.currentTime > t, state.time))
       await tap(350, 728)
@@ -132,6 +156,88 @@ async function exercise(page, name, shot) {
     await page.waitForFunction(() => ![...document.querySelectorAll('video,audio')].some(m => m.currentSrc))
     await shot('back')
     assert(pauseWorked, 'First Pause tap did not pause playing audio')
+  }
+
+  if (name === 'radio') {
+    // Generate a left-only test signal and intercept the directory and
+    // broadcast locally. No station or microphone is needed for this test.
+    const rate = 24000
+    const wave = Buffer.alloc(44 + rate * 4 * 24)
+    wave.write('RIFF')
+    wave.writeUInt32LE(wave.length - 8, 4)
+    wave.write('WAVEfmt ', 8)
+    wave.writeUInt32LE(16, 16)
+    wave.writeUInt16LE(1, 20)
+    wave.writeUInt16LE(2, 22)
+    wave.writeUInt32LE(rate, 24)
+    wave.writeUInt32LE(rate * 4, 28)
+    wave.writeUInt16LE(4, 32)
+    wave.writeUInt16LE(16, 34)
+    wave.write('data', 36)
+    wave.writeUInt32LE(wave.length - 44, 40)
+    for (let i = 44; i < wave.length; i += 4) {
+      wave.writeInt16LE(Math.round(14418 * Math.sin((i - 44) * Math.PI * 440 / (2 * rate))), i)
+    }
+    const headers = { 'Access-Control-Allow-Origin': '*' }
+    await page.route(/https:\/\/[^/]*radio-browser\.info\//, route => {
+      const am = new URL(route.request().url()).searchParams.get('name') === 'AM'
+      return route.fulfill({ headers, json: Array.from({ length: 8 }, (_, i) => ({
+        stationuuid: '595687e1-9fa0-49d7-8cb7-d6ed63f6d8' + (am ? 'c' : 'b') + i,
+        name: am ? 'AM ' + (750 + 10 * i) : 'Test ' + (94.5 + i) + ' FM',
+        url_resolved: 'https://stream.example.org/' + (am ? 'am' : 'fm') + i + '.mp3',
+        codec: 'MP3', lastcheckok: 1, countrycode: 'US'
+      })) })
+    })
+    // Keep a supported directory format but substitute lossless PCM for measurement.
+    await page.route('https://stream.example.org/**', route =>
+      route.fulfill({ body: wave, contentType: 'audio/wav', headers }))
+    // Emulate a read-only element volume. Measure the actual signal arriving
+    // at the destination independently of Bluefin's two meter taps.
+    await page.evaluate(() => {
+      Object.defineProperty(HTMLMediaElement.prototype, 'volume', { get: () => 1, set() {} })
+      const connect = AudioNode.prototype.connect
+      AudioNode.prototype.connect = function (dest, ...args) {
+        if (this instanceof GainNode && dest instanceof AudioDestinationNode) {
+          const tap = this.context.createAnalyser()
+          connect.call(this, tap)
+          window.outputLevel = () => {
+            const samples = new Float32Array(tap.fftSize)
+            tap.getFloatTimeDomainData(samples)
+            return Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length)
+          }
+        }
+        return connect.call(this, dest, ...args)
+      }
+    })
+    const session = await page.context().newCDPSession(page)
+    const drag = async (x, y, dy) => {
+      for (let i = 0; i <= 15; i++) {
+        await session.send('Input.dispatchTouchEvent', {
+          type: i ? 'touchMove' : 'touchStart', touchPoints: [{ x, y: y + dy * i / 15, id: 3 }]
+        })
+        await page.waitForTimeout(20)
+      }
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(650)
+    }
+    await tap(336, 801)
+    await drag(185, 638, -395)
+    await tap(127, 544)
+    await page.waitForTimeout(1750)
+    await tap(95, 295)
+    await page.waitForFunction(() => window.outputLevel?.() > 0.12)
+    const level = () => page.evaluate(() => window.outputLevel())
+    const full = await level()
+    await shot('radio')
+    await tap(246, 762) // Disable the VU meters.
+    await drag(93, 506, 72)
+    assert(Math.abs((await level()) / full - 0.5) < 0.03, 'Volume did not halve with meters off')
+    await tap(93, 506)
+    assert(await level() < 0.001, 'Mute did not silence the output')
+    await tap(93, 506)
+    await tap(246, 762)
+    assert(Math.abs((await level()) / full - 0.5) < 0.03, 'Unmute lost the gain setting')
+    return shot('restored')
   }
 
   if (name === 'discovery') {
@@ -278,7 +384,7 @@ async function exercise(page, name, shot) {
   await shot('discover')
 }
 
-const choices = ['browse','discovery','books','audio','podcasts','video','live','sports']
+const choices = ['browse','discovery','books','audio','podcasts','video','live','sports','radio']
 const runs = process.argv.length > 3 ? process.argv.slice(3) : choices
 assert(runs.every(n => choices.includes(n)), 'Unknown media category')
 const browser = await chromium.launch({args:[
