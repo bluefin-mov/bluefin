@@ -1828,6 +1828,13 @@ impl WgpuRendererCore {
             }
         }
 
+        #[cfg(target_family = "wasm")]
+        crate::overlay::encode(
+            &self.resources().device,
+            &self.resources().queue,
+            &mut encoder,
+            frame_view,
+        );
         let submission = self
             .resources()
             .queue

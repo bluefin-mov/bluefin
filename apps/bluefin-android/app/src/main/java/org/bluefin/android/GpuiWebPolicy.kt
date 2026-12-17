@@ -66,6 +66,7 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
             MODULE.file -> MODULE
             WASM.file -> WASM
             WORKER.file -> WORKER
+            "heritage.bin" -> GpuiRoute(path, "application/octet-stream")
             "walnut.webp", "amplifier.webp", "heritage.webp" -> GpuiRoute(path, "image/webp")
             else -> if (snippet.matches(path)) GpuiRoute(path, "text/javascript") else DENY
         }
@@ -153,7 +154,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
     fun contentPolicy(module: String): String {
         val media = mediaHosts.joinToString(" ") { "https://$it" }
         return "default-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; " +
-            "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; " +
+            "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; img-src data:; " +
             "worker-src $worker; connect-src 'self' https://all.api.radio-browser.info/json/stations/search https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ " +
             "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; media-src https: ${base}bluefin-media/ $media https://*.archive.org " +
             "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"

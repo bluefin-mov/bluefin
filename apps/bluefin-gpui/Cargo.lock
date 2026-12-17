@@ -1014,6 +1014,7 @@ dependencies = [
  "js-sys",
  "mhr-gpui",
  "mhr-gpui-platform",
+ "mhr-gpui-wgpu",
  "png 0.18.1",
  "reqwest 0.13.5",
  "roxmltree",

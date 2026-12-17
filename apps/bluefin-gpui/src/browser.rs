@@ -160,6 +160,7 @@ impl Checkpoint {
         "playing",
         "error",
         "fullscreenchange",
+        "webkitbeginfullscreen",
         "webkitendfullscreen",
         "keydown",
         "pointerdown",
@@ -225,18 +226,29 @@ impl Checkpoint {
                 }
                 // Some broadcasters disallow sampling but permit their media
                 // to play. Retry once without an analyser or credentials flag.
-                if radio
+                if (radio || television)
                     && kind == "error"
                     && video.cross_origin().is_some()
-                    && video.get_attribute("data-radio-sampled").is_none()
+                    && video.get_attribute("data-bluefin-sampled").is_none()
                 {
                     video.set_cross_origin(None);
                     video.load();
                     Player::play(&video);
                     return;
                 }
-                if radio && kind == "playing" && video.cross_origin().is_some() {
-                    let _ = video.set_attribute("data-radio-sampled", "");
+                if (radio || television) && kind == "playing" && video.cross_origin().is_some() {
+                    let _ = video.set_attribute("data-bluefin-sampled", "");
+                }
+                if kind == "webkitendfullscreen"
+                    || (kind == "fullscreenchange"
+                        && video
+                            .owner_document()
+                            .is_some_and(|d| d.fullscreen_element().is_none()))
+                {
+                    let _ = video.remove_attribute("data-native-player");
+                }
+                if kind == "webkitbeginfullscreen" {
+                    let _ = video.set_attribute("data-native-player", "fullscreen");
                 }
                 if kind == "fullscreenchange"
                     && video
@@ -503,7 +515,7 @@ impl Player {
         let radio = (item.shelf == Shelf::Radio)
             .then(super::radio_audio::RadioAudio::open)
             .flatten();
-        if radio.is_some() && !playlist {
+        if (radio.is_some() || (item.screen_media() && src.starts_with("https://"))) && !playlist {
             video.set_cross_origin(Some("anonymous"));
         }
         video.set_src(src);
@@ -1074,10 +1086,60 @@ impl Checkpoint {
 
 // This is a noninteractive optical layer. The video retains its own surface,
 // controls, subtitles, full screen, HDR and picture-in-picture support.
+// Enter fullscreen in the original tap event. Keep the decoder, text
+// tracks, audio route, playback position and presentation state intact.
+pub(super) fn open_native(video: &HtmlVideoElement) {
+    clear_tube(video);
+    let _ = video.set_attribute("data-native-player", "fullscreen");
+    video.set_controls(true);
+    let _ = video.style().remove_property("pointer-events");
+    for key in [
+        "webkitEnterFullscreen",
+        "requestFullscreen",
+        "webkitRequestFullscreen",
+    ] {
+        if let Ok(f) = js_sys::Reflect::get(video, &key.into())
+            && let Some(f) = f.dyn_ref::<js_sys::Function>()
+            && let Ok(result) = f.call0(video)
+        {
+            if let Ok(promise) = result.dyn_into::<js_sys::Promise>() {
+                let v = video.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
+                        let _ = v.set_attribute("data-native-player", "inline");
+                        if let Ok(e) = web_sys::Event::new("resize") {
+                            let _ = v.dispatch_event(&e);
+                        }
+                    }
+                });
+            }
+            return;
+        }
+    }
+    let _ = video.set_attribute("data-native-player", "inline");
+}
+pub(super) fn native_surface(video: &HtmlVideoElement) {
+    if video.has_attribute("data-bluefin-surface") {
+        let _ = video.remove_attribute("data-bluefin-surface");
+        let _ = video.style().remove_property("opacity");
+        let _ = video.style().remove_property("pointer-events");
+    }
+}
+pub(super) fn mesh_surface(video: &HtmlVideoElement) {
+    if !video.has_attribute("data-bluefin-surface") {
+        clear_tube(video);
+        let _ = video.style().set_property("opacity", "0");
+        let _ = video.style().set_property("pointer-events", "none");
+        let _ = video.set_attribute("data-bluefin-surface", "phosphor");
+    }
+}
 pub(super) fn clear_tube(video: &HtmlVideoElement) {
+    native_surface(video);
     if video.has_attribute("data-bluefin-tube") {
         let _ = video.remove_attribute("data-bluefin-tube");
         let _ = video.style().remove_property("clip-path");
+        let _ = video.style().remove_property("pointer-events");
+        let _ = video.style().remove_property("background-color");
         let _ = video.style().remove_property("filter");
         if let Some(e) = video
             .owner_document()
@@ -1091,10 +1153,12 @@ pub(super) fn set_tube(
     video: &HtmlVideoElement,
     raster: Option<super::room::Raster>,
     curved: bool,
+    heritage: bool,
 ) {
     let Some(doc) = video.owner_document() else {
         return;
     };
+    native_surface(video);
     let style = video.style();
     if doc.fullscreen_element().is_some()
         || style
@@ -1118,10 +1182,27 @@ pub(super) fn set_tube(
         return;
     };
     let _ = video.set_attribute("data-bluefin-tube", "");
-    let clip = "inset(0 round 7% / 10%)";
+    if heritage {
+        let _ = style.set_property("pointer-events", "none");
+    } else {
+        let _ = style.remove_property("pointer-events");
+    }
+    // The ring is a separate casting in the cabinet render. Clip at
+    // its inner contact surface, including with the optical effect off.
+    let clip = if heritage {
+        include_str!("../assets/aperture.css").trim()
+    } else {
+        "inset(0 round 7% / 10%)"
+    };
     let _ = style.set_property("clip-path", clip);
+    let _ = style.set_property("background-color", "#05080a");
+    let filter = if heritage {
+        "url(#bluefin-phosphor)"
+    } else {
+        "url(#bluefin-bow)"
+    };
     if curved {
-        let _ = style.set_property("filter", "url(#bluefin-bow)");
+        let _ = style.set_property("filter", filter);
     } else {
         let _ = style.remove_property("filter");
     }
@@ -1140,7 +1221,22 @@ pub(super) fn set_tube(
     let _ = css.set_property("transform", "translateY(-50%)");
     let _ = css.set_property("z-index", "11");
     let _ = css.set_property("clip-path", clip);
-    let _=css.set_property("background",&format!("{lines}radial-gradient(ellipse 80% 82% at 50% 50%,transparent 47%,rgba(6,16,22,.12) 75%,rgba(2,6,9,.65) 90%),radial-gradient(ellipse 76% 32% at 32% -8%,rgba(255,255,255,.23),transparent 98%)"));
+    // The raster and video use the same deflection coordinates. Keep
+    // the edge shadow even if a platform only supports planar playback.
+    if heritage && curved && raster.is_some_and(|r| r.shade > 0.) {
+        let _ = css.set_property("filter", filter);
+    } else {
+        let _ = css.remove_property("filter");
+    }
+    let _ = css.set_property("background", &format!("{lines}radial-gradient(ellipse 75% 78% at 50% 51%,transparent 45%,rgba(8,15,21,.09) 76%,rgba(3,6,9,.50) 94%),radial-gradient(ellipse 74% 32% at 26% -6%,rgba(230,247,255,.15),transparent 97%)"));
+    if heritage {
+        let _ = css.set_property(
+            "box-shadow",
+            "inset 0 1px 5px #02040599, inset 0 0 2px #04070a80",
+        );
+    } else {
+        let _ = css.remove_property("box-shadow");
+    }
     for key in ["left", "top", "width", "height"] {
         if let Ok(value) = style.get_property_value(key) {
             let _ = css.set_property(key, &value);

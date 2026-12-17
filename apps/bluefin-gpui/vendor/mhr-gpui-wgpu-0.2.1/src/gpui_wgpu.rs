@@ -1,4 +1,6 @@
 mod cosmic_text_system;
+#[cfg(target_family = "wasm")]
+pub mod overlay;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

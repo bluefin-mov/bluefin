@@ -1,5 +1,5 @@
 //! Only the selected cabinet is requested. Native packages map read-only
-//! assets from the executable. Browser hosts use three local, fixed routes.
+//! assets from the executable. Browser hosts use fixed local routes.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -58,14 +58,25 @@ impl Cabinets {
 
 #[cfg(target_family = "wasm")]
 async fn read(cabinet: Cabinet) -> Option<Vec<u8>> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
-    let window = web_sys::window()?;
     let file = match cabinet {
         Cabinet::Walnut => "walnut.webp",
         Cabinet::Amplifier => "amplifier.webp",
         Cabinet::Heritage => "heritage.webp",
     };
+    let data = resource(file).await?;
+    (data.starts_with(b"RIFF") && &data[8..12] == b"WEBP").then_some(data)
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) async fn model() -> Option<Vec<u8>> {
+    resource("heritage.bin").await
+}
+
+#[cfg(target_family = "wasm")]
+async fn resource(file: &str) -> Option<Vec<u8>> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    let window = web_sys::window()?;
     #[cfg(feature = "static-site")]
     let path = {
         let css = window
@@ -98,5 +109,5 @@ async fn read(cabinet: Cabinet) -> Option<Vec<u8>> {
         return None;
     }
     let data = bytes.to_vec();
-    (data.starts_with(b"RIFF") && &data[8..12] == b"WEBP").then_some(data)
+    Some(data)
 }
