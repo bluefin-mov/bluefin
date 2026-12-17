@@ -400,6 +400,13 @@ impl Bluefin {
         self.selected = 0;
         self.reset_scroll();
     }
+    fn browse_children(&mut self, tile: Tile) {
+        self.close_detail();
+        self.parent = Some(tile);
+        self.selected = progress::continuation(&self.results()).unwrap_or(0);
+        self.reset_scroll();
+    }
+
     fn activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
         if self.attached.starting() {
             return;
@@ -407,6 +414,11 @@ impl Bluefin {
         self.error.clear();
         self.searching = false;
         self.guide.directory.cancel_tuning();
+        // Resolve the primary action at activation time. The most recent
+        // position may have changed since the feature card was drawn.
+        let tile = series::playback(&tile, &self.items)
+            .cloned()
+            .unwrap_or(tile);
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         if tile.source == browser_files::SOURCE {
             match host::Player::new(&tile) {
@@ -503,11 +515,7 @@ impl Bluefin {
                 Err(e) => self.error = e,
             },
             Action::Read => self.open_reader(tile),
-            Action::Chapters | Action::Browse => {
-                self.parent = Some(tile);
-                self.selected = progress::continuation(&self.results()).unwrap_or(0);
-                self.reset_scroll();
-            }
+            Action::Chapters | Action::Browse => self.browse_children(tile),
             Action::Open => cx.open_url(&tile.source_url),
         }
     }
@@ -621,7 +629,9 @@ impl Bluefin {
         } else if self.detail.is_some() && self.availability_key(key, cx) {
             // The focused provider action consumed this key.
         } else if let Some(item) = self.detail.as_ref() {
-            let extra = !item.source_url.is_empty() && item.action != Action::Open;
+            let episodes = series::direct(item);
+            let source = !item.source_url.is_empty() && item.action != Action::Open;
+            let last = usize::from(episodes) + usize::from(source);
             match key {
                 "escape" | "back" => self.close_detail(),
                 "up" if self.detail_scroll.offset().y < px(0.) => {
@@ -633,10 +643,13 @@ impl Bluefin {
                     offset.y -= px(160.);
                     self.detail_scroll.set_offset(offset);
                 }
-                "right" if extra => self.detail_choice = 1,
-                "left" if self.detail_choice > 0 => self.detail_choice = 0,
+                "right" if self.detail_choice < last => self.detail_choice += 1,
+                "left" if self.detail_choice > 0 => self.detail_choice -= 1,
                 "left" => self.close_detail(),
-                "enter" if extra && self.detail_choice == 1 => cx.open_url(&item.source_url),
+                "enter" if episodes && self.detail_choice == 1 => {
+                    self.browse_children(item.clone())
+                }
+                "enter" if source && self.detail_choice == last => cx.open_url(&item.source_url),
                 "enter" | "space" => {
                     if self.tv_details(item) && !self.airing_now(item) {
                         self.record_detail();
@@ -2336,12 +2349,12 @@ impl Bluefin {
             );
         } else if self.all_titles || !self.category.is_empty() || !self.source.is_empty() {
             let mut categories = Vec::new();
-            for item in self.items.iter().chain(&self.podcasts.rows).filter(|t| {
-                t.parent.is_none()
-                    && (self.shelf == Shelf::Home
-                        || self.shelf == Shelf::Search
-                        || t.shelf == self.shelf)
-            }) {
+            for item in self
+                .items
+                .iter()
+                .chain(&self.podcasts.rows)
+                .filter(|t| t.parent.is_none() && self.shelf.accepts_title(t))
+            {
                 if !categories.contains(&item.category.as_str()) {
                     categories.push(item.category.as_str());
                 }
@@ -2760,14 +2773,14 @@ impl Bluefin {
                         if item.source == requests::SOURCE {
                             "Details"
                         } else {
-                            if matches!(item.action, Action::Play | Action::Read)
+                            if matches!(cinema::primary(item), Action::Play | Action::Read)
                                 && material::progress(item).is_some()
                             {
                                 "Resume"
                             } else if item.action == Action::Open {
                                 "Open"
                             } else {
-                                item.action.label()
+                                cinema::primary(item).label()
                             }
                         },
                         ink,

@@ -234,8 +234,15 @@ pub(super) fn fitted(art: Arc<RenderImage>, w: f32, h: f32) -> gpui::Img {
 }
 
 pub(super) fn is_video(tile: &Tile) -> bool {
-    matches!(tile.shelf, Shelf::Movies | Shelf::Series | Shelf::YouTube)
-        || tile.category == "MusicVideo"
+    tile.shelf.cinema() || tile.shelf == Shelf::YouTube || tile.category == "MusicVideo"
+}
+
+pub(super) fn primary(tile: &Tile) -> Action {
+    if series::direct(tile) {
+        Action::Play
+    } else {
+        tile.action
+    }
 }
 
 // Read a sparse grid from the existing CPU-side pixels. No GPU readback,
@@ -421,27 +428,51 @@ impl Bluefin {
                 } else {
                     34.
                 };
+                // The four-by-three Archive thumbnails need a clipped image
+                // viewport. Otherwise their intrinsic height overlaps the title.
+                scene = if tile.shelf == Shelf::Series && tile.source == editions::ARCHIVE {
+                    scene.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .overflow_hidden()
+                            .w(px(frame.art_width))
+                            .h(px(frame.art_height))
+                            .child(
+                                img(art.clone())
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .aspect_ratio(frame.art_width / frame.art_height.max(1.))
+                                    .min_h_0()
+                                    .max_h(px(frame.art_height))
+                                    .rounded(px(r))
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                } else {
+                    scene.child(
+                        fitted(art.clone(), frame.art_width, frame.art_height).rounded(px(r)),
+                    )
+                };
                 if stage.width >= 590. {
                     let shade = (exposure(&art) * 5 / 4).min(205);
                     #[cfg(not(target_os = "tvos"))]
                     let shadow = gpui::Background::reading_shadow(rgba((NAVY << 8) | shade));
                     #[cfg(target_os = "tvos")]
                     let shadow = rgba((NAVY << 8) | shade.min(97));
-                    scene = scene
-                        .child(fitted(art, frame.art_width, frame.art_height).rounded(px(r)))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w(px(frame.art_width))
-                                .h(px(frame.art_height))
-                                .rounded(px(r))
-                                .bg(shadow),
-                        );
-                } else {
-                    scene =
-                        scene.child(fitted(art, frame.art_width, frame.art_height).rounded(px(r)));
+                    scene = scene.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(frame.art_width))
+                            .h(px(frame.art_height))
+                            .rounded(px(r))
+                            .bg(shadow),
+                    );
                 }
             } else {
                 // A portrait-only source keeps its own proportions and never
@@ -565,7 +596,8 @@ impl Bluefin {
             })
         };
         let has_source = !t.source_url.is_empty() && t.action != Action::Open;
-        let label = match t.action {
+        let action = primary(t);
+        let label = match action {
             Action::Play | Action::Read
                 if t.source_title.eq_ignore_ascii_case("Continue Watching")
                     || material::progress(t).is_some() =>
@@ -574,7 +606,7 @@ impl Bluefin {
             }
             Action::Browse if t.shelf == Shelf::Podcasts => "Show episodes",
             Action::Browse if t.shelf == Shelf::Series => "Episodes",
-            _ => t.action.label(),
+            _ => action.label(),
         };
         let short = video || stage.stacked || height < 263. || stage.short;
         let visible = if stage.full_screen {
@@ -610,7 +642,7 @@ impl Bluefin {
             .action_pill(
                 "feature-start",
                 label,
-                Some(t.action),
+                Some(action),
                 focus == Some(0),
                 tight,
             )
@@ -656,6 +688,23 @@ impl Bluefin {
                         })),
                 );
             }
+        } else if series::direct(t) {
+            actions = actions.child(
+                self.action_pill(
+                    "feature-episodes",
+                    "Episodes",
+                    Some(Action::Browse),
+                    focus == Some(1),
+                    tight,
+                )
+                .when(separate, |d| d.flex_1())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(show) = this.detail.clone().filter(series::direct) {
+                        this.browse_children(show);
+                        this.changed(cx);
+                    }
+                })),
+            );
         } else if has_source {
             let url = t.source_url.clone();
             actions = actions.child(
@@ -977,6 +1026,16 @@ impl Bluefin {
                         .child(text.clone()),
                 );
             }
+        }
+        if series::direct(tile) && !tile.source_url.is_empty() {
+            let url = tile.source_url.clone();
+            meta = meta.child(
+                self.button("series-source", "Source ↗", ink)
+                    .when(self.detail_choice == 2, |d| {
+                        d.border_2().border_color(rgb(ink))
+                    })
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
         }
         page = page.child(meta.when(stage.full_screen, |d| d.mx_10()));
         if let Some(section) = self.availability_section(tile, ink, cx) {

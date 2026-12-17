@@ -323,6 +323,109 @@ fn tv_returns_to_hero_and_menu_from_distant_columns_and_restores_choice() {
 }
 
 #[test]
+fn movies_and_shows_share_primary_details_and_all_titles_navigation() {
+    for shelf in [Shelf::Movies, Shelf::Series] {
+        let mut p = Phone::at(1280., 720.);
+        p.window
+            .update(&mut p.app, |ui, _, cx| {
+                ui.television = true;
+                ui.in_menu = false;
+                ui.browse(shelf);
+                ui.changed(cx);
+            })
+            .unwrap();
+        p.draw();
+        p.read(|ui| {
+            let results = ui.results();
+            let rows = ui.grouped(&results);
+            let featured = ui.feature(&results).unwrap();
+            if shelf == Shelf::Movies {
+                assert!(ui.items.iter().any(|t| t.category == "Film extras"));
+                for t in &results {
+                    let name = t.title.to_lowercase();
+                    assert!(
+                        !name.contains("making of")
+                            && !name.contains("teaser")
+                            && !name.contains("showcase"),
+                        "{}",
+                        t.title
+                    );
+                }
+            }
+            assert_eq!(cinema::primary(featured), Action::Play, "{shelf:?}");
+            assert_eq!(featured.shelf, shelf);
+            assert_eq!(rows[0].0, shelf.title());
+            for tile in &rows[0].1 {
+                assert_eq!(tile.shelf, shelf);
+                assert!(surface::poster_title(tile), "{}", tile.category);
+            }
+            assert!(surface::is_book(&rows[0].1));
+        });
+        dispatch(&mut p, "right");
+        dispatch(&mut p, "enter");
+        assert!(p.read(|ui| ui.detail.as_ref().is_some_and(|t| t.shelf == shelf)));
+        if shelf == Shelf::Series {
+            dispatch(&mut p, "right");
+            dispatch(&mut p, "enter");
+            assert!(p.read(|ui| ui.parent.is_some()
+                && ui.detail.is_none()
+                && ui.results().len() > 1
+                && ui.results().iter().all(|t| t.category == "Episode")));
+        }
+        dispatch(&mut p, "escape");
+        assert!(p.read(|ui| ui.parent.is_none() && ui.detail.is_none() && ui.shelf == shelf));
+        for key in ["right", "right", "enter"] {
+            dispatch(&mut p, key);
+        }
+        assert!(p.read(|ui| ui.all_titles && ui.results().iter().all(|t| t.shelf == shelf)));
+        dispatch(&mut p, "escape");
+        assert!(p.read(|ui| !ui.all_titles && ui.shelf == shelf && !ui.in_menu));
+    }
+}
+
+#[test]
+fn cinema_filters_mixed_provider_results_and_preserves_episode_order() {
+    let mut p = Phone::at(390., 844.);
+    p.window
+        .update(&mut p.app, |ui, _, _| {
+            let movie = ui
+                .items
+                .iter()
+                .find(|t| t.shelf == Shelf::Movies)
+                .unwrap()
+                .clone();
+            let show = ui.items.iter().find(|t| series::direct(t)).unwrap().clone();
+            let mut trailer = movie.clone();
+            trailer.id = "extra".into();
+            trailer.category = "Trailer".into();
+            for shelf in [Shelf::Movies, Shelf::Series] {
+                ui.browse(shelf);
+                ui.attached.rows = vec![trailer.clone(), movie.clone(), show.clone()];
+                let rows = ui.results();
+                assert!(!rows.is_empty());
+                assert!(rows.iter().all(|t| t.shelf == shelf
+                    && t.id != "extra"
+                    && t.category != "Episodes"
+                    && t.category != "Episode"));
+            }
+            ui.attached.rows.clear();
+            ui.sort = Sort::Title;
+            ui.browse_children(show.clone());
+            let rows = ui.results();
+            let selected = || series::playback(&show, &ui.items).unwrap().id.clone();
+            assert_eq!(selected(), rows[0].id);
+            let key = progress::Key::new(rows[1]);
+            key.save(42, 100);
+            assert_eq!(selected(), rows[1].id);
+            key.save(100, 100);
+            assert_eq!(selected(), rows[2].id);
+            key.save(0, 100);
+            assert!(series::playback(&movie, &ui.items).is_none());
+        })
+        .unwrap();
+}
+
+#[test]
 fn television_all_titles_has_a_round_trip_to_the_poster_shelf() {
     let mut p = Phone::at(1280., 720.);
     p.window

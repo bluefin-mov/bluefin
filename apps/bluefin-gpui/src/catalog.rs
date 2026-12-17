@@ -26,6 +26,34 @@ pub enum Shelf {
     More,
 }
 impl Shelf {
+    pub fn cinema(self) -> bool {
+        matches!(self, Self::Movies | Self::Series)
+    }
+
+    // Only full titles belong on the two cinema landing pages. Standalone
+    // episodes, clips and trailers remain available in Home and Search.
+    pub fn accepts_title(self, tile: &Tile) -> bool {
+        match self {
+            Self::Movies => {
+                tile.shelf == self
+                    && matches!(
+                        tile.category.as_str(),
+                        "Film" | "Films" | "Movie" | "movie" | "Movies"
+                    )
+            }
+            Self::Series => {
+                tile.shelf == self
+                    && (super::series::direct(tile)
+                        || matches!(
+                            tile.category.as_str(),
+                            "Series" | "series" | "show" | "TV Shows"
+                        ))
+            }
+            Self::Search | Self::Home => true,
+            _ => self == tile.shelf,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Home => "Home",
@@ -279,6 +307,22 @@ fn public_shelf(kind: &str) -> Option<Shelf> {
     })
 }
 
+// The reviewed channel labels its entire feed as movies. Keep the teaser,
+// production diaries and drawing showcase in Home and Search by exact ID.
+// Never infer the type of a viewer's media from its filename.
+fn film_extra(source: &str, id: &str) -> bool {
+    source == "blender"
+        && matches!(
+            id,
+            "video-7ad3cbee-fe5f-41c2-93ea-b108986939f4"
+                | "video-6a12c7a4-6c0f-46db-a5fd-e212a83661f8"
+                | "video-515fa4ff-7038-42a3-9e1b-ef7154bd7398"
+                | "video-3eb93cab-79a2-4fd5-a636-d42e5c59ddea"
+                | "video-c163ae1a-0bb4-4a91-bd66-e14e131e07bb"
+                | "video-d06afb85-ecea-4df6-be75-005a7954a93c"
+        )
+}
+
 #[test]
 fn public_videos_are_sorted_by_media_kind() {
     assert_eq!(public_shelf("movie"), Some(Shelf::Movies));
@@ -370,6 +414,7 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
                     "audio" => "Tracks",
                     "episode" => "Episodes",
                     "musicVideo" => "Music videos",
+                    _ if film_extra(&source.id, &item.id) => "Film extras",
                     _ => "Films",
                 }
                 .into(),
@@ -425,7 +470,7 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
     items
 }
 pub fn matches(tile: &Tile, shelf: Shelf, term: &str) -> bool {
-    (shelf == Shelf::Home || shelf == Shelf::Search || shelf == tile.shelf)
+    shelf.accepts_title(tile)
         && term.split_whitespace().all(|part| {
             let needle = part.to_lowercase();
             [
@@ -913,8 +958,11 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Shelf::Home if tile.source == super::browser_files::SOURCE => &tile.source_title,
             Shelf::Home if tile.shelf == Shelf::Live => "Live TV & radio",
-            Shelf::Movies if tile.category == "Films" && tile.action == Action::Play => {
-                "Open movies"
+            Shelf::Movies | Shelf::Series
+                if (tile.category == "Films" && tile.action == Action::Play)
+                    || super::series::direct(tile) =>
+            {
+                shelf.title()
             }
             Shelf::Home if tile.shelf == Shelf::Movies && tile.action == Action::Open => {
                 "Film extras"
@@ -928,7 +976,6 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
                 _ => &tile.source_title,
             },
             Shelf::Books | Shelf::Audiobooks => reading_shelf(tile),
-            Shelf::Series if tile.source == super::editions::ARCHIVE => &tile.category,
             Shelf::Live | Shelf::YouTube | Shelf::Podcasts => &tile.category,
             _ => &tile.source_title,
         };

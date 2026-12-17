@@ -177,8 +177,22 @@ impl Bluefin {
                         self.editions[i].topic.is_empty() || t.source == "internet-archive"
                     })
             })
+            // A late provider response can still hold the previous tab's rows.
+            // Filter the merged result before it feeds features, rails or lists.
+            .filter(|t| {
+                !self.shelf.cinema()
+                    || if self.parent.is_some() {
+                        t.shelf == self.shelf
+                    } else {
+                        self.shelf.accepts_title(t)
+                    }
+            })
             .collect();
         self.refine_results(&mut rows);
+        // Sorting the show index must not rearrange the episode sequence.
+        if self.parent.as_ref().is_some_and(super::series::direct) {
+            return rows;
+        }
         match self.sort {
             Sort::Featured => (),
             Sort::Title => rows.sort_by_cached_key(|t| t.title.to_lowercase()),
