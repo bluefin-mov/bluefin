@@ -6206,7 +6206,23 @@ impl Window {
         // A specialized surface may own a contact from start through cancel
         // (e.g. two-finger text zoom). Leave all other contacts to GPUI.
         self.dispatch_mouse_event(&event, cx);
-        if self.default_prevented { return; }
+        if self.default_prevented {
+            // A sheet can take ownership after the direction becomes clear.
+            // Cancel the recognizer's half of this contact or it will still
+            // be waiting for the old finger when the next tap arrives.
+            if event.phase != crate::TouchPhase::Started {
+                event.phase = crate::TouchPhase::Cancelled;
+                for gesture in self.touch_gestures.handle_event(&event) {
+                    self.dispatch_recognized_touch_gesture(gesture, cx);
+                }
+                if self.touch_gestures.pending_long_press().is_none() {
+                    self.long_press_timer.take();
+                }
+                self.default_prevented = true;
+                cx.stop_propagation();
+            }
+            return;
+        }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)

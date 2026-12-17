@@ -939,6 +939,7 @@ impl Bluefin {
     pub(crate) fn sports_page(
         &mut self,
         width: f32,
+        insets: Option<(gpui::Pixels, gpui::Pixels)>,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1011,6 +1012,7 @@ impl Bluefin {
             .pb_4()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
+            .when_some(insets, |d, (start, end)| d.pt(start).pb(end))
             .track_scroll(&s.page.scroll)
             .children(rows)
     }

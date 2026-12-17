@@ -15,7 +15,7 @@ const browser = await chromium.launch({ args: [
 ] })
 
 function instrument(mode) {
-  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, submits: 0, paints: 0, caveat: false }
+  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, lenses: 0, largestLens: 0, submits: 0, paints: 0, caveat: false }
   const hook = (object, method, handler) => {
     const original = object[method]
     object[method] = function (...args) { return handler(original.bind(this), args, this) }
@@ -42,6 +42,14 @@ function instrument(mode) {
   hook(GPUDevice.prototype, 'popErrorScope', async (run, args) => {
     const error = await run(...args)
     return mode === 'validation' ? new GPUValidationError('Test validation failure') : error
+  })
+  hook(GPUCommandEncoder.prototype, 'copyTextureToTexture', (run, args) => {
+    if (args[1].texture.label === 'glass backdrop') {
+      const { width, height } = args[2]
+      stats.lenses++
+      stats.largestLens = Math.max(stats.largestLens, width * height)
+    }
+    return run(...args)
   })
   hook(GPUQueue.prototype, 'submit', (run, args) => {
     stats.submits++
@@ -96,7 +104,12 @@ async function check(mode) {
       await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
     }
     await page.waitForFunction(() => window.graphics.submits || window.graphics.paints)
+    if (mode === 'normal') await page.waitForFunction(() => window.graphics.lenses > 0)
     const stats = await page.evaluate(() => window.graphics)
+    if (mode === 'normal') {
+      assert.equal(stats.largestLens, 370 * 62 * 4, 'Copy only the navigation backdrop at 2×')
+      assert(stats.lenses <= stats.submits, 'Do not take a separate snapshot for each icon')
+    }
     const gpu = ['normal', 'retry', 'lost'].includes(mode)
     assert.deepEqual(errors, [])
     assert.equal(stats.submits > 0, gpu)

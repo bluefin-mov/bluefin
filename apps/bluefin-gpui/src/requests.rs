@@ -956,6 +956,7 @@ impl Bluefin {
         &self,
         width: f32,
         bleed: f32,
+        insets: Option<(gpui::Pixels, gpui::Pixels)>,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -969,7 +970,8 @@ impl Bluefin {
             .overflow_y_scroll()
             .gap_2()
             .px(px(bleed.max(8.)))
-            .pb_5();
+            .pb_5()
+            .when_some(insets, |d, (start, end)| d.pt(start).pb(end));
         let (Some(item), Some(p)) = (&self.detail, &self.requests.panel) else {
             return view.child("Opening details…");
         };

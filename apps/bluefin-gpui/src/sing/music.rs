@@ -105,6 +105,8 @@ pub(crate) struct Music {
     pub(super) favorite: bool,
     pub(super) focus: Option<Button>,
     pub(super) credits: Credits,
+    #[cfg(not(target_os = "tvos"))]
+    pub(super) sleeve: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     metadata: Option<instance::Job<Credits>>,
     #[cfg(not(target_os = "tvos"))]
     pub(super) seek: slider::Slider,
@@ -298,7 +300,44 @@ impl Music {
 }
 
 impl Bluefin {
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) fn scrubbing(&self) -> bool {
+        self.music.seek.preview.is_some() || self.sing.slider.preview.is_some()
+    }
+
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) fn can_pull_player(&self) -> bool {
+        !self.music.info && !self.music.up_next && !self.sing.open
+    }
+
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) fn moving_sleeve(&self, t: f32, left: f32, width: f32) -> Option<gpui::Div> {
+        let bounds = self.music.sleeve.get()?;
+        let start: f32 = bounds.size.width.into();
+        let end = 9. + (width - 940.).max(0.) * 0.5;
+        let x = (f32::from(bounds.origin.x) - left) * (1. - t) + end * t;
+        let y = f32::from(bounds.origin.y) * (1. - t) + 9. * t;
+        let side = start * (1. - t) + 44. * t;
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .child(self.music.cover(self.playing.as_ref()?, side)),
+        )
+    }
+
+    #[cfg(not(target_os = "tvos"))]
+    pub(crate) fn landing_player(&self, width: f32, cx: &Context<Self>) -> Option<gpui::Div> {
+        Some(
+            self.music
+                .mini(self.playing.as_ref()?, &self.music_output()?, width, cx),
+        )
+    }
+
     fn dock_music(&mut self) {
+        self.pull = Default::default();
+        self.slide = Default::default();
         if let (Some(player), Some(tile)) = (self.player.take(), self.playing.take()) {
             self.sing.monitor.stop();
             self.music.info = false;

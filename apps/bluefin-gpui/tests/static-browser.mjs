@@ -261,7 +261,9 @@ try {
     await page.emulateMedia({reducedMotion:'reduce'})
     await page.setViewportSize({width:844,height:390})
     await page.waitForTimeout(650)
-    await drag(96,141,0,94,true)
+    // The same touch bar is centered in landscape. Move the second
+    // destination two places right, with reduced motion enabled.
+    await drag(330,348,258,0,true)
     assert.deepEqual((await order()).slice(0,4),['Home','Live TV','Movies','TV Shows'])
     await page.emulateMedia({reducedMotion:'no-preference'})
     await page.setViewportSize({width: 1200, height: 820})

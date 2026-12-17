@@ -133,9 +133,15 @@ pub fn home_turn() -> usize {
 }
 // Own the listeners for exactly one player lifetime. Browser media events
 // continue while the canvas is idle or a native fullscreen controller is up.
+enum Update {
+    State,
+    Exit,
+    Gesture(super::dismiss::Drag),
+}
+
 struct Checkpoint {
     key: Option<super::progress::Key>,
-    updates: std::cell::RefCell<Option<futures_channel::mpsc::UnboundedReceiver<bool>>>,
+    updates: std::cell::RefCell<Option<futures_channel::mpsc::UnboundedReceiver<Update>>>,
     listener: wasm_bindgen::closure::Closure<dyn Fn(web_sys::Event)>,
 }
 impl Checkpoint {
@@ -182,6 +188,7 @@ impl Checkpoint {
         let last = std::cell::Cell::new(0u64);
         let (tx, rx) = futures_channel::mpsc::unbounded();
         let swipe = std::cell::RefCell::new(super::dismiss::Pull::default());
+        let origin = std::cell::Cell::new((0., 0., 0., 0.));
         let listener =
             wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
                 let position = video.current_time() as u64;
@@ -194,17 +201,36 @@ impl Checkpoint {
                     let _ = video.focus();
                 }
                 if let Some(event) = event.dyn_ref::<web_sys::PointerEvent>() {
-                    if event.pointer_type() == "touch" && !video.hidden() {
-                        let dismiss = swipe.borrow_mut().pointer(
+                    if event.pointer_type() == "touch"
+                        && !video.hidden()
+                        && !video.owner_document().is_some_and(|d| {
+                            d.fullscreen_element().as_ref().is_some_and(|e| {
+                                e == <HtmlVideoElement as AsRef<web_sys::Element>>::as_ref(&video)
+                            })
+                        })
+                    {
+                        let x = event.client_x() as f32;
+                        let y = event.client_y() as f32;
+                        // Local offsets move with the translated video. Freeze its
+                        // bounds at touch-down, then track in viewport coordinates.
+                        if kind == "pointerdown" {
+                            origin.set((
+                                x - event.offset_x() as f32,
+                                y - event.offset_y() as f32,
+                                video.client_width() as f32,
+                                video.client_height() as f32,
+                            ));
+                        }
+                        let (left, top, width, height) = origin.get();
+                        if let Some(drag) = swipe.borrow_mut().player(
                             i64::from(event.pointer_id()) as u64,
-                            kind.as_str(),
-                            event.offset_x() as f32,
-                            event.offset_y() as f32,
-                            video.client_width() as f32,
-                            video.client_height() as f32,
-                        );
-                        if dismiss {
-                            let _ = tx.unbounded_send(true);
+                            &kind,
+                            x - left,
+                            y - top,
+                            width,
+                            height,
+                        ) {
+                            let _ = tx.unbounded_send(Update::Gesture(drag));
                         }
                     }
                     return;
@@ -229,7 +255,7 @@ impl Checkpoint {
                             | "webkitendfullscreen"
                     )
                 {
-                    let _ = tx.unbounded_send(dismiss);
+                    let _ = tx.unbounded_send(if dismiss { Update::Exit } else { Update::State });
                 }
                 if live {
                     return;
@@ -270,6 +296,7 @@ impl Checkpoint {
         if let Some(key) = &self.key {
             Self::save(key, media);
         }
+        reset_presentation(media);
         for kind in Self::EVENTS {
             let _ = media
                 .remove_event_listener_with_callback(kind, self.listener.as_ref().unchecked_ref());
@@ -895,7 +922,7 @@ impl Checkpoint {
         };
 
         cx.spawn(async move |owner, cx| {
-            while let Some(exit) = rx.next().await {
+            while let Some(update) = rx.next().await {
                 if owner
                     .update(cx, |ui, cx| {
                         let active = match &ui.player {
@@ -913,7 +940,11 @@ impl Checkpoint {
                             {
                                 ui.guide.directory.reject(&t.id);
                             }
-                            ui.dismiss_video |= exit;
+                            match update {
+                                Update::State => (),
+                                Update::Exit => ui.dismiss_video = true,
+                                Update::Gesture(drag) => ui.slide.input(drag, super::motion::now()),
+                            }
                             cx.notify();
                         }
                     })
@@ -924,5 +955,38 @@ impl Checkpoint {
             }
         })
         .detach();
+    }
+}
+
+// Move the browser's existing video surface with the GPUI card. Copying
+// video into the drawing canvas would lose native caption and HDR support.
+fn reset_presentation(video: &HtmlVideoElement) {
+    let css = video.style();
+    let _ = css.remove_property("translate");
+    let _ = css.remove_property("border-radius");
+    let _ = css.remove_property("scale");
+    let _ = css.remove_property("transform-origin");
+}
+impl super::Bluefin {
+    pub(super) fn move_video(&self, y: f32, radius: f32, scale: f32) {
+        let video = match &self.player {
+            Some(super::instance::Player::Public(player)) => &player.0,
+            _ => match &self.library_video {
+                Some(player) => &player.0,
+                None => return,
+            },
+        };
+        if video.hidden() {
+            return;
+        }
+        if y == 0. {
+            reset_presentation(video);
+        } else {
+            let css = video.style();
+            let _ = css.set_property("scale", &format!("{scale:.5}"));
+            let _ = css.set_property("transform-origin", "50% 0");
+            let _ = css.set_property("translate", &format!("0 {y:.2}px"));
+            let _ = css.set_property("border-radius", &format!("{radius:.2}px"));
+        }
     }
 }

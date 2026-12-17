@@ -120,6 +120,7 @@ impl Bluefin {
         let Some(tile) = self
             .results()
             .into_iter()
+            .chain(self.home_release())
             .find(|t| t.source == target.source && t.id == target.id)
             .cloned()
         else {

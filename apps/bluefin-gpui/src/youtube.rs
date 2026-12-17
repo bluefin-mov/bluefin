@@ -42,6 +42,38 @@ fn tile(id: &str, title: &str, subtitle: &str, category: &str, url: String) -> T
     }
 }
 
+// The featured release is a publisher link, not a search result or a local
+// film. No thumbnail request, provider session or playback on Home entry.
+const CRAB_ID: &str = "LDU_Txk06tM";
+const CRAB_URL: &str = "https://www.youtube.com/watch?v=LDU_Txk06tM";
+
+pub(super) fn featured_release(prefs: &Availability) -> Option<&'static Tile> {
+    static RELEASE: std::sync::OnceLock<Tile> = std::sync::OnceLock::new();
+    let release = RELEASE.get_or_init(|| {
+        let mut t = tile(
+            CRAB_ID,
+            "Crab Rave",
+            "Noisestorm · Monstercat Instinct",
+            "Music video",
+            CRAB_URL.into(),
+        );
+        t.description = "Noisestorm turns a deserted island into a dance floor.".into();
+        t.credit = "Official music video · Monstercat Instinct on YouTube".into();
+        t.action = Action::Play;
+        t
+    });
+    permitted(prefs, release).then_some(release)
+}
+
+pub(super) fn is_release(t: &Tile) -> bool {
+    t.source == SOURCE
+        && t.shelf == Shelf::YouTube
+        && t.id == CRAB_ID
+        && t.source_url == CRAB_URL
+        && t.parent.is_none()
+        && t.action == Action::Play
+}
+
 fn artwork(id: &str) -> String {
     format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")
 }
@@ -542,6 +574,20 @@ fn permitted(prefs: &Availability, row: &Tile) -> bool {
 }
 
 impl Bluefin {
+    pub(super) fn home_release(&self) -> Option<&'static Tile> {
+        if self.shelf != Shelf::Home
+            || self.parent.is_some()
+            || !self.query.is_empty()
+            || !self.source.is_empty()
+            || !self.category.is_empty()
+            || self.all_titles
+            || self.sort != super::Sort::Featured
+        {
+            return None;
+        }
+        featured_release(&self.preferences)
+    }
+
     fn youtube_session(&self) -> Option<&Session> {
         self.library
             .session
@@ -556,6 +602,24 @@ impl Bluefin {
                 self.youtube.status =
                     "Enable public libraries in Sources to browse YouTube.".into();
             }
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        if let Some(job) = &mut self.youtube.player {
+            if let Some(result) = job.poll() {
+                self.youtube.player = None;
+                if let Err(message) = result {
+                    self.error = message;
+                }
+            } else {
+                job.notify_on_completion(cx);
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        if self.shelf == Shelf::Home
+            && self.youtube.player.is_some()
+            && self.home_release().is_some()
+        {
             return;
         }
         if !matches!(self.shelf, Shelf::YouTube | Shelf::Search) || self.parent.is_some() {
@@ -591,17 +655,6 @@ impl Bluefin {
         if let Some((_, job)) = &mut self.youtube.results.job {
             job.notify_on_completion(cx);
         }
-        #[cfg(target_family = "wasm")]
-        if let Some(job) = &mut self.youtube.player {
-            if let Some(result) = job.poll() {
-                self.youtube.player = None;
-                if let Err(message) = result {
-                    self.error = message;
-                }
-            } else {
-                job.notify_on_completion(cx);
-            }
-        }
     }
 
     pub(super) fn youtube_activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
@@ -619,15 +672,17 @@ impl Bluefin {
             session,
             self.attached.connected,
         );
-        if self.youtube.scope.as_ref() != Some(&scope)
-            || self.parent.is_some()
-            || !host::preferences()
-                .is_ok_and(|prefs| permitted(&prefs, &tile) && prefs.country == scope.country)
-            || !self
+        let featured = self.home_release().is_some() && is_release(&tile);
+        let listed = self.youtube.scope.as_ref() == Some(&scope)
+            && self
                 .youtube
                 .rows
                 .iter()
-                .any(|row| row.id == tile.id && row.source_url == tile.source_url)
+                .any(|row| row.id == tile.id && row.source_url == tile.source_url);
+        if (!featured && !listed)
+            || self.parent.is_some()
+            || !host::preferences()
+                .is_ok_and(|prefs| permitted(&prefs, &tile) && prefs.country == scope.country)
         {
             self.error = "This selection changed. Choose a YouTube item again.".into();
             return;

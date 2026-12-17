@@ -20,7 +20,13 @@ impl Layout {
         let top = top_bar && width > height && width >= 650.;
         // A phone keyboard can turn the visual viewport into a short, wide
         // rectangle. A sidebar must still leave room for the full content pane.
-        let side = !top && width >= 600. && width > height && height >= 265.;
+        // A coarse pointer keeps the same four touch targets in both
+        // orientations. Wide desktop windows retain their vertical rail.
+        let side = !top
+            && width >= 600.
+            && width > height
+            && height >= 265.
+            && !search_input::touch_first();
         let count = if side {
             // Reserve the wordmark, rail insets and the overflow button.
             let overhead = if compact { 98. } else { 126. };
