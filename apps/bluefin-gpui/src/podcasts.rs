@@ -5,6 +5,7 @@ use std::{cmp::Reverse, collections::HashSet, mem};
 
 mod controls;
 pub(super) mod directory;
+pub(super) mod index;
 mod player;
 mod shows;
 use controls::Control;
@@ -37,7 +38,7 @@ struct Show {
 struct Listing {
     id: u64,
     tile: Tile,
-    publisher: &'static Show,
+    publisher: Option<&'static Show>,
 }
 
 struct Episode {
@@ -114,7 +115,7 @@ impl Show {
         Listing {
             id: self.id,
             tile: self.tile(),
-            publisher: self,
+            publisher: Some(self),
         }
     }
 }
@@ -124,7 +125,17 @@ impl Listing {
         if let Some(show) = SHOWS.iter().find(|show| show.key() == key) {
             return Some(show.selected());
         }
-        None
+        index::resolve(key, _search)
+    }
+    fn feed(&self) -> &str {
+        self.publisher.map_or(&self.tile.source_url, |p| p.feed)
+    }
+    fn allows_media(&self, stream: &str) -> bool {
+        self.publisher
+            .map_or_else(|| index::media(stream), |p| p.allows_media(stream))
+    }
+    fn format(&self) -> Format {
+        self.publisher.map_or(Format::Mp3, |p| p.format)
     }
 
     fn episode(&self, entry: &Value) -> Option<Episode> {
@@ -136,10 +147,10 @@ impl Listing {
             return None;
         }
         let content = entry["episodeContentType"].as_str()?;
-        if !self.publisher.allows_media(stream) {
+        if !self.allows_media(stream) {
             return None;
         }
-        let mime = match (self.publisher.format, content) {
+        let mime = match (self.format(), content) {
             (Format::Mp3, "audio") => "audio/mpeg",
             (Format::Mp4 | Format::M4v, "video") => "video/mp4",
             _ => return None,
@@ -188,8 +199,8 @@ impl Listing {
             "item": {
                 "sourceId": SOURCE, "id": tile.id, "kind": media, "title": tile.title,
                 "description": tile.description, "durationSeconds": millis.map(|ms| ms as f64 / 1000.0),
-                "permittedActions": ["play"], "sourceUrl": self.publisher.feed,
-                "attribution": tile.credit, "license": {"label": "Publisher terms apply", "url": self.publisher.feed}
+                "permittedActions": ["play"], "sourceUrl": self.feed(),
+                "attribution": tile.credit, "license": {"label": "Publisher terms apply", "url": self.feed()}
             }
         });
         Some(Episode { tile, published })
@@ -272,6 +283,11 @@ impl Library {
             self.rows = SHOWS
                 .iter()
                 .map(Show::tile)
+                .chain(
+                    index::saved()
+                        .into_iter()
+                        .filter(|row| prefs.podcast_follows.contains(&row.id)),
+                )
                 .filter(|t| prefs.permits(t) && catalog::matches(t, shelf, query))
                 .collect();
             // The featured show and the first Following card agree even

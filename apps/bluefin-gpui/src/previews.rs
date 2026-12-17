@@ -195,7 +195,9 @@ impl Cache {
                 let backdrop = super::attached::large_art(&url);
                 let wide = catalog_backdrop(&url);
 
-                let logo = url.starts_with(super::attached::LOGO);
+                let logo = url.starts_with(super::attached::LOGO)
+                    || (url.starts_with("https://image.tmdb.org/t/p/w500/")
+                        && url.ends_with(".png"));
                 let library_thumbnail = url.starts_with(super::attached::ART);
                 let bytes = match super::attached::image(&url).await {
                     Some(result) => result?,
@@ -290,6 +292,7 @@ impl Cache {
                                 && !view.youtube.allows_preview(&url)
                                 && !view.podcasts.allows_preview(&url)
                                 && !view.public_search.allows_preview(&url)
+                                && !super::cinema::art::permits(view, &url)
                                 && !view.requests.allows_preview(&url)
                                 && !view.requests.allows_public_image(&url)
                                 && !view.items.iter().any(|t| {

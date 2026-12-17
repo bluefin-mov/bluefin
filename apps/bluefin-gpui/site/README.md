@@ -49,9 +49,14 @@ On iPhone and iPad, Add to Home Screen explains the Safari Share action.
 The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector
 outline. Home-screen caches can keep the icon selected at installation.
 The browser follows changes to the system motion preference during a session.
-Rendering follows browser frame callbacks. Large high-density displays use
-a reduced backing resolution to lower GPU work while preserving layout and
-touch coordinates. Fine details can appear softer on these screens.
+Rendering follows the browser’s animation callbacks. A visible canvas keeps
+the same device-pixel density during a gesture and at rest, subject to the
+device’s texture limits. GPUI uses wgpu with WebGPU when the browser supplies
+an adapter that it does not flag as a fallback. If WebGPU is unavailable,
+the app tries WebGL 2 with the browser's performance-caveat check. A reported
+software WebGPU adapter or unavailable GPU path selects a Rust Canvas 2D
+renderer with cached glyph masks and images. The browser decides how to
+accelerate that canvas. No adapter information is stored or sent.
 
 ## Opening a profile
 
@@ -73,19 +78,27 @@ assets, stalled compilation, an unresponsive runtime, and preference recovery.
 
 ## Browse, availability and requests
 
+Explore browses public titles. My Library limits results to personal sources
+and followed podcasts. A film’s studio or a series’ original network is a
+browsing category. Open the title to check its current regional availability.
+
 Movies, TV Shows, Music and Podcasts load one page of public titles at a
 time from Wikipedia. Books and Audiobooks include store listings alongside
 the Internet Archive and playable or readable editions. Choosing a tab or
 a topic sends a fixed catalog query. Private filenames and server labels
 stay out of those queries. Public libraries can be disabled by source under
 **Settings → Sources → Public libraries and live TV**. Select a content
-country there to check regional offers. A country preference does not
+country there to override the suggested market. When no country is saved,
+the hosted site asks its own edge for a two-letter country code as public
+browsing starts. The browser locale is the fallback. A country preference does not
 grant access or bypass territorial restrictions.
 
 Open a title to check provider listings and comparison pages. An exact
 listing can be unavailable in the viewer’s region. A link marked Search
 opens a provider query. Only current, matching offers carry verified access
-types or prices. The static site can open regional comparisons directly.
+types or prices. Choose Compare countries on a supported title to check additional
+markets without changing the saved preference. The panel keeps the last
+eight results until the title closes.
 A connected library can supply regional offers and request options.
 Independent catalogs have gaps and change over time.
 
@@ -113,10 +126,11 @@ the English-language index and the available credits and artwork.
 
 Only the connected library can authorize private playback or issue a Seerr
 request. Public metadata has no such authority. The static browser can
-play supported podcast episodes from public HTTPS enclosures. Podcast search
-and subscriptions use a local index. The web player refreshes supported NHK
-feeds and uses reviewed publisher snapshots for other shows. The browser
-omits credentials. Playback depends on the publisher and supported formats.
+play supported podcast episodes from public HTTPS enclosures. Followed shows are stored in the profile. The web client can
+query gPodder when you explicitly search for publisher feeds in Podcasts.
+It accepts supported RSS hosts and checks audio hosts before playback. Some
+publishers limit browser access. Built-in shows also have reviewed snapshots.
+Downloads require a supported file picker and permission from the publisher.
 
 The profile stores up to 128 recent on-demand positions using item and
 parent identifiers. Files chosen in the browser use a fingerprint of sampled
@@ -129,8 +143,14 @@ screen where supported. Browsers can keep playback on the page instead.
 Upload the **contents** of the generated directory as Cloudflare Workers Static
 Assets. Use the custom domain `bluefin.mov`. The domain and scheme are part of
 the passkey identity. Local development is also allowed on localhost. Leave
-the admin feature disabled. No Worker script, database, secrets, bindings,
-server-side rendering, injected analytics or function routes are required.
+the admin feature disabled. The static files can run alone. For the hosted
+country hint, regional lookups and title artwork, deploy availability.mjs as an ES module
+alongside the assets, with asset precedence and no secrets or bindings.
+The handler accepts a country request, a movie or series ID for title artwork,
+or that ID and a country for availability. Rust validates the TMDB response
+as data. When artwork is available, Bluefin requests the matching title
+logo and backdrop directly from the TMDB image service. Missing logos fall
+back to the title in text. The page is never displayed or executed as HTML.
 Preserve the headers file and the paths under assets. The media service worker
 executes in the browser. It needs the root scope on a dedicated HTTPS origin.
 

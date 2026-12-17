@@ -388,18 +388,28 @@ impl WgpuRenderer {
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
         ];
-        let surface_format = preferred_formats
-            .iter()
-            .find(|f| surface_caps.formats.contains(f))
-            .copied()
-            .or_else(|| surface_caps.formats.iter().find(|f| !f.is_srgb()).copied())
-            .or_else(|| surface_caps.formats.first().copied())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Surface reports no supported texture formats for adapter {:?}",
-                    context.adapter.get_info().name
-                )
-            })?;
+        // The web backend places getPreferredCanvasFormat() first. Honor
+        // that result to avoid an extra channel conversion at presentation.
+        let surface_format = if cfg!(target_family = "wasm") {
+            surface_caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| preferred_formats.contains(f))
+        } else {
+            preferred_formats
+                .iter()
+                .find(|f| surface_caps.formats.contains(f))
+                .copied()
+        }
+        .or_else(|| surface_caps.formats.iter().find(|f| !f.is_srgb()).copied())
+        .or_else(|| surface_caps.formats.first().copied())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Surface reports no supported texture formats for adapter {:?}",
+                context.adapter.get_info().name
+            )
+        })?;
 
         let pick_alpha_mode =
             |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
@@ -1461,7 +1471,11 @@ impl WgpuRendererCore {
         );
 
         self.atlas.before_frame();
-        self.ensure_intermediate_textures(size);
+        // Quads and atlas sprites need neither a multisample buffer nor a
+        // full-size resolve target. Allocate both only for real path batches.
+        if !scene.paths.is_empty() {
+            self.ensure_intermediate_textures(size);
+        }
 
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,

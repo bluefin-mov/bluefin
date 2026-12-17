@@ -355,7 +355,7 @@ impl Bluefin {
         {
             ((viewport - 2. * GAP) / 3.).floor()
         } else {
-            card_width(is_book(items), compact, portrait)
+            card_width(is_book(items) && !landscape_row(items), compact, portrait)
         };
         let x = col as f32 * (width + GAP);
         let mut offset = rail.offset();
@@ -420,6 +420,27 @@ pub(super) fn is_book(items: &[&Tile]) -> bool {
                         | crate::Shelf::Music
                 )
         })
+}
+
+// Choose once per row from catalog evidence, never from decode order.
+// Use the same decision for virtualized cells and directional focus.
+pub(super) fn landscape_row(items: &[&Tile]) -> bool {
+    let mut score = 0;
+    for item in items.iter().take(6) {
+        if !item.shelf.cinema() {
+            return false;
+        }
+        if crate::series::direct(item) {
+            score += 1;
+        } else if item.source == crate::requests::SOURCE {
+            if let Some(wide) = item.plan["wideArt"].as_bool() {
+                score += if wide { 1 } else { -1 };
+            }
+        } else {
+            return false;
+        }
+    }
+    score > 0
 }
 
 pub(super) fn card_width(book: bool, compact: bool, portrait: bool) -> f32 {

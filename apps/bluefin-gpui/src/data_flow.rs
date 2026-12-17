@@ -2,7 +2,52 @@
 //! Scroll, hover, momentum and player frames reuse the last committed data.
 use super::{Bluefin, Context, Shelf, Sort, Tile, catalog, editions, host, instance, plex_source};
 
+impl Shelf {
+    pub(crate) fn has_library(self) -> bool {
+        matches!(
+            self,
+            Self::Movies
+                | Self::Series
+                | Self::Books
+                | Self::Audiobooks
+                | Self::Music
+                | Self::Podcasts
+        )
+    }
+}
+
 impl Bluefin {
+    pub(crate) fn my_library(&self) -> bool {
+        self.shelf.has_library() && self.all_titles && self.parent.is_none()
+    }
+
+    fn library_member(&self, t: &Tile) -> bool {
+        self.shelf.accepts_title(t)
+            && t.parent.is_none()
+            && match t.source.as_str() {
+                instance::LIBRARY
+                | instance::DEVICE
+                | super::attached::SOURCE
+                | plex_source::SOURCE
+                | "browser-files" => true,
+                super::podcasts::SOURCE => self.preferences.podcast_follows.contains(&t.id),
+                _ => false,
+            }
+    }
+
+    // Filter selectors and displayed rows use the same ownership predicate.
+    pub(crate) fn filter_choices(&self) -> impl Iterator<Item = &Tile> {
+        self.items
+            .iter()
+            .chain(&self.podcasts.rows)
+            .chain(&self.requests.rows)
+            .chain(&self.library.rows)
+            .chain(&self.attached.rows)
+            .chain(&self.on_device.rows)
+            .chain(&self.plex.rows)
+            .filter(|t| !self.my_library() || self.library_member(t))
+    }
+
     pub(super) fn changed(&mut self, cx: &mut Context<Self>) {
         self.data_pending = true;
         cx.notify();
@@ -77,6 +122,7 @@ impl Bluefin {
             self.on_device.prepare_feature(id(instance::DEVICE), cx);
         }
         if let Some(i) = editions::index(self.shelf)
+            && !self.my_library()
             && self.editions[i].poll(&self.preferences, self.shelf, &mut self.items)
         {
             self.editions[i].notify_on_completion(cx);
@@ -172,8 +218,10 @@ impl Bluefin {
                     && (self.category.is_empty() || self.category == t.category)
                     && self.shelf.accepts_title(t)
             }))
+            .filter(|t| !self.my_library() || self.library_member(t))
             .filter(|t| {
-                self.parent.is_some()
+                self.my_library()
+                    || self.parent.is_some()
                     || !self.query.trim().is_empty()
                     || editions::index(self.shelf).is_none_or(|i| {
                         self.editions[i].topic.is_empty() || t.source == "internet-archive"

@@ -39,7 +39,6 @@ pub struct WebPlatform {
     active_display: Rc<dyn PlatformDisplay>,
     callbacks: RefCell<WebPlatformCallbacks>,
     backend_preference: WebBackendPreference,
-    wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
     cursor_visible: Rc<Cell<bool>>,
@@ -82,7 +81,7 @@ impl PlatformGestures for WebGestures {
 
 struct PreparedWebWindow {
     canvas: web_sys::HtmlCanvasElement,
-    surface: wgpu::Surface<'static>,
+    gpu: Option<(WgpuContext, wgpu::Surface<'static>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,7 +201,6 @@ impl WebPlatform {
             active_display,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
             backend_preference,
-            wgpu_context: Rc::new(RefCell::new(None)),
             prepared_window: Rc::new(RefCell::new(None)),
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
             cursor_visible,
@@ -226,81 +224,95 @@ impl WebPlatform {
     }
 }
 
+// wgpu's browser AdapterInfo maps device_type to Other. Probe using the
+// same browser defaults as wgpu before binding the canvas to a context.
+// The fallback flag moved from GPUAdapter to GPUAdapterInfo. Never persist
+// or transmit adapter information.
+async fn hardware_webgpu(window: &web_sys::Window) -> Option<bool> {
+    let get = |object: &JsValue, name: &str| js_sys::Reflect::get(object, &name.into()).ok();
+    let gpu = get(window.navigator().as_ref(), "gpu")?;
+    let request = get(&gpu, "requestAdapter")?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    let promise = request
+        .call0(&gpu)
+        .ok()?
+        .dyn_into::<js_sys::Promise>()
+        .ok()?;
+    let adapter = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
+    if adapter.is_null() || adapter.is_undefined() {
+        return None;
+    }
+    let info = get(&adapter, "info").unwrap_or(JsValue::UNDEFINED);
+    let fallback = [&info, &adapter]
+        .iter()
+        .any(|o| get(o, "isFallbackAdapter").and_then(|v| v.as_bool()) == Some(true));
+    Some(!fallback)
+}
+
 async fn initialize_graphics(
     browser_window: &web_sys::Window,
     preference: WebBackendPreference,
-) -> anyhow::Result<(
-    web_sys::HtmlCanvasElement,
-    WgpuContext,
-    wgpu::Surface<'static>,
-)> {
-    match preference {
-        WebBackendPreference::Auto => {
-            let webgpu_canvas = WebWindow::prepare_canvas(browser_window)?;
-            let webgpu_result = if wgpu::util::is_browser_webgpu_supported().await {
-                WgpuContext::new_web(&webgpu_canvas, WebBackendPreference::WebGpu).await
-            } else {
-                Err(anyhow::anyhow!(
-                    "browser WebGPU probe did not return a usable adapter"
-                ))
-            };
-            match webgpu_result {
-                Ok(PreparedWebGraphics { context, surface }) => {
-                    return Ok((webgpu_canvas, context, surface));
-                }
-                Err(webgpu_error) => {
-                    let canvas: &web_sys::Element = webgpu_canvas.as_ref();
-                    canvas.remove();
-                    log::warn!(
-                        "WebGPU initialization failed; falling back to WebGL2: {webgpu_error:#}"
-                    );
-
-                    let webgl_canvas =
-                        WebWindow::prepare_canvas(browser_window).map_err(|error| {
-                            anyhow::anyhow!(
-                                "WebGPU initialization failed: {webgpu_error:#}. \
-                             Failed to prepare a replacement canvas for WebGL2: {error:#}"
-                            )
-                        })?;
-                    match WgpuContext::new_web(&webgl_canvas, WebBackendPreference::WebGl).await {
-                        Ok(PreparedWebGraphics { context, surface }) => {
-                            Ok((webgl_canvas, context, surface))
-                        }
-                        Err(webgl_error) => {
-                            let canvas: &web_sys::Element = webgl_canvas.as_ref();
-                            canvas.remove();
-                            Err(anyhow::anyhow!(
-                                "No browser graphics backend could be initialized. \
-                                 Tried WebGPU, then WebGL2. \
-                                 WebGPU failure: {webgpu_error:#}. \
-                                 WebGL2 failure: {webgl_error:#}"
-                            ))
-                        }
-                    }
-                }
+) -> anyhow::Result<PreparedWebWindow> {
+    let mut canvas = WebWindow::prepare_canvas(browser_window)?;
+    let auto = preference == WebBackendPreference::Auto;
+    let gpu = if auto {
+        hardware_webgpu(browser_window).await
+    } else {
+        None
+    };
+    // An adapter explicitly marked as a fallback can route both APIs to
+    // the same software rasterizer. Avoid paying that cost at phone density.
+    let candidates = if !auto {
+        [Some(preference), None]
+    } else if gpu == Some(false) {
+        [None, None]
+    } else {
+        [
+            gpu.map(|_| WebBackendPreference::WebGpu),
+            Some(WebBackendPreference::WebGl),
+        ]
+    };
+    for backend in candidates.into_iter().flatten() {
+        if auto && backend == WebBackendPreference::WebGl {
+            // Match wgpu-hal's no-MSAA context. The first getContext call
+            // determines these options, even when wgpu requests it again.
+            let opts = js_sys::Object::new();
+            js_sys::Reflect::set(&opts, &"antialias".into(), &JsValue::FALSE).ok();
+            js_sys::Reflect::set(
+                &opts,
+                &"failIfMajorPerformanceCaveat".into(),
+                &JsValue::TRUE,
+            )
+            .ok();
+            if canvas
+                .get_context_with_context_options("webgl2", &opts)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                break;
             }
         }
-        WebBackendPreference::WebGpu | WebBackendPreference::WebGl => {
-            let backend_name = if preference == WebBackendPreference::WebGpu {
-                "WebGPU"
-            } else {
-                "WebGL2"
-            };
-            let canvas = WebWindow::prepare_canvas(browser_window)?;
-            match WgpuContext::new_web(&canvas, preference).await {
-                Ok(PreparedWebGraphics { context, surface }) => Ok((canvas, context, surface)),
-                Err(error) => {
-                    let canvas: &web_sys::Element = canvas.as_ref();
-                    canvas.remove();
-                    Err(anyhow::anyhow!(
-                        "No browser graphics backend could be initialized. \
-                         Only {backend_name} was tried because the application requested \
-                         it explicitly. {backend_name} failure: {error:#}"
-                    ))
-                }
+        match WgpuContext::new_web(&canvas, backend).await {
+            Ok(PreparedWebGraphics { context, surface }) => {
+                return Ok(PreparedWebWindow {
+                    canvas,
+                    gpu: Some((context, surface)),
+                });
+            }
+            Err(error) if !auto => {
+                canvas.remove();
+                return Err(error);
+            }
+            Err(_) => {
+                // A canvas cannot switch context types after a failed device request.
+                canvas.remove();
+                canvas = WebWindow::prepare_canvas(browser_window)?;
             }
         }
     }
+    Ok(PreparedWebWindow { canvas, gpu: None })
 }
 
 impl Platform for WebPlatform {
@@ -321,20 +333,14 @@ impl Platform for WebPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        let wgpu_context = self.wgpu_context.clone();
         let prepared_window = self.prepared_window.clone();
         let window_lifecycle = self.window_lifecycle.clone();
         let browser_window = self.browser_window.clone();
         let backend_preference = self.backend_preference;
         wasm_bindgen_futures::spawn_local(async move {
             match initialize_graphics(&browser_window, backend_preference).await {
-                Ok((canvas, context, surface)) => {
-                    log::info!(
-                        "Browser graphics initialized successfully with {:?}",
-                        context.backend()
-                    );
-                    *wgpu_context.borrow_mut() = Some(context);
-                    *prepared_window.borrow_mut() = Some(PreparedWebWindow { canvas, surface });
+                Ok(window) => {
+                    *prepared_window.borrow_mut() = Some(window);
                     on_finish_launching();
                 }
                 Err(error) => {
@@ -402,10 +408,6 @@ impl Platform for WebPlatform {
             WebWindowLifecycle::Available => {}
         }
 
-        let context_ref = self.wgpu_context.borrow();
-        let context = context_ref
-            .as_ref()
-            .ok_or(WebWindowError::GraphicsInitializationPending)?;
         let prepared_window = self
             .prepared_window
             .borrow_mut()
@@ -417,9 +419,8 @@ impl Platform for WebPlatform {
         let window = WebWindow::new(
             handle,
             params,
-            context,
             canvas,
-            prepared_window.surface,
+            prepared_window.gpu,
             self.browser_window.clone(),
             self.window_lifecycle.clone(),
             self.active_window.clone(),

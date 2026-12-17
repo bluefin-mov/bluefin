@@ -1,10 +1,12 @@
 //! Stable geometry for the feature and title page, independent of network or
 //! decoder timing. All image sizes share the same content identity.
 use super::*;
+pub(crate) mod art;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Stage {
     pub full_screen: bool,
+    pub(super) bleed: f32,
     stacked: bool,
     short: bool,
     pub(super) width: f32,
@@ -43,6 +45,7 @@ impl Stage {
         let width = (w - 2. * inset - 16. - sidebar).max(1.);
         Self {
             full_screen: false,
+            bleed: 0.,
             stacked: w <= h || width < 486.,
             short: h < 540.,
             width,
@@ -156,7 +159,7 @@ impl Frame {
     }
 }
 
-// Only the library's Logo image can enter this path. Keep its colors and
+// Library logos and verified title marks share this path. Keep their colors and
 // proportions, and provide a quiet silver backing for dark transparent marks.
 pub(super) fn decode_logo(bytes: Vec<u8>) -> Result<image::RgbaImage, String> {
     let logo = instance::decode_artwork(bytes, (800, 400))?;
@@ -309,7 +312,7 @@ pub(super) fn synopsis_copy(
 
 // Offset a single translucent shadow. Repainting each glyph on four sides
 // made small text look outlined and multiplied shaping and raster work.
-fn overlay_text(
+pub(super) fn overlay_text(
     value: String,
     size: f32,
     line: f32,
@@ -340,6 +343,43 @@ fn overlay_text(
             )
         })
         .child(label().relative())
+}
+
+pub(super) fn aspect(image: &RenderImage) -> f32 {
+    let size = image.size(0);
+    size.width.0.max(1) as f32 / size.height.0.max(1) as f32
+}
+
+pub(super) fn banner(width: f32, height: f32, inset: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .flex_col()
+        .justify_end()
+        .items_start()
+        .gap_1()
+        .px(px(inset))
+        .pb(px(inset * 0.85))
+        .text_color(rgb(material::PAPER))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba(NAVY << 8), 0.22),
+            linear_color_stop(rgba((NAVY << 8) | 240), 1.),
+        ))
+}
+
+pub(super) fn wordmark(art: Arc<RenderImage>, max_w: f32, max_h: f32) -> gpui::Div {
+    let ratio = aspect(&art);
+    let width = (max_h * ratio).min(max_w);
+    div()
+        .flex_none()
+        .w(px(width))
+        .h(px(width / ratio))
+        .child(img(art).size_full().object_fit(ObjectFit::Contain))
 }
 
 impl Bluefin {
@@ -391,72 +431,69 @@ impl Bluefin {
         }
     }
 
+    fn feature_brand(&self, tile: &Tile) -> Option<art::Images> {
+        // Home can render from the package alone. Do not contact an
+        // external image provider before the viewer browses a title.
+        if !self.preferences.source_enabled("wikimedia") {
+            return None;
+        }
+        let mut images = art::featured(tile)?;
+        if self.shelf == Shelf::Home && self.detail.is_none() {
+            images.logo = images.logo.filter(|u| self.previews.image_url(u).is_some());
+            images.still = images
+                .still
+                .filter(|u| self.previews.image_url(u).is_some());
+        }
+        Some(images)
+    }
+
+    fn feature_logo(&self, tile: &Tile) -> Option<String> {
+        attached::logo(tile).or_else(|| self.feature_brand(tile)?.logo.map(str::to_owned))
+    }
+
+    fn feature_visual(&self, tile: &Tile) -> (Option<String>, Option<Arc<RenderImage>>) {
+        let key =
+            attached::backdrop(tile).or_else(|| self.feature_brand(tile)?.still.map(str::to_owned));
+        let image = match tile.source.as_str() {
+            instance::DEVICE => self.on_device.backdrop(tile),
+            instance::LIBRARY => self.library.backdrop(tile),
+            _ => key.as_deref().and_then(|k| self.previews.image_url(k)),
+        }
+        .or_else(|| self.artwork(tile))
+        .or_else(|| self.poster(tile));
+        (key, image)
+    }
+
     fn stage_art(
         &self,
         tile: &Tile,
         stage: Stage,
         frame: Frame,
         video: bool,
+        visual: (Option<String>, Option<Arc<RenderImage>>),
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let key = attached::backdrop(tile);
-        let landscape = match tile.source.as_str() {
-            instance::DEVICE => self.on_device.backdrop(tile),
-            instance::LIBRARY => self.library.backdrop(tile),
-            _ if surface::bundled_film(tile).is_some() => self.artwork(tile),
-            _ => key.as_deref().and_then(|k| self.previews.image_url(k)),
-        };
+        let (key, art) = visual;
         let mut scene = div().absolute().inset_0().overflow_hidden();
         if let Some(key) = key {
             scene = scene.when_some(self.previews.visible_url(key, cx), |d, layer| {
                 d.child(layer)
             });
         }
-        let art = landscape
-            .or_else(|| self.artwork(tile))
-            .or_else(|| self.poster(tile));
         if let Some(art) = art {
             let size = art.size(0);
             let wide = size.width.0 > size.height.0;
             if video && wide {
                 // A soft local shadow belongs to the copy, never the entire still.
-                // Compact layouts place the copy below the art and need no mask.
-                let r = if stage.full_screen {
+                let r = if stage.full_screen || stage.bleed > 0. {
                     0.
                 } else if frame.tight {
                     24.
                 } else {
                     34.
                 };
-                // The four-by-three Archive thumbnails need a clipped image
-                // viewport. Otherwise their intrinsic height overlaps the title.
-                scene = if tile.shelf == Shelf::Series && tile.source == editions::ARCHIVE {
-                    scene.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .overflow_hidden()
-                            .w(px(frame.art_width))
-                            .h(px(frame.art_height))
-                            .child(
-                                img(art.clone())
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full()
-                                    .aspect_ratio(frame.art_width / frame.art_height.max(1.))
-                                    .min_h_0()
-                                    .max_h(px(frame.art_height))
-                                    .rounded(px(r))
-                                    .object_fit(ObjectFit::Cover),
-                            ),
-                    )
-                } else {
-                    scene.child(
-                        fitted(art.clone(), frame.art_width, frame.art_height).rounded(px(r)),
-                    )
-                };
+                scene = scene
+                    .child(fitted(art.clone(), frame.art_width, frame.art_height).rounded(px(r)));
                 if stage.width >= 590. {
                     let shade = (exposure(&art) * 5 / 4).min(205);
                     #[cfg(not(target_os = "tvos"))]
@@ -477,7 +514,9 @@ impl Bluefin {
             } else {
                 // A portrait-only source keeps its own proportions and never
                 // becomes a cropped backdrop. Reserve the same scroll extent.
-                let (width, height, top) = if video {
+                let (width, height, top) = if video && stage.width < 590. {
+                    (frame.art_width * 0.48, frame.art_height, 0.)
+                } else if video {
                     (
                         frame.art_width * 0.34,
                         frame.art_height * 0.78,
@@ -553,22 +592,35 @@ impl Bluefin {
     ) -> impl IntoElement {
         let video = is_video(t);
         let separate = video && stage.width < 590.;
+        let visual = self.feature_visual(t);
+        let pending = visual.0.as_deref().is_some_and(|url| {
+            !self.previews.failed(url) && self.previews.image_url(url).is_none()
+        });
+        let ratio = visual
+            .1
+            .as_deref()
+            .filter(|_| !pending)
+            .map(aspect)
+            .unwrap_or(16. / 9.);
+        let split = separate && ratio <= 1.;
         let frame = if video {
             let mut f = stage.video();
-            // Packaged stills have known, stable native proportions. Never leave
-            // interactive controls in letterbox bars around scope-ratio frames.
-            if surface::bundled_film(t).is_some()
-                && let Some(art) = self.artwork(t)
-            {
-                let size = art.size(0);
-                let ratio = size.height.0 as f32 / size.width.0.max(1) as f32;
-                if (0.38..=0.57).contains(&ratio) {
-                    f.art_height = (f.art_width * ratio).round();
-                    f.height = f.art_height;
-                }
+            f.art_width += stage.bleed * 2.;
+            // Thumbnail encoders round dimensions to whole blocks. Keep
+            // the reserved height for near-16:9 frames, including during
+            // loading. The image itself always fits at its exact aspect.
+            if (ratio - 16. / 9.).abs() < 0.02 {
+                f.art_height = (f.art_width * 9. / 16.).round();
+            } else if ratio > 1. {
+                f.art_height = (f.art_width / ratio).round();
+            } else if split {
+                f.art_height = (f.art_width * 0.48 / ratio).min(stage.height * 0.68);
             }
+            f.height = f.art_height;
             if separate {
-                f.font = (stage.width * 0.092).clamp(27., 43.);
+                f.font = (stage.width * 0.08)
+                    .clamp(24., 40.)
+                    .min(f.art_height * 0.19);
                 f.copy_width = stage.width;
                 f.inset = 0.;
             }
@@ -679,13 +731,23 @@ impl Bluefin {
             );
             if self.television && self.shelf != Shelf::Home {
                 actions = actions.child(
-                    self.action_pill("feature-all", "All titles", None, focus == Some(2), tight)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.all_titles = true;
-                            this.selected = 0;
-                            this.reset_scroll();
-                            this.changed(cx);
-                        })),
+                    self.action_pill(
+                        "feature-all",
+                        if self.shelf.has_library() {
+                            "My Library"
+                        } else {
+                            "All titles"
+                        },
+                        None,
+                        focus == Some(2),
+                        tight,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.all_titles = true;
+                        this.selected = 0;
+                        this.reset_scroll();
+                        this.changed(cx);
+                    })),
                 );
             }
         } else if series::direct(t) {
@@ -722,7 +784,7 @@ impl Bluefin {
                 .on_click(move |_, _, cx| cx.open_url(&url)),
             );
         }
-        let key = attached::logo(t);
+        let key = self.feature_logo(t);
         let logo = match t.source.as_str() {
             instance::DEVICE => self.on_device.title_logo(t),
             instance::LIBRARY => self.library.title_logo(t),
@@ -737,10 +799,8 @@ impl Bluefin {
             2
         };
         let heading = if let Some(art) = logo {
-            let size = art.size(0);
-            let ratio = size.width.0 as f32 / size.height.0 as f32;
             let max_h = if separate {
-                62.
+                (frame.art_height * 0.30).min(78.)
             } else if video {
                 (visible * 0.25).min(frame.font * 2.4)
             } else if detail && !stage.stacked {
@@ -748,12 +808,18 @@ impl Bluefin {
             } else {
                 frame.font * 2.06
             };
-            let width = (max_h * ratio).min(frame.copy_width);
-            div()
-                .flex_none()
-                .w(px(width))
-                .h(px(width / ratio))
-                .child(img(art).size_full().object_fit(ObjectFit::Contain))
+            wordmark(
+                art,
+                frame.copy_width
+                    * if split {
+                        0.46
+                    } else if separate {
+                        0.68
+                    } else {
+                        1.
+                    },
+                max_h,
+            )
         } else {
             let (title_size, line) = frame.title(display_title, lines, cx);
             overlay_text(
@@ -762,10 +828,34 @@ impl Bluefin {
                 line,
                 lines,
                 FontWeight::BOLD,
-                video && !separate,
+                video,
             )
         };
         let body_size = (frame.copy_width * 0.034).clamp(if video { 14. } else { 15. }, 21.);
+        let mut heading = Some(heading);
+        let upper = separate.then(|| {
+            let inset = (frame.art_width - stage.width) * 0.5;
+            let w = if split {
+                frame.art_width * 0.52
+            } else {
+                frame.art_width
+            };
+            let mut layer = banner(w, frame.art_height, inset.max(12.))
+                .when(split, |d| d.bg(rgb(NAVY)).justify_center())
+                .child(heading.take().unwrap());
+            if !summary.is_empty() && summary != meta && frame.art_height >= 165. {
+                let size = body_size * 0.94;
+                layer = layer.child(overlay_text(
+                    synopsis_copy(summary, w - 2. * inset.max(12.), size, 2, cx),
+                    size,
+                    body_size * 1.28,
+                    2,
+                    FontWeight::MEDIUM,
+                    true,
+                ));
+            }
+            layer
+        });
         let mut copy = div()
             .relative()
             .flex()
@@ -809,7 +899,7 @@ impl Bluefin {
                         ),
                 )
             })
-            .child(heading);
+            .when_some(heading, |d, h| d.child(h));
         if !meta.is_empty() && !(video && !separate && height < 180. && t.category != "Episode") {
             copy = copy.child(overlay_text(
                 meta,
@@ -859,7 +949,8 @@ impl Bluefin {
             .flex_none()
             .w_full()
             .when(!separate, |d| d.rounded(px(28.)).overflow_hidden().h(px(height)).pl(px(inset)))
-            .when(separate, |d| d.pt(px(frame.art_height)))
+            .when(video && stage.bleed>0., |d|d.mx(px(-stage.bleed)).w(px(frame.art_width)).rounded_none())
+            .when(separate, |d| d.pt(px(frame.art_height)).items_center())
             .when(stage.stacked && !video, |d| d.pt(px(frame.art_height)))
             .when(!separate && video, |d| d.bg(rgb(NAVY)).text_color(rgb(material::PAPER)))
             .when(!video, |d| d.justify_center())
@@ -868,7 +959,8 @@ impl Bluefin {
                     .justify_end()
                     .pb(px(arrow_bottom))
             })
-            .child(self.stage_art(t, stage, frame, video, cx))
+            .child(self.stage_art(t, stage, frame, video, visual, cx))
+            .when_some(upper,|d,layer|d.child(layer))
             .when_some(logo_load, |d, layer| d.child(layer))
             .child(copy)
             .when(carousel, |d| {
@@ -994,7 +1086,7 @@ impl Bluefin {
             .track_scroll(&self.detail_scroll)
             .restrict_scroll_to_axis()
             .gap_4()
-            .when(!stage.full_screen, |d| d.p_2())
+            .when(!stage.full_screen, |d| d.p_2().px(px(stage.bleed.max(8.))))
             .child(self.feature_card(tile, stage, true, cx));
         let mut meta = div().flex().flex_wrap().items_center().gap_3().child(
             self.button("close-detail", "‹ Back", ink)
@@ -1007,7 +1099,9 @@ impl Bluefin {
         if match tile.source.as_str() {
             instance::DEVICE => self.on_device.title_logo(tile),
             instance::LIBRARY => self.library.title_logo(tile),
-            _ => attached::logo(tile).and_then(|k| self.previews.image_url(&k)),
+            _ => self
+                .feature_logo(tile)
+                .and_then(|k| self.previews.image_url(&k)),
         }
         .is_some()
         {

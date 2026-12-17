@@ -585,7 +585,6 @@ impl WebWindowInner {
                 {
                     this.touch_tap_candidate.set(None);
                 }
-                if this.touch_tap_candidate.get().is_none() { this.pan(); }
                 this.dispatch_input(PlatformInput::Touch(TouchEvent {
                     id: touch_id,
                     phase: TouchPhase::Moved,
@@ -670,7 +669,6 @@ impl WebWindowInner {
                 current_state.modifiers = modifiers;
             }
 
-            this.pan();
             this.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
                 position,
                 delta,
@@ -1393,8 +1391,6 @@ fn pointer_position_in_element(event: &web_sys::PointerEvent) -> Point<Pixels> {
     let mouse_event: &web_sys::MouseEvent = event.as_ref();
     mouse_position_in_element(mouse_event)
 }
-
-
 
 fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
     // offset_x/offset_y give position relative to the target element's padding edge

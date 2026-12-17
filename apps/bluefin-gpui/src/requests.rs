@@ -1,7 +1,9 @@
 //! Search the catalog configured by the library owner. A discovery result
 //! never has playback authority. Only its issuing account may fetch a form.
 use super::*;
+mod art;
 pub(super) mod catalog;
+mod comparison;
 mod listings;
 mod open;
 mod world;
@@ -237,6 +239,8 @@ pub struct Directory {
 }
 #[derive(Default)]
 struct Panel {
+    art: art::TitleArt,
+    comparison: comparison::Regions,
     id: String,
     detail: Option<instance::Job<CatalogRecord>>,
     article: Option<instance::Job<String>>,
@@ -314,6 +318,9 @@ impl Panel {
         self.visible_offers().len() + usize::from(self.offers.len() > 3)
     }
     fn poll_access(&mut self, before: &mut [String], cx: &mut Context<Bluefin>) {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        self.art.update(self.comparison.video, cx);
+        self.comparison.poll(cx);
         let Some(job) = &mut self.access else {
             return;
         };
@@ -344,6 +351,18 @@ impl Panel {
         self.merge_offers(results);
     }
     fn merge_offers(&mut self, mut results: Vec<Link>) {
+        for link in &results {
+            if let Kind::Prices(id, kind) = link.kind {
+                self.comparison.price = Some((id, kind));
+            }
+        }
+        // Keep real offers and in-app checks above directory links.
+        results.sort_by_key(|l| match l.kind {
+            Kind::Offer => 0,
+            Kind::Prices(..) => 1,
+            _ => 2,
+        });
+
         // Retain useful fallbacks, but prefer an exact destination over a
         // keyword search for the same provider.
         self.offers.retain(|l| {
@@ -352,6 +371,14 @@ impl Panel {
             })
         });
         results.append(&mut self.offers);
+        results.sort_by_key(|l| match l.kind {
+            #[cfg(target_family = "wasm")]
+            Kind::Download => 0,
+            Kind::Offer => 1,
+            Kind::Prices(..) => 2,
+            Kind::Search => 4,
+            _ => 3,
+        });
         self.offers = results;
     }
     fn retain_focus(&mut self, before: &[String]) {
@@ -435,6 +462,18 @@ impl Panel {
 impl Bluefin {
     pub(super) fn request_tick(&mut self, cx: &mut Context<Self>) {
         let world = self.world_shelf();
+        #[cfg(all(feature = "static-site", target_family = "wasm"))]
+        if self.market_hint.update(
+            self.preferences.country.is_empty()
+                && (world.is_some() || (self.shelf == Shelf::Search && self.detail.is_some())),
+            cx,
+        ) {
+            // Do not reset the selected topic or close an open title when
+            // a network suggestion arrives after the initial render.
+            if self.requests.world.is_some() {
+                self.requests.market = self.market_hint.country(&self.preferences.country);
+            }
+        }
         let query = self.query.trim();
         let owner = if world.is_none()
             && (self.shelf != Shelf::Search
@@ -504,7 +543,7 @@ impl Bluefin {
             state.history.clear();
             return;
         };
-        let country = CountryCode::parse(&self.preferences.country).ok();
+        let country = self.market_hint.country(&self.preferences.country);
         if state
             .panel
             .as_ref()
@@ -545,6 +584,7 @@ impl Bluefin {
                             && !matches!(id, CatalogId::TmdbPerson(_))
                     })
                     .map(|id| instance::run(Owner::exact_library(id))),
+                comparison: comparison::Regions::for_title(id),
                 access,
                 offers: availability::options(item, country.as_ref()),
                 country,
@@ -911,6 +951,7 @@ impl Bluefin {
     pub(super) fn request_page(
         &self,
         width: f32,
+        bleed: f32,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -923,7 +964,7 @@ impl Bluefin {
             .min_h_0()
             .overflow_y_scroll()
             .gap_2()
-            .px_2()
+            .px(px(bleed.max(8.)))
             .pb_5();
         let (Some(item), Some(p)) = (&self.detail, &self.requests.panel) else {
             return view.child("Opening details…");
@@ -932,88 +973,170 @@ impl Bluefin {
         let compact = width < 680.;
         let person = item.category == "People"
             || matches!(catalog::identity(item), Some(CatalogId::TmdbPerson(_)));
-        let wide = p.backdrop.as_ref().filter(|url| !self.previews.failed(url));
-        let art = wide.or(p.preview.as_ref());
-        let square = item.shelf == Shelf::Music;
-        let art_width = if wide.is_some() {
-            if compact {
-                width
+        let wide = p
+            .backdrop
+            .iter()
+            .chain(&p.art.still)
+            .find(|url| !self.previews.failed(url));
+        let art = wide
+            .or(p.preview.as_ref())
+            .filter(|url| !p.choosing && !self.previews.failed(url));
+        let image = art.and_then(|url| self.previews.image_url(url));
+        let ratio = image.as_deref().map(cinema::aspect).unwrap_or_else(|| {
+            if wide.is_some() {
+                16. / 9.
+            } else if item.shelf == Shelf::Music {
+                1.
             } else {
-                (width * 0.48).min(740.)
+                2. / 3.
             }
+        });
+        let landscape = !person && art.is_some() && ratio > 1.12;
+        let art_width = if landscape {
+            width + 2. * bleed
         } else {
-            (width * 0.31).clamp(78., if compact { 140. } else { 206. })
+            (width * 0.36)
+                .clamp(74., if compact { 174. } else { 254. })
+                .min(ratio * if compact { 268. } else { 400. })
         };
-        let art_height = if wide.is_some() {
-            art_width * 9. / 16.
-        } else if square {
-            art_width
+        let art_height = art_width / ratio;
+        let logo = p.art.logo.as_ref().filter(|_| !p.choosing);
+        let mark = logo.and_then(|url| self.previews.image_url(url));
+        let byline = if p.byline.is_empty() {
+            item.subtitle.clone()
         } else {
-            art_width * 1.5
+            p.byline.clone()
         };
+        let synopsis = p.synopsis();
+        let mut title = div()
+            .flex()
+            .flex_none()
+            .min_w_0()
+            .w_full()
+            .items_center()
+            .when(landscape, |d| d.flex_col().items_start())
+            .gap(px(if compact || landscape { 12. } else { 24. }));
         let mut description = div()
             .flex()
             .flex_col()
             .min_w_0()
             .gap_2()
-            .when(!compact, |d| d.flex_1())
-            .child(
+            .when(!landscape, |d| d.flex_1());
+        let mut show_synopsis = !p.choosing && !synopsis.is_empty();
+        let mut show_byline = !byline.is_empty();
+        if let Some(url) = art {
+            let mut frame = div()
+                .relative()
+                .flex_none()
+                .w(px(art_width))
+                .h(px(art_height))
+                .when(landscape, |d| d.mx(px(-bleed)).bg(rgb(NAVY)))
+                .when(!landscape, |d| d.bg(rgba((ink << 8) | 16)))
+                .when(!landscape || bleed == 0., |d| d.rounded_xl())
+                .overflow_hidden()
+                .when_some(self.previews.visible_url(url.clone(), cx), |d, l| {
+                    d.child(l)
+                })
+                .when_some(image, |d, image| {
+                    d.child(cinema::fitted(image, art_width, art_height))
+                });
+            if landscape {
+                let pad = (art_width * 0.045).clamp(14., 72.);
+                let room = (art_width - pad * 2.).max(1.);
+                let size = (room * 0.034).clamp(14., 21.);
+                let mut layer = cinema::banner(art_width, art_height, pad);
+                if let Some(art) = mark.clone() {
+                    layer = layer.child(cinema::wordmark(
+                        art,
+                        room * 0.66,
+                        (art_height * 0.33).min(165.),
+                    ));
+                } else {
+                    let font = (width * 0.079).clamp(22., 58.).min(art_height * 0.20);
+                    layer = layer.child(cinema::overlay_text(
+                        item.title.clone(),
+                        font,
+                        font * 1.1,
+                        2,
+                        FontWeight::BOLD,
+                        true,
+                    ));
+                }
+                if art_height >= 172. {
+                    let excerpt = cinema::synopsis_copy(&synopsis, room, size, 2, cx);
+                    if show_synopsis && !p.expanded && (p.collapsible() || excerpt == synopsis) {
+                        layer = layer.child(cinema::overlay_text(
+                            excerpt,
+                            size,
+                            size * 1.3,
+                            2,
+                            FontWeight::MEDIUM,
+                            true,
+                        ));
+                        show_synopsis = false;
+                    } else if show_byline && byline.chars().count() < 96 {
+                        layer = layer.child(cinema::overlay_text(
+                            byline.clone(),
+                            size,
+                            size * 1.3,
+                            2,
+                            FontWeight::MEDIUM,
+                            true,
+                        ));
+                        show_byline = false;
+                    }
+                }
+                frame = frame.child(layer);
+            }
+            title = title.child(frame);
+        }
+        if !landscape {
+            if let Some(logo) = mark.clone() {
+                description = description.child(cinema::wordmark(
+                    logo,
+                    (width - art_width - 20.).max(64.).min(400.),
+                    art_height.min(88.),
+                ));
+            }
+        }
+        if !landscape || mark.is_some() {
+            let size = if mark.is_some() {
+                18.
+            } else if compact {
+                26.
+            } else {
+                (width * 0.037).clamp(30., 54.)
+            };
+            description = description.child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(if compact {
-                        29.
-                    } else {
-                        (width * 0.037).clamp(30., 54.)
-                    }))
+                    .text_size(px(size))
                     .child(item.title.clone()),
-            )
-            .child(div().text_sm().child(if p.byline.is_empty() {
-                item.subtitle.clone()
-            } else {
-                p.byline.clone()
-            }));
-        let synopsis = p.synopsis();
-        if !compact && !p.choosing && !synopsis.is_empty() {
-            description = description.child(div().mt_2().child(synopsis.clone()));
-        }
-        let stacked = compact && wide.is_some();
-        let mut title = div()
-            .flex()
-            .flex_none()
-            .min_w_0()
-            .items_center()
-            .when(stacked, |d| d.flex_col().items_start())
-            .when(compact, |d| d.gap_3())
-            .when(!compact, |d| d.gap_6());
-        if let Some(url) = art.filter(|_| !p.choosing) {
-            title = title.child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .w(px(art_width))
-                    .h(px(art_height))
-                    .rounded_xl()
-                    .overflow_hidden()
-                    .bg(rgba((ink << 8) | 16))
-                    .when_some(self.previews.visible_url(url.clone(), cx), |d, l| {
-                        d.child(l)
-                    })
-                    .when_some(self.previews.image_url(url), |d, image| {
-                        d.child(img(image).size_full().object_fit(ObjectFit::Contain))
-                    }),
             );
         }
-        title = title.child(description.when(compact && !stacked, |d| d.flex_1()));
+        if show_byline {
+            description = description.child(div().text_sm().child(byline));
+        }
+        if !compact && !landscape && show_synopsis {
+            description = description.child(div().mt_2().child(synopsis.clone()));
+            show_synopsis = false;
+        }
+        if !landscape || mark.is_some() || show_byline {
+            title = title.child(description);
+        }
         let mut intro = Some(
             div()
                 .flex()
                 .flex_col()
+                .w(px(width))
                 .gap_3()
                 .flex_none()
                 .child(title)
-                .when(compact && !synopsis.is_empty() && !p.choosing, |d| {
-                    d.child(div().child(synopsis))
-                })
+                .when_some(
+                    logo.and_then(|url| self.previews.visible_url(url.clone(), cx)),
+                    |d, l| d.child(l),
+                )
+                .when(show_synopsis, |d| d.child(div().child(synopsis)))
                 .when_some(p.form.as_ref().filter(|_| p.choosing), |d, f| {
                     d.child(f.notice.clone())
                 })
@@ -1176,9 +1299,12 @@ impl Bluefin {
                             .child(h),
                     )
                 });
+            if offer.is_some() && i == offer_start && p.comparison.enabled() {
+                row = row.child(self.comparison_view(p, ink, cx));
+            }
             if offer.is_some() && i == offer_start && p.offers.iter().any(|l| l.kind == Kind::Offer)
             {
-                let source = match catalog::identity(item) {
+                let source = match catalog::identity(item).or(p.comparison.video) {
                     Some(CatalogId::TmdbMovie(_) | CatalogId::TmdbSeries(_)) => {
                         "Availability from TMDB and JustWatch"
                     }
@@ -1217,14 +1343,11 @@ mod tests {
         .remove(0);
         tile.subtitle = "secret token".into();
         tile.source_url = "https://private.invalid/?key=secret".into();
-        let decider = availability::options(&tile, None)
-            .into_iter()
-            .find(|l| l.name == "Decider")
-            .unwrap();
-        assert_eq!(decider.kind, Kind::Search);
-        let decider = url::Url::parse(&decider.url).unwrap();
-        assert!(decider.query().is_none() && decider.fragment().is_none());
-        assert_eq!(decider.path_segments().unwrap().count(), 3);
+        assert!(
+            availability::options(&tile, None)
+                .iter()
+                .all(|l| !l.url.contains("decider.com"))
+        );
         let gb = CountryCode::parse("GB").unwrap();
         let links = availability::options(&tile, Some(&gb));
         assert_eq!(links.len(), 3);

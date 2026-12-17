@@ -35,8 +35,13 @@ pub(crate) struct WebWindowCallbacks {
     pub(crate) hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
 }
 
+enum Renderer {
+    Canvas(crate::canvas_renderer::Renderer),
+    Gpu(Box<WgpuRenderer>),
+}
+
 pub(crate) struct WebWindowMutableState {
-    pub(crate) renderer: WgpuRenderer,
+    renderer: Renderer,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
@@ -86,12 +91,6 @@ pub(crate) struct WebWindowInner {
     pub(crate) touch_tap_candidate: Cell<Option<(i32, Point<Pixels>)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
-    // Maintain CSS geometry through the pan. Rebuild at resting density only
-    // after the last painted frame, including inertial motion.
-    still_scale: Cell<f32>,
-    motion: Cell<bool>,
-    restore_timer: Cell<Option<i32>>,
-    restore_callback: RefCell<Option<Closure<dyn FnMut()>>>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
 }
@@ -151,9 +150,8 @@ impl WebWindow {
     pub(crate) fn new(
         _handle: AnyWindowHandle,
         _params: WindowParams,
-        context: &WgpuContext,
         canvas: web_sys::HtmlCanvasElement,
-        surface: wgpu::Surface<'static>,
+        gpu: Option<(WgpuContext, wgpu::Surface<'static>)>,
         browser_window: web_sys::Window,
         lifecycle: Rc<Cell<WebWindowLifecycle>>,
         active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
@@ -165,7 +163,9 @@ impl WebWindow {
             .body()
             .ok_or_else(|| anyhow::anyhow!("No `body` found on document"))?;
         let dpr = browser_window.device_pixel_ratio() as f32;
-        let max_texture_dimension = context.device.limits().max_texture_dimension_2d;
+        let max_texture_dimension = gpu.as_ref().map_or(16384, |(context, _)| {
+            context.device.limits().max_texture_dimension_2d
+        });
         let has_device_pixel_support = check_device_pixel_support();
         let renderer_config = WgpuSurfaceConfig {
             size: Size {
@@ -175,7 +175,15 @@ impl WebWindow {
             transparent: false,
             preferred_present_mode: None,
         };
-        let renderer = WgpuRenderer::new_from_surface(context, surface, renderer_config)?;
+        let renderer = if let Some((context, surface)) = gpu {
+            Renderer::Gpu(Box::new(WgpuRenderer::new_from_surface(
+                &context,
+                surface,
+                renderer_config,
+            )?))
+        } else {
+            Renderer::Canvas(crate::canvas_renderer::Renderer::new(&canvas)?)
+        };
 
         let touch_input = browser_window
             .match_media("(pointer: coarse)")
@@ -232,21 +240,10 @@ impl WebWindow {
             touch_tap_candidate: Cell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
-            still_scale: Cell::new(dpr),
-            motion: Cell::new(false),
-            restore_timer: Cell::new(None),
-            restore_callback: RefCell::new(None),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
         });
 
-        let weak = Rc::downgrade(&inner);
-        *inner.restore_callback.borrow_mut() = Some(Closure::new(move || {
-            if let Some(inner) = weak.upgrade() {
-                inner.restore_timer.set(None);
-                if inner.motion.replace(false) { inner.wake_frame_loop(); }
-            }
-        }));
         let raf_closure = inner.create_raf_closure();
         inner.wake_frame_loop();
 
@@ -347,16 +344,8 @@ impl WebWindow {
             let max_texture_dimension = inner.state.borrow().max_texture_dimension;
             // Scale both dimensions together if the GPU cannot allocate a
             // full-resolution surface. Never drop part of the logical viewport.
-            // A dense phone can otherwise shade nine backing pixels per CSS
-            // pixel on every pan. Budget raster work per viewport, independent
-            // of the refresh rate. Keep CSS geometry and pointer input exact.
-            let raster_budget = if inner.touch_input { 800_000.0 } else { 2_400_000.0 };
-            let scale = (raster_budget / (logical_width * logical_height).max(1.)).sqrt();
-            let dpr_f32 = dpr_f32.min(scale.max(1.0));
-            let dpr_f32 = dpr_f32.min(max_texture_dimension as f32
-                / logical_width.max(logical_height).max(1.0));
-            inner.still_scale.set(dpr_f32);
-            let dpr_f32 = if inner.motion.get() { dpr_f32.min(1.) } else { dpr_f32 };
+            let dpr_f32 = dpr_f32
+                .min(max_texture_dimension as f32 / logical_width.max(logical_height).max(1.0));
             let clamped_width = (logical_width * dpr_f32).round().max(1.) as u32;
             let clamped_height = (logical_height * dpr_f32).round().max(1.) as u32;
 
@@ -452,44 +441,6 @@ impl WebWindowInner {
         Some(result)
     }
 
-    pub(crate) fn pan(&self) {
-        if self.still_scale.get() <= 1.0 { return; }
-        self.motion.set(true);
-        self.arm_restore();
-    }
-
-    fn arm_restore(&self) {
-        if let Some(timer) = self.restore_timer.take() {
-            self.browser_window.clear_timeout_with_handle(timer);
-        }
-        if let Some(callback) = self.restore_callback.borrow().as_ref() {
-            let id = self.browser_window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                callback.as_ref().unchecked_ref(), 175).ok();
-            self.restore_timer.set(id);
-        }
-    }
-
-    // One backing pixel per CSS pixel while panning bounds the number of
-    // fragments queued behind the finger. No timer drives presentation.
-    fn update_pan_scale(&self) -> bool {
-        let scale = self.still_scale.get();
-        let target = if self.motion.get() { scale.min(1.) } else { scale };
-        let size = {
-            let mut s = self.state.borrow_mut();
-            if target == s.scale_factor || s.bounds.size.width <= px(0.) || s.bounds.size.height <= px(0.) {
-                return false;
-            }
-            s.scale_factor = target;
-            s.bounds.size
-        };
-        self.pending_physical_size.set(Some((
-            (f32::from(size.width) * target).round().max(1.) as u32,
-            (f32::from(size.height) * target).round().max(1.) as u32,
-        )));
-        self.with_callback(|c| &mut c.resize, |f| f(size, target));
-        true
-    }
-
     fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
         let this = Rc::clone(self);
         let closure = Closure::new(move || {
@@ -498,13 +449,12 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
-            let resized = this.update_pan_scale();
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
                     callback(RequestFrameOptions {
-                        require_presentation: resized,
-                        force_render: resized,
+                        require_presentation: false,
+                        force_render: false,
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
@@ -643,9 +593,6 @@ impl WebWindowInner {
 
 impl Drop for WebWindow {
     fn drop(&mut self) {
-        if let Some(id) = self.inner.restore_timer.take() {
-            self.inner.browser_window.clear_timeout_with_handle(id);
-        }
         // Cancel the pending requestAnimationFrame callback before
         // `_raf_closure` is freed, and disconnect the resize observer before
         // `_resize_observer_closure` is freed; a late invocation of either
@@ -1042,32 +989,38 @@ impl PlatformWindow for WebWindow {
                 self.inner.canvas.set_height(height);
             }
 
-            let mut state = self.inner.state.borrow_mut();
-            state.renderer.update_drawable_size(Size {
-                width: DevicePixels(width as i32),
-                height: DevicePixels(height as i32),
-            });
-            drop(state);
+            if let Renderer::Gpu(renderer) = &mut self.inner.state.borrow_mut().renderer {
+                renderer.update_drawable_size(Size {
+                    width: DevicePixels(width as i32),
+                    height: DevicePixels(height as i32),
+                });
+            }
         }
 
-        self.inner.state.borrow_mut().renderer.draw(scene);
-        if self.inner.motion.get() { self.inner.arm_restore(); }
+        match &mut self.inner.state.borrow_mut().renderer {
+            Renderer::Canvas(renderer) => renderer.draw(scene),
+            Renderer::Gpu(renderer) => {
+                renderer.draw(scene);
+            }
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.inner.state.borrow().renderer.sprite_atlas().clone()
+        match &self.inner.state.borrow().renderer {
+            Renderer::Canvas(renderer) => renderer.atlas.clone(),
+            Renderer::Gpu(renderer) => renderer.sprite_atlas().clone(),
+        }
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        self.inner
-            .state
-            .borrow()
-            .renderer
-            .supports_dual_source_blending()
+        matches!(&self.inner.state.borrow().renderer, Renderer::Gpu(r) if r.supports_dual_source_blending())
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.inner.state.borrow().renderer.gpu_specs()
+        match &self.inner.state.borrow().renderer {
+            Renderer::Canvas(_) => None,
+            Renderer::Gpu(renderer) => renderer.gpu_specs(),
+        }
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}

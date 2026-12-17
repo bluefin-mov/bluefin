@@ -25,7 +25,7 @@ const browser = await chromium.launch({ args: [
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
 ] })
 try {
-  const ctx = await browser.newContext({ serviceWorkers: 'block', viewport: {width: 390,height: 844}, isMobile: true, hasTouch: true })
+  const ctx = await browser.newContext({ serviceWorkers: 'block', viewport: {width: 390,height: 844}, deviceScaleFactor: 3, isMobile: true, hasTouch: true })
   const page = await ctx.newPage()
   const cdp = await ctx.newCDPSession(page)
   await cdp.send('WebAuthn.enable')
@@ -173,7 +173,18 @@ try {
     const glide = await page.evaluate(async () => {
       const canvas = document.querySelector('canvas')
       const raf = window.requestAnimationFrame
-      const frame = () => new Promise(resolve => raf.call(window, resolve))
+      const density = () => {
+        const box = canvas.getBoundingClientRect()
+        if (Math.abs(canvas.width - box.width * devicePixelRatio) > 1 ||
+            Math.abs(canvas.height - box.height * devicePixelRatio) > 1) {
+          throw new Error('Unexpected change in backing density')
+        }
+      }
+      density()
+      const frame = async () => {
+        await new Promise(resolve => raf.call(window, resolve))
+        density()
+      }
       let requests = 0
       window.requestAnimationFrame = callback => {
         ++requests
@@ -189,6 +200,7 @@ try {
           })
           Object.defineProperty(event, 'timeStamp', { value:start + ms })
           canvas.dispatchEvent(event)
+          density()
         }
         await frame()
         await frame()

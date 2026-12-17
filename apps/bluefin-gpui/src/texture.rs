@@ -24,7 +24,7 @@ pub fn page_tile(dark: bool) -> Arc<RenderImage> {
         .to_rgba8();
     for pixel in tile.pixels_mut() {
         for (component, wash) in pixel.0.iter_mut().zip([247u16, 249, 255]) {
-            *component = ((u16::from(*component) * 30 + wash * 225 + 127) / 255) as u8;
+            *component = ((u16::from(*component) * 180 + wash * 75 + 127) / 255) as u8;
         }
     }
     super::image_for(tile)

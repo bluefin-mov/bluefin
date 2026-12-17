@@ -26,8 +26,8 @@ pub(crate) async fn store_item(
 // browsers to play media but prohibit cross-origin reads of the feed. Their
 // reviewed snapshot uses exactly the same enclosure checks as live RSS.
 fn entry(show: &Listing, title: &str, file: &str, date: &str, seconds: u64) -> serde_json::Value {
-    let publisher = show.publisher;
-    let media = if matches!(publisher.format, super::Format::Mp3) {
+    let directory = show.publisher.map_or("", |show| show.directory);
+    let media = if matches!(show.format(), super::Format::Mp3) {
         "audio"
     } else {
         "video"
@@ -38,10 +38,23 @@ fn entry(show: &Listing, title: &str, file: &str, date: &str, seconds: u64) -> s
         % 9_000_000_000_000_000
         + 1;
     serde_json::json!({"kind":"podcast-episode","trackId":id,"trackName":title,"collectionId":show.id,
-        "episodeContentType":media,"episodeUrl":format!("{}{file}",publisher.directory),
+        "episodeContentType":media,"episodeUrl":format!("{}{file}",directory),
         "releaseDate":date,"trackTimeMillis":seconds.saturating_mul(1000)})
 }
 fn parse(show: &Listing, bytes: &[u8]) -> Result<Vec<Episode>, String> {
+    // Large publisher feeds can span years. On bounded reads keep only
+    // complete RSS items. Never interpret a partial enclosure.
+    let repaired;
+    let bytes = if show.publisher.is_none() && bytes.len() == MAX_BYTES {
+        let end = bytes
+            .windows(7)
+            .rposition(|w| w == b"</item>")
+            .ok_or(UNAVAILABLE)?;
+        repaired = [&bytes[..end + 7], b"</channel></rss>"].concat();
+        &repaired
+    } else {
+        bytes
+    };
     let text = std::str::from_utf8(bytes).map_err(|_| UNAVAILABLE)?;
     let doc = roxmltree::Document::parse_with_options(
         text,
@@ -60,7 +73,7 @@ fn parse(show: &Listing, bytes: &[u8]) -> Result<Vec<Episode>, String> {
         let field = |name: &str| child(name).and_then(|n| n.text()).unwrap_or("").trim();
         let Some(file) = child("enclosure")
             .and_then(|n| n.attribute("url"))
-            .and_then(|url| url.strip_prefix(show.publisher.directory))
+            .and_then(|url| url.strip_prefix(show.publisher.map_or("", |p| p.directory)))
         else {
             continue;
         };
@@ -103,8 +116,10 @@ fn cached(show: &Listing) -> Result<Vec<Episode>, String> {
     )
 }
 pub(super) async fn load(show: Listing) -> Result<Vec<Episode>, String> {
-    if (!cfg!(target_family = "wasm") || show.publisher.feed.starts_with("https://www3.nhk.or.jp/"))
-        && let Ok(bytes) = read(show.publisher.feed).await
+    if (show.publisher.is_none()
+        || !cfg!(target_family = "wasm")
+        || show.feed().starts_with("https://www3.nhk.or.jp/"))
+        && let Ok(bytes) = read(show.feed()).await
         && let Ok(rows) = parse(&show, &bytes)
     {
         return Ok(rows);
@@ -129,7 +144,7 @@ fn every_snapshot_is_playable_and_an_untrusted_feed_cannot_switch_hosts() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn read(url: &str) -> Result<Vec<u8>, String> {
+pub(super) async fn read(url: &str) -> Result<Vec<u8>, String> {
     let mut response = bluefin_universal::protocol::client()
         .get(url)
         .timeout(std::time::Duration::from_secs(10))
@@ -170,7 +185,7 @@ async fn read(url: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_family = "wasm")]
-async fn read(url: &str) -> Result<Vec<u8>, String> {
+pub(super) async fn read(url: &str) -> Result<Vec<u8>, String> {
     use wasm_bindgen::prelude::*;
     #[wasm_bindgen(inline_js = r#"
         export async function podcastDirectory(url, limit, controller) {
@@ -179,14 +194,19 @@ async fn read(url: &str) -> Result<Vec<u8>, String> {
                 const response = await fetch(url, {credentials:'omit', referrerPolicy:'no-referrer', cache:'no-store',
                     redirect:'error', signal:controller.signal})
                 const mime = response.headers.get('Content-Type')?.split(';')[0]
+                const rss = ['application/rss+xml','text/xml','application/xml'].includes(mime)
                 if (!response.ok || !['text/xml','application/xml','application/rss+xml','application/json','text/javascript','application/javascript'].includes(mime)
-                    || Number(response.headers.get('Content-Length')) > limit) throw Error()
+                    || (!rss && Number(response.headers.get('Content-Length')) > limit)) throw Error()
                 const reader = response.body.getReader()
                 const result = new Uint8Array(limit)
                 let length = 0
                 for (;;) {
                     const {value,done} = await reader.read()
                     if (done) return result.subarray(0, length)
+                    if (rss && value.length >= limit - length) {
+                        result.set(value.subarray(0, limit-length),length)
+                        return result
+                    }
                     if (value.length > limit - length) throw Error()
                     result.set(value, length)
                     length += value.length

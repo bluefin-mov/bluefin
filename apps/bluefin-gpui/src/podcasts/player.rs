@@ -242,6 +242,33 @@ impl Bluefin {
                     ),
             ),
         );
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if tile.source == SOURCE
+            && host::can_save_media()
+            && let Some(key) = tile.parent.as_ref()
+            && let Some(show) = self
+                .podcasts
+                .show
+                .as_ref()
+                .filter(|show| show.tile.id == *key)
+            && let Some(stream) = tile.plan["streamUrl"].as_str()
+            && show.allows_media(stream)
+        {
+            let url = stream.to_owned();
+            let file = format!(
+                "{}.{}",
+                tile.id,
+                if matches!(show.format(), Format::Mp3) {
+                    "mp3"
+                } else {
+                    "mp4"
+                }
+            );
+            page = page.child(
+                self.button("save-episode", "Download episode", PAPER)
+                    .on_click(cx.listener(move |_, _, _, _| host::save_media(&url, "", &file))),
+            );
+        }
         if finished {
             let rows = self.results();
             let next = rows

@@ -112,7 +112,7 @@ footer { display: flex; flex-wrap: wrap; gap: 1.25rem; font-size: .9rem; padding
 a { color: inherit }
 @media (prefers-color-scheme: light) {
   .signature { color: var(--navy) }
-  :root { --ink: var(--navy); --paper: #f0f4f8; --grain: url(silver.png); --edge: #07182848 }
+  :root { --ink: var(--navy); --paper: #c1c9d0; --grain: url(silver.png); --edge: #07182848 }
   #unlock, .done { border-color: #07182850 }
   .identity::before { background: radial-gradient(ellipse closest-side,transparent 0%,#8088a548 45%,transparent) }
 }

@@ -28,7 +28,13 @@ async function openApp(page) {
     const url = new URL(req.url())
     const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
     if (req.method() !== 'GET' || url.search || req.postData() || req.headers().cookie ||
-        req.headers().authorization || !existsSync(join(root, path))) return route.abort()
+        req.headers().authorization) return route.abort()
+    if (path === 'catalog/country' || /^catalog\/art\/(movie|tv)\/[1-9]\d{0,9}$/.test(path) || /^catalog\/watch\/(movie|tv)\/[1-9]\d{0,9}\/[A-Z]{2}$/.test(path)) {
+      if (live) return route.continue()
+      if (path === 'catalog/country') return route.fulfill({ body: 'US', contentType: 'application/octet-stream' })
+      return route.fulfill({ status: 503, body: '' })
+    }
+    if (!existsSync(join(root, path))) return route.abort()
     if (live) return route.continue()
     return route.fulfill({ path: join(root, path), headers, contentType: mime[extname(path)] || 'application/octet-stream' })
   })
@@ -153,7 +159,7 @@ async function exercise(page, name, shot) {
       await shot(kind + '-availability')
       await page.keyboard.press('Escape')
       await page.waitForTimeout(750)
-      await pageOf(24, () => tap(80,503))
+      await pageOf(24, () => tap(80,kind === 'television' ? 472 : 486))
       await shot(kind + '-more')
     }
     return

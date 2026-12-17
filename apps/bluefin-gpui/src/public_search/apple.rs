@@ -149,6 +149,20 @@ pub(crate) fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
     {
         metadata.push(date.format("%Y").to_string());
     }
+    if let Some(currency) = entry["currency"]
+        .as_str()
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase()))
+        && let Some(amount) = entry[if shelf == Shelf::Books {
+            "price"
+        } else {
+            "collectionPrice"
+        }]
+        .as_f64()
+        .filter(|n| (0.0..=1000000.).contains(n))
+        && let Ok(market) = bluefin_catalog::CountryCode::parse(country)
+    {
+        metadata.push(format!("{market} · {currency} {amount}"));
+    }
     let mut description = metadata.join(" · ");
     let body = summary(entry["description"].as_str().unwrap_or_default());
     if !body.is_empty() {
