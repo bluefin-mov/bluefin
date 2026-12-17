@@ -14,6 +14,10 @@ const origin = 'https://bluefin.mov'
 const live = process.argv[2] === '--live'
 const site = live ? null : resolve(process.argv[2])
 const manual = process.argv.includes('--manual')
+// A manual code first has to resolve the invitation at the issuer. The
+// full QR can be saved even if the issuing page has already gone away.
+const resume = process.argv.includes('--resume')
+assert(!(resume && manual), 'Run --resume with the self-contained QR')
 const headers = {}
 if (site) for (const rule of readFileSync(join(site,'_headers'),'utf8').split('\n').slice(1)) {
   if (!rule.startsWith('  ')) break
@@ -115,6 +119,7 @@ async function run() {
     })
     assert(copied === initial.key, 'Displayed code did not match the invitation')
   }
+  if (resume) await a.goto('about:blank')
   const b = await fresh(manual?'':link.slice(origin.length+1))
   if (manual) {
     await b.touchscreen.tap(307,29)
@@ -127,6 +132,15 @@ async function run() {
     await wait(500)
     await b.touchscreen.tap(118,674) // Connect
   } else await b.keyboard.press('Enter')
+  if (resume) {
+    await wait(3500)
+    const saved = await Promise.race([state(b), wait(1500).then(()=>null)])
+    assert(saved?.pending && !saved.paired && !saved.libraries, 'Cannot read the saved request while issuer is closed')
+    console.log('Pending request readable while issuer is closed')
+    await a.goto(origin+'/')
+    await unlock(a)
+    console.log('Reopened the issuing profile to Home without revisiting Connect')
+  }
   for(let i=0;i<60;i++) {
     await wait(650)
     const rows = await Promise.all([state(a),state(b)]).catch(()=>[])

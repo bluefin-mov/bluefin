@@ -673,7 +673,11 @@ impl Settings {
                 } else if v.expired {
                     rows.push(Row::action("Clear expired request", "", Op::ClearExpired));
                 } else if v.pending {
-                    rows.push(Row::action("Resume connection", "", Op::Resume));
+                    if cfg!(all(target_family = "wasm", feature = "static-site")) {
+                        rows.push(Row::action("Check connection", "", Op::Retry));
+                    } else {
+                        rows.push(Row::action("Resume connection", "", Op::Resume));
+                    }
                 } else {
                     let code = &self.pairing.code;
                     rows.push(Row::action(
@@ -713,7 +717,9 @@ impl Settings {
                 if v.busy && !self.pairing.preparing {
                     rows.push(Row::text("Connecting…", ""));
                 }
-                if !self.pairing.error.is_empty() || !v.message.is_empty() {
+                if (!self.pairing.error.is_empty() || !v.message.is_empty())
+                    && !(v.pending && cfg!(all(target_family = "wasm", feature = "static-site")))
+                {
                     rows.push(Row::action("Refresh connection", "", Op::Retry));
                 }
                 for (id, label) in &v.libraries {
@@ -1711,7 +1717,7 @@ impl Bluefin {
                 page = page.child(
                     div()
                         .text_sm()
-                        .child("Request saved. Connection resumes when both devices are online."),
+                        .child("Request saved. You can keep browsing. Pairing resumes when both devices are online."),
                 );
             } else if let Some(code) = bluefin_universal::connect::compare_received(&pairing.code) {
                 page = page.child(comparison("Compare before connecting", code));

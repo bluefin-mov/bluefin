@@ -134,6 +134,9 @@ fn failure(error: Error) -> String {
 thread_local! {
     static OWNER:RefCell<Option<Owner>>=const {RefCell::new(None)};
     static BUSY:Cell<bool>=const {Cell::new(false)};
+    // A claim can outlast a UI poll if the issuer is asleep. Only expose
+    // the committed, public recipient view while the network owns the journal.
+    static CLAIM_VIEW:RefCell<Option<(bool, Value)>>=const {RefCell::new(None)};
     static RETIRED:Cell<bool>=const {Cell::new(false)};
     static PUMP_RUNNING:Cell<bool>=const {Cell::new(false)};
 }
@@ -157,6 +160,7 @@ impl Operation {
 }
 impl Drop for Operation {
     fn drop(&mut self) {
+        CLAIM_VIEW.with(|view| view.borrow_mut().take());
         BUSY.with(|b| b.set(false));
     }
 }
@@ -526,15 +530,21 @@ impl Owner {
         let policy = RelayPolicy::allowlist(admitted_relays.clone()).map_err(failure)?;
         ensure_current()?;
         let identity = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
-        let (state, peer) = claim(
+        if self.profile.issuer_state.is_none()
+            && let Ok(view) = self.view()
+        {
+            CLAIM_VIEW.with(|current| *current.borrow_mut() = Some((self.remember, view)));
+        }
+        let receipt = claim(
             &pending.invitation,
             &identity,
             policy,
             pending.request_id,
             action,
         )
-        .await
-        .map_err(failure)?;
+        .await;
+        CLAIM_VIEW.with(|view| view.borrow_mut().take());
+        let (state, peer) = receipt.map_err(failure)?;
         if peer != pending.peer() {
             return Err("The claimed device identity changed.".into());
         }
@@ -797,6 +807,15 @@ pub(crate) async fn dispatch_for_screen(
             ensure_current()?;
             if !BUSY.with(Cell::get) {
                 break;
+            }
+            if let Some(view) = CLAIM_VIEW.with(|current| {
+                current
+                    .borrow()
+                    .as_ref()
+                    .filter(|(stored, _)| *stored == remember)
+                    .map(|(_, view)| view.clone())
+            }) {
+                return Ok(view);
             }
             n0_future::time::sleep(Duration::from_millis(50)).await;
         }
