@@ -6,19 +6,27 @@ mod attached;
 mod availability;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod browser_files;
+mod cabinets;
 mod catalog;
 mod channels;
 mod dismiss;
 mod editions;
 mod guide;
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+mod history;
 mod live_probe;
 #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
 mod local_media;
+mod mini;
 mod podcasts;
 mod progress;
 mod public_search;
 mod quality;
+#[cfg(target_family = "wasm")]
+mod radio_audio;
+mod receiver;
 mod requests;
+mod room;
 mod search;
 mod search_categories;
 mod series;
@@ -44,6 +52,7 @@ mod motion;
 mod navigation;
 #[cfg(all(test, feature = "render-tests"))]
 mod navigation_audit;
+mod shelves;
 mod strip;
 mod surface;
 use navigation::{Entry, Layout};
@@ -134,6 +143,9 @@ fn nav_icon(shelf: Shelf) -> gpui::Svg {
         Shelf::Guide => {
             "M11.95 12h.1M8.7 8.6a4.8 4.8 0 0 0 0 6.8M15.3 8.6a4.8 4.8 0 0 1 0 6.8M5.4 5.3a9.4 9.4 0 0 0 0 13.4M18.6 5.3a9.4 9.4 0 0 1 0 13.4"
         }
+        Shelf::Radio => {
+            "M4 8 19 2M4 8h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2M11 14.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M14 12h5M14 15h5M14 18h2"
+        }
         Shelf::Search => "M16.2 16.2 21 21M18.2 10.6a7.6 7.6 0 1 1-15.2 0 7.6 7.6 0 1 1 15.2 0",
         Shelf::Sources => "M3 7c0-5 18-5 18 0s-18 5-18 0v10c0 5 18 5 18 0V7M3 12c0 5 18 5 18 0",
         Shelf::Settings => {
@@ -175,6 +187,13 @@ struct Bluefin {
     dismiss_video: bool,
     #[cfg(target_family = "wasm")]
     library_video: Option<host::LibraryVideo>,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    trail: history::Trail,
+    presented: bool,
+    mini_pull: mini::Contact,
+    cabinets: cabinets::Cabinets,
+    tuner: receiver::Tuner,
+    room: room::Room,
     pull: dismiss::Pull,
     slide: dismiss::Slide,
     extra_checks: u8,
@@ -184,6 +203,9 @@ struct Bluefin {
     focus: FocusHandle,
     scroll: ScrollHandle,
     rails: surface::Rails,
+    shelves: shelves::Layout,
+    #[cfg(not(target_family = "wasm"))]
+    tuning: Option<instance::Job<Tile>>,
     rail_focus: Option<surface::Target>,
     feature_choice: usize,
     feature_index: usize,
@@ -268,6 +290,13 @@ impl Bluefin {
             dismiss_video: false,
             #[cfg(target_family = "wasm")]
             library_video: None,
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            trail: history::Trail::listen(cx),
+            presented: false,
+            mini_pull: Default::default(),
+            cabinets: Default::default(),
+            tuner: Default::default(),
+            room: Default::default(),
             pull: Default::default(),
             slide: Default::default(),
             #[cfg(target_family = "wasm")]
@@ -308,6 +337,9 @@ impl Bluefin {
             menu_slot: None,
             scroll: ScrollHandle::new(),
             rails: Default::default(),
+            shelves: shelves::Layout::load(),
+            #[cfg(not(target_family = "wasm"))]
+            tuning: None,
             rail_focus: None,
             preferred_column: 0,
             feature_choice: 0,
@@ -365,6 +397,7 @@ impl Bluefin {
         self.shuffle.focus = None;
         self.scroll = ScrollHandle::new();
         self.rails.clear();
+        self.shelves.reset();
         self.feature_choice = 0;
         self.preferred_column = 0;
         self.rail_focus = None;
@@ -375,6 +408,10 @@ impl Bluefin {
         }
         self.data_pending = true;
         self.previews.leave();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.tuning = None;
+        }
         self.guide.directory.cancel_tuning();
         if let Some(i) = editions::index(self.shelf) {
             self.editions[i].leave();
@@ -524,6 +561,18 @@ impl Bluefin {
             self.error = "This title is unavailable with the current source choices.".into();
             return;
         }
+        #[cfg(not(target_family = "wasm"))]
+        if tile.shelf == Shelf::Radio {
+            self.tuning = Some(instance::run(async move {
+                let stream = bluefin_catalog::external_sources::public_url(
+                    tile.plan["streamUrl"].as_str().unwrap_or_default(),
+                )?;
+                bluefin_catalog::external_sources_http::resolve_public(&stream).await?;
+                Ok(tile)
+            }));
+            self.changed(cx);
+            return;
+        }
         if tile.source == "iptv-org" {
             if let Err(e) = self.guide.directory.tune(&prefs, tile) {
                 self.error = e
@@ -570,6 +619,7 @@ impl Bluefin {
         #[cfg(target_family = "wasm")]
         {
             self.library_video = None;
+            self.cabinets.allow_retry();
         }
         self.player = None;
         self.playing = None;
@@ -1210,6 +1260,8 @@ impl Bluefin {
                 format!("Search my library by {facet}")
             } else if cfg!(target_os = "tvos") {
                 "Press Play/Pause to search".to_owned()
+            } else if self.shelf == Shelf::Radio {
+                "Station, call sign or frequency".to_owned()
             } else if self.shelf == Shelf::YouTube {
                 "Search YouTube".to_owned()
             } else if self.shelf == Shelf::Podcasts {
@@ -1557,7 +1609,9 @@ impl Bluefin {
             .min_w_0()
             .gap_4()
             .pb_4();
-        let groups = self.grouped(tiles);
+        let groups = self.display_groups(tiles);
+        let editable = self.shelf != Shelf::Home && !self.television;
+        let deck = shelves::Deck::new(groups.iter().map(|g| g.0.as_str()), &self.scroll);
         let columns = self.shelf == Shelf::Home
             && !self.television
             && stage_width >= 960.
@@ -1570,6 +1624,17 @@ impl Bluefin {
             && groups[1].1.iter().all(|t| t.shelf == Shelf::Music);
         let mut leading = None;
         for (index, (title, rows)) in groups.into_iter().enumerate() {
+            let mode = if editable {
+                self.shelves.mode(self.shelf, &title)
+            } else {
+                1
+            };
+            let topic = self.topic_name(&title);
+            let head = editable.then(|| self.shelf_header(&deck, index, title.clone(), ink, cx));
+            if mode == 0 {
+                page = page.children(head);
+                continue;
+            }
             let surface::Rail {
                 scroll: rail,
                 heading,
@@ -1591,224 +1656,326 @@ impl Bluefin {
                 .restrict_scroll_to_axis()
                 .track_scroll(&rail);
             let landscape = surface::landscape_row(&rows);
-            let book = surface::is_book(&rows) && !landscape;
+            let book = (surface::is_book(&rows) || rows.is_empty()) && !landscape;
             let ideal = if columns && index < 2 {
                 ((stage_width - 32.) / 6. - surface::GAP * 2. / 3.).floor()
             } else {
                 surface::card_width(book, compact, portrait)
             };
-            let distant = viewport.is_some_and(|page| page.distant(rail.bounds(), true));
-            let range = if distant {
-                // A single child retains both dimensions of the scrollable
-                // content, so a vertical trip never rewinds a horizontal rail.
+            let grid = mode == 3;
+            let two = mode == 2;
+            let stride = if two { 2 } else { 1 };
+            let window_width = f32::from(rail.bounds().size.width);
+            let available = if window_width > 0. {
+                window_width
+            } else {
+                (stage_width - 40.).max(1.)
+            };
+            let across =
+                (((available + surface::GAP) / (ideal + surface::GAP)).floor() as usize).max(1);
+            let ideal = if grid {
+                ((available + surface::GAP) / across as f32 - surface::GAP)
+                    .floor()
+                    .max(1.)
+            } else {
+                ideal
+            };
+            let slots = if grid {
+                rows.len().div_ceil(across)
+            } else {
+                rows.len().div_ceil(stride)
+            };
+            let distant =
+                viewport.is_some_and(|page| page.distant(rail.bounds(), true)) && !rows.is_empty();
+            let range = if grid {
+                row = row.flex_col();
+                let pitch = if self.shelf == Shelf::Books
+                    || rows
+                        .first()
+                        .is_some_and(|t| surface::poster_title(t) && book)
+                {
+                    1.46
+                } else if book {
+                    1.
+                } else if rows.first().is_some_and(|t| series::direct(t)) {
+                    0.75
+                } else {
+                    9. / 16.
+                };
+                let height = ideal * pitch + 48.;
+                let visible =
+                    viewport.map_or(0..slots, |page| page.lines(rail.bounds(), slots, height));
+                if visible.start > 0 {
+                    row = row.child(surface::vertical_space(visible.start, height));
+                }
+                if slots > visible.end {
+                    row = row.pb(px((slots - visible.end) as f32 * (height + surface::GAP)));
+                }
+                visible
+            } else if distant {
                 row = row.h(rail.bounds().size.height);
                 0..0
             } else {
-                surface::visible_range(&rail, rows.len(), ideal)
+                surface::visible_range(&rail, slots, ideal)
             };
-            let remaining = rows.len() - range.end;
-            if range.start > 0 {
+            let remaining = slots - range.end;
+            let near_end = if grid {
+                remaining == 0 && slots > 0 && !distant
+            } else {
+                !distant && remaining == 0 && rail.offset().x < px(-5.)
+            };
+            if range.start > 0 && !grid {
                 row = row.child(surface::spacer(range.start, ideal));
             }
-            for t in &rows[range] {
-                let t = *t;
-                let action = surface::Target::from(t);
-                let secondary = action.clone();
-                let details = action.clone();
-                let width = ideal;
-                let print = t.shelf == Shelf::Books || (book && surface::poster_title(t));
-                let artist = t.category == "MusicArtist";
-                let height = if landscape && series::direct(t) {
-                    width * 0.75
-                } else if print {
-                    width * 1.46
-                } else if book {
-                    width
-                } else {
-                    width * (9. / 16.)
-                };
-                let mut cover = div()
-                    .relative()
+            let batch = if grid { across } else { stride };
+            for slot in range {
+                let mut line = div()
                     .flex()
-                    .flex_col()
-                    .justify_between()
-                    .w_full()
-                    .h(px(height))
-                    .rounded(px(17.))
-                    .overflow_hidden()
-                    .bg(rgb(PERIWINKLE))
-                    .text_color(rgb(NAVY));
-                let wide = (!book && surface::poster_title(t) && t.source == attached::SOURCE)
-                    .then(|| format!("{}{}", attached::WIDE, t.id));
-                let artwork = if let Some(key) = wide.as_ref() {
-                    cover = cover
-                        .when_some(self.previews.visible_url(key.clone(), cx), |d, layer| {
-                            d.child(layer)
-                        });
-                    self.previews.image_url(key).or_else(|| self.artwork(t))
-                } else if print {
-                    self.poster(t).or_else(|| self.artwork(t))
-                } else {
-                    self.artwork(t)
-                };
-                if let Some(art) = artwork {
-                    cover = cover.bg(rgba((PERIWINKLE << 8) | 28));
-                    if artist {
-                        cover = cover.rounded_full().child(
-                            img(art)
-                                .size_full()
-                                .rounded_full()
-                                .object_fit(ObjectFit::Cover),
-                        );
+                    .flex_none()
+                    .gap(px(surface::GAP))
+                    .when(two, |d| d.flex_col());
+                for t in &rows[slot * batch..((slot + 1) * batch).min(rows.len())] {
+                    let t = *t;
+                    let action = surface::Target::from(t);
+                    let secondary = action.clone();
+                    let details = action.clone();
+                    let width = ideal;
+                    let print = t.shelf == Shelf::Books || (book && surface::poster_title(t));
+                    let artist = t.category == "MusicArtist";
+                    let height = if landscape && series::direct(t) {
+                        width * 0.75
+                    } else if print {
+                        width * 1.46
+                    } else if book {
+                        width
                     } else {
-                        cover = cover.child(cinema::fitted(art, width, height).rounded(px(17.)));
-                    }
-                } else {
-                    cover = cover
-                        .when(
-                            wide.is_none()
-                                || wide.as_ref().is_some_and(|key| self.previews.failed(key)),
-                            |d| {
-                                d.when_some(self.previews.visible(t, cx), |d, layer| d.child(layer))
-                            },
-                        )
-                        .child(jacket::jacket(t, width, height));
-                }
-                cover = cover.when_some(material::progress(t), |d, p| d.child(material::bar(p)));
-                let direct = matches!(
-                    t.action,
-                    Action::Play | Action::Browse | Action::Chapters | Action::Read
-                );
-                let control = if direct {
-                    div()
-                        .id("shelf-info")
-                        .size(px(44.))
+                        width * (9. / 16.)
+                    };
+                    let mut cover = div()
+                        .relative()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .child(info_icon().size(px(23.)).text_color(rgb(SILVER)))
-                } else {
-                    div()
-                        .id("shelf-action")
-                        .rounded_full()
-                        .px_3()
-                        .py_1()
-                        .text_sm()
-                        .text_color(rgb(SILVER))
-                        .child(t.action.label())
-                };
-                if !direct && !self.television
-                    || self.television && self.rail_focus.as_ref().is_some_and(|f| f.matches(t))
-                {
-                    cover = cover.child(
-                        control
-                            .absolute()
-                            .bottom(px(if material::progress(t).is_some() {
-                                14.
-                            } else {
-                                4.
-                            }))
-                            .right(px(4.))
-                            .bg(rgba((NAVY << 8) | 215))
+                        .flex_col()
+                        .justify_between()
+                        .w_full()
+                        .h(px(height))
+                        .rounded(px(17.))
+                        .overflow_hidden()
+                        .bg(rgb(PERIWINKLE))
+                        .text_color(rgb(NAVY));
+                    let wide = (!book && surface::poster_title(t) && t.source == attached::SOURCE)
+                        .then(|| format!("{}{}", attached::WIDE, t.id));
+                    let artwork = if let Some(key) = wide.as_ref() {
+                        cover = cover
+                            .when_some(self.previews.visible_url(key.clone(), cx), |d, layer| {
+                                d.child(layer)
+                            });
+                        self.previews.image_url(key).or_else(|| self.artwork(t))
+                    } else if print {
+                        self.poster(t).or_else(|| self.artwork(t))
+                    } else {
+                        self.artwork(t)
+                    };
+                    if let Some(art) = artwork {
+                        cover = cover.bg(rgba((PERIWINKLE << 8) | 28));
+                        if artist {
+                            cover = cover.rounded_full().child(
+                                img(art)
+                                    .size_full()
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Cover),
+                            );
+                        } else {
+                            cover =
+                                cover.child(cinema::fitted(art, width, height).rounded(px(17.)));
+                        }
+                    } else {
+                        cover = cover
+                            .when(
+                                wide.is_none()
+                                    || wide.as_ref().is_some_and(|key| self.previews.failed(key)),
+                                |d| {
+                                    d.when_some(self.previews.visible(t, cx), |d, layer| {
+                                        d.child(layer)
+                                    })
+                                },
+                            )
+                            .child(jacket::jacket(t, width, height));
+                    }
+                    cover =
+                        cover.when_some(material::progress(t), |d, p| d.child(material::bar(p)));
+                    let direct = matches!(
+                        t.action,
+                        Action::Play | Action::Browse | Action::Chapters | Action::Read
+                    );
+                    let control = if direct {
+                        div()
+                            .id("shelf-info")
+                            .size(px(44.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .child(info_icon().size(px(23.)).text_color(rgb(SILVER)))
+                    } else {
+                        div()
+                            .id("shelf-action")
+                            .rounded_full()
+                            .px_3()
+                            .py_1()
+                            .text_sm()
+                            .text_color(rgb(SILVER))
+                            .child(t.action.label())
+                    };
+                    if !direct && !self.television
+                        || self.television && self.rail_focus.as_ref().is_some_and(|f| f.matches(t))
+                    {
+                        cover = cover.child(
+                            control
+                                .absolute()
+                                .bottom(px(if material::progress(t).is_some() {
+                                    14.
+                                } else {
+                                    4.
+                                }))
+                                .right(px(4.))
+                                .bg(rgba((NAVY << 8) | 215))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.select_target(&secondary, direct, cx);
+                                    this.changed(cx);
+                                })),
+                        );
+                    }
+                    let focused =
+                        !self.in_menu && self.rail_focus.as_ref().is_some_and(|f| f.matches(t));
+                    if focused {
+                        cover = cover.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(17.))
+                                .when(artist, |d| d.rounded_full())
+                                .border(px(3.))
+                                .border_color(rgb(PERIWINKLE)),
+                        );
+                    }
+                    line = line.child(
+                        div()
+                            .id(action.element_id())
+                            .relative()
+                            .when(focused, |d| d.font_weight(FontWeight::BOLD))
+                            .hover(|d| d.opacity(0.87))
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w(px(width))
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .child(cover)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .gap_1()
+                                    .min_h(px(42.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .when(print, |d| {
+                                                        d.line_clamp(2).text_ellipsis()
+                                                    })
+                                                    .when(!print, |d| d.truncate())
+                                                    .text_size(px(if compact { 15. } else { 17. }))
+                                                    .line_height(px(21.))
+                                                    .child(t.title.clone()),
+                                            )
+                                            .when(!t.subtitle.is_empty() && !print, |d| {
+                                                d.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(13.))
+                                                        .text_color(rgba((ink << 8) | 203))
+                                                        .child(if t.shelf == Shelf::Live {
+                                                            t.category.clone()
+                                                        } else {
+                                                            t.subtitle.clone()
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .when(direct && !self.television, |d| {
+                                        d.child(
+                                            div()
+                                                .id("card-info")
+                                                .w(px(44.))
+                                                .h(px(44.))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .hover(|d| d.bg(rgba((ink << 8) | 22)))
+                                                .child(
+                                                    info_icon().size(px(21.)).text_color(rgb(ink)),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.select_target(&details, true, cx);
+                                                    this.changed(cx);
+                                                })),
+                                        )
+                                    }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.select_target(&secondary, direct, cx);
+                                this.select_target(&action, !direct, cx);
                                 this.changed(cx);
                             })),
                     );
                 }
-                let focused =
-                    !self.in_menu && self.rail_focus.as_ref().is_some_and(|f| f.matches(t));
-                if focused {
-                    cover = cover.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(17.))
-                            .when(artist, |d| d.rounded_full())
-                            .border(px(3.))
-                            .border_color(rgb(PERIWINKLE)),
-                    );
-                }
+                row = row.child(line);
+            }
+            if remaining > 0 && !grid {
+                row = row.child(surface::spacer(remaining, ideal));
+            }
+            let footer = self.topic_footer(&title, near_end, ink, cx);
+            if topic && slots == 0 {
+                let h = ideal
+                    * if self.shelf.cinema() || self.shelf == Shelf::Books {
+                        1.46
+                    } else {
+                        1.
+                    }
+                    + 48.;
+                let label = if footer.is_some() {
+                    "Finding stations…"
+                } else {
+                    "No results for this category."
+                };
+                let label = if self.shelf != Shelf::Radio && footer.is_some() {
+                    "Finding titles…"
+                } else {
+                    label
+                };
                 row = row.child(
                     div()
-                        .id(action.element_id())
-                        .relative()
-                        .when(focused, |d| d.font_weight(FontWeight::BOLD))
-                        .hover(|d| d.opacity(0.87))
-                        .flex()
-                        .flex_col()
+                        .w_full()
+                        .h(px(h * stride as f32))
                         .flex_none()
-                        .w(px(width))
-                        .gap(px(4.))
-                        .cursor_pointer()
-                        .child(cover)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .w_full()
-                                .gap_1()
-                                .min_h(px(42.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .when(print, |d| d.line_clamp(2).text_ellipsis())
-                                                .when(!print, |d| d.truncate())
-                                                .text_size(px(if compact { 15. } else { 17. }))
-                                                .line_height(px(21.))
-                                                .child(t.title.clone()),
-                                        )
-                                        .when(!t.subtitle.is_empty() && !print, |d| {
-                                            d.child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(13.))
-                                                    .text_color(rgba((ink << 8) | 203))
-                                                    .child(if t.shelf == Shelf::Live {
-                                                        t.category.clone()
-                                                    } else {
-                                                        t.subtitle.clone()
-                                                    }),
-                                            )
-                                        }),
-                                )
-                                .when(direct && !self.television, |d| {
-                                    d.child(
-                                        div()
-                                            .id("card-info")
-                                            .w(px(44.))
-                                            .h(px(44.))
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_full()
-                                            .hover(|d| d.bg(rgba((ink << 8) | 22)))
-                                            .child(info_icon().size(px(21.)).text_color(rgb(ink)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.select_target(&details, true, cx);
-                                                this.changed(cx);
-                                            })),
-                                    )
-                                }),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_target(&action, !direct, cx);
-                            this.changed(cx);
-                        })),
+                        .rounded(px(17.))
+                        .bg(rgba((ink << 8) | 12))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .child(label),
                 );
-            }
-            if remaining > 0 {
-                row = row.child(surface::spacer(remaining, ideal));
             }
             let section = div()
                 .flex()
@@ -1817,7 +1984,9 @@ impl Bluefin {
                 .min_w_0()
                 .flex_none()
                 .gap(px(11.));
-            let section = if distant && heading.get() > px(0.) {
+            let section = if let Some(head) = head {
+                section.child(head)
+            } else if distant && heading.get() > px(0.) {
                 section.child(div().flex_none().h(heading.get()))
             } else {
                 section.on_children_prepainted(move |bounds, _, _| {
@@ -1832,12 +2001,10 @@ impl Bluefin {
                         .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#).size(px(18.)).text_color(rgb(ink)))
                         .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.changed(cx);}))))
             };
-            let directory = rows
-                .first()
-                .is_some_and(|t| matches!(t.source.as_str(), requests::SOURCE | "apple-books"));
             let section = section
+                .id(format!("category-{index}"))
                 .child(row)
-                .when(directory, |d| d.children(self.world_navigation(ink, cx)));
+                .children(footer);
             if columns && index == 0 {
                 leading = Some(section.flex_1());
             } else if let Some(first) = leading.take() {
@@ -2229,7 +2396,7 @@ impl Bluefin {
         if self.shelf == Shelf::Podcasts
             || (matches!(
                 self.shelf,
-                Shelf::Search | Shelf::YouTube | Shelf::Books | Shelf::Audiobooks
+                Shelf::Search | Shelf::YouTube | Shelf::Books | Shelf::Audiobooks | Shelf::Radio
             ) && self.parent.is_none())
         {
             let field = self.search_field(ink, cx);
@@ -2337,7 +2504,7 @@ impl Bluefin {
         }
         if !home
             && self.parent.is_none()
-            && self.shelf != Shelf::Search
+            && !matches!(self.shelf, Shelf::Search | Shelf::Radio)
             && !(self.television && self.feature(&filtered).is_some())
         {
             let mut modes = div()
@@ -2551,51 +2718,6 @@ impl Bluefin {
             && self.preferences.source_enabled("internet-archive")
         {
             let page = &self.editions[i];
-            let mut topics = div()
-                .id("edition-subjects")
-                .w_full()
-                .flex()
-                .gap_2()
-                .flex_none()
-                .min_w_0()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&self.rails.handle("subjects"));
-            for (n, topic) in editions::TOPICS.into_iter().enumerate() {
-                let active = page.topic == topic;
-                topics = topics.child(
-                    div()
-                        .id(("subject", n))
-                        .flex_none()
-                        .px_3()
-                        .py_2()
-                        .cursor_pointer()
-                        .rounded_full()
-                        .text_sm()
-                        .bg(if active {
-                            rgba((PERIWINKLE << 8) | 255)
-                        } else {
-                            wash
-                        })
-                        .when(active, |d| d.text_color(rgb(NAVY)))
-                        .child(if n == 0 { "All subjects" } else { topic })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.editions[i].topic == topic {
-                                return;
-                            }
-                            this.items.retain(|t| {
-                                t.source != "internet-archive" || t.shelf != this.shelf
-                            });
-                            this.editions[i] = Default::default();
-                            this.editions[i].topic = topic;
-                            this.selected = 0;
-                            this.source.clear();
-                            this.reset_scroll();
-                            this.changed(cx);
-                        })),
-                );
-            }
-            header = header.child(topics);
             if page.loading() {
                 header = header.child(div().text_sm().child("Finding titles…"));
             } else if page.next.is_some() || !page.error.is_empty() {
@@ -2626,7 +2748,25 @@ impl Bluefin {
         if let Some(first) = self.feature(&filtered) {
             header = header.child(self.feature_card(first, stage, false, cx));
         }
-        header = header.children(self.world_controls(ink, cx));
+        if self.shelf == Shelf::Radio && self.world_shelf().is_some() {
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .child("Live simulcasts · Radio Browser"),
+                    )
+                    .child(
+                        self.button("radio-search", "Search stations", ink)
+                            .on_click(cx.listener(|ui, _, _, cx| ui.search_radio(cx))),
+                    ),
+            );
+        }
         if self.category_grid() {
             return self.search_shortcuts(list.child(header), stage.width, ink, cx);
         }
@@ -2662,6 +2802,7 @@ impl Bluefin {
             };
             header = header.child(div().p_3().child(hint));
         } else if filtered.is_empty()
+            && self.world_shelf().is_none()
             && !matches!(self.shelf, Shelf::Podcasts | Shelf::YouTube)
             && !editions::index(self.shelf)
                 .is_some_and(|i| self.editions[i].loading() || !self.editions[i].error.is_empty())
@@ -2693,7 +2834,7 @@ impl Bluefin {
         }
         list = list.child(header);
         let viewport = self.rails.viewport(&self.scroll, stage.width, stage.height);
-        if discovery && !filtered.is_empty() {
+        if discovery && (!filtered.is_empty() || self.world_shelf().is_some()) {
             return list
                 .child(
                     div()
@@ -2710,9 +2851,6 @@ impl Bluefin {
                             cx,
                         )),
                 )
-                .when(self.requests.rows.is_empty(), |d| {
-                    d.children(self.world_navigation(ink, cx))
-                })
                 .children(more_library)
                 .children(more_editions);
         }
@@ -2917,15 +3055,12 @@ impl Bluefin {
                 }));
             list = list.child(block.child(row));
         }
-        list.children(self.world_navigation(ink, cx))
-            .children(more_library)
-            .children(more_editions)
-            .child(
-                div()
-                    .py_3()
-                    .text_xs()
-                    .child("Publisher credits and source permissions accompany every title."),
-            )
+        list.children(more_library).children(more_editions).child(
+            div()
+                .py_3()
+                .text_xs()
+                .child("Publisher credits and source permissions accompany every title."),
+        )
     }
     fn request_guide(&mut self) {
         self.guide.programs.clear();
@@ -2972,10 +3107,7 @@ impl Bluefin {
             p.observe_video(cx);
         } else {
             if self.library_video.is_none()
-                && let Some(tile) = self
-                    .playing
-                    .as_ref()
-                    .filter(|t| t.shelf.cinema() || t.shelf == Shelf::Live)
+                && let Some(tile) = self.playing.as_ref().filter(|t| t.screen_media())
             {
                 self.library_video = host::LibraryVideo::attach(tile, cx);
             }
@@ -2988,7 +3120,27 @@ impl Bluefin {
             w.request_animation_frame();
         }
         let tile = self.playing.as_ref().unwrap();
-        let mut view = self.video_stage(tile, paused, finished, message, cx);
+        if tile.shelf == Shelf::Radio {
+            return self.receiver(w, cx);
+        }
+        let mut view = if tile.screen_media() && !self.television {
+            let aspect = self.picture_aspect();
+            self.room.select(&tile.id, aspect);
+            if self.room.heritage() {
+                self.cabinets.load(cabinets::Cabinet::Heritage, cx);
+            }
+            self.video_room(
+                tile,
+                paused,
+                finished && (tile.shelf == Shelf::Live || !message.is_empty()),
+                aspect,
+                moving,
+                w,
+                cx,
+            )
+        } else {
+            self.video_stage(tile, paused, finished, message, cx)
+        };
         if let Some(parent) = tile.parent.as_ref() {
             let siblings: Vec<_> = self
                 .items
@@ -3058,6 +3210,8 @@ impl Render for Bluefin {
             self.stop(w);
             self.data_pending = true;
         }
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        self.browser_navigation(w, cx);
         self.synchronize(cx);
         self.pairing_tick(w, cx);
         self.music_tick(w, cx);
@@ -3071,6 +3225,11 @@ impl Render for Bluefin {
                 w.dismiss_virtual_keyboard();
             }
         }
+        #[cfg(not(target_os = "tvos"))]
+        if self.player.is_some() && !self.presented && !self.television && !motion::reduced(cx) {
+            self.slide.open(motion::now());
+        }
+        self.presented = self.player.is_some();
         #[cfg(not(target_os = "tvos"))]
         if let Some(layer) = self.moving_player(w, cx) {
             return layer;
@@ -3134,7 +3293,7 @@ impl Bluefin {
                 || size.height < px(540.)
                 || search_input::touch_first());
         let floating = !self.music.docked()
-            && !(behind && self.music.expanded())
+            && !behind
             && !side
             && !nav.top
             && (self.shelf != Shelf::Guide || floating_guide || self.detail.is_some())
@@ -3168,6 +3327,18 @@ impl Bluefin {
         };
         if playing {
             let playback = self.playback(w, layer == Layer::Card, cx);
+            if !self.television
+                && self
+                    .playing
+                    .as_ref()
+                    .is_some_and(|t| t.shelf == Shelf::Radio || t.screen_media())
+            {
+                return root
+                    .relative()
+                    .bg(rgb(0x020609))
+                    .child(div().absolute().inset_0().bg(self.room.wall()))
+                    .child(playback);
+            }
             #[cfg(not(target_os = "tvos"))]
             let root = root.when(self.is_recording(), |d| {
                 d.when(layer != Layer::Card, |d| {

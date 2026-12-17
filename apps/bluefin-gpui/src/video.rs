@@ -4,7 +4,7 @@ use super::*;
 
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 impl instance::Player {
-    fn video_status(&self) -> bluefin_universal::service::Status {
+    pub(super) fn video_status(&self) -> bluefin_universal::service::Status {
         match self {
             Self::Public(p) => p.0.snapshot(),
             Self::Library(p, _) => p.snapshot(),
@@ -37,6 +37,9 @@ fn output_width() -> f32 {
 
 /// The OS receives a title or a public playback request, never a library lease.
 pub(crate) fn output_buttons() -> gpui::Div {
+    outputs(true)
+}
+fn outputs(_include_route: bool) -> gpui::Div {
     let row = div().flex().items_center().flex_none();
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     let row = {
@@ -49,7 +52,7 @@ pub(crate) fn output_buttons() -> gpui::Div {
         };
         row.when(host::can_share(), |d| d.child(button("share-title",
             "M12 15V2m-5 5 5-5 5 5M7 10H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-2", host::share)))
-            .when(host::can_route(), |d| d.child(button("play-on-device",
+            .when(_include_route && host::can_route(), |d| d.child(button("play-on-device",
             "M5 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-1M12 13l7 8H5z", host::route)))
     };
     row
@@ -254,5 +257,55 @@ impl Bluefin {
                         .child(note),
                 ),
         )
+    }
+}
+
+impl Bluefin {
+    // The system picker is invoked only by a tap and is always bound to
+    // the current public player. Never route a library lease or a blob URL.
+    fn show_output_picker(&self) -> bool {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if host::can_route() {
+            host::route();
+            return true;
+        }
+        #[cfg(all(target_family = "wasm", not(feature = "static-site")))]
+        if let Some(instance::Player::Public(player)) = &self.player {
+            use wasm_bindgen::JsCast;
+            let video = &player.0;
+            if video.is_connected()
+                && video.src().starts_with("https://")
+                && !video.has_attribute("disableremoteplayback")
+                && let Ok(picker) =
+                    js_sys::Reflect::get(video, &"webkitShowPlaybackTargetPicker".into())
+                && let Some(picker) = picker.dyn_ref::<js_sys::Function>()
+            {
+                return picker.call0(video).is_ok();
+            }
+        }
+        false
+    }
+    pub(super) fn player_outputs(&self, radio: bool, cx: &Context<Self>) -> gpui::Div {
+        let row = if radio {
+            div().flex().flex_none()
+        } else {
+            outputs(false)
+        };
+        row.child(div().id("player-airplay").size(px(44.)).rounded_full()
+            .flex_none().flex().items_center().justify_center().cursor_pointer()
+            .bg(rgba((SILVER<<8)|29)).hover(|d|d.bg(rgba((PERIWINKLE<<8)|90)))
+            .child(gpui::svg().text_color(rgb(material::PAPER)).size(px(24.)).data(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-1" stroke="black" stroke-width="1.75" stroke-linecap="round" fill="none"/><path d="M12 12.5l7 8.5H5z" fill="black"/></svg>"#
+            )).on_click(cx.listener(|ui,_,_,cx|{
+                if !ui.show_output_picker() {
+                    ui.room.output_help=true;
+                    cx.notify();
+                    let wait=cx.background_executor().timer(std::time::Duration::from_secs(4));
+                    cx.spawn(async move|this,cx|{
+                        wait.await;
+                        let _=this.update(cx,|ui,cx|{ui.room.output_help=false;cx.notify();});
+                    }).detach();
+                }
+            })))
     }
 }

@@ -567,62 +567,124 @@ impl View<'_, '_> {
             self.heading(text(&page.base["event"], "name").to_owned());
         }
         let games = list(&page.base, if event { "contests" } else { "events" });
-        let columns = if self.wide { 2 } else { 1 };
-        for group in games.chunks(columns) {
-            let mut row = div().flex().flex_none().gap_3();
-            for game in group {
-                let id = text(game, "id").to_owned();
-                let panel = self.score(game, false);
-                if game["kind"] == "unsupported" {
-                    row = row.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .p_3()
-                            .child(panel)
-                            .child("Scores unavailable for this format."),
-                    );
-                } else {
-                    let card = self
-                        .button(if event {
-                            Command::Contest(id)
-                        } else {
-                            Command::Event(id)
-                        })
-                        .min_w_0()
-                        .flex_1()
-                        .py_3()
-                        .rounded(px(20.))
-                        .bg(linear_gradient(
-                            113.,
-                            linear_color_stop(
-                                rgba(
-                                    (PERIWINKLE << 8)
-                                        | if game["status"]["state"] == "in" {
-                                            91
-                                        } else {
-                                            53
-                                        },
-                                ),
-                                0.,
-                            ),
-                            linear_color_stop(rgba((self.ink << 8) | 15), 1.),
-                        ))
-                        .child(panel)
-                        .child(material::chevron(self.ink));
-                    row = row.child(card);
-                }
-            }
-            if group.len() < columns && games.len() > 1 {
-                row = row.child(div().flex_1());
-            }
-            if self.current.is_empty() {
-                self.read(row);
+        // Score changes move events into their current section. A click still
+        // captures the provider's event ID, never the previous row number.
+        let mut groups = vec![
+            ("Live now", Vec::new()),
+            ("Upcoming", Vec::new()),
+            ("Final scores", Vec::new()),
+            ("Other events", Vec::new()),
+        ];
+        for game in games {
+            let group = match text(&game["status"], "state") {
+                "in" => 0,
+                "pre" => 1,
+                "post" => 2,
+                _ => 3,
+            };
+            groups[group].1.push(game);
+        }
+        groups.retain(|g| !g.1.is_empty());
+        self.app.shelves.sort(Shelf::Sports, &mut groups, |g| g.0);
+        let deck = shelves::Deck::new(groups.iter().map(|g| g.0), &page.scroll);
+        for (index, (label, games)) in groups.into_iter().enumerate() {
+            let mode = if self.app.television {
+                self.heading(label);
+                3
             } else {
-                self.add(row);
+                let header = self
+                    .app
+                    .shelf_header(&deck, index, label.into(), self.ink, self.cx);
+                self.add(header);
+                self.app.shelves.mode(Shelf::Sports, label)
+            };
+            if mode == 0 {
+                continue;
+            }
+            let full = mode == 3;
+            let columns = if full {
+                if self.wide { 2 } else { 1 }
+            } else {
+                games.len()
+            };
+            for (n, group) in games.chunks(columns).enumerate() {
+                let mut row = div()
+                    .id(format!("score-{label}-{n}"))
+                    .flex()
+                    .flex_none()
+                    .gap_3()
+                    .min_w_0()
+                    .w_full()
+                    .when(!full, |d| d.overflow_x_scroll().restrict_scroll_to_axis());
+                for pair in group.chunks(if mode == 2 { 2 } else { 1 }) {
+                    let mut column = div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .min_w_0()
+                        .when(full, |d| d.flex_1())
+                        .when(!full, |d| {
+                            d.flex_none()
+                                .w(px(if self.wide { 410. } else { 305. }))
+                                .max_w_full()
+                        });
+                    for game in pair {
+                        let id = text(game, "id").to_owned();
+                        let panel = self.score(game, false);
+                        if game["kind"] == "unsupported" {
+                            column = column.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .p_3()
+                                    .child(panel)
+                                    .child("Scores unavailable for this format."),
+                            );
+                        } else {
+                            let card = self
+                                .button(if event {
+                                    Command::Contest(id)
+                                } else {
+                                    Command::Event(id)
+                                })
+                                .min_w_0()
+                                .flex_1()
+                                .py_3()
+                                .rounded(px(20.))
+                                .bg(linear_gradient(
+                                    113.,
+                                    linear_color_stop(
+                                        rgba(
+                                            (PERIWINKLE << 8)
+                                                | if game["status"]["state"] == "in" {
+                                                    91
+                                                } else {
+                                                    53
+                                                },
+                                        ),
+                                        0.,
+                                    ),
+                                    linear_color_stop(rgba((self.ink << 8) | 15), 1.),
+                                ))
+                                .child(panel)
+                                .child(material::chevron(self.ink));
+                            column = column.child(card);
+                        }
+                    }
+                    row = row.child(column);
+                }
+                if full && group.len() < columns && games.len() > 1 {
+                    row = row.child(div().flex_1());
+                }
+                let block = div().flex().min_w_0().flex_none().child(row);
+                if self.current.is_empty() {
+                    self.read(block);
+                } else {
+                    self.add(block);
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
 #if os(iOS)
+import AVFAudio
 import CryptoKit
 import SwiftUI
 import WebKit
@@ -135,6 +136,7 @@ private struct GPUIWebView: UIViewRepresentable {
             })
         })()
         """
+    private static let cabinetImages: Set<String> = ["walnut.webp", "amplifier.webp", "heritage.webp"]
     private static let core = [
         "index.html": "text/html", "bluefin_gpui.js": "text/javascript",
         "bluefin_gpui_bg.wasm": "application/wasm"
@@ -147,11 +149,6 @@ private struct GPUIWebView: UIViewRepresentable {
     }
     static let isBundled = core.keys.allSatisfy { GPUIWebSession.file($0) != nil }
 
-    private static let mediaHosts = [
-        "test-streams.mux.dev", "www.peach.themazzone.com", "video.blender.org", "tile.loc.gov",
-        "incompetech.com", "ccmixter.org", "archive.org", "www.archive.org",
-        "d34w7g4gy10iej.cloudfront.net", "streams.prd.commavservices.eu", "stream.radioparadise.com"
-    ]
     private static let publishers: Set<String> = [
         "video.blender.org", "peach.blender.org", "durian.blender.org", "www.loc.gov",
         "www.dvidshub.net", "incompetech.com", "ccmixter.org", "librivox.org", "archive.org",
@@ -181,10 +178,11 @@ private struct GPUIWebView: UIViewRepresentable {
               let start = html.range(of: #"<script type="module">"#)?.upperBound,
               let end = html[start...].range(of: "</script>")?.lowerBound else { return nil }
         let hash = Data(SHA256.hash(data: Data(html[start..<end].utf8))).base64EncodedString()
-        let media = mediaHosts.map { "https://\($0)" }.joined(separator: " ")
+        // The shared Rust playback plan validates the selected station's
+        // public HTTPS URL. Stations do not share a fixed set of origins.
         return "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
             + "script-src 'self' 'sha256-\(hash)' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; "
-            + "connect-src 'self' https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; worker-src 'none'; media-src \(media) https://*.archive.org https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
+            + "connect-src 'self' https://all.api.radio-browser.info/json/stations/search https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; worker-src 'none'; media-src https:"
     }
 
     private let root = URL(string: "\(scheme)://\(UUID().uuidString.lowercased())/")!
@@ -196,6 +194,7 @@ private struct GPUIWebView: UIViewRepresentable {
     private let library: GPUILibrary?
     private let onYouTube: (URL) -> Void
     private let onNative: () -> Void
+    private var outputObservation: NSKeyValueObservation?
     private var startup: Task<Void, Never>?
 
     init(onFailure: @escaping () -> Void, onPublisher: @escaping (URL) -> Void,
@@ -211,7 +210,7 @@ private struct GPUIWebView: UIViewRepresentable {
 
     // The web view gets a fresh origin for each account. Persist only device
     // layout and public channel/league choices. Never snapshot browser storage.
-    static let preferenceKeys = ["bluefin.gpui.navigation.v1", "bluefin.gpui.sports.v1", "bluefin.gpui.shows",
+    static let preferenceKeys = ["bluefin.gpui.navigation.v1", "bluefin.gpui.shelves.v1", "bluefin.gpui.sports.v1", "bluefin.gpui.shows",
                                  "bluefin.gpui.favoriteChannels", "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.skipHolidays",
                                  "bluefin.freeLibraries.v1", "bluefin.freeTV.enabled"]
     private static let preferencePrefix = "bluefin.sharedUI."
@@ -287,7 +286,8 @@ private struct GPUIWebView: UIViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.allowsInlineMediaPlayback = true
-        configuration.allowsPictureInPictureMediaPlayback = false
+        configuration.allowsAirPlayForMediaPlayback = true
+        configuration.allowsPictureInPictureMediaPlayback = true
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.setURLSchemeHandler(self, forURLScheme: Self.scheme)
         let controller = configuration.userContentController
@@ -323,6 +323,7 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func close(_ view: WKWebView) {
         active = false
+        outputObservation = nil
         library?.close()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinPage", contentWorld: .page)
         view.configuration.userContentController.removeScriptMessageHandler(
@@ -393,7 +394,7 @@ private struct GPUIWebView: UIViewRepresentable {
         guard request.httpMethod == "GET", let url = request.url,
               url.absoluteString.hasPrefix(root.absoluteString) else { return nil }
         let name = String(url.absoluteString.dropFirst(root.absoluteString.count))
-        if Self.core[name] != nil { return name }
+        if Self.core[name] != nil || Self.cabinetImages.contains(name) { return name }
         let snippet = #"^snippets/[A-Za-z0-9_-]+-[0-9a-f]{16}/[A-Za-z0-9_-]+\.js\z"#
         guard name == "media-worker.js" || name.range(of: snippet, options: .regularExpression) != nil,
               Self.file(name) != nil else { return nil }
@@ -408,7 +409,7 @@ private struct GPUIWebView: UIViewRepresentable {
             return
         }
         var headers = [
-            "Content-Type": Self.core[name] ?? "text/javascript",
+            "Content-Type": Self.core[name] ?? (Self.cabinetImages.contains(name) ? "image/webp" : "text/javascript"),
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer"
@@ -441,6 +442,20 @@ private struct GPUIWebView: UIViewRepresentable {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard active, webView.url == entry else { return }
+        // The local document can adjust its decorative radio needles without
+        // sampling audio, activating a microphone or changing system volume.
+        outputObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) {
+            [weak self, weak webView] _, change in
+            guard let level = change.newValue, (0...1).contains(level) else { return }
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, self.active, let webView, webView.url == self.entry else { return }
+                _ = try? await webView.callAsyncJavaScript("""
+                    document.documentElement.dataset.bluefinOutput = String(level)
+                    document.querySelectorAll('video').forEach(v => v.dispatchEvent(new Event('volumechange')))
+                    """, arguments: ["level": NSNumber(value: level)], in: nil, contentWorld: .defaultClient)
+            }
+        }
         // GPUI creates its IME textarea only after WGPU has initialized its surface.
         // Loading the HTML or finding a temporary canvas alone isn't a successful launch.
         startup?.cancel()

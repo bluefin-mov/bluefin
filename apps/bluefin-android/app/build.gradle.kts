@@ -68,6 +68,9 @@ if (gpuiWebDir != null) {
         "bluefin_gpui.js" to 4 * 1024 * 1024,
         "bluefin_gpui_bg.wasm" to 128 * 1024 * 1024,
         "font-notices.txt" to 1024 * 1024,
+        "walnut.webp" to 512 * 1024,
+        "amplifier.webp" to 512 * 1024,
+        "heritage.webp" to 512 * 1024,
     )
     val module = root.resolve("bluefin_gpui.js")
     check(Files.isRegularFile(module.toPath(), LinkOption.NOFOLLOW_LINKS) && module.length() in 1..4_194_304L) {

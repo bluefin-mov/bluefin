@@ -74,6 +74,8 @@ struct Press {
     start: f32,
     last: f32,
     down: f64,
+    sampled: f64,
+    velocity: f32,
     origin: f32,
     index: usize,
     destination: usize,
@@ -175,6 +177,20 @@ impl Strip {
         let Some(p) = &mut self.press else { return };
         let max = count.saturating_sub(self.slots) as f32;
         let delta = point - p.start;
+        let now = motion::now();
+        let dt = (now - p.sampled) as f32;
+        if dt > 0. && (p.last != point || dt > 56.) {
+            let speed = (p.last - point) / stride.max(1.) / dt;
+            // Low-pass in time, not event count. A stopped or reversing
+            // finger must not inherit momentum from the previous stroke.
+            let keep = if dt > 65. || speed * p.velocity < 0. {
+                0.
+            } else {
+                (-dt / 28.).exp()
+            };
+            p.velocity = keep * p.velocity + (1. - keep) * speed;
+            p.sampled = now;
+        }
         p.last = point;
         if p.lifted {
             let now = motion::now();
@@ -253,6 +269,8 @@ impl Bluefin {
                 start: local,
                 last: local,
                 down,
+                sampled: down,
+                velocity: 0.,
                 origin,
                 index,
                 destination: index,
@@ -322,8 +340,18 @@ impl Bluefin {
                     }
                 } else if p.sliding {
                     let from = strip.offset;
-                    let mut destination = from.round();
-                    if destination == p.origin.round() && (from - p.origin).abs() > 0.28 {
+                    let glide = if motion::reduced(cx) || motion::now() - p.sampled > 60. {
+                        0.
+                    } else {
+                        (p.velocity * 82.).clamp(-1.6, 1.6)
+                    };
+                    let mut destination = (from + glide)
+                        .round()
+                        .clamp(0., self.order.len().saturating_sub(strip.slots) as f32);
+                    if destination == p.origin.round()
+                        && glide.abs() < 0.35
+                        && (from - p.origin).abs() > 0.28
+                    {
                         destination = (p.origin.round() + (from - p.origin).signum())
                             .clamp(0., self.order.len().saturating_sub(strip.slots) as f32);
                     }
@@ -628,6 +656,8 @@ mod tests {
                 start: 120.,
                 last: 120.,
                 down: now,
+                sampled: now,
+                velocity: 0.,
                 origin: 0.,
                 index: 1,
                 destination: 1,

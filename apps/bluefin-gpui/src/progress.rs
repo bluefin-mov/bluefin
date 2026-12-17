@@ -75,7 +75,7 @@ impl Key {
 }
 
 pub(super) fn fraction(tile: &Tile) -> Option<f32> {
-    if matches!(tile.shelf, Shelf::Live | Shelf::Guide) {
+    if matches!(tile.shelf, Shelf::Live | Shelf::Guide | Shelf::Radio) {
         return None;
     }
     let key = Key::new(tile);

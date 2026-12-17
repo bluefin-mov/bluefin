@@ -620,10 +620,16 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let p = input.position.xy - origin - normal*bend;
     // Five bilinear samples retain the center and a soft edge without
     // running a nine-tap blur for every pixel of every translucent control.
-    let diagonal = vec2<f32>(1.95,-1.95)*scale;
-    let field = lens_sample(p,extent) * 0.32
-        + (lens_sample(p+diagonal.xx,extent) + lens_sample(p-diagonal.xx,extent)
-        + lens_sample(p+diagonal,extent) + lens_sample(p-diagonal,extent)) * 0.17;
+    // Align the blur with the bevel, preserving the native-resolution
+    // backdrop on the flat face. Use the same five reads for a subtle
+    // optical split at grazing angles, entirely underneath the glyphs.
+    let spread = (1.35 + 0.85*edge)*scale;
+    let diagonal = vec2<f32>(spread,-spread);
+    let shift = normal * (0.92*edge*scale);
+    let inside = lens_sample(p+diagonal.xx+shift,extent) + lens_sample(p+diagonal+shift,extent);
+    let outside = lens_sample(p-diagonal.xx-shift,extent) + lens_sample(p-diagonal-shift,extent);
+    let field = lens_sample(p,extent) * 0.40 + (inside+outside)*0.15
+        + (inside-outside)*vec3<f32>(0.026,0.0,-0.026)*edge;
     let tint = input.background_solid;
     // Transmit more of the displaced image at the rim. The quieter
     // flat face keeps light icons readable over text and posters.
@@ -631,7 +637,7 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let highlight = max(0.,dot(normal,vec2<f32>(-0.46,-0.8879)));
     let bounce = max(0.,dot(normal,vec2<f32>(0.62,0.7846)));
     let rim = 1.-smoothstep(0.0,1.25*scale,depth);
-    let reflected = (0.15 + 0.66*highlight*highlight + 0.39*bounce*bounce)*rim
+    let reflected = (0.13 + 0.76*highlight*highlight + 0.48*bounce*bounce)*rim
         + 0.10*edge*highlight + 0.04*(1.-local.y / q.bounds.size.y);
     let silver = vec3<f32>(0.6353,0.6745,0.6902);
     let navy = vec3<f32>(0.0275,0.0941,0.1569);

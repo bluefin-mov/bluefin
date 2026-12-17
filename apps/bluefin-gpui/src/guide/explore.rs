@@ -26,7 +26,7 @@ impl Bluefin {
             self.browse(Shelf::Live);
         }
     }
-    fn open_guide(&mut self, topic: Option<String>) {
+    pub(crate) fn open_guide(&mut self, topic: Option<String>) {
         self.browse(Shelf::Guide);
         self.guide.expanded = true;
         self.guide.genre = topic;
@@ -173,47 +173,36 @@ impl Bluefin {
             list = list.child(div().py_4().child(status.to_owned()));
         }
         let offset = (-f32::from(self.scroll.offset().y)).max(0.);
-        let pitch = if narrow { 180. } else { 208. };
         let mut start = false;
-        for (index, group) in dir.topics.iter().enumerate() {
-            if (index + 1) as f32 * pitch < offset - 100.
-                || index as f32 * pitch > offset + stage.height
+        let mut groups: Vec<_> = dir.topics.iter().collect();
+        self.shelves.sort(Shelf::Live, &mut groups, |g| &g.name);
+        let deck = shelves::Deck::new(groups.iter().map(|g| g.name.as_str()), &self.scroll);
+        let mut y = 0.;
+        for (index, group) in groups.into_iter().enumerate() {
+            let mode = self.shelves.mode(Shelf::Live, &group.name);
+            let height = if narrow { 82. } else { 106. };
+            let pitch = match mode {
+                0 => 54.,
+                2 => height * 2. + 134.,
+                _ => height + 98.,
+            };
+            let top = y;
+            y += pitch;
+            deck.estimate(index, self.scroll.bounds().top() + px(top - offset + 23.));
+            if (y < offset - 100. || top > offset + stage.height)
+                && !self.shelves.dragging(&group.name)
             {
                 list = list.child(div().flex_none().h(px(pitch)));
+                continue;
+            }
+            let heading = self.shelf_header(&deck, index, title(&group.name), ink, cx);
+            if mode == 0 {
+                list = list.child(div().flex_none().h(px(pitch)).child(heading));
                 continue;
             }
             if !group.requested.replace(true) {
                 start = true;
             }
-            let name = group.name.clone();
-            let heading = div()
-                .id(("tv-category", index))
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_none()
-                .h(px(46.))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child(title(&name)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(tint(210))
-                        .child(if group.total == 0 {
-                            "Browse  ›".to_owned()
-                        } else {
-                            format!("Browse {}  ›", group.total)
-                        }),
-                )
-                .on_click(cx.listener(move |ui, _, _, cx| {
-                    ui.open_guide(Some(name.clone()));
-                    ui.changed(cx);
-                }));
             let mut row = div()
                 .id(("tv-previews", index))
                 .flex()
@@ -222,64 +211,63 @@ impl Bluefin {
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis();
             let width = if narrow { 146. } else { 200. };
-            let height = if narrow { 82. } else { 106. };
-            let mut count = 0;
-            for (i, tile) in group
-                .rows
-                .iter()
-                .filter(|t| dir.ready(t))
-                .take(10)
-                .enumerate()
-            {
-                let t = tile.clone();
-                count += 1;
-                row = row.child(
-                    div()
-                        .id(("tv-preview", i))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_none()
-                        .w(px(width))
-                        .cursor_pointer()
-                        .hover(|d| d.opacity(0.82))
-                        .child(
-                            div()
-                                .flex()
-                                .relative()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(14.))
-                                .w_full()
-                                .h(px(height))
-                                .bg(tint(19))
-                                .child(self.logo(tile, width * 0.66, height * 0.67, cx))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right_1()
-                                        .bottom_1()
-                                        .rounded_full()
-                                        .px_2()
-                                        .py_1()
-                                        .bg(rgba((NAVY << 8) | 215))
-                                        .text_color(rgb(SILVER))
-                                        .text_xs()
-                                        .child(tile.subtitle.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(tile.title.clone()),
-                        )
-                        .on_click(cx.listener(move |ui, _, _, cx| {
-                            ui.activate(t.clone(), cx);
-                            ui.changed(cx);
-                        })),
-                );
+            let mut count = 0usize;
+            let ready: Vec<_> = group.rows.iter().filter(|t| dir.ready(t)).collect();
+            for group in ready.chunks(if mode == 2 { 2 } else { 1 }) {
+                let mut column = div().flex().flex_col().flex_none().gap_2();
+                for &tile in group {
+                    let i = count;
+                    let t = tile.clone();
+                    count += 1;
+                    column = column.child(
+                        div()
+                            .id(("tv-preview", i))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_none()
+                            .w(px(width))
+                            .cursor_pointer()
+                            .hover(|d| d.opacity(0.82))
+                            .child(
+                                div()
+                                    .flex()
+                                    .relative()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(14.))
+                                    .w_full()
+                                    .h(px(height))
+                                    .bg(tint(19))
+                                    .child(self.logo(tile, width * 0.66, height * 0.67, cx))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right_1()
+                                            .bottom_1()
+                                            .rounded_full()
+                                            .px_2()
+                                            .py_1()
+                                            .bg(rgba((NAVY << 8) | 215))
+                                            .text_color(rgb(SILVER))
+                                            .text_xs()
+                                            .child(tile.subtitle.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(tile.title.clone()),
+                            )
+                            .on_click(cx.listener(move |ui, _, _, cx| {
+                                ui.activate(t.clone(), cx);
+                                ui.changed(cx);
+                            })),
+                    );
+                }
+                row = row.child(column);
             }
             if count == 0 {
                 row = row.child(

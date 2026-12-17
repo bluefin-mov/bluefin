@@ -101,3 +101,23 @@ test('only the currently selected local blob can set quality', async () => {
   assert.equal(a.__bluefinQuality,undefined)
   api.clear(a)
 })
+
+test('AirPlay opens once on the active public element and never on a previous player', () => {
+  const {api, prompts, element} = fixture()
+  const receiver = element()
+  const movie = element()
+  const calls = []
+  for (const player of [receiver, movie]) {
+    player.webkitShowPlaybackTargetPicker = function () { calls.push(this) }
+  }
+  api.attach(receiver, 'Station', '', true)
+  assert.equal(calls.length, 0)
+  api.route()
+  api.attach(movie, 'Film', '', true)
+  api.clear(receiver)
+  api.route()
+  api.clear(movie)
+  api.route()
+  assert.deepEqual(calls, [receiver, movie])
+  assert.equal(prompts(), 0)
+})

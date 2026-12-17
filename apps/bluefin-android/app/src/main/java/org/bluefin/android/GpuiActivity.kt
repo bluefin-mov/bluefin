@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
@@ -273,8 +274,14 @@ class GpuiActivity : ComponentActivity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
         ServiceWorkerController.getInstance().setServiceWorkerClient(GpuiWorker(applicationContext.assets, policy))
         view.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String) {
+                if (url == policy.entry) updateOutputVolume()
+            }
+
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                val route = policy.route(request.url.toString(), request.method, request.isForMainFrame, request.requestHeaders.keys)
+                val destination = request.requestHeaders.entries.firstOrNull { it.key.equals("Sec-Fetch-Dest", true) }?.value
+                val route = policy.route(request.url.toString(), request.method, request.isForMainFrame,
+                    request.requestHeaders.keys, destination)
                 if (route == GpuiRoute.NETWORK) return null
                 if (route == GpuiRoute.DENY) return denied()
                 if (route == GpuiRoute.WORKER) return workerScript(assets)
@@ -284,7 +291,7 @@ class GpuiActivity : ComponentActivity() {
                 } catch (_: IOException) { return denied() }
                 val headers = mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
                     "Referrer-Policy" to "no-referrer", "Content-Security-Policy" to document.csp)
-                return WebResourceResponse(route.mime, if (route == GpuiRoute.WASM) null else "UTF-8",
+                return WebResourceResponse(route.mime, if (route == GpuiRoute.WASM || route.mime == "image/webp") null else "UTF-8",
                     200, "OK", headers, stream)
             }
 
@@ -345,9 +352,30 @@ class GpuiActivity : ComponentActivity() {
         if (ready) view.evaluateJavascript("document.querySelector('textarea')?.focus({preventScroll:true})", null)
     }
 
+    // Expose only a relative playback level to the local document. No recording,
+    // global settings observer or background polling is required.
+    private fun updateOutputVolume() {
+        val view = web ?: return
+        if (view.url != policy.entry) return
+        val audio = getSystemService(AudioManager::class.java) ?: return
+        val music = AudioManager.STREAM_MUSIC
+        val max = audio.getStreamMaxVolume(music).coerceAtLeast(1)
+        val value = if (audio.isStreamMute(music)) 0 else audio.getStreamVolume(music).coerceIn(0, max)
+        view.evaluateJavascript("""
+            document.documentElement.dataset.bluefinOutput = String($value / $max)
+            document.querySelectorAll('video').forEach(v => v.dispatchEvent(new Event('volumechange')))
+        """.trimIndent(), null)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val view = web
         if (!ready || view == null || fullscreen != null || youtube != null) return super.dispatchKeyEvent(event)
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            val handled = super.dispatchKeyEvent(event)
+            view.post { updateOutputVolume() }
+            return handled
+        }
         val code = gpuiRemoteKey(event.keyCode) ?: return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN) {
             exitUntil = 0L
@@ -382,6 +410,7 @@ class GpuiActivity : ComponentActivity() {
         super.onResume()
         if (youtube != null) return
         web?.onResume()
+        updateOutputVolume()
         focusInput()
     }
 

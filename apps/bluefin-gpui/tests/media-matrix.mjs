@@ -121,6 +121,14 @@ async function exercise(page, name, shot) {
       }
     }
     await tap(44, 32)
+    if (video) {
+      // Minimize keeps the same stream running. Only the explicit close stops it.
+      const preview = await active.boundingBox()
+      assert(preview && preview.width <= 90 && preview.y > 600)
+      await page.waitForTimeout(550)
+      assert(await active.evaluate((m, t) => !m.paused && m.currentTime > t, state.time))
+      await tap(350, 728)
+    }
     await page.waitForFunction(() => ![...document.querySelectorAll('video,audio')].some(m => m.currentSrc))
     await shot('back')
     assert(pauseWorked, 'First Pause tap did not pause playing audio')
@@ -159,7 +167,7 @@ async function exercise(page, name, shot) {
       await shot(kind + '-availability')
       await page.keyboard.press('Escape')
       await page.waitForTimeout(750)
-      await pageOf(24, () => tap(80,kind === 'television' ? 472 : 486))
+      await pageOf(24, () => tap(80,kind === "television" ? 347 : 444))
       await shot(kind + '-more')
     }
     return
@@ -214,11 +222,11 @@ async function exercise(page, name, shot) {
   if (name === 'books' || name === 'audio') {
     await afterResponse(/archive\.org\/advancedsearch\.php/, () => tap(120, name === 'books' ? 518 : 584))
     if (name === 'audio') {
-      await afterResponse(/archive\.org\/metadata\//, () => tap(95, 595))
+      await afterResponse(/archive\.org\/metadata\//, () => tap(105, 550))
       await shot('chapters')
       return play(333, 220, false)
     }
-    await afterResponse(/\.txt(?:\?|$)/, () => tap(136, 604))
+    await afterResponse(/\.txt(?:\?|$)/, () => tap(136, 550))
     const body = () => page.screenshot({clip:{x:20,y:65,width:350,height:675}})
     await shot('cover')
     const input = await page.context().newCDPSession(page)
@@ -260,7 +268,7 @@ async function exercise(page, name, shot) {
   await page.mouse.move(193, 541)
   await page.mouse.wheel(0, 580)
   await page.waitForTimeout(800)
-  await tap(128, 545)
+  await tap(128, 482)
   const video = name === 'video'
   await (video ? tap(102, 546) : tap(232, 750))
   await page.waitForTimeout(650)

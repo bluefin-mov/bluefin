@@ -21,6 +21,10 @@ pub(super) struct Slide {
 }
 
 impl Slide {
+    pub(super) fn open(&mut self, now: f64) {
+        self.distance = f32::MAX;
+        self.settling = Some((now, false));
+    }
     pub(super) fn input(&mut self, drag: Drag, now: f64) {
         if matches!(self.settling, Some((_, true))) {
             return;
@@ -37,7 +41,13 @@ impl Slide {
     fn sample(&self, now: f64, travel: f32, reduced: bool) -> (f32, bool) {
         let from = self.distance.min(travel);
         if let Some((start, close)) = self.settling {
-            let duration = if close { 255. } else { 185. };
+            let duration = if close {
+                245.
+            } else if self.distance >= travel {
+                285.
+            } else {
+                205.
+            };
             let t = ((now - start) / duration).clamp(0., 1.) as f32;
             if reduced || t >= 1. {
                 return (0., close);
@@ -46,9 +56,9 @@ impl Slide {
             // overshooting the top safe area.
             let to = if close { travel } else { 0. };
             let amount = if close {
-                1. - (1. - t).powi(2)
+                super::motion::settle(t)
             } else {
-                super::motion::ease(t)
+                super::motion::settle(t)
             };
             (from + (to - from) * amount, false)
         } else {
@@ -76,7 +86,7 @@ impl Pull {
         let dy = y - y0;
         if self.dragging || (dy > 8. && dy > (x - x0).abs() * 1.5) {
             self.dragging = true;
-            return Some(Drag::Track((dy - 8.).max(0.)));
+            return Some(Drag::Track(dy.max(0.)));
         }
         None
     }
@@ -163,9 +173,28 @@ pub(super) fn listener(cx: &Context<Bluefin>) -> gpui::Div {
                             ui.pull = Pull::default();
                             return;
                         }
-                        if ui.player.is_some() && ui.scrubbing() {
+                        if ui.player.is_some() && (ui.scrubbing() || ui.tuner.adjusting()) {
                             ui.pull = Pull::default();
                             return;
+                        }
+                        if ui.playing.as_ref().is_some_and(|t| t.screen_media()) {
+                            let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
+                            if e.phase == Started {
+                                ui.room.swipe = Some((e.id.0, x, y));
+                            }
+                            if e.phase == Ended
+                                && let Some((id, ax, ay)) = ui.room.swipe.take()
+                                && e.id.0 == id
+                                && (x - ax).abs() > 48.
+                                && (x - ax).abs() > 1.7 * (y - ay).abs()
+                            {
+                                ui.room.change(if x < ax { 1 } else { -1 });
+                                ui.pull = Pull::default();
+                                w.prevent_default();
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
                         }
                         if ui.player.is_some() && ui.can_pull_player() {
                             if let Some(drag) = ui.pull.player(
@@ -242,7 +271,7 @@ impl Bluefin {
         } else {
             0.
         };
-        let dock = self.music.expanded();
+        let dock = !self.television;
         let travel = if dock {
             f32::from(area.bottom()) - margin - if nav.side || nav.top { 0. } else { 74. } - 62.
         } else {
@@ -254,17 +283,13 @@ impl Bluefin {
         if done || (y == 0. && self.slide.settling.is_some_and(|(_, close)| !close)) {
             self.slide = Default::default();
             #[cfg(target_family = "wasm")]
-            self.move_video(0., 0., 1.);
+            if !done {
+                self.move_video(0., 0., 1., 0.);
+            }
             if done {
-                self.key(
-                    &KeyDownEvent {
-                        keystroke: gpui::Keystroke::parse("escape").unwrap(),
-                        is_held: false,
-                        prefer_character_input: false,
-                    },
-                    w,
-                    cx,
-                );
+                self.dock_music();
+                self.presented = false;
+                self.changed(cx);
             }
             return None;
         }
@@ -275,11 +300,26 @@ impl Bluefin {
         let curve = motion::ease(progress * 3.);
         let radius = (26. - 6. * progress) * curve;
         #[cfg(target_family = "wasm")]
-        self.move_video(
-            y,
-            radius,
-            1. - (margin * 2. * curve / width.max(1.)).min(0.3),
-        );
+        {
+            // Move the native decoder's surface with the card. The first
+            // portion of the pull follows the finger without any easing.
+            let t = ((progress - 0.14) / 0.86).clamp(0., 1.);
+            let t = t * t * (3. - 2. * t);
+            let (center_x, center_y, end_scale) =
+                self.video_element().map_or((0., 0., 1.), |video| {
+                    let vw = video.client_width().max(1) as f32;
+                    let vh = video.client_height().max(1) as f32;
+                    (
+                        video.offset_left() as f32 + vw * 0.5,
+                        video.offset_top() as f32,
+                        (80. / vw).min(45. / vh).min(1.),
+                    )
+                });
+            let dx = (f32::from(area.left()) + rail + margin + 49. - center_x) * t;
+            let dy = y * (1. - t) + (travel + 31. - center_y) * t;
+            let scale = 1. - (1. - end_scale) * t;
+            self.move_video(dy, radius + 38. * t, scale, dx);
+        }
         if y <= 0. {
             return None;
         }
@@ -358,7 +398,7 @@ impl Bluefin {
                     .child(mini),
             );
         }
-        if dock
+        if self.music.expanded()
             && let Some(sleeve) = self.moving_sleeve(
                 progress * progress * (3. - 2. * progress),
                 left,

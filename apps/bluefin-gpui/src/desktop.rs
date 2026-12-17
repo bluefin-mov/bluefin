@@ -46,6 +46,16 @@ pub fn save_sources(
     p.sources = sources.clone();
     save_preferences(&p)
 }
+pub fn shelf_layout() -> Vec<String> {
+    load_preferences()
+        .map(|p| p.gpui_shelves)
+        .unwrap_or_default()
+}
+pub fn save_shelves(order: &[String]) -> Result<(), String> {
+    let mut p = load_preferences()?;
+    p.gpui_shelves = order.to_vec();
+    save_preferences(&p)
+}
 pub fn save_order(order: &[String]) -> Result<(), String> {
     let mut p = load_preferences()?;
     p.tab_order = order.to_vec();

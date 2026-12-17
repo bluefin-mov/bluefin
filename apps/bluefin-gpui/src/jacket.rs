@@ -52,11 +52,17 @@ fn waves(seed: u32, vinyl: bool) -> gpui::Svg {
 }
 
 pub(super) fn jacket(t: &Tile, width: f32, height: f32) -> gpui::Div {
+    if t.shelf == Shelf::Radio {
+        return crate::receiver::cover(t, width, height);
+    }
     let seed =
         t.id.bytes()
             .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b.into()));
     let print = t.shelf == Shelf::Books;
-    let audio = matches!(t.shelf, Shelf::Audiobooks | Shelf::Music | Shelf::Podcasts);
+    let audio = matches!(
+        t.shelf,
+        Shelf::Audiobooks | Shelf::Music | Shelf::Podcasts | Shelf::Radio
+    );
     let (base, ink, line) = match seed % 4 {
         0 => (PERIWINKLE, NAVY, SILVER),
         1 => (SILVER, NAVY, PERIWINKLE),
