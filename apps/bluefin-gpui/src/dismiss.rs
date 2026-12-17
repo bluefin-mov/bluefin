@@ -177,6 +177,12 @@ pub(super) fn listener(cx: &Context<Bluefin>) -> gpui::Div {
                             ui.pull = Pull::default();
                             return;
                         }
+                        #[cfg(target_family = "wasm")]
+                        if ui.room.studio.adjusting && ui.room.heritage() {
+                            ui.pull = Pull::default();
+                            ui.room.swipe = None;
+                            return;
+                        }
                         if ui.playing.as_ref().is_some_and(|t| t.screen_media()) {
                             let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
                             if e.phase == Started {

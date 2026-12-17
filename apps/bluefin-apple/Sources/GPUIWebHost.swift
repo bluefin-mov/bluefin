@@ -181,7 +181,7 @@ private struct GPUIWebView: UIViewRepresentable {
         // The shared Rust playback plan validates the selected station's
         // public HTTPS URL. Stations do not share a fixed set of origins.
         return "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
-            + "script-src 'self' 'sha256-\(hash)' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; "
+            + "script-src 'self' 'sha256-\(hash)' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; "
             + "connect-src 'self' https://all.api.radio-browser.info/json/stations/search https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; worker-src 'none'; media-src https:"
     }
 
@@ -394,7 +394,7 @@ private struct GPUIWebView: UIViewRepresentable {
         guard request.httpMethod == "GET", let url = request.url,
               url.absoluteString.hasPrefix(root.absoluteString) else { return nil }
         let name = String(url.absoluteString.dropFirst(root.absoluteString.count))
-        if Self.core[name] != nil || Self.cabinetImages.contains(name) { return name }
+        if Self.core[name] != nil || name == "heritage.bin" || Self.cabinetImages.contains(name) { return name }
         let snippet = #"^snippets/[A-Za-z0-9_-]+-[0-9a-f]{16}/[A-Za-z0-9_-]+\.js\z"#
         guard name == "media-worker.js" || name.range(of: snippet, options: .regularExpression) != nil,
               Self.file(name) != nil else { return nil }
@@ -409,7 +409,7 @@ private struct GPUIWebView: UIViewRepresentable {
             return
         }
         var headers = [
-            "Content-Type": Self.core[name] ?? (Self.cabinetImages.contains(name) ? "image/webp" : "text/javascript"),
+            "Content-Type": Self.core[name] ?? (name == "heritage.bin" ? "application/octet-stream" : Self.cabinetImages.contains(name) ? "image/webp" : "text/javascript"),
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer"

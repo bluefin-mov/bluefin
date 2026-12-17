@@ -20,16 +20,8 @@ impl Display {
         Self::Studio,
         Self::Tube,
     ];
-    fn automatic(aspect: f32) -> Self {
-        if aspect < 1.0 {
-            Self::Plain
-        } else if aspect < 1.56 {
-            Self::Heritage
-        } else if aspect >= 2. {
-            Self::Theater
-        } else {
-            Self::Panel
-        }
+    fn automatic(_aspect: f32) -> Self {
+        Self::Heritage
     }
     fn label(self) -> &'static str {
         match self {
@@ -69,6 +61,11 @@ impl Raster {
     }
 }
 
+// Lengthen only the uninterrupted rail sections. Keep the 4:3 bezel,
+// controls and 360 x 270 mm minimum screen in their original proportions.
+pub(super) fn extension(ratio: f32) -> (f32, f32) {
+    ((0.27 * ratio - 0.36).max(0.), (0.36 / ratio - 0.27).max(0.))
+}
 fn aspect(w: f32, h: f32) -> f32 {
     if w > 0. && h > 0. && (w / h).is_finite() {
         w / h
@@ -121,6 +118,8 @@ fn auditorium() -> Arc<gpui::Image> {
 
 const HUES: [u32; 5] = [0xffb458, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
 pub(super) struct Room {
+    #[cfg(target_family = "wasm")]
+    pub(super) studio: crate::turntable::Studio,
     pub output_help: bool,
     hue: usize,
     level: u8,
@@ -143,6 +142,8 @@ impl Default for Room {
             hue: 0,
             level: 3,
             previous: 3,
+            #[cfg(target_family = "wasm")]
+            studio: Default::default(),
             output_help: false,
             current: String::new(),
             automatic: Display::Panel,
@@ -181,6 +182,8 @@ impl Room {
         )
     }
     pub fn change(&mut self, direction: isize) {
+        #[cfg(target_family = "wasm")]
+        self.studio.leave();
         let index = Display::ALL
             .iter()
             .position(|&view| view == self.view)
@@ -192,6 +195,8 @@ impl Room {
     pub fn select(&mut self, id: &str, aspect: f32) {
         if self.current != id {
             self.manual = false;
+            #[cfg(target_family = "wasm")]
+            self.studio.leave();
             self.current = id.to_owned();
         }
         self.automatic = Display::automatic(aspect);
@@ -441,10 +446,13 @@ impl Bluefin {
         let max_w = (width - 24. - rim * 2. - speaker).max(1.);
         let max_h =
             (height - 126. - if show_controls { 44. } else { 0. } - extra - rim * 2.).max(1.);
-        let (cab_w, cab_h) = fit(max_w, max_h, 1220. / 934.);
-        let unit = cab_w / 1220.;
-        let (sw, sh) = if heritage.is_some() {
-            fit(739. * unit, 560. * unit, ratio)
+        let (dx, dy) = extension(ratio);
+        let (dw, dh) = (dx * 2000., dy * 2000.);
+        let (cab_w, cab_h) = fit(max_w, max_h, (1220. + dw) / (934. + dh));
+        let unit = cab_w / (1220. + dw);
+        let has_cabinet = heritage.is_some();
+        let (sw, sh) = if has_cabinet {
+            ((720. + dw) * unit, (540. + dh) * unit)
         } else if view == Display::Studio {
             fit(max_w.min(820.), max_h, ratio)
         } else if theater {
@@ -473,9 +481,10 @@ impl Bluefin {
                 gpui::canvas(
                     |_, _, _| (),
                     move |b, _, _, _| {
-                        if video
-                            .owner_document()
-                            .is_some_and(|d| d.fullscreen_element().is_some())
+                        if video.has_attribute("data-native-player")
+                            || video
+                                .owner_document()
+                                .is_some_and(|d| d.fullscreen_element().is_some())
                         {
                             host::clear_tube(&video);
                             return;
@@ -497,7 +506,7 @@ impl Bluefin {
                                     web_sys::window().map_or(1., |w| w.device_pixel_ratio() as f32),
                                 )
                             });
-                            host::set_tube(&video, raster, curved);
+                            host::set_tube(&video, raster, curved, has_cabinet);
                         } else {
                             host::clear_tube(&video);
                         }
@@ -515,8 +524,7 @@ impl Bluefin {
                     .object_fit(ObjectFit::Contain),
             );
         }
-        #[cfg(not(target_family = "wasm"))]
-        let has_cabinet = heritage.is_some();
+
         #[allow(unused_mut)]
         let mut set = if let Some(art) = heritage {
             // Physical screen well in the orthographic render, in model
@@ -527,30 +535,71 @@ impl Bluefin {
                     .cursor_pointer()
                     .absolute()
                     .top(px(top * unit))
-                    .left(px(950. * unit))
+                    .left(px((950. + dw) * unit))
                     .size(px(165. * unit))
                     .rounded_full()
                     .hover(|d| d.bg(self.room.light(42)))
             };
+            // The native decoder fallback uses the same fixed end caps as
+            // the mesh. Repeat just a strip of rail or speaker grille.
+            let mut frame = div().absolute().inset_0();
+            let horizontal = dw >= dh;
+            let (length, start, span, addition): (f32, f32, f32, f32) = if horizontal {
+                (1220., 300., 360., dw)
+            } else {
+                (934., 555., 52., dh)
+            };
+            let section = |from: f32, to: f32, dest: f32| {
+                let (x, y, w, h, tx, ty) = if horizontal {
+                    (dest, 0., to - from, 934., -from, 0.)
+                } else {
+                    (0., dest, 1220., to - from, 0., -from)
+                };
+                div()
+                    .absolute()
+                    .left(px(x * unit))
+                    .top(px(y * unit))
+                    .w(px(w * unit))
+                    .h(px(h * unit))
+                    .overflow_hidden()
+                    .child(
+                        img(art.clone())
+                            .absolute()
+                            .left(px(tx * unit))
+                            .top(px(ty * unit))
+                            .w(px(1220. * unit))
+                            .h(px(934. * unit))
+                            .object_fit(ObjectFit::Fill),
+                    )
+            };
+            if addition < 0.01 {
+                frame = frame.child(section(0., length, 0.));
+            } else {
+                frame = frame.child(section(0., start, 0.));
+                let mut remaining = addition;
+                for _ in 0..64 {
+                    if remaining <= 0. {
+                        break;
+                    }
+                    let n = span.min(remaining);
+                    frame = frame.child(section(start, start + n, start + addition - remaining));
+                    remaining -= n;
+                }
+                frame = frame.child(section(start, length, start + addition));
+            }
             div()
                 .w(px(cab_w))
                 .h(px(cab_h))
                 .flex_none()
                 .relative()
                 .child(
-                    img(art)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .child(
                     div()
                         .absolute()
-                        .top(px(405.5 * unit - sh * 0.5))
-                        .left(px(479. * unit - sw * 0.5))
+                        .top(px(135.438 * unit))
+                        .left(px(119.197 * unit))
                         .child(screen),
                 )
+                .child(frame)
                 .child(
                     knob("cabinet-display", 150.).on_click(cx.listener(|ui, _, _, cx| {
                         ui.room.change(1);
@@ -663,12 +712,12 @@ impl Bluefin {
             let mut texture = div()
                 .absolute()
                 .top(px(if has_cabinet {
-                    405.5 * unit - sh * 0.5
+                    135.438 * unit
                 } else {
                     rim + 1.
                 }))
                 .left(px(if has_cabinet {
-                    479. * unit - sw * 0.5
+                    119.197 * unit
                 } else {
                     rim + 1.
                 }))
@@ -702,6 +751,36 @@ impl Bluefin {
                 );
             }
             set = set.relative().child(texture);
+        }
+        #[cfg(target_family = "wasm")]
+        let can_project = !moving
+            && !failed
+            && has_cabinet
+            && self.room.studio.model.is_some()
+            && self
+                .video_element()
+                .as_ref()
+                .is_some_and(turntable::Model::permitted);
+        #[cfg(target_family = "wasm")]
+        let projecting = can_project;
+        #[cfg(target_family = "wasm")]
+        if projecting
+            && let (Some(model), Some(video)) = (&self.room.studio.model, self.video_element())
+        {
+            host::mesh_surface(&video);
+            model.wake(&video, cx);
+            set = self.room.studio.stage(
+                turntable::Surface {
+                    model: model.clone(),
+                    video,
+                    angle: self.room.studio.angle,
+                    lines,
+                    curve: curved,
+                },
+                cx,
+            );
+        } else if let Some(video) = self.video_element() {
+            host::native_surface(&video);
         }
         let mut extras = div()
             .flex()
@@ -784,6 +863,76 @@ impl Bluefin {
         if failed {
             extras = extras.child(div().text_sm().child("Playback unavailable"));
         }
+        #[cfg(target_family = "wasm")]
+        if can_project {
+            if self.room.studio.adjusting {
+                extras = self.room.studio.controls(cx);
+            } else {
+                let button = |id: &'static str, title: &'static str| {
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .h(px(36.))
+                        .px_2()
+                        .text_sm()
+                        .bg(rgba(0x151e2bee))
+                        .child(title)
+                };
+                if projecting {
+                    extras = extras.child(button("placement", "3D").on_click(cx.listener(
+                        |ui, _, _, cx| {
+                            ui.room.studio.adjusting = true;
+                            cx.notify();
+                        },
+                    )));
+                }
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        if has_cabinet
+            && !self.room.studio.adjusting
+            && !moving
+            && let Some(video) = self.video_element()
+        {
+            if video.get_attribute("data-native-player").as_deref() == Some("inline") {
+                extras = extras.child(
+                    div()
+                        .id("return-television")
+                        .cursor_pointer()
+                        .px_2()
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .bg(rgb(NAVY))
+                        .child("Back to TV")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let _ = video.remove_attribute("data-native-player");
+                            cx.notify();
+                        })),
+                );
+            } else {
+                set = div()
+                    .relative()
+                    .when(projecting, |d| d.size_full())
+                    .child(set)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .id("watch-in-player")
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                host::open_native(&video);
+                                cx.notify();
+                            })),
+                    );
+            }
+        }
         let stage = div()
             .size_full()
             .flex()
@@ -865,6 +1014,24 @@ impl Bluefin {
 mod tests {
     use super::*;
     #[test]
+    fn heritage_has_mapped_tube_faces_and_bounded_atlas() {
+        let bytes = include_bytes!("../assets/cabinets/heritage.bin");
+        assert_eq!(&bytes[..4], b"BFTV");
+        assert!(bytes.len() <= 512 * 1024);
+        let n = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert!(n > 0 && n <= 256 * 1024 && n % 48 == 0);
+        let mut glass = 0;
+        for triangle in bytes[8..8 + n].chunks_exact(48) {
+            let surface = |v: &[u8]| i16::from_le_bytes([v[6], v[7]]);
+            let kind = surface(triangle);
+            assert!(matches!(kind, 0 | 1));
+            assert!(triangle.chunks_exact(16).all(|v| surface(v) == kind));
+            glass += kind;
+        }
+        assert_eq!(glass, 162);
+        assert_eq!(&bytes[8 + n + 8..8 + n + 12], b"WEBP");
+    }
+    #[test]
     fn raster_scales_with_fields_and_rejects_pixel_aliases() {
         let ntsc = Raster::new(480, 480., 2.);
         let pal = Raster::new(576, 576., 2.);
@@ -877,18 +1044,21 @@ mod tests {
         assert!(Raster::new(576, 480., 2.).pitch < ntsc.pitch);
     }
     #[test]
-    fn aspect_chooses_display_without_distorting_the_image() {
+    fn cabinet_fits_the_source_without_distorting_badges_or_knobs() {
         let mut room = Room::default();
         for (i, (w, h, view)) in [
             (640., 480., Display::Heritage),
-            (1920., 1080., Display::Panel),
-            (1920., 804., Display::Theater),
-            (720., 1280., Display::Plain),
+            (1920., 1080., Display::Heritage),
+            (1920., 804., Display::Heritage),
+            (720., 1280., Display::Heritage),
         ]
         .into_iter()
         .enumerate()
         {
             let aspect = aspect(w, h);
+            let (dw, dh) = extension(aspect);
+            assert!(((0.36 + dw) / (0.27 + dh) - aspect).abs() < 1e-5);
+            assert!(dw.abs() < 1e-5 || dh.abs() < 1e-5);
             room.select(&i.to_string(), aspect);
             assert_eq!(room.view, view);
             for (width, height) in [(315., 420.), (760., 167.), (1900., 920.)] {

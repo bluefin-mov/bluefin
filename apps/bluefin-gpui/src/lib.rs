@@ -33,6 +33,8 @@ mod series;
 mod shuffle;
 mod sing;
 mod sports;
+#[cfg(target_family = "wasm")]
+mod turntable;
 mod video;
 mod youtube;
 use guide::Guide;
@@ -620,6 +622,7 @@ impl Bluefin {
         {
             self.library_video = None;
             self.cabinets.allow_retry();
+            self.room.studio = Default::default();
         }
         self.player = None;
         self.playing = None;
@@ -3128,6 +3131,14 @@ impl Bluefin {
             self.room.select(&tile.id, aspect);
             if self.room.heritage() {
                 self.cabinets.load(cabinets::Cabinet::Heritage, cx);
+                #[cfg(target_family = "wasm")]
+                if self
+                    .video_element()
+                    .as_ref()
+                    .is_some_and(turntable::Model::permitted)
+                {
+                    self.room.studio.load(cx);
+                }
             }
             self.video_room(
                 tile,

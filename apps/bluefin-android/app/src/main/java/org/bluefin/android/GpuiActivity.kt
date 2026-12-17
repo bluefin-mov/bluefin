@@ -291,7 +291,7 @@ class GpuiActivity : ComponentActivity() {
                 } catch (_: IOException) { return denied() }
                 val headers = mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
                     "Referrer-Policy" to "no-referrer", "Content-Security-Policy" to document.csp)
-                return WebResourceResponse(route.mime, if (route == GpuiRoute.WASM || route.mime == "image/webp") null else "UTF-8",
+                return WebResourceResponse(route.mime, if (route == GpuiRoute.WASM || route.mime == "image/webp" || route.mime == "application/octet-stream") null else "UTF-8",
                     200, "OK", headers, stream)
             }
 

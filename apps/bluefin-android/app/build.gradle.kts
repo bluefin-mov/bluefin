@@ -70,6 +70,7 @@ if (gpuiWebDir != null) {
         "font-notices.txt" to 1024 * 1024,
         "walnut.webp" to 512 * 1024,
         "amplifier.webp" to 512 * 1024,
+        "heritage.bin" to 512 * 1024,
         "heritage.webp" to 512 * 1024,
     )
     val module = root.resolve("bluefin_gpui.js")
