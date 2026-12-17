@@ -35,6 +35,8 @@ use tokio::{
 
 #[path = "device_link_manual.rs"]
 mod manual;
+#[cfg(target_arch = "wasm32")]
+pub use manual::web_match;
 pub use manual::{manual_code, normalize_manual_code, resolve_manual_code};
 
 struct Authority {

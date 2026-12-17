@@ -6,7 +6,7 @@
   --navy: #071828;
   --silver: #a2acb0;
   --accent: #8088a5;
-  --ink: var(--silver);
+  --ink: #eef3fa;
   --paper: var(--navy);
   --grain: url(navy.png);
   --edge: #a2acb048;
@@ -51,7 +51,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
   position: relative; width: clamp(48px,min(40vw,24cqh - 42px),174px); aspect-ratio: 1;
   margin: 0 0 clamp(4px,4cqh - 11px,1.85rem); flex: none;
 }
-.signature { display: block; width: 100%; height: auto }
+.signature { color: var(--silver); display: block; width: 100%; height: auto }
 .identity::before {
   position: absolute; content: ""; z-index: -1; pointer-events: none; left: 50%; transform: translate(-50%,-50%);
 }
@@ -79,7 +79,7 @@ button {
   .actions button, .done { border-radius: 22px; corner-shape: superellipse(1.45) }
 }
 #unlock, .done {
-  border-color: #a2acb04d; color: var(--navy); background: var(--accent) url(periwinkle.png);
+  border-color: #a2acb04d; color: var(--navy); background: linear-gradient(#dee6ff99,#cbd5ff88) 0 0 / cover, var(--accent) url(periwinkle.png);
   box-shadow: inset 0 1px #a2acb06b,0 5px 16px #07182814;
 }
 nav { margin-top: clamp(0px,4.4cqh - 14px,1.65rem); display: flex; justify-content: center; align-items: center; gap: 0 }
@@ -111,7 +111,8 @@ li { margin-block: .7rem; padding-left: .25rem }
 footer { display: flex; flex-wrap: wrap; gap: 1.25rem; font-size: .9rem; padding-top: .6rem }
 a { color: inherit }
 @media (prefers-color-scheme: light) {
-  :root { --ink: var(--navy); --paper: var(--silver); --grain: url(silver.png); --edge: #07182848 }
+  .signature { color: var(--navy) }
+  :root { --ink: var(--navy); --paper: #f0f4f8; --grain: url(silver.png); --edge: #07182848 }
   #unlock, .done { border-color: #07182850 }
   .identity::before { background: radial-gradient(ellipse closest-side,transparent 0%,#8088a548 45%,transparent) }
 }
@@ -161,3 +162,64 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
   #gate[data-opening] .signature { animation: breathe 2s ease-in-out infinite alternate }
   @keyframes breathe { to { transform: translateY(-3px); opacity: .82 } }
 }
+
+/* Browser-owned text selection, paste, image and download controls. */
+#connect-dialog {
+  --tile: color-mix(in srgb,var(--accent) 13%,transparent);
+  --ring: color-mix(in srgb,var(--accent) 42%,transparent);
+  width: min(94vw,26rem);
+  margin: auto; padding: clamp(16px,5vw,26px);
+  max-height: calc(100dvh - max(12px,env(safe-area-inset-top)) - max(12px,env(safe-area-inset-bottom)));
+  border-radius: 29px;
+  background: linear-gradient(153deg,var(--tile),transparent 52%),var(--paper);
+  text-align: center;
+  scrollbar-width: thin;
+  overflow-y: auto;
+  -webkit-user-select: text; user-select: text
+}
+#connect-dialog header, #connect-dialog .edit, #connect-dialog .tools {
+  display:flex; align-items:center; gap:8px;
+}
+#connect-dialog header {justify-content:space-between; margin-bottom:10px}
+#pair-title {margin:0; font-size:clamp(21px,6vw,25px); letter-spacing:-.04em}
+#connect-dialog p {margin:8px auto 16px; line-height:1.42; text-wrap:balance; overflow-wrap:anywhere}
+#connect-dialog p:empty {display:none}
+#connect-dialog .small,#pair-time {font-size:.82rem;opacity:.85}
+#connect-dialog .small {margin:9px auto 2px}
+#connect-dialog button,#connect-dialog a {
+  display:inline-flex; align-items:center; justify-content:center; gap:7px;
+  padding:10px 13px; color:inherit; border:1px solid var(--ring); background:var(--tile);
+  min-height:46px; width:100%; border-radius:15px; margin-top:9px;
+  font-weight:600;line-height:1.22; letter-spacing:-.015em; text-decoration:none; cursor:pointer
+}
+#connect-dialog a {font-weight:600}
+#connect-dialog button.primary {background:#bbc7f4;color:var(--navy);font-weight:675;min-height:50px}
+#connect-dialog #pair-close {width:44px;height:44px;min-height:44px;margin:0;padding:8px;border-radius:50%}
+#connect-dialog #pair-show {margin-top:0}
+#connect-dialog .split {display:flex; align-items:center; gap:12px; margin:14px 0; opacity:.75;font-size:.84rem}
+#connect-dialog .split::before,#connect-dialog .split::after {content:"";height:1px;flex:1;background:var(--ring)}
+#connect-dialog label {display:block; text-align:left; font-size:.84rem; font-weight:600; margin:11px 0 6px}
+#connect-dialog input {
+  display:block; width:100%; min-width:0; font:inherit; font-size:17px;
+  color:inherit; background:var(--tile); border:1px solid var(--ring);
+  border-radius:15px; padding:13px; line-height:24px; text-align:left;
+  user-select:text; -webkit-user-select:text; -webkit-touch-callout:default
+}
+#connect-dialog input:focus {outline:2px solid var(--accent);outline-offset:1px}
+#connect-dialog input::placeholder {color:currentColor;opacity:.65}
+#connect-dialog .edit button {width:auto; margin-top:0; min-height:50px}
+#connect-dialog #pair-code,#pair-digits {font:700 clamp(19px,6vw,25px)/1.2 ui-monospace,monospace; letter-spacing:.045em;text-align:center}
+#connect-dialog #pair-long {font:550 clamp(13px,4vw,17px)/1.3 ui-monospace,monospace}
+#pair-qr {display:block;width:min(100%,300px); aspect-ratio:1; padding:0; margin:auto; background:white;border-radius:15px;image-rendering:pixelated; -webkit-touch-callout:default}
+#connect-dialog .tools {flex-wrap:wrap;gap:6px}
+#connect-dialog .tools > * {flex:1 0 auto;width:auto;padding:10px 7px;font-size:.85rem;white-space:nowrap}
+#connect-dialog summary {cursor:pointer;text-align:center; padding:14px 0 7px; font-size:.87rem}
+#connect-dialog #pair-digits {display:block; font-size:clamp(24px,8vw,34px);margin:24px 0}
+#connect-dialog #pair-note,#connect-dialog #pair-message:not(:empty) {font-size:.86rem; margin:10px auto 0}
+#connect-dialog #pair-message:not(:empty) {margin:0 0 12px; padding:10px; background:var(--tile); border-radius:14px}
+#connect-dialog .problem {border:1px solid var(--ring)}
+#connect-dialog #pair-stop {background:none;border:none;font-weight:550;margin-top:2px}
+@media (hover:hover) {#connect-dialog :is(button,a):hover {filter:brightness(1.1); border-color:var(--accent)}}
+@media (prefers-color-scheme:light) {#connect-dialog button.primary {background:var(--navy);color:#eef3fa}}
+@media (max-height:680px) {#connect-dialog {padding:14px 18px} #pair-qr {width:min(100%,240px)} #connect-dialog header {margin-bottom:2px}}
+@media (max-width:355px) {#connect-dialog #pair-copy svg {display:none} #connect-dialog #pair-code {letter-spacing:0}}

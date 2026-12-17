@@ -14,12 +14,13 @@ pub(super) enum Purpose {
     Lead,
     Center,
     Seek,
+    Recording,
 }
 
 impl Purpose {
     fn slider(self, ui: &mut Bluefin) -> &mut Slider {
         match self {
-            Self::Seek => &mut ui.music.seek,
+            Self::Seek | Self::Recording => &mut ui.music.seek,
             _ => &mut ui.sing.slider,
         }
     }
@@ -34,6 +35,7 @@ impl Purpose {
             match self {
                 Self::Lead => ui.sing_command(Control::Lead(Some(level)), cx),
                 Self::Center => ui.sing_command(Control::Center(level), cx),
+                Self::Recording => ui.recording_seek(|_, duration| duration * f64::from(fraction)),
                 Self::Seek => ui.music_seek(|out| out.status.duration * f64::from(fraction)),
             }
         }
@@ -108,7 +110,7 @@ impl Slider {
         .absolute()
         .inset_0();
         let fraction = gpui::relative(level);
-        let seek = matches!(purpose, Purpose::Seek);
+        let seek = matches!(purpose, Purpose::Seek | Purpose::Recording);
         let width = if seek { 32. } else { 20. };
         let height = if seek && self.preview.is_none() {
             17.
@@ -188,4 +190,13 @@ fn thumb_uses_laid_out_track_limits() {
     assert_eq!(slider.fraction(px(0.)), Some(0.));
     assert_eq!(slider.fraction(px(194.)), Some(0.37));
     assert_eq!(slider.fraction(px(350.)), Some(1.));
+}
+
+impl Bluefin {
+    // Only one transport can be mounted. Its slider is reset in Bluefin::stop.
+    pub(crate) fn recording_bar(&self, progress: f32, cx: &Context<Self>) -> (gpui::Div, f32) {
+        let seek = &self.music.seek;
+        let shown = seek.preview.unwrap_or(progress);
+        (seek.bar(shown, Purpose::Recording, cx), shown)
+    }
 }

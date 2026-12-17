@@ -14,6 +14,7 @@ mod public_search;
 mod quality;
 mod requests;
 mod search;
+mod search_categories;
 mod shuffle;
 mod sing;
 mod sports;
@@ -85,6 +86,7 @@ fn visible_area(w: &Window) -> Bounds<gpui::Pixels> {
 // GPUI tints each SVG as one mask. The two strokes must keep their own
 // pigment even when the surrounding text changes with the system appearance.
 fn fin(size: f32, ink: u32) -> gpui::Div {
+    let ink = if ink == material::PAPER { SILVER } else { ink };
     div()
         .relative()
         .size(px(size))
@@ -358,6 +360,7 @@ impl Bluefin {
         }
         self.finder = Default::default();
         self.public_search = Default::default();
+        self.settings.public_from_settings = false;
         self.shelf = shelf;
         self.editing_menu = false;
         self.selected = 0;
@@ -370,7 +373,9 @@ impl Bluefin {
         self.query.clear();
         self.text_selection = 0..0;
         self.marked = None;
-        self.searching = shelf == Shelf::Search;
+        // On a touch screen, opening Search is also how people browse.
+        // Enter editing only for a field tap or an explicit typing shortcut.
+        self.searching = shelf == Shelf::Search && !search_input::touch_first();
         self.reset_scroll();
     }
     fn up_folder(&mut self) {
@@ -584,6 +589,10 @@ impl Bluefin {
             match key {
                 "escape" | "back" => self.stop(w),
                 "space" | "enter" => p.toggle(),
+                #[cfg(not(target_os = "tvos"))]
+                "left" | "right" if self.is_recording() => {
+                    self.recording_seek(|at, _| at + if key == "left" { -15. } else { 30. })
+                }
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 "left" | "right" => p.jump(if key == "left" { -10. } else { 10. }),
                 _ => return,
@@ -628,6 +637,7 @@ impl Bluefin {
             || key == "/" && !self.searching
         {
             self.browse(Shelf::Search);
+            self.searching = true;
         } else if self.searching {
             match key {
                 "escape" | "back" | "down" | "tab" | "enter" if self.shelf == Shelf::Settings => {
@@ -751,6 +761,9 @@ impl Bluefin {
         } else if self.shelf == Shelf::Sources {
             let sources = bluefin_catalog::free_libraries::sources(Some(&self.preferences.country));
             match key {
+                "escape" | "back" | "left" if self.settings.public_from_settings => {
+                    self.return_to_sources();
+                }
                 "tab" | "escape" | "back" | "left" => self.in_menu = true,
                 "up" if self.selected == 0 => self.in_menu = true,
                 "up" => self.selected = self.selected.saturating_sub(1),
@@ -798,6 +811,10 @@ impl Bluefin {
             }
         } else {
             if self.shuffle_key(key, cx)
+                || self.category_key(
+                    key,
+                    cinema::Stage::new(bounds.width.into(), bounds.height.into(), &nav),
+                )
                 || self.finder_key(key, cx)
                 || self.podcast_controls_key(key, cx)
             {
@@ -931,6 +948,16 @@ impl Bluefin {
             })
             .when(!label.is_empty(), |d| {
                 d.child(div().relative().child(label))
+            })
+            .when(matches!(id, "libraries-enabled" | "live-enabled"), |d| {
+                d.justify_between().gap_2().child(material::toggle(
+                    if id == "live-enabled" {
+                        self.preferences.live
+                    } else {
+                        self.preferences.enabled
+                    },
+                    ink,
+                ))
             })
     }
     fn nav(
@@ -1292,17 +1319,95 @@ impl Bluefin {
     }
     fn sources(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.preferences;
-        let mut page = div().flex().flex_col().gap_3()
-            .child(div().text_sm().child("Source choices are stored on this device and apply to every title you open."))
-            .child(self.button("libraries-enabled", if p.enabled { "Public libraries · On" } else { "Public libraries · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.enabled = !p.enabled; this.save_sources(p); this.changed(cx); })))
-            .child(self.button("live-enabled", if p.live { "Free live TV & radio · On" } else { "Free live TV & radio · Off" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.live = !p.live; this.save_sources(p); this.changed(cx); })))
-            .child(div().pt_3().text_xl().font_weight(FontWeight::BOLD).child("Content country"))
-            .child(div().text_sm().child("Some editions, including Project Gutenberg, are available only in the United States. Choose the country where you use bluefin."))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(self.button("country-none", if p.country == "unselected" { "✓ Not selected" } else { "Not selected" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "unselected".into(); this.save_sources(p); this.changed(cx); })))
-                .child(self.button("country-us", if p.country == "US" { "✓ United States" } else { "United States" }, ink).on_click(cx.listener(|this, _, _, cx| { let mut p = this.preferences.clone(); p.country = "US".into(); this.save_sources(p); this.changed(cx); })))
-                .when(p.country != "unselected" && p.country != "US", |d| d.child(div().px_4().py_2().child(format!("Current: {}", p.country)))))
-            .child(div().pt_3().text_xl().font_weight(FontWeight::BOLD).child("Libraries"));
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .child("Choose what appears in this device’s library and search."),
+            )
+            .child(
+                self.button("libraries-enabled", "Public libraries", ink)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut p = this.preferences.clone();
+                        p.enabled = !p.enabled;
+                        this.save_sources(p);
+                        this.changed(cx);
+                    })),
+            )
+            .child(
+                self.button("live-enabled", "Free live TV & radio", ink)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut p = this.preferences.clone();
+                        p.live = !p.live;
+                        this.save_sources(p);
+                        this.changed(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .pt_3()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Content country"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .child("Choose where you use bluefin. Some editions are US only."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        self.button(
+                            "country-none",
+                            if p.country == "unselected" {
+                                "✓ Not selected"
+                            } else {
+                                "Not selected"
+                            },
+                            ink,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let mut p = this.preferences.clone();
+                            p.country = "unselected".into();
+                            this.save_sources(p);
+                            this.changed(cx);
+                        })),
+                    )
+                    .child(
+                        self.button(
+                            "country-us",
+                            if p.country == "US" {
+                                "✓ United States"
+                            } else {
+                                "United States"
+                            },
+                            ink,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let mut p = this.preferences.clone();
+                            p.country = "US".into();
+                            this.save_sources(p);
+                            this.changed(cx);
+                        })),
+                    )
+                    .when(p.country != "unselected" && p.country != "US", |d| {
+                        d.child(div().px_4().py_2().child(format!("Current: {}", p.country)))
+                    }),
+            )
+            .child(
+                div()
+                    .pt_3()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Libraries"),
+            );
         for (i, source) in bluefin_catalog::free_libraries::sources(Some(&p.country))
             .into_iter()
             .enumerate()
@@ -1317,8 +1422,8 @@ impl Bluefin {
                     })
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .rounded_xl()
+                    .gap_1()
+                    .rounded(px(18.))
                     .p_3()
                     .bg(rgba((ink << 8) | 14))
                     .child(
@@ -1336,11 +1441,10 @@ impl Bluefin {
                                 div()
                                     .id(("source-toggle", i))
                                     .cursor_pointer()
-                                    .rounded_full()
-                                    .px_3()
-                                    .py_2()
-                                    .bg(rgba((ink << 8) | 20))
-                                    .child(if on { "On" } else { "Off" })
+                                    .min_h(px(44.))
+                                    .flex()
+                                    .items_center()
+                                    .child(material::toggle(on, ink))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let mut p = this.preferences.clone();
                                         p.sources.insert(id.clone(), !on);
@@ -1349,7 +1453,12 @@ impl Bluefin {
                                     })),
                             ),
                     )
-                    .child(div().text_sm().child(source.description))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(material::secondary(ink)))
+                            .child(source.description),
+                    )
                     .when_some(source.eligibility.reason, |d, reason| {
                         d.child(
                             div()
@@ -1816,6 +1925,8 @@ impl Bluefin {
         let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
         let title = if self.shelf == Shelf::Settings {
             self.settings.title()
+        } else if self.shelf == Shelf::Sources && self.settings.public_from_settings {
+            "Public libraries"
         } else if self.shelf == Shelf::More && !self.television {
             "All sections"
         } else {
@@ -1824,13 +1935,26 @@ impl Bluefin {
                 .map_or(self.shelf.title(), |t| t.title.as_str())
         };
         let home = self.shelf == Shelf::Home && self.parent.is_none();
-        if !top
+        // Keep the field and first category row above the software keyboard.
+        let short_search = self.shelf == Shelf::Search && self.searching && stage.height < 540.;
+        if (!top && !short_search)
             || self.parent.is_some()
             || matches!(self.shelf, Shelf::Settings | Shelf::Sources | Shelf::More)
         {
             if home && !top {
                 header = header.child(self.home_bar(stage, portrait, ink, cx));
             } else {
+                if self.shelf == Shelf::Sources && self.settings.public_from_settings {
+                    header = header.child(
+                        div().flex().child(
+                            self.button("back-to-sources", "‹ Sources", ink)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.return_to_sources();
+                                    this.changed(cx);
+                                })),
+                        ),
+                    );
+                }
                 let search = !top
                     && !matches!(
                         self.shelf,
@@ -1859,6 +1983,18 @@ impl Bluefin {
                                 .line_height(px(if compact { 38. } else { 46. }))
                                 .font_weight(FontWeight::BOLD)
                                 .child(title.to_owned()),
+                        )
+                        .when(
+                            self.shelf == Shelf::Settings && self.settings.overview() && portrait,
+                            |d| {
+                                d.child(
+                                    self.button("to-all-sections", "All sections", ink)
+                                        .on_click(cx.listener(|ui, _, _, cx| {
+                                            ui.browse(Shelf::More);
+                                            ui.changed(cx);
+                                        })),
+                                )
+                            },
                         )
                         .when(search, |d| {
                             d.child(self.button("search", "", ink).on_click(cx.listener(
@@ -1953,7 +2089,26 @@ impl Bluefin {
                 Shelf::Search | Shelf::YouTube | Shelf::Books | Shelf::Audiobooks
             ) && self.parent.is_none())
         {
-            header = header.child(self.search_field(ink, cx));
+            let field = self.search_field(ink, cx);
+            header = if short_search && search_input::touch_first() {
+                header.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(field))
+                        .child(
+                            self.button("end-editing", "Done", ink)
+                                .on_click(cx.listener(|ui, _, _, cx| {
+                                    ui.searching = false;
+                                    ui.marked = None;
+                                    ui.changed(cx);
+                                })),
+                        ),
+                )
+            } else {
+                header.child(field)
+            };
             if self.parent.is_none()
                 && (self.public_search_shelf().is_some() || self.shelf == Shelf::Search)
             {
@@ -2308,18 +2463,12 @@ impl Bluefin {
         if let Some(first) = self.feature(&filtered) {
             header = header.child(self.feature_card(first, stage, false, cx));
         }
-        if self.shelf == Shelf::Search
-            && self.parent.is_none()
-            && self.query.trim().is_empty()
-            && self.finder.scope == search::Scope::All
-        {
-            return list
-                .child(header)
-                .child(self.search_shortcuts(stage.width, ink, cx));
+        if self.category_grid() {
+            return self.search_shortcuts(list.child(header), stage.width, ink, cx);
         }
         if filtered.is_empty() && self.shelf == Shelf::Search && self.parent.is_none() {
             let hint = if self.query.trim().is_empty() {
-                "Find a title, artist, person or channel."
+                self.finder.scope.hint()
             } else if self.open_catalog_label().is_some() || self.public_search_label().is_some() {
                 "No local matches. Search online for more results."
             } else if self.requests.busy() || self.library.busy() || self.on_device.busy() {
@@ -2418,12 +2567,24 @@ impl Bluefin {
                 .bg(wash)
                 .when(selected, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
                 .when(!selected, |d| d.hover(|d| d.bg(rgba((ink << 8) | 28))));
-            if item.shelf == Shelf::Podcasts && item.parent.is_some() {
-                row = row.child(
-                    cinema::symbol(item.action)
-                        .size(px(20.))
-                        .text_color(rgb(if selected { NAVY } else { ink })),
-                );
+            let episode = item.shelf == Shelf::Podcasts
+                && item.parent.is_some()
+                && item.action == Action::Play;
+            // The show already has its artwork above the list. Reserve a single
+            // fixed Play target, then wrap to the remaining measured width.
+            let row_title = if episode {
+                cinema::synopsis_copy(
+                    &item.title,
+                    (stage.width - 24. - 12. - 60.).max(32.),
+                    16.,
+                    2,
+                    cx,
+                )
+            } else {
+                item.title.clone()
+            };
+            if episode {
+                row = row.min_h(px(92.));
             } else if let Some(art) = self.artwork(item) {
                 row = row.child(
                     img(art)
@@ -2485,8 +2646,10 @@ impl Bluefin {
                         .child(
                             div()
                                 .line_clamp(2)
+                                .text_ellipsis()
+                                .when(episode, |d| d.text_size(px(16.)))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(item.title.clone()),
+                                .child(row_title),
                         )
                         .when(
                             !item.subtitle.is_empty() || item.shelf == Shelf::Live,
@@ -2521,6 +2684,12 @@ impl Bluefin {
                         ink,
                     )
                     .px_3()
+                    .when(episode, |d| {
+                        d.w(px(60.))
+                            .rounded_full()
+                            .bg(rgb(if selected { NAVY } else { material::LILAC }))
+                            .text_color(rgb(if selected { material::PAPER } else { NAVY }))
+                    })
                     .flex_none()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -2650,7 +2819,11 @@ impl Render for Bluefin {
             self.appearance.unwrap_or_else(|| w.appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let (canvas, ink) = if dark { (NAVY, SILVER) } else { (SILVER, NAVY) };
+        let (canvas, ink) = if dark {
+            (NAVY, material::PAPER)
+        } else {
+            (material::PAPER, NAVY)
+        };
         let area = visible_area(w);
         let size = area.size;
         let bottom = w.viewport_size().height - area.bottom();
@@ -2694,6 +2867,15 @@ impl Render for Bluefin {
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"));
         if self.player.is_some() {
             let playback = self.playback(w, cx);
+            #[cfg(not(target_os = "tvos"))]
+            let root = root.when(self.is_recording(), |d| {
+                d.bg(linear_gradient(
+                    165.,
+                    linear_color_stop(rgb(0x273a53), 0.),
+                    linear_color_stop(rgb(NAVY), 0.93),
+                ))
+                .text_color(rgb(material::PAPER))
+            });
             return root
                 .when(self.music.expanded(), |d| {
                     d.bg(rgb(NAVY))
@@ -2706,7 +2888,12 @@ impl Render for Bluefin {
         }
         let material = self.materials[dark as usize]
             .get_or_init(|| decode(if dark { texture::NAVY } else { texture::SILVER }));
-        let root = root.relative().child(texture::layer(material, 0.));
+        let root = root
+            .relative()
+            .child(texture::layer(material, 0.))
+            .when(!dark, |d| {
+                d.child(div().absolute().inset_0().bg(rgba(0xf7f9ffe1)))
+            });
         let stage = cinema::Stage::new(size.width.into(), size.height.into(), &nav);
         if self.reader.is_some() {
             return root.child(self.reader(w, ink, cx));
@@ -2722,7 +2909,7 @@ impl Render for Bluefin {
             stage
         };
         let menu = self
-            .nav(&nav, if full { SILVER } else { ink }, w, cx)
+            .nav(&nav, if full { material::PAPER } else { ink }, w, cx)
             .into_any_element();
         let page = if self
             .detail
@@ -2776,6 +2963,15 @@ impl Render for Bluefin {
             root.flex_row().child(menu).child(page)
         } else if nav.top {
             root.flex_col().child(menu).child(page)
+        } else if floating
+            && self.shelf == Shelf::Search
+            && self.searching
+            && size.height < px(540.)
+            && search_input::touch_first()
+        {
+            // Keep the results accessible in the space above the software
+            // keyboard. Done, a result tap or dismissing it brings back tabs.
+            root.flex_col().child(page)
         } else if floating {
             // Scroll to the canvas edge. The bar floats above the content but
             // reserves enough trailing space to reach the very last control.
@@ -3142,6 +3338,21 @@ fn capture_layouts() {
         })
         .unwrap()
         .to_rgb8();
+        // The light theme composites a #f7f9ff wash with alpha 225/255
+        // over the silver grain. The dark theme displays unmodified navy.
+        let matches_material = |x: u32, y: u32| {
+            let base = field.get_pixel(x % field.width(), y % field.height()).0;
+            let pixel = &image.get_pixel(x, y).0[..3];
+            if name.ends_with("dark") {
+                return pixel == base;
+            }
+            // GPU targets can round the two components of source-over separately.
+            let wash = [247u16, 249, 255];
+            (0..3).all(|i| {
+                let expected = (u16::from(base[i]) * 30 + wash[i] * 225 + 127) / 255;
+                expected.abs_diff(u16::from(pixel[i])) <= 1
+            })
+        };
         let top = (0..image.width()).flat_map(|x| (0..6).map(move |y| (x, y)));
         let left = (0..image.height()).flat_map(|y| (0..6).map(move |x| (x, y)));
         if tv && matches!(shelf, Shelf::Movies | Shelf::Home) {
@@ -3154,10 +3365,7 @@ fn capture_layouts() {
             ] {
                 let painted = edge
                     .iter()
-                    .filter(|&&(x, y)| {
-                        image.get_pixel(x, y).0[..3]
-                            != field.get_pixel(x % field.width(), y % field.height()).0
-                    })
+                    .filter(|&&(x, y)| !matches_material(x, y))
                     .count();
                 assert!(
                     painted > edge.len() * 9 / 10,
@@ -3166,9 +3374,8 @@ fn capture_layouts() {
             }
         } else {
             for (x, y) in top.chain(left) {
-                assert_eq!(
-                    &image.get_pixel(x, y).0[..3],
-                    &field.get_pixel(x % field.width(), y % field.height()).0,
+                assert!(
+                    matches_material(x, y),
                     "{name} changed the texture at {x},{y}"
                 );
             }

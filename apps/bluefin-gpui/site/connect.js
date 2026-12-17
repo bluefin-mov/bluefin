@@ -1,0 +1,342 @@
+// Browser controls for the static GPUI Connect screen. No network, logging,
+// camera use, persistence or automatic clipboard reads. Only Rust can issue,
+// validate and consume an invitation. A file or paste alone grants no access.
+let send, dialog, state, qr, url, review, timer, sequence = 0, edit = 0, lastPeers, linked = false
+const get = id => dialog.querySelector('#pair-' + id)
+const visible = (id, show) => { get(id).hidden = !show }
+const text = (id, value) => { if (get(id).textContent !== value) get(id).textContent = value }
+function note(message = '') { text('note', message) }
+const sprite = {
+  copy: '<rect x="8" y="8" width="12" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v7a2 2 0 0 0 2 2"/>',
+  qr: '<path d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM14 14h3v3h4M14 21h3M21 21h.1"/>',
+  file: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 5"/>',
+  close: '<path d="m6 6 12 12M6 18 18 6"/>',
+  save: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2"/>',
+  link: '<path d="m9 15 6-6M8 10l-3 3a4 4 0 0 0 6 6l3-3m2-2 3-3a4 4 0 0 0-6-6l-3 3"/>',
+  share: '<path d="M8 10H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-2M12 15V3m-4 4 4-4 4 4"/>'
+}
+const icon = name => '<svg aria-hidden="true" viewBox="0 0 24 24">' + sprite[name] + '</svg>'
+const codeField = () => get('entry')
+function select(field) { field.focus(); field.select(); field.setSelectionRange(0, field.value.length) }
+async function copy(field) {
+  const version = sequence
+  select(field)
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(field.value)
+    else if (!document.execCommand('copy')) throw new Error()
+    if (version === sequence) note(field === get('link') ? 'Invitation link copied.' : 'Code copied.')
+  } catch {
+    if (version !== sequence) return
+    if (field === get('link')) dialog.querySelector('details').open = true
+    select(field)
+    note('Selected. Use Copy in the selection menu.')
+  }
+}
+async function importFile(file) {
+  const version = ++edit
+  if (!file) return
+  if (!file.size || file.size > 8 * 1024 * 1024) return note('Choose a PNG or JPEG under 8 MB.')
+  note('Reading QR on this device…')
+  try {
+    const data = new Uint8Array(await file.arrayBuffer())
+    if (version !== edit || !dialog.open || get('receive').hidden) return
+    codeField().value = ''
+    note()
+    send('image', data)
+  } catch { if (version === edit) note('Couldn’t open the image. Select a PNG or JPEG.') }
+}
+function fieldChanged() {
+  edit++
+  note()
+  visible('submit', !!codeField().value.trim())
+  if (state?.error) send('reset')
+}
+async function paste() {
+  codeField().focus()
+  const version = ++edit
+  try {
+    const value = await navigator.clipboard.readText()
+    if (!dialog.open || version !== edit) return
+    if (!value || value.length > 8192) throw new Error()
+    codeField().value = value.trim()
+    fieldChanged()
+  } catch {
+    if (version === edit) note('Touch and hold the text field and choose Paste, or use your keyboard.')
+  }
+}
+
+export function installConnect(action) {
+  send = action
+  dialog = document.createElement('dialog')
+  dialog.id = 'connect-dialog'
+  dialog.setAttribute('aria-labelledby', 'pair-title')
+  // Constant markup only. Peer data is written via textContent or value.
+  dialog.innerHTML = `
+    <header><h2 id="pair-title">bluefin Connect</h2><button id="pair-close" aria-label="Close Connect">${icon('close')}</button></header>
+    <p role="status" id="pair-message"></p>
+    <div id="pair-main">
+      <div id="pair-success" hidden>
+        <p>These devices are connected. Each library controls its own access.</p>
+        <button class="primary" id="pair-done">Done</button>
+        <button id="pair-another">Link another device</button>
+      </div>
+      <div id="pair-start">
+        <p>Link two devices without a library. On one device, show a code. Enter it on the other.</p>
+        <button class="primary" id="pair-show">${icon('qr')}Show my QR code</button>
+        <div class="split">or</div>
+      </div>
+      <div id="pair-receive">
+        <label for="pair-entry">Code or invitation link</label>
+        <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-paste">Paste</button></div>
+        <button id="pair-submit" class="primary" hidden>Connect</button>
+        <input id="pair-image" type="file" accept="image/png,image/jpeg" hidden>
+        <button id="pair-import">${icon('file')}Open QR image</button>
+        <p class="small">Choose a photo or drop an image here. It stays on this device.</p>
+      </div>
+      <div id="pair-ready" hidden>
+        <p id="pair-review"></p>
+        <button class="primary" id="pair-accept">Connect</button>
+        <button id="pair-reset">Use a different code</button>
+      </div>
+      <div id="pair-share" hidden>
+        <p id="pair-time"></p>
+        <img id="pair-qr" alt="One-time bluefin pairing QR code" draggable="true">
+        <div id="pair-short">
+          <label for="pair-code">Short code</label>
+          <div class="edit"><input id="pair-code" readonly spellcheck="false"><button id="pair-copy" aria-label="Copy short code">${icon('copy')}Copy</button></div>
+          <p class="small">Enter this on bluefin.mov, then compare the characters on both screens.</p>
+        </div>
+        <div class="tools">
+          <a id="pair-save" download="bluefin-connect.png">${icon('save')}Save QR</a>
+          <button id="pair-copy-link">${icon('link')}Copy link</button>
+          <button id="pair-system" hidden>${icon('share')}Share</button>
+        </div>
+        <details><summary>Invitation link and longer code</summary>
+          <label for="pair-link">Private invitation link</label><input readonly id="pair-link" spellcheck="false">
+          <div id="pair-long-wrap"><label for="pair-long">26-character pairing code</label>
+            <input readonly id="pair-long" spellcheck="false"><button id="pair-long-copy">Copy longer code</button></div>
+        </details>
+      </div>
+      <p id="pair-progress" role="status"></p>
+      <button id="pair-cancel" hidden>Cancel lookup</button>
+      <button id="pair-stop" hidden>Stop sharing</button>
+      <button id="pair-clear" hidden>Clear expired request</button>
+      <button id="pair-refresh" hidden>Check connection</button>
+      <div id="pair-libraries"></div>
+    </div>
+    <div id="pair-match" hidden>
+      <p>Check that these characters match on both devices before you approve.</p>
+      <strong id="pair-digits"></strong>
+      <button id="pair-yes" class="primary">They match · Connect</button>
+      <button id="pair-no">Decline</button>
+    </div>
+    <p role="status" id="pair-note"></p>`
+  document.body.append(dialog)
+  const on = (id, fn) => { get(id).onclick = fn }
+  on('close', () => { finishReview(false); send('close') })
+  dialog.oncancel = event => { event.preventDefault(); review ? finishReview(false) : send('close') }
+  on('done', () => send('close'))
+  on('another', () => {
+    linked = false
+    visible('success',false)
+    visible('start',true)
+    visible('receive',true)
+    text('message','')
+    get('show').focus({preventScroll:true})
+  })
+  on('show', () => { note(); send('show') })
+  on('stop', () => { finishReview(false); send('stop') })
+  on('clear', () => send('clear'))
+  on('refresh', () => send('refresh'))
+  on('submit', () => { note(); send('claim', codeField().value) })
+  on('accept', () => send('claim'))
+  on('cancel', () => { finishReview(false); send('cancelLookup') })
+  on('reset', () => { codeField().value = ''; note(); send('reset') })
+  on('copy', () => copy(get('code')))
+  on('long-copy', () => copy(get('long')))
+  on('copy-link', () => {
+    if (!navigator.clipboard?.writeText) dialog.querySelector('details').open = true
+    copy(get('link'))
+  })
+  on('paste', paste)
+  on('import', () => { get('image').value = ''; get('image').click() })
+  get('image').onchange = () => importFile(get('image').files[0])
+  for (const id of ['code','link','long']) on(id, () => select(get(id)))
+  codeField().oninput = fieldChanged
+  dialog.addEventListener('keydown', event => {
+    event.stopPropagation()
+    if (event.key !== 'Enter' || event.isComposing || event.repeat || review) return
+    if (event.target === codeField() || event.target === dialog || event.target === get('title')) {
+      event.preventDefault()
+      if (!get('ready').hidden) get('accept').click()
+      else if (codeField().value.trim() && !get('receive').hidden) get('submit').click()
+      else if (!get('start').hidden) get('show').click()
+    }
+  })
+  dialog.addEventListener('paste', event => {
+    event.stopPropagation()
+    if (get('receive').hidden || review) return
+    const file = event.clipboardData?.files[0]
+    if (file) {event.preventDefault(); importFile(file)}
+    else if (event.target !== codeField()) {
+      const value = event.clipboardData?.getData('text/plain')?.trim()
+      if (!value || value.length > 8192) return
+      event.preventDefault()
+      codeField().value = value
+      fieldChanged()
+    }
+  })
+  dialog.ondragover = event => event.preventDefault()
+  dialog.ondrop = event => {
+    event.preventDefault()
+    if (!get('receive').hidden && !review) importFile(event.dataTransfer.files[0])
+  }
+  on('yes', () => finishReview(true))
+  on('no', () => finishReview(false))
+  on('system', async () => {
+    try {
+      const file = new File([qr], 'bluefin-connect.png', { type: 'image/png' })
+      await navigator.share(navigator.canShare?.({files:[file]}) ? {files:[file]} : {url:get('link').value})
+    } catch (e) { if (e.name !== 'AbortError') note('Use Save QR or Copy link instead.') }
+  })
+  window.addEventListener('pagehide', closeConnect)
+  window.addEventListener('bluefin-lock', closeConnect)
+}
+
+export function showInvitation(locator, link, side, pixels, deadline, manual) {
+  const version = ++sequence
+  get('code').value = locator ? locator.slice(0,4)+'-'+locator.slice(4) : ''
+  get('link').value = link
+  get('long').value = manual
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = side
+  const ctx = canvas.getContext('2d')
+  const rgba = ctx.createImageData(side,side)
+  for (let i=0,j=0;i<pixels.length;i+=3,j+=4) {
+    rgba.data[j]=pixels[i]; rgba.data[j+1]=pixels[i+1]; rgba.data[j+2]=pixels[i+2]; rgba.data[j+3]=255
+  }
+  ctx.putImageData(rgba,0,0)
+  canvas.toBlob(blob => {
+    if (version !== sequence) return
+    if (!blob) {note('Couldn’t create the image. Use the code or link.');return}
+    qr = blob
+    url = URL.createObjectURL(blob)
+    get('qr').src = get('save').href = url
+    visible('system', !!navigator.share)
+  },'image/png')
+  function countdown() {
+    const minutes = Math.ceil((deadline-Date.now())/60000)
+    if (minutes <= 0) { clearInvitation(); send('refresh'); return }
+    text('time','Single use · '+minutes+' min left · Share privately')
+  }
+  timer = setInterval(countdown,1000)
+  countdown()
+  dialog.scrollTop = 0
+}
+
+export function clearInvitation() {
+  if (!dialog) return
+  sequence++
+  clearInterval(timer)
+  if (url) URL.revokeObjectURL(url)
+  url = qr = null
+  get('qr').removeAttribute('src')
+  get('save').removeAttribute('href')
+  for (const id of ['link','code','long']) get(id).value = ''
+  dialog.querySelector('details').open = false
+  visible('share', false)
+  if (review?.issuer) finishReview(false)
+  note()
+}
+
+function finishReview(approved) {
+  if (!review) return
+  const current = review
+  review = undefined
+  clearTimeout(current.timer)
+  text('digits','')
+  visible('match',false)
+  visible('main',true)
+  current.resolve(approved && dialog.open && !document.hidden && Date.now() < current.until)
+  note(approved ? 'Waiting for the other device…' : 'Request declined.')
+}
+
+export function confirmMatch(digits,issuer) {
+  if (review || !dialog.open || document.hidden || (issuer && !get('code').value)) return Promise.resolve(false)
+  return new Promise(resolve => {
+    review = {resolve,issuer,until:Date.now()+21000,timer:setTimeout(()=>finishReview(false),21000)}
+    visible('main',false)
+    visible('match',true)
+    note()
+    text('digits',digits)
+    get('no').focus({preventScroll:true})
+    dialog.scrollTop=0
+  })
+}
+
+export function closeConnect() {
+  if (!dialog) return
+  edit++
+  finishReview(false)
+  clearInvitation()
+  dialog.close()
+  codeField().value = get('image').value = ''
+  get('libraries').replaceChildren()
+  text('message','')
+  text('review','')
+  state = lastPeers = undefined
+  linked = false
+}
+
+export function updateConnect(raw) {
+  const next = JSON.parse(raw)
+  const opening = !dialog.open
+  const hasQR = !!get('link').value && next.issuing
+  const pending = next.pending || next.issuing
+  const busy = next.lookup || next.busy || next.preparing
+  const idle = !busy && !pending
+  if (lastPeers !== undefined && next.peers > lastPeers && (state?.pending || state?.issuing || state?.busy)) {
+    linked = true
+    codeField().value = ''
+    note()
+  }
+  if (!next.peers || next.received) linked = false
+  if (next.error || pending && !hasQR) note()
+  const success = linked && idle && !next.received && !next.error
+  if (pending) codeField().value = ''
+  lastPeers = next.peers
+  if (success && get('success').hidden) dialog.scrollTop = 0
+  visible('success',success)
+  visible('start', idle && !next.received && !success)
+  visible('receive', idle && !next.received && !success)
+  visible('submit', !!codeField().value.trim())
+  visible('ready', idle && next.received)
+  if (next.received) text('review','Invitation ready. Connect only if you trust the sender.')
+  visible('share',hasQR)
+  visible('short',!!get('code').value && !next.inactive)
+  visible('stop',next.issuing || next.preparing)
+  visible('cancel',next.lookup)
+  visible('clear',next.expired)
+  visible('refresh',next.pending && !next.expired)
+  visible('long-wrap', !!get('long').value)
+  text('progress',next.preparing ? 'Creating your code…' : next.lookup ? 'Finding the other screen…' :
+    next.expired ? 'This request expired.' : busy ? 'Connecting…' :
+    pending && !hasQR ? 'Request saved. Pairing resumes when both devices are online.' : '')
+  text('message',success ? 'Device linked.' : next.message || (next.inactive ? 'Short code unavailable. Use the QR or link.' :
+    next.peers && !pending ? next.peers+' linked '+(next.peers===1?'device':'devices') : ''))
+  get('message').classList.toggle('problem', next.error)
+  if (JSON.stringify(state?.libraries) !== JSON.stringify(next.libraries)) {
+    get('libraries').replaceChildren(...next.libraries.map((name,index)=>{
+      const button = document.createElement('button')
+      button.textContent = 'Open '+name
+      button.onclick = () => send('library',index)
+      return button
+    }))
+  }
+  state = next
+  if (opening) {
+    dialog.showModal()
+    dialog.scrollTop = 0
+    if (idle) get(next.received ? 'accept' : 'show').focus({preventScroll:true})
+  }
+}

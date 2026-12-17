@@ -44,7 +44,7 @@ This inventory covers the shared view in this app, its two web entry points and 
 | 9 | Collections · Collections | Connected box sets and folders → child folders or titles. When unlinked, choose Search franchises, bluefin Connect or Library sources. Disabled public lookup offers Set up public search. |
 | 10 | YouTube · YouTube | Recent uploads by topic, Your YouTube, search, pages and official playback or handoff. |
 | 11 | Podcasts · Podcasts | Following, Science & nature, News & society, Video podcasts, Stories & culture and Language lessons. Show → episode list → playback. |
-| 12 | Search · Search | Opens in text entry with category shortcuts. Typing filters locally. Search all catalogs or Return submits to the displayed providers. A connected library can also match titles as you type and authorize requests. Open a result, choose a credit, open a project and use Back to retrace the path. |
+| 12 | Search · Search | Opens with category shortcuts. Tap the field to type. Typing filters locally. Search all catalogs or Return submits to the displayed providers. A connected library can also match titles as you type and authorize requests. Open a result, choose a credit, open a project and use Back to retrace the path. |
 | 13 | Sources · Sources | Device public-library and live-TV choices. Also reached from Settings → Sources → Public libraries and live TV. |
 | 14 | Settings · Settings | Device appearance, Connect, Sources, account, catalog access and conditional administration. |
 
@@ -65,7 +65,7 @@ This inventory covers the shared view in this app, its two web entry points and 
 
 [Scope controls](src/search.rs) · [Public search](src/public_search.rs) · [Catalog](src/requests/catalog.rs) · [Request panel](src/requests.rs)
 
-1. Open Search from the menu, a header Search button or a shortcut. Search starts in editing mode. Books, Audiobooks, Podcasts, YouTube and the guide have local fields. A podcast show also has episode search. Empty, searching, no matches, results, partial results and provider failure have separate states.
+1. Open Search from the menu, a header Search button or a shortcut. Choose a category or tap the field to start typing. Books, Audiobooks, Podcasts, YouTube and the guide have local fields. A podcast show also has episode search. Empty, searching, no matches, results, partial results and provider failure have separate states.
 2. Above the first result, Up reaches the selected scope. Left/Right moves between **All, Movies, TV Shows, Music, People, My library, Artists, Albums, Songs, Channels, Sports, Books, Audiobooks, Podcasts, YouTube, Collections, Year, Genre, Studio**. Enter/Space applies. Changing to or from Year, Genre or Studio clears the term and reopens input. Year expects four digits. Down reaches extra actions when present, then results. Tab leaves the controls. Up/Escape/Back from controls returns to navigation.
 3. Local words match title, creator/subtitle, source title, category and description. Connected library and metadata requests can follow typing. My library limits results to owned or connected sources. Year, Genre and Studio use compatible libraries. More results and More channels page the respective services.
 4. The explicit online search action names the eligible combination of Apple Books, Apple Podcasts and Internet Archive. The supported origin, scope, nonempty query (up to 120 bytes), region and enabled sources determine availability. More online results and Retry unavailable catalogs can follow. Apple entries can link out. Reviewed shows can open episodes. Archive entries can open a reader or chapters.
@@ -115,7 +115,7 @@ This inventory covers the shared view in this app, its two web entry points and 
 | Page or state | Choices and destinations |
 | --- | --- |
 | Overview | Bluefin Connect, Sources, current library/account and Refresh library when connected, Navigation (landscape sidebar/top bar), Glass mode on/off, optional Lock Bluefin or Switch to Apple interface, conditional inventories and configuration groups, Sign out for a non-local session. Refresh returns Home. Signing out can restore an existing local library. |
-| bluefin Connect | Show my QR code creates a one-use invitation and a grouped 26-character code locally, even without a library or network. Scan, open a QR image, follow the invitation link or choose Enter code or link → Connect. The typed code uses the approved relays. Copy invitation link, Full-size QR / Show fin and Stop sharing this code depend on state. Resume a pending exchange by reopening the same profile before expiry. Library access requires its own approval. Back returns to Settings. |
+| bluefin Connect | On the static website, Show my QR code creates a one-use invitation locally. Save QR, Copy link, Copy short code, or expand the longer code. The receiving screen accepts text, clipboard input or a QR image. A short code requires both screens to approve the same comparison. Use Done after linking or Stop sharing while an invitation is open. A saved invitation can resume before expiry. Library access requires a separate grant. |
 | Settings → Sources | Add media from this device on static, Bluefin Connect, On this device when available, Add a media folder for an active local admin, Public libraries and live TV → Sources shelf, Search & requests, Plex, Manual sign-in and conditional This Bluefin library (legacy account). Login, Plex and discovery return here. |
 | Manual sign-in | Library address → Continue → server check → Username and Password → Sign in, or Create administrator for an unconfigured instance. Local login uses a known origin. A changed address needs checking again. Success opens Home or returns to Search & requests if launched there. |
 | Plex | Get a Plex PIN → approve at plex.tv/link → Check connection or Get a new PIN → choose available server → Add to library → Home. Waiting, no eligible servers and error states are possible. Disconnect Plex returns to Sources. |
@@ -130,12 +130,12 @@ This inventory covers the shared view in this app, its two web entry points and 
 
 | Check | Coverage |
 | --- | --- |
-| `cargo +1.100.1 test --offline --locked --features render-tests --lib` | 159 passed. The 24 opt-in tests also passed in separate runs with their required fixtures. |
-| [Navigation audit](src/navigation_audit.rs) | Eight checks cover bottom, sidebar and top navigation, all 14 destinations, deferred activation, cancellation, guide, 19 search scopes, unlinked TV and collection choices, Settings and public source rows. |
+| `cargo +1.100.1 test --offline --locked --features render-tests --lib` | The regular suite runs offline. Opt-in tests require their own fixtures or network access. |
+| [Navigation audit](src/navigation_audit.rs) | Nine checks cover bottom, sidebar and top navigation, all 14 destinations, deferred activation, cancellation, guide, 19 search scopes, unlinked TV and collection choices, Settings and public source rows. |
 | [Touch tests](src/touch_tests.rs) | Axis selection, cancellation, momentum, first menu tap, details and playback targets. |
 | `BLUEFIN_TEST_FFMPEG="$(command -v ffmpeg)" node --test tests/*.test.mjs` | 27 passed, including generated audio, lyrics, quality, output, provider and YouTube tests. |
 | [Browser gate](tests/static-browser.mjs) and [recovery](tests/startup-recovery.mjs) | Passkey cancellation, enrollment, lock, encrypted profile reuse, integrity failures, stalled transfers, compiler fallback, unavailable cache, reload, local files and navigation. |
-| [Standalone Connect](tests/standalone-connect.mjs) and [authorized handoff](tests/static-mesh-handoff.mjs) | QR, typed code, reopening a pending invitation, three independent library sessions, exact byte ranges, decoded frames after earlier browsers close, revocation and signed-out reload. |
+| [Standalone Connect](tests/standalone-connect.mjs) and [authorized handoff](tests/static-mesh-handoff.mjs) | [Web pairing controls](site/README.md#checking-the-hosted-app), QR export and import, short-code comparison, typed and pasted codes, reopening a pending invitation, three independent library sessions, exact byte ranges, decoded frames after earlier browsers close, revocation and signed-out reload. |
 
 Append `navigation_audit` to the Cargo command for the focused sweep. Use `-- --ignored --list` for the opt-in inventory. These checks need a mixture of WGPU, publisher access, test origins, disposable profiles, runtime and decoder libraries. The [music harness](test-sing.py) uses generated fixtures. Keep account and write tests isolated from production. A passing menu sweep checks route and focus state. Playback, catalog responses, hardware inputs and authorization need their own checks.
 
@@ -148,7 +148,7 @@ control for details. In More, Edit exposes drag reordering and movement arrows.
 On TV, Left and Right reorder the selected section.
 
 The opt-in [media matrix](tests/media-matrix.mjs) uses an isolated browser
-profile, a virtual authenticator, the staged production files and real
+profile, a virtual authenticator, the staged release or the public website and real
 publisher responses. It checks a book page round trip, audiobook and podcast
 transport, a video podcast, a live channel and sports scores. It does not
 exercise a private NAS, real microphone, phone camera or physical remote.

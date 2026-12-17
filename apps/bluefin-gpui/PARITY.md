@@ -1,6 +1,6 @@
 # bluefin.mov and the Apple apps
 
-Release `71dde0fbde1f5feb1a115113` • 17 December 2026
+Browser and simulator observations, 17 December 2026
 
 The [navigation map](NAVIGATION.md) lists screens, controls, choices and exits. This comparison separates opening a page from using a service on that page. Tests used disposable profiles, synthetic credentials and test media. No personal library or device identity was used to test a public connection.
 
@@ -27,7 +27,14 @@ The [iPhone and iPad host](../bluefin-apple/Sources/GPUIWebHost.swift) bundles t
 
 [Browser output](site/playback.js) uses available system sharing, AirPlay or Remote Playback interfaces. Chromecast availability depends on browser and receiver support. Native car integrations run outside the web page. Physical routes, CarPlay, Android Auto, microphones and signed desktop installers were not verified in this release.
 
-## Verification
+## Web pairing
+
+[The browser controls](site/README.md#checking-the-hosted-app) use a selectable
+code field, local QR import, PNG download and a double confirmation for
+short codes. The short-code flow requires both screens to be online for
+the comparison. A complete invitation can be saved and resumed.
+
+## Earlier verification on release `71dde0fbde1f5feb1a115113`
 
 - **Live site** — All 47 deployed files matched the release. Chromium with disposable virtual passkeys reached all 14 sections. A throttled cold start took about 11 seconds and a warm start about 2.5 seconds, including a 1.2-second test wait in each. The warm start made no player download. An isolated Apple WebKit view reached the canvas and input bridge. These observations do not establish the exact cause of a stall on an individual phone.
 - **Playback** — Separate live checks used real publisher responses for a book, audiobook, audio podcast, video podcast, live channel and sports boards. Generated music and lyrics exercised local playback and Karaoke. The navigation-only sweep blocked outside providers.

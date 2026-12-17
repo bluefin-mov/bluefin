@@ -38,6 +38,30 @@ const FACETS: &[(Scope, &str)] = &[
     (Studio, "Studio"),
 ];
 impl Scope {
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Media(Shelf::Movies) => "Find a movie by title.",
+            Media(Shelf::Series) => "Find a TV show by title.",
+            Media(Shelf::Music) => "Find an artist, album or song.",
+            Media(Shelf::Books) => "Find a book by title or author.",
+            Media(Shelf::Audiobooks) => "Find an audiobook by title or author.",
+            Media(Shelf::Podcasts) => "Find a podcast by name or topic.",
+            Media(Shelf::Sports) => "Find a sport or team.",
+            Media(Shelf::Live) => "Find a channel by name.",
+            Media(Shelf::YouTube) => "Find a video or channel.",
+            Media(Shelf::Collections) => "Find a collection by name.",
+            People => "Find a member of the cast or crew.",
+            Artists => "Find an artist by name.",
+            Albums => "Find an album by title.",
+            Songs => "Find a song by title.",
+            Library => "Search your connected library.",
+            Year => "Enter a release year.",
+            Genre => "Enter a genre.",
+            Studio => "Enter a studio name.",
+            _ => "Find a title, artist, person or channel.",
+        }
+    }
+
     pub fn matches(self, t: &Tile) -> bool {
         match self {
             All => true,
@@ -294,7 +318,9 @@ impl Bluefin {
         {
             return false;
         }
-        if self.finder.cursor.is_none() && (key != "up" || self.selected > 0) {
+        if self.finder.cursor.is_none()
+            && (key != "up" || self.selected > 0 && !self.category_grid())
+        {
             return false;
         }
         let actions = self.finder_controls();
@@ -337,84 +363,6 @@ impl Bluefin {
         }
         true
     }
-    pub(super) fn search_shortcuts(
-        &self,
-        width: f32,
-        ink: u32,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let categories = [
-            (Shelf::Movies, "Movies"),
-            (Shelf::Series, "TV Shows"),
-            (Shelf::Music, "Music"),
-            (Shelf::Live, "Channels"),
-            (Shelf::Podcasts, "Podcasts"),
-            (Shelf::Books, "Books"),
-            (Shelf::Audiobooks, "Audiobooks"),
-            (Shelf::Sports, "Sports"),
-        ];
-        let cols = if width < 305. {
-            1
-        } else if width < 730. {
-            2
-        } else {
-            4
-        };
-        let mut group = div().flex().flex_col().flex_none().gap_2().child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_lg()
-                .child("Browse by category"),
-        );
-        for chunk in categories.chunks(cols) {
-            let mut row = div().flex().gap_2();
-            for &(shelf, title) in chunk {
-                row = row.child(
-                    div()
-                        .id(("shortcut", shelf as usize))
-                        .relative()
-                        .overflow_hidden()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(66.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .cursor_pointer()
-                        .rounded(px(20.))
-                        .bg(rgba((ink << 8) | 22))
-                        .when(self.preferences.glass, |d| {
-                            d.child(material::glass(20., ink, false))
-                        })
-                        .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 78)))
-                        .child(
-                            nav_icon(shelf)
-                                .size(px(20.))
-                                .flex_none()
-                                .text_color(rgb(ink)),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(title),
-                        )
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.browse(if shelf == Shelf::Live {
-                                Shelf::Guide
-                            } else {
-                                shelf
-                            });
-                            v.changed(cx);
-                        })),
-                );
-            }
-            group = group.child(row);
-        }
-        group
-    }
     pub(super) fn finder_bar(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let mut facets = div()
             .id("search-scopes")
@@ -451,13 +399,17 @@ impl Bluefin {
                 .px_3()
                 .py_2()
                 .text_sm()
-                .rounded_2xl()
+                .rounded_full()
+                .min_h(px(44.))
+                .flex()
+                .items_center()
+                .justify_center()
                 .bg(rgba((ink << 8) | 18))
                 .when(selected, |d| {
                     d.bg(rgba((PERIWINKLE << 8) | 55)).text_color(rgb(ink))
                 })
                 .when(focused || selected && self.finder.cursor.is_none(), |d| {
-                    d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
+                    d.bg(rgb(material::LILAC)).text_color(rgb(NAVY))
                 })
                 .child(title)
                 .on_click(cx.listener(move |v, _, _, cx| v.finder_action(action, cx)));

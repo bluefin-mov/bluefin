@@ -2,6 +2,8 @@
 //! authoritative. Login details never enter the navigation preferences.
 mod discovery;
 mod server;
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+mod web_pair;
 
 use super::{
     instance::{self, Job},
@@ -122,6 +124,35 @@ enum Op {
     #[cfg(target_family = "wasm")]
     NativeView,
 }
+// A glyph identifies the setting. The trailing control indicates what a tap does.
+fn setting_icon(op: Option<&Op>) -> gpui::Svg {
+    let path = match op {
+        Some(Op::Pair) => return connect_icon(),
+        Some(Op::Sources | Op::PublicSources) => return nav_icon(Shelf::Sources),
+        Some(Op::Discovery) => return nav_icon(Shelf::Search),
+        Some(Op::Server) => "M4 3h16v7H4zM4 14h16v7H4zM7 6.5h1M7 17.5h1M15 6.5h2M15 17.5h2",
+        Some(Op::ToggleGlass) => {
+            "M12 2c2 4 8 9 8 12a8 8 0 0 1-16 0c0-3 6-8 8-12ZM8 14a4 4 0 0 0 4 4"
+        }
+        Some(Op::ToggleNav) => "M6 4h12q3 0 3 3v10q0 3-3 3H6q-3 0-3-3V7q0-3 3-3ZM9 4v16",
+        Some(Op::Refresh) => "M20 10a8.2 8.2 0 1 0-1 7M20 4v6h-6",
+        Some(Op::Login | Op::LocalLogin) => {
+            "M14 11a5.5 5.5 0 1 0-3-3L2 17v5h5v-3h3v-3l4-5ZM17 6h.1"
+        }
+        Some(Op::Plex) => "M8 4h4l6 8-6 8H8l6-8z",
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::LockBrowser) => "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3",
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::InstallBrowser) => "M8 9H4v12h16V9h-4M12 14V2m-4 4 4-4 4 4",
+        Some(Op::AddLibrary) => "M12 5v14M5 12h14",
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::AddFiles) => "M5 3h10l4 4v14H5zM12 10v7m-3.5-3.5h7",
+        Some(Op::SignOut) => "M10 4H4v16h6M9 12h12m-4-4 4 4-4 4",
+        _ => "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 6 0 0 1 16 0",
+    };
+    gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes())
+}
+
 struct Row {
     section: Option<&'static str>,
     label: String,
@@ -159,13 +190,20 @@ pub(super) enum Change {
 }
 #[derive(Default)]
 pub struct Settings {
+    pub(super) public_from_settings: bool,
     page: Page,
     pin: Option<plex::Pin>,
     servers: Vec<plex::Server>,
     plex_label: String,
     pub pairing: pairing::Pairing,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    web_pair: web_pair::Browser,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
     auto_connect: bool,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    restore_saved: bool,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    restoring: Option<Job<Change>>,
     local: bool,
     local_login: bool,
     discovery_login: bool,
@@ -191,6 +229,19 @@ pub struct Settings {
     draft: Value,
     note: String,
 }
+fn open_linked_library(id: String) -> Job<Change> {
+    instance::run(async move {
+        let s = bluefin_universal::connect::open_library(id).await?;
+        let user = request(&s, "GET", "Users/Me", &[], None).await?;
+        let name = user["Name"].as_str().unwrap_or("bluefin").to_owned();
+        Ok(Change::SignedIn(
+            s,
+            name,
+            user["Policy"]["IsAdministrator"] == true,
+        ))
+    })
+}
+
 fn readable(key: &str) -> String {
     let mut result = String::new();
     let mut lower = false;
@@ -381,6 +432,8 @@ impl Settings {
             self.job = None;
         }
         self.reset_editor();
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        self.web_pair.close();
         self.pairing.close();
         self.pin = None;
         self.servers.clear();
@@ -516,12 +569,8 @@ impl Settings {
                     rows.push(Row::action("Refresh library", "", Op::Refresh));
                 }
                 rows.push(Row::action(
-                    "Navigation",
-                    if tv {
-                        "Landscape · Top bar"
-                    } else {
-                        "Landscape · Sidebar"
-                    },
+                    "Top bar in landscape",
+                    if tv { "Top bar" } else { "Sidebar" },
                     Op::ToggleNav,
                 ));
                 rows.push(Row::action(
@@ -921,6 +970,7 @@ impl Bluefin {
     // wakes the saved, verified journal read. No identity comes from the event.
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     pub(super) fn observe_grants(cx: &mut Context<Self>) {
+        Self::install_connect(cx);
         use futures_util::StreamExt;
         use wasm_bindgen::{JsCast, closure::Closure};
         let Some(window) = web_sys::window() else {
@@ -970,6 +1020,7 @@ impl Bluefin {
         let code = mesh::launch_code();
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         if code.is_empty() && host::restore_connect() {
+            self.settings.restore_saved = true;
             self.settings.auto_connect = true;
             self.settings.pairing.action(DeviceAction::Status);
         }
@@ -1001,10 +1052,18 @@ impl Bluefin {
             self.settings.pairing.tick(false, cx);
             return;
         }
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if !visible {
+            self.settings.web_pair.close();
+        }
         if !visible && !restoring {
             return;
         }
         self.settings.pairing.tick(visible, cx);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if visible {
+            self.update_web_pair(visible, cx);
+        }
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         {
             let pairing = &self.settings.pairing;
@@ -1033,9 +1092,19 @@ impl Bluefin {
                 {
                     let id = id.to_owned();
                     self.settings.auto_connect = false;
-                    self.settings_op(Op::Linked(id));
-                    if let Some(job) = &mut self.settings.job {
-                        job.notify_on_completion(cx);
+                    if self.settings.restoring.is_none() {
+                        if std::mem::take(&mut self.settings.restore_saved) || !visible {
+                            // A saved library can take seconds to verify. It must never
+                            // reserve the dialog, consume a tap or navigate away.
+                            let mut job = open_linked_library(id);
+                            job.notify_on_completion(cx);
+                            self.settings.restoring = Some(job);
+                        } else {
+                            self.settings_op(Op::Linked(id));
+                            if let Some(job) = &mut self.settings.job {
+                                job.notify_on_completion(cx);
+                            }
+                        }
                     }
                 } else if self.library.session.is_some()
                     || (!visible && !v.issuing && !v.pending && v.libraries.is_empty())
@@ -1052,17 +1121,31 @@ impl Bluefin {
         if self.settings.page == Page::Discovery {
             self.discovery_tick(cx);
         }
-        if let Some(job) = &mut self.settings.job {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let restoring = self.settings.restoring.is_some() && self.settings.job.is_none();
+        #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+        let restoring = false;
+        let job = &mut self.settings.job;
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let job = if restoring {
+            &mut self.settings.restoring
+        } else {
+            job
+        };
+        if let Some(job) = job.as_mut() {
             job.notify_on_completion(cx);
         }
-        let Some(answer) = self.settings.job.as_ref().and_then(Job::poll) else {
+        let Some(answer) = job.as_ref().and_then(Job::poll) else {
             return;
         };
-        self.settings.job = None;
+        *job = None;
+        if restoring && self.library.session.is_some() {
+            return;
+        }
         let loading = std::mem::take(&mut self.settings.server.loading);
         let opening_local = std::mem::take(&mut self.settings.local_pending);
         match answer {
-            Err(e) if self.shelf != Shelf::Settings => self.error = e,
+            Err(e) if restoring || self.shelf != Shelf::Settings => self.error = e,
             Err(e) => self.settings.note = e,
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Ok(Change::Invitation(code)) => {
@@ -1127,7 +1210,7 @@ impl Bluefin {
                 self.settings.name = name;
                 self.settings.admin = admin;
                 self.settings.setup = false;
-                if self.shelf == Shelf::Settings && !opening_local {
+                if self.shelf == Shelf::Settings && !opening_local && !restoring {
                     if self.settings.discovery_login {
                         self.settings.leave();
                         self.settings_op(Op::Discovery);
@@ -1269,6 +1352,7 @@ impl Bluefin {
             Op::Issue => {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 {
+                    model.restore_saved = false;
                     model.auto_connect = true;
                 }
                 self.scroll.set_offset(Default::default());
@@ -1338,9 +1422,14 @@ impl Bluefin {
             Op::ClearExpired => model.pairing.action(DeviceAction::ClearExpired),
             Op::Retry => model.pairing.action(DeviceAction::Status),
             Op::Claim => {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                {
+                    model.restore_saved = false;
+                }
                 let code = std::mem::take(&mut model.pairing.code);
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 if mesh::check_invitation(&code).is_ok() {
+                    model.restoring = None;
                     model.job = Some(instance::run(async move {
                         mesh::begin(code.to_string(), String::new(), true).await?;
                         let mesh::Progress::Connected(session) = mesh::proceed().await? else {
@@ -1375,16 +1464,11 @@ impl Bluefin {
                 }
             }
             Op::Linked(id) => {
-                model.job = Some(instance::run(async move {
-                    let s = bluefin_universal::connect::open_library(id).await?;
-                    let user = request(&s, "GET", "Users/Me", &[], None).await?;
-                    let name = user["Name"].as_str().unwrap_or("bluefin").to_owned();
-                    Ok(Change::SignedIn(
-                        s,
-                        name,
-                        user["Policy"]["IsAdministrator"] == true,
-                    ))
-                }));
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                {
+                    model.restoring = None;
+                }
+                model.job = Some(open_linked_library(id));
             }
             Op::Local => model.open_local(),
             Op::Login | Op::LocalLogin => {
@@ -1465,7 +1549,10 @@ impl Bluefin {
                 self.selected = 1;
                 self.reset_scroll();
             }
-            Op::PublicSources => self.browse(Shelf::Sources),
+            Op::PublicSources => {
+                self.browse(Shelf::Sources);
+                self.settings.public_from_settings = true;
+            }
             #[cfg(target_family = "wasm")]
             Op::NativeView => host::notify_host("bluefin-native"),
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -1587,6 +1674,21 @@ impl Bluefin {
         self.browse(Shelf::Settings);
         self.settings_op(Op::Pair);
     }
+    pub(super) fn return_to_sources(&mut self) {
+        self.browse(Shelf::Settings);
+        self.settings_op(Op::Sources);
+        self.selected = self
+            .settings
+            .rows(
+                self.library.session.is_some(),
+                self.television,
+                self.preferences.glass,
+            )
+            .iter()
+            .position(|r| matches!(r.op, Some(Op::PublicSources)))
+            .unwrap_or(0);
+    }
+
     pub fn settings_key(&mut self, key: &str) {
         let rows = self.settings.rows(
             self.library.session.is_some(),
@@ -1634,6 +1736,11 @@ impl Bluefin {
         ink: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if self.settings.page == Page::Pair {
+            // The browser dialog owns the controls and the invitation image.
+            return div().id("web-pair-backdrop").flex_none();
+        }
         let scroll = if self.settings.page.server_list() {
             Some(&self.settings.server.scroll)
         } else if self.settings.page == Page::Discovery {
@@ -1817,27 +1924,36 @@ impl Bluefin {
                         matches!(&row.op, Some(Op::Claim))
                     });
             let overview = self.settings.page == Page::Overview;
+            let hub = overview
+                || self.settings.page == Page::Sources && !matches!(&row.op, Some(Op::Back));
+            let switch = matches!(&row.op, Some(Op::ToggleGlass | Op::ToggleNav));
+            let badge = hub.then(|| setting_icon(row.op.as_ref()));
+            let front = if active { NAVY } else { ink };
             let back = matches!(row.op, Some(Op::Back));
             let mut cell = div()
                 .id(("setting", i))
                 .relative()
                 .flex()
                 .flex_none()
-                .when(!overview, |d| {
+                .when(!hub, |d| {
                     d.items_center().flex_wrap().justify_between().gap_2()
                 })
-                .when(overview, |d| {
+                .when(hub, |d| {
                     d.flex_col()
                         .items_start()
                         .justify_center()
                         .gap(px(4.))
                         .min_h(px(65.))
-                        .pr(px(48.))
                 })
                 .rounded(px(17.))
                 .px_4()
                 .py_3()
-                .bg(rgba((ink << 8) | if back { 0 } else { 15 }))
+                .when(hub, |d| {
+                    d.pl(px(62.))
+                        .pr(px(if switch { 76. } else { 42. }))
+                        .py(px(10.))
+                })
+                .bg(rgba((ink << 8) | if back { 0 } else { 17 }))
                 .when(primary || active, |d| {
                     d.bg(rgb(PERIWINKLE))
                         .text_color(rgb(NAVY))
@@ -1849,7 +1965,7 @@ impl Bluefin {
                 .child(
                     div()
                         .relative()
-                        .when(scroll.is_some(), |d| d.min_w_0().max_w_full())
+                        .when(scroll.is_some() || hub, |d| d.min_w_0().max_w_full())
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(row.label),
                 );
@@ -1881,36 +1997,49 @@ impl Bluefin {
                         .inset_0()
                         .size_full(),
                     );
-            } else if !row.value.is_empty() {
+            } else if !row.value.is_empty() && !switch {
                 cell = cell.child(
                     div()
                         .relative()
-                        .when(scroll.is_some(), |d| d.min_w_0().max_w_full())
+                        .when(scroll.is_some() || hub, |d| d.min_w_0().max_w_full())
                         .text_sm()
+                        .when(hub && !active, |d| {
+                            d.text_color(rgb(material::secondary(ink)))
+                                .line_height(px(18.))
+                        })
                         .child(row.value),
                 )
             }
-            if overview && row.op.is_some() {
-                let icon = match &row.op {
-                    Some(Op::Pair) => connect_icon(),
-                    Some(Op::Sources) => nav_icon(Shelf::Sources),
-                    Some(Op::ToggleGlass) => gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="black" stroke-width="1.8"/><path d="M12 3a9 9 0 0 1 0 18z"/></svg>"#),
-                    Some(Op::ToggleNav) => gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 4h12q3 0 3 3v10q0 3-3 3H6q-3 0-3-3V7q0-3 3-3ZM9 4v16" stroke="black" fill="none" stroke-width="1.8"/></svg>"#),
-                    _ => gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
-                };
+            if let Some(icon) = badge {
+                let side = || div().absolute().top_0().bottom_0().flex().items_center();
                 cell = cell.child(
-                    div()
-                        .absolute()
-                        .right_4()
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            icon.size(px(22.))
-                                .text_color(rgb(if active { NAVY } else { ink })),
-                        ),
+                    side().left(px(13.)).child(
+                        div()
+                            .size(px(36.))
+                            .rounded(px(11.))
+                            .bg(rgba((front << 8) | 23))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon.size(px(21.)).text_color(rgb(if front == NAVY {
+                                NAVY
+                            } else {
+                                material::LILAC
+                            }))),
+                    ),
                 );
+                if switch {
+                    cell = cell.child(side().right_4().child(material::toggle(
+                        if matches!(row.op, Some(Op::ToggleNav)) {
+                            self.television
+                        } else {
+                            self.preferences.glass
+                        },
+                        front,
+                    )));
+                } else if row.op.is_some() {
+                    cell = cell.child(side().right_3().child(material::chevron(front)));
+                }
             }
             if let Some(op) = row.op {
                 cell = cell

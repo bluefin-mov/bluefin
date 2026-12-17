@@ -1,0 +1,243 @@
+//! Accessible browser controls for the same GPUI device journal. Only the
+//! static web build mounts these. Native clipboard, selection and file picker
+//! actions stay on the original trusted input event.
+use super::*;
+use bluefin_universal::connect::{self, web_match};
+use futures_util::StreamExt;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen(module = "/site/connect.js")]
+extern "C" {
+    fn installConnect(handler: &JsValue);
+    fn updateConnect(json: &str);
+    fn showInvitation(
+        locator: &str,
+        link: &str,
+        side: u32,
+        pixels: &[u8],
+        deadline: f64,
+        manual: &str,
+    );
+    fn clearInvitation();
+    fn closeConnect();
+    #[wasm_bindgen(catch)]
+    async fn confirmMatch(digits: &str, issuer: bool) -> Result<JsValue, JsValue>;
+}
+
+#[derive(Default)]
+pub(super) struct Browser {
+    issued: Option<[u8; 32]>,
+    offer: Option<Job<()>>,
+    lookup: Option<Job<String>>,
+    last: String,
+    failed: bool,
+}
+impl Browser {
+    pub(super) fn close(&mut self) {
+        if !self.last.is_empty() {
+            closeConnect();
+        }
+        *self = Self::default();
+    }
+}
+
+async fn confirm(digits: String, issuer: bool) -> bool {
+    confirmMatch(&digits, issuer)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+impl Bluefin {
+    pub(super) fn install_connect(cx: &mut Context<Self>) {
+        let (mut tx, mut rx) = futures_channel::mpsc::channel(4);
+        let action =
+            Closure::<dyn FnMut(String, JsValue)>::new(move |kind: String, data: JsValue| {
+                let _ = tx.try_send((kind, data));
+            });
+        installConnect(&action.into_js_value());
+        cx.spawn(async move |this, cx| {
+            while let Some((kind, data)) = rx.next().await {
+                if this
+                    .update(cx, |app, cx| {
+                        if app.shelf == Shelf::Settings && app.settings.page == Page::Pair {
+                            app.web_pair_action(&kind, data);
+                            app.changed(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    fn web_pair_action(&mut self, kind: &str, data: JsValue) {
+        if kind == "close" {
+            self.settings_op(Op::Back);
+            return;
+        }
+        if kind == "cancelLookup" {
+            self.settings.web_pair.lookup = None;
+            self.settings.note.clear();
+            return;
+        }
+        if self.settings.job.is_some() || self.settings.web_pair.lookup.is_some() {
+            return;
+        }
+        let pairing = &mut self.settings.pairing;
+        if kind == "stop" {
+            self.settings.web_pair.offer = None;
+            self.settings_op(Op::Hide);
+            return;
+        }
+        if pairing.view.busy || pairing.preparing {
+            return;
+        }
+        let ready = !pairing.view.issuing && !pairing.view.pending;
+        match kind {
+            "show" if ready => self.settings_op(Op::Issue),
+            "refresh" => self.settings_op(Op::Retry),
+            "clear" if pairing.view.expired => self.settings_op(Op::ClearExpired),
+            "library" => {
+                if let Some(index) = data.as_f64()
+                    && let Some((id, _)) = pairing.view.libraries.get(index as usize)
+                {
+                    let id = id.clone();
+                    self.settings_op(Op::Linked(id));
+                }
+            }
+            "image" if ready => {
+                let bytes = js_sys::Uint8Array::new(&data);
+                if bytes.length() == 0 || bytes.length() > 8 * 1024 * 1024 {
+                    self.settings.note = "Choose a QR image smaller than 8 MB.".into();
+                    return;
+                }
+                let bytes = bytes.to_vec();
+                match connect::read_device_qr(&bytes).or_else(|_| mesh::image_code(&bytes)) {
+                    Ok(code) => {
+                        pairing.code = Zeroizing::new(code);
+                        self.settings.note.clear();
+                    }
+                    Err(_) => self.settings.note = "No current bluefin invitation found. Choose a clear image with the entire QR code.".into(),
+                }
+            }
+            "reset" => {
+                pairing.code = Zeroizing::default();
+                pairing.error.clear();
+                self.settings.note.clear()
+            }
+            "claim" if ready => {
+                if let Some(text) = data.as_string().filter(|text| !text.trim().is_empty()) {
+                    pairing.code = Zeroizing::new(text.trim().to_string());
+                }
+                let input = &pairing.code;
+                if let Ok(locator) = connect::device_code(input)
+                    && locator.len() == 8
+                {
+                    self.settings.note.clear();
+                    pairing.error.clear();
+                    self.settings.web_pair.lookup = Some(instance::run(async move {
+                        web_match::find(&locator, |v| confirm(v, false)).await
+                    }));
+                } else if mesh::check_invitation(input).is_ok()
+                    || connect::device_code(input).is_ok()
+                {
+                    self.settings_op(Op::Claim);
+                } else {
+                    pairing.code = Zeroizing::default();
+                    self.settings.note =
+                        "Enter all 8 characters or paste the full invitation link.".into();
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn update_web_pair(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.settings.web_pair.close();
+            return;
+        }
+        if let Some(lookup) = &mut self.settings.web_pair.lookup {
+            lookup.notify_on_completion(cx);
+            if let Some(result) = lookup.poll() {
+                self.settings.web_pair.lookup = None;
+                match result {
+                    Ok(code) => {
+                        self.settings.pairing.code = Zeroizing::new(code);
+                        self.settings_op(Op::Claim);
+                    }
+                    Err(e) => {
+                        self.settings.pairing.code = Zeroizing::default();
+                        self.settings.note = e;
+                    }
+                }
+            }
+        }
+        let panel = &mut self.settings.web_pair;
+        let p = &self.settings.pairing;
+        let v = &p.view;
+        let invitation = v
+            .invitation
+            .as_ref()
+            .filter(|_| v.issuing && p.remaining_minutes().is_some_and(|m| m > 0));
+        let id = invitation.map(|value| value.invitation_id);
+        if id != panel.issued {
+            // While restoring from Home we know an invitation exists before
+            // its private image is available. Refresh even when the public
+            // status fields still say "issuing".
+            panel.last.clear();
+            clearInvitation();
+            panel.issued = id;
+            panel.offer = None;
+            panel.failed = false;
+            if let Some(invite) = invitation
+                && let Ok(code) = invite.to_code()
+                && let Ok((side, bytes)) = connect::invitation_pixels(invite, true)
+            {
+                let locator = web_match::pairing_locator(invite).unwrap_or_default();
+                showInvitation(
+                    &locator,
+                    &format!("https://bluefin.mov/#bluefin-connect={code}"),
+                    side,
+                    &bytes,
+                    invite.expires_at_unix_ms as f64,
+                    v.short.as_deref().unwrap_or_default(),
+                );
+                if !locator.is_empty() {
+                    let invite = invite.clone();
+                    panel.offer = Some(instance::run(async move {
+                        web_match::offer(invite, |v| confirm(v, true)).await
+                    }));
+                }
+            }
+        }
+        if let Some(offer) = &mut panel.offer {
+            offer.notify_on_completion(cx);
+            if let Some(reply) = offer.poll() {
+                panel.failed = reply.is_err();
+                panel.offer = None;
+            }
+        }
+        let message = [&p.error, &self.settings.note, &v.message]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map_or("", String::as_str);
+        let preview = connect::compare_received(&p.code);
+        let packet = json!({
+            "pending": v.pending, "issuing":v.issuing, "expired":v.expired,
+            "preparing":p.preparing, "busy":v.busy || self.settings.job.is_some(),
+            "lookup":panel.lookup.is_some(), "inactive":panel.failed,
+            "error": !p.error.is_empty() || !self.settings.note.is_empty(),
+            "message":message, "peers":v.peers.len(),
+            "libraries":v.libraries.iter().map(|(_,label)|label).collect::<Vec<_>>(),
+            "received":!p.code.is_empty() && (preview.is_some() || mesh::check_invitation(&p.code).is_ok()),
+        }).to_string();
+        if packet != panel.last {
+            updateConnect(&packet);
+            panel.last = packet;
+        }
+    }
+}

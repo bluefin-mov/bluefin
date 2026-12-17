@@ -78,3 +78,43 @@ pub(super) fn bar(fraction: f32) -> gpui::Div {
                 .bg(rgb(PERIWINKLE)),
         )
 }
+
+// Preserve the three original pigments in the textures and the identity.
+// UI foregrounds use lighter silver and periwinkle tints over navy.
+pub(super) const PAPER: u32 = 0xeef3fa;
+pub(super) const LILAC: u32 = 0xb7c4f1;
+
+pub(super) fn secondary(ink: u32) -> u32 {
+    if ink == NAVY { 0x41546a } else { 0xb2c2d5 }
+}
+
+pub(super) fn toggle(enabled: bool, ink: u32) -> gpui::Div {
+    // The enclosing row owns activation, including its whole 44pt hit area.
+    // The thumb position and the track fill both convey state.
+    div()
+        .flex_none()
+        .relative()
+        .flex()
+        .items_center()
+        .w(px(48.))
+        .h(px(28.))
+        .rounded_full()
+        .p(px(3.))
+        .when(enabled, |d| d.justify_end())
+        .bg(if enabled {
+            rgb(if ink == NAVY { 0x495b9c } else { LILAC })
+        } else {
+            rgba((ink << 8) | 47)
+        })
+        .child(
+            div()
+                .size(px(22.))
+                .rounded_full()
+                .bg(rgb(if enabled && ink != NAVY { NAVY } else { PAPER })),
+        )
+}
+
+pub(super) fn chevron(ink: u32) -> gpui::Svg {
+    gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#)
+        .size(px(17.)).flex_none().text_color(rgba((ink<<8)|165))
+}

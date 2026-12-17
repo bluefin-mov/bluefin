@@ -9,6 +9,7 @@ use wasm_bindgen::JsCast;
 
 pub(crate) struct WebViewport {
     safe_area_probes: [web_sys::HtmlElement; 4],
+    host_resizes_for_keyboard: bool,
     pub(crate) visible_bounds: Bounds<Pixels>,
     pub(crate) insets: WindowInsets,
 }
@@ -19,6 +20,11 @@ impl WebViewport {
             ["top", "right", "bottom", "left"].map(|edge| safe_area_probe(document, edge));
         let viewport = Self {
             safe_area_probes: [top?, right?, bottom?, left?],
+            host_resizes_for_keyboard: document
+                .location()
+                .and_then(|location| location.protocol().ok())
+                .as_deref()
+                == Some("bluefin-gpui:"),
             visible_bounds: Bounds::default(),
             insets: WindowInsets::default(),
         };
@@ -55,6 +61,18 @@ impl WebViewport {
         let layout_width = root.client_width() as f64;
         let layout_height = root.client_height() as f64;
         let (left, top, width, height) = match window.visual_viewport() {
+            // The iOS host already constrains this view to SwiftUI's safe area
+            // and resizes it with the keyboard. After dismissal WebKit can keep
+            // subtracting the home inset from visualViewport.height indefinitely.
+            // Keep browser chrome, zoom and panned visual viewports authoritative.
+            Some(viewport)
+                if self.host_resizes_for_keyboard
+                    && (viewport.scale() - 1.).abs() < 0.001
+                    && viewport.offset_top() == 0.
+                    && viewport.offset_left() == 0. =>
+            {
+                (0., 0., layout_width, layout_height)
+            }
             Some(viewport) => (
                 viewport.offset_left(),
                 viewport.offset_top(),

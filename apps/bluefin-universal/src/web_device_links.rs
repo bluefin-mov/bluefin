@@ -97,7 +97,7 @@ struct Policy {
     #[serde(default)]
     directory: Option<mesh_connect::connect_directory::ConnectDirectory>,
 }
-async fn relays() -> Result<Vec<String>> {
+pub(crate) async fn relays() -> Result<Vec<String>> {
     // Public static releases carry the exact peer relay allowlist with the
     // authenticated application. No policy GET on the local issuance path.
     #[cfg(feature = "bundled-connect-policy")]

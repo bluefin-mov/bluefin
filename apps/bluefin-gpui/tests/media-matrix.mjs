@@ -1,5 +1,5 @@
 // Opt-in Chromium integration with live public publishers. No signed-in browser profile.
-// BLUEFIN_QA_CAPTURE=/existing/private/dir node tests/media-matrix.mjs <static build> [books audio podcasts video live sports]
+// BLUEFIN_QA_CAPTURE=/existing/private/dir node tests/media-matrix.mjs <static build> [browse books audio podcasts video live sports]
 // GPUI draws a canvas. Tap positions below are CSS pixels at 390 x 844 in the default navigation order.
 // Publisher availability, featured titles, and broadcast schedules vary. Screenshots are optional.
 import assert from 'node:assert/strict'
@@ -7,6 +7,9 @@ import { createRequire } from 'node:module'
 import { existsSync, readFileSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 const { chromium } = createRequire(import.meta.url)('playwright')
+// Set BLUEFIN_LIVE_RELEASE=1 to exercise an already verified production build.
+// Keep the local release manifest as a strict allowlist for first-party requests.
+const live = process.env.BLUEFIN_LIVE_RELEASE === '1'
 const root = resolve(process.argv[2])
 const capture = process.env.BLUEFIN_QA_CAPTURE
 const origin = 'https://bluefin.mov'
@@ -26,6 +29,7 @@ async function openApp(page) {
     const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
     if (req.method() !== 'GET' || url.search || req.postData() || req.headers().cookie ||
         req.headers().authorization || !existsSync(join(root, path))) return route.abort()
+    if (live) return route.continue()
     return route.fulfill({ path: join(root, path), headers, contentType: mime[extname(path)] || 'application/octet-stream' })
   })
   await page.routeWebSocket('**/*', socket => socket.close())
@@ -79,6 +83,33 @@ async function exercise(page, name, shot) {
       await shot('pause')
       pauseWorked = await active.evaluate(m => m.paused)
       if (pauseWorked) {
+        // Scrub from the thumb, testing the actual GPUI touch path. A
+        // cancelled drag should leave the recording and pause state alone.
+        const input = await page.context().newCDPSession(page)
+        const scrub = async (cancel) => {
+          const point = (type, x) => input.send('Input.dispatchTouchEvent', {
+            type: 'touch' + type,
+            touchPoints: x === null ? [] : [{ x, y: name === 'audio' ? 687 : 706, id: 1 }]
+          })
+          await point('Start', 27)
+          for (const x of [38, 54, 75, 95]) await point('Move', x)
+          await point(cancel ? 'Cancel' : 'End', null)
+          await page.waitForTimeout(450)
+        }
+        const position = () => active.evaluate(m => m.currentTime)
+        const before = await position()
+        await scrub(true)
+        assert(Math.abs(await position() - before) < 1, 'Cancelled seek changed the playhead')
+        await scrub(false)
+        const moved = await position()
+        assert(moved > before + 5 && await active.evaluate(m => m.paused), 'Touch seek while paused')
+        await page.keyboard.press('ArrowLeft')
+        await page.waitForTimeout(350)
+        assert(Math.abs(await position() - (moved - 15)) < 1, 'Back 15 seconds')
+        await page.keyboard.press('ArrowRight')
+        await page.waitForTimeout(350)
+        assert(Math.abs(await position() - (moved + 15)) < 1, 'Forward 30 seconds')
+        await shot('scrub')
         await tap(193, name === 'audio' ? 765 : 785)
         assert(await active.evaluate(m => !m.paused), 'Resume did not restart playback')
       }
@@ -89,6 +120,35 @@ async function exercise(page, name, shot) {
     assert(pauseWorked, 'First Pause tap did not pause playing audio')
   }
 
+  if (name === 'browse') {
+    const input = page.locator('textarea').first()
+    const mode = async value => page.waitForFunction(expect =>
+      document.querySelector('textarea')?.getAttribute('inputmode') === expect, value, {timeout:4000})
+    // Enter via the header magnifier. No keyboard should cover a category.
+    await tap(239, 35)
+    await input.waitFor({state:'attached'})
+    await mode('none')
+    await shot('categories')
+    await tap(105, 92)
+    await mode('text')
+    await page.setViewportSize({width:402, height:382})
+    await page.waitForTimeout(650)
+    await shot('keyboard')
+    await page.keyboard.type('Sintel')
+    await page.waitForTimeout(500)
+    await shot('typed')
+    await tap(350, 34)
+    await mode('none')
+    await shot('done')
+    await page.setViewportSize({width:390, height:844})
+    await page.waitForTimeout(500)
+    await tap(345, 94)
+    await mode('text')
+    await page.keyboard.press('Escape')
+    await mode('none')
+    await afterResponse(/iptv-org\.github\.io\/api\/streams\.json/, () => tap(295, 389))
+    return shot('channels')
+  }
   if (name === 'live') {
     await afterResponse(/iptv-org\.github\.io\/api\/streams\.json/, () => tap(265, 798))
     await tap(113, 85)
@@ -164,10 +224,11 @@ async function exercise(page, name, shot) {
   await shot('discover')
 }
 
-const choices = ['books','audio','podcasts','video','live','sports']
+const choices = ['browse','books','audio','podcasts','video','live','sports']
 const runs = process.argv.length > 3 ? process.argv.slice(3) : choices
 assert(runs.every(n => choices.includes(n)), 'Unknown media category')
 const browser = await chromium.launch({args:[
+  ...(live && process.env.BLUEFIN_EDGE_IP ? ['--host-resolver-rules=MAP bluefin.mov ' + process.env.BLUEFIN_EDGE_IP] : []),
   '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
 ]})

@@ -201,12 +201,12 @@ impl Pairing {
         if std::mem::take(&mut self.refresh) && self.error.is_empty() {
             self.action(Action::Status);
         }
-        if visible {
-            self.update_image();
-        } else {
+        if !visible {
             self.clear_invitation();
+        } else if !cfg!(all(target_family = "wasm", feature = "static-site")) {
+            self.update_image();
         }
-        if !self.refresh_scheduled && (self.error.is_empty() || self.qr.is_some()) {
+        if !self.refresh_scheduled && (self.error.is_empty() || self.view.invitation.is_some()) {
             self.refresh_scheduled = true;
             let delay = cx
                 .background_executor()

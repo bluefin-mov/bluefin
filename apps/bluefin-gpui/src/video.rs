@@ -43,7 +43,7 @@ pub(crate) fn output_buttons() -> gpui::Div {
         let button = |id: &'static str, path: &str, run: fn()| {
             div().id(id).size(px(44.)).rounded_full().flex().flex_none().items_center()
                 .justify_center().cursor_pointer().hover(|d| d.bg(rgba((PERIWINKLE << 8) | 60)))
-                .child(gpui::svg().text_color(rgb(SILVER)).size(px(23.)).data(format!(
+                .child(gpui::svg().text_color(rgb(material::PAPER)).size(px(23.)).data(format!(
                     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#
                 ).as_bytes())).on_click(move |_, _, _| run())
         };
@@ -77,7 +77,7 @@ impl Bluefin {
                 .bg(rgba((SILVER << 8) | 26))
                 .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 108)))
         };
-        let close = round("back").child(gpui::svg().text_color(rgb(SILVER)).size(px(24.)).data(
+        let close = round("back").child(gpui::svg().text_color(rgb(material::PAPER)).size(px(24.)).data(
             br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
         )).on_click(cx.listener(|this, _, w, cx| {
             this.stop(w);
@@ -104,7 +104,7 @@ impl Bluefin {
             d.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(PERIWINKLE))
+                    .text_color(rgb(material::LILAC))
                     .truncate()
                     .child(text),
             )
@@ -157,7 +157,7 @@ impl Bluefin {
             .flex()
             .flex_col()
             .items_center()
-            .text_color(rgb(SILVER))
+            .text_color(rgb(material::PAPER))
             .child(header)
             .child(film);
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -200,7 +200,7 @@ impl Bluefin {
                                     div()
                                         .h_full()
                                         .rounded_full()
-                                        .bg(rgb(PERIWINKLE))
+                                        .bg(rgb(material::LILAC))
                                         .w(gpui::relative((time / s.duration) as f32)),
                                 ),
                         )
@@ -208,7 +208,7 @@ impl Bluefin {
                 );
                 controls = controls.child(seek("rewind", "−10", -10.));
             }
-            controls = controls.child(round("pause").bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
+            controls = controls.child(round("pause").bg(rgb(material::LILAC)).text_color(rgb(NAVY))
                 .child(gpui::svg().text_color(rgb(NAVY)).size(px(24.)).data(if paused {
                     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3v18l15-9Z"/></svg>"#.as_slice()
                 } else {

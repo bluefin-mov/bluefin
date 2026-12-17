@@ -13,6 +13,10 @@ reader.prepareZXingModule({overrides:{wasmBinary:readFileSync(require.resolve('z
 const origin = 'https://bluefin.mov'
 const live = process.argv[2] === '--live'
 const site = live ? null : resolve(process.argv[2])
+const short = process.argv.includes('--short')
+const upload = process.argv.includes('--image')
+const typing = process.argv.includes('--type')
+const paste = process.argv.includes('--paste')
 const manual = process.argv.includes('--manual')
 // A manual code first has to resolve the invitation at the issuer. The
 // full QR can be saved even if the issuing page has already gone away.
@@ -25,7 +29,16 @@ if (site) for (const rule of readFileSync(join(site,'_headers'),'utf8').split('\
   headers[rule.slice(2,i)] = rule.slice(i+1).trim()
 }
 const mime = {'.woff2':'font/woff2','.svg':'image/svg+xml','.js':'text/javascript','.html':'text/html','.css':'text/css','.png':'image/png','.json':'application/json'}
-const browser = await chromium.launch({args:[
+// Chromium's headless Ozone backend uses an in-memory clipboard. Never
+// connect this test process to a user's Wayland, X or desktop session.
+const continuous = process.argv.includes('--continuous')
+const shortcut = process.argv.includes('--shortcut')
+const clipboard = process.argv.includes('--clipboard') || shortcut
+if (clipboard) assert(process.platform === 'linux')
+const isolated = {...process.env}
+for (const key of ['DISPLAY','WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS']) delete isolated[key]
+const browser = await chromium.launch({headless:true,env:isolated,args:[
+  ...(clipboard ? ['--ozone-platform=headless'] : []),
   '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface',
   '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows',
@@ -35,6 +48,7 @@ let failures = 0
 const relay = new Set(['use1-1.relay.n0.iroh.link.', 'usw1-1.relay.n0.iroh.link.'])
 async function fresh(link = '') {
   const ctx = await browser.newContext({serviceWorkers:'block',viewport:{width:390,height:844},isMobile:true,hasTouch:true,colorScheme:'dark'})
+  if (clipboard) await ctx.grantPermissions(['clipboard-read','clipboard-write'],{origin})
   await ctx.route('**/*', async route=>{
     const req = route.request(), url = new URL(req.url())
     if (req.method() !== 'GET' || req.postData() || req.headers().cookie || req.headers().authorization) {
@@ -85,53 +99,169 @@ async function state(page) {
 async function run() {
   const a = await fresh()
   console.log('Empty browser unlocked',await a.evaluate(()=>new URL(document.scripts[0].src).pathname.split('/')[2]))
-  await a.context().setOffline(true)
+  if (!continuous) await a.context().setOffline(true)
   await a.touchscreen.tap(307,29)
-  await wait(750)
+  await a.locator('#pair-show').waitFor({timeout:6000})
+  if (process.env.BLUEFIN_QA_CAPTURE) await a.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'connect.png')})
   const t = Date.now()
-  await a.touchscreen.tap(123,527) // Show my QR code
+  await a.locator('#pair-show').tap()
+  await a.locator('#pair-qr[src]').waitFor({timeout:5000})
+  console.log(continuous?'QR rendered online in':'QR rendered offline in',Date.now()-t,'ms from tap dispatch')
+
   let link
   for(let i=0; i<20 && !link;i++) { await wait(110);link=await read(a) }
   assert(link,'No scannable QR on the offline phone screen')
-  console.log('Offline phone screen decoded after', Date.now()-t,'ms including capture and decoding')
+  console.log('Phone screen decoded after', Date.now()-t,'ms including capture and decoding')
   await a.context().setOffline(false)
   const initial = await state(a)
   assert(initial.libraries===0 && initial.paired===0 && initial.issuing && initial.key?.length===30, 'Missing local code on fresh profile')
-  await a.reload()
-  await unlock(a)
-  await a.touchscreen.tap(307,29)
-  await wait(1600)
-  assert(link===await read(a),'Reload did not restore the same invitation')
-  console.log('Same QR recovered after closing the issuing document')
+  if (!continuous) {
+    await a.reload()
+    await unlock(a)
+    await a.touchscreen.tap(307,29)
+    try {
+      await a.locator('#pair-qr[src]').waitFor({timeout:9000})
+    } catch (error) {
+      console.log('After reload',await a.evaluate(()=>({
+        modal:!!document.querySelector('#connect-dialog')?.open,
+        exposed: [...document.querySelectorAll('#connect-dialog [id]')].filter(e=>e.getClientRects().length>0).map(e=>e.id),
+        hasQR:!!document.querySelector('#pair-qr')?.src,
+        hasError:!!document.querySelector('#pair-message.problem')
+      })))
+      throw error
+    }
+    assert(link===await a.locator('#pair-link').inputValue(),'Reload changed the invitation')
+    let restored
+    for (let i = 0; i<8 && !restored; ++i) { await wait(130); restored=await read(a) }
+    assert(link===restored,'Restored invitation is not readable on the screen')
+    console.log('Same QR recovered after closing the issuing document')
+  } else console.log('Using the original page without reloading')
+  if (process.argv.includes('--stop')) {
+    await a.locator('#pair-stop').tap()
+    await a.locator('#pair-show').waitFor({timeout:8000})
+    assert.equal(await a.locator('#pair-qr[src]').count(),0)
+    assert.equal(await a.locator('#pair-link').inputValue(),'')
+    assert.equal(await a.locator('#pair-code').inputValue(),'')
+    assert(!(await state(a)).issuing)
+    await a.locator('#pair-show').tap()
+    await a.locator('#pair-qr[src]').waitFor({timeout:5000})
+    const replacement = await a.locator('#pair-link').inputValue()
+    assert(replacement && replacement !== link,'Stopped QR was reused')
+    console.log('Stop sharing cleared the invitation and reissue generated a different one')
+    return
+  }
+  const code = await a.locator('#pair-code').inputValue()
+  assert(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code),'Missing short code')
+  if (process.env.BLUEFIN_QA_CAPTURE) {
+    // Paint opaque placeholders over secret pixels before exporting a QA image.
+    await a.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'share-redacted.png'),mask:[a.locator('#pair-qr'),a.locator('#pair-code')],maskColor:'#8189a4'})
+  }
+  await a.locator('#pair-code').tap()
+  assert(await a.locator('#pair-code').evaluate(e=>e.selectionStart===0 && e.selectionEnd===e.value.length),'Code cannot be selected')
+  if (clipboard) await a.evaluate(()=>navigator.clipboard.writeText('disposable-test'))
+  else await a.evaluate(() => Object.defineProperty(navigator,'clipboard',{
+    value:{async writeText(text) {globalThis.copyForTest=text}}
+  }))
+  const copy=async id=>{
+    await a.locator('#pair-'+id).tap()
+    if (clipboard) {
+      await a.waitForFunction(async () => document.querySelector('#pair-note').textContent.includes('copied.'),null,{timeout:4000})
+      return a.evaluate(()=>navigator.clipboard.readText())
+    }
+    await a.waitForFunction(()=>!!globalThis.copyForTest,null,{timeout:3000})
+    return a.evaluate(()=>{const x=globalThis.copyForTest;delete globalThis.copyForTest;return x})
+  }
+  assert(await copy('copy') === code, 'Copy short code differs')
+  assert(await copy('copy-link') === link, 'Copy link differs from decoded image')
+  console.log('Selected and copied short code and full link')
   let copied
   if (manual) {
-    // Intercept writes inside this disposable page. Never read or write a
-    // person's system clipboard, even during the explicit live test.
-    await a.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
-      value: {async writeText(text) { globalThis.copyForTest = text }}
-    }))
-    await a.touchscreen.tap(106,600) // Copy pairing code
-    await a.waitForFunction(() => Boolean(globalThis.copyForTest), null, {timeout:3000})
-    copied = await a.evaluate(() => {
-      const text = globalThis.copyForTest
-      delete globalThis.copyForTest
-      return text
-    })
-    assert(copied === initial.key, 'Displayed code did not match the invitation')
+    await a.locator('#connect-dialog summary').tap()
+    copied = await copy('long-copy')
+    assert(copied === initial.key, 'Displayed key did not match the invitation')
+  }
+  let buffer
+  if (upload) {
+    const download=a.waitForEvent('download',{timeout:5000})
+    await a.locator('#pair-save').tap()
+    const file=await download
+    buffer=readFileSync(await file.path())
+    await file.delete()
+    const parsed=await reader.readBarcodes(new Uint8Array(buffer),{tryHarder:true})
+    assert(parsed.some(r=>r.text===link),'Saved PNG has a different code')
+    console.log('Saved image decoded and matched the on-screen invitation')
+    if (process.argv.includes('--screenshot')) {
+      // Pass the complete screen through the same local chooser, in memory.
+      buffer = await a.screenshot()
+      console.log('Importing a full 390 × 844 browser screenshot')
+    }
   }
   if (resume) await a.goto('about:blank')
-  const b = await fresh(manual?'':link.slice(origin.length+1))
-  if (manual) {
+  const b = await fresh(short || manual || upload || paste ? '' : link.slice(origin.length+1))
+  if (short || manual || upload || paste) {
     await b.touchscreen.tap(307,29)
-    await wait(900)
-    await b.touchscreen.tap(119,585) // Enter code or link
-    await wait(500)
-    await b.keyboard.insertText(copied.toLowerCase())
-    await wait(200)
+    const entry=b.locator('#pair-entry')
+    await entry.waitFor({timeout:6000})
+    await entry.tap()
+    await b.keyboard.type('000')
     await b.keyboard.press('Enter')
-    await wait(500)
-    await b.touchscreen.tap(118,674) // Connect
-  } else await b.keyboard.press('Enter')
+    await b.locator('#pair-message.problem').waitFor({timeout:3000})
+    await entry.fill('')
+    if (upload) {
+      const open=async bytes=>{
+        const choosing=b.waitForEvent('filechooser',{timeout:4000})
+        await b.locator('#pair-import').tap()
+        await (await choosing).setFiles({name:'qr.png', mimeType:'image/png', buffer:bytes})
+      }
+      await open(Buffer.from('invalid'))
+      await b.waitForFunction(()=>document.querySelector('#pair-message')?.textContent.includes('No current'))
+      await open(buffer)
+      await b.locator('#pair-accept').waitFor({timeout:4500})
+      assert(!(await state(b)).pending,'Import must not connect automatically')
+      console.log('Invalid image rejected, valid file opened locally, explicit Connect required')
+      await b.locator('#pair-accept').tap()
+    } else {
+      const value=short?code:manual?copied:link
+      if (typing || manual) {
+        await entry.tap()
+        await b.keyboard.type(value.toLowerCase(),{delay:36})
+        await b.keyboard.press('Enter')
+      } else {
+        if (clipboard) {
+          await b.evaluate(v=>navigator.clipboard.writeText(v),value)
+          console.log('Using Chromium headless clipboard APIs on both screens')
+        } else await b.evaluate(v=>Object.defineProperty(navigator,'clipboard',{value:{async readText(){return v}}}),value)
+        if (shortcut) {
+          await entry.focus()
+          await b.keyboard.press('Control+v')
+        } else await b.locator('#pair-paste').tap()
+        await b.waitForFunction(()=>!!document.querySelector('#pair-entry').value || !!document.querySelector('#pair-note').textContent,null,{timeout:3500})
+        assert(!!(await entry.inputValue()),'Clipboard paste did not provide a value')
+        assert(await entry.inputValue()===value,'Paste differs')
+        await b.locator('#pair-submit').tap()
+      }
+      console.log(typing||manual?'Typed using keyboard':shortcut?'Pasted using keyboard':'Pasted using Paste',short?'short code':manual?'long code':'link')
+      if(short) {
+        const both=async()=>Promise.all([a,b].map(p=>p.locator('#pair-digits').innerText({timeout:32000})))
+        await Promise.all([a,b].map(p=>p.locator('#pair-yes').waitFor({timeout:28000})))
+        const pair=await both()
+        assert(pair[0].length===9 && pair[0]===pair[1],'Screens did not match')
+        console.log('Comparison matched on both devices')
+        if (process.argv.includes('--decline')) {
+          await a.locator('#pair-no').tap()
+          await b.locator('#pair-yes').tap()
+          await b.locator('#pair-message.problem').waitFor({timeout:35000})
+          for(const p of [a,b]) assert.equal((await state(p)).paired,0)
+          console.log('Declining on one side prevented pairing')
+          return
+        }
+        await b.locator('#pair-yes').tap()
+        await wait(700)
+        assert.equal((await state(a)).paired,0,'One-sided match should never pair')
+        await a.locator('#pair-yes').tap()
+      }
+    }
+  } else await b.locator('#pair-accept').tap()
   if (resume) {
     await wait(3500)
     const saved = await Promise.race([state(b), wait(1500).then(()=>null)])
@@ -146,7 +276,15 @@ async function run() {
     const rows = await Promise.all([state(a),state(b)]).catch(()=>[])
     if (rows.length===2 && rows.every(r=>r.paired===1 && !r.pending && !r.issuing && !r.libraries)) {
       assert.equal(failures,0)
-      console.log(manual?'Manual code':'QR', 'linked two standalone devices, no library before or after')
+      for (const page of (resume ? [b] : [a,b])) {
+        await page.locator('#pair-done').waitFor({timeout:5500})
+        assert.equal(await page.locator('#pair-message').innerText(),'Device linked.')
+        if (process.env.BLUEFIN_QA_CAPTURE && page === b) await page.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'linked.png')})
+        await page.locator('#pair-done').tap()
+        await page.locator('#connect-dialog').waitFor({state:'hidden'})
+      }
+      console.log('Link confirmation and Done verified')
+      console.log(short?'Short code':manual?'Manual code':paste?'Pasted link':upload?'Imported QR':'QR', 'linked two standalone devices, no library before or after')
       return
     }
   }

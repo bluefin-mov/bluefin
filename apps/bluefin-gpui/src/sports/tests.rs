@@ -138,6 +138,27 @@ fn league_favorites_survive_restart_and_failed_writes_are_atomic() {
     assert!(order(None).contains(&NCAAW.into()));
 }
 #[test]
+fn game_details_keep_the_selected_teams_crests() {
+    let mut s = summary(
+        CFB,
+        fixture!("college-football"),
+        fixture!("college-football-summary"),
+    );
+    let mut incoming = s.page.summary.clone();
+    let crest = "https://a.espncdn.com/i/teamlogos/ncaa/500/12.png";
+    let other = "https://a.espncdn.com/i/teamlogos/ncaa/500/14.png";
+    s.page.base["contest"]["participants"][0]["logo"] = json!(crest);
+    incoming["contest"]["participants"][0]["logo"] = Value::Null;
+    incoming["contest"]["participants"][1]["logo"] = json!(other);
+    assert!(s.page.accept(incoming.clone(), true));
+    assert!(s.allows_preview(crest) && s.allows_preview(other));
+    s.page.base["identity"]["eventId"] = json!("other");
+    assert!(s.page.accept(incoming, true));
+    assert!(!s.allows_preview(crest));
+    assert!(s.allows_preview(other));
+}
+
+#[test]
 fn college_summaries_use_selected_pair_and_keep_plays_on_failure() {
     for (key, raw, detail, minimum) in [
         (

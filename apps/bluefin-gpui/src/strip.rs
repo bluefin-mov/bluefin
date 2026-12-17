@@ -375,7 +375,14 @@ impl Bluefin {
                         .child(texture::layer(&self.selection, 1000.))
                         .when(self.preferences.glass, |d| {
                             d.child(material::glass(1000., ink, true))
-                        }),
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_full()
+                                .bg(rgba(0xd4deff80)),
+                        ),
                 ),
             );
         }
