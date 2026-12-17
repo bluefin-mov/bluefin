@@ -1,4 +1,5 @@
 //! Shared desktop and browser application with captured account and peer owners.
+#![cfg_attr(target_family = "wasm", forbid(unsafe_code))]
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 pub mod catalog;

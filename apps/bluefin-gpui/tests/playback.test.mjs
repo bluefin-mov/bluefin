@@ -17,7 +17,7 @@ function fixture() {
     pause(){this.paused=true}, async play(){this.paused=false},
     remote:{async prompt(){prompts++}}
   })
-  return { element, handlers, session:browser.navigator.mediaSession, api:controls(browser), prompts:()=>prompts }
+  return { element, handlers, session:browser.navigator.mediaSession, api:controls(browser, async () => ({ audioCodec: 'flac' })), prompts:()=>prompts }
 }
 
 test('system controls own only the current player and stop on dismissal', () => {

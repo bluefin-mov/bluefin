@@ -4,7 +4,7 @@ import { openProfile, profileExists } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
 import { controls } from './playback.js'
-const transport = controls(globalThis)
+const transport = controls(globalThis, async file => (await import('./bluefin_gpui.js')).localQuality(file))
 globalThis.bluefinPlaying = transport.attach
 globalThis.bluefinStopped = transport.clear
 globalThis.bluefinCanRoute = transport.canRoute

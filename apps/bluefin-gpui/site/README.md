@@ -24,6 +24,22 @@ producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
 The source archive is only transferred when requested.
 
+## Rust and browser boundaries
+
+Rust owns input, motion, layout and local media parsing. WebAssembly builds
+reject unsafe Rust in the GPUI and universal application crates. This check
+does not cover the internals of dependencies, browser engines or drivers.
+Browser modules handle startup, passkeys, file handles, media integration
+and device connections. HLS support is loaded on demand. The Rust parser
+uses bounded reads of selected blobs and skips media payloads by offset.
+
+Run the local parser tests with generated recordings and malformed files
+using an FFmpeg build with libx264.
+
+```sh
+BLUEFIN_TEST_FFMPEG="$(command -v ffmpeg)" cargo test --locked --features render-tests --lib local_media:: -- --include-ignored
+```
+
 The entry screen supports an install prompt when the browser provides one.
 On iPhone and iPad, Add to Home Screen explains the Safari Share action.
 The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector

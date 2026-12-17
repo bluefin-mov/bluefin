@@ -156,6 +156,13 @@ try {
     await page.evaluate(() => delete navigator.credentials.create)
     await unlock()
     await page.waitForTimeout(1000)
+    const mediaInfo = await page.evaluate(async () => {
+      const boot = document.querySelector('script[src$="/boot.js"]').src
+      const { localQuality } = await import(new URL('bluefin_gpui.js', boot))
+      const inspect = bytes => localQuality(new Blob([bytes], { type: 'audio/aac' }))
+      return [await inspect('fLaC'), await inspect(new Uint8Array([255,251,144]))]
+    })
+    assert.deepEqual(mediaInfo, [{ audioCodec: 'flac' }, {}])
     // Reproduce slow delivery of coalesced moves, followed by a release
     // in the same task. A real 60 ms sampling interval still carries speed.
     const glide = await page.evaluate(async () => {
