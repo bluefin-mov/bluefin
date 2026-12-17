@@ -566,7 +566,7 @@ impl Bluefin {
         };
         let has_source = !t.source_url.is_empty() && t.action != Action::Open;
         let label = match t.action {
-            Action::Play
+            Action::Play | Action::Read
                 if t.source_title.eq_ignore_ascii_case("Continue Watching")
                     || material::progress(t).is_some() =>
             {

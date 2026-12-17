@@ -23,6 +23,10 @@ signing or an Apple account. Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
 The source archive is only transferred when requested.
+Set `BLUEFIN_GZIP` to an optional build-time executable that reads the
+module on standard input and writes gzip to standard output. For example,
+a wrapper can run `libdeflate-gzip -12 -c`. Packaging checks the decoded
+bytes against the original module before writing the release.
 
 ## Rust and browser boundaries
 
@@ -45,6 +49,9 @@ On iPhone and iPad, Add to Home Screen explains the Safari Share action.
 The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector
 outline. Home-screen caches can keep the icon selected at installation.
 The browser follows changes to the system motion preference during a session.
+Rendering follows browser frame callbacks. Large high-density displays use
+a reduced backing resolution to lower GPU work while preserving layout and
+touch coordinates. Fine details can appear softer on these screens.
 
 ## Opening a profile
 
@@ -76,9 +83,16 @@ the English-language index and the available credits and artwork.
 
 Only the connected library can authorize private playback or issue a Seerr
 request. Public metadata has no such authority. The static browser can
-play supported directory podcast episodes from public HTTPS enclosures.
-The browser omits credentials, and playback requires the publisher to
-permit cross-origin access and the browser to support the format.
+play supported podcast episodes from public HTTPS enclosures. Podcast search
+and subscriptions use a local index. The web player refreshes supported NHK
+feeds and uses reviewed publisher snapshots for other shows. The browser
+omits credentials. Playback depends on the publisher and supported formats.
+
+The profile stores up to 128 recent on-demand positions using item and
+parent identifiers. Files chosen in the browser use a fingerprint of sampled
+bytes for resume. The file handle only lasts for the session. Live streams
+have no resume point. Video uses native browser controls and requests full
+screen where supported. Browsers can keep playback on the page instead.
 
 ## Hosting
 

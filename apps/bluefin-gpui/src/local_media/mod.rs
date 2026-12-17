@@ -143,6 +143,23 @@ mod web {
         #[wasm_bindgen(js_name = lyricFiles, catch)]
         fn lyric_files(id: &str) -> Result<js_sys::Array, JsValue>;
     }
+    pub(crate) async fn credits(id: &str) -> Result<(Value, Option<Vec<u8>>), String> {
+        let pair = lyric_files(id).map_err(|_| "File unavailable")?;
+        let file = pair
+            .get(0)
+            .dyn_into::<Blob>()
+            .map_err(|_| "File unavailable")?;
+        let mut data = json!({});
+        let _ = embedded(&file, &mut data).await;
+        let art = if let (Some(at), Some(bytes)) =
+            (data["imageOffset"].as_u64(), data["imageBytes"].as_u64())
+        {
+            file.read(at, bytes as usize).await
+        } else {
+            None
+        };
+        Ok((data, art))
+    }
     pub(crate) async fn selected(id: &str) -> Result<Value, String> {
         let pair = lyric_files(id).map_err(|_| "This file’s lyrics could not be read.")?;
         let file = pair.get(0).dyn_into::<Blob>().ok();
@@ -151,6 +168,6 @@ mod web {
     }
 }
 #[cfg(target_family = "wasm")]
-pub(crate) use web::selected;
+pub(crate) use web::{credits, selected};
 #[cfg(test)]
 mod tests;

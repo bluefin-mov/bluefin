@@ -129,8 +129,158 @@ pub fn home_turn() -> usize {
     );
     index as usize
 }
-pub struct Player(pub(super) HtmlVideoElement);
+// Own the listeners for exactly one player lifetime. Browser media events
+// continue while the canvas is idle or a native fullscreen controller is up.
+struct Checkpoint {
+    key: super::progress::Key,
+    updates: std::cell::RefCell<Option<futures_channel::mpsc::UnboundedReceiver<bool>>>,
+    listener: wasm_bindgen::closure::Closure<dyn Fn(web_sys::Event)>,
+}
+impl Checkpoint {
+    const EVENTS: &'static [&'static str] = &[
+        "loadedmetadata",
+        "timeupdate",
+        "seeked",
+        "pause",
+        "ended",
+        "playing",
+        "error",
+        "fullscreenchange",
+        "webkitendfullscreen",
+        "keydown",
+    ];
+    fn save(key: &super::progress::Key, media: &HtmlVideoElement) {
+        let duration = media.duration();
+        let position = media.current_time();
+        if media.ready_state() < 1
+            || !duration.is_finite()
+            || duration <= 0.
+            || !position.is_finite()
+            || media.error().is_some()
+        {
+            return;
+        }
+        let total = (duration * 1000.).round() as u64;
+        let value = if media.ended() {
+            total
+        } else {
+            (position * 1000.).round() as u64
+        };
+        key.save(value.min(total), total);
+    }
+    fn attach(media: &HtmlVideoElement, tile: &Tile) -> Option<Self> {
+        if tile.shelf == Shelf::Live {
+            return None;
+        }
+        let key = super::progress::Key::new(tile);
+        let target = key.clone();
+        let video = media.clone();
+        let last = std::cell::Cell::new(0u64);
+        let (tx, rx) = futures_channel::mpsc::unbounded();
+        let cinema = matches!(tile.shelf, Shelf::Series | Shelf::Movies);
+        let listener =
+            wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+                let position = video.current_time() as u64;
+                let kind = event.type_();
+                if kind == "fullscreenchange"
+                    && video
+                        .owner_document()
+                        .is_some_and(|d| d.fullscreen_element().is_some())
+                {
+                    let _ = video.focus();
+                }
+                if cinema {
+                    let dismiss = match kind.as_str() {
+                        "webkitendfullscreen" => true,
+                        "fullscreenchange" => video
+                            .owner_document()
+                            .is_some_and(|d| d.fullscreen_element().is_none()),
+                        "keydown" => {
+                            js_sys::Reflect::get(&event, &"key".into())
+                                .ok()
+                                .and_then(|k| k.as_string())
+                                .as_deref()
+                                == Some("Escape")
+                        }
+                        _ => false,
+                    };
+                    if dismiss || matches!(kind.as_str(), "pause" | "playing" | "ended" | "error") {
+                        let _ = tx.unbounded_send(dismiss);
+                    }
+                }
+                match kind.as_str() {
+                    "error"
+                    | "playing"
+                    | "fullscreenchange"
+                    | "webkitendfullscreen"
+                    | "keydown" => (),
+                    "loadedmetadata" => {
+                        let start = target.position() as f64 / 1000.;
+                        if start > 0. && start < video.duration() && video.current_time() < 1. {
+                            video.set_current_time(start);
+                        }
+                    }
+                    "timeupdate" if position.abs_diff(last.get()) < 5 => (),
+                    _ => {
+                        last.set(position);
+                        Self::save(&target, &video);
+                    }
+                }
+            }) as Box<dyn Fn(web_sys::Event)>);
+        for kind in Self::EVENTS {
+            let _ = media.add_event_listener_with_callback(kind, listener.as_ref().unchecked_ref());
+        }
+        if let Some(w) = web_sys::window() {
+            let _ =
+                w.add_event_listener_with_callback("pagehide", listener.as_ref().unchecked_ref());
+        }
+        Some(Self {
+            key,
+            listener,
+            updates: std::cell::RefCell::new(Some(rx)),
+        })
+    }
+    fn detach(&self, media: &HtmlVideoElement) {
+        Self::save(&self.key, media);
+        for kind in Self::EVENTS {
+            let _ = media
+                .remove_event_listener_with_callback(kind, self.listener.as_ref().unchecked_ref());
+        }
+        if let Some(w) = web_sys::window() {
+            let _ = w.remove_event_listener_with_callback(
+                "pagehide",
+                self.listener.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+pub struct Player(pub(super) HtmlVideoElement, Option<Checkpoint>);
 impl Player {
+    pub fn observe_video(&self, cx: &mut gpui::Context<super::Bluefin>) {
+        use futures_util::StreamExt;
+        let Some(mut rx) = self.1.as_ref().and_then(|c| c.updates.borrow_mut().take()) else {
+            return;
+        };
+        let media = self.0.clone();
+        cx.spawn(async move |owner, cx| {
+            while let Some(exit) = rx.next().await {
+                if owner
+                    .update(cx, |ui, cx| {
+                        if let Some(super::instance::Player::Public(current)) = &ui.player
+                            && current.0 == media
+                        {
+                            ui.dismiss_video |= exit;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
     pub fn new(item: &Tile) -> Result<Self, String> {
         #[cfg(feature = "static-site")]
         if item.source == super::browser_files::SOURCE {
@@ -175,13 +325,19 @@ impl Player {
                 "position:fixed;left:0;top:calc(50% + (env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px)) / 2);transform:translateY(-50%);width:100%;height:auto;max-height:calc(100% - 136px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));z-index:10;object-fit:contain",
             )
             .map_err(|_| err)?;
-        video.set_attribute("playsinline", "").map_err(|_| err)?;
+        let cinema = matches!(item.shelf, Shelf::Movies | Shelf::Series);
+        if !cinema {
+            video.set_attribute("playsinline", "").map_err(|_| err)?;
+        }
+        let checkpoint = Checkpoint::attach(&video, item);
         video.set_controls(true);
         video.set_autoplay(true);
         video
             .set_attribute("referrerpolicy", "no-referrer")
             .map_err(|_| err)?;
-        if item.plan["item"]["kind"] == "audio" {
+        if matches!(item.shelf, Shelf::Music | Shelf::Audiobooks)
+            || item.plan["item"]["kind"] == "audio"
+        {
             video.set_attribute("hidden", "").map_err(|_| err)?;
         }
         doc.body()
@@ -198,16 +354,17 @@ impl Player {
         #[cfg(feature = "static-site")]
         if needs_hls {
             start_stream(&video, src);
-            return Ok(Self(video));
-        }
-        #[cfg(feature = "static-site")]
-        if super::podcasts::directory_episode(item) {
-            video
-                .set_attribute("crossorigin", "anonymous")
-                .map_err(|_| err)?;
+            return Ok(Self(video, checkpoint));
         }
         video.set_src(src);
-        Ok(Self(video))
+        if cinema {
+            // iOS opens its system player on play without playsinline. Other
+            // browsers require a fullscreen request inside the original gesture.
+            let _ = video.play();
+            let _ = video.request_fullscreen();
+            let _ = video.focus();
+        }
+        Ok(Self(video, checkpoint))
     }
     pub fn toggle(&self) {
         if self.0.paused() {
@@ -234,6 +391,9 @@ impl Player {
 }
 impl Drop for Player {
     fn drop(&mut self) {
+        if let Some(checkpoint) = self.1.take() {
+            checkpoint.detach(&self.0);
+        }
         let _ = self.0.pause();
         #[cfg(feature = "static-site")]
         {
@@ -248,7 +408,7 @@ impl Drop for Player {
 }
 
 #[cfg(feature = "static-site")]
-fn store() -> Result<web_sys::Storage, String> {
+pub(super) fn store() -> Result<web_sys::Storage, String> {
     // The site provides the synchronous Storage methods over an unlocked, encrypted profile.
     js_sys::Reflect::get(&js_sys::global(), &"bluefinPreferences".into())
         .ok()
@@ -258,7 +418,7 @@ fn store() -> Result<web_sys::Storage, String> {
 }
 
 #[cfg(not(feature = "static-site"))]
-fn store() -> Result<web_sys::Storage, String> {
+pub(super) fn store() -> Result<web_sys::Storage, String> {
     web_sys::window()
         .ok_or("Browser unavailable")?
         .local_storage()

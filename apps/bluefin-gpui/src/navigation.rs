@@ -86,7 +86,7 @@ impl Layout {
 }
 
 impl Bluefin {
-    // These two sections have no built-in free shelf. Their public catalog
+    // When all sources are disabled or empty, public catalog
     // search works before pairing. Keep folders, filters and retries intact.
     pub(super) fn needs_library(&self) -> bool {
         matches!(self.shelf, Shelf::Series | Shelf::Collections)

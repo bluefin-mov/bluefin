@@ -21,9 +21,9 @@ pub struct Files {
     pending: Option<instance::Job<Vec<Tile>>>,
 }
 
-type Selected = (String, String, bool, bool);
+type Selected = (String, String, bool, bool, String);
 impl From<Selected> for Tile {
-    fn from((id, title, audio, book): Selected) -> Self {
+    fn from((id, title, audio, book, resume): Selected) -> Self {
         let (shelf, category, kind) = if book {
             (Shelf::Audiobooks, "Audiobooks", "audiobook")
         } else if audio {
@@ -45,7 +45,7 @@ impl From<Selected> for Tile {
             parent: None,
             action: Action::Play,
             shelf,
-            plan: serde_json::json!({"item":{"kind":kind}}),
+            plan: serde_json::json!({"item":{"kind":kind},"resumeKey":resume}),
             countries: vec![],
         }
     }
@@ -80,7 +80,10 @@ impl Bluefin {
         self.files.pending = None;
         match result {
             Ok(rows) if !rows.is_empty() => {
-                self.files.rows.splice(0..0, rows);
+                for row in rows.into_iter().rev() {
+                    self.files.rows.retain(|t| t.id != row.id);
+                    self.files.rows.insert(0, row);
+                }
                 self.browse(Shelf::Home);
                 self.in_menu = false;
                 self.changed(cx);

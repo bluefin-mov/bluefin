@@ -436,6 +436,61 @@ impl View<'_, '_> {
                 panel = panel.child(div().text_sm().child(group.to_string()));
             }
             let started = game["status"]["state"] != "pre";
+            // A compact head-to-head card keeps both scores on the same
+            // baseline. The detail view retains full names and segment scores.
+            if !detail && people.len() == 2 && game["kind"] == "teamMatch" {
+                let (away, home) = if people[0]["side"] == "home" {
+                    (&people[1], &people[0])
+                } else {
+                    (&people[0], &people[1])
+                };
+                let side = |p: &Value, right: bool| {
+                    let mut short = p.clone();
+                    if let Some(abbr) = p["abbreviation"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.chars().count() <= 5)
+                    {
+                        short["name"] = abbr.into();
+                    }
+                    let score = if started {
+                        text(p, "score").to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let badge = self.participant(&short, false, false);
+                    let points = div()
+                        .text_size(px(25.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(score);
+                    let cell = div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_1();
+                    if right {
+                        cell.child(points).child(badge)
+                    } else {
+                        cell.child(badge).child(points)
+                    }
+                };
+                return panel.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(side(away, false))
+                        .child(
+                            div()
+                                .text_color(rgb(material::secondary(self.ink)))
+                                .text_xs()
+                                .child(if started { "–" } else { "at" }),
+                        )
+                        .child(side(home, true)),
+                );
+            }
             for p in people
                 .iter()
                 .filter(|p| p["side"] != "home")

@@ -23,19 +23,8 @@ fn response(entries: Vec<Value>) -> Value {
     json!({"resultCount":entries.len(), "results":entries})
 }
 
-impl Directory {
-    pub(crate) fn browser_podcast_fixture() -> Self {
-        let p = Availability {
-            country: "CA".into(),
-            ..prefs()
-        };
-        Self {
-            search: Search::new(Shelf::Search, Shelf::Search, "Ocean", &p),
-            // Exercise the standalone browser's Apple mapping on the native test harness.
-            rows: vec![apple::tile(Shelf::Podcasts, &p.country, &show(42), true).unwrap()],
-            ..Default::default()
-        }
-    }
+fn book(id: u64) -> Value {
+    json!({"kind":"ebook","trackId":id,"trackName":"Ocean stories","artistName":"The Aquarium","primaryGenreName":"Science","artworkUrl600":ART})
 }
 
 #[test]
@@ -46,20 +35,20 @@ fn eligibility_and_query_changes_never_start_requests() {
     directory.reconcile(all(&p), &p);
     assert!(directory.pending.is_empty() && directory.search.is_none());
     let search = all(&p).unwrap();
-    assert_eq!(search.pages().len(), 5);
-    for name in ["Apple Books", "Apple Podcasts", "Internet Archive"] {
+    assert_eq!(search.pages().len(), 4);
+    for name in ["Apple Books", "Internet Archive"] {
         assert!(search.label().contains(name));
     }
     assert_eq!(search.storefront(), "US");
     assert_eq!(search.country, "unselected");
     directory.search = Some(search);
     directory.pending.push((
-        Page::Apple(Shelf::Podcasts, 30),
+        Page::Apple(Shelf::Books, 30),
         instance::run(std::future::pending()),
     ));
     directory.accept(
-        Page::Apple(Shelf::Podcasts, 30),
-        Ok(response(vec![show(1)])),
+        Page::Apple(Shelf::Books, 30),
+        Ok(response(vec![book(1)])),
         &p,
     );
     assert!(directory.allows_preview(ART));
@@ -91,8 +80,8 @@ fn pauses_preserve_rows_and_defer_incomplete_pages_until_the_next_action() {
         ..Default::default()
     };
     d.accept(
-        Page::Apple(Shelf::Podcasts, 30),
-        Ok(response(vec![show(5)])),
+        Page::Apple(Shelf::Books, 30),
+        Ok(response(vec![book(5)])),
         &p,
     );
     d.pending.push((
@@ -118,7 +107,7 @@ fn pauses_preserve_rows_and_defer_incomplete_pages_until_the_next_action() {
 }
 
 #[test]
-fn apple_entities_are_distinct_and_only_static_browsers_expand_the_reviewed_directory() {
+fn storefront_only_accepts_book_entities() {
     let term = "L'été & author=Ocean?limit=1";
     let q = apple::url(Shelf::Audiobooks, term, "CA", 30).unwrap();
     assert_eq!(q.host_str(), Some("itunes.apple.com"));
@@ -150,21 +139,8 @@ fn apple_entities_are_distinct_and_only_static_browsers_expand_the_reviewed_dire
         }
     }
     let (shows, _) = apple::page(Shelf::Podcasts, "CA", 30, &entries).unwrap();
-    assert_eq!(shows.len(), 2);
-    assert!(shows[0].plan.is_null() && shows[0].description.contains("44 episodes"));
-    assert_eq!(
-        shows[0].source_url,
-        "https://podcasts.apple.com/ca/podcast/id42"
-    );
-    let action = if cfg!(all(target_family = "wasm", feature = "static-site")) {
-        Action::Browse
-    } else {
-        Action::Open
-    };
-    assert_eq!(shows[0].action, action);
-    assert_eq!(shows[1].title, "ESOcast HD");
-    assert_eq!(shows[1].action, Action::Browse);
-    assert_ne!(shows[1].preview.as_deref(), Some(ART));
+    assert!(shows.is_empty());
+    assert!(apple::url(Shelf::Podcasts, "Ocean", "US", 30).is_err());
     assert!(
         apple::page(
             Shelf::Books,
@@ -188,9 +164,9 @@ fn only_canonical_store_thumbnails_are_eligible() {
         format!("{ART}?key=x"),
         ART.replace(".jpg", ".svg"),
     ] {
-        let mut item = show(42);
+        let mut item = book(42);
         item["artworkUrl600"] = bad.into();
-        let (rows, _) = apple::page(Shelf::Podcasts, "US", 30, &response(vec![item])).unwrap();
+        let (rows, _) = apple::page(Shelf::Books, "US", 30, &response(vec![item])).unwrap();
         assert!(rows[0].preview.is_none());
     }
 }
@@ -198,26 +174,23 @@ fn only_canonical_store_thumbnails_are_eligible() {
 #[test]
 fn expanded_results_merge_by_identity_and_expire_on_country_changes() {
     let mut p = prefs();
-    p.hidden.push("podcasts|show-2".into());
-    let make = |p: &Availability| Search::new(Shelf::Podcasts, Shelf::Podcasts, "Ocean", p);
+    p.hidden.push("apple-books|ebook-2".into());
+    let make = |p: &Availability| Search::new(Shelf::Books, Shelf::Books, "Ocean", p);
     let mut d = Directory {
         search: make(&p),
         ..Default::default()
     };
     d.accept(
-        Page::Apple(Shelf::Podcasts, 30),
-        Ok(response((1..=30).map(show).collect())),
+        Page::Apple(Shelf::Books, 30),
+        Ok(response((1..=30).map(book).collect())),
         &p,
     );
     assert_eq!(d.rows.len(), 29);
-    assert!(matches!(
-        d.next.as_slice(),
-        [Page::Apple(Shelf::Podcasts, 60)]
-    ));
+    assert!(matches!(d.next.as_slice(), [Page::Apple(Shelf::Books, 60)]));
     let page = d.next.pop().unwrap();
-    d.accept(page, Ok(response((1..=59).map(show).collect())), &p);
+    d.accept(page, Ok(response((1..=59).map(book).collect())), &p);
     assert_eq!(d.rows.len(), 58);
-    assert!(d.rows.iter().all(|row| row.id != "show-2"));
+    assert!(d.rows.iter().all(|row| row.id != "ebook-2"));
     p.country = "CA".into();
     d.reconcile(make(&p), &p);
     assert!(d.rows.is_empty() && d.next.is_empty());
@@ -278,7 +251,6 @@ fn live_catalog_windows_and_artwork() {
     for (shelf, term) in [
         (Shelf::Books, "Jane Austen"),
         (Shelf::Audiobooks, "Jane Austen"),
-        (Shelf::Podcasts, "history"),
     ] {
         let key = || Search::new(Shelf::Search, shelf, term, &p);
         let mut d = Directory::default();
@@ -321,117 +293,4 @@ fn live_catalog_windows_and_artwork() {
         });
         assert!(instance::thumbnail(bytes.to_vec()).unwrap().width() > 32);
     }
-}
-
-#[cfg(feature = "render-tests")]
-#[test]
-fn universal_search_keeps_online_results_separate_and_exposes_details() {
-    use gpui::{AppContext, HeadlessAppContext, px, size};
-    let mut app = HeadlessAppContext::new(gpui_platform::bench_text_system());
-    let window = app
-        .open_window(size(px(390.), px(844.)), |w, cx| {
-            cx.new(|cx| Bluefin::new(w, cx))
-        })
-        .unwrap();
-    window
-        .update(&mut app, |ui, _, cx| {
-            ui.preferences = prefs();
-            ui.browse(Shelf::Search);
-            ui.query = "Underwater".into();
-            ui.public_search_tick(cx);
-            assert!(ui.public_search_label().unwrap().contains("Apple Podcasts"));
-            assert!(ui.public_search.pending.is_empty());
-            let search = ui.public_query(&ui.preferences).unwrap();
-            assert_eq!(search.scope, Shelf::Search);
-            ui.public_search.search = Some(search);
-            ui.public_search.accept(
-                Page::Apple(Shelf::Podcasts, 30),
-                Ok(response(vec![show(42)])),
-                &ui.preferences,
-            );
-            ui.public_search_tick(cx);
-            let selected = ui
-                .results()
-                .into_iter()
-                .find(|row| row.id == "show-42")
-                .unwrap();
-            let target = crate::surface::Target::from(selected);
-            ui.select_target(&target, true, cx);
-            let detail = ui.detail.as_ref().unwrap();
-            assert_eq!(detail.title, "Ocean stories");
-            assert!(detail.description.contains("Science"));
-            assert!(ui.player.is_none());
-            ui.close_detail();
-            ui.finder.scope = crate::search::Scope::Media(Shelf::Books);
-            ui.public_search_tick(cx);
-            assert!(!ui.results().iter().any(|row| row.id == "show-42"));
-            assert!(ui.public_search.pending.is_empty());
-            for shelf in [Shelf::Books, Shelf::Audiobooks, Shelf::Podcasts] {
-                ui.browse(shelf);
-                ui.query = "A title".into();
-                ui.public_search_tick(cx);
-                assert!(ui.public_search_label().is_some());
-                assert!(ui.public_search.pending.is_empty());
-            }
-        })
-        .unwrap();
-}
-
-#[cfg(all(feature = "render-tests", target_os = "linux"))]
-#[test]
-#[ignore = "requires an isolated default profile and live public podcast catalog"]
-fn live_show_opens_from_search_and_back_restores_results() {
-    use gpui::{AppContext, HeadlessAppContext, px, size};
-    use std::time::{Duration, Instant};
-    let mut app = HeadlessAppContext::new(gpui_platform::bench_text_system());
-    let window = app
-        .open_window(size(px(1280.), px(720.)), |w, cx| {
-            cx.new(|cx| Bluefin::new(w, cx))
-        })
-        .unwrap();
-    window
-        .update(&mut app, |ui, _, cx| {
-            ui.browse(Shelf::Search);
-            ui.finder.scope = crate::search::Scope::Media(Shelf::Podcasts);
-            ui.query = "ESOcast HD".into();
-            assert_eq!(ui.public_search_label(), Some("Search Apple Podcasts"));
-            ui.start_public_search(cx);
-            let start = Instant::now();
-            while !ui.public_search.pending.is_empty() {
-                ui.public_search_tick(cx);
-                assert!(start.elapsed() < Duration::from_secs(12));
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let count = ui.results().len();
-            let show = ui
-                .results()
-                .into_iter()
-                .find(|t| t.id == "show-295471183")
-                .unwrap()
-                .clone();
-            ui.activate(show, cx);
-            assert_eq!(ui.shelf, Shelf::Podcasts);
-            assert!(ui.query.is_empty());
-            while ui.podcasts.rows.is_empty() {
-                ui.podcasts_tick(cx);
-                assert!(
-                    start.elapsed() < Duration::from_secs(24),
-                    "{}",
-                    ui.podcasts.status
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(
-                ui.results().iter().any(|row| row.action == Action::Play),
-                "{}",
-                ui.podcasts.status
-            );
-            ui.up_folder();
-            ui.public_search_tick(cx);
-            assert_eq!(ui.shelf, Shelf::Search);
-            assert_eq!(ui.query, "ESOcast HD");
-            assert_eq!(ui.results().len(), count);
-            assert!(ui.public_search.pending.is_empty());
-        })
-        .unwrap();
 }

@@ -199,7 +199,10 @@ impl Cache {
                 let library_thumbnail = url.starts_with(super::attached::ART);
                 let bytes = match super::attached::image(&url).await {
                     Some(result) => result?,
-                    None => read(url).await?,
+                    None => match super::series::cover(&url) {
+                        Some(bytes) => bytes.to_vec(),
+                        None => read(url).await?,
+                    },
                 };
                 if logo {
                     super::cinema::decode_logo(bytes)

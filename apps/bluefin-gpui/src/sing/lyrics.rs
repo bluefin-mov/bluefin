@@ -202,7 +202,7 @@ fn line_text(line: &Line, active: bool, position: f64, font: f32) -> gpui::Div {
         .text_size(px(font))
         .line_height(px(font * 1.24))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(SILVER));
+        .text_color(rgb(if active { 0xffffff } else { 0xbbc3d4 }));
     if !active || line.cues.is_empty() {
         return content
             .when(active, |d| d.font_weight(FontWeight::EXTRA_BOLD))

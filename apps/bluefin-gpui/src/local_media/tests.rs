@@ -263,3 +263,40 @@ fn encoded_recordings_use_the_selected_stream() {
         assert_eq!(info["audioCodec"].as_str(), (!multi).then_some("mp4a.40.2"));
     }
 }
+
+#[test]
+fn embedded_front_cover_stays_a_bounded_file_range() {
+    let pixels = b"synthetic-cover";
+    let payload = [b"\x00image/jpeg\x00\x03\x00".as_slice(), pixels].concat();
+    let raw = frame(b"APIC", &payload);
+    let mut id3 = b"ID3\x03\x00\x00\x00\x00\x00".to_vec();
+    id3.push(raw.len() as u8);
+    id3.extend_from_slice(&raw);
+    let mut covr = vec![0, 0, 0, 13, 0, 0, 0, 0];
+    covr.extend_from_slice(pixels);
+    let mp4 = [
+        atom(b"ftyp", b"M4A "),
+        atom(
+            b"moov",
+            &atom(
+                b"udta",
+                &atom(
+                    b"meta",
+                    &[
+                        vec![0; 4],
+                        atom(b"ilst", &atom(b"covr", &atom(b"data", &covr))),
+                    ]
+                    .concat(),
+                ),
+            ),
+        ),
+    ]
+    .concat();
+    for file in [id3, mp4] {
+        let meta = read(&file, None);
+        let at = meta["imageOffset"].as_u64().unwrap() as usize;
+        let n = meta["imageBytes"].as_u64().unwrap() as usize;
+        assert_eq!(&file[at..at + n], pixels);
+        assert!(read(&file[..file.len() - 1], None)["imageBytes"].is_null());
+    }
+}

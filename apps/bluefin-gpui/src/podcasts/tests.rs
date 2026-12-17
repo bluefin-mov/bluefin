@@ -34,12 +34,9 @@ fn directory_is_local_grouped_and_separate_from_other_shelves() {
         assert_eq!(tile.action, Action::Browse);
         assert!(!catalog::matches(tile, Shelf::Music, ""));
         assert!(tile.plan.is_null());
-        assert!(
-            tile.source_url
-                .starts_with("https://podcasts.apple.com/us/podcast/")
-        );
+        assert!(tile.source_url.is_empty());
         let art = tile.preview.as_deref().unwrap();
-        assert!(art.starts_with("https://is1-ssl.mzstatic.com/image/thumb/Podcasts"));
+        assert!(!art.contains("mzstatic.com"));
         assert!(lib.allows_preview(art));
         assert!(!lib.allows_preview(&format!("{art}?url=x")));
     }
@@ -88,10 +85,7 @@ fn media_matches_the_selected_show_and_the_public_decoder_contract() {
         assert_eq!(row.plan["streamUrl"], entry["episodeUrl"]);
         assert!(row.subtitle.ends_with("Dec 10, 2026 · 3 min"));
         assert_eq!(row.preview.as_deref(), Some(show.art));
-        assert_eq!(
-            row.source_url,
-            format!("{}?i=1000806738654", show.listing())
-        );
+        assert!(row.source_url.is_empty());
         assert!(!catalog::matches(&row, Shelf::Music, ""));
         #[cfg(not(target_family = "wasm"))]
         assert!(bluefin_universal::public_playback::Source::library(&row.plan).is_ok());
@@ -564,161 +558,12 @@ fn search_can_leave_a_category_and_the_remote_can_reach_the_result() {
 }
 
 #[test]
-fn public_search_directory_uses_only_matching_public_audio_and_video_enclosures() {
-    let mut search = crate::public_search::Directory::browser_podcast_fixture();
-    let listing = Listing::resolve("show-42", &search).unwrap();
-    assert_eq!(
-        directory::lookup(&listing),
-        "https://itunes.apple.com/lookup?id=42&entity=podcastEpisode&limit=30&country=CA"
-    );
-    assert!(Listing::resolve("show-43", &search).is_none());
-    let audio = "https://traffic.megaphone.fm/GLT3401464324.mp3?updated=123";
-    let video = "https://mcdn.podbean.com/mf/web/givrj2/uep673_09.mp4";
-    let row = |id, content: &str, url: &str| {
-        json!({
-            "kind": "podcast-episode", "collectionId":42, "trackId":id,
-            "trackName":"Ocean life", "episodeContentType":content,
-            "episodeUrl":url, "artworkUrl600":"https://bad.invalid/file",
-            "trackViewUrl":"https://bad.invalid/link", "previewUrl":"https://bad.invalid/sample"
-        })
-    };
-    let mut other_show = row(3, "audio", audio);
-    other_show["collectionId"] = json!(43);
-    let media = json!({"results":[
-        {"kind":"podcast","collectionId":42}, row(1,"audio",audio),
-        row(2,"video",video), row(1,"audio",audio), other_show,
-        row(4,"video",audio), row(5,"audio",video), row(6,"url",audio)
-    ]});
-    let episodes = listing.episodes(&media).unwrap();
-    assert_eq!(episodes.len(), 2);
-    for (i, (kind, mime, stream)) in [
-        ("audio", "audio/mpeg", audio),
-        ("movie", "video/mp4", video),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let tile = &episodes[i].tile;
-        assert!(directory_episode(tile));
-        assert_eq!(tile.action, Action::Play);
-        assert_eq!(tile.parent.as_deref(), Some("show-42"));
-        assert_eq!(tile.source_title, "Ocean stories");
-        assert_eq!(tile.preview, listing.tile.preview);
-        assert_eq!(
-            tile.source_url,
-            format!("https://podcasts.apple.com/ca/podcast/id42?i={}", i + 1)
-        );
-        assert_eq!(tile.plan["item"]["kind"], kind);
-        assert_eq!(tile.plan["mimeType"], mime);
-        assert_eq!(tile.plan["streamUrl"], stream);
-        assert!(!tile.plan.to_string().contains("bad.invalid"));
-    }
-    let mut library = Library {
-        show: Some(listing.clone()),
-        episodes,
-        ..Default::default()
-    };
-    let mut prefs = prefs();
-    library.update(Shelf::Podcasts, "", Some(&listing.tile), &prefs);
-    assert!(library.allows_preview(listing.tile.preview.as_deref().unwrap()));
-    assert!(!library.allows_preview("https://bad.invalid/file"));
-    assert_eq!(library.rows.len(), 2);
-    prefs.hidden.push("podcasts|show-42".into());
-    library.update(Shelf::Podcasts, "", Some(&listing.tile), &prefs);
-    assert!(library.rows.is_empty() && library.show.is_none());
-    search.rows.clear();
-    assert!(Listing::resolve("show-42", &search).is_none());
-    let known = Listing::resolve(&SHOWS[0].key(), &search).unwrap();
-    let mut unreviewed = row(1, "video", video);
-    unreviewed["collectionId"] = json!(known.id);
-    assert!(known.episode(&unreviewed).is_none());
-    let curated = known.episode(&episode(&SHOWS[0], "one.m4v")).unwrap();
-    assert!(!directory_episode(&curated.tile));
-}
-
-#[test]
-fn public_search_podcasts_reject_private_ambiguous_and_non_media_urls() {
-    for url in [
-        "http://cdn.example.org/a.mp3",
-        "file:///a.mp3",
-        "https://localhost/a.mp3",
-        "https://router/a.mp3",
-        "https://a.local/a.mp3",
-        "https://bluefin.mov/a.mp3",
-        "https://api.bluefin.mov/a.mp3",
-        "https://127.0.0.1/a.mp3",
-        "https://2130706433/a.mp3",
-        "https://[::1]/a.mp3",
-        "https://10.0.0.3/a.mp3",
-        "https://cdn.example.org:443/a.mp3",
-        "https://cdn.example.org:1234/a.mp3",
-        "https://user:pwd@cdn.example.org/a.mp3",
-        "https://cdn.example.org/a.mp3?%74oken=secret",
-        "https://cdn.example.org/a.mp3?X-Plex-Token=secret",
-        "https://cdn.example.org/a.mp3#part",
-        "https://cdn.example.org/x/../a.mp3",
-        "https://cdn.example.org/a%2Fb.mp3",
-        "https://cdn.example.org/a%252fb.mp3",
-        "https://cdn.example.org/a\\b.mp3",
-        "https://cdn.example.org/.mp3",
-        "https://cdn.example.org/list.m3u8?file=a.mp3",
-        "https://cdn.example.org/feed.xml",
-        "https://cdn.example.org/a.mp4",
-    ] {
-        assert!(online::enclosure(url, "audio").is_none(), "{url}");
-    }
-    assert_eq!(
-        online::enclosure("https://media.podbean.com/one.M4V", "video"),
-        Some("video/mp4")
-    );
-    assert_eq!(
-        online::enclosure("https://traffic.megaphone.fm/a.m4a", "audio"),
-        Some("audio/mp4")
-    );
-}
-
-#[cfg(feature = "render-tests")]
-#[test]
-fn public_search_non_curated_show_restores_the_original_search_and_artwork() {
-    use gpui::{AppContext, HeadlessAppContext, px, size};
-    let mut app = HeadlessAppContext::new(gpui_platform::bench_text_system());
-    let window = app
-        .open_window(size(px(390.), px(844.)), |w, cx| {
-            cx.new(|cx| Bluefin::new(w, cx))
-        })
-        .unwrap();
-    window
-        .update(&mut app, |ui, _, cx| {
-            ui.preferences = Availability {
-                country: "CA".into(),
-                ..prefs()
-            };
-            ui.browse(Shelf::Search);
-            ui.query = "Ocean".into();
-            ui.public_search = crate::public_search::Directory::browser_podcast_fixture();
-            ui.public_search_tick(cx);
-            let selected = ui
-                .results()
-                .into_iter()
-                .find(|row| row.id == "show-42")
-                .unwrap()
-                .clone();
-            assert!(!ui.public_search_activate(&selected, cx));
-            let show = Listing::resolve(&selected.id, &ui.public_search).unwrap();
-            let art = show.tile.preview.clone().unwrap();
-            ui.enter_podcast(show, instance::run(std::future::pending()));
-            ui.podcasts_tick(cx);
-            assert_eq!(ui.shelf, Shelf::Podcasts);
-            assert!(ui.query.is_empty() && ui.podcasts.allows_preview(&art));
-            assert!(ui.public_search.rows.is_empty());
-            assert!(!ui.podcast_actions().contains(&Control::Follow));
-            ui.up_folder();
-            ui.public_search_tick(cx);
-            assert_eq!(ui.shelf, Shelf::Search);
-            assert_eq!(ui.query, "Ocean");
-            assert!(ui.public_search.allows_preview(&art));
-            assert!(ui.results().iter().any(|t| t.id == selected.id));
-            assert!(ui.podcasts.pending.is_none());
-        })
-        .unwrap();
+fn search_matches_publishers_without_a_storefront_or_external_links() {
+    let mut lib = Library::default();
+    lib.update(Shelf::Search, "Oxford cortexcast", None, &prefs());
+    assert_eq!(lib.rows.len(), 1);
+    assert_eq!(lib.rows[0].id, SHOWS[1].key());
+    assert!(lib.rows[0].source_url.is_empty());
+    assert!(lib.pending.is_none());
+    assert!(Listing::resolve("show-42", &Default::default()).is_none());
 }

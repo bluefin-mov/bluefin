@@ -30,6 +30,7 @@ impl From<&Tile> for Track {
 
 #[derive(Default)]
 pub(super) struct Credits {
+    pub title: String,
     pub artist: String,
     pub album: String,
     pub cover: Option<Arc<RenderImage>>,
@@ -84,6 +85,7 @@ async fn credits(
         }
     }
     Ok(Credits {
+        title: String::new(),
         artist,
         album,
         cover,
@@ -99,6 +101,8 @@ pub(crate) struct Music {
     pub(super) repeat: bool,
     pub(super) shuffled: bool,
     pub(super) info: bool,
+    pub(super) up_next: bool,
+    pub(super) favorite: bool,
     pub(super) focus: Option<Button>,
     pub(super) credits: Credits,
     metadata: Option<instance::Job<Credits>>,
@@ -113,6 +117,8 @@ pub(crate) struct Music {
 pub(super) enum Button {
     Collapse,
     Stop,
+    Favorite,
+    Queue,
     Shuffle,
     Previous,
     Play,
@@ -138,6 +144,13 @@ impl Music {
 
     pub(super) fn multiple(&self) -> bool {
         self.order.len() > 1
+    }
+
+    pub(super) fn tracks(&self) -> impl Iterator<Item = (usize, &str, bool)> {
+        self.order
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| (i, self.list[*slot].title.as_str(), i == self.index))
     }
 
     pub(super) fn next_title(&self) -> Option<&str> {
@@ -203,7 +216,32 @@ impl Music {
     }
 
     fn load(&mut self, player: &instance::Player, tile: &Tile, cover: Option<Arc<RenderImage>>) {
+        self.favorite = super::super::progress::is_favorite(tile);
+        self.up_next = false;
         self.metadata = match player {
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            instance::Player::Public(_) if tile.source == browser_files::SOURCE => {
+                let id = tile.id.clone();
+                Some(instance::run(async move {
+                    let (info, art) = crate::local_media::credits(&id).await?;
+                    let text = |k: &str| {
+                        info[k]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect()
+                    };
+                    Ok(Credits {
+                        title: text("title"),
+                        album: text("album"),
+                        artist: text("artist"),
+                        cover: art
+                            .and_then(|b| instance::decode_artwork(b, (700, 700)).ok())
+                            .map(image_for),
+                    })
+                }))
+            }
             instance::Player::Library(_, session) => tile
                 .id
                 .parse()
@@ -212,6 +250,7 @@ impl Music {
             _ => None,
         };
         self.credits = Credits {
+            title: String::new(),
             artist: if tile.subtitle == "Audio" || tile.subtitle == tile.source_title {
                 String::new()
             } else {
@@ -228,6 +267,7 @@ impl Music {
             if let Some(result) = job.poll() {
                 self.metadata = None;
                 if let Ok(data) = result {
+                    self.credits.title = data.title;
                     if !data.artist.is_empty() {
                         self.credits.artist = data.artist;
                     }
@@ -242,7 +282,7 @@ impl Music {
 
     // Avoid drawing the entire library at the display refresh rate for a
     // one-pixel progress change. Only timed lyrics need every frame.
-    pub(super) fn refresh(&mut self, cx: &mut Context<Bluefin>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Bluefin>) {
         if self.wake.is_none() {
             let ms = if self.docked() { 350 } else { 150 };
             let timer = cx.background_executor().timer(Duration::from_millis(ms));
@@ -392,7 +432,7 @@ impl Bluefin {
         }
     }
 
-    fn play_track(&mut self, index: usize) {
+    pub(super) fn play_track(&mut self, index: usize) {
         let Some(&slot) = self.music.order.get(index) else {
             return;
         };
@@ -510,7 +550,25 @@ impl Bluefin {
             }
             Button::Shuffle => (),
             Button::Sing => self.sing_command(Control::Sing, cx),
-            Button::Info => self.music.info = !self.music.info,
+            Button::Info => {
+                self.music.up_next = false;
+                self.music.info = !self.music.info;
+            }
+            Button::Queue => {
+                self.music.info = false;
+                self.music.up_next = !self.music.up_next;
+            }
+            Button::Favorite => {
+                if let Some(tile) = self.playing.as_ref() {
+                    match crate::progress::toggle_favorite(tile) {
+                        Ok(value) => {
+                            self.music.favorite = value;
+                            self.music.notice.clear();
+                        }
+                        Err(()) => self.music.notice = "Unable to save favorite".into(),
+                    }
+                }
+            }
         }
         if docked && !matches!(button, Button::Expand | Button::Stop) {
             self.dock_music();
@@ -535,6 +593,9 @@ impl Bluefin {
             return false;
         }
         match key {
+            "back" | "escape" if self.music.up_next => self.music_button(Queue, w, cx),
+            "q" => self.music_button(Queue, w, cx),
+            "f" => self.music_button(Favorite, w, cx),
             "back" | "escape" if self.music.info => self.music_button(Info, w, cx),
             "back" | "escape" | "m" => self.music_button(Collapse, w, cx),
             "s" => self.music_button(Sing, w, cx),
@@ -542,7 +603,12 @@ impl Bluefin {
             "space" => self.music_button(Play, w, cx),
             "enter" => self.music_button(self.music.focus.unwrap_or(Play), w, cx),
             "left" | "right" | "tab" => {
-                let mut buttons = vec![Previous, Play, Next, Repeat, Sing, Info, Collapse, Stop];
+                let mut buttons = vec![
+                    Previous, Play, Next, Repeat, Favorite, Sing, Queue, Info, Collapse,
+                ];
+                if self.music.info {
+                    buttons.push(Stop);
+                }
                 if self.music.multiple() {
                     buttons.push(Shuffle);
                 }

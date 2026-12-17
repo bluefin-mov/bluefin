@@ -1,23 +1,17 @@
-//! The local show index is searchable without a directory request. Opening a
-//! show fetches its public Apple Podcasts listing. Only a subsequent Play
-//! action can pass a validated publisher enclosure to the public player.
+//! Local subscriptions and playback from reviewed publisher feeds.
 use super::{Action, Availability, Bluefin, Context, Shelf, Tile, catalog, host, instance};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, collections::HashSet, mem};
 
 mod controls;
 pub(super) mod directory;
-#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
-mod online;
 mod player;
 mod shows;
 use controls::Control;
 use shows::SHOWS;
 
 pub(super) const SOURCE: &str = "podcasts";
-pub(super) const BROWSE_DIRECTORY: bool =
-    cfg!(all(target_family = "wasm", feature = "static-site"));
-const UNAVAILABLE: &str = "Couldn’t load episodes from Apple Podcasts. Try again.";
+const UNAVAILABLE: &str = "Couldn’t load this publisher’s episodes. Try again.";
 const LIMIT: usize = 30;
 
 #[derive(Clone, Copy)]
@@ -33,39 +27,17 @@ struct Show {
     topic: &'static str,
     publisher: &'static str,
     summary: &'static str,
-    slug: &'static str,
+    feed: &'static str,
     art: &'static str,
     directory: &'static str,
     format: Format,
-}
-
-pub(super) fn reviewed(id: u64) -> Option<Tile> {
-    SHOWS.iter().find(|show| show.id == id).map(Show::tile)
-}
-
-// A reviewed ID always retains its publisher-specific policy, including when
-// found by keyword. Only the standalone browser can open other Apple shows.
-#[derive(Clone)]
-enum Origin {
-    Reviewed(&'static Show),
-    #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
-    Directory(String),
 }
 
 #[derive(Clone)]
 struct Listing {
     id: u64,
     tile: Tile,
-    origin: Origin,
-}
-
-#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
-pub(super) fn directory_episode(item: &Tile) -> bool {
-    item.source == SOURCE
-        && item
-            .parent
-            .as_ref()
-            .is_some_and(|key| !SHOWS.iter().any(|s| s.key() == *key))
+    publisher: &'static Show,
 }
 
 struct Episode {
@@ -76,13 +48,6 @@ struct Episode {
 impl Show {
     fn key(&self) -> String {
         format!("show-{}", self.id)
-    }
-
-    fn listing(&self) -> String {
-        format!(
-            "https://podcasts.apple.com/us/podcast/{}/id{}",
-            self.slug, self.id
-        )
     }
 
     fn tile(&self) -> Tile {
@@ -98,9 +63,14 @@ impl Show {
             source: SOURCE.into(),
             source_title: self.publisher.into(),
             category: self.topic.into(),
-            credit: format!("{} · Listed on Apple Podcasts", self.publisher),
-            source_url: self.listing(),
-            preview: Some(self.art.into()),
+            credit: self.publisher.into(),
+            source_url: String::new(),
+            // These publishers serve the audio but disallow cross-origin
+            // artwork reads. Use the local sleeve instead of a failed request.
+            preview: (!cfg!(target_family = "wasm")
+                || self.art.starts_with("https://www.eso.org/")
+                || self.art.starts_with("https://www3.nhk.or.jp/") && self.id != 1540884908)
+                .then(|| self.art.into()),
             parent: None,
             action: Action::Browse,
             countries: vec![],
@@ -144,7 +114,7 @@ impl Show {
         Listing {
             id: self.id,
             tile: self.tile(),
-            origin: Origin::Reviewed(self),
+            publisher: self,
         }
     }
 }
@@ -154,20 +124,6 @@ impl Listing {
         if let Some(show) = SHOWS.iter().find(|show| show.key() == key) {
             return Some(show.selected());
         }
-        #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
-        {
-            let (tile, country) = _search.podcast(key)?;
-            let id = key.strip_prefix("show-")?.parse::<u64>().ok()?;
-            if !(1..10_000_000_000_000_000).contains(&id) || key != format!("show-{id}") {
-                return None;
-            }
-            Some(Self {
-                id,
-                tile: tile.clone(),
-                origin: Origin::Directory(country),
-            })
-        }
-        #[cfg(not(any(test, all(target_family = "wasm", feature = "static-site"))))]
         None
     }
 
@@ -180,19 +136,13 @@ impl Listing {
             return None;
         }
         let content = entry["episodeContentType"].as_str()?;
-        let mime = match self.origin {
-            Origin::Reviewed(show) => {
-                if !show.allows_media(stream) {
-                    return None;
-                }
-                match (show.format, content) {
-                    (Format::Mp3, "audio") => "audio/mpeg",
-                    (Format::Mp4 | Format::M4v, "video") => "video/mp4",
-                    _ => return None,
-                }
-            }
-            #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
-            Origin::Directory(_) => online::enclosure(stream, content)?,
+        if !self.publisher.allows_media(stream) {
+            return None;
+        }
+        let mime = match (self.publisher.format, content) {
+            (Format::Mp3, "audio") => "audio/mpeg",
+            (Format::Mp4 | Format::M4v, "video") => "video/mp4",
+            _ => return None,
         };
         let media = if content == "audio" { "audio" } else { "movie" };
         let title = entry["trackName"].as_str()?.trim();
@@ -204,7 +154,6 @@ impl Listing {
         tile.id = format!("episode-{}-{track}", self.id);
         tile.title = title.into();
         tile.source_title = self.tile.title.clone();
-        tile.source_url.push_str(&format!("?i={track}"));
         tile.subtitle = if content == "audio" { "Audio" } else { "Video" }.into();
         let published = entry["releaseDate"]
             .as_str()
@@ -239,8 +188,8 @@ impl Listing {
             "item": {
                 "sourceId": SOURCE, "id": tile.id, "kind": media, "title": tile.title,
                 "description": tile.description, "durationSeconds": millis.map(|ms| ms as f64 / 1000.0),
-                "permittedActions": ["play"], "sourceUrl": tile.source_url,
-                "attribution": tile.credit, "license": {"label": "Publisher terms apply", "url": self.tile.source_url}
+                "permittedActions": ["play"], "sourceUrl": self.publisher.feed,
+                "attribution": tile.credit, "license": {"label": "Publisher terms apply", "url": self.publisher.feed}
             }
         });
         Some(Episode { tile, published })
@@ -308,7 +257,10 @@ impl Library {
     }
 
     fn update(&mut self, shelf: Shelf, query: &str, parent: Option<&Tile>, prefs: &Availability) {
-        if shelf != Shelf::Podcasts || !prefs.source_enabled(SOURCE) {
+        if !(shelf == Shelf::Podcasts
+            || (shelf == Shelf::Search && !query.trim().is_empty() && parent.is_none()))
+            || !prefs.source_enabled(SOURCE)
+        {
             *self = Self::default();
             if shelf == Shelf::Podcasts {
                 self.status = "Enable public libraries in Sources to browse podcasts.".into();
@@ -430,12 +382,18 @@ impl Bluefin {
     }
 
     pub(super) fn podcasts_tick(&mut self, cx: &mut Context<Self>) {
+        let loading = self.podcasts.pending.is_some();
         self.podcasts.update(
             self.shelf,
             &self.query,
             self.parent.as_ref(),
             &self.preferences,
         );
+        if loading && self.podcasts.pending.is_none() {
+            self.selected =
+                crate::progress::continuation(&self.podcasts.rows.iter().collect::<Vec<_>>())
+                    .unwrap_or(0);
+        }
         // A search can remove the selected category and its chip. Leave the
         // matching shows reachable even when only one topic remains.
         if self.shelf == Shelf::Podcasts

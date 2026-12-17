@@ -44,32 +44,20 @@ impl Bluefin {
 
     pub(super) fn podcast_actions(&self) -> &'static [Control] {
         use Control::*;
-        let Some(show) = &self.podcasts.show else {
+        if self.podcasts.show.is_none() {
             return &[Back];
-        };
-        // Following is stored as IDs into the bundled directory.
-        let follow = matches!(show.origin, Origin::Reviewed(_));
+        }
         if !self.query.trim().is_empty() {
-            if follow {
-                &[Back, Clear, Follow]
-            } else {
-                &[Back, Clear]
-            }
+            &[Back, Clear, Follow]
         } else if self
             .podcasts
             .episodes
             .first()
-            .is_some_and(|ep| ep.published.is_some())
+            .is_some_and(|e| e.published.is_some())
         {
-            if follow {
-                &[Back, Latest, Follow]
-            } else {
-                &[Back, Latest]
-            }
-        } else if follow {
-            &[Back, Follow]
+            &[Back, Latest, Follow]
         } else {
-            &[Back]
+            &[Back, Follow]
         }
     }
 
@@ -81,9 +69,11 @@ impl Bluefin {
             .filter(|t| {
                 t.source == SOURCE
                     && prefs.permits(t)
-                    && self.podcasts.show.as_ref().is_some_and(|s| {
-                        s.tile.id == t.id && matches!(s.origin, Origin::Reviewed(_))
-                    })
+                    && self
+                        .podcasts
+                        .show
+                        .as_ref()
+                        .is_some_and(|s| s.tile.id == t.id)
             })
             .ok_or("This show is unavailable.")?;
         let follows = &mut prefs.podcast_follows;
@@ -126,11 +116,13 @@ impl Bluefin {
                 self.reset_scroll();
             }
             Control::Latest => {
-                if let Some(ep) = self.podcasts.episodes.first() {
+                let list = self.podcasts.rows.iter().collect::<Vec<_>>();
+                let current = crate::progress::continuation(&list).unwrap_or(0);
+                if let Some(ep) = list.get(current) {
                     // activate re-resolves the ID on the visible page and
                     // rechecks the device's current source choices.
-                    self.selected = 0;
-                    self.activate(ep.tile.clone(), cx);
+                    self.selected = current;
+                    self.activate((*ep).clone(), cx);
                 }
             }
         }
@@ -244,14 +236,22 @@ impl Bluefin {
                     ("podcast-back", "‹ Back to Search")
                 }
                 Control::Back => ("podcast-back", "‹ Back"),
-                Control::Latest => ("podcast-latest", "Play Latest"),
+                Control::Latest => {
+                    let list = self.podcasts.rows.iter().collect::<Vec<_>>();
+                    let label = match crate::progress::continuation(&list) {
+                        Some(i) if crate::progress::fraction(list[i]).is_some() => "Resume",
+                        Some(_) => "Play next",
+                        None => "Play Latest",
+                    };
+                    ("podcast-latest", label)
+                }
                 Control::Clear => ("podcast-clear", "Clear Search"),
                 Control::Follow => (
                     "podcast-follow",
                     if self.preferences.podcast_follows.contains(&show.id) {
-                        "Unfollow"
+                        "Unsubscribe"
                     } else {
-                        "Follow"
+                        "Subscribe"
                     },
                 ),
             };

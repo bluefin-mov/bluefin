@@ -268,6 +268,25 @@ fn fits_reader(id: &str) -> bool {
     bytes <= limit
 }
 
+fn public_shelf(kind: &str) -> Option<Shelf> {
+    Some(match kind {
+        "movie" => Shelf::Movies,
+        "episode" => Shelf::Series,
+        "audio" | "musicVideo" => Shelf::Music,
+        "book" => Shelf::Books,
+        "audiobook" => Shelf::Audiobooks,
+        _ => return None,
+    })
+}
+
+#[test]
+fn public_videos_are_sorted_by_media_kind() {
+    assert_eq!(public_shelf("movie"), Some(Shelf::Movies));
+    assert_eq!(public_shelf("episode"), Some(Shelf::Series));
+    assert_eq!(public_shelf("musicVideo"), Some(Shelf::Music));
+    assert_eq!(public_shelf("unknown"), None);
+}
+
 pub fn load(settings: &Availability) -> Vec<Tile> {
     let mut items = vec![];
     for source in free::sources(Some(&settings.country)) {
@@ -277,12 +296,8 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
         let mut seen = BTreeSet::new();
         for record in free::reviewed_records(&source.id).unwrap_or_default() {
             let item = &record.item;
-            let shelf = match item.kind.as_str() {
-                "movie" | "episode" | "musicVideo" => Shelf::Movies,
-                "audio" => Shelf::Music,
-                "book" => Shelf::Books,
-                "audiobook" => Shelf::Audiobooks,
-                _ => continue,
+            let Some(shelf) = public_shelf(&item.kind) else {
+                continue;
             };
             // Complete text aliases share a publisher work; keep the reviewed edition first.
             if item.kind == "book" && !seen.insert(item.source_url.clone()) {
@@ -398,6 +413,7 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
             }
         }
     }
+    super::series::extend(&mut items, settings);
     items.sort_by_key(|t| match t.shelf {
         Shelf::Movies => 0,
         Shelf::Music => 1,
@@ -912,6 +928,7 @@ pub fn shelves<'a>(tiles: &[&'a Tile], shelf: Shelf) -> Vec<(String, Vec<&'a Til
                 _ => &tile.source_title,
             },
             Shelf::Books | Shelf::Audiobooks => reading_shelf(tile),
+            Shelf::Series if tile.source == super::editions::ARCHIVE => &tile.category,
             Shelf::Live | Shelf::YouTube | Shelf::Podcasts => &tile.category,
             _ => &tile.source_title,
         };

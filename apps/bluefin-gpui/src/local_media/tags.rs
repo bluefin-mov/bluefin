@@ -129,7 +129,28 @@ fn id3_frame(kind: &[u8], mut data: &[u8], info: &mut Value) -> Option<()> {
     record(info, field, decode(data, encoding)?);
     Some(())
 }
+// Save a range into the original file. Skip linked artwork, unsupported
+// encodings and non-front covers. Never expand binary data into JSON.
+fn picture(mut body: &[u8], offset: usize, info: &mut Value) -> Option<()> {
+    let len = body.len();
+    let encoding = take(&mut body, 1)?[0];
+    let mime = terminated(&mut body, 0)?;
+    if !matches!(mime.as_str(), "image/jpeg" | "image/png")
+        || !matches!(take(&mut body, 1)?[0], 0 | 3)
+    {
+        return None;
+    }
+    let _ = terminated(&mut body, encoding)?;
+    if body.is_empty() || body.len() > LIMIT {
+        return None;
+    }
+    info["imageOffset"] = (offset + len - body.len()).into();
+    info["imageBytes"] = body.len().into();
+    Some(())
+}
+
 pub(super) fn id3(header: &[u8], mut data: &[u8], info: &mut Value) -> Option<()> {
+    let total = data.len();
     let version = *header.get(3)?;
     if !matches!(version, 3 | 4) || header.get(5)? & 0xc0 != 0 {
         return None;
@@ -148,6 +169,9 @@ pub(super) fn id3(header: &[u8], mut data: &[u8], info: &mut Value) -> Option<()
             break;
         }
         let body = take(&mut data, n)?;
+        if &h[..4] == b"APIC" && h[9] == 0 && info["imageOffset"].is_null() {
+            let _ = picture(body, 10 + total - data.len() - body.len(), info);
+        }
         if n <= TEXT * 2 && h[9] == 0 {
             let _ = id3_frame(&h[..4], body, info);
         }

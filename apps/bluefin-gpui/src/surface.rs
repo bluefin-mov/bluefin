@@ -170,6 +170,41 @@ impl Bluefin {
                 });
             }
         }
+        if self.parent.is_none() && self.query.is_empty() && self.sort == crate::Sort::Featured {
+            let available = matches!(
+                self.shelf,
+                crate::Shelf::Home
+                    | crate::Shelf::Movies
+                    | crate::Shelf::Series
+                    | crate::Shelf::Books
+                    | crate::Shelf::Audiobooks
+                    | crate::Shelf::Music
+                    | crate::Shelf::Podcasts
+            );
+            if available {
+                let mut recent = crate::progress::recent(tiles);
+                let mut favorites = Vec::new();
+                for (_, row) in &mut groups {
+                    row.retain(|t| {
+                        if recent.iter().any(|r| r.id == t.id && r.source == t.source) {
+                            return false;
+                        }
+                        if self.shelf == crate::Shelf::Music && crate::progress::is_favorite(t) {
+                            favorites.push(*t);
+                            return false;
+                        }
+                        true
+                    });
+                }
+                groups.retain(|(_, r)| !r.is_empty());
+                if !favorites.is_empty() {
+                    groups.insert(0, ("Favorite songs".into(), favorites));
+                }
+                if !recent.is_empty() {
+                    groups.insert(0, ("Continue".into(), std::mem::take(&mut recent)));
+                }
+            }
+        }
         groups
     }
 
@@ -356,7 +391,10 @@ pub(super) fn bundled_film(tile: &Tile) -> Option<usize> {
     }
 }
 pub(super) fn poster_title(tile: &Tile) -> bool {
-    matches!(tile.category.as_str(), "Movie" | "Series")
+    (tile.shelf == crate::Shelf::Series
+        && tile.parent.is_none()
+        && tile.action == crate::Action::Browse)
+        || matches!(tile.category.as_str(), "Movie" | "Series")
         || (tile.category == "Films" && tile.action == crate::Action::Play)
 }
 pub(super) fn is_book(items: &[&Tile]) -> bool {
