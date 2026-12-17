@@ -269,6 +269,10 @@ fn typeset_emphasis(raw: String) -> (String, Vec<Range<usize>>) {
 }
 
 impl Reader {
+    #[cfg(not(target_os = "tvos"))]
+    pub(super) fn at_top(&self) -> bool {
+        self.scroll.offset().y >= px(-0.5) && self.right_scroll.offset().y >= px(-0.5)
+    }
     fn new(
         tile: Tile,
         cover: Option<Arc<RenderImage>>,

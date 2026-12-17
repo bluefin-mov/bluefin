@@ -10,16 +10,19 @@ export async function startStream(video, source) {
     if (players.get(video) !== owner) return
     owner.hls?.destroy()
     owner.hls = undefined
+    video.setAttribute("data-stream-failed", "")
+    video.dispatchEvent(new Event("error"))
     status.textContent = 'This stream is unavailable. Go back to try another title.'
   }
   try {
     const root = new URL(source)
     if (root.protocol !== 'https:' || root.username || root.password || root.origin === location.origin) return failed()
-    await import('./hls.light.min.js')
+    await import('./hls.min.js')
     if (players.get(video) !== owner) return
     const Hls = globalThis.Hls
     if (!Hls?.isSupported()) return failed()
     const hls = owner.hls = new Hls({
+      renderTextTracksNatively: true, enableWebVTT: true, enableCEA708Captions: true,
       enableWorker: false, maxBufferLength: 18, maxMaxBufferLength: 32, backBufferLength: 8,
       maxBufferSize: 24 * 1024 * 1024, capLevelToPlayerSize: true,
       xhrSetup(xhr, url) {
@@ -28,7 +31,14 @@ export async function startStream(video, source) {
         xhr.withCredentials = false
       }
     })
-    hls.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) failed() })
+    let recovered = false
+    hls.on(Hls.Events.ERROR, (_, data) => {
+      if (!data.fatal || players.get(video) !== owner) return
+      if (!recovered && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        recovered = true
+        hls.recoverMediaError()
+      } else failed()
+    })
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       if (players.get(video) === owner) video.play().catch(() => {}) // Native controls stay available.
     })

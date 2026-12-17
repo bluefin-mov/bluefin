@@ -595,12 +595,7 @@ impl Library {
                 let _ = e.set_attribute("hidden", "");
             } else {
                 let _ = e.remove_attribute("hidden");
-                if matches!(tile.shelf, Shelf::Series | Shelf::Movies) {
-                    let _ = e.remove_attribute("playsinline");
-                    let _ = e.request_fullscreen();
-                } else {
-                    let _ = e.set_attribute("playsinline", "");
-                }
+                let _ = e.set_attribute("playsinline", "");
             }
         }
         let service = Service::start(session.clone(), false, None);

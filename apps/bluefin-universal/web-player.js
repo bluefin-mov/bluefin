@@ -99,7 +99,12 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
       state.renew=setInterval(()=>{workerMessage({op:'renew',generation:state.generation}).catch(()=>{
         if(current!==state||!owns(state))return;state.failed=true;state.error='Media bridge lease expired';video.pause();
       });},15000);
-      if(plan.hls&&!video.canPlayType('application/vnd.apple.mpegurl')){
+      if(plan.hls&&(!video.canPlayType('application/vnd.apple.mpegurl') || globalThis.bluefinUseHls?.(video))){
+        if (!globalThis.Hls && globalThis.bluefinLoadHls) {
+          await globalThis.bluefinLoadHls();
+          active();
+          if (current !== state || !owns(state)) return;
+        }
         if(!globalThis.Hls?.isSupported())throw Error('This browser needs native HLS or MediaSource support');
         state.hls=new Hls({enableWorker:false,maxBufferLength:20,maxMaxBufferLength:40,backBufferLength:10,maxBufferSize:32*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:10000,fragLoadingMaxRetry:1,manifestLoadingMaxRetry:1});
         // The playing fragment can lag several downloads behind the ABR

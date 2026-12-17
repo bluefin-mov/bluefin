@@ -8,8 +8,10 @@ mod availability;
 mod browser_files;
 mod catalog;
 mod channels;
+mod dismiss;
 mod editions;
 mod guide;
+mod live_probe;
 #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
 mod local_media;
 mod podcasts;
@@ -171,6 +173,10 @@ impl Render for SectionDrag {
 struct Bluefin {
     #[cfg(target_family = "wasm")]
     dismiss_video: bool,
+    #[cfg(target_family = "wasm")]
+    library_video: Option<host::LibraryVideo>,
+    pull: dismiss::Pull,
+    extra_checks: u8,
     data_pending: bool,
     #[cfg(test)]
     data_passes: usize,
@@ -258,6 +264,13 @@ impl Bluefin {
         let mut root = Self {
             #[cfg(target_family = "wasm")]
             dismiss_video: false,
+            #[cfg(target_family = "wasm")]
+            library_video: None,
+            pull: Default::default(),
+            #[cfg(target_family = "wasm")]
+            extra_checks: host::saved_checks(),
+            #[cfg(not(target_family = "wasm"))]
+            extra_checks: 0,
             data_pending: true,
             #[cfg(test)]
             data_passes: 0,
@@ -374,6 +387,9 @@ impl Bluefin {
             self.guide.star = false;
             self.guide.scroll = ScrollHandle::new();
         }
+        self.guide.expanded = false;
+        self.guide.genre = None;
+        self.guide.edit_checks = None;
         self.finder = Default::default();
         self.public_search = Default::default();
         self.settings.public_from_settings = false;
@@ -545,6 +561,10 @@ impl Bluefin {
         }
     }
     fn stop(&mut self, w: &mut Window) {
+        #[cfg(target_family = "wasm")]
+        {
+            self.library_video = None;
+        }
         self.player = None;
         self.playing = None;
         self.shuffle = Default::default();
@@ -606,6 +626,14 @@ impl Bluefin {
         );
         self.strip.apply(&mut nav, &self.order);
         let side = nav.side;
+        if self.guide.edit_checks.is_some() && self.shelf == Shelf::Live {
+            if matches!(key, "back" | "escape") {
+                self.guide.edit_checks = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.music_key(key, w, cx) || self.sing_key(key, cx) {
             cx.stop_propagation();
             return;
@@ -1848,7 +1876,12 @@ impl Bluefin {
             .p(px(3.))
             .bg(rgba((ink << 8) | 15))
             .when(self.preferences.glass, |d| {
-                d.child(material::glass(1000., ink, false))
+                d.child(material::moving_glass(
+                    1000.,
+                    ink,
+                    -f32::from(self.scroll.offset().y),
+                    cx,
+                ))
             });
         let tool = |id| {
             div()
@@ -1998,6 +2031,9 @@ impl Bluefin {
                 .map_or(self.shelf.title(), |t| t.title.as_str())
         };
         let home = self.shelf == Shelf::Home && self.parent.is_none();
+        let home_tiles = home.then(|| self.results());
+        let pinned_home =
+            home && portrait && !top && scroll_insets.is_some() && stage.height > 420.;
         // Keep the field and first category row above the software keyboard.
         let short_search = self.shelf == Shelf::Search && self.searching && stage.height < 540.;
         if (!top && !short_search)
@@ -2005,7 +2041,13 @@ impl Bluefin {
             || matches!(self.shelf, Shelf::Settings | Shelf::Sources | Shelf::More)
         {
             if home && !top {
-                header = header.child(self.home_bar(stage, portrait, ink, cx));
+                if pinned_home {
+                    // The toolbar floats above the scroll area. At rest the
+                    // original artwork begins below it, at its own aspect.
+                    list = list.pt(scroll_insets.unwrap().0 + px(62.));
+                } else {
+                    header = header.child(self.home_bar(stage, portrait, ink, cx));
+                }
             } else {
                 if self.shelf == Shelf::Sources && self.settings.public_from_settings {
                     header = header.child(
@@ -2031,22 +2073,35 @@ impl Bluefin {
                             | Shelf::Sources
                             | Shelf::Guide
                     );
-                header = header.child(
+                let title_row = div().flex().items_center().gap_2().min_h(px(44.)).child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_h(px(44.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(if compact { 27. } else { 34. }))
-                                .line_height(px(if compact { 38. } else { 46. }))
-                                .font_weight(FontWeight::BOLD)
-                                .child(title.to_owned()),
-                        )
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(if compact { 27. } else { 34. }))
+                        .line_height(px(if compact { 38. } else { 46. }))
+                        .font_weight(FontWeight::BOLD)
+                        .child(title.to_owned()),
+                );
+                #[cfg(target_family = "wasm")]
+                let title_row = if self.shelf == Shelf::More
+                    && let Some(document) = web_sys::window().and_then(|w| w.document())
+                    && document.fullscreen_enabled()
+                {
+                    let label = if document.fullscreen_element().is_some() {
+                        "Exit full screen"
+                    } else {
+                        "Full screen"
+                    };
+                    title_row.child(
+                        self.button("toggle-fullscreen", label, ink)
+                            .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
+                    )
+                } else {
+                    title_row
+                };
+                header = header.child(
+                    title_row
                         .when(
                             self.shelf == Shelf::Settings && self.settings.overview() && portrait,
                             |d| {
@@ -2091,6 +2146,21 @@ impl Bluefin {
                 .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
                 .child(self.more(ink, cx));
         }
+        if self.shelf == Shelf::Live
+            && self.preferences.directory
+            && self.query.is_empty()
+            && !self.television
+        {
+            return div()
+                .id("live-explore")
+                .when_some(scroll_insets, |d, (start, end)| d.pt(start).pb(end))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(self.explore_tv(stage, ink, cx));
+        }
         if self.shelf == Shelf::Guide {
             return div()
                 .id("guide")
@@ -2107,7 +2177,7 @@ impl Bluefin {
                 .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
                 .child(self.sources(ink, cx));
         }
-        let filtered = self.results();
+        let filtered = home_tiles.unwrap_or_else(|| self.results());
         if filtered.is_empty() && self.needs_library() && !self.shelf.has_library() {
             return list.child(header).child(self.library_start(stage, ink, cx));
         }
@@ -2892,15 +2962,20 @@ impl Bluefin {
             }
         }
         #[cfg(target_family = "wasm")]
-        if let instance::Player::Public(p) = player
-            && self
-                .playing
-                .as_ref()
-                .is_some_and(|t| matches!(t.shelf, Shelf::Movies | Shelf::Series))
-        {
+        if let instance::Player::Public(p) = player {
             p.observe_video(cx);
-        } else if !finished && !paused {
-            self.music.refresh(cx);
+        } else {
+            if self.library_video.is_none()
+                && let Some(tile) = self
+                    .playing
+                    .as_ref()
+                    .filter(|t| t.shelf.cinema() || t.shelf == Shelf::Live)
+            {
+                self.library_video = host::LibraryVideo::attach(tile, cx);
+            }
+            if !finished && !paused {
+                self.music.refresh(cx);
+            }
         }
         #[cfg(not(target_family = "wasm"))]
         if !finished && !paused {
@@ -3009,6 +3084,15 @@ impl Render for Bluefin {
             self.television,
         );
         self.strip.apply(&mut nav, &self.order);
+        let expanded_guide = self.shelf == Shelf::Guide
+            && self.guide.expanded
+            && self.player.is_none()
+            && self.detail.is_none();
+        if expanded_guide {
+            nav.side = false;
+            nav.top = false;
+            nav.compact = true;
+        }
         let side = nav.side;
         let compact = nav.compact;
         let padding = px(if compact {
@@ -3018,11 +3102,16 @@ impl Render for Bluefin {
         } else {
             22.
         });
+        let floating_guide = self.shelf == Shelf::Guide
+            && !side
+            && !nav.top
+            && !self.television
+            && (expanded_guide || size.width < px(790.) || size.height < px(540.));
         let floating = !self.music.docked()
             && !side
             && !nav.top
             && self.detail.is_none()
-            && !matches!(self.shelf, Shelf::Guide | Shelf::Sports)
+            && (floating_guide || !matches!(self.shelf, Shelf::Guide | Shelf::Sports))
             && self.player.is_none()
             && self.reader.is_none();
         let root = div()
@@ -3040,6 +3129,13 @@ impl Render for Bluefin {
                 d.pt(padding + area.origin.y).pb(padding + bottom)
             })
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"));
+        #[cfg(not(target_os = "tvos"))]
+        let root = if self.dismissible() {
+            root.relative().child(dismiss::listener(cx))
+        } else {
+            self.pull = Default::default();
+            root
+        };
         if self.player.is_some() {
             let playback = self.playback(w, cx);
             #[cfg(not(target_os = "tvos"))]
@@ -3092,6 +3188,18 @@ impl Render for Bluefin {
         } else {
             root
         };
+        if floating && floating_guide {
+            stage.guide_insets = Some((
+                (padding + area.origin.y).into(),
+                (bottom + padding + px(if expanded_guide { 0. } else { 78. })).into(),
+            ));
+        }
+        if expanded_guide {
+            return root
+                .flex_col()
+                .gap_0()
+                .child(self.guide_view(stage, ink, cx));
+        }
         let menu = self
             .nav(&nav, if full { material::PAPER } else { ink }, w, cx)
             .into_any_element();
@@ -3118,6 +3226,37 @@ impl Render for Bluefin {
                 cx,
             )
             .into_any_element()
+        };
+        let page = if floating
+            && self.shelf == Shelf::Home
+            && self.parent.is_none()
+            && size.width < px(580.)
+            && size.height > px(420.)
+        {
+            let y = padding + area.origin.y;
+            let offset = f32::from(-self.scroll.offset().y);
+            let x = padding + px(8.);
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(page)
+                .child(material::veil(f32::from(y) + 54., ink, offset))
+                .child(
+                    div()
+                        .absolute()
+                        .top(y)
+                        .left(x)
+                        .right(x)
+                        .block_mouse_except_scroll()
+                        .child(strip::floating_menu_input())
+                        .child(self.home_bar(stage, true, ink, cx)),
+                )
+                .into_any_element()
+        } else {
+            page
         };
         let page = self.with_mini_player(page, w, cx);
         let change = (

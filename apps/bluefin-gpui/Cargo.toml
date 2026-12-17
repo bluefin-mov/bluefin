@@ -35,13 +35,14 @@ roxmltree = "0.21.2"
 [target.'cfg(any(target_os="macos",target_os="windows",target_os="linux"))'.dependencies]
 bluefin-catalog = { path = "../../crates/bluefin-catalog", features = ["http"] }
 tokio = { version = "1", features = ["rt", "time"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
 
 [target.'cfg(target_arch="wasm32")'.dependencies]
 epaint_default_fonts = "=0.33.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Performance", "Blob", "MediaQueryList", "Event", "EventTarget", "Location", "Document", "HtmlVideoElement", "HtmlMediaElement","MediaError", "HtmlElement", "Element","Storage","Node","Navigator","Response","Headers","Request","RequestInit","RequestCredentials","RequestRedirect","RequestMode","AbortController","AbortSignal"] }
+web-sys = { version = "0.3", features = ["Window", "Performance", "Blob", "MediaQueryList", "Event", "EventTarget", "Location", "Document", "PointerEvent","CssStyleDeclaration","HtmlVideoElement", "HtmlMediaElement","MediaError", "HtmlElement", "Element","Storage","Node","Navigator","Response","Headers","Request","RequestInit","RequestCredentials","RequestRedirect","RequestMode","AbortController","AbortSignal"] }
 [patch.crates-io]
 mhr-gpui-web = { path = "vendor/mhr-gpui-web-0.2.1" }
 mhr-gpui-wgpu = { path = "vendor/mhr-gpui-wgpu-0.2.1" }

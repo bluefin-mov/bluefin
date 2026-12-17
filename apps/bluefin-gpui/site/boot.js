@@ -13,6 +13,10 @@ globalThis.bluefinCanShare = transport.canShare
 globalThis.bluefinShare = transport.share
 globalThis.bluefinFileOpened = transport.fileOpened
 globalThis.bluefinFileClosed = transport.fileClosed
+globalThis.bluefinUseHls = video => !('webkitShowPlaybackTargetPicker' in video) &&
+  video.canPlayType('application/vnd.apple.mpegurl') === 'maybe' &&
+  !!globalThis.MediaSource?.isTypeSupported('video/mp4; codecs="avc1.42E01E"')
+globalThis.bluefinLoadHls = () => import('./hls.min.js')
 globalThis.bluefinStartStream = startStream
 globalThis.bluefinStopStream = stopStream
 

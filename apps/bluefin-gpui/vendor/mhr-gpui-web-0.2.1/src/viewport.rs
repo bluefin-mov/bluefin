@@ -50,6 +50,7 @@ impl WebViewport {
         &mut self,
         window: &web_sys::Window,
         canvas: &web_sys::HtmlCanvasElement,
+        keyboard_suppressed: bool,
     ) -> anyhow::Result<bool> {
         let canvas_bounds = canvas.get_bounding_client_rect();
         let document = window
@@ -61,14 +62,13 @@ impl WebViewport {
         let layout_width = root.client_width() as f64;
         let layout_height = root.client_height() as f64;
         let (left, top, width, height) = match window.visual_viewport() {
-            // The iOS host already constrains this view to SwiftUI's safe area
-            // and resizes it with the keyboard. After dismissal WebKit can keep
-            // subtracting the home inset from visualViewport.height indefinitely.
-            // Keep browser chrome, zoom and panned visual viewports authoritative.
+            // Safari can report a phantom keyboard and stale offset while
+            // the hidden input mirror has inputmode=none. The unzoomed
+            // layout rectangle is authoritative until an editor opens.
+            // Packaged hosts already resize their view for the keyboard.
             Some(viewport)
-                if self.host_resizes_for_keyboard
+                if (self.host_resizes_for_keyboard || keyboard_suppressed)
                     && (viewport.scale() - 1.).abs() < 0.001
-                    && viewport.offset_top() == 0.
                     && viewport.offset_left() == 0. =>
             {
                 (0., 0., layout_width, layout_height)

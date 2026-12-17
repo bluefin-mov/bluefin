@@ -21,10 +21,43 @@
 * { box-sizing: border-box }
 html, body { margin: 0; width: 100%; height: 100%; overflow: hidden }
 canvas { display: block }
-/* Safari exposes the area under its floating bars through the large viewport.
-   GPUI constrains interactive elements to the visible rectangle separately. */
-@supports (height: 100lvh) {
-  body > canvas { height: 100lvh !important }
+@supports (height: 100dvh) {
+  body > canvas { width: 100dvw !important; height: 100dvh !important }
+}
+/* A clipped or fixed layer leaves solid bars in iPhone Safari. Give the
+   document a single resting position inside the canvas. WebKit can then
+   composite the artwork behind both bars. GPUI owns the actual gestures.
+   Use a stable large viewport so toolbar motion doesn't resize GPU textures. */
+@supports (-webkit-touch-callout: none) and (height: 100lvh) {
+  @media (display-mode: browser) and (pointer: coarse) {
+    html:not(:fullscreen) {
+      --reach: clamp(64px, 8svh, 80px);
+      scroll-snap-type: y mandatory;
+      overscroll-behavior: none;
+      scrollbar-width: none;
+    }
+    html:not(:fullscreen) body { height: auto; overflow: visible }
+    html:not(:fullscreen) body::before {
+      content: ""; position: absolute; top: var(--reach); left: 0; right: 0; height: 1px;
+      pointer-events: none; scroll-snap-align: start;
+    }
+    html:not(:fullscreen) body > canvas { height: calc(100lvh + 2 * var(--reach)) !important }
+    /* Continue the welcome page background under the browser bars before
+       unlock. The actual form remains inside the dynamic viewport. */
+    html:not(:fullscreen) body:not(:has(> canvas)) {
+      position: relative;
+      min-height: calc(100lvh + 2 * var(--reach));
+      padding-top: var(--reach);
+    }
+    html:not(:fullscreen) body:not(:has(> canvas))::after {
+      content: ""; position: absolute; inset: 0;
+      background: var(--grain); opacity: .19; pointer-events: none;
+    }
+    html:not(:fullscreen) body:not(:has(> canvas)) > #gate {
+      position: relative; background: transparent;
+    }
+    html:not(:fullscreen) body:not(:has(> canvas)) .welcome::before { display: none }
+  }
 }
 svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; width: 1.22em; height: 1.22em; flex: none }
 #media:not([hidden]) { position: fixed; left: 0; top: calc(50% + (env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 2); transform: translateY(-50%); width: 100%; height: auto; max-height: calc(100% - 136px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); object-fit: contain; z-index: 10; background: var(--navy) }

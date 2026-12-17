@@ -55,6 +55,7 @@ class GpuiActivity : ComponentActivity() {
     private var fullscreen: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var lease: VideoReaders.Lease? = null
+    private var webHandlesInsets = false
     private var ready = false
     private var exitUntil = 0L
     private var connecting = false
@@ -80,8 +81,13 @@ class GpuiActivity : ComponentActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val padding = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
                 WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
-            if (fullscreen == null) view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
-            else view.setPadding(0, 0, 0, 0)
+            // Current WebViews expose system bars and cutouts through CSS
+            // safe-area-inset-*. GPUI already positions controls inside them.
+            if (fullscreen != null || (webHandlesInsets && web != null && youtube == null)) {
+                view.setPadding(0, 0, 0, 0)
+            } else {
+                view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+            }
             insets
         }
         setContentView(root)
@@ -100,8 +106,14 @@ class GpuiActivity : ComponentActivity() {
                 if (isFinishing) return@launch
                 val view = WebView(this@GpuiActivity)
                 web = view
+                // M144 forwards insets to all WebViews, including split screen.
+                // Preserve the host padding on older engines and for TV overscan.
+                val major = WebView.getCurrentWebViewPackage()?.versionName
+                    ?.substringBefore('.')?.toIntOrNull() ?: 0
+                webHandlesInsets = !television && major >= 144
                 configure(view, document)
                 root.addView(view)
+                ViewCompat.requestApplyInsets(root)
                 view.requestFocus()
                 view.loadUrl(policy.entry)
                 // start() returns before GPUI asynchronously tries WebGPU and then
@@ -210,6 +222,7 @@ class GpuiActivity : ComponentActivity() {
         view.visibility = View.GONE
         val screen = ComposeView(this)
         youtube = screen
+        ViewCompat.requestApplyInsets(root)
         screen.setContent {
             MaterialTheme(colorScheme = bluefinColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
@@ -228,6 +241,7 @@ class GpuiActivity : ComponentActivity() {
     private fun closeYouTube() {
         val screen = youtube ?: return
         youtube = null
+        ViewCompat.requestApplyInsets(root)
         root.removeView(screen)
         screen.disposeComposition()
         web?.visibility = View.VISIBLE

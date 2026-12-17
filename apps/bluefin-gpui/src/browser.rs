@@ -80,6 +80,8 @@ pub fn preferences() -> Result<Availability, String> {
 #[cfg(feature = "static-site")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_name = bluefinUseHls)]
+    fn use_hls(video: &HtmlVideoElement) -> bool;
     #[wasm_bindgen(js_name = bluefinStartStream)]
     fn start_stream(video: &HtmlVideoElement, url: &str);
     #[wasm_bindgen(js_name = bluefinStopStream)]
@@ -132,7 +134,7 @@ pub fn home_turn() -> usize {
 // Own the listeners for exactly one player lifetime. Browser media events
 // continue while the canvas is idle or a native fullscreen controller is up.
 struct Checkpoint {
-    key: super::progress::Key,
+    key: Option<super::progress::Key>,
     updates: std::cell::RefCell<Option<futures_channel::mpsc::UnboundedReceiver<bool>>>,
     listener: wasm_bindgen::closure::Closure<dyn Fn(web_sys::Event)>,
 }
@@ -148,6 +150,10 @@ impl Checkpoint {
         "fullscreenchange",
         "webkitendfullscreen",
         "keydown",
+        "pointerdown",
+        "pointermove",
+        "pointerup",
+        "pointercancel",
     ];
     fn save(key: &super::progress::Key, media: &HtmlVideoElement) {
         let duration = media.duration();
@@ -169,15 +175,13 @@ impl Checkpoint {
         key.save(value.min(total), total);
     }
     fn attach(media: &HtmlVideoElement, tile: &Tile) -> Option<Self> {
-        if tile.shelf == Shelf::Live {
-            return None;
-        }
+        let live = tile.shelf == Shelf::Live || media.id() == "media";
         let key = super::progress::Key::new(tile);
         let target = key.clone();
         let video = media.clone();
         let last = std::cell::Cell::new(0u64);
         let (tx, rx) = futures_channel::mpsc::unbounded();
-        let cinema = matches!(tile.shelf, Shelf::Series | Shelf::Movies);
+        let swipe = std::cell::RefCell::new(super::dismiss::Pull::default());
         let listener =
             wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
                 let position = video.current_time() as u64;
@@ -189,24 +193,46 @@ impl Checkpoint {
                 {
                     let _ = video.focus();
                 }
-                if cinema {
-                    let dismiss = match kind.as_str() {
-                        "webkitendfullscreen" => true,
-                        "fullscreenchange" => video
-                            .owner_document()
-                            .is_some_and(|d| d.fullscreen_element().is_none()),
-                        "keydown" => {
-                            js_sys::Reflect::get(&event, &"key".into())
-                                .ok()
-                                .and_then(|k| k.as_string())
-                                .as_deref()
-                                == Some("Escape")
+                if let Some(event) = event.dyn_ref::<web_sys::PointerEvent>() {
+                    if event.pointer_type() == "touch" && !video.hidden() {
+                        let dismiss = swipe.borrow_mut().pointer(
+                            i64::from(event.pointer_id()) as u64,
+                            kind.as_str(),
+                            event.offset_x() as f32,
+                            event.offset_y() as f32,
+                            video.client_width() as f32,
+                            video.client_height() as f32,
+                        );
+                        if dismiss {
+                            let _ = tx.unbounded_send(true);
                         }
-                        _ => false,
-                    };
-                    if dismiss || matches!(kind.as_str(), "pause" | "playing" | "ended" | "error") {
-                        let _ = tx.unbounded_send(dismiss);
                     }
+                    return;
+                }
+                let dismiss = kind == "keydown"
+                    && js_sys::Reflect::get(&event, &"key".into())
+                        .ok()
+                        .and_then(|k| k.as_string())
+                        .as_deref()
+                        == Some("Escape")
+                    && video
+                        .owner_document()
+                        .is_none_or(|d| d.fullscreen_element().is_none());
+                if dismiss
+                    || matches!(
+                        kind.as_str(),
+                        "pause"
+                            | "playing"
+                            | "ended"
+                            | "error"
+                            | "fullscreenchange"
+                            | "webkitendfullscreen"
+                    )
+                {
+                    let _ = tx.unbounded_send(dismiss);
+                }
+                if live {
+                    return;
                 }
                 match kind.as_str() {
                     "error"
@@ -235,13 +261,15 @@ impl Checkpoint {
                 w.add_event_listener_with_callback("pagehide", listener.as_ref().unchecked_ref());
         }
         Some(Self {
-            key,
+            key: (!live).then_some(key),
             listener,
             updates: std::cell::RefCell::new(Some(rx)),
         })
     }
     fn detach(&self, media: &HtmlVideoElement) {
-        Self::save(&self.key, media);
+        if let Some(key) = &self.key {
+            Self::save(key, media);
+        }
         for kind in Self::EVENTS {
             let _ = media
                 .remove_event_listener_with_callback(kind, self.listener.as_ref().unchecked_ref());
@@ -271,29 +299,9 @@ impl Player {
         }
     }
     pub fn observe_video(&self, cx: &mut gpui::Context<super::Bluefin>) {
-        use futures_util::StreamExt;
-        let Some(mut rx) = self.1.as_ref().and_then(|c| c.updates.borrow_mut().take()) else {
-            return;
-        };
-        let media = self.0.clone();
-        cx.spawn(async move |owner, cx| {
-            while let Some(exit) = rx.next().await {
-                if owner
-                    .update(cx, |ui, cx| {
-                        if let Some(super::instance::Player::Public(current)) = &ui.player
-                            && current.0 == media
-                        {
-                            ui.dismiss_video |= exit;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        if let Some(checkpoint) = &self.1 {
+            checkpoint.observe(self.0.clone(), false, cx);
+        }
     }
     pub fn new(item: &Tile) -> Result<Self, String> {
         #[cfg(feature = "static-site")]
@@ -325,10 +333,19 @@ impl Player {
             .map_err(|_| err)?
             .dyn_into()
             .map_err(|_| err)?;
-        let needs_hls = src.split('?').next().is_some_and(|s| s.ends_with(".m3u8"))
+        let playlist = src
+            .split('?')
+            .next()
+            .is_some_and(|s| s.to_ascii_lowercase().ends_with(".m3u8"));
+        let needs_hls = playlist
             && video
                 .can_play_type("application/vnd.apple.mpegurl")
                 .is_empty();
+        // A tentative HLS capability in Chromium can play the picture while
+        // dropping WebVTT renditions. Use MSE for tracks when available,
+        // preserving Apple’s native AirPlay and caption pipeline.
+        #[cfg(feature = "static-site")]
+        let needs_hls = needs_hls || (playlist && use_hls(&video));
         #[cfg(not(feature = "static-site"))]
         if needs_hls {
             return Err("This browser needs native HLS playback for this channel.".into());
@@ -346,9 +363,10 @@ impl Player {
             .active_element()
             .filter(|e| cinema && e.tag_name() == "TEXTAREA")
             .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
-        if !cinema {
-            video.set_attribute("playsinline", "").map_err(|_| err)?;
-        }
+        video.set_attribute("playsinline", "").map_err(|_| err)?;
+        let _ = video
+            .style()
+            .set_property("touch-action", "pan-x pinch-zoom");
         let checkpoint = Checkpoint::attach(&video, item);
         video.set_controls(true);
         video.set_autoplay(true);
@@ -378,11 +396,9 @@ impl Player {
         }
         video.set_src(src);
         if cinema {
-            // iOS opens its system player on play without playsinline. Other
-            // browsers require a fullscreen request inside the original gesture.
+            // Keep the native decoder and caption controls in Bluefin.
+            // The viewer can still explicitly present the video fullscreen.
             Self::play(&video);
-            let _ = video.request_fullscreen();
-            let _ = video.focus();
         }
         Ok(Self(video, checkpoint, return_focus))
     }
@@ -394,7 +410,7 @@ impl Player {
         }
     }
     pub fn state(&self) -> (bool, bool, String) {
-        let failed = self.0.error().is_some();
+        let failed = self.0.error().is_some() || self.0.has_attribute("data-stream-failed");
         (
             self.0.paused(),
             self.0.ended() || failed,
@@ -468,6 +484,19 @@ fn remember(key: &str, value: &str, error: &str) -> Result<(), String> {
         .map_err(|_| error.to_owned())?;
     notify_host("bluefin-preferences");
     Ok(())
+}
+
+const CHECKS: &str = "bluefin.gpui.liveChecks.v1";
+pub(super) fn saved_checks() -> u8 {
+    store()
+        .ok()
+        .and_then(|s| s.get_item(CHECKS).ok().flatten())
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n <= 7)
+        .unwrap_or(0)
+}
+pub(super) fn save_checks(mask: u8) -> Result<(), String> {
+    remember(CHECKS, &mask.to_string(), "Could not save channel options.")
 }
 
 pub fn save_sources(
@@ -545,20 +574,51 @@ extern "C" {
     #[wasm_bindgen(js_name = saveMedia)]
     pub fn save_media(url: &str, authorization: &str, name: &str);
     #[wasm_bindgen(catch, js_name = providerBytes)]
-    async fn fetch(url: &str, limit: usize, signal: &AbortSignal)
-    -> Result<js_sys::Array, JsValue>;
+    async fn fetch(
+        url: &str,
+        limit: usize,
+        signal: &AbortSignal,
+        prefix: bool,
+    ) -> Result<js_sys::Array, JsValue>;
     #[cfg(feature = "static-site")]
     #[wasm_bindgen(js_name = jpegText)]
     fn encode(bytes: &[u8]) -> String;
 }
 
 async fn bytes(url: &str, limit: usize, signal: &AbortSignal) -> Result<(Vec<u8>, String), String> {
-    let pair = fetch(url, limit, signal)
+    let pair = fetch(url, limit, signal, false)
         .await
         .map_err(|_| "The publisher did not allow this browser to load the item.")?;
     Ok((
         js_sys::Uint8Array::new(&pair.get(0)).to_vec(),
         pair.get(1).as_string().unwrap_or_default(),
+    ))
+}
+
+pub(super) async fn playable_stream(source: String) -> Result<bool, String> {
+    use super::live_probe::{self, Target};
+    let guard = RequestGuard(web_sys::AbortController::new().map_err(|_| "Unavailable")?);
+    let signal = guard.0.signal();
+    let check = async {
+        let mut url = bluefin_catalog::external_sources::public_url(&source).ok()?;
+        for _ in 0..3 {
+            let (manifest, _) = bytes(url.as_str(), 256 * 1024, &signal).await.ok()?;
+            match live_probe::next(&url, &manifest)? {
+                Target::Playlist(child) => url = child,
+                Target::Media(segment) => {
+                    let pair = fetch(segment.as_str(), 2048, &signal, true).await.ok()?;
+                    return Some(live_probe::media_prefix(
+                        &js_sys::Uint8Array::new(&pair.get(0)).to_vec(),
+                    ));
+                }
+            }
+        }
+        None
+    };
+    use futures_util::future::{Either, select};
+    Ok(matches!(
+        select(std::pin::pin!(check), std::pin::pin!(delay(5000))).await,
+        Either::Left((Some(true), _))
     ))
 }
 
@@ -794,4 +854,75 @@ pub(super) async fn watch_page(path: &str) -> Result<(String, String), String> {
             .filter(|s| s.len() <= 2_500_000)
             .ok_or("Invalid watch page")?,
     ))
+}
+
+// The connected-library service owns its media element and records its own
+// position. Share the inline controls and back gesture without changing it.
+pub(super) struct LibraryVideo(HtmlVideoElement, Checkpoint);
+impl LibraryVideo {
+    pub(super) fn attach(tile: &Tile, cx: &mut gpui::Context<super::Bluefin>) -> Option<Self> {
+        let media = web_sys::window()?
+            .document()?
+            .get_element_by_id("media")?
+            .dyn_into::<HtmlVideoElement>()
+            .ok()?;
+        if media.hidden() {
+            return None;
+        }
+        let _ = media
+            .style()
+            .set_property("touch-action", "pan-x pinch-zoom");
+        let checkpoint = Checkpoint::attach(&media, tile)?;
+        checkpoint.observe(media.clone(), true, cx);
+        Some(Self(media, checkpoint))
+    }
+}
+impl Drop for LibraryVideo {
+    fn drop(&mut self) {
+        self.1.detach(&self.0);
+    }
+}
+impl Checkpoint {
+    fn observe(
+        &self,
+        media: HtmlVideoElement,
+        library: bool,
+        cx: &mut gpui::Context<super::Bluefin>,
+    ) {
+        use futures_util::StreamExt;
+        let Some(mut rx) = self.updates.borrow_mut().take() else {
+            return;
+        };
+
+        cx.spawn(async move |owner, cx| {
+            while let Some(exit) = rx.next().await {
+                if owner
+                    .update(cx, |ui, cx| {
+                        let active = match &ui.player {
+                            Some(super::instance::Player::Public(current)) => {
+                                !library && current.0 == media
+                            }
+                            Some(super::instance::Player::Library(..)) => library,
+                            None => false,
+                        };
+                        if active {
+                            if (media.error().is_some()
+                                || media.has_attribute("data-stream-failed"))
+                                && let Some(t) =
+                                    ui.playing.as_ref().filter(|t| t.shelf == Shelf::Live)
+                            {
+                                ui.guide.directory.reject(&t.id);
+                            }
+                            ui.dismiss_video |= exit;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 }

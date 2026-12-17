@@ -1,5 +1,5 @@
 // Only Rust's audited catalog constructors choose the URL and maximum size.
-export async function providerBytes(url, limit, signal) {
+export async function providerBytes(url, limit, signal, prefix = false) {
   const target = new URL(url)
   if (target.protocol !== 'https:' || target.username || target.password ||
       target.origin === location.origin || !Number.isSafeInteger(limit) || limit < 1 || limit > 12 * 1024 * 1024) {
@@ -7,9 +7,10 @@ export async function providerBytes(url, limit, signal) {
   }
   const response = await fetch(target, {
     credentials: 'omit', referrerPolicy: 'no-referrer', mode: 'cors',
-    redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)])
+    redirect: 'error', headers: prefix ? { Range: 'bytes=0-' + (limit - 1) } : undefined,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)])
   })
-  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) {
+  if (!response.ok || !response.body || (!prefix && Number(response.headers.get('content-length')) > limit)) {
     await response.body?.cancel()
     throw Error('Provider unavailable')
   }
@@ -20,6 +21,13 @@ export async function providerBytes(url, limit, signal) {
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
+      // Some live edges ignore Range. Cancel the body as soon as the
+      // requested prefix arrives instead of downloading a full segment.
+      if (prefix && value.length >= limit - size) {
+        chunks.push(value.subarray(0, limit - size))
+        size = limit
+        break
+      }
       size += value.length
       if (size > limit) throw Error('Provider response too large')
       chunks.push(value)

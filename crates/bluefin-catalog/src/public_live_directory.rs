@@ -42,6 +42,13 @@ pub struct DirectoryChannel {
     pub artwork_url: Option<String>,
     /// Public HTTPS HLS address currently published by the directory.
     pub stream_url: String,
+    /// Other currently listed public HLS addresses for this exact station and feed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternate_urls: Vec<String>,
+    // Keep per-rendition consent private to the catalog. Only a filtered
+    // copy of a record can leave respond(), including for exact plans.
+    #[serde(skip)]
+    variants: Vec<(u8, String)>,
     /// Broadcaster's public website, or the directory if none is supplied.
     pub source_url: String,
     /// Rights/removal information, not a blanket license for the broadcast.
@@ -58,6 +65,8 @@ pub struct DirectoryChannel {
 pub struct Request {
     pub(crate) channel_id: Option<String>,
     country: Option<String>,
+    preferred: Option<String>,
+    checks: u8,
     query: String,
     offset: usize,
     cursor_scope: Option<String>,
@@ -99,6 +108,8 @@ impl Request {
                     | "enabled"
                     | "freeTVEnabled"
                     | "country"
+                    | "preferredCountry"
+                    | "extraChecks"
                     | "query"
                     | "cursor"
                     | "channelId"
@@ -138,6 +149,13 @@ impl Request {
                     .to_string(),
             ),
         };
+        let preferred = optional_text(input, "preferredCountry", 2)?
+            .map(|s| {
+                crate::CountryCode::parse(&s)
+                    .map(|v| v.as_str().to_string())
+                    .map_err(|_| "Invalid suggested region")
+            })
+            .transpose()?;
         let query = optional_text(input, "query", 256)?
             .unwrap_or_default()
             .to_lowercase();
@@ -145,6 +163,7 @@ impl Request {
         let channel_id = optional_text(input, "channelId", 64)?;
         if operation == "publicLiveDirectoryPlan" {
             if !channel_id.as_deref().is_some_and(valid_id)
+                || fields.contains_key("preferredCountry")
                 || fields.contains_key("query")
                 || fields.contains_key("cursor")
             {
@@ -179,9 +198,18 @@ impl Request {
                 (offset, Some(scope.to_string()))
             }
         };
+        let checks = match input.get("extraChecks") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n <= 7)
+                .ok_or("Unknown public broadcast options")? as u8,
+        };
         Ok(Self {
+            checks,
             channel_id,
             country,
+            preferred,
             query,
             offset,
             cursor_scope,
@@ -359,10 +387,19 @@ pub fn from_upstream_with_metadata(
             metadata.insert(id, row);
         }
     }
-    let mut selected: BTreeMap<String, ((u32, bool), DirectoryChannel)> = BTreeMap::new();
+    type Rank = (core::cmp::Reverse<u32>, u32, bool);
+    let mut selected: BTreeMap<String, (Rank, DirectoryChannel)> = BTreeMap::new();
+    let mut renditions: BTreeMap<String, Vec<(Rank, u8, String)>> = BTreeMap::new();
     for stream in rows(streams)? {
-        if requires_header(stream, "referrer") || requires_header(stream, "user_agent") {
-            continue;
+        // Only relax discovery. Never send a fabricated referring site,
+        // imitate another player, use clear text, or bypass a removal.
+        let mut needed = if requires_header(stream, "referrer") {
+            2u8
+        } else {
+            0
+        };
+        if requires_header(stream, "user_agent") {
+            needed |= 4;
         }
         let reviewed = reviewed_feed(stream);
         let Some(channel_id) = text(stream, "channel", 256).or(reviewed) else {
@@ -375,7 +412,18 @@ pub fn from_upstream_with_metadata(
         else {
             continue;
         };
-        let Some(stream_url) = text(stream, "url", 3072).and_then(public_stream) else {
+        let Some(raw) = text(stream, "url", 3072) else {
+            continue;
+        };
+        let secure;
+        let raw = if let Some(path) = raw.strip_prefix("http://") {
+            needed |= 1;
+            secure = format!("https://{path}");
+            secure.as_str()
+        } else {
+            raw
+        };
+        let Some(stream_url) = public_stream(raw) else {
             continue;
         };
         let feed = match stream.get("feed") {
@@ -406,7 +454,15 @@ pub fn from_upstream_with_metadata(
                 Some("amg00441-amg00441c1-rakuten-us-6050.playouts.now.amagi.tv")
             )
         );
-        let rank = (quality(stream), preferred);
+        let rank = (
+            core::cmp::Reverse(needed.count_ones()),
+            quality(stream),
+            preferred,
+        );
+        renditions
+            .entry(id.clone())
+            .or_default()
+            .push((rank, needed, stream_url.clone()));
         if selected
             .get(&id)
             .is_some_and(|(previous, _)| *previous >= rank)
@@ -453,12 +509,26 @@ pub fn from_upstream_with_metadata(
             .map(|u| u.to_string())
             .unwrap_or_else(|| SOURCE_URL.into());
         selected.insert(id.clone(), (rank, DirectoryChannel {
-            id, name, description, artwork_url, guide_key: if feed.is_empty() {channel_id.to_string()} else {format!("{channel_id}@{feed}")}, stream_url, source_url, license_url: RIGHTS_URL.into(),
+            id, name, description, artwork_url, alternate_urls:Vec::new(), variants:Vec::new(), guide_key: if feed.is_empty() {channel_id.to_string()} else {format!("{channel_id}@{feed}")}, stream_url, source_url, license_url: RIGHTS_URL.into(),
             credit: "Directory: IPTV.org. Broadcast rights remain with the broadcaster; public availability is not a public-domain license.".into(),
             country, categories,
         }));
     }
-    let mut channels: Vec<_> = selected.into_values().map(|(_, channel)| channel).collect();
+    let mut channels: Vec<_> = selected
+        .into_values()
+        .map(|(_, mut channel)| {
+            if let Some(mut urls) = renditions.remove(&channel.id) {
+                urls.sort_by_key(|(rank, _, _)| core::cmp::Reverse(*rank));
+                let mut seen = BTreeSet::new();
+                for (_, needed, url) in urls {
+                    if seen.insert((needed, url.clone())) {
+                        channel.variants.push((needed, url));
+                    }
+                }
+            }
+            channel
+        })
+        .collect();
     // Rank only surviving records. Closed, removed and blocked feeds cannot
     // be reintroduced by their position in the default guide.
     let priority: BTreeMap<_, _> = FEATURED
@@ -483,6 +553,11 @@ pub fn from_upstream_with_metadata(
         scope.push('\n');
         scope.push_str(&channel.stream_url);
         scope.push('\n');
+        for (flags, url) in &channel.variants {
+            scope.push(char::from(b'0' + flags));
+            scope.push_str(url);
+            scope.push('\n');
+        }
         scope.push_str(&channel.name);
         scope.push('\n');
         scope.push_str(&channel.country);
@@ -495,6 +570,38 @@ pub fn from_upstream_with_metadata(
     }
     let revision = digest("", &scope, 12);
     Ok(Catalog { channels, revision })
+}
+
+impl DirectoryChannel {
+    fn available(&self, allowed: u8) -> bool {
+        self.variants.iter().any(|(need, _)| need & !allowed == 0)
+    }
+    fn allowed_value(&self, allowed: u8) -> Result<Value> {
+        let mut urls = self
+            .variants
+            .iter()
+            .filter(|(need, _)| need & !allowed == 0)
+            .map(|(_, s)| s);
+        let first = urls
+            .next()
+            .ok_or("This broadcast requires additional options")?;
+        let mut value =
+            serde_json::to_value(self).map_err(|_| "The public channel could not be encoded")?;
+        value["streamUrl"] = json!(first);
+        let mut others = Vec::new();
+        for url in urls {
+            if url != first && !others.contains(&url) {
+                others.push(url);
+                if others.len() == 3 {
+                    break;
+                }
+            }
+        }
+        if !others.is_empty() {
+            value["alternateUrls"] = json!(others);
+        }
+        Ok(value)
+    }
 }
 
 impl Catalog {
@@ -520,14 +627,15 @@ impl Catalog {
                             .is_none_or(|country| country == &channel.country)
                 })
                 .ok_or("This channel is no longer available in the public directory")?;
-            return serde_json::to_value(channel)
-                .map_err(|_| "The public channel could not be encoded");
+            return channel.allowed_value(request.checks);
         }
         let scope = digest(
             "",
             &format!(
-                "{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}",
                 self.revision,
+                request.checks,
+                request.preferred.as_deref().unwrap_or(""),
                 request.country.as_deref().unwrap_or(""),
                 request.query
             ),
@@ -540,32 +648,79 @@ impl Catalog {
         {
             return Err("The channel directory or filter changed; start browsing again");
         }
-        let filtered: Vec<_> = self
+        let (filter, term) =
+            if request.query.starts_with("genre:") || request.query.starts_with("region:") {
+                request
+                    .query
+                    .split_once('|')
+                    .unwrap_or((&request.query, ""))
+            } else {
+                ("", request.query.as_str())
+            };
+        let mut filtered: Vec<_> = self
             .channels
             .iter()
             .filter(|channel| {
-                request
-                    .country
-                    .as_ref()
-                    .is_none_or(|country| country == &channel.country)
-                    && (request.query.is_empty()
-                        || channel.name.to_lowercase().contains(&request.query)
+                if !channel.available(request.checks) {
+                    return false;
+                }
+                let within = if let Some(topic) = filter.strip_prefix("genre:") {
+                    channel
+                        .categories
+                        .iter()
+                        .any(|v| v.eq_ignore_ascii_case(topic))
+                } else if let Some(region) = filter.strip_prefix("region:") {
+                    channel.country.eq_ignore_ascii_case(region)
+                } else {
+                    true
+                };
+                within
+                    && request
+                        .country
+                        .as_ref()
+                        .is_none_or(|country| country == &channel.country)
+                    && (term.is_empty()
+                        || channel.name.to_lowercase().contains(term)
                         || channel
                             .categories
                             .iter()
-                            .any(|category| category.to_lowercase().contains(&request.query)))
+                            .any(|category| category.to_lowercase().contains(term)))
             })
             .collect();
+        // Stable partition keeps featured order in both groups and preserves
+        // access to every other country with the same pagination controls.
+        if let Some(code) = &request.preferred {
+            filtered.sort_by_key(|channel| &channel.country != code);
+        }
+        // Summarize the entire admitted region before taking the first page.
+        // Category totals describe candidates, never a playback guarantee.
+        let mut topics = BTreeMap::new();
+        let mut regions = BTreeMap::new();
+        if request.offset == 0 && request.query.is_empty() {
+            for channel in &filtered {
+                *regions.entry(&channel.country).or_insert(0usize) += 1;
+                for name in &channel.categories {
+                    if name.len() <= 40
+                        && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                        && (topics.len() < 64 || topics.contains_key(name))
+                    {
+                        *topics.entry(name).or_insert(0usize) += 1;
+                    }
+                }
+            }
+        }
         let total = filtered.len();
         if request.offset > total {
             return Err("The public channel page is no longer available");
         }
         let end = request.offset.saturating_add(PAGE_SIZE).min(total);
         let next = (end < total).then(|| format!("iptv:{end}:{scope}"));
-        Ok(
-            json!({"schema":1,"providerId":PROVIDER_ID,"items":filtered[request.offset..end],
-            "nextCursor":next,"total":total,"sourceUrl":SOURCE_URL,"notice":NOTICE}),
-        )
+        let items = filtered[request.offset..end]
+            .iter()
+            .map(|channel| channel.allowed_value(request.checks))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!({"schema":1,"providerId":PROVIDER_ID,"items":items,
+            "nextCursor":next,"total":total,"topics":topics,"regions":regions,"sourceUrl":SOURCE_URL,"notice":NOTICE}))
     }
 }
 
@@ -779,6 +934,18 @@ mod tests {
         let changed = from_upstream(&json!(channels), &json!(changed_streams), &json!([])).unwrap();
         assert!(changed.respond(&Request::parse(&input).unwrap()).is_err());
         let second = catalog.respond(&Request::parse(&input).unwrap()).unwrap();
+        assert_eq!(first["topics"]["news"], 85);
+        let mut genre = request();
+        genre["query"] = json!("genre:news");
+        assert_eq!(
+            catalog.respond(&Request::parse(&genre).unwrap()).unwrap()["total"],
+            85
+        );
+        genre["query"] = json!("genre:new");
+        assert_eq!(
+            catalog.respond(&Request::parse(&genre).unwrap()).unwrap()["total"],
+            0
+        );
         assert_ne!(first["items"][0]["id"], second["items"][0]["id"]);
         input["cursor"] = second["nextCursor"].clone();
         let third = catalog.respond(&Request::parse(&input).unwrap()).unwrap();
@@ -841,8 +1008,81 @@ mod tests {
                 .iter()
                 .any(|item| item["streamUrl"] == "https://media.example.org/hd.m3u8")
         );
+        let high = response["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["streamUrl"] == "https://media.example.org/hd.m3u8")
+            .unwrap();
+        assert_eq!(
+            high["alternateUrls"],
+            json!(["https://media.example.org/news/master.m3u8"])
+        );
         assert_eq!(response["items"][0]["licenseUrl"], RIGHTS_URL);
         assert!(!response.to_string().contains("CC BY"));
+    }
+    #[test]
+    fn supplemental_checks_are_default_off_and_apply_to_plans_and_alternates() {
+        let mut other = stream("regional");
+        other["url"] = json!("http://media.example.org/live.m3u8");
+        other["referrer"] = json!("https://website.example.org/");
+        let mut app = stream("app");
+        app["user_agent"] = json!("Some other app");
+        let mut signed = stream("signed");
+        signed["url"] = json!("http://media.example.org/live.m3u8?token=blocked");
+        let catalog = from_upstream(
+            &json!([metadata("regional"), metadata("app"), metadata("signed")]),
+            &json!([other, app, signed]),
+            &json!([]),
+        )
+        .unwrap();
+        let mut input = request();
+        for (mask, count) in [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (7, 2)] {
+            input["extraChecks"] = json!(mask);
+            let page = catalog.respond(&Request::parse(&input).unwrap()).unwrap();
+            assert_eq!(page["total"], count);
+            assert!(!page.to_string().contains("http://"));
+            if mask == 3 {
+                let mut plan = request();
+                plan["operation"] = json!("publicLiveDirectoryPlan");
+                plan["channelId"] = page["items"][0]["id"].clone();
+                assert!(catalog.respond(&Request::parse(&plan).unwrap()).is_err());
+                plan["extraChecks"] = json!(3);
+                assert_eq!(
+                    catalog.respond(&Request::parse(&plan).unwrap()).unwrap()["streamUrl"],
+                    "https://media.example.org/live.m3u8"
+                );
+            }
+        }
+        input["extraChecks"] = json!(8);
+        assert!(Request::parse(&input).is_err());
+    }
+    #[test]
+    fn region_first_order_retains_global_results_and_can_be_narrowed() {
+        let mut uk = metadata("UK News");
+        uk["country"] = json!("GB");
+        let catalog = from_upstream(
+            &json!([metadata("ABC"), uk]),
+            &json!([stream("ABC"), stream("UK News")]),
+            &json!([]),
+        )
+        .unwrap();
+        let mut input = request();
+        input["preferredCountry"] = json!("GB");
+        let first = catalog.respond(&Request::parse(&input).unwrap()).unwrap();
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["items"][0]["country"], "GB");
+        assert_eq!(first["regions"]["US"], 1);
+        input["query"] = json!("region:GB|news");
+        assert_eq!(
+            catalog.respond(&Request::parse(&input).unwrap()).unwrap()["total"],
+            1
+        );
+        input["query"] = json!("region:GB|abc");
+        assert_eq!(
+            catalog.respond(&Request::parse(&input).unwrap()).unwrap()["total"],
+            0
+        );
     }
     #[test]
     fn exact_channel_plan_keeps_the_requested_broadcaster_country_filter() {

@@ -11,7 +11,9 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+mod explore;
 mod view;
+pub(super) use explore::region_name;
 
 const STEP: i64 = 30 * 60;
 fn stamp(text: &str) -> Option<i64> {
@@ -428,6 +430,9 @@ fn matches_timer(timer: &Value, p: &Programme, now: i64) -> bool {
 #[derive(Default)]
 pub(super) struct Guide {
     pub directory: channels::Directory,
+    pub expanded: bool,
+    pub genre: Option<String>,
+    pub edit_checks: Option<u8>,
     pub pending: Option<host::Pending>,
     pub programs: Vec<Programme>,
     pub error: String,
@@ -438,6 +443,11 @@ pub(super) struct Guide {
     pub star: bool,
     tick: Option<Job<()>>,
     pub scroll: ScrollHandle,
+    // The row pitch is updated on layout so keyboard navigation can reveal
+    // rows that are outside the currently materialized window.
+    pitch: std::cell::Cell<f32>,
+    insets: std::cell::Cell<f32>,
+    last_slot: Option<i64>,
 }
 impl Guide {
     pub fn focused(&self, id: &str) -> bool {
@@ -456,12 +466,37 @@ impl Guide {
         }) == Some(id)
     }
     fn start(&self, now: i64) -> i64 {
-        slot(self.cursor.unwrap_or(now))
+        self.cursor.unwrap_or_else(|| slot(now))
     }
     fn advance(&mut self, delta: i64) {
         let now = Utc::now().timestamp();
-        let next = self.start(now) + delta * STEP;
-        self.cursor = (delta != 0 && next != slot(now)).then_some(next);
+        if delta == 0 {
+            self.cursor = None;
+            return;
+        }
+        let from = self.start(now);
+        let next = if delta < 0 {
+            slot(from - 1)
+        } else {
+            slot(from) + STEP
+        };
+        self.seek(next, now);
+    }
+    fn seek(&mut self, target: i64, now: i64) {
+        let home = slot(now);
+        let end = self.last_slot.unwrap_or(home + 7 * 86400).max(home);
+        let target = target.clamp(home - STEP, end);
+        self.cursor = (target != home).then_some(target);
+    }
+    fn reveal(&self, index: usize) {
+        let pitch = self.pitch.get();
+        let height = f32::from(self.scroll.bounds().size.height) - self.insets.get();
+        if pitch <= 0. || height < pitch {
+            return;
+        }
+        let top = pitch * index as f32;
+        let y = (-f32::from(self.scroll.offset().y)).clamp(top + pitch - height, top);
+        self.scroll.set_offset(gpui::point(px(0.), px(-y)));
     }
 }
 impl Bluefin {
@@ -508,6 +543,25 @@ impl Bluefin {
         if self.shelf != Shelf::Guide {
             self.guide.tick = None;
             return;
+        }
+        // Private servers provide a sliding window. Public schedules have a
+        // finite end, which can move as more directories finish loading.
+        if self.library.session.is_some()
+            || self.on_device.session.is_some()
+            || self.attached.connected
+        {
+            self.guide.last_slot = None;
+        } else {
+            self.guide.last_slot = self
+                .guide
+                .directory
+                .programs
+                .values()
+                .flat_map(|row| row.last())
+                .chain(self.guide.programs.iter())
+                .filter_map(|p| stamp(&p.end))
+                .max()
+                .map(|end| slot(end - 1));
         }
         if self
             .guide
@@ -565,11 +619,12 @@ impl Bluefin {
             )
             .filter(|t| {
                 t.source == "iptv-org"
-                    || catalog::matches(t, Shelf::Live, &self.query)
-                    || self
-                        .listings(t)
-                        .any(|p| p.title.to_lowercase().contains(&self.query.to_lowercase()))
+                    || (self.guide.genre.is_none() && catalog::matches(t, Shelf::Live, &self.query)
+                        || self
+                            .listings(t)
+                            .any(|p| p.title.to_lowercase().contains(&self.query.to_lowercase())))
             })
+            .filter(|t| self.guide.directory.ready(t))
             .filter(|t| !self.guide.favorites || self.is_favorite(t))
     }
     fn listings<'a>(&'a self, t: &'a Tile) -> impl Iterator<Item = &'a Programme> {
@@ -714,6 +769,11 @@ impl Bluefin {
         self.on_device.refresh();
     }
     pub(super) fn guide_key(&mut self, key: &str, _portrait: bool, cx: &mut Context<Self>) {
+        if self.guide.expanded && matches!(key, "back" | "escape") {
+            self.close_expanded_guide();
+            self.guide.toolbar = None;
+            return;
+        }
         if let Some(index) = self.guide.toolbar {
             match key {
                 "left" => self.guide.toolbar = Some(index.saturating_sub(1)),
@@ -751,7 +811,7 @@ impl Bluefin {
             "down" => {
                 self.selected = (self.selected + 1).min(count.saturating_sub(1));
                 if self.selected + 3 >= count {
-                    if self.guide.directory.more() {
+                    if self.guide.directory.more() && !self.guide.directory.checking() {
                         self.guide.directory.load(&self.preferences);
                     }
                     self.attached.next();
@@ -804,7 +864,7 @@ impl Bluefin {
             _ => return,
         }
         if matches!(key, "up" | "down") {
-            self.guide.scroll.scroll_to_item(self.selected)
+            self.guide.reveal(self.selected)
         }
     }
 }

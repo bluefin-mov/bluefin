@@ -7,6 +7,7 @@ pub(crate) mod art;
 pub(super) struct Stage {
     pub full_screen: bool,
     pub(super) bleed: f32,
+    pub(super) guide_insets: Option<(f32, f32)>,
     stacked: bool,
     short: bool,
     pub(super) width: f32,
@@ -46,6 +47,7 @@ impl Stage {
         Self {
             full_screen: false,
             bleed: 0.,
+            guide_insets: None,
             stacked: w <= h || width < 486.,
             short: h < 540.,
             width,
@@ -971,7 +973,7 @@ impl Bluefin {
                 let count = self.results().into_iter().filter(|x| self.rotatable(x)).take(12).count();
                 if count < 2 { return d; }
                 let mut controls = div().absolute()
-                    .when(separate, |d| d.top(px((frame.art_height - 44.) * 0.5)).left(px(5.)).right(px(5.)).justify_between())
+                    .when(separate, |d| d.top(px(((frame.art_height - 44.) * 0.5).max(0.))).left(px(5.)).right(px(5.)).justify_between())
                     .when(!separate, |d| d.bottom(px(arrow_bottom)).right(px(inset))
                         .rounded_full().bg(rgba((NAVY<<8)|161)).px_1()
                         .when(self.preferences.glass, |d| d.child(material::glass(1000., SILVER, false))))

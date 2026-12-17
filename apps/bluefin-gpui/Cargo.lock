@@ -1015,6 +1015,7 @@ dependencies = [
  "mhr-gpui",
  "mhr-gpui-platform",
  "png 0.18.1",
+ "reqwest 0.13.5",
  "roxmltree",
  "serde_json",
  "tokio",

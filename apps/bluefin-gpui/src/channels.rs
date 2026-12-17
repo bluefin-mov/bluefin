@@ -9,8 +9,19 @@ const SOURCE: &str = directory::PROVIDER_ID;
 pub fn is_public(id: &str) -> bool {
     bluefin_catalog::public_live::channel(id).is_some() || directory::valid_id(id)
 }
-fn request(p: &Availability, operation: &str) -> Value {
-    json!({"operation":operation,"providerId":SOURCE,"country":p.region,"enabled":p.directory,"freeTVEnabled":p.live})
+fn topic_query(name: &str) -> String {
+    if name.starts_with("region:") {
+        name.to_owned()
+    } else {
+        format!("genre:{name}")
+    }
+}
+fn request(p: &Availability, operation: &str, extra: u8) -> Value {
+    let mut value = json!({"operation":operation,"providerId":SOURCE,"country":p.region,"enabled":p.directory,"freeTVEnabled":p.live});
+    if extra != 0 {
+        value["extraChecks"] = json!(extra);
+    }
+    value
 }
 // The directory can contain arbitrary broadcaster URLs. Only static raster
 // objects on these reviewed CDNs are eligible for the anonymous image cache.
@@ -127,7 +138,11 @@ fn verified(p: &Availability, t: &Tile, v: &Value) -> Result<(), String> {
     {
         return Err(err.into());
     }
-    let url = public_url(v["streamUrl"].as_str().ok_or(err)?).map_err(|_| err)?;
+    check_url(v["streamUrl"].as_str().ok_or(err)?)
+}
+fn check_url(raw: &str) -> Result<(), String> {
+    let err = "Invalid public broadcast.";
+    let url = public_url(raw).map_err(|_| err)?;
     if !url.path().to_ascii_lowercase().ends_with(".m3u8")
         || url.query_pairs().any(|(key, _)| {
             matches!(
@@ -153,8 +168,94 @@ fn verified(p: &Availability, t: &Tile, v: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+// Keep probe work private to the active guide. Dropping the directory
+// aborts all its fetches. Results never become playback authorizations.
+#[derive(Default)]
+struct Checks {
+    queue: std::collections::VecDeque<(String, Vec<String>)>,
+    active: Vec<(String, instance::Job<String>)>,
+    selected: HashMap<String, String>,
+    ready: std::collections::HashSet<String>,
+    seeded: bool,
+    failed: std::collections::HashSet<String>,
+}
+
+fn candidates(v: &Value) -> Vec<String> {
+    v["streamUrl"]
+        .as_str()
+        .into_iter()
+        .chain(
+            v["alternateUrls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .filter_map(Value::as_str),
+        )
+        .filter(|s| check_url(s).is_ok())
+        .map(str::to_owned)
+        .collect()
+}
+impl Checks {
+    fn tick(&mut self, cx: &mut Context<Bluefin>) {
+        if !self.seeded {
+            self.seeded = true;
+            for c in bluefin_catalog::public_live::CHANNELS {
+                if c.stream_url.ends_with(".m3u8") {
+                    self.queue
+                        .push_back((c.id.to_owned(), vec![c.stream_url.to_owned()]));
+                }
+            }
+        }
+        self.active.retain(|(id, job)| {
+            match job.poll() {
+                None => return true,
+                Some(Ok(url)) => {
+                    self.selected.insert(id.clone(), url);
+                    self.ready.insert(id.clone());
+                }
+                _ => {
+                    self.failed.insert(id.clone());
+                }
+            }
+            false
+        });
+        while self.active.len() < 4 {
+            let Some((id, urls)) = self.queue.pop_front() else {
+                break;
+            };
+            let mut job = instance::run(async move {
+                for url in urls {
+                    if host::playable_stream(url.clone()).await.unwrap_or(false) {
+                        return Ok(url);
+                    }
+                }
+                Err("No public rendition is available.".into())
+            });
+            job.notify_on_completion(cx);
+            self.active.push((id, job));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Topic {
+    pub name: String,
+    pub total: usize,
+    pub rows: Vec<Tile>,
+    pub requested: std::cell::Cell<bool>,
+    pending: Option<host::Pending>,
+    pub loaded: bool,
+}
+
 #[derive(Default)]
 pub struct Directory {
+    pub topics: Vec<Topic>,
+    pub countries: Vec<String>,
+    pub local: Option<String>,
+    preferred: Option<String>,
+    extra: u8,
+    checks: Checks,
     pub rows: Vec<Tile>,
     pub programs: HashMap<String, Vec<Programme>>,
     pub message: String,
@@ -168,6 +269,25 @@ pub struct Directory {
     delay: Option<instance::Job<()>>,
 }
 impl Directory {
+    pub(super) fn reject(&mut self, id: &str) {
+        self.checks.ready.remove(id);
+        self.checks.selected.remove(id);
+        self.checks.failed.insert(id.to_owned());
+    }
+    pub fn ready(&self, t: &Tile) -> bool {
+        if matches!(t.source.as_str(), "public-live" | SOURCE) {
+            return self.checks.ready.contains(&t.id);
+        }
+        // Connected servers manage tuner access and playback permissions.
+        true
+    }
+    pub fn checking(&self) -> bool {
+        !self.checks.active.is_empty() || !self.checks.queue.is_empty()
+    }
+    pub fn no_signal(&self) -> bool {
+        !self.checks.failed.is_empty() && !self.checking()
+    }
+
     pub fn more(&self) -> bool {
         self.next.is_some() && self.page.is_none() && self.schedule.is_none()
     }
@@ -181,8 +301,11 @@ impl Directory {
         if region != &p.region {
             return;
         }
-        let mut input = request(p, "publicLiveDirectoryBrowse");
+        let mut input = request(p, "publicLiveDirectoryBrowse", self.extra);
         input["query"] = json!(q);
+        if let Some(code) = &self.preferred {
+            input["preferredCountry"] = json!(code);
+        }
         if let Some(cursor) = self.next.take() {
             input["cursor"] = json!(cursor)
         }
@@ -210,7 +333,63 @@ impl Directory {
             {
                 continue;
             }
+            if verified(p, &t, item).is_ok() {
+                self.checks
+                    .queue
+                    .push_back((t.id.clone(), candidates(item)));
+            }
             batch.push(t);
+        }
+        if self.rows.is_empty()
+            && let Some(topics) = v["topics"].as_object()
+        {
+            self.topics = topics
+                .iter()
+                .take(64)
+                .filter_map(|(name, value)| {
+                    let total = value.as_u64()?;
+                    if name.is_empty()
+                        || name.len() > 40
+                        || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                        || total == 0
+                    {
+                        return None;
+                    }
+                    Some(Topic {
+                        name: name.clone(),
+                        total: total as usize,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            if let Some(regions) = v["regions"].as_object() {
+                self.countries = regions
+                    .keys()
+                    .filter(|s| bluefin_catalog::CountryCode::parse(s).is_ok())
+                    .cloned()
+                    .collect();
+                self.countries
+                    .sort_by_key(|s| super::guide::region_name(s).to_owned());
+            }
+            const ORDER: &[&str] = &[
+                "news",
+                "sports",
+                "movies",
+                "entertainment",
+                "music",
+                "kids",
+                "documentary",
+                "general",
+                "culture",
+                "science",
+                "education",
+            ];
+            self.topics.sort_by_key(|t| {
+                ORDER
+                    .iter()
+                    .position(|&s| s == t.name)
+                    .unwrap_or(ORDER.len())
+            });
         }
         self.total = total as usize;
         self.next = v["nextCursor"]
@@ -226,15 +405,77 @@ impl Directory {
         }
         Ok(())
     }
-    fn sync(&mut self, p: &Availability, query: &str, cx: &mut Context<Bluefin>) {
+    // Request previews only for categories that have entered the viewport.
+    // The same four probe slots and deduplication apply to all rows.
+    fn explore(&mut self, p: &Availability, cx: &mut Context<Bluefin>) {
+        for topic in &mut self.topics {
+            if !topic.requested.get() || topic.loaded {
+                continue;
+            }
+            if topic.pending.is_none() {
+                let mut input = request(p, "publicLiveDirectoryBrowse", self.extra);
+                input["query"] = json!(topic_query(&topic.name));
+                if let Some(code) = &self.local {
+                    input["preferredCountry"] = json!(code);
+                }
+                topic.pending = host::directory(input).ok();
+            }
+            let Some(job) = &mut topic.pending else {
+                continue;
+            };
+            job.notify_on_completion(cx);
+            let Some(result) = job.poll() else { continue };
+            topic.loaded = true;
+            topic.pending = None;
+            let Ok(page) = result else { continue };
+            topic.total = page["total"].as_u64().unwrap_or(topic.total as u64) as usize;
+            if page["providerId"] != SOURCE || page["schema"] != 1 {
+                continue;
+            }
+            let Some(items) = page["items"].as_array() else {
+                continue;
+            };
+            for v in items.iter().take(12) {
+                let Ok(t) = row(v, &p.region) else { continue };
+                if verified(p, &t, v).is_err() {
+                    continue;
+                }
+                let id = &t.id;
+                if !self.checks.ready.contains(id)
+                    && !self.checks.failed.contains(id)
+                    && !self.checks.active.iter().any(|(k, _)| k == id)
+                    && !self.checks.queue.iter().any(|(k, _)| k == id)
+                {
+                    self.checks.queue.push_back((id.clone(), candidates(v)));
+                }
+                topic.rows.push(t);
+            }
+        }
+    }
+    pub(super) fn previews(&self) -> impl Iterator<Item = &Tile> {
+        self.topics.iter().flat_map(|t| t.rows.iter())
+    }
+
+    fn sync(
+        &mut self,
+        p: &Availability,
+        query: &str,
+        preferred: Option<String>,
+        extra: u8,
+        cx: &mut Context<Bluefin>,
+    ) {
         if !p.live || !p.directory {
-            *self = Self::default();
+            if self.scope.is_some() || !p.live {
+                *self = Self::default();
+            }
             return;
         }
         let scope = (p.region.clone(), query.trim().to_owned());
-        if self.scope.as_ref() != Some(&scope) {
+        if self.scope.as_ref() != Some(&scope) || self.extra != extra {
             *self = Self {
                 scope: Some(scope),
+                preferred,
+                extra,
                 ..Default::default()
             };
             if query.is_empty() {
@@ -293,14 +534,16 @@ impl Directory {
     pub fn tune(&mut self, p: &Availability, t: Tile) -> Result<(), String> {
         if !p.live
             || !p.directory
+            || !self.ready(&t)
             || !self
                 .rows
                 .iter()
+                .chain(self.previews())
                 .any(|v| v.id == t.id && v.source == t.source)
         {
             return Err("Choose a channel in Live TV.".into());
         }
-        let mut input = request(p, "publicLiveDirectoryPlan");
+        let mut input = request(p, "publicLiveDirectoryPlan", self.extra);
         input["channelId"] = json!(t.id);
         let job = host::directory(input)?;
         self.plan = Some((t, job));
@@ -324,6 +567,7 @@ impl Bluefin {
             && logo_url(url).is_some()
             && self
                 .live_channels()
+                .chain(self.guide.directory.previews())
                 .any(|tile| station_logo(tile) == Some(url) && self.preferences.permits(tile))
     }
 
@@ -332,8 +576,62 @@ impl Bluefin {
             self.guide.directory = Directory::default();
             return;
         }
+        let browsing = self.shelf == Shelf::Live && self.query.is_empty();
+        let local = self
+            .market_hint
+            .country(&self.preferences.country)
+            .map(|s| s.as_str().to_owned());
         let dir = &mut self.guide.directory;
-        dir.sync(&self.preferences, &self.query, cx);
+        let query = self
+            .guide
+            .genre
+            .as_deref()
+            .filter(|_| self.shelf == Shelf::Guide)
+            .map(|genre| {
+                if self.query.is_empty() {
+                    topic_query(genre)
+                } else {
+                    format!("{}|{}", topic_query(genre), self.query)
+                }
+            });
+        dir.sync(
+            &self.preferences,
+            query.as_deref().unwrap_or(&self.query),
+            local.clone(),
+            self.extra_checks,
+            cx,
+        );
+        if let Some(country) = local
+            && dir.local.as_ref() != Some(&country)
+            && let Some(i) = dir.countries.iter().position(|c| *c == country)
+        {
+            let country = dir.countries.remove(i);
+            dir.countries.insert(0, country.clone());
+            dir.topics.retain(|t| !t.name.starts_with("region:"));
+            let row = Topic {
+                name: format!("region:{country}"),
+                ..Default::default()
+            };
+            dir.topics.insert(0, row);
+            dir.local = Some(country);
+        }
+        if self.preferences.live && self.player.is_none() {
+            if browsing {
+                dir.explore(&self.preferences, cx);
+            }
+            let previous = dir.checks.ready.len();
+            dir.checks.tick(cx);
+            if dir.checks.ready.len() != previous {
+                // Append new arrivals after visible stations. A late response
+                // must never swap a channel out from under a finger.
+                dir.rows.sort_by_key(|t| !dir.checks.ready.contains(&t.id));
+                for topic in &mut dir.topics {
+                    topic
+                        .rows
+                        .sort_by_key(|t| !dir.checks.ready.contains(&t.id));
+                }
+            }
+        }
         let Some((tile, job)) = &mut dir.plan else {
             return;
         };
@@ -341,9 +639,18 @@ impl Bluefin {
         let Some(res) = job.poll() else { return };
         let mut channel = tile.clone();
         dir.plan = None;
-        let result = res.and_then(|v| {
+        let result = res.and_then(|mut v| {
             let p = host::preferences()?;
             verified(&p, &channel, &v)?;
+            // A probe is not a playback grant. The selected rendition must
+            // still belong to this broadcaster in the fresh playback plan.
+            let url = dir
+                .checks
+                .selected
+                .get(&channel.id)
+                .filter(|url| candidates(&v).contains(url))
+                .ok_or("This broadcast changed. Refresh Live TV.")?;
+            v["streamUrl"] = json!(url);
             channel.plan = v;
             host::Player::new(&channel)
         });
@@ -353,7 +660,10 @@ impl Bluefin {
                 self.player = Some(instance::Player::Public(player));
                 self.playing = Some(channel);
             }
-            Err(e) => self.error = e,
+            Err(e) => {
+                dir.reject(&channel.id);
+                self.error = e;
+            }
         }
     }
 }

@@ -16,7 +16,7 @@ use gpui::{
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
     WindowDecorations, WindowInsets, WindowParams, WindowVisibility, px,
 };
-use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_wgpu::WgpuRenderer;
 use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
@@ -91,6 +91,7 @@ pub(crate) struct WebWindowInner {
     pub(crate) touch_tap_candidate: Cell<Option<(i32, Point<Pixels>)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
+    force_next_frame: Cell<bool>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
 }
@@ -151,7 +152,7 @@ impl WebWindow {
         _handle: AnyWindowHandle,
         _params: WindowParams,
         canvas: web_sys::HtmlCanvasElement,
-        gpu: Option<(WgpuContext, wgpu::Surface<'static>)>,
+        gpu: Option<Box<WgpuRenderer>>,
         browser_window: web_sys::Window,
         lifecycle: Rc<Cell<WebWindowLifecycle>>,
         active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
@@ -163,24 +164,12 @@ impl WebWindow {
             .body()
             .ok_or_else(|| anyhow::anyhow!("No `body` found on document"))?;
         let dpr = browser_window.device_pixel_ratio() as f32;
-        let max_texture_dimension = gpu.as_ref().map_or(16384, |(context, _)| {
-            context.device.limits().max_texture_dimension_2d
-        });
+        let max_texture_dimension = gpu
+            .as_ref()
+            .map_or(16384, |renderer| renderer.max_texture_size());
         let has_device_pixel_support = check_device_pixel_support();
-        let renderer_config = WgpuSurfaceConfig {
-            size: Size {
-                width: DevicePixels(0),
-                height: DevicePixels(0),
-            },
-            transparent: false,
-            preferred_present_mode: None,
-        };
-        let renderer = if let Some((context, surface)) = gpu {
-            Renderer::Gpu(Box::new(WgpuRenderer::new_from_surface(
-                &context,
-                surface,
-                renderer_config,
-            )?))
+        let renderer = if let Some(renderer) = gpu {
+            Renderer::Gpu(renderer)
         } else {
             Renderer::Canvas(crate::canvas_renderer::Renderer::new(&canvas)?)
         };
@@ -192,7 +181,7 @@ impl WebWindow {
             .is_some_and(|query| query.matches());
         let ime_mirror = ImeMirror::new(&document, &body, touch_input)?;
         let mut viewport = WebViewport::new(&document)?;
-        viewport.update(&browser_window, &canvas)?;
+        viewport.update(&browser_window, &canvas, touch_input)?;
 
         let display: Rc<dyn PlatformDisplay> = Rc::new(WebDisplay::new(browser_window.clone()));
 
@@ -240,11 +229,13 @@ impl WebWindow {
             touch_tap_candidate: Cell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
+            force_next_frame: Cell::new(false),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
         });
 
         let raf_closure = inner.create_raf_closure();
+        inner.watch_device();
         inner.wake_frame_loop();
 
         let resize_observer_closure = Self::create_resize_observer_closure(Rc::clone(&inner));
@@ -393,11 +384,11 @@ impl WebWindow {
 
 impl WebWindowInner {
     fn sample_viewport(&self) -> bool {
-        match self
-            .viewport
-            .borrow_mut()
-            .update(&self.browser_window, &self.canvas)
-        {
+        match self.viewport.borrow_mut().update(
+            &self.browser_window,
+            &self.canvas,
+            self.touch_input && !self.ime_mirror.virtual_keyboard_enabled(),
+        ) {
             Ok(changed) => changed,
             Err(error) => {
                 log::warn!("Failed to update browser viewport: {error:#}");
@@ -441,6 +432,51 @@ impl WebWindowInner {
         Some(result)
     }
 
+    fn watch_device(self: &Rc<Self>) {
+        let (send, lost) = futures::channel::oneshot::channel();
+        let state = self.state.borrow();
+        let Renderer::Gpu(renderer) = &state.renderer else {
+            return;
+        };
+        if !renderer.on_webgpu_loss(move || {
+            let _ = send.send(());
+        }) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            if lost.await.is_err() {
+                return;
+            }
+            let Some(inner) = weak.upgrade() else { return };
+            let atlas = {
+                let mut state = inner.state.borrow_mut();
+                let Renderer::Gpu(renderer) = &mut state.renderer else {
+                    return;
+                };
+                renderer.destroy();
+                renderer.sprite_atlas().clone()
+            };
+            let Some(renderer) =
+                crate::platform::restore_webgpu(&inner.browser_window, &inner.canvas, atlas).await
+            else {
+                log::error!("Unable to restore WebGPU. Reload to select another renderer.");
+                return;
+            };
+            if !inner.canvas.is_connected() {
+                return;
+            }
+            {
+                let mut state = inner.state.borrow_mut();
+                state.max_texture_dimension = renderer.max_texture_size();
+                state.renderer = Renderer::Gpu(renderer);
+            }
+            inner.force_next_frame.set(true);
+            inner.watch_device();
+            inner.wake_frame_loop();
+        });
+    }
+
     fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
         let this = Rc::clone(self);
         let closure = Closure::new(move || {
@@ -454,7 +490,7 @@ impl WebWindowInner {
                 |callback| {
                     callback(RequestFrameOptions {
                         require_presentation: false,
-                        force_render: false,
+                        force_render: this.force_next_frame.take(),
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
@@ -557,6 +593,8 @@ impl WebWindowInner {
                     .document()
                     .is_some_and(|document| document.fullscreen_element().is_some());
                 this.state.borrow_mut().is_fullscreen = is_fullscreen;
+                this.force_next_frame.set(true);
+                this.wake_frame_loop();
             },
         ))
     }
@@ -916,8 +954,11 @@ impl PlatformWindow for WebWindow {
         if document.fullscreen_element().is_some() {
             document.exit_fullscreen();
         } else {
-            let canvas: &web_sys::Element = self.inner.canvas.as_ref();
-            canvas.request_fullscreen().ok();
+            // Keep native video, the input mirror and dialogs in the
+            // fullscreen subtree alongside the GPU canvas.
+            if let Some(root) = document.document_element() {
+                root.request_fullscreen().ok();
+            }
         }
     }
 
@@ -983,6 +1024,13 @@ impl PlatformWindow for WebWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        // Keep a resize pending if it arrives while a lost device is being
+        // replaced. Only the new renderer can apply it to the live surface.
+        if self.inner.pending_physical_size.get().is_some()
+            && matches!(&self.inner.state.borrow().renderer, Renderer::Gpu(r) if r.device_lost())
+        {
+            return;
+        }
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
             if self.inner.canvas.width() != width || self.inner.canvas.height() != height {
                 self.inner.canvas.set_width(width);

@@ -129,3 +129,45 @@ pub(super) fn chevron(ink: u32) -> gpui::Svg {
     gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#)
         .size(px(17.)).flex_none().text_color(rgba((ink<<8)|165))
 }
+
+// The specular edge follows scroll travel. This is evaluated only when
+// the scroll surface repaints and requires no separate animation clock.
+pub(super) fn moving_glass(radius: f32, ink: u32, offset: f32, cx: &App) -> gpui::Div {
+    let phase = if motion::reduced(cx) {
+        0.
+    } else {
+        (offset / 96.).sin()
+    };
+    let edge = rgba((SILVER << 8) | (40. + 14. * phase) as u32);
+    glass(radius, ink, false).child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(radius))
+            .border_1()
+            .border_color(edge)
+            .bg(linear_gradient(
+                146. + 44. * phase,
+                linear_color_stop(rgba((SILVER << 8) | 28), 0.),
+                linear_color_stop(rgba(SILVER << 8), 0.74),
+            )),
+    )
+}
+
+// Fade the page only when content actually passes under floating controls.
+// Use the same RGB at both ends, including the transparent stop.
+pub(super) fn veil(height: f32, ink: u32, offset: f32) -> gpui::Div {
+    let base = if ink == NAVY { PAPER } else { NAVY };
+    let opacity = (motion::ease(offset.max(0.) / 36.) * 222.) as u32;
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(height + 16.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba((base << 8) | opacity), height / (height + 16.) * 0.95),
+            linear_color_stop(rgba(base << 8), 1.),
+        ))
+}

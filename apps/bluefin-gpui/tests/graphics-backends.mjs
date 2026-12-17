@@ -1,0 +1,151 @@
+// Usage: node tests/graphics-backends.mjs <static-site build directory>
+// Real Wasm and GPU API calls on a test rasterizer. Faults are injected here
+// only. This exercises negotiation and recovery, not hardware performance.
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+const { chromium } = createRequire(import.meta.url)('playwright')
+const root = resolve(process.argv[2])
+const origin = 'https://bluefin.mov'
+const browser = await chromium.launch({ args: [
+  '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader',
+  '--enable-webgl', '--ignore-gpu-blocklist', '--enable-unsafe-webgpu',
+  '--enable-features=Vulkan', '--disable-vulkan-surface'
+] })
+
+function instrument(mode) {
+  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, submits: 0, paints: 0, caveat: false }
+  const hook = (object, method, handler) => {
+    const original = object[method]
+    object[method] = function (...args) { return handler(original.bind(this), args, this) }
+  }
+  Object.defineProperty(GPUAdapterInfo.prototype, 'isFallbackAdapter', { get: () => mode === 'software' })
+  hook(GPU.prototype, 'requestAdapter', (run, args) => {
+    if (mode === 'absent') return Promise.resolve(null)
+    if (mode === 'stalled') return new Promise(() => {})
+    return run(...args)
+  })
+  hook(GPUAdapter.prototype, 'requestDevice', (run, [desc]) => {
+    stats.devices.push({ features: [...desc.requiredFeatures], limits: { ...desc.requiredLimits } })
+    if (mode === 'rejected' || (mode === 'retry' && stats.devices.length === 1))
+      return Promise.reject(new DOMException('Test device refusal', 'OperationError'))
+    return run(desc).then(device => {
+      if (mode === 'lost') window.destroyDevice = () => device.destroy()
+      return device
+    })
+  })
+  hook(GPUDevice.prototype, 'createBindGroup', (run, [desc]) => {
+    if (desc.label === 'instance_bind_group') stats.bindings++
+    return run(desc)
+  })
+  hook(GPUDevice.prototype, 'popErrorScope', async (run, args) => {
+    const error = await run(...args)
+    return mode === 'validation' ? new GPUValidationError('Test validation failure') : error
+  })
+  hook(GPUQueue.prototype, 'submit', (run, args) => {
+    stats.submits++
+    if (mode === 'lost' && stats.bindings === 2) stats.restored = true
+    return run(...args)
+  })
+  hook(GPUCanvasContext.prototype, 'configure', (run, [opts]) => {
+    stats.preferred = opts.format === navigator.gpu.getPreferredCanvasFormat()
+    return run(opts)
+  })
+  hook(HTMLCanvasElement.prototype, 'getContext', (run, args, canvas) => {
+    if (canvas.isConnected && ['webgpu', 'webgl2', '2d'].includes(args[0])) {
+      stats.contexts.push(args[0])
+      if (mode === 'surface' && args[0] === 'webgpu') return null
+      if (args[0] === 'webgl2') {
+        stats.caveat ||= args[1]?.failIfMajorPerformanceCaveat === true
+        if (mode === 'absent') return null
+      }
+    }
+    return run(...args)
+  })
+  hook(CanvasRenderingContext2D.prototype, 'clearRect', (run, args, context) => {
+    if (context.canvas.isConnected) stats.paints++
+    return run(...args)
+  })
+}
+
+async function check(mode) {
+  const ctx = await browser.newContext({ serviceWorkers: 'block', deviceScaleFactor: 2,
+    viewport: { width: 390, height: 720 }, isMobile: true, hasTouch: true })
+  const page = await ctx.newPage()
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  await ctx.route('**/*', route => {
+    const url = new URL(route.request().url())
+    const path = join(root, url.pathname === '/' ? 'index.html' : url.pathname)
+    if (url.origin !== origin || !existsSync(path)) return route.abort()
+    return route.fulfill({ path })
+  })
+  const cdp = await ctx.newCDPSession(page)
+  await cdp.send('WebAuthn.enable')
+  await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, hasPrf: true, hasHmacSecret: true
+  } })
+  await page.addInitScript(instrument, mode)
+  page.setDefaultTimeout(15000)
+  try {
+    await page.goto(origin)
+    for (let i = 0; i < 2 && await page.locator('#gate').count(); i++) {
+      await page.locator('#unlock').click()
+      await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
+    }
+    await page.waitForFunction(() => window.graphics.submits || window.graphics.paints)
+    const stats = await page.evaluate(() => window.graphics)
+    const gpu = ['normal', 'retry', 'lost'].includes(mode)
+    assert.deepEqual(errors, [])
+    assert.equal(stats.submits > 0, gpu)
+    assert.equal(stats.paints > 0, !gpu)
+    assert.equal(stats.caveat, !gpu)
+    assert.equal(stats.devices.length, { normal: 1, retry: 2, validation: 1, rejected: 2, lost: 1 }[mode] ?? 0)
+    if (stats.devices.length) assert.equal(stats.contexts[0], 'webgpu')
+    if (gpu) {
+      assert.equal(stats.bindings, 1)
+      assert.equal(stats.preferred, true)
+      assert(!stats.contexts.includes('webgl2'))
+      const desc = stats.devices.at(-1)
+      assert.deepEqual(desc.features, [])
+      assert.equal(desc.limits.maxStorageBuffersPerShaderStage, 1)
+      assert.equal(desc.limits.maxComputeInvocationsPerWorkgroup, 0)
+      if (mode === 'retry') assert(desc.limits.maxTextureDimension2D <= 8192)
+    }
+    const canvas = page.locator('body > canvas')
+    assert.equal(await canvas.count(), 1)
+    await page.waitForFunction(() => document.querySelector('body > canvas')?.width === 780)
+    if (mode === 'lost') {
+      await page.evaluate(() => {
+        window.originalCanvas = document.querySelector('body > canvas')
+        window.destroyDevice()
+      })
+      await page.waitForFunction(() => window.graphics.devices.length === 2 && window.graphics.bindings === 2)
+      await page.waitForFunction(() => window.graphics.restored)
+      assert.deepEqual(await page.evaluate(() => [window.originalCanvas.width, window.originalCanvas.height]), [780, 1440])
+      assert(await page.evaluate(() => window.originalCanvas === document.querySelector('body > canvas')))
+      assert.equal(await page.locator('#gate').count(), 0)
+    }
+    const beforeResize = await page.evaluate(() => window.graphics.submits + window.graphics.paints)
+    await page.setViewportSize({ width: 720, height: 390 })
+    await page.waitForFunction(() => document.querySelector('body > canvas')?.width === 1440)
+    await page.waitForFunction(before => window.graphics.submits + window.graphics.paints > before,
+      beforeResize)
+    assert.deepEqual(errors, [])
+    if (gpu) assert.equal(await page.evaluate(() => window.graphics.bindings), mode === 'lost' ? 2 : 1)
+    console.log(mode, 'passed', [...new Set(stats.contexts)].join(' → '))
+  } catch (error) {
+    console.error(mode, errors, await page.evaluate(() => window.graphics))
+    throw error
+  } finally {
+    await ctx.close()
+  }
+}
+
+try {
+  for (const mode of ['normal', 'retry', 'lost', 'surface', 'rejected', 'validation', 'software', 'absent', 'stalled']) await check(mode)
+} finally {
+  await browser.close()
+}

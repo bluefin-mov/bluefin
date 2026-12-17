@@ -40,9 +40,8 @@ for (const mode of ['dark', 'light']) {
 }
 copyFileSync(join(build, 'bluefin-dark.png'), join(stage, 'apple-touch-icon.png'))
 copyFileSync('../bluefin-universal/assets/bluefin-app-512.png', join(build, 'icon.png'))
-for (const name of ['hls.light.min.js', 'hls.LICENSE']) {
-  copyFileSync(join('../bluefin-universal/vendor', name), join(build, name))
-}
+copyFileSync('vendor/hls/hls.min.js', join(build, 'hls.min.js'))
+copyFileSync('../bluefin-universal/vendor/hls.LICENSE', join(build, 'hls.LICENSE'))
 const digest = 'sha256-' + createHash('sha256').update(compressed).digest('base64')
 writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest)
   .replace('MODULE_BYTES', String(compressed.length)).replace('MODULE_UNPACKED', String(wasm.length)))

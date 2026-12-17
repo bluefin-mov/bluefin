@@ -58,6 +58,9 @@ struct GPUIHost: View {
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
                             onConnect: { if publisher == nil { showingConnect = true } })
+                    // Let WKWebView report its safe insets to GPUI. Keep
+                    // SwiftUI responsible for the keyboard and the Done row.
+                    .ignoresSafeArea(.container, edges: onDone == nil ? [.horizontal, .bottom] : .all)
                     .id(store.accountContext)
             }
         }
