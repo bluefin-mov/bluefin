@@ -36,6 +36,11 @@ pub fn now() -> f64 {
     }
 }
 
+// Normalized critically damped spring, sampled from elapsed time.
+pub fn settle(t: f32) -> f32 {
+    let x = t.clamp(0., 1.) * 7.;
+    (1. - (1. + x) * (-x).exp()) / (1. - 8. * (-7f32).exp())
+}
 pub fn ease(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }

@@ -6,6 +6,7 @@ pub(super) mod catalog;
 mod comparison;
 mod listings;
 mod open;
+mod radio;
 mod world;
 use crate::availability::{Kind, Link};
 use bluefin_catalog::CountryCode;
@@ -223,6 +224,7 @@ fn exact_ticket(rows: &[Tile], id: CatalogId) -> Option<Uuid> {
 #[derive(Default)]
 pub struct Directory {
     world: Option<world::Browse>,
+    sections: Vec<world::Section>,
     market: Option<CountryCode>,
     owner: Option<Owner>,
     query: String,

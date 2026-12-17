@@ -111,7 +111,8 @@ fn storefront_only_accepts_book_entities() {
     let term = "L'été & author=Ocean?limit=1";
     let q = apple::url(Shelf::Audiobooks, term, "CA", 30).unwrap();
     assert_eq!(q.host_str(), Some("itunes.apple.com"));
-    assert_eq!(q.query_pairs().count(), 5);
+    assert_eq!(q.query_pairs().count(), 6);
+    assert!(q.query_pairs().any(|(k, v)| k == "explicit" && v == "No"));
     assert!(q.query_pairs().any(|(k, v)| k == "term" && v == term));
     let entries = response(vec![
         json!({"kind":"ebook", "artistName":"A Writer", "trackName":"A Book", "trackId":42,

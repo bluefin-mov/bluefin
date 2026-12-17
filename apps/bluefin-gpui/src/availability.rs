@@ -61,6 +61,7 @@ pub(super) fn heading(tile: &Tile, region: Option<&CountryCode>) -> String {
     let title = match tile.shelf {
         Shelf::Books => "Where to read",
         Shelf::Audiobooks | Shelf::Podcasts | Shelf::Music => "Where to listen",
+        Shelf::Radio => "Where to listen",
         Shelf::Live if tile.category == "Radio" => "Where to listen",
         _ => "Where to watch",
     };
@@ -227,7 +228,7 @@ pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
         Shelf::Podcasts => {
             search("Spotify", spotify());
         }
-        Shelf::Live | Shelf::Sports | Shelf::YouTube => {
+        Shelf::Live | Shelf::Radio | Shelf::Sports | Shelf::YouTube => {
             search(
                 "YouTube",
                 query("https://www.youtube.com/results", "search_query"),

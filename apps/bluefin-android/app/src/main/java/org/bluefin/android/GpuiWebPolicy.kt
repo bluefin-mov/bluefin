@@ -66,6 +66,7 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
             MODULE.file -> MODULE
             WASM.file -> WASM
             WORKER.file -> WORKER
+            "walnut.webp", "amplifier.webp", "heritage.webp" -> GpuiRoute(path, "image/webp")
             else -> if (snippet.matches(path)) GpuiRoute(path, "text/javascript") else DENY
         }
     }
@@ -94,7 +95,8 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         else -> null
     }
 
-    fun route(url: String, method: String, mainFrame: Boolean, headers: Set<String> = emptySet()): GpuiRoute {
+    fun route(url: String, method: String, mainFrame: Boolean, headers: Set<String> = emptySet(),
+              destination: String? = null): GpuiRoute {
         if (mainFrame) return if (method == "GET" && url == entry) GpuiRoute.INDEX else GpuiRoute.DENY
         if (method == "GET" && url.startsWith(base)) return GpuiRoute.module(url.removePrefix(base))
         if (headers.any { it.lowercase() in privateHeaders }) return GpuiRoute.DENY
@@ -103,12 +105,18 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         if (service != null && (url == "$service/Bluefin/Public/YouTube/Highlights" ||
             gpuiYouTubeCatalog(url, service))) return GpuiRoute.NETWORK
         if (url.startsWith("$origin/") || !catalogPublicHttps(url)) return GpuiRoute.DENY
+        // Media-only requests from the native decoder. Fetch, script and
+        // navigation requests never inherit the station media permission.
+        if (destination == "audio" || destination == "video") return GpuiRoute.NETWORK
         if (url.matches(Regex("""https://i\.ytimg\.com/vi/[A-Za-z0-9_-]{11}/mqdefault\.jpg"""))) return GpuiRoute.NETWORK
         if (url.length <= 256 && url.matches(Regex("""https://a\.espncdn\.com/i/teamlogos/[A-Za-z0-9_./-]+\.png""")) &&
             ".." !in url && "//" !in url.removePrefix("https://")) return GpuiRoute.NETWORK
         val uri = URI(url)
         if (url.length <= 8192 && uri.fragment == null && uri.port == -1 && uri.rawUserInfo == null) {
             val query = uri.rawQuery.orEmpty()
+            if (uri.host == "all.api.radio-browser.info" && uri.rawPath == "/json/stations/search" &&
+                query.matches(Regex("""hidebroken=true&limit=100&offset=[0-9]{1,10}&order=votes&reverse=true(&(name|tag|countrycode)=[^&]{1,1024})?""")))
+                return GpuiRoute.NETWORK
             if (uri.host == "en.wikipedia.org" && uri.rawPath == "/w/api.php" &&
                 query.startsWith("action=query&format=json&formatversion=2&origin=*&") &&
                 query.split('&').all { it.substringBefore('=') in wikiFields }) return GpuiRoute.NETWORK
@@ -146,8 +154,8 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val media = mediaHosts.joinToString(" ") { "https://$it" }
         return "default-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; " +
             "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; " +
-            "worker-src $worker; connect-src 'self' https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ " +
-            "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; media-src ${base}bluefin-media/ $media https://*.archive.org " +
+            "worker-src $worker; connect-src 'self' https://all.api.radio-browser.info/json/stations/search https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ " +
+            "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; media-src https: ${base}bluefin-media/ $media https://*.archive.org " +
             "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }
 

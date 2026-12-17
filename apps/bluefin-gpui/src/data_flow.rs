@@ -75,6 +75,34 @@ impl Bluefin {
         self.files_tick(cx);
         self.settings_tick(cx);
         self.request_tick(cx);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(job) = &mut self.tuning {
+            job.notify_on_completion(cx);
+            if let Some(reply) = job.poll() {
+                self.tuning = None;
+                match reply {
+                    Ok(tile)
+                        if self.shelf == Shelf::Radio
+                            && self.preferences.permits(&tile)
+                            && self
+                                .requests
+                                .rows
+                                .iter()
+                                .any(|r| r.id == tile.id && r.plan == tile.plan) =>
+                    {
+                        match host::Player::new(&tile) {
+                            Ok(player) => {
+                                self.player = Some(instance::Player::Public(player));
+                                self.playing = Some(tile);
+                            }
+                            Err(e) => self.error = e,
+                        }
+                    }
+                    Err(e) => self.error = e,
+                    _ => (),
+                }
+            }
+        }
         let term = self.library_term();
         if self
             .parent

@@ -137,9 +137,12 @@ enum Update {
     State,
     Exit,
     Gesture(super::dismiss::Drag),
+    View(isize),
 }
 
 struct Checkpoint {
+    #[cfg(not(feature = "static-site"))]
+    output: std::rc::Rc<std::cell::Cell<f32>>,
     key: Option<super::progress::Key>,
     updates: std::cell::RefCell<Option<futures_channel::mpsc::UnboundedReceiver<Update>>>,
     listener: wasm_bindgen::closure::Closure<dyn Fn(web_sys::Event)>,
@@ -147,6 +150,9 @@ struct Checkpoint {
 impl Checkpoint {
     const EVENTS: &'static [&'static str] = &[
         "loadedmetadata",
+        "resize",
+        "waiting",
+        "volumechange",
         "timeupdate",
         "seeked",
         "pause",
@@ -181,18 +187,57 @@ impl Checkpoint {
         key.save(value.min(total), total);
     }
     fn attach(media: &HtmlVideoElement, tile: &Tile) -> Option<Self> {
-        let live = tile.shelf == Shelf::Live || media.id() == "media";
+        let live = matches!(tile.shelf, Shelf::Live | Shelf::Radio) || media.id() == "media";
         let key = super::progress::Key::new(tile);
         let target = key.clone();
         let video = media.clone();
         let last = std::cell::Cell::new(0u64);
         let (tx, rx) = futures_channel::mpsc::unbounded();
+        let radio = tile.shelf == Shelf::Radio;
+        #[cfg(not(feature = "static-site"))]
+        let output = std::rc::Rc::new(std::cell::Cell::new(1.0));
+        #[cfg(not(feature = "static-site"))]
+        let volume = output.clone();
+        let television = tile.screen_media();
+        if television {
+            let _ = media.style().set_property("touch-action", "none");
+        }
+        let sideways = std::cell::Cell::new(None);
         let swipe = std::cell::RefCell::new(super::dismiss::Pull::default());
         let origin = std::cell::Cell::new((0., 0., 0., 0.));
         let listener =
             wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
                 let position = video.current_time() as u64;
                 let kind = event.type_();
+                // Packaged hosts publish a local output scalar only on volume
+                // changes. Never poll the device or read it on the public web.
+                #[cfg(not(feature = "static-site"))]
+                if radio && matches!(kind.as_str(), "playing" | "volumechange") {
+                    volume.set(
+                        video
+                            .owner_document()
+                            .and_then(|d| d.document_element())
+                            .and_then(|e| e.get_attribute("data-bluefin-output"))
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|v| (0.0..=1.0).contains(v))
+                            .unwrap_or(1.),
+                    );
+                }
+                // Some broadcasters disallow sampling but permit their media
+                // to play. Retry once without an analyser or credentials flag.
+                if radio
+                    && kind == "error"
+                    && video.cross_origin().is_some()
+                    && video.get_attribute("data-radio-sampled").is_none()
+                {
+                    video.set_cross_origin(None);
+                    video.load();
+                    Player::play(&video);
+                    return;
+                }
+                if radio && kind == "playing" && video.cross_origin().is_some() {
+                    let _ = video.set_attribute("data-radio-sampled", "");
+                }
                 if kind == "fullscreenchange"
                     && video
                         .owner_document()
@@ -222,6 +267,26 @@ impl Checkpoint {
                             ));
                         }
                         let (left, top, width, height) = origin.get();
+                        if television {
+                            if kind == "pointerdown" {
+                                // Leave native transport and caption controls alone.
+                                sideways.set((y - top < height - 47.).then_some((
+                                    event.pointer_id(),
+                                    x,
+                                    y,
+                                )));
+                            } else if kind == "pointerup"
+                                && let Some((id, ax, ay)) = sideways.take()
+                                && id == event.pointer_id()
+                                && (x - ax).abs() > 48.
+                                && (x - ax).abs() > 1.7 * (y - ay).abs()
+                            {
+                                let _ =
+                                    tx.unbounded_send(Update::View(if x < ax { 1 } else { -1 }));
+                            } else if kind == "pointercancel" {
+                                sideways.set(None);
+                            }
+                        }
                         if let Some(drag) = swipe.borrow_mut().player(
                             i64::from(event.pointer_id()) as u64,
                             &kind,
@@ -245,9 +310,13 @@ impl Checkpoint {
                         .owner_document()
                         .is_none_or(|d| d.fullscreen_element().is_none());
                 if dismiss
+                    || (radio && kind == "volumechange")
                     || matches!(
                         kind.as_str(),
                         "pause"
+                            | "loadedmetadata"
+                            | "resize"
+                            | "waiting"
                             | "playing"
                             | "ended"
                             | "error"
@@ -287,6 +356,8 @@ impl Checkpoint {
                 w.add_event_listener_with_callback("pagehide", listener.as_ref().unchecked_ref());
         }
         Some(Self {
+            #[cfg(not(feature = "static-site"))]
+            output,
             key: (!live).then_some(key),
             listener,
             updates: std::cell::RefCell::new(Some(rx)),
@@ -296,6 +367,7 @@ impl Checkpoint {
         if let Some(key) = &self.key {
             Self::save(key, media);
         }
+        clear_tube(media);
         reset_presentation(media);
         for kind in Self::EVENTS {
             let _ = media
@@ -313,8 +385,14 @@ pub struct Player(
     pub(super) HtmlVideoElement,
     Option<Checkpoint>,
     Option<web_sys::HtmlElement>,
+    pub(crate) Option<super::radio_audio::RadioAudio>,
 );
 impl Player {
+    #[cfg(not(feature = "static-site"))]
+    pub fn output_volume(&self) -> f32 {
+        self.1.as_ref().map_or(1., |c| c.output.get())
+    }
+
     fn play(media: &HtmlVideoElement) {
         // Start within the user gesture. Exiting fullscreen or tapping
         // Pause during buffering can cancel this promise before it settles.
@@ -360,10 +438,11 @@ impl Player {
             .map_err(|_| err)?
             .dyn_into()
             .map_err(|_| err)?;
-        let playlist = src
-            .split('?')
-            .next()
-            .is_some_and(|s| s.to_ascii_lowercase().ends_with(".m3u8"));
+        let playlist = item.plan["mimeType"] == "application/vnd.apple.mpegurl"
+            || src
+                .split('?')
+                .next()
+                .is_some_and(|s| s.to_ascii_lowercase().ends_with(".m3u8"));
         let needs_hls = playlist
             && video
                 .can_play_type("application/vnd.apple.mpegurl")
@@ -419,18 +498,27 @@ impl Player {
         #[cfg(feature = "static-site")]
         if needs_hls {
             start_stream(&video, src);
-            return Ok(Self(video, checkpoint, return_focus));
+            return Ok(Self(video, checkpoint, return_focus, None));
+        }
+        let radio = (item.shelf == Shelf::Radio)
+            .then(super::radio_audio::RadioAudio::open)
+            .flatten();
+        if radio.is_some() && !playlist {
+            video.set_cross_origin(Some("anonymous"));
         }
         video.set_src(src);
-        if cinema {
+        if cinema || item.shelf == Shelf::Radio {
             // Keep the native decoder and caption controls in Bluefin.
             // The viewer can still explicitly present the video fullscreen.
             Self::play(&video);
         }
-        Ok(Self(video, checkpoint, return_focus))
+        Ok(Self(video, checkpoint, return_focus, radio))
     }
     pub fn toggle(&self) {
         if self.0.paused() {
+            if let Some(audio) = &self.3 {
+                audio.resume();
+            }
             Self::play(&self.0);
         } else {
             let _ = self.0.pause();
@@ -567,6 +655,22 @@ pub fn save_sources(
     notify_host("bluefin-preferences");
     Ok(())
 }
+const SHELVES: &str = "bluefin.gpui.shelves.v1";
+pub fn shelf_layout() -> Vec<String> {
+    store()
+        .ok()
+        .and_then(|s| s.get_item(SHELVES).ok().flatten())
+        .filter(|s| s.len() <= 12288)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+pub fn save_shelves(order: &[String]) -> Result<(), String> {
+    remember(
+        SHELVES,
+        &serde_json::json!(order).to_string(),
+        "Shelf layout could not be saved",
+    )
+}
 pub fn save_order(order: &[String]) -> Result<(), String> {
     remember(
         "bluefin.gpui.navigation.v1",
@@ -656,6 +760,7 @@ async fn read_json(url: &str, limit: usize, signal: &AbortSignal) -> Result<Valu
 
 pub(super) async fn open_record(url: &str) -> Result<Value, String> {
     if !(url.starts_with("https://en.wikipedia.org/w/api.php?")
+        || url.starts_with("https://all.api.radio-browser.info/json/stations/search?")
         || url.starts_with("https://query.wikidata.org/sparql?"))
     {
         return Err("Invalid catalog".into());
@@ -899,6 +1004,9 @@ impl LibraryVideo {
         let _ = media
             .style()
             .set_property("touch-action", "pan-x pinch-zoom");
+        if tile.screen_media() {
+            let _ = media.set_attribute("data-before-set", &media.style().css_text());
+        }
         let checkpoint = Checkpoint::attach(&media, tile)?;
         checkpoint.observe(media.clone(), true, cx);
         Some(Self(media, checkpoint))
@@ -906,6 +1014,11 @@ impl LibraryVideo {
 }
 impl Drop for LibraryVideo {
     fn drop(&mut self) {
+        reset_presentation(&self.0);
+        if let Some(style) = self.0.get_attribute("data-before-set") {
+            let _ = self.0.set_attribute("style", &style);
+            let _ = self.0.remove_attribute("data-before-set");
+        }
         self.1.detach(&self.0);
     }
 }
@@ -930,7 +1043,7 @@ impl Checkpoint {
                                 !library && current.0 == media
                             }
                             Some(super::instance::Player::Library(..)) => library,
-                            None => false,
+                            None => ui.video_element().is_some_and(|v| v == media),
                         };
                         if active {
                             if (media.error().is_some()
@@ -942,6 +1055,7 @@ impl Checkpoint {
                             }
                             match update {
                                 Update::State => (),
+                                Update::View(direction) => ui.room.change(direction),
                                 Update::Exit => ui.dismiss_video = true,
                                 Update::Gesture(drag) => ui.slide.input(drag, super::motion::now()),
                             }
@@ -958,34 +1072,113 @@ impl Checkpoint {
     }
 }
 
-// Move the browser's existing video surface with the GPUI card. Copying
-// video into the drawing canvas would lose native caption and HDR support.
+// This is a noninteractive optical layer. The video retains its own surface,
+// controls, subtitles, full screen, HDR and picture-in-picture support.
+pub(super) fn clear_tube(video: &HtmlVideoElement) {
+    if video.has_attribute("data-bluefin-tube") {
+        let _ = video.remove_attribute("data-bluefin-tube");
+        let _ = video.style().remove_property("clip-path");
+        let _ = video.style().remove_property("filter");
+        if let Some(e) = video
+            .owner_document()
+            .and_then(|d| d.get_element_by_id("bluefin-tube-glass"))
+        {
+            e.remove();
+        }
+    }
+}
+pub(super) fn set_tube(
+    video: &HtmlVideoElement,
+    raster: Option<super::room::Raster>,
+    curved: bool,
+) {
+    let Some(doc) = video.owner_document() else {
+        return;
+    };
+    let style = video.style();
+    if doc.fullscreen_element().is_some()
+        || style
+            .get_property_value("scale")
+            .is_ok_and(|s| !s.is_empty())
+    {
+        clear_tube(video);
+        return;
+    }
+    let glass = doc.get_element_by_id("bluefin-tube-glass").or_else(|| {
+        let e = doc.create_element("div").ok()?;
+        e.set_id("bluefin-tube-glass");
+        // Fixed local SVG with a small displacement map. No station or
+        // user data enters this markup and there is no canvas pixel readback.
+        e.set_inner_html(include_str!("../assets/tube.svg"));
+        e.set_attribute("aria-hidden", "true").ok()?;
+        doc.body()?.append_child(&e).ok()?;
+        Some(e)
+    });
+    let Some(glass) = glass.and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else {
+        return;
+    };
+    let _ = video.set_attribute("data-bluefin-tube", "");
+    let clip = "inset(0 round 7% / 10%)";
+    let _ = style.set_property("clip-path", clip);
+    if curved {
+        let _ = style.set_property("filter", "url(#bluefin-bow)");
+    } else {
+        let _ = style.remove_property("filter");
+    }
+    // Piecewise cosine over one pitch. The browser tiles this layer, so
+    // no CPU loop runs over frames or reads a single pixel of video.
+    let lines = raster.map_or_else(String::new, |r| {
+        let pitch=r.pitch;
+        let half=pitch*0.5;
+        let a=r.shade;
+        let q=a*0.5;
+        format!("repeating-linear-gradient(180deg,rgba(0,0,0,{a:.4}) 0,rgba(0,0,0,{q:.4}) {:.4}px,transparent {half:.4}px,rgba(0,0,0,{q:.4}) {:.4}px,rgba(0,0,0,{a:.4}) {pitch:.4}px),",pitch*0.25,pitch*0.75)
+    });
+    let css = glass.style();
+    let _ = css.set_property("position", "fixed");
+    let _ = css.set_property("pointer-events", "none");
+    let _ = css.set_property("transform", "translateY(-50%)");
+    let _ = css.set_property("z-index", "11");
+    let _ = css.set_property("clip-path", clip);
+    let _=css.set_property("background",&format!("{lines}radial-gradient(ellipse 80% 82% at 50% 50%,transparent 47%,rgba(6,16,22,.12) 75%,rgba(2,6,9,.65) 90%),radial-gradient(ellipse 76% 32% at 32% -8%,rgba(255,255,255,.23),transparent 98%)"));
+    for key in ["left", "top", "width", "height"] {
+        if let Ok(value) = style.get_property_value(key) {
+            let _ = css.set_property(key, &value);
+        }
+    }
+}
+
 fn reset_presentation(video: &HtmlVideoElement) {
     let css = video.style();
+    let _ = css.remove_property("pointer-events");
     let _ = css.remove_property("translate");
     let _ = css.remove_property("border-radius");
     let _ = css.remove_property("scale");
     let _ = css.remove_property("transform-origin");
 }
 impl super::Bluefin {
-    pub(super) fn move_video(&self, y: f32, radius: f32, scale: f32) {
-        let video = match &self.player {
-            Some(super::instance::Player::Public(player)) => &player.0,
-            _ => match &self.library_video {
-                Some(player) => &player.0,
-                None => return,
-            },
+    pub(super) fn video_element(&self) -> Option<HtmlVideoElement> {
+        let element = match self.player.as_ref().or_else(|| self.docked_player())? {
+            super::instance::Player::Public(p) => &p.0,
+            _ => &self.library_video.as_ref()?.0,
+        };
+        (!element.hidden()).then(|| element.clone())
+    }
+    pub(super) fn move_video(&self, y: f32, radius: f32, scale: f32, x: f32) {
+        let Some(video) = self.video_element() else {
+            return;
         };
         if video.hidden() {
             return;
         }
-        if y == 0. {
-            reset_presentation(video);
+        if scale == 1. && y == 0. {
+            reset_presentation(&video);
         } else {
+            clear_tube(&video);
             let css = video.style();
             let _ = css.set_property("scale", &format!("{scale:.5}"));
             let _ = css.set_property("transform-origin", "50% 0");
-            let _ = css.set_property("translate", &format!("0 {y:.2}px"));
+            let _ = css.set_property("translate", &format!("{x:.2}px {y:.2}px"));
             let _ = css.set_property("border-radius", &format!("{radius:.2}px"));
         }
     }

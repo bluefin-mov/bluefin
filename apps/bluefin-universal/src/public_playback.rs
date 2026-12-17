@@ -180,7 +180,7 @@ impl Source {
                 live_stream: None,
                 method: "Public library".into(),
                 hls,
-                live: field("kind") == "tvChannel",
+                live: field("kind") == "tvChannel" || field("sourceId") == "radio-browser",
                 offset: 0.0,
                 selection: Selection::default(),
                 tracks: vec![],

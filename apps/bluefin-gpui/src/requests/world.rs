@@ -76,8 +76,20 @@ fn topics(shelf: Shelf) -> &'static [&'static str] {
             "Biography",
             "History",
             "Science",
+            "Poetry",
+            "Adventure",
+            "Science Fiction",
+            "Romance",
         ],
-        Shelf::Podcasts => &["Explore", "Comedy", "News", "History", "Sports", "Science"],
+        Shelf::Radio => radio::TOPICS,
+        Shelf::Podcasts => &[
+            "Featured shows",
+            "Comedy",
+            "News",
+            "History",
+            "Sports",
+            "Science",
+        ],
         _ => &[],
     }
 }
@@ -89,7 +101,7 @@ impl Browse {
 
     fn query(self) -> Option<String> {
         let topic = match *topics(self.shelf).get(self.topic)? {
-            "All genres" | "Explore" | "Albums" | "Songs" => "",
+            "All genres" | "Featured shows" | "Albums" | "Songs" => "",
             "Netflix" => "Netflix",
             "Universal" => "Universal Pictures",
             "Disney" => "Walt Disney Pictures",
@@ -123,6 +135,23 @@ impl Browse {
             return Some(format!(
                 r#"hastemplate:"Infobox {kind}" "{topic}" insource:/{field}[^\n=]*=[^\n]*{term}/i"#
             ));
+        }
+        if self.shelf.cinema() && self.topic > 0 {
+            let phrase = match (self.shelf, topic) {
+                (Shelf::Movies, "Animation") => "animated film".to_string(),
+                (Shelf::Movies, "Romance") => "romantic".to_string(),
+                (Shelf::Movies, "Documentary") => "documentary film".to_string(),
+                (Shelf::Movies, t) => format!("{t} film"),
+                (Shelf::Series, "Animation") => "animated television series".to_string(),
+                (Shelf::Series, "Reality") => "reality television".to_string(),
+                (Shelf::Series, t) => format!("{t} television series"),
+                _ => unreachable!(),
+            };
+            return Some(
+                format!(r#"hastemplate:"Infobox {kind}" "{phrase}" "#)
+                    .trim_end()
+                    .into(),
+            );
         }
         let prefix = if self.shelf == Shelf::Podcasts {
             "podcast "
@@ -200,34 +229,151 @@ impl Browse {
     }
 }
 
+// Keep one copy of each tile. The same title can belong to several topics,
+// without duplicating playback plans or splitting its detail / resume state.
+pub(super) struct Section {
+    name: &'static str,
+    members: Vec<usize>,
+    next: Option<u32>,
+    job: Option<instance::Job<catalog::Page>>,
+    archive: Option<host::Pending>,
+    cursor: Option<String>,
+    failed: bool,
+}
+impl Section {
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.archive.is_some()
+    }
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            members: vec![],
+            next: Some(0),
+            job: None,
+            archive: None,
+            cursor: None,
+            failed: false,
+        }
+    }
+}
 impl Directory {
-    fn load_world(&mut self, page: Browse, country: Option<CountryCode>) {
-        self.rows.clear();
-        self.world = Some(page);
-        self.open_next = None;
-        self.status = "Finding titles…".into();
-        self.metadata = Some(instance::run(page.fetch(country)));
+    fn start(&mut self, topic: usize, prefs: &Availability) -> bool {
+        let Some(mut page) = self.world else {
+            return false;
+        };
+        if self.sections.iter().filter(|s| s.busy()).count() >= 2 {
+            return false;
+        }
+        let Some(section) = self.sections.get_mut(topic) else {
+            return false;
+        };
+        let Some(offset) = section.next else {
+            return false;
+        };
+        if section.busy() {
+            return false;
+        }
+        page.topic = topic;
+        page.offset = offset;
+        let market = self.market.clone();
+        section.failed = false;
+        if page.store()
+            && prefs.source_enabled(editions::ARCHIVE)
+            && editions::TOPICS.contains(&section.name)
+            && (topic != 0 || !prefs.source_enabled(apple::BOOKS))
+        {
+            match editions::request(prefs, page.shelf, section.name, section.cursor.as_deref())
+                .and_then(host::edition)
+            {
+                Ok(job) => section.archive = Some(job),
+                Err(_) => section.failed = true,
+            }
+            return true;
+        }
+        section.job = Some(if page.shelf == Shelf::Radio {
+            instance::run(radio::fetch(
+                section.name,
+                offset,
+                market,
+                self.query.clone(),
+            ))
+        } else {
+            instance::run(page.fetch(market))
+        });
+        true
     }
 
-    pub(super) fn world_tick(
-        &mut self,
-        item: Option<&Tile>,
-        country: Option<CountryCode>,
-        prefs: &Availability,
-        cx: &mut Context<Bluefin>,
-    ) {
-        self.update_public(item, country, cx);
-        self.rows.retain(|t| prefs.permits(t));
+    fn poll_sections(&mut self, prefs: &Availability, cx: &mut Context<Bluefin>) {
+        for section in &mut self.sections {
+            let reply = if let Some(job) = &mut section.archive {
+                job.notify_on_completion(cx);
+                let Some(result) = job.poll() else { continue };
+                section.archive = None;
+                result
+                    .and_then(|body| {
+                        editions::convert(
+                            prefs,
+                            self.world.unwrap().shelf,
+                            section.cursor.as_deref(),
+                            &body,
+                        )
+                    })
+                    .map(|(rows, next)| {
+                        section.cursor = next;
+                        (
+                            rows,
+                            section
+                                .cursor
+                                .as_ref()
+                                .and_then(|_| section.next?.checked_add(1)),
+                        )
+                    })
+            } else if let Some(job) = &mut section.job {
+                job.notify_on_completion(cx);
+                let Some(reply) = job.poll() else { continue };
+                section.job = None;
+                reply
+            } else {
+                continue;
+            };
+            let Ok((rows, next)) = reply else {
+                section.failed = true;
+                continue;
+            };
+            section.next = next.filter(|n| Some(*n) > section.next);
+            for tile in rows.into_iter().filter(|t| prefs.permits(t)) {
+                let idx = self
+                    .rows
+                    .iter()
+                    .position(|t| t.id == tile.id && t.source == tile.source)
+                    .unwrap_or_else(|| {
+                        self.rows.push(tile);
+                        self.rows.len() - 1
+                    });
+                if !section.members.contains(&idx) {
+                    section.members.push(idx);
+                }
+            }
+        }
     }
 
     pub fn next_world(&self) -> Option<u32> {
-        self.world.and(self.open_next)
+        self.sections
+            .first()
+            .filter(|s| !s.busy())
+            .and_then(|s| s.next)
     }
 }
 
 impl Bluefin {
     pub(crate) fn world_shelf(&self) -> Option<Shelf> {
         let shelf = self.shelf;
+        if shelf == Shelf::Radio {
+            return self
+                .preferences
+                .source_enabled(radio::SOURCE)
+                .then_some(shelf);
+        }
         let source = if matches!(shelf, Shelf::Books | Shelf::Audiobooks) {
             apple::BOOKS
         } else {
@@ -235,10 +381,14 @@ impl Bluefin {
         };
         (!self.my_library()
             && !topics(shelf).is_empty()
+            && self.category.is_empty()
+            && self.source.is_empty()
             && self.parent.is_none()
             && self.query.is_empty()
             && self.marked.is_none()
-            && self.preferences.source_enabled(source)
+            && (self.preferences.source_enabled(source)
+                || (editions::index(shelf).is_some()
+                    && self.preferences.source_enabled(editions::ARCHIVE)))
             && (shelf != Shelf::Podcasts || self.preferences.source_enabled(podcasts::SOURCE))
             && editions::index(shelf).is_none_or(|i| self.editions[i].topic.is_empty()))
         .then_some(shelf)
@@ -254,6 +404,7 @@ impl Bluefin {
         let country = self.market_hint.country(&self.preferences.country);
         if state.world.is_none_or(|page| page.shelf != shelf)
             || state.market != country
+            || (shelf == Shelf::Radio && self.query.trim().is_empty() && !state.query.is_empty())
             || !match (&owner, &state.owner) {
                 (Some(a), Some(b)) => a.same(b),
                 (None, None) => true,
@@ -266,104 +417,223 @@ impl Bluefin {
             *state = Directory {
                 owner,
                 market: country.clone(),
-                ..Default::default()
-            };
-            state.load_world(
-                Browse {
+                world: Some(Browse {
                     shelf,
                     topic: 0,
                     offset: 0,
-                },
-                country.clone(),
-            );
+                }),
+                sections: topics(shelf)
+                    .iter()
+                    .filter(|name| {
+                        editions::index(shelf).is_none()
+                            || self.preferences.source_enabled(apple::BOOKS)
+                            || editions::TOPICS.contains(name)
+                    })
+                    .map(|name| Section::new(name))
+                    .collect(),
+                ..Default::default()
+            };
+            if self.shelves.mode(shelf, topics(shelf)[0]) != 0 {
+                state.start(0, &self.preferences);
+            }
         }
-        state.world_tick(self.detail.as_ref(), country, &self.preferences, cx);
+        state.poll_sections(&self.preferences, cx);
+        state.update_public(self.detail.as_ref(), country, cx);
     }
 
-    pub(crate) fn world_page(&mut self, topic: Option<usize>, offset: u32, cx: &mut Context<Self>) {
-        let Some(mut page) = self.requests.world else {
-            return;
-        };
-        if self.world_shelf() != Some(page.shelf) {
+    pub(crate) fn search_radio(&mut self, cx: &mut Context<Self>) {
+        let term = self.query.trim();
+        if self.world_shelf() != Some(Shelf::Radio)
+            || !(2..=100).contains(&term.chars().count())
+            || term.chars().any(char::is_control)
+        {
             return;
         }
-        if let Some(topic) = topic {
-            page.topic = topic;
-        }
-        page.offset = offset;
-        self.requests.load_world(page, self.requests.market.clone());
-        self.selected = 0;
-        self.category.clear();
-        self.source.clear();
+        let state = &mut self.requests;
+        state.query = term.to_owned();
+        state.rows.clear();
+        state.sections = vec![Section::new("Station results")];
+        state.start(0, &self.preferences);
+        self.searching = false;
         self.reset_scroll();
         self.changed(cx);
     }
 
-    pub(crate) fn world_controls(
+    pub(crate) fn world_groups<'a>(&'a self, groups: &mut Vec<(String, Vec<&'a Tile>)>) {
+        if self.world_shelf().is_none() || self.requests.world.is_none_or(|w| w.shelf != self.shelf)
+        {
+            return;
+        }
+        for (_, rows) in groups.iter_mut() {
+            // The per-topic index below owns these entries. Keep locally
+            // browsed editions from the same publisher in their own rows.
+            let remote = self.requests.rows.as_ptr_range();
+            rows.retain(|t| !remote.contains(&std::ptr::from_ref(*t)));
+        }
+        groups.retain(|(_, r)| !r.is_empty());
+        let mut at = groups
+            .iter()
+            .take_while(|(n, _)| matches!(n.as_str(), "Continue" | "Following" | "Favorite songs"))
+            .count();
+        if self.shelf == Shelf::Podcasts && at < groups.len() {
+            at += 1;
+        }
+        if self.shelf.cinema() && !self.television {
+            let mut watch = Vec::new();
+            groups.retain_mut(|(name, items)| {
+                if name == "Continue"
+                    || !items
+                        .iter()
+                        .all(|t| t.action == Action::Play || series::direct(t))
+                {
+                    return true;
+                }
+                watch.append(items);
+                false
+            });
+            if !watch.is_empty() {
+                groups.insert(at, ("Watch now".into(), watch));
+            }
+        }
+        for (index, section) in self.requests.sections.iter().enumerate() {
+            let mut items: Vec<_> = section
+                .members
+                .iter()
+                .filter_map(|&i| self.requests.rows.get(i))
+                .collect();
+            if let Some(pos) = groups.iter().position(|(name, _)| name == section.name) {
+                let (_, mut local) = groups.remove(pos);
+                local.append(&mut items);
+                items = local;
+                if pos < at {
+                    at -= 1;
+                }
+            }
+            if index == 0 || self.shelf.cinema() || self.shelf == Shelf::Radio {
+                groups.insert(at, (section.name.into(), items));
+                at += 1;
+                if index == 0 && groups.get(at).is_some_and(|g| g.0 == "Watch now") {
+                    at += 1;
+                }
+            } else {
+                groups.push((section.name.into(), items));
+            }
+        }
+    }
+
+    pub(crate) fn world_page(&mut self, topic: Option<usize>, offset: u32, cx: &mut Context<Self>) {
+        let i = topic.unwrap_or_default();
+        if self.world_shelf().is_some()
+            && self
+                .requests
+                .sections
+                .get(i)
+                .is_some_and(|s| s.next == Some(offset))
+            && self.requests.start(i, &self.preferences)
+        {
+            self.changed(cx);
+        }
+    }
+
+    // Paint observes the clipped viewport. Never drain the whole catalog on
+    // a scroll tick. The trailing button remains available for retries and
+    // continuation when a filter yields no matching titles.
+    pub(crate) fn topic_footer(
         &self,
+        name: &str,
+        near_end: bool,
         ink: u32,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        let page = self
+    ) -> Option<gpui::Div> {
+        let (idx, section) = self
             .requests
-            .world
-            .filter(|p| self.world_shelf() == Some(p.shelf))?;
+            .sections
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.name == name)?;
+        let offset = section.next?;
         let mut bar = div()
-            .id("explore-topics")
+            .relative()
             .flex()
-            .flex_none()
+            .items_center()
             .gap_2()
-            .w_full()
-            .min_w_0()
-            .overflow_x_scroll()
-            .restrict_scroll_to_axis();
-        for (i, name) in topics(page.shelf).iter().enumerate() {
+            .h(px(44.))
+            .flex_none()
+            .w_full();
+        if section.busy() {
+            return Some(bar.child(div().text_sm().child("Loading…")));
+        }
+        let label = if section.failed { "Retry" } else { "Load more" };
+        let key = section.name;
+        bar = bar.child(self.button("topic-more", label, ink).on_click(cx.listener(
+            move |ui, _, _, cx| {
+                ui.world_page(Some(idx), offset, cx);
+            },
+        )));
+        if section.failed {
+            bar = bar.child(div().text_sm().child("Couldn’t load this shelf."));
+        } else if (offset == 0 || near_end)
+            && self.requests.sections.iter().filter(|s| s.busy()).count() < 2
+        {
+            let owner = cx.weak_entity();
+            let shelf = self.shelf;
             bar = bar.child(
-                self.button(name, *name, ink)
-                    .when(i == page.topic, |b| {
-                        b.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.world_page(Some(i), 0, cx))),
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |b, _, w, cx| {
+                        let clip = w.content_mask().bounds;
+                        if b.top() > clip.bottom() + px(520.) || b.bottom() < clip.top() - px(80.) {
+                            return;
+                        }
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |ui, cx| {
+                                if ui.shelf == shelf
+                                    && ui
+                                        .requests
+                                        .sections
+                                        .get(idx)
+                                        .is_some_and(|s| s.name == key && !s.failed)
+                                    && ui.shelves.mode(shelf, key) != 0
+                                {
+                                    ui.world_page(Some(idx), offset, cx);
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
             );
         }
         Some(bar)
     }
-
-    pub(crate) fn world_navigation(&self, ink: u32, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let page = self
+    pub(crate) fn radio_presets(&self, name: &str) -> Vec<Tile> {
+        self.requests
+            .sections
+            .iter()
+            .find(|s| s.name == name)
+            .into_iter()
+            .flat_map(|s| &s.members)
+            .filter_map(|&i| self.requests.rows.get(i))
+            .filter(|t| t.shelf == Shelf::Radio)
+            .cloned()
+            .collect()
+    }
+    pub(crate) fn first_station(&self, name: &str) -> Option<&Tile> {
+        let i = *self
             .requests
-            .world
-            .filter(|p| self.world_shelf() == Some(p.shelf))?;
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .flex_none()
-            .w_full();
-        if page.offset > 0 {
-            bar = bar.child(self.button("explore-prev", "Previous page", ink).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.world_page(None, page.offset.saturating_sub(open::BATCH), cx)
-                }),
-            ));
-        }
-        if !self.requests.status.is_empty() {
-            bar = bar.child(div().text_sm().child(self.requests.status.clone()));
-        } else if self.requests.rows.is_empty() {
-            bar = bar.child(div().text_sm().child("No matching titles on this page."));
-        }
-        if self.requests.status == open::OFFLINE {
-            bar = bar.child(self.button("explore-retry", "Retry", ink).on_click(
-                cx.listener(move |this, _, _, cx| this.world_page(None, page.offset, cx)),
-            ));
-        } else if let Some(offset) = self.requests.next_world() {
-            bar = bar.child(
-                self.button("explore-next", format!("More {}", page.shelf.title()), ink)
-                    .on_click(cx.listener(move |this, _, _, cx| this.world_page(None, offset, cx))),
-            );
-        }
-        Some(bar)
+            .sections
+            .iter()
+            .find(|s| s.name == name)?
+            .members
+            .first()?;
+        self.requests
+            .rows
+            .get(i)
+            .filter(|t| t.shelf == Shelf::Radio)
+    }
+    pub(crate) fn topic_name(&self, name: &str) -> bool {
+        self.requests.sections.iter().any(|s| s.name == name)
     }
 }
 

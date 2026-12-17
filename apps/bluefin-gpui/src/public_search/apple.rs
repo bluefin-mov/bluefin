@@ -19,6 +19,7 @@ pub(crate) fn url(shelf: Shelf, term: &str, country: &str, limit: usize) -> Resu
         .append_pair("country", country)
         .append_pair("media", media)
         .append_pair("entity", media)
+        .append_pair("explicit", "No")
         .append_pair("limit", &limit.to_string());
     Ok(url)
 }

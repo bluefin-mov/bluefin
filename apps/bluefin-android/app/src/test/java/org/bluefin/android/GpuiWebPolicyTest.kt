@@ -12,6 +12,19 @@ class GpuiWebPolicyTest {
     private val policy = GpuiWebPolicy("")
     private val local = "https://appassets.androidplatform.net"
 
+    @Test fun radioStationsRequirePublicMediaDestinations() {
+        val catalog = "https://all.api.radio-browser.info/json/stations/search?hidebroken=true&limit=100&offset=0&order=votes&reverse=true&name=FM"
+        assertSame(GpuiRoute.NETWORK, policy.route(catalog, "GET", false))
+        assertSame(GpuiRoute.DENY, policy.route("$catalog&extra=1", "GET", false))
+        val station = "https://stream.example.org/fm"
+        assertSame(GpuiRoute.NETWORK, policy.route(station, "GET", false, destination = "video"))
+        assertSame(GpuiRoute.DENY, policy.route(station, "GET", false))
+        assertSame(GpuiRoute.DENY, policy.route(station, "GET", false, destination = "script"))
+        assertSame(GpuiRoute.DENY, policy.route(station, "GET", true, destination = "video"))
+        assertSame(GpuiRoute.DENY, policy.route(station, "GET", false, setOf("Cookie"), "video"))
+        assertSame(GpuiRoute.DENY, policy.route("https://127.0.0.1/fm", "GET", false, destination = "audio"))
+    }
+
     @Test fun publicCreditsAreReadOnlyAndNeverCarryCredentials() {
         val api = "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&origin=*&pageids=30007"
         val graph = "https://query.wikidata.org/sparql?format=json&query=SELECT+DISTINCT+%3Fitem"
@@ -323,6 +336,7 @@ class GpuiWebPolicyTest {
         assertTrue("script-src 'self' 'wasm-unsafe-eval' 'sha256-$hash';" in document.csp)
         val expectedConnections = setOf(
             "'self'", "https://video.blender.org/lazy-static/thumbnails/",
+            "https://all.api.radio-browser.info/json/stations/search",
             "https://en.wikipedia.org/w/api.php", "https://query.wikidata.org/sparql",
             "https://upload.wikimedia.org/wikipedia/", "https://thumb.wikimedia.org/wikipedia/",
             "https://i.ytimg.com/vi/", "https://a.espncdn.com/i/teamlogos/",

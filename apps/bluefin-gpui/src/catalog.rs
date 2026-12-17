@@ -22,6 +22,7 @@ pub enum Shelf {
     Sports,
     YouTube,
     Podcasts,
+    Radio,
     Settings,
     More,
 }
@@ -71,11 +72,12 @@ impl Shelf {
             Self::Sports => "Sports",
             Self::YouTube => "YouTube",
             Self::Podcasts => "Podcasts",
+            Self::Radio => "Radio",
             Self::More => "More…",
         }
     }
 }
-pub const TABS: [Shelf; 14] = [
+pub const TABS: [Shelf; 15] = [
     Shelf::Home,
     Shelf::Movies,
     Shelf::Series,
@@ -87,6 +89,7 @@ pub const TABS: [Shelf; 14] = [
     Shelf::Collections,
     Shelf::YouTube,
     Shelf::Podcasts,
+    Shelf::Radio,
     Shelf::Search,
     Shelf::Sources,
     Shelf::Settings,

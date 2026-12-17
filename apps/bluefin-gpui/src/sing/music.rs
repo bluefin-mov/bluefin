@@ -329,13 +329,16 @@ impl Bluefin {
 
     #[cfg(not(target_os = "tvos"))]
     pub(crate) fn landing_player(&self, width: f32, cx: &Context<Self>) -> Option<gpui::Div> {
-        Some(
-            self.music
-                .mini(self.playing.as_ref()?, &self.music_output()?, width, cx),
-        )
+        let tile = self.playing.as_ref()?;
+        Some(if let Some(out) = self.music_output() {
+            self.music.mini(tile, &out, width, cx)
+        } else {
+            self.compact_player(tile, self.player.as_ref()?, false, cx)
+        })
     }
 
-    fn dock_music(&mut self) {
+    pub(crate) fn dock_music(&mut self) {
+        self.presented = false;
         self.pull = Default::default();
         self.slide = Default::default();
         if let (Some(player), Some(tile)) = (self.player.take(), self.playing.take()) {
@@ -354,6 +357,21 @@ impl Bluefin {
         }
     }
 
+    pub(crate) fn toggle_docked(&self) {
+        if let Some(d) = &self.music.dock {
+            d.player.toggle();
+        }
+    }
+    pub(crate) fn restore_player(&mut self) {
+        self.expand_music();
+        #[cfg(target_family = "wasm")]
+        self.move_video(0., 0., 1., 0.);
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn docked_player(&self) -> Option<&instance::Player> {
+        self.music.dock.as_deref().map(|d| &d.player)
+    }
     fn expand_music(&mut self) {
         if let Some(dock) = self.music.dock.take() {
             self.player = Some(dock.player);
@@ -380,6 +398,10 @@ impl Bluefin {
             };
             if signed_out || self.player.is_some() || self.attached.starting() {
                 // Drop the previous account's private art and player together.
+                #[cfg(target_family = "wasm")]
+                {
+                    self.library_video = None;
+                }
                 self.music = Music::default();
                 self.sing = Panel::default();
                 return;
@@ -553,8 +575,11 @@ impl Bluefin {
             self.expand_music();
         }
         match button {
+            Button::Collapse if !self.television && !motion::reduced(cx) => self
+                .slide
+                .input(dismiss::Drag::Release(true), motion::now()),
             Button::Collapse => self.dock_music(),
-            Button::Expand => (),
+            Button::Expand => self.restore_player(),
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Button::Share => host::share(),
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -684,14 +709,15 @@ impl Bluefin {
         if !self.music.docked() {
             return page;
         }
-        let Some(out) = self.music_output() else {
-            return page;
+        let mini = if let Some(out) = self.music_output() {
+            self.prepare_music(&out, cx);
+            let tile = &self.music.dock.as_ref().unwrap().tile;
+            self.music
+                .mini(tile, &out, visible_area(w).size.width.into(), cx)
+        } else {
+            let dock = self.music.dock.as_ref().unwrap();
+            self.compact_player(&dock.tile, &dock.player, true, cx)
         };
-        self.prepare_music(&out, cx);
-        let tile = &self.music.dock.as_ref().unwrap().tile;
-        let mini = self
-            .music
-            .mini(tile, &out, visible_area(w).size.width.into(), cx);
         div()
             .flex()
             .flex_col()
@@ -708,7 +734,14 @@ impl Bluefin {
                     .overflow_hidden()
                     .child(page),
             )
-            .child(mini)
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .child(mini)
+                    .child(self.mini_gesture(cx)),
+            )
             .into_any_element()
     }
 }

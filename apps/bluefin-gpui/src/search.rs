@@ -172,7 +172,7 @@ impl Bluefin {
     }
     pub(super) fn refine_results(&self, rows: &mut Vec<&Tile>) {
         let mut seen = HashSet::new();
-        rows.retain(|r| seen.insert((r.source.clone(), r.id.clone())));
+        rows.retain(|r| seen.insert((r.source.as_str(), r.id.as_str())));
         // A directory can return both an audio feed and an otherwise identical
         // video feed. Keep distinct artwork, editions and publisher identities.
         let mut shows = HashSet::new();
@@ -301,6 +301,9 @@ impl Bluefin {
         self.changed(cx);
     }
     pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
+        if self.shelf == Shelf::Radio {
+            return self.search_radio(cx);
+        }
         if self.open_catalog_label() == Some("Search Wikipedia") {
             self.start_catalog(cx);
         }

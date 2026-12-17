@@ -62,7 +62,21 @@ pub(super) struct Viewport {
     previous: Pixels,
 }
 
+pub(super) fn vertical_space(count: usize, height: f32) -> gpui::Div {
+    div().flex_none().h(px(count as f32 * (height + GAP) - GAP))
+}
 impl Viewport {
+    pub fn lines(&self, rail: Bounds<Pixels>, count: usize, height: f32) -> Range<usize> {
+        if rail.size.width <= px(0.) {
+            return 0..count.min(10);
+        }
+        let offset = f32::from(self.bounds.top() - rail.top() - self.offset + self.previous);
+        let first = ((offset - 300.) / (height + GAP)).floor() as usize;
+        let last =
+            ((offset + f32::from(self.bounds.size.height) + 300.) / (height + GAP)).ceil() as usize;
+        first.min(count)..last.min(count)
+    }
+
     // Rail bounds already include the page's last painted offset. Direct
     // children in bounds_for_item are measured before scrolling instead.
     pub fn distant(&self, bounds: Bounds<Pixels>, rail: bool) -> bool {
@@ -142,7 +156,13 @@ impl Bluefin {
 /// Navigation uses the same grouping, ranking and geometry as the drawn page.
 /// Retain the selected identity if a provider inserts titles ahead of it.
 impl Bluefin {
-    pub(super) fn grouped<'a>(&self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
+    pub(super) fn grouped<'a>(&'a self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
+        let mut groups = self.display_groups(tiles);
+        groups.retain(|(_, items)| !items.is_empty());
+        groups
+    }
+    // Empty slots reserve space while a page loads, but are never focus targets.
+    pub(super) fn display_groups<'a>(&'a self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
         let mut groups = crate::catalog::shelves(tiles, self.shelf);
         if let Some(i) = groups.iter().position(|(_, rows)| {
             rows.first().is_some_and(|t| {
@@ -216,6 +236,8 @@ impl Bluefin {
                 }
             }
         }
+        self.world_groups(&mut groups);
+        self.shelves.sort(self.shelf, &mut groups, |g| &g.0);
         groups
     }
 
@@ -249,7 +271,10 @@ impl Bluefin {
             return false;
         }
         let tiles = self.results();
-        let rows = self.grouped(&tiles);
+        let mut rows = self.grouped(&tiles);
+        rows.retain(|(name, r)| {
+            !r.is_empty() && (self.television || self.shelves.mode(self.shelf, name) != 0)
+        });
         let current = self.rail_focus.as_ref().and_then(|target| {
             rows.iter().enumerate().find_map(|(row, (_, items))| {
                 items
@@ -415,7 +440,8 @@ pub(super) fn is_book(items: &[&Tile]) -> bool {
             t.category != "MusicVideo"
                 && matches!(
                     t.shelf,
-                    crate::Shelf::Books
+                    crate::Shelf::Radio
+                        | crate::Shelf::Books
                         | crate::Shelf::Audiobooks
                         | crate::Shelf::Podcasts
                         | crate::Shelf::Music
