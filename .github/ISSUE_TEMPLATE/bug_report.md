@@ -1,24 +1,17 @@
 ---
 name: Bug report
-about: Something Ferrofin does wrong, or differently from Jellyfin
+about: Report a problem with a Bluefin client or the server
 labels: bug
 ---
 
-**What happened**
-<!-- What you observed. If a Jellyfin client is involved, name it (Wolphin, Swiftfin, jellyfin-web, …). -->
+## What happened
+<!-- Which feature failed and what did you see? -->
 
-**What you expected**
-<!-- If Jellyfin behaves differently on the same input, say so — parity is the contract. -->
+## How to reproduce
+<!-- Give the shortest sequence using public or sample data. Include the app or browser, version and relevant settings. -->
 
-**Steps to reproduce**
-1.
-2.
+## Expected result
+<!-- What observable result would confirm the fix? -->
 
-**Environment**
-- Ferrofin version / image tag:
-- How you run it (docker / helm / `cargo run`):
-- Database: fresh Ferrofin / adopted Jellyfin DB / upgraded from an older Ferrofin
-- ffmpeg present: yes / no
-
-**Logs**
-<!-- Relevant server log lines (set FERROFIN_LOG=debug for more). Redact tokens/paths as needed. -->
+## Optional evidence
+<!-- Remove account details, paths, library names, server addresses, tokens, codes and QR images from logs and screenshots. -->

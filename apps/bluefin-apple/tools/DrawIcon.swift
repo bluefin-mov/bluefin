@@ -102,7 +102,7 @@ func json(_ value: Any, at path: URL) throws {
     try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
     try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]).write(to: path)
 }
-let info: [String: Any] = ["author": "org.glopyglerky.bluefin", "version": 1]
+let info: [String: Any] = ["author": "mov.bluefin.app", "version": 1]
 func platforms(_ root: URL) throws {
 func catalog(_ path: String) throws -> URL {
     let url = root.appendingPathComponent("apps/bluefin-apple/" + path)

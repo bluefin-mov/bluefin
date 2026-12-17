@@ -5,7 +5,7 @@
     <key>keychain-access-groups</key>
     <array>
         <string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-        <string>$(AppIdentifierPrefix)org.glopyglerky.bluefin.shelf-preview</string>
+        <string>$(AppIdentifierPrefix)mov.bluefin.app.shelf-preview</string>
     </array>
 </dict>
 </plist>

@@ -12,6 +12,7 @@ impl Bluefin {
         if !std::mem::take(&mut self.data_pending) {
             return;
         }
+        self.rails.invalidate();
         #[cfg(test)]
         {
             self.data_passes += 1;

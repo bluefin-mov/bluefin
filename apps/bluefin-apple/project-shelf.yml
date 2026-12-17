@@ -13,7 +13,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: TopShelf/SharedKeychain.entitlements
     info:
       properties:
-        BluefinShelfGroup: "$(AppIdentifierPrefix)org.glopyglerky.bluefin.shelf-preview"
+        BluefinShelfGroup: "$(AppIdentifierPrefix)mov.bluefin.app.shelf-preview"
   BluefinTopShelf:
     settings:
       base:
@@ -21,4 +21,4 @@ targets:
         CODE_SIGN_ENTITLEMENTS: TopShelf/SharedKeychain.entitlements
     info:
       properties:
-        BluefinShelfGroup: "$(AppIdentifierPrefix)org.glopyglerky.bluefin.shelf-preview"
+        BluefinShelfGroup: "$(AppIdentifierPrefix)mov.bluefin.app.shelf-preview"

@@ -117,6 +117,10 @@ pub struct TouchId(pub u64);
 /// position, even after the touch moves outside them.
 #[derive(Clone, Debug, Default)]
 pub struct TouchEvent {
+    /// Delay from browser sampling to dispatch. A busy main thread can
+    /// deliver several distinct samples in the same clock tick.
+    #[cfg(target_family = "wasm")]
+    pub sample_age: std::time::Duration,
     /// Which touch this event belongs to.
     pub id: TouchId,
     /// The phase of the touch.

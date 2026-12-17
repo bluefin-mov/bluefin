@@ -5,7 +5,7 @@ import UIKit
 
 /// iOS owns scheduling after suspension. Intent and approvals remain in protected storage.
 @MainActor enum BluefinConnectBackground {
-    private static let identifier = "org.glopyglerky.bluefin.connect-recovery"
+    private static let identifier = "mov.bluefin.app.connect-recovery"
     private static weak var store: LibraryStore?
     private static var registered = false
     private static var continuation: Task<Void, Never>?

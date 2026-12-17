@@ -5,7 +5,7 @@ import Combine
 import SwiftUI
 
 struct BluefinGroupActivity: GroupActivity {
-    static let activityIdentifier = "org.glopyglerky.bluefin.watch"
+    static let activityIdentifier = "mov.bluefin.app.watch"
     /// Hash of credential-free origin. Different users on the same server authenticate separately.
     let serverIdentity: String
     let itemID: String

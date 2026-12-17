@@ -155,6 +155,41 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem('bluefin.browser.v1')), null)
     await page.evaluate(() => delete navigator.credentials.create)
     await unlock()
+    await page.waitForTimeout(1000)
+    // Reproduce slow delivery of coalesced moves, followed by a release
+    // in the same task. A real 60 ms sampling interval still carries speed.
+    const glide = await page.evaluate(async () => {
+      const canvas = document.querySelector('canvas')
+      const raf = window.requestAnimationFrame
+      const frame = () => new Promise(resolve => raf.call(window, resolve))
+      let requests = 0
+      window.requestAnimationFrame = callback => {
+        ++requests
+        return raf.call(window, callback)
+      }
+      try {
+        const start = performance.now() - 15
+        for (const [type, y, ms] of [['down',610,0],['move',565,60],['move',520,120],['up',520,135]]) {
+          if (type === 'move') await new Promise(resolve => setTimeout(resolve, 60))
+          const event = new PointerEvent('pointer' + type, {
+            pointerType:'touch', isPrimary:true, pointerId:45, bubbles:true, cancelable:true,
+            clientX:210, clientY:y, button:0, buttons:type === 'up' ? 0 : 1
+          })
+          Object.defineProperty(event, 'timeStamp', { value:start + ms })
+          canvas.dispatchEvent(event)
+        }
+        await frame()
+        await frame()
+        requests = 0
+        await frame()
+        await frame()
+        await frame()
+        return requests
+      } finally {
+        window.requestAnimationFrame = raf
+      }
+    })
+    assert(glide >= 2, 'Coalesced swipe lost momentum on release')
     // A second browser profile with the same discoverable credential creates
     // fresh encrypted local state, without registering another passkey.
     const first = await page.evaluate(() => {

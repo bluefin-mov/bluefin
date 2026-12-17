@@ -1,6 +1,6 @@
 # Watch companion and Siri
 
-Bluefin Watch is an independent companion of `org.glopyglerky.bluefin`.
+Bluefin Watch is an independent companion of `mov.bluefin.app`.
 The iPhone app embeds the Watch app. The Watch bundle declares
 `WKCompanionAppBundleIdentifier` and `WKRunsIndependentlyOfCompanionApp`,
 with no `WKWatchOnly` key. Device builds retain arm64 and arm64_32; the

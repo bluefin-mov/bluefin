@@ -31235,7 +31235,7 @@
     "target": "aarch64-linux-android",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31254,7 +31254,7 @@
     "target": "armv7-linux-androideabi",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31273,7 +31273,7 @@
     "target": "x86_64-linux-android",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31292,7 +31292,7 @@
     "target": "aarch64-apple-ios-macabi",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31311,7 +31311,7 @@
     "target": "aarch64-apple-ios-sim",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31330,7 +31330,7 @@
     "target": "aarch64-apple-ios",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31349,7 +31349,7 @@
     "target": "aarch64-apple-tvos-sim",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31368,7 +31368,7 @@
     "target": "aarch64-apple-tvos",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31387,7 +31387,7 @@
     "target": "aarch64-apple-visionos-sim",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31406,7 +31406,7 @@
     "target": "aarch64-apple-visionos",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [
@@ -31425,7 +31425,7 @@
     "target": "x86_64-apple-ios-macabi",
     "scope": "normal-runtime-source-candidate",
     "declared_license": "MIT",
-    "reference": "https://github.com/glopyglerky/t3code-ls",
+    "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md",
     "source_file": "crates/bluefin-contract/src/unified_music/search_unicode.rs",
     "source_blob": "953d4cc0de4cf53f561b164bfeb41772e6df99e3",
     "licenses": [

@@ -2630,7 +2630,7 @@
       "texts": [
         "../third-party/texts/935d8f2af0c703f9c39517ee57cc4930b19d02d533be930b63f0e82f93614b43.txt"
       ],
-      "reference": "https://github.com/glopyglerky/t3code-ls"
+      "reference": "https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md"
     },
     {
       "package": "atomic-polyfill",

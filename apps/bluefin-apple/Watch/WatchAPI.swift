@@ -79,7 +79,7 @@ final class WatchTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
     }
 }
 enum WatchKeychain {
-    static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "org.glopyglerky.bluefin.watch", kSecAttrAccount as String: "viewer"] }
+    static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "mov.bluefin.app.watch", kSecAttrAccount as String: "viewer"] }
     // Raw records are retained below for custody; they cannot restore an account
     // until a native credential/PQ adapter exists for this target.
     static func load(slot: String = "viewer") -> WatchAccount? { nil }

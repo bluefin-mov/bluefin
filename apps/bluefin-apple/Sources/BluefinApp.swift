@@ -838,7 +838,7 @@ private struct ScorePushLease: Codable, Equatable {
 
     static func keychain(account: String = "release-receipt") -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.score-activity",
+         kSecAttrService as String: "mov.bluefin.app.score-activity",
          kSecAttrAccount as String: account,
          kSecAttrSynchronizable as String: false]
     }

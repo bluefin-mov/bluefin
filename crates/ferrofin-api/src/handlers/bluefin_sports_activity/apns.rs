@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::{ActivitySnapshot, Game, RETAIN_FINAL_SECONDS};
 use uuid::Uuid;
 
-const TOPIC: &str = "org.glopyglerky.bluefin.push-type.liveactivity";
+const TOPIC: &str = "mov.bluefin.app.push-type.liveactivity";
 const KEY_LIMIT: u64 = 4096;
 const MAX_PAYLOAD_BYTES: usize = 4_096;
 const JWT_SECONDS: u64 = 45 * 60;

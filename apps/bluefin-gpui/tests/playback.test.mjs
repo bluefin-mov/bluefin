@@ -65,7 +65,7 @@ test('an explicit share contains only the current display title and omits routes
   api.attach(video,'Song','Artist',false)
   assert.deepEqual(sent,[])
   await api.share()
-  for (const title of ['https://example.invalid/title', '/home/local/song', 'D:\\source', 'a\nb']) {
+  for (const title of ['https://example.invalid/title', '/home/user/song', 'D:\\source', 'a\nb']) {
     api.attach(video,title,'',true)
     assert.equal(api.canShare(), false)
     await api.share()

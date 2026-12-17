@@ -183,6 +183,12 @@ installing. It never unpairs a phone, removes an app, or resets its data.
 
 ## Signing profiles
 
+The web player uses browser passkeys independently of Apple signing.
+Native development builds use the public bundle prefix `mov.bluefin.app`.
+An earlier development build with a different identifier has separate app
+storage and Keychain services. Keep access to the previous build until you
+can reconnect and verify your libraries. Configure the signing team locally.
+
 The current [built-in-key Connect contract](../../docs/BLUEFIN_IDENTITY_CONNECT.md)
 controls primary enrollment. The passkey ceremony and associated-domain details
 below apply to retained legacy compatibility. They are not prerequisites for

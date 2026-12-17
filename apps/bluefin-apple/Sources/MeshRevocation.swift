@@ -53,7 +53,7 @@ private struct MeshRequestIdentity: Decodable, Sendable { let requestId: String 
 enum MeshRevocationVault {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.mesh.revocations",
+         kSecAttrService as String: "mov.bluefin.app.mesh.revocations",
          kSecAttrAccount as String: "pending", kSecAttrSynchronizable as String: false]
     }
     static func load() throws -> [MeshRevocation] {
@@ -145,7 +145,7 @@ enum MeshRevocationVault {
             Task { @MainActor [weak self] in await self?.retry() }
         }
         connectivity = monitor
-        monitor.start(queue: DispatchQueue(label: "org.glopyglerky.bluefin.signout-connectivity"))
+        monitor.start(queue: DispatchQueue(label: "mov.bluefin.app.signout-connectivity"))
     }
 
     func prepare(_ session: AccountSession) async throws {

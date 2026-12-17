@@ -670,7 +670,7 @@ struct MusicAssistantView: View {
 }
 
 private enum MusicAssistantVault {
-    private static let service = "org.glopyglerky.bluefin.music-assistant"
+    private static let service = "mov.bluefin.app.music-assistant"
     private static func query(owner: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
          kSecAttrAccount as String: owner, kSecAttrSynchronizable as String: false]

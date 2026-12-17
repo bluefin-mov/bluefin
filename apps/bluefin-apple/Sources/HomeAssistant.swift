@@ -154,7 +154,7 @@ struct HomeAssistantView: View {
 }
 
 private enum HomeAssistantVault {
-    private static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "org.glopyglerky.bluefin.home-assistant", kSecAttrAccount as String: "connection"] }
+    private static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "mov.bluefin.app.home-assistant", kSecAttrAccount as String: "connection"] }
     static func load() -> HomeAssistantConnection? {
         var request = query
         request[kSecReturnData as String] = true

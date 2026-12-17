@@ -127,7 +127,7 @@ struct BluefinStorageBackup: Codable, Sendable {
     private var profileRevision = UUID()
     private var creatingIdentity: Task<MeshIdentity, Error>?
     private var reportedPublicIdentity = false
-    private let service = "org.glopyglerky.bluefin.device-links"
+    private let service = "mov.bluefin.app.device-links"
     private let maximumPeers = 64
 
     var sharingMusic: Bool { !sharingPeers.isEmpty || !revokingMusic.isEmpty }

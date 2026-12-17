@@ -2,7 +2,7 @@
   "schema": 1,
   "target": "aarch64-apple-ios-sim",
   "metadata_source": {
-    "repository": "glopyglerky/bluefin",
+    "repository": "bluefin-mov/bluefin",
     "commit": "657d403cad535c6947a7eae99cf7bd437b5f4452",
     "tree": "d090c7c48707b40b11bf7ac909a7628d2d8de2f9"
   },

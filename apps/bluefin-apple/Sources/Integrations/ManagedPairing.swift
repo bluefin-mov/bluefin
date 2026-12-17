@@ -76,7 +76,7 @@ struct PhonePairingOwner: Codable, Equatable {
 }
 enum PhonePairingVault {
     private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "org.glopyglerky.bluefin.watch-owners", kSecAttrAccount as String: "ledger"]
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "mov.bluefin.app.watch-owners", kSecAttrAccount as String: "ledger"]
     }
     static func load() throws -> [PhonePairingOwner] {
         var q = query; q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne

@@ -211,7 +211,7 @@ struct BluefinLibraryHandoffIntent: Codable {
 private enum BluefinLibraryHandoffVault {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.library-handoffs",
+         kSecAttrService as String: "mov.bluefin.app.library-handoffs",
          kSecAttrAccount as String: "current", kSecAttrSynchronizable as String: false]
     }
     static func load() throws -> [BluefinLibraryHandoffIntent] {

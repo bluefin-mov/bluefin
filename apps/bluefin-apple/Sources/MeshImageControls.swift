@@ -80,7 +80,7 @@ struct MeshCameraScanner: UIViewControllerRepresentable {
 
 final class MeshCameraController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let capture = AVCaptureSession()
-    private let queue = DispatchQueue(label: "org.glopyglerky.bluefin.qr-camera")
+    private let queue = DispatchQueue(label: "mov.bluefin.app.qr-camera")
     private var preview: AVCaptureVideoPreviewLayer?
     private var active = false
     private var delivered = false

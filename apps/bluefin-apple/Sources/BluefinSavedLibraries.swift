@@ -56,7 +56,7 @@ struct BluefinSavedLibrary: Codable, Identifiable, Equatable {
 private enum BluefinSavedLibraryVault {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.saved-libraries",
+         kSecAttrService as String: "mov.bluefin.app.saved-libraries",
          kSecAttrAccount as String: "current", kSecAttrSynchronizable as String: false]
     }
     static func load() throws -> [BluefinSavedLibrary] {

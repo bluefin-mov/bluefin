@@ -84,27 +84,35 @@ impl Strip {
             }
         }
     }
+    // Store the logical destination immediately. Another input interrupts
+    // the motion at its current visible position, even between frames.
+    fn visible_offset(&self, now: f64) -> f32 {
+        self.snap.map_or(self.offset, |(start, distance)| {
+            self.offset + distance * (1. - motion::ease(((now - start) / 145.) as f32))
+        })
+    }
     pub(super) fn scroll(&mut self, delta: isize, count: usize) -> bool {
+        self.scroll_at(delta, count, motion::now())
+    }
+    fn scroll_at(&mut self, delta: isize, count: usize, now: f64) -> bool {
         let from = self.offset;
         let to =
             ((from as isize) + delta).clamp(0, count.saturating_sub(self.slots) as isize) as f32;
-        self.offset = to;
         if to != from {
-            self.snap = Some((motion::now(), from - to));
+            self.snap = Some((now, self.visible_offset(now) - to));
+            self.offset = to;
             true
         } else {
             false
         }
     }
-    fn tween(&mut self, w: &mut Window, reduce: bool) -> f32 {
-        if let Some((start, offset)) = self.snap {
-            let t = (motion::now() - start) as f32 / 195.;
-            if !reduce && t < 1. {
-                w.request_animation_frame();
-                return self.offset + offset * (1. - motion::ease(t));
-            }
-            self.snap = None;
+    fn tween(&mut self, w: &mut Window, reduce: bool, now: f64) -> f32 {
+        let at = self.visible_offset(now);
+        if !reduce && at != self.offset {
+            w.request_animation_frame();
+            return at;
         }
+        self.snap = None;
         self.offset
     }
     fn lift(&mut self) {
@@ -146,6 +154,7 @@ impl Strip {
                 p.destination = to;
             }
         } else if delta.abs() > 7. || p.sliding {
+            self.snap = None;
             p.sliding = true;
             self.offset = (p.origin - delta / stride).clamp(0., max);
         }
@@ -181,15 +190,17 @@ impl Bluefin {
                     return true;
                 }
                 // A mouse-up outside this window may never arrive.
-                strip.offset = p.origin;
+                strip.offset = p.origin.round();
+                strip.snap = None;
                 strip.press = None;
             }
-            let index = (strip.offset.round() + (local / stride).floor()) as usize;
+            let down = motion::now();
+            let origin = strip.visible_offset(down);
+            let index = (origin + local / stride).floor() as usize;
             if index >= self.order.len() {
                 return false;
             }
-            let down = motion::now();
-            strip.snap = None;
+
             strip.wheel = 0.;
             strip.press = Some(Press {
                 cross: position(point, !strip.side),
@@ -198,7 +209,7 @@ impl Bluefin {
                 start: local,
                 last: local,
                 down,
-                origin: strip.offset,
+                origin,
                 index,
                 destination: index,
                 lifted: false,
@@ -242,7 +253,8 @@ impl Bluefin {
                 let p = strip.press.take().unwrap();
                 strip.shift = None;
                 if phase == TouchPhase::Cancelled || p.cancelled {
-                    strip.offset = p.origin;
+                    strip.offset = p.origin.round();
+                    strip.snap = None;
                 } else if p.lifted {
                     if p.destination != p.index {
                         let saved = self.selected;
@@ -312,7 +324,8 @@ impl Bluefin {
                 }
             }
         }
-        let origin = strip.tween(w, reduce);
+        let now = motion::now();
+        let origin = strip.tween(w, reduce, now);
         let lifted = strip.press.filter(|p| p.lifted);
         let mut tabs = self.order.clone();
         if let Some(p) = lifted {
@@ -340,7 +353,13 @@ impl Bluefin {
             strip.focus = strip
                 .last
                 .and_then(|old| tabs.iter().position(|s| Entry::Page(*s) == old))
-                .map(|i| (motion::now(), i as f32));
+                .map(|i| {
+                    let from = i as f32;
+                    let visible = strip.focus.map_or(from, |(start, previous)| {
+                        previous + (from - previous) * motion::ease(((now - start) / 155.) as f32)
+                    });
+                    (now, visible)
+                });
             strip.last = Some(current);
         }
         let place = move |d: gpui::Div, at: f32| {
@@ -356,7 +375,7 @@ impl Bluefin {
         if let Some(active) = tabs.iter().position(|s| Entry::Page(*s) == current) {
             let mut at = active as f32;
             if let Some((start, from)) = strip.focus {
-                let t = (motion::now() - start) as f32 / 202.;
+                let t = (now - start) as f32 / 155.;
                 if !reduce && t < 1. && (at - from).abs() < slots as f32 && lifted.is_none() {
                     at = from + (at - from) * motion::ease(t);
                     w.request_animation_frame();
@@ -391,6 +410,14 @@ impl Bluefin {
             indices.retain(|i| *i != p.destination);
             indices.push(p.destination);
         }
+        // A reorder animates several labels, but requires only one wakeup.
+        let shift = strip.shift.and_then(|(start, from, to)| {
+            let t = (now - start) as f32 / 120.;
+            (!reduce && t < 1.).then(|| {
+                w.request_animation_frame();
+                (from, to, 1. - motion::ease(t))
+            })
+        });
         for i in indices {
             let tab = tabs[i];
             let mut at = i as f32 - origin;
@@ -401,16 +428,12 @@ impl Bluefin {
                 {
                     at = (p.last / strip.measured - 0.5).clamp(0., slots as f32 - 1.);
                 }
-            } else if !reduce && let Some((time, from, to)) = strip.shift {
-                let t = (motion::now() - time) as f32 / 155.;
-                if t < 1. {
-                    if (from..to).contains(&i) {
-                        at += 1. - motion::ease(t)
-                    }
-                    if (to..from).contains(&i) {
-                        at -= 1. - motion::ease(t)
-                    }
-                    w.request_animation_frame();
+            } else if let Some((from, to, distance)) = shift {
+                if (from..to).contains(&i) {
+                    at += distance;
+                }
+                if (to..from).contains(&i) {
+                    at -= distance;
                 }
             }
             if at <= -1. || at >= slots as f32 {
@@ -561,6 +584,33 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn interrupted_slide_continues_from_the_visible_position_at_any_refresh_rate() {
+        for hz in [24, 60, 90, 120, 144, 240] {
+            let mut strip = Strip {
+                slots: 4,
+                offset: 3.,
+                snap: Some((0., -3.)),
+                ..Default::default()
+            };
+            let mut previous = 0.;
+            for frame in 0..=hz {
+                let now = 1000. * f64::from(frame) / f64::from(hz);
+                let visible = strip.visible_offset(now);
+                assert!((previous..=3.).contains(&visible));
+                if now >= 145. {
+                    assert_eq!(visible, 3.);
+                }
+                previous = visible;
+            }
+            let start = 35.;
+            let before = strip.visible_offset(start);
+            assert!(strip.scroll_at(-1, 14, start));
+            assert!((strip.visible_offset(start) - before).abs() < 0.0001);
+            assert_eq!(strip.visible_offset(start + 150.), 2.);
+        }
+    }
+
     #[test]
     fn slow_swipe_never_becomes_an_edit_after_moving() {
         let mut strip = started();

@@ -1118,7 +1118,7 @@ mod tests {
                 });
                 handle
                     .update(&mut app, |r, _, cx| {
-                        r.bunny = image_for(bytes);
+                        *r.bunny = image_for(bytes);
                         cx.notify();
                     })
                     .unwrap();

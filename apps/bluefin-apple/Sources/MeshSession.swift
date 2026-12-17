@@ -431,7 +431,7 @@ enum BluefinDeviceLabel {
 @MainActor enum MeshInstallationIdentity {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.mesh.installation",
+         kSecAttrService as String: "mov.bluefin.app.mesh.installation",
          kSecAttrAccount as String: "account-device", kSecAttrSynchronizable as String: false]
     }
 
@@ -474,7 +474,7 @@ enum BluefinDeviceLabel {
 enum MeshPendingVault {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.mesh.pending",
+         kSecAttrService as String: "mov.bluefin.app.mesh.pending",
          kSecAttrAccount as String: "current", kSecAttrSynchronizable as String: false]
     }
     private static let maximumBytes = 256 * 1024
@@ -520,7 +520,7 @@ enum MeshApprovalReturnVault {
     enum Slot: String { case receiver, sender }
     private static func query(_ slot: Slot) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.mesh.approval-return",
+         kSecAttrService as String: "mov.bluefin.app.mesh.approval-return",
          kSecAttrAccount as String: slot.rawValue, kSecAttrSynchronizable as String: false]
     }
     static func load<T: Decodable>(_ slot: Slot, as type: T.Type = T.self) throws -> T? {
@@ -565,7 +565,7 @@ enum MeshSessionVault {
             throw BluefinError.message("The saved device connection is invalid.")
         }
         return [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "org.glopyglerky.bluefin.mesh.device",
+            kSecAttrService as String: "mov.bluefin.app.mesh.device",
             kSecAttrAccount as String: reference,
             kSecAttrSynchronizable as String: false]
     }

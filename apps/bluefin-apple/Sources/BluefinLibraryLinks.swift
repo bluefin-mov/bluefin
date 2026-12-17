@@ -916,7 +916,7 @@ struct BluefinLibraryPairingSnapshot {
 private enum BluefinLibraryVault {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.glopyglerky.bluefin.library-links",
+         kSecAttrService as String: "mov.bluefin.app.library-links",
          kSecAttrAccount as String: "current", kSecAttrSynchronizable as String: false]
     }
     static func load() throws -> BluefinLibraryJournal {

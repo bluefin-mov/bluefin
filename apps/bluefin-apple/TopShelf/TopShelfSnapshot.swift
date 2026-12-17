@@ -17,7 +17,7 @@ struct TopShelfSnapshot: Codable {
     let expires: Date
     var cards: [Card]
 
-    static let group = "group.org.glopyglerky.bluefin.topshelf"
+    static let group = "group.mov.bluefin.app.topshelf"
     static let preference = "bluefin.showLibraryInTopShelf"
     static let maximumCards = 6
     static let previewPreference = "bluefin.topShelf.libraryClips"
@@ -45,7 +45,7 @@ struct TopShelfSnapshot: Codable {
     // preview. Never include a server URL, credential, or the user's playback state.
     private static func key(_ name: String? = nil) -> [CFString: Any]? {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "BluefinShelfGroup") as? String,
-              group.hasSuffix(".org.glopyglerky.bluefin.shelf-preview") else { return nil }
+              group.hasSuffix(".mov.bluefin.app.shelf-preview") else { return nil }
         var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
             kSecAttrService: "bluefin.shelf.v1", kSecAttrAccessGroup: group]
         if let name { query[kSecAttrAccount] = name }

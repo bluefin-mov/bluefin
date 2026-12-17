@@ -18,6 +18,12 @@ The test rejects third-party traffic at startup, exercises cancellation, creates
 passkey, renders the GPUI canvas, saves a preference, locks and reopens the
 profile, and verifies rejection of tampered ciphertext.
 
+The static player uses browser passkeys and has no dependency on Apple
+signing or an Apple account. Packaging drops WebAssembly debug names and
+producer metadata and verifies the compressed player. Compare the byte
+counts of `bluefin.wasm.bin` and its decompressed module separately.
+The source archive is only transferred when requested.
+
 The entry screen supports an install prompt when the browser provides one.
 On iPhone and iPad, Add to Home Screen explains the Safari Share action.
 The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector

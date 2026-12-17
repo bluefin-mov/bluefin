@@ -26300,7 +26300,7 @@ Xcode you have already agreed to the Xcode license).
 
 T3 Code LS Unicode search module
 Source revision: 32fc114ab9f54c16e3b6f35fc99979da226fdcd3
-Source: https://github.com/glopyglerky/t3code-ls
+Source: https://github.com/bluefin-mov/bluefin/blob/work/bluefin-gpui-20261216/crates/bluefin-contract/third-party/README.md
 Imported module: redb_search_unicode.rs
 The module retains original SQLite public-domain provenance in its source header.
 

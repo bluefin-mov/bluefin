@@ -27,7 +27,7 @@ case "${2:-}" in
     *) echo "Usage: $0 [destination] [--web-admin|--static-site]" >&2; exit 2 ;;
 esac
 cargo +nightly build "${features[@]}" --profile web-release --locked --lib --target wasm32-unknown-unknown
-wasm-bindgen --target web --no-typescript --out-dir "$stage" \
+wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
 printf '\nInter variable font\n' >> "$stage/font-notices.txt"

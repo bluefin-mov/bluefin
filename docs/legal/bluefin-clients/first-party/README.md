@@ -1,6 +1,6 @@
 # Bluefin
 
-Bluefin is glopyglerky's fork of [Ferrofin](https://github.com/mangoleaf/ferrofin).
+Bluefin is a fork of [Ferrofin](https://github.com/mangoleaf/ferrofin).
 The server retains its upstream names, attribution, license, and compatibility
 contracts. The native Apple client lives in [apps/bluefin-apple](apps/bluefin-apple).
 It is in development. No App Store or TestFlight release has been submitted.

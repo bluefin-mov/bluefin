@@ -353,7 +353,7 @@ actor MeshWarmAdmission {
 struct EmptyValue: Decodable { init(from decoder: Decoder) throws {} }
 
 enum SessionVault {
-    private static let service = "org.glopyglerky.bluefin.session"
+    private static let service = "mov.bluefin.app.session"
     static func load() -> AccountSession? { try? loadNativeChecked() }
     static func loadNativeChecked() throws -> AccountSession? {
         try MeshAccountAdmission.restore(loadChecked()) { try MeshSessionVault.load(reference: $0) }

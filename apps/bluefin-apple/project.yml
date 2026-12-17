@@ -59,7 +59,7 @@ targets:
     settings:
       base:
         ARCHS: arm64
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         CODE_SIGN_ENTITLEMENTS: Bluefin.entitlements
@@ -81,7 +81,7 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UIBackgroundModes: [audio, processing]
-        BGTaskSchedulerPermittedIdentifiers: [org.glopyglerky.bluefin.connect-recovery]
+        BGTaskSchedulerPermittedIdentifiers: [mov.bluefin.app.connect-recovery]
         NSSupportsLiveActivities: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
@@ -121,7 +121,7 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.widgets
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.widgets
         INFOPLIST_FILE: Widgets/Info.plist
         GENERATE_INFOPLIST_FILE: YES
         APPLICATION_EXTENSION_API_ONLY: YES
@@ -159,7 +159,7 @@ targets:
     settings:
       base:
         ARCHS: arm64
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app
         TARGETED_DEVICE_FAMILY: "3"
         CODE_SIGN_ENTITLEMENTS: BluefinTV.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: BluefinTV
@@ -208,7 +208,7 @@ targets:
       - TopShelf/TopShelfSnapshot.swift
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.topshelf
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.topshelf
         CODE_SIGN_ENTITLEMENTS: TopShelf/TopShelf.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
@@ -263,7 +263,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Mac/BluefinMac.entitlements
         ENABLE_APP_SANDBOX: YES
         ENABLE_HARDENED_RUNTIME: YES
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.mac
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.mac
         SUPPORTS_MACCATALYST: YES
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
@@ -322,7 +322,7 @@ targets:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: BluefinVisionIcon
         CODE_SIGN_ENTITLEMENTS: Bluefin.entitlements
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.vision
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.vision
         TARGETED_DEVICE_FAMILY: "7"
     info:
       path: Vision/Info.plist
@@ -377,7 +377,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: BluefinWatchIcon
         "ARCHS[sdk=watchos*]": "arm64 arm64_32"
         "ARCHS[sdk=watchsimulator*]": arm64
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.watch
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.watch
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_OBJC_BRIDGING_HEADER: ""
         OTHER_LDFLAGS: ""
@@ -390,7 +390,7 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         WKApplication: true
-        WKCompanionAppBundleIdentifier: org.glopyglerky.bluefin
+        WKCompanionAppBundleIdentifier: mov.bluefin.app
         WKRunsIndependentlyOfCompanionApp: true
         UIBackgroundModes: [audio]
   BluefinTests:
@@ -401,7 +401,7 @@ targets:
       - target: Bluefin
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.tests
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_OBJC_BRIDGING_HEADER: ""
   BluefinUITests:
@@ -416,7 +416,7 @@ targets:
       - target: Bluefin
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.uitests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_OBJC_BRIDGING_HEADER: ""
         OTHER_LDFLAGS: ""
@@ -431,7 +431,7 @@ targets:
       - target: BluefinTV
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.tvuitests
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.tvuitests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_OBJC_BRIDGING_HEADER: ""
         OTHER_LDFLAGS: ""
@@ -444,7 +444,7 @@ targets:
       - target: BluefinTV
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.glopyglerky.bluefin.tvtests
+        PRODUCT_BUNDLE_IDENTIFIER: mov.bluefin.app.tvtests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_OBJC_BRIDGING_HEADER: ""
 schemes:
