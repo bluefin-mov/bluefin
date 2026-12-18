@@ -461,6 +461,7 @@ impl Mesh {
         let gold = [98., 172., 100., 189.];
         let clay = [202., 126., 209., 132.];
         let leaf = [205., 94., 211., 101.];
+        self.reading_chair();
         // Turned feet under the chair and the round swivel plinth.
         for x in [1.936, 2.694] {
             for z in [-1.677, -1.024] {
@@ -474,6 +475,7 @@ impl Mesh {
                 );
             }
         }
+        self.chair = None;
         self.vessel(
             [-2.295, 0., -1.524],
             [0.417, 0.076, 0.371],
@@ -520,6 +522,44 @@ impl Mesh {
             );
         }
         self.plant([-2.116, 2.405, -2.463], 0.706, clay, leaf, 26);
+        // Two trails of pothos on the record case, each leaf cupped
+        // along a midrib and positioned on its own node of the stem.
+        for (root, len, dir) in [(-2.61, 0.697, 1.), (-1.81, 0.513, -1.)] {
+            let pos = |t: f32| {
+                [
+                    root + dir * (0.037 * (t * 11.).sin() + 0.17 * (1. - t).powi(6)),
+                    2.624 - t * len,
+                    -2.291 - 0.12 * (1. - t).powi(8),
+                ]
+            };
+            self.grid(1, 25, 218, |u, t| {
+                (
+                    at(pos(t), [(u - 0.5) * 0.009, 0., 0.]),
+                    [0., 0., 1.],
+                    [u, t],
+                )
+            });
+            for j in 0..15 {
+                let o = pos(j as f32 / 15.);
+                let sign = if j % 2 == 0 { 1. } else { -1. };
+                self.grid(2, 5, 218, |u, t| {
+                    let r = (t * PI).sin().max(0.).sqrt() * (1. - 0.59 * t);
+                    let a = (u - 0.5) * r;
+                    (
+                        at(
+                            o,
+                            [
+                                sign * (t * 0.079 + a * 0.093),
+                                -t * 0.104 + a * 0.073,
+                                t * 0.062 + r * 0.047 - a.abs() * 0.056,
+                            ],
+                        ),
+                        unit([sign * (u - 0.5), 0.49, 0.78]),
+                        [u, t],
+                    )
+                });
+            }
+        }
         // Lamp pedestal and planter stand on the left of the reading chair.
         let c = [-2.581, 0., -0.573];
         for (a, b) in [(-0.201, -0.147), (0.201, -0.147), (0., 0.264)] {

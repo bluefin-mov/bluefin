@@ -275,6 +275,20 @@ pub(crate) fn captions(v: &HtmlVideoElement) {
     super::captions::toggle(v);
 }
 
+// Place the press highlight in button-local pixels. No layout read or
+// pointer tracking while the user is looking around the room.
+pub(crate) fn highlight(event: &web_sys::Event) {
+    if let Some(touch) = event.dyn_ref::<web_sys::PointerEvent>()
+        && let Some(button) = touch
+            .target()
+            .and_then(|t| t.dyn_into::<HtmlElement>().ok())
+        && button.tag_name() == "BUTTON"
+    {
+        let spot = format!("{}px {}px", touch.offset_x(), touch.offset_y());
+        let _ = button.style().set_property("--press", &spot);
+    }
+}
+
 pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
     let glass = super::store()
         .ok()
@@ -540,6 +554,7 @@ impl Controls {
                 return;
             };
             if kind == "pointerdown" && action != "show" {
+                highlight(&event);
                 idle.reveal(&panel, &v);
                 return;
             }
@@ -585,7 +600,7 @@ impl Controls {
                 }
                 if matches!(
                     action.as_str(),
-                    "minimize" | "room" | "native" | "pip" | "rotate" | "move"
+                    "minimize" | "collapse" | "room" | "native" | "pip" | "rotate" | "move"
                 ) {
                     tray(&panel, "playback");
                 }
@@ -596,7 +611,7 @@ impl Controls {
                     }
                 }
                 let update = match action.as_str() {
-                    "minimize" => {
+                    "minimize" | "collapse" => {
                         collapse(&v);
                         Update::Gesture(crate::dismiss::Drag::Release(true))
                     }

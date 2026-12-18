@@ -26,6 +26,7 @@ const PRINT: f32 = 34.;
 
 #[derive(Default)]
 pub struct Mesh {
+    chair: Option<(V, f32, V)>,
     pub data: Vec<u8>,
     // Only the room batch reuses vertices. Other batches are lists.
     pub indices: Vec<u8>,
@@ -92,17 +93,18 @@ pub fn zone(name: &str) -> Option<[f32; 2]> {
 }
 
 // NOAA's fractional-year approximation, evaluated only once per minute.
-// Output: daylight, low-sun warmth, blue twilight, eastward component.
+// The first four components describe sky illumination. The second
+// vector points at the sun in the room's east/up/north coordinates.
 pub fn sun(
     ordinal: u32,
     year_days: u32,
     minutes: i32,
     offset: i32,
     site: Option<[f32; 2]>,
-) -> [f32; 4] {
+) -> [f32; 8] {
     use std::f32::consts::{PI, TAU};
     let local = minutes as f32;
-    let (elevation, east) = if let Some([lat, lon]) = site {
+    let (elevation, east, north) = if let Some([lat, lon]) = site {
         let g = TAU / year_days as f32 * (ordinal as f32 - 1.5 + local / 1440.);
         let (s, c) = g.sin_cos();
         let (s2, c2) = (2. * g).sin_cos();
@@ -114,11 +116,19 @@ pub fn sun(
         let angle = (local + eq + 4. * lon - offset as f32) * PI / 720. - PI;
         let (sl, cl) = lat.to_radians().sin_cos();
         let (sd, cd) = decl.sin_cos();
-        (sl * sd + cl * cd * angle.cos(), -cd * angle.sin())
+        (
+            sl * sd + cl * cd * angle.cos(),
+            -cd * angle.sin(),
+            cl * sd - sl * cd * angle.cos(),
+        )
     } else {
         // A privacy-restricted browser may supply only the wall clock.
         let angle = local * PI / 720. - PI;
-        (0.77 * angle.cos(), -angle.sin())
+        (
+            0.77 * angle.cos(),
+            -angle.sin(),
+            -(1.0_f32 - 0.77 * 0.77).sqrt() * angle.cos(),
+        )
     };
     let altitude = elevation.clamp(-1., 1.).asin().to_degrees();
     let ramp = |lo: f32, hi: f32| {
@@ -128,7 +138,7 @@ pub fn sun(
     let day = 0.27 * ramp(-8., 4.) + 0.73 * ramp(-1., 39.);
     let warm = ramp(-5., 2.) * (1. - ramp(4., 18.));
     let blue = ramp(-14., -6.) * (1. - ramp(-5., 1.));
-    [day, warm, blue, east]
+    [day, warm, blue, east, east, elevation, north, 0.]
 }
 
 pub fn era(screen: bool, kind: usize) -> usize {
@@ -158,6 +168,7 @@ fn normal(v: &[u8], i: usize) -> f32 {
 }
 impl Mesh {
     fn point(&mut self, p: V, n: V, uv: [f32; 2], material: f32, color: u32) {
+        let (p, n) = self.seated_furniture(p, n);
         // Centre, depth and full extents for compositor-only decoders.
         if material == SCREEN || material == TUBE {
             if p[2] > self.plane[2] {

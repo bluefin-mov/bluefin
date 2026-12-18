@@ -148,7 +148,9 @@ async function exercise(page, name, shot) {
       const control = hit
       const choose = async (index, id) => {
         await hit('picture')
-        assert.equal(await room.locator('.room-list button').count(), 11)
+        const rooms = room.locator('.room-list button')
+        assert.equal(await rooms.count(), 11)
+        assert.deepEqual((await rooms.allTextContents()).slice(0, 3), ['Den', 'Penthouse', 'Theater'])
         await hit('room-' + index)
         await page.locator('#bf-room[data-interior="' + id + '"]').waitFor()
         assert.equal(await button('room-' + index).getAttribute('aria-pressed'), 'true')
@@ -163,7 +165,7 @@ async function exercise(page, name, shot) {
       if (process.env.BLUEFIN_QA_ROOMS) {
         const driver=await room.locator('canvas').getAttribute('data-renderer')
         assert(['webgpu','webgl2'].includes(driver))
-        const expected = name === 'live' ? '’70s den' : 'City OLED'
+        const expected = name === 'live' ? 'Den' : 'Penthouse'
         assert.equal(await room.locator('.name').textContent(),expected)
         await page.waitForFunction(([m,t])=>!m.paused && m.currentTime>t+.35,[decoder,before[0]])
         // Freeze before the screenshot. On software adapters a capture
@@ -229,7 +231,37 @@ async function exercise(page, name, shot) {
         await hit('lighting')
         const brightness = button('led-level')
         const stamp = await decoder.evaluate(m => m.currentTime)
-        await brightness.fill('89')
+        // Measure the actual diffuser below the screen on the same decoded
+        // frame. No video pixels, UI labels or moving transport are in this crop.
+        const strip = async value => {
+          await brightness.fill(value)
+          await page.waitForTimeout(480)
+          const png = await page.screenshot({scale:'css', clip:{x:28, y:535, width:80, height:26}})
+          return page.evaluate(async base64 => {
+            const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], {type:'image/png'}))
+            const canvas = document.createElement('canvas')
+            const {width, height} = bitmap
+            canvas.width=width
+            canvas.height=height
+            const ctx=canvas.getContext('2d')
+            ctx.drawImage(bitmap,0,0)
+            bitmap.close()
+            const pixels=ctx.getImageData(0,0,width,height).data
+            return Array.from({length:height}, (_, y) => {
+              let total=0
+              for (let x=0; x<width; x++) {
+                const i=(y*width+x)*4
+                total+=Math.max(pixels[i],pixels[i+1],pixels[i+2])
+              }
+              return total/width
+            })
+          },png.toString('base64'))
+        }
+        const dim = await strip('1')
+        const bright = await strip('89')
+        const delta = Math.max(...bright.map((value, i) => value-dim[i]))
+        console.log('OLED diffuser change', name, Math.round(delta))
+        assert(delta > 14, 'Adjusting the video light did not illuminate the shelf')
         assert.equal(await room.locator('#room-lighting output').textContent(), '89%')
         assert.equal(await decoder.evaluate(m => m.currentTime), stamp)
         await hit('lighting')
@@ -392,7 +424,13 @@ async function exercise(page, name, shot) {
         assert(Math.abs(bounds.y - after.y) <= 2, 'Picture shifted away from the bezel')
       }
       await shot('extended')
-      await control('minimize')
+      await show()
+      const lower = button('collapse')
+      assert(await button('minimize').isVisible() && await lower.isVisible())
+      assert.equal(await lower.getAttribute('aria-label'), 'Minimize to mini player')
+      const arrow = await lower.boundingBox()
+      assert(arrow.y > 600 && arrow.width >= 44 && arrow.height >= 44)
+      await control(name === 'video' ? 'collapse' : 'minimize')
       await page.waitForFunction(v => {
         const box = v.getBoundingClientRect()
         return !document.querySelector('#bf-room') && box.width === 80 && box.height === 45 &&

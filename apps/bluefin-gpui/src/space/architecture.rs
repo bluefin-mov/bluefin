@@ -107,13 +107,28 @@ impl Mesh {
                 (hi - 0.15, 0.04, 0.067, TRIM),
                 (hi - 0.123, 0.014, 0.12, BRASS),
             ] {
-                self.stock([side * (x - w * 0.5), y, mid], [w, d, length], finish);
+                if id == 0 && side < 0. && y < 0.1 {
+                    // Leave the doorway open down to the hallway runner.
+                    for (a, b) in [(front, 0.145), (1.175, back)] {
+                        self.stock([-x + w * 0.5, y, (a + b) * 0.5], [w, d, b - a], finish);
+                    }
+                } else {
+                    self.stock([side * (x - w * 0.5), y, mid], [w, d, length], finish);
+                }
             }
             let k = side;
             match id {
                 0 => {
                     self.sconce(k, 2.85, 1.97, 1.29, 0.33);
                     if k < 0. {
+                        self.print_on_wall(
+                            k,
+                            1.839,
+                            -0.759,
+                            0.532,
+                            0.748,
+                            [117., 114., 138., 151.],
+                        );
                         // Panelled louvred door with a separate frame and pull.
                         let z = 1.919;
                         self.stock([k * 3.009, 1.107, z], [0.057, 2.214, 1.003], TRIM);
@@ -135,6 +150,7 @@ impl Mesh {
                         self.stock([k * 2.917, 1.023, z - 0.43], [0.083, 0.164, 0.039], BRASS);
                     } else {
                         self.print_on_wall(k, 1.941, -0.142, 1.224, 0.821, [272., 87., 318., 118.]);
+                        self.sideboard();
                         self.stock([2.805, 0.737, 0.636], [0.46, 0.053, 1.52], TRIM);
                         for dz in [-0.652, 0.652] {
                             for px in [2.61, 2.956] {

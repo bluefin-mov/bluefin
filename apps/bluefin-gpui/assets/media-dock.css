@@ -16,14 +16,19 @@
 }
 @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
   :is(#bf-tv,#bf-room)[data-glass] :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty)) {
-    background:linear-gradient(158deg,#ffffff21 0%,transparent 33%,#ffffff04 76%,#ffffff19),#13161b80;
-    -webkit-backdrop-filter:blur(21px) saturate(106%) brightness(.87);
-    backdrop-filter:blur(21px) saturate(106%) brightness(.87);
-    border-color:#ffffff72 #ffffff25 #ffffff51 #ffffff34;
-    box-shadow:inset 0 1px 1px #ffffff38,inset 1px 0 3px #ffffff18,inset -1px -2px 4px #ffffff14,0 7px 22px #0003;
-    text-shadow:0 1px 3px #0008;
+    background:
+      radial-gradient(95% 80% at 5% -18%,#fff3,transparent 72%),
+      linear-gradient(155deg,#ffffff17,transparent 34% 76%,#ffffff1c),#10172261;
+    -webkit-backdrop-filter:blur(17px) saturate(135%) brightness(.82);
+    backdrop-filter:blur(17px) saturate(135%) brightness(.82);
+    border-color:#ffffff96 #ffffff38 #ffffff63 #ffffff5c;
+    box-shadow:inset 0 1px 1px #fffa,inset 2px 0 4px #ffffff17,inset -2px -2px 5px #ffffff26,0 2px 5px #0002,0 9px 22px #0003;
+    text-shadow:0 1px 4px #000a;
   }
   #bf-room[data-glass] aside {background-color:#16191cca}
+  :is(#bf-tv,#bf-room)[data-glass] .deck:has(.tray:not([id$=playback],[hidden])) {
+    background-color:#101621a8;
+  }
 }
 :is(#bf-tv,#bf-room) .head .group {display:flex;align-items:center;padding:1px}
 :is(#bf-tv,#bf-room) .bar button {min-height:42px;min-width:40px;padding:0 10px;border-radius:22px;gap:5px;white-space:nowrap;transition:background-color .16s,box-shadow .16s,transform .26s cubic-bezier(.22,1.45,.34,1)}
@@ -45,11 +50,31 @@
 :is(#bf-tv,#bf-room) .seek input {flex:1;min-width:30px;accent-color:#e6ebf9;height:30px;margin:0;touch-action:none;cursor:pointer}
 :is(#bf-tv,#bf-room) .toolbar {border-top:1px solid #cfdfff36;padding-top:4px}
 :is(#bf-tv,#bf-room) .toolbar :is(.group,button) {flex:1;min-width:0}
+:is(#bf-tv,#bf-room) .toolbar .group {display:contents}
 :is(#bf-tv,#bf-room) .toolbar button {font-size:12px;font-weight:550;flex-direction:column;gap:3px;padding:4px 2px;color:#e1e7f4;min-height:45px}
 :is(#bf-tv,#bf-room) .toolbar svg {width:18px;height:18px}
-:is(#bf-tv,#bf-room) .toolbar button[aria-expanded=true] svg {display:none}
-:is(#bf-tv,#bf-room) .toolbar button[aria-expanded=true]::before {content:"×";font-size:19px;line-height:18px}
+:is(#bf-tv,#bf-room) .toolbar .collapse {flex:0 0 44px;height:44px;padding:0;min-height:44px;border-radius:50%}
+:is(#bf-tv,#bf-room) .toolbar .collapse svg {width:22px;height:22px;stroke-width:2.3}
 :is(#bf-tv,#bf-room) .bar button:is([aria-expanded=true],[aria-pressed=true]) {color:#fff;background-color:#eef3fa30;box-shadow:inset 0 1px 1px #eef3fa4a,inset 0 -1px 1px #eef3fa1a}
+/* The group filters the scene once. Highlights and menisci on individual
+   buttons are painted locally, including the glint at the point of contact. */
+:is(#bf-tv,#bf-room)[data-glass] .bar button:not(.primary) {
+  color:#f8fbff;
+  background-image:linear-gradient(155deg,#ffffff16,#ffffff04 52%,#ffffff0d);
+  box-shadow:inset 0 1px 1px #ffffff40,inset 0 -1px 1px #ffffff17,0 1px 2px #0308131a;
+}
+:is(#bf-tv,#bf-room)[data-glass] .head .group {padding:2px;gap:2px}
+:is(#bf-tv,#bf-room)[data-glass] .head .group button:not(:active,[aria-pressed=true]) {background-image:none;box-shadow:none}
+:is(#bf-tv,#bf-room)[data-glass] .bar button:is(.primary,.collapse,[aria-expanded=true],[aria-pressed=true]) {
+  background:radial-gradient(90% 68% at 21% -8%,#fffa,transparent 76%),linear-gradient(150deg,#ffffff3d,#e5f0ff0f 60%,#eef7ff38),#d4e4ff1a;
+  box-shadow:inset 0 1px 1px #fffd,inset 1px 0 2px #ffffff54,inset -1px -2px 3px #ffffff4a,0 2px 5px #0003;
+  color:white;
+}
+:is(#bf-tv,#bf-room)[data-glass] .bar button:is(.primary,[aria-expanded=true],[aria-pressed=true]) {background-color:#d4e4ff29}
+:is(#bf-tv,#bf-room)[data-glass] .bar button:active:not(:disabled) {
+  background-image:radial-gradient(circle at var(--press,50% 30%),#ffffff6b,#ffffff12 38px),linear-gradient(160deg,#fff2,transparent);
+  box-shadow:inset 0 1px 3px #fffb,inset 0 -2px 3px #fff5,0 2px 6px #0002;
+}
 :is(#bf-tv,#bf-room) [hidden],:is(#bf-tv,#bf-room):not([data-seekable]) .skip,:is(#bf-tv,#bf-room):not([data-paused]) .play,:is(#bf-tv,#bf-room)[data-paused] .pause,:is(#bf-tv,#bf-room):not([data-expanded]) .shrink,:is(#bf-tv,#bf-room)[data-expanded] .grow {display:none!important}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar:not(:has(:focus-visible)) {opacity:0;transform:translateY(4px)}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar:not(:has(:focus-visible)) * {pointer-events:none}
@@ -73,7 +98,9 @@
  :is(#bf-tv,#bf-room) .deck .tray {grid-row:2;grid-column:2;border-inline:1px solid #d4e5ff2c}
  :is(#bf-tv,#bf-room) .deck .notice {grid-row:1;grid-column:1/-1}
  :is(#bf-tv,#bf-room) .deck .toolbar {display:contents}
- :is(#bf-tv,#bf-room) .toolbar .group {grid-row:2;min-width:0}
+ :is(#bf-tv,#bf-room) .toolbar .group {display:flex;grid-row:2;min-width:0}
+ :is(#bf-tv,#bf-room) .deck:has(.collapse) {grid-template-columns:minmax(102px,1fr) minmax(208px,1.84fr) minmax(149px,1.25fr)}
+ #bf-room .deck:has(:is(#room-lighting,#room-picture):not([hidden])) .toolbar .group {display:contents}
  :is(#bf-tv,#bf-room) .toolbar .group:last-child {grid-column:3}
  :is(#bf-tv,#bf-room) .toolbar button {white-space:normal}
  :is(#bf-tv,#bf-room) .deck:not(:has(.notice:not([hidden]))) {row-gap:0}

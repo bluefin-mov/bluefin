@@ -58,7 +58,7 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
     );
     view
 }
-const UNIFORM_BYTES: usize = 352 + 12 * 16;
+const UNIFORM_BYTES: usize = 352 + 13 * 16;
 impl Pass {
     pub async fn new(
         canvas: &HtmlCanvasElement,
@@ -306,8 +306,9 @@ impl Pass {
         let mut values = [0f32; UNIFORM_BYTES / 4];
         values[80..84].copy_from_slice(&self.plane[..4]);
         values[84..88].copy_from_slice(&self.strip);
-        values[88..].copy_from_slice(self.phosphor.as_flattened());
-        values[76..80].copy_from_slice(&s.daylight.get());
+        values[88..136].copy_from_slice(self.phosphor.as_flattened());
+        values[76..80].copy_from_slice(&s.daylight.get()[..4]);
+        values[136..].copy_from_slice(&s.daylight.get()[4..]);
         values[..16].copy_from_slice(&camera.projection);
         values[16..32].copy_from_slice(&camera.view);
         values[32..35].copy_from_slice(&camera.eye);

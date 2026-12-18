@@ -23,9 +23,9 @@ mod voice;
 mod xr;
 
 pub(super) const TELEVISIONS: [&str; 11] = [
-    "’70s den",
+    "Den",
     "Hi-Fi · Flat screen",
-    "Movie theater",
+    "Theater",
     "Hi-Fi · Wide",
     "Studio loft",
     "Parlor · CRT",
@@ -33,7 +33,7 @@ pub(super) const TELEVISIONS: [&str; 11] = [
     "Parlor · Console",
     "Loft · Space age",
     "Hi-Fi · Aurora",
-    "City OLED",
+    "Penthouse",
 ];
 enum Command {
     Ready,
@@ -74,7 +74,7 @@ impl Interior {
         };
         let plate = cabinets::resource(
             [
-                "den-360.webp",
+                "moon-print.webp",
                 "parlor-360.webp",
                 "loft-360.webp",
                 "cinema-360.webp",
@@ -124,7 +124,7 @@ struct Scene {
     on_video: RefCell<Option<Closure<dyn FnMut()>>>,
     dirty: Cell<bool>,
     closed: Cell<bool>,
-    daylight: Cell<[f32; 4]>,
+    daylight: Cell<[f32; 8]>,
     lamp: Cell<[f32; 4]>,
     leds: Cell<room::VideoLeds>,
     faded: Cell<f32>,
@@ -355,7 +355,7 @@ impl Scene {
                 // Keep protocol indices stable while grouping the six interiors
                 // ahead of alternative sets in the same rooms.
                 let order: &[usize] = if self.screen {
-                    &[0, 10, 5, 4, 1, 2, 6, 7, 8, 3, 9]
+                    &[0, 10, 2, 5, 4, 1, 6, 7, 8, 3, 9]
                 } else {
                     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
                 };
@@ -976,6 +976,9 @@ impl Scene {
         let send = |cmd| {
             let _ = self.tx.unbounded_send(cmd);
         };
+        if kind == "pointerdown" && key.is_some() {
+            television::highlight(event);
+        }
         if key.as_deref() == Some("minimize")
             && kind != "click"
             && let Some(e) = event.dyn_ref::<web_sys::PointerEvent>()
@@ -1219,6 +1222,7 @@ impl Scene {
             }
             match k {
                 "close" => send(Command::Close),
+                "collapse" => send(Command::Minimize),
                 "minimize" => {
                     let keyboard = event
                         .dyn_ref::<web_sys::MouseEvent>()
@@ -1481,7 +1485,7 @@ impl Gallery {
             song,
             look: Cell::new([0.; 2]),
             eye: Cell::new([0.; 3]),
-            daylight: Cell::new([0.; 4]),
+            daylight: Cell::new([0.; 8]),
             zoom: Cell::new(1.),
             drag: Cell::new(None),
             pull: Cell::new(None),
