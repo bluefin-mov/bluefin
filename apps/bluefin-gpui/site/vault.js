@@ -13,13 +13,29 @@ const url64 = bytes => base64(bytes).replaceAll('+', '-').replaceAll('/', '_').r
 const preference = key => key.startsWith('bluefin.gpui.') ||
   ['bluefin.freeLibraries.v1', 'bluefin.freeTV.enabled', 'bluefin.publicLiveDirectory.v1'].includes(key)
 
-export function profileExists() {
-  return localStorage.getItem(STORE) !== null
+// An authenticator can store the credential even if it only evaluates
+// PRF on get(). Remember the public identifier across reloads so retry
+// can never silently enroll another credential.
+const PENDING = 'bluefin.enrollment.v1'
+export function profileState() {
+  const raw = localStorage.getItem(STORE)
+  if (raw !== null) return parse(raw).version === 2 ? 'phrase' : 'passkey'
+  return localStorage.getItem(PENDING) === null ? 'new' : 'pending'
+}
+
+function pending() {
+  const record = JSON.parse(localStorage.getItem(PENDING))
+  if (!record) return
+  const id = decode(record.id)
+  const salt = decode(record.salt)
+  if (!id.length || id.length > 1023 || salt.length !== 32) throw Error('Invalid enrollment')
+  return { id, salt }
 }
 
 function parse(raw) {
   const record = JSON.parse(raw)
-  if (record?.version !== 1 || !record.id || record.id.length > 2048 ||
+  if (!(record?.version === 1 && record.id && record.id.length <= 2048 ||
+        record?.version === 2 && record.kdf === 'PBKDF2-SHA256-600000') ||
       decode(record.salt).length !== 32 || decode(record.iv).length !== 12 || !record.ciphertext) {
     throw Error('Invalid saved profile')
   }
@@ -34,12 +50,17 @@ async function derive(prf, salt, domain) {
   }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
 
-export async function openProfile(draft, onConflict, discover = false) {
+export async function openProfile(onConflict, discover = false) {
   const previous = localStorage.getItem(STORE)
   const saved = previous === null ? null : parse(previous)
-  // Discover only when no local ciphertext exists. A different credential
-  // must never replace an existing profile or become its decryption key.
+  if (saved && saved.version !== 1) throw Error('Passphrase required')
+  const draft = saved || discover ? null : pending()
   const creating = !saved && !draft && !discover
+  if (creating) {
+    // Check that even a fresh profile can write before asking the OS to enroll.
+    localStorage.setItem(PENDING + '.probe', '1')
+    localStorage.removeItem(PENDING + '.probe')
+  }
   const challenge = random(32)
   const rpId = location.hostname
   const salt = saved ? decode(saved.salt) : draft?.salt ?? random(32)
@@ -56,23 +77,49 @@ export async function openProfile(draft, onConflict, discover = false) {
     : await navigator.credentials.get({ publicKey: {
         ...options, rpId, allowCredentials: id ? [{ type: 'public-key', id }] : [], userVerification: 'required'
       } })
+  if (!credential) throw new DOMException('No credential', 'NotAllowedError')
   const client = JSON.parse(new TextDecoder().decode(credential.response.clientDataJSON))
   const rawId = new Uint8Array(credential.rawId)
   if (client.origin !== location.origin || client.crossOrigin || client.challenge !== url64(challenge) ||
       client.type !== (creating ? 'webauthn.create' : 'webauthn.get') ||
       !rawId.length || (id && base64(id) !== base64(rawId))) throw Error('Unexpected credential')
-  const result = credential.getClientExtensionResults().prf
-  if (creating && result?.enabled && !result.results?.first) return { draft: { id: rawId, salt } }
-  if (result?.results?.first?.byteLength !== 32) {
-    throw new DOMException('Please use a passkey provider that supports PRF encryption.', 'NotSupportedError')
+  const header = { version: 1, id: base64(rawId), salt: base64(salt) }
+  if (creating && localStorage.getItem(STORE) === null) {
+    localStorage.setItem(PENDING, JSON.stringify(header))
   }
-  // Domain-separated non-exportable keys. Each local profile has its own
-  // random salt so another credential cannot open a previous installation.
+  const result = credential.getClientExtensionResults().prf
+  const secret = result?.results?.first
+  if (secret?.byteLength !== 32) {
+    if (creating) return { pending: true }
+    throw new DOMException('This credential did not return a profile key.', 'NotSupportedError')
+  }
+  return unlock(previous, saved, header, new Uint8Array(secret), salt, onConflict)
+}
+
+// An explicit alternative for a new local profile. Never derive key material
+// from a public credential ID, a signature or an unverified login assertion.
+export async function openWithPhrase(phrase, creating, onConflict) {
+  const previous = localStorage.getItem(STORE)
+  const saved = previous === null ? null : parse(previous)
+  if ((saved && saved.version !== 2) || creating !== !saved ||
+      typeof phrase !== 'string' || phrase.length < 16 || phrase.length > 512) {
+    throw Error('Invalid profile or passphrase')
+  }
+  const salt = saved ? decode(saved.salt) : random(32)
+  const header = { version: 2, kdf: 'PBKDF2-SHA256-600000', salt: base64(salt) }
+  const bytes = encoder.encode(phrase)
+  const key = await crypto.subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveBits'])
+  bytes.fill(0)
+  const secret = await crypto.subtle.deriveBits({
+    name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000
+  }, key, 256)
+  return unlock(previous, saved, header, new Uint8Array(secret), salt, onConflict)
+}
+
+async function unlock(previous, saved, header, secret, salt, onConflict) {
   const [key, deviceKey, libraryKey] = await Promise.all([
     'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1'
-  ].map(domain => derive(result.results.first, salt, domain)))
-  new Uint8Array(result.results.first).fill(0)
-  const header = { version: 1, id: base64(rawId), salt: base64(salt) }
+  ].map(domain => derive(secret, salt, domain))).finally(() => secret.fill(0))
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
   let last = previous
   const values = new Map()
@@ -99,6 +146,7 @@ export async function openProfile(draft, onConflict, discover = false) {
     })
   }
   if (!saved) await persist()
+  localStorage.removeItem(PENDING)
   let pending = Promise.resolve()
   let failed = false
   const preferences = Object.freeze({

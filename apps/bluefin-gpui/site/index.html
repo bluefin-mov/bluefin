@@ -38,12 +38,17 @@
           <button id="restart" hidden>Lock and reload</button>
           <button id="existing" hidden>Use existing passkey</button>
         </div>
+        <button type="button" id="passphrase" hidden>Use a passphrase instead</button>
         <p role="status" id="notice"></p>
         <noscript>bluefin requires JavaScript and WebAssembly.</noscript>
         <nav aria-label="More options">
           <button id="install">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M12 7.8v8.4M7.8 12h8.4"/></svg>
-            Add to Home Screen
+            <span>Install</span>
+          </button>
+          <button id="desktop" aria-haspopup="dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10M12 6v8m-3-3 3 3 3-3"/></svg>
+            Desktop
           </button>
           <button id="about" aria-haspopup="dialog">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5.4v5.5Q4 18 12 22q8-4 8-11.1V5.4L12 2ZM8.7 11.6l2.4 2.5 4.6-5"/></svg>
@@ -52,10 +57,20 @@
         </nav>
       </section>
     </div>
+    <dialog id="phrase-dialog" aria-labelledby="phrase-title" aria-describedby="phrase-help">
+      <button id="phrase-close" type="button" class="close" aria-label="Close">×</button>
+      <h2 id="phrase-title">Create a passphrase</h2>
+      <p id="phrase-help"></p>
+      <form method="dialog" id="phrase-form">
+        <label>Passphrase<input id="phrase" type="password" required minlength="16" maxlength="512" autocomplete="new-password"></label>
+        <label>Confirm passphrase<input id="repeat" type="password" required minlength="16" maxlength="512" autocomplete="new-password"></label>
+        <button id="phrase-submit" class="done">Create profile</button>
+      </form>
+    </dialog>
     <dialog id="privacy" aria-labelledby="privacy-title">
       <form method="dialog"><button class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button></form>
       <h2 id="privacy-title">Privacy in bluefin</h2>
-      <p>Your passkey unlocks encrypted preferences, playback positions, reading progress and subscriptions in this browser. Your passkey manager may sync the key. Clearing site data removes the profile.</p>
+      <p>Your passkey or local passphrase unlocks encrypted preferences, playback positions, reading progress and subscriptions in this browser. Your passkey manager may sync the key. Clearing site data removes the profile.</p>
       <p>An existing bluefin passkey can open a new profile here. Your preferences and connected libraries stay on the original device until you link them. Files you add stay in this tab.</p>
       <p>bluefin has no central account or tracking service. Cloudflare receives site requests. Media providers, Connect relays and connected libraries can receive requests when you use those features.</p>
       <footer><a href="/LICENSE" download>License</a><a href="/font-notices.txt" download>Fonts</a><a href="/assets/BUILD_ID/source.tar.gz" download>Source code</a></footer>
@@ -63,15 +78,25 @@
   </main>
   <dialog id="install-guide" aria-labelledby="install-title">
     <form method="dialog"><button class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button></form>
-    <h2 id="install-title">Add to Home Screen</h2>
-    <ol id="steps"></ol>
-    <div class="desktop-download">
-      <h3>Desktop edition</h3>
-      <p>Run the player and your own media server together on a computer.</p>
-      <footer><a href="https://github.com/bluefin-mov/bluefin/archive/2566296798d3d3d5b2a0e02fffee52e890e51386.tar.gz" rel="noreferrer noopener">Download desktop source</a><a href="https://github.com/bluefin-mov/bluefin/blob/2566296798d3d3d5b2a0e02fffee52e890e51386/apps/bluefin-runtime/README.md" target="_blank" rel="noreferrer noopener">Build instructions</a></footer>
+    <h2 id="install-title">Get bluefin</h2>
+    <p id="install-state" role="status"></p>
+    <div class="desktop-download" id="desktop-card">
+      <h3>Desktop player</h3>
+      <p>One download for Windows x64, macOS on Apple silicon and Intel, and Linux x64.</p>
+      <a class="download" id="desktop-file" download="Bluefin-Desktop.zip" href="/assets/BUILD_ID/desktop.bin">Download desktop player</a>
+      <p id="launch-help">Extract the ZIP and run the launcher for your computer.</p>
+      <p class="fine">Portable preview. Uses your default browser and a separate local profile. Keep the launcher open. Windows and macOS may block unsigned apps. If blocked, use the web app.</p>
+      <details><summary>Source and server options</summary>
+        <p>The optional self-hosted library server is a separate source build.</p>
+        <footer><a href="https://github.com/bluefin-mov/bluefin/tree/work/bluefin-gpui-20261216/apps/bluefin-runtime" target="_blank" rel="noreferrer noopener">Build with server</a><a id="player-source" href="/assets/BUILD_ID/source.tar.gz" download>Player source</a></footer>
+      </details>
     </div>
-    <p>Choose <strong>Use existing passkey</strong> if the app opens with a new profile. Connected libraries stay in the browser where you linked them.</p>
-    <form method="dialog"><button class="done">Got it</button></form>
+    <div id="install-steps">
+      <h3>Install the web app</h3>
+      <button id="use-prompt" hidden>Install in this browser</button>
+      <ol id="steps"></ol>
+    </div>
+    <form method="dialog"><button class="done">Done</button></form>
   </dialog>
 </body>
 </html>

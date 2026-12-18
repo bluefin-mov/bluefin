@@ -6,7 +6,12 @@ const standalone = matchMedia('(display-mode: standalone)')
 const dark = matchMedia('(prefers-color-scheme: dark)')
 const appleIcon = document.querySelector('link[rel="apple-touch-icon"]')
 let pending
+const desktop = document.querySelector('#desktop')
+const promptButton = document.querySelector('#use-prompt')
+const portable = document.querySelector('meta[name="bluefin-player"]')?.content === 'portable'
 let installed = false
+let check = 0
+const standaloneApp = () => standalone.matches || Boolean(navigator.standalone)
 
 function appearance() {
   appleIcon.href = new URL(dark.matches ? 'bluefin-dark.png' : 'bluefin-light.png', import.meta.url)
@@ -15,19 +20,47 @@ appearance()
 dark.addEventListener('change', appearance)
 
 function visibility() {
-  button.hidden = installed || standalone.matches || Boolean(navigator.standalone)
-  document.documentElement.toggleAttribute('data-installable', !button.hidden)
-  if (button.hidden && guide.open) guide.close()
+  const active = installed || standaloneApp()
+  button.hidden = portable || active
+  promptButton.hidden = button.hidden || !pending
+  document.querySelector('#install-steps').hidden = button.hidden
+  document.querySelector('#desktop-card').hidden = portable
+  document.querySelector('#install-state').textContent = portable ?
+    'You’re running the portable desktop player. Open bluefin.mov for the latest version.' :
+    standaloneApp() ? 'You’re using the installed web app.' :
+    installed ? 'The web app is installed in this browser.' :
+    'Already installed? Open bluefin from your apps. This browser can’t confirm every installation.'
+  document.documentElement.setAttribute('data-installable', '')
 }
-visibility()
-standalone.addEventListener('change', visibility)
+
+// Check only this manifest. Never probe nearby ports, guess from cookies,
+// or equate an empty response with proof that an app is absent.
+async function refresh() {
+  const request = ++check
+  visibility()
+  if (portable || standaloneApp() || !navigator.getInstalledRelatedApps) return
+  try {
+    const apps = await navigator.getInstalledRelatedApps()
+    if (request !== check) return
+    const manifest = document.querySelector('link[rel=manifest]').href
+    installed = apps.some(app => app.platform === 'webapp' && app.url === manifest &&
+      (!app.id || app.id === '/' || app.id === location.origin + '/'))
+    visibility()
+  } catch { /* Installation state is private in some browsers. */ }
+}
+refresh()
+standalone.addEventListener('change', refresh)
+window.addEventListener('pageshow', refresh)
 window.addEventListener('appinstalled', () => {
+  ++check
   installed = true
   pending = undefined
   visibility()
 })
 window.addEventListener('beforeinstallprompt', event => {
   event.preventDefault()
+  ++check
+  installed = false
   pending = event
   visibility()
 })
@@ -39,6 +72,13 @@ function directions() {
     'In Safari, tap Share. If it’s hidden, tap the More button first.',
     'Choose Add to Home Screen. Scroll down or tap Edit Actions if needed.',
     'Leave Open as Web App on, then tap Add.'
+  ]
+  if (/Firefox\//.test(agent) && /Windows/.test(agent)) return [
+    'In Firefox, click the web app button in the address bar and choose Add to taskbar.',
+    'If the button is missing, bookmark bluefin or use the desktop download.'
+  ]
+  if (/Firefox\//.test(agent) && !/Android/.test(agent)) return [
+    'Use the desktop player above or bookmark bluefin in Firefox. To install the web app, open this page in Chrome.'
   ]
   if (/Android/.test(agent)) return [
     'Open the browser menu in Chrome.',
@@ -54,24 +94,41 @@ function directions() {
   ]
 }
 
-async function install() {
-  if (button.hidden || guide.open) return
-  const prompt = pending
-  pending = undefined
-  if (prompt) {
-    try {
-      await prompt.prompt()
-      return
-    } catch { /* A stale prompt can be replaced by menu instructions. */ }
+function showGuide(webFirst = false) {
+  if (guide.open) return
+  const steps = document.querySelector('#install-steps')
+  const card = document.querySelector('#desktop-card')
+  if (webFirst === true) card.before(steps)
+  else card.after(steps)
+  const platform = navigator.userAgentData?.platform || navigator.platform || ''
+  const launcher = /^Win/i.test(platform) ? 'Bluefin.exe' :
+    /^Mac/i.test(platform) ? 'Bluefin-macOS' : /^Linux/i.test(platform) ? 'Bluefin-linux' : ''
+  if (launcher && !/Android|iPhone|iPad/.test(navigator.userAgent) && !(platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+    document.querySelector('#launch-help').textContent = 'Extract the ZIP, then open ' + launcher + ' from the Bluefin folder.'
   }
+  visibility()
   document.querySelector('#steps').replaceChildren(...directions().map(text => {
     const item = document.createElement('li')
     item.textContent = text
     return item
   }))
   guide.showModal()
+  guide.scrollTop = 0
+}
+async function install() {
+  const prompt = pending
+  pending = undefined
+  visibility()
+  if (prompt) {
+    try { await prompt.prompt(); return } catch { /* Show manual directions. */ }
+  }
+  showGuide(true)
 }
 button.addEventListener('click', install)
-window.addEventListener('bluefin-install', install)
+promptButton.addEventListener('click', install)
+desktop.addEventListener('click', showGuide)
+window.addEventListener('bluefin-install', showGuide)
 guide.addEventListener('keydown', event => event.stopPropagation())
 guide.addEventListener('keyup', event => event.stopPropagation())
+
+if (location.hash === '#desktop') showGuide()

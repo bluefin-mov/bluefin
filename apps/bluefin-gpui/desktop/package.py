@@ -1,0 +1,48 @@
+"""Build the portable player from the same verified web assets as the website."""
+import hashlib
+from pathlib import Path
+import re
+import struct
+import sys
+import zipfile
+
+root, launchers, output = map(Path, sys.argv[1:])
+headers = ''.join(line.strip()+'\r\n' for line in (root/'_headers').read_text().splitlines()[1:]
+                  if line.startswith('  ') and 'Cache-Control:' not in line and 'Content-Type:' not in line)
+types = {'.gz':'application/gzip','.svg':'image/svg+xml','.webp':'image/webp','.png':'image/png',
+         '.css':'text/css','.html':'text/html; charset=utf-8','.js':'text/javascript',
+         '.LICENSE':'text/plain','.txt':'text/plain','.json':'application/json','.webmanifest':'application/manifest+json',
+         '.woff2':'font/woff2','.bin':'application/octet-stream','':'text/plain'}
+player = bytearray()
+for path in sorted(root.rglob('*')):
+    if not path.is_file() or path.name in ('_headers', 'source.tar.gz', 'desktop.bin'):
+        continue
+    key = ('/' + path.relative_to(root).as_posix()).encode()
+    data = path.read_bytes()
+    if path.name == 'index.html':
+        data = data.replace(b'<head>', b'<head><meta name="bluefin-player" content="portable">')
+        source = b'/assets/'+output.parent.name.encode()+b'/source.tar.gz'
+        data = data.replace(source, b'https://bluefin.mov'+source)
+    response = ('HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n'
+                f'Content-Length: {len(data)}\r\nContent-Type: {types[path.suffix]}\r\n'
+                + headers + '\r\n').encode() + data
+    player.extend(struct.pack('<HI', len(key), len(response)) + key + response)
+
+with zipfile.ZipFile(output, 'w') as archive:
+    def add(name, data, mode=0o644):
+        info = zipfile.ZipInfo('Bluefin/' + name)
+        info.create_system = 3
+        info.external_attr = (0o100000 | mode) << 16
+        archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    for name, magic in [('Bluefin.exe',b'MZ'), ('Bluefin-linux',b'\x7fELF'), ('Bluefin-macOS',b'\xca\xfe\xba\xbe')]:
+        binary = (launchers/name).read_bytes()
+        if not binary.startswith(magic):
+            raise ValueError(f'Unexpected binary format for {name}')
+        if re.search(rb'(?:/(?:home|Users|Volumes|mnt)/|[a-zA-Z]:[\\/]Users[\\/])', binary):
+            raise ValueError(f'Remap local build paths in {name}')
+        add(name, binary, 0o755)
+    add('Bluefin.player', player)
+    add('LICENSE.txt', (root/'LICENSE').read_bytes())
+    add('README.txt', Path('desktop/README.md').read_bytes())
+    add('SOURCE.txt', ('https://bluefin.mov/assets/' + output.parent.name + '/source.tar.gz\n').encode())
+print('Portable player SHA-256', hashlib.sha256(output.read_bytes()).hexdigest())
