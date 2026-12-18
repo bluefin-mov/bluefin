@@ -10,6 +10,7 @@ uniform sampler2D transferMap,waterfront,stillLife;
 flat in vec3 cell0,cell1,cell2,cell3,cell4,cell5;
 uniform vec4 lamp, feet,aperture;
 uniform vec4 daylight;
+uniform vec4 panelBox;
 uniform float amplitude, spin;
 uniform bool composite, auditorium, cabinet, hasPicture, led, lines, curved;
 out vec4 color;
@@ -361,7 +362,7 @@ void main(){
         float brightness=clamp(.59+1.06*paths.x,.55,1.27);
         vec2 lens=ray.xy*vec2(1.,-12./7.)/max(.001,-ray.z*2.6);
         float weight=(1.-smoothstep(.44,.5,max(abs(lens.x),abs(lens.y))))*
-            (1.-smoothstep(0.,.12,length(viewRay-ray)))*step(.001,-ray.z);
+            step(.001,-ray.z);
         if(weight>0.){
             vec2 tile=vec2(float((finishId-5)%2),float((finishId-5)/2));
             vec3 field=textureLod(lightmap,(tile+clamp(.5+lens,.002,.998))/vec2(2.,3.),0.).rgb;
@@ -426,6 +427,108 @@ void main(){
         // Dedicated speaker materials. No colour or reflections are copied
         // from the photographed baffle. All source vectors are world-space.
         int finish=int(base.b*255.+.5);
+        // Metre-scale finishes for the architectural shell. Neither the
+        // sample coordinates nor the irradiance depend on camera position.
+        float spillMask=0.;
+        if(!hasPicture && composite && led && finishId==10 && viewRay.z<0. && abs(spin)<.14){
+            vec2 size=vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y);
+            vec3 center=panelBox.xyz+vec3(0.,.722,-1.59);
+            vec3 pos=eye+viewRay*((center.z-eye.z)/viewRay.z);
+            vec2 border=abs((pos.xy-center.xy)/size)-.5;
+            float outer=1.-smoothstep(.56,.627,max(border.y,border.x*.91));
+            spillMask=outer*smoothstep(.001,.021,max(border.x,border.y));
+        }
+        if(finish>=195 && finish<=200){
+            float wall=step(.5,abs(N.x));
+            float wide=step(.5,abs(N.y));
+            vec2 st=mix(vec2(mix(p.x,p.z,wall),p.y),p.xz,wide);
+            float fade=1.-smoothstep(.0007,.0045,pixelWidth);
+            float speckle=noise(floor(st*479.))-.5;
+            float nap=noise(floor(st*vec2(151.,92.)))-.5;
+            float timberAxis=st.x+.0019*sin(st.y*8.6+st.x*3.1);
+            float stave=timberAxis*4.6;
+            float joint=1.-smoothstep(.006,.017+pixelWidth*3.,abs(fract(st.x*4.6)-.5));
+            float grainTone=.88+.24*noise(vec2(floor(stave+.5),83.));
+            float veins=.072*sin(56.3*stave+2.7*sin(stave*8.4))+.08*nap+.19*speckle*fade;
+            vec3 wood=vec3(.406,.228,.128)*grainTone*(1.+veins);
+            vec3 paint=vec3(.57,.526,.439);
+            float gloss=.78;
+            if(finish==195){
+                if(finishId==5){paint=vec3(.538,.461,.372);}
+                if(finishId==6){paint=vec3(.79,.716,.612);}
+                if(finishId==7){paint=vec3(.413,.35,.30);}
+                if(finishId==8){paint=vec3(.335,.307,.284);}
+                if(finishId==9){paint=vec3(.198,.137,.103);}
+                if(finishId==10){paint=vec3(.285,.272,.254);}
+                paint*=1.+.23*fade*speckle+.071*nap;
+            }
+            if(finish==196){
+                paint=wood*(1.-.54*joint);
+                if(finishId==6){
+                    vec2 tile=abs(fract(st*vec2(1.45,1.21))*2.-1.);
+                    paint=samplePlate((vec2(307.,114.)+tile*vec2(22.,24.))/vec2(630.,315.));
+                    if(p.y<1.06){paint=wood*.71;}
+                }
+                if(finishId==7){
+                    vec2 unit=vec2(st.x*3.4+floor(st.y*12.)*.5,st.y*12.);
+                    vec2 edge=abs(fract(unit)-.5);
+                    float grout=smoothstep(.42,.498,max(edge.x*.97,edge.y)+nap*.052);
+                    vec3 brick=vec3(.451,.252,.167)*(.7+.63*noise(floor(unit)));
+                    paint=mix(brick,vec3(.425,.371,.316),grout*.82)*(1.+.18*nap);
+                }
+                if(finishId==8){paint=vec3(.159,.145,.134)*(1.+.16*nap);}
+                if(finishId==9){paint=vec3(.34,.058,.043)*(.96+.11*nap);}
+            }
+            if(finish==197 || finish==198){
+                gloss=.47;
+                paint=wood*.844;
+                if(finishId==6 && p.y>3.){paint=vec3(.754,.669,.554);}
+                if(finishId==7){paint=vec3(.136,.13,.122)*(1.+.1*speckle);}
+                if(finishId==9){paint=vec3(.262,.119,.069)*(1.+.2*nap);}
+                if(finishId==10){paint=wood*.57;}
+                if(finish==198){
+                    paint=vec3(.61,.421,.237)*(1.+.083*nap);
+                    gloss=.294;
+                    if(finishId==7 || finishId==10){paint=vec3(.173,.17,.176);}
+                }
+            }
+            float gain=min(2.38,indirect.x);
+            vec3 white=lamp.rgb*lamp.w;
+            vec3 film=(cell0+cell1+cell2+cell3+cell4+cell5)/6.;
+            vec3 light=white*(.072+gain*1.24)+skylight*min(indirect.y,1.36);
+            if(hasPicture){light+=film*min(indirect.z,1.7);}
+            if(finish==199){paint=vec3(.28,.27,.26);}
+            vec3 reflected=reflect(-V,N);
+            vec3 flux=paint*paint*(light+.002);
+            if(finish==200){
+                float filament=.48+.52*abs(dot(N,V));
+                flux+=white*vec3(4.72,4.24,3.625)*filament;
+            }
+            if(finish==197 || finish==198){
+                vec2 key=areaLight(source-p,N,V,gloss)+areaLight(overhead-p,N,V,gloss);
+                float grazing=pow(1.-clamp(abs(dot(N,V)),0.,1.),5.);
+                vec3 fresnel=mix(paint*paint,vec3(1.),grazing);
+                flux+=fresnel*(white*min(.83,key.y*gain)*.7+light*(.057+.12*grazing));
+                float facing=pow(max(0.,dot(reflected,normalize(vec3(0.,1.26,-1.57)-p))),12.);
+                if(hasPicture){flux+=fresnel*film*min(1.,indirect.z)*facing;}
+            }
+            // Modelled cove and its receiving surfaces share the direction
+            // of each TV edge sample, even when the eye faces the rear wall.
+            if(led && finishId==10){
+                float side=min(abs(abs(p.x)-1.646),abs(p.z-1.194));
+                float d=length(vec2(side,p.y-1.998));
+                float strip=1.-step(.5,abs(float(finish)-199.));
+                vec3 edge=vec3(0.);
+                if(hasPicture){edge=edgeLight;}
+                flux+=edge*(strip*1.44+(1.-strip)*.147/(1.+150.*d*d));
+            }
+            if(led && hasPicture){
+                flux+=paint*paint*(ledFlux*.8+edgeLight*.51*min(indirect.w,1.6));
+            }
+            float coveDist=length(vec2(min(abs(abs(p.x)-1.646),abs(p.z-1.194)),p.y-1.998));
+            float trimMask=spillMask*(finish==199?.90:.21/(1.+103.*coveDist*coveDist));
+            color=vec4(sqrt(flux/(1.+flux*.69))*(1.-trimMask),1.-trimMask);return;
+        }
         if(finish==191 || finish==192 || finish==193){brightness=.24+1.61*paths.x;}
         if(finish==194){
             vec3 bulbLight=.03+lamp.rgb*lamp.w*(3.8+2.6*max(dot(N,V),0.));
@@ -529,7 +632,8 @@ void main(){
                     result+=finishColor*ledFlux*.82+edgeLight*(.37*strip+.076*wash+.033*min(1.,indirect.w))*(1.-.73*frame);
                 }
             }
-            color=vec4(sqrt(result/(1.+result*.2)),1.);return;
+            float rim=spillMask*(.65*exp(-245.*abs(top-.039))+.167*exp(-9.*top))*(1.-.8*frame);
+            color=vec4(sqrt(result/(1.+result*.2))*(1.-rim),1.-rim);return;
         }
         if(finish==219){
             // The atlas records are tilted in the photograph. Pick the ink
@@ -653,7 +757,7 @@ void main(){
                 room+=strength*(hasPicture?edgeLight:lamp.rgb*lamp.w*.4);
             }
         }
-        if(abs(base.b-.737)<.003)room+=photo*photo*lamp.w*vec3(1.12,.96,.76);
+        if(abs(base.b-.737)<.003)room+=(photo*photo+.19)*lamp.w*lamp.rgb*vec3(1.86,1.71,1.47);
         if(abs(base.b-.608)<.003)room*=.58+.63*abs(dot(N,normalize(vec3(-.42,.83,.32))));
         vec3 diffuse=photo*photo*.94+vec3(.004);
         vec3 sky=skylight;
@@ -729,12 +833,14 @@ void main(){
                     vec3 spill=edgeLight;
                     room+=spill*falloff*(.09+photo*.14)*(1.-smoothstep(.27,.47,distance));
                 }else if(composite){
-                    float through=.62*falloff*(1.-smoothstep(.12,.28,distance));
+                    float through=.62*falloff*(1.-smoothstep(.12,.32,distance));
                     color=vec4(sqrt(room)*(1.-through*.48),1.-through);return;
                 }
             }
         }
-        color=vec4(sqrt(room/(1.+room*.2)),1.);return;
+        float lower=exp(-abs(p.y-.502)*32.)*step(p.z,-1.15);
+        float reflection=spillMask*min(.27,.22*lower+.086*min(1.,indirect.z)+.06*min(1.,indirect.w));
+        color=vec4(sqrt(room/(1.+room*.2))*(1.-reflection),1.-reflection);return;
     }
     if(m<16){
         vec2 tile=vec2(float(m-12),0.);

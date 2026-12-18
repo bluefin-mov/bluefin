@@ -102,7 +102,7 @@ impl Mesh {
         self.bank(-1.);
         self.bank(1.);
     }
-    fn bank(&mut self, side: f32) {
+    pub(super) fn bank(&mut self, side: f32) {
         let z = |u: f32, d: f32| {
             if side < 0. {
                 0.13 + (495. - u) * 0.00236 * d

@@ -3,6 +3,8 @@
 //! Shared vertex positions close the corners. No lens transform is applied
 //! to either the triangles or the view when the listener moves.
 use super::*;
+#[path = "architecture.rs"]
+mod architecture;
 #[path = "forms.rs"]
 mod forms;
 pub(super) use forms::Forms;
@@ -205,22 +207,15 @@ impl Mesh {
             floor,
             0x510039,
         );
-        let ceiling = if cinema {
-            [86., 5., 544., 110.]
-        } else {
-            [140., 6., 490., top - 2.]
-        };
         self.panel(
             [0., hi, front + deep],
             [2. * x, 0., 0.],
             [0., 0., 2. * deep],
-            ceiling,
-            MATTE,
+            [0.; 4],
+            195,
         );
-        // The original atlas wraps behind the seat. End both rear panels
-        // exactly at that seam, never interpolate across it in a triangle.
+        self.architecture(id, x, front, back, hi);
         for k in [-1., 1.] {
-            let end = if k < 0. { left } else { right };
             let corner = 315. + k * 267.;
             // The moon canvas is a separate object, perpendicular to the TV.
             if oled && k < 0. {
@@ -239,13 +234,29 @@ impl Mesh {
                         221,
                     );
                 }
+            } else if id == 2 && k > 0. {
+                // Leave the return window open to the actual exterior.
+                for (a, b, y, height) in [
+                    (front, -1.56, mid, h),
+                    (1.20, back, mid, h),
+                    (-1.56, 1.20, 0.464, 0.928),
+                    (-1.56, 1.20, 2.933, 0.534),
+                ] {
+                    self.panel(
+                        [x, y, 0.5 * (a + b)],
+                        [0., 0., b - a],
+                        [0., height, 0.],
+                        [0.; 4],
+                        196,
+                    );
+                }
             } else {
                 self.panel(
                     [x * k, mid, front + deep],
                     [0., 0., (back - front) * k],
                     facing,
-                    [end.min(corner), top, corner.max(end), bottom],
-                    MATTE,
+                    [0.; 4],
+                    196,
                 );
             }
             self.panel(

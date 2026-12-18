@@ -314,20 +314,36 @@ impl Renderer {
     pub fn has_interior(&self, expected: Option<usize>) -> bool {
         self.wall.is_some() && self.wall == expected
     }
-    pub fn finish(&mut self, id: usize, bytes: &[u8]) -> bool {
-        if !self.replace_texture(5, bytes) {
+    pub fn install(&mut self, id: usize, assets: Interior) -> bool {
+        if let Some(model) = assets.vintage
+            && self.tv.is_empty()
+        {
+            let Some(length) = model
+                .get(4..8)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+            else {
+                return false;
+            };
+            let Some(image) = 8usize
+                .checked_add(length as usize)
+                .and_then(|i| model.get(i..))
+            else {
+                return false;
+            };
+            if !self.replace_texture(2, image) {
+                return false;
+            }
+            self.tv = model;
+        }
+        if !self.replace_texture(5, &assets.plate)
+            || assets.sky.is_some_and(|b| !self.replace_texture(10, &b))
+            || assets.still.is_some_and(|b| !self.replace_texture(11, &b))
+        {
             return false;
         }
         self.wall = Some(id);
         true
-    }
-    pub fn lounge(&mut self, sky: Option<&[u8]>, still: Option<&[u8]>) {
-        if let Some(bytes) = sky {
-            self.replace_texture(10, bytes);
-        }
-        if let Some(bytes) = still {
-            self.replace_texture(11, bytes);
-        }
     }
     fn replace_texture(&mut self, unit: usize, bytes: &[u8]) -> bool {
         let Ok(mut img) = webp(bytes) else {
@@ -459,9 +475,12 @@ impl Renderer {
         let captions = s.song.is_some() || v.has_attribute("data-cc-active");
         let Driver::Gl(driver) = &mut self.driver else {
             if let Driver::Gpu(gpu) = &mut self.driver {
-                let composite = s.screen && (!gpu.can_sample(v) || captions);
+                let display_only = s.screen && !gpu.can_sample(v);
+                let composite = display_only || s.screen && captions;
+                flag(&s.root, "data-display-only", display_only);
+                flag(v, "data-edge-filter", display_only);
                 if s.screen
-                    && !composite
+                    && !display_only
                     && self.last != v.current_time()
                     && v.ready_state() >= 2
                     && v.video_width() > 0
@@ -475,12 +494,7 @@ impl Renderer {
             return;
         };
         let gl = &driver.gl;
-        if s.screen
-            && !self.blocked
-            && !captions
-            && self.last != v.current_time()
-            && v.ready_state() >= 2
-        {
+        if s.screen && !self.blocked && self.last != v.current_time() && v.ready_state() >= 2 {
             if gl
                 .tex_image_2d_with_u32_and_u32_and_html_video_element(
                     Gl::TEXTURE_2D,
@@ -500,10 +514,15 @@ impl Renderer {
         let u = &driver.uniforms;
         gl.uniform1i(u.get("finishId"), 5 + s.room_id() as i32);
         let composite = s.screen && (self.blocked || captions);
+        flag(&s.root, "data-display-only", self.blocked);
+        flag(v, "data-edge-filter", self.blocked);
         flag(&s.video, "data-room-plane", composite && s.song.is_none());
         flag(&s.root, "data-composite", composite);
         gl.uniform1i(u.get("composite"), composite as i32);
-        gl.uniform1i(u.get("hasPicture"), (!composite && self.last >= 0.) as i32);
+        gl.uniform1i(
+            u.get("hasPicture"),
+            (!self.blocked && self.last >= 0.) as i32,
+        );
         gl.uniform4fv_with_f32_array(u.get("lamp"), &s.lighting());
         gl.uniform4fv_with_f32_array(u.get("panelBox"), &self.plane[..4]);
         gl.uniform4fv_with_f32_array(u.get("aperture"), &aperture(self.plane, s));
@@ -580,106 +599,46 @@ impl Renderer {
             c.set_height(ch);
         }
 
-        let aspect = w / h;
-        let nominal = if s.theater() {
-            (0.956 * aspect).min(1.50)
-        } else if s.kind.get() == 10 {
-            (1.42 * aspect).min(1.37)
-        } else {
-            ((if s.record { 1.87 } else { 2.03 }) * aspect).min(1.55)
-        };
-        // Bound the long axis of the perspective frustum. An unbounded
-        // field of view turned straight rooms into a fisheye at wide zoom.
-        let mut f = (nominal * s.zoom.get()).max(0.805 * aspect.max(1.));
-        // A wide projection screen can extend past both edges on a phone.
-        // Fit its physical width at the seated position, allowing manual zoom.
-        if s.theater() && aspect < 0.85 {
-            let [_, _, z, width, _] = self.plane;
-            let distance = geometry::seat(s.room_id())[2] + 1.59 - z;
-            let fit = 1.78 * distance * aspect / width.max(0.1);
-            f = (0.96_f32.min(fit) * s.zoom.get()).max(fit.min(0.65));
-        }
-        let [yaw, pitch] = s.look.get();
-        let (a, b) = yaw.sin_cos();
-        let (c, d) = pitch.sin_cos();
-        let view = [
-            b,
-            c * a,
-            -d * a,
-            0.,
-            0.,
-            d,
-            c,
-            0.,
-            a,
-            -c * b,
-            d * b,
-            0.,
-            0.,
-            0.,
-            0.,
-            1.,
-        ];
-        let projection = [
-            f / aspect,
-            0.,
-            0.,
-            0.,
-            0.,
-            f,
-            0.,
-            0.,
-            0.,
-            0.,
-            -1.004,
-            -1.,
-            0.,
-            0.,
-            -0.06012,
-            0.,
-        ];
+        let camera = camera::Camera::new(
+            s.room_id(),
+            s.eye.get(),
+            s.look.get(),
+            w / h,
+            s.zoom.get(),
+            s.seated(),
+            self.plane,
+        );
         if s.root.has_attribute("data-composite") {
-            self.composite(s, w, h, f, &view);
+            self.composite(s, w, h, &camera);
         }
         match &mut self.driver {
             Driver::Gpu(gpu) => gpu.draw(
                 s,
                 [cw, ch],
-                projection,
-                view,
-                self.last >= 0.,
+                &camera,
+                self.last >= 0. && !s.root.has_attribute("data-display-only"),
                 &self.visitors,
             ),
             Driver::Gl(p) => {
                 p.gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
                 p.gl.viewport(0, 0, cw as i32, ch as i32);
                 self.clear(false);
-                self.draw(&projection, &view, s.eye.get(), false);
+                self.draw(&camera.projection, &camera.view, camera.eye, false);
             }
         }
     }
     // Lift the decoder plane through the same model, view and perspective
     // matrices as the glass. Its transparent fragment still writes depth,
     // so visitors, bezels and furniture can occlude the picture.
-    fn composite(&self, s: &Scene, w: f32, h: f32, f: f32, view: &[f32; 16]) {
+    fn composite(&self, s: &Scene, w: f32, h: f32, camera: &camera::Camera) {
         let [x, y, z, width, height] = self.plane;
-        let [ex, ey, ez] = geometry::seat(s.room_id());
         let (sn, cs) = if s.theater() {
             (0., 1.)
         } else {
             s.spin.get().sin_cos()
         };
         let at = |x: f32, y: f32| {
-            let a = cs * x + sn * z - ex;
-            let b = y + 0.722 - ey;
-            let c = cs * z - sn * x - 1.59 - ez;
-            let axis = |i: usize| view[i] * a + view[i + 4] * b + view[i + 8] * c;
-            let depth = -axis(2);
-            [
-                (w * depth + f * h * axis(0)) * 0.5,
-                (h * depth - f * h * axis(1)) * 0.5,
-                depth,
-            ]
+            camera.project([cs * x + sn * z, y + 0.722, cs * z - sn * x - 1.59], w, h)
         };
         let scale = if s.kind.get() == 0 { 1.045 } else { 1.002 };
         let left = x - width * scale * 0.5;
@@ -698,7 +657,11 @@ impl Renderer {
             (yy - ty) / height,
             (yw - tw) / height,
         ];
-        let [a, b, c, d, e, g] = m;
+        // Normalize homogeneous coordinates. Some video compositors
+        // flatten an affine matrix before dividing by its constant w.
+        let unit = tw.abs().max(0.0001);
+        let [a, b, c, d, e, g] = m.map(|component| component / unit);
+        let [tx, ty, tw] = [tx, ty, tw].map(|component| component / unit);
         let matrix = format!("matrix3d({a},{b},0,{c},{d},{e},0,{g},0,0,1,0,{tx},{ty},0,{tw})");
         let style = if s.song.is_some() {
             s.root.style()

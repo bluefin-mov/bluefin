@@ -3114,7 +3114,7 @@ impl Bluefin {
         self.room.refresh_light(cx);
         #[cfg(target_family = "wasm")]
         if let Some(gallery) = &self.room.gallery {
-            if gallery.open(self.room.lamp(), self.room.leds, self.room.auto_white) {
+            if gallery.open(self.room.lamp(), self.room.leds, self.room.led_choice, self.room.auto_white) {
                 if gallery.ready() {
                     return div().size_full();
                 }
@@ -3164,9 +3164,12 @@ impl Bluefin {
             let aspect = self.picture_aspect();
             self.room.select(&tile.id, aspect);
             #[cfg(target_family = "wasm")]
-            if !moving && !finished && self.tv_only(w) && let Some(video) = self.video_element() {
-                self.room.choose_tv_room();
-                self.room.load_seat(w, cx);
+            if !finished && self.tv_only(w) && let Some(video) = self.video_element() {
+                // One decoder, then one complete room. Never flash the 2D
+                // cabinet, a guessed aspect or the last seat during entry.
+                if video.has_attribute("data-plain-player") {
+                    self.room.load_seat(w, cx);
+                }
                 return self.fixed(video, w, cx);
             }
             self.room.choose_tv_room();
@@ -3403,7 +3406,7 @@ impl Bluefin {
         if playing {
             let playback = self.playback(w, layer == Layer::Card, cx);
             #[cfg(target_family = "wasm")]
-            if layer != Layer::Card && self.playing.as_ref().is_some_and(Tile::screen_media)
+            if self.playing.as_ref().is_some_and(Tile::screen_media) && !self.television
                 && self.tv_only(w) {
                 return root.relative().bg(rgb(0x020609)).child(playback);
             }

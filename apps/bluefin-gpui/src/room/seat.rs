@@ -3,31 +3,31 @@
 //! viewer than its rim, so the rim sets the bounds of the fixed picture.
 use super::*;
 const SCREENS: [[f32; 4]; space::TELEVISIONS.len()] = [
-    [598., 362., 316., 178.],
-    [565., 305., 470., 265.],
-    [326., 183., 948., 534.],
-    [565., 305., 470., 265.],
-    [565., 305., 470., 265.],
-    [541., 290., 518., 292.],
-    [569., 261., 462., 260.],
-    [572., 263., 456., 256.],
-    [576., 266., 448., 252.],
-    [590., 278., 420., 236.],
-    [484., 272., 632., 356.],
+    [575., 351., 354., 199.],
+    [532., 285., 536., 301.],
+    [334., 227., 932., 524.],
+    [532., 285., 536., 301.],
+    [532., 285., 536., 301.],
+    [510., 271., 580., 326.],
+    [540., 238., 518., 292.],
+    [543., 240., 513., 289.],
+    [547., 243., 506., 285.],
+    [561., 254., 478., 269.],
+    [412., 232., 776., 436.],
 ];
 
 const UPRIGHT: [[f32; 4]; space::TELEVISIONS.len()] = [
-    [167., 774., 372., 210.],
-    [128., 707., 554., 312.],
-    [44., 675., 722., 405.],
-    [128., 707., 554., 312.],
-    [128., 707., 554., 312.],
-    [99., 689., 612., 344.],
-    [133., 654., 544., 306.],
-    [136., 657., 538., 303.],
-    [141., 661., 528., 297.],
-    [158., 675., 494., 278.],
-    [58., 682., 694., 391.],
+    [158., 769., 388., 218.],
+    [111., 696., 587., 331.],
+    [77., 756., 656., 369.],
+    [111., 696., 587., 331.],
+    [111., 696., 587., 331.],
+    [87., 681., 636., 358.],
+    [120., 645., 568., 321.],
+    [124., 647., 561., 317.],
+    [128., 650., 555., 313.],
+    [143., 663., 524., 295.],
+    [32., 668., 746., 419.],
 ];
 
 type View = (usize, bool);
@@ -101,12 +101,11 @@ impl Bluefin {
             .overflow_hidden()
             .bg(rgb(0x03070d));
         let mut screen = viewport;
-        let ready = self
-            .room
-            .seat
-            .active
-            .as_ref()
-            .filter(|(i, _)| *i == (index, portrait));
+        let led = self.room.video_leds();
+        let ready =
+            self.room.seat.active.as_ref().filter(|(i, _)| {
+                video.has_attribute("data-plain-player") && *i == (index, portrait)
+            });
         if let Some((_, image)) = ready {
             screen = Bounds::new(
                 gpui::point(px(left + x * scale), px(top + y * scale)),
@@ -134,7 +133,7 @@ impl Bluefin {
                     .bg(rgba(0x02071100 | ((5 - self.room.level) as u32 * 36))),
             );
         }
-        if ready.is_some() && self.room.leds && index != 2 {
+        if ready.is_some() && led && index != 2 {
             let center = screen.center();
             let size = window.viewport_size();
             let fixture = backlight::Fixture {
@@ -161,7 +160,7 @@ impl Bluefin {
             lamp: self.room.color(),
             level: self.room.level,
             auto: self.room.auto_white,
-            led: self.room.leds,
+            led,
         };
         let lamp = self.room.lamp();
         base.child(

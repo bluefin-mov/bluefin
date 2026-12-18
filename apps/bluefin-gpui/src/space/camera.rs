@@ -1,0 +1,117 @@
+//! One rectilinear lens and one rigid eye pose for the room, its reflections
+//! and the native decoder plane. XR supplies its own per-eye poses.
+use super::geometry::seat;
+
+pub struct Camera {
+    pub eye: [f32; 3],
+    pub view: [f32; 16],
+    pub projection: [f32; 16],
+}
+
+impl Camera {
+    pub fn new(
+        room: usize,
+        anchor: [f32; 3],
+        [yaw, pitch]: [f32; 2],
+        aspect: f32,
+        zoom: f32,
+        seated: bool,
+        plane: [f32; 5],
+    ) -> Self {
+        // Choose the distance first. A short lens on tall or panoramic
+        // windows used to magnify objects dramatically near both edges.
+        let long = aspect.max(1.);
+        let mut focal = 1.22 * long;
+        let mut origin = anchor;
+        if seated {
+            let [x, _, z, width, _] = plane;
+            let span = match room {
+                4 => 4.55,
+                5 => 1.71,
+                _ => (width + 2. * x.abs() + 0.12).max(1.43),
+            };
+            let reach = [1.36, 1.36, 1.36, 1.36, 3.48, 0.566][room];
+            let rest = [1.23, 1.23, 1.23, 1.23, 1.79, 0.53][room];
+            let setback = (span * focal / (1.84 * aspect) - (seat(room)[2] + 1.59 - z))
+                .clamp(rest - seat(room)[2], reach - seat(room)[2]);
+            origin[2] += setback;
+            // The auditorium has a raked central aisle.
+            if room == 4 {
+                origin[1] += 0.126 * setback;
+            }
+            let fit = 1.88 * (origin[2] + 1.59 - z) * aspect / span;
+            focal = focal.min(fit.max(1.07 * long));
+        }
+        let f = if zoom < 1. {
+            // Keep some zoom-out travel without ever reaching fisheye angles.
+            focal + (1.04 * long - focal) * ((1. - zoom) / 0.58).clamp(0., 1.)
+        } else {
+            focal * zoom
+        };
+        let (a, b) = yaw.sin_cos();
+        let (c, d) = pitch.sin_cos();
+        let view = [
+            b,
+            c * a,
+            -d * a,
+            0.,
+            0.,
+            d,
+            c,
+            0.,
+            a,
+            -c * b,
+            d * b,
+            0.,
+            0.,
+            0.,
+            0.,
+            1.,
+        ];
+        // Eyes move about the neck, slightly forward of and above its pivot.
+        // Level horizon with no synthetic roll. The neutral pose is exact.
+        let forward = 0.094;
+        let rise = 0.076;
+        let radius = forward * d + rise * c;
+        let eye = [
+            origin[0] + a * radius,
+            origin[1] + rise * (d - 1.) - forward * c,
+            origin[2] + (forward - b * radius),
+        ];
+        let projection = [
+            f / aspect,
+            0.,
+            0.,
+            0.,
+            0.,
+            f,
+            0.,
+            0.,
+            0.,
+            0.,
+            -1.001,
+            -1.,
+            0.,
+            0.,
+            -0.06003,
+            0.,
+        ];
+        Self {
+            eye,
+            view,
+            projection,
+        }
+    }
+
+    pub fn project(&self, point: [f32; 3], w: f32, h: f32) -> [f32; 3] {
+        let v = self.view;
+        let [x, y, z] = [0, 1, 2].map(|j| point[j] - self.eye[j]);
+        let axis = |j: usize| v[j] * x + v[j + 4] * y + v[j + 8] * z;
+        let depth = -axis(2);
+        [
+            (depth + self.projection[0] * axis(0)) * w * 0.5,
+            (depth - self.projection[5] * axis(1)) * h * 0.5,
+            depth,
+        ]
+    }
+}
