@@ -977,6 +977,12 @@ impl Scene {
             }
             return;
         }
+        if self.screen && kind == "seeked" {
+            if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+                renderer.refresh_picture();
+            }
+            self.wake();
+        }
         // Adaptive streams may change dimensions between renditions. Keep
         // the selected room and rebuild only the screen for its new ratio.
         // The Automatic action explicitly re-evaluates the selection.
@@ -1580,6 +1586,11 @@ impl Gallery {
             .replace(Some(Closure::<dyn FnMut()>::new(move || {
                 if let Some(s) = weak.upgrade() {
                     s.decoded.set(None);
+                    if s.video.paused()
+                        && let Some(renderer) = s.renderer.borrow_mut().as_mut()
+                    {
+                        renderer.refresh_picture();
+                    }
                     s.wake()
                 }
             })));

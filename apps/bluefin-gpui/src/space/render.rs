@@ -152,6 +152,7 @@ pub struct Renderer {
     wall: Option<usize>,
     updated: f64,
     last: f64,
+    refresh_picture: bool,
     blocked: bool,
     plane: [f32; 5],
     strip: [f32; 4],
@@ -218,7 +219,6 @@ pub(super) fn pixels(
         6 => webp(kit.irradiance)?,
         7 => webp(kit.timber)?,
         8 => webp(kit.hardware)?,
-        9 => webp(kit.transfer)?,
         1 => webp(kit.weave)?,
         2 if !tv.is_empty() => {
             let len = u32::from_le_bytes(
@@ -343,7 +343,6 @@ impl GlPass {
             "lightmap",
             "timber",
             "hardware",
-            "transferMap",
             "waterfront",
             "stillLife",
         ]
@@ -387,14 +386,14 @@ impl GlPass {
             textures.push(t);
         }
         let zones = gl.create_texture().ok_or("light texture")?;
-        gl.active_texture(Gl::TEXTURE0 + 12);
+        gl.active_texture(Gl::TEXTURE0 + 11);
         gl.bind_texture(Gl::TEXTURE_2D, Some(&zones));
         gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA8, 12, 5);
         for wrap in [Gl::TEXTURE_WRAP_S, Gl::TEXTURE_WRAP_T] {
             gl.tex_parameteri(Gl::TEXTURE_2D, wrap, Gl::CLAMP_TO_EDGE as i32);
         }
         gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
-        gl.uniform1i(gl.get_uniform_location(&program, "zones").as_ref(), 12);
+        gl.uniform1i(gl.get_uniform_location(&program, "zones").as_ref(), 11);
         let lights = gl.create_framebuffer().ok_or("light buffer")?;
         gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&lights));
         gl.framebuffer_texture_2d(
@@ -428,15 +427,17 @@ impl GlPass {
                 offset,
             );
         }
-        gl.enable_vertex_attrib_array(5);
-        gl.vertex_attrib_pointer_with_i32(
-            5,
-            4,
-            Gl::UNSIGNED_BYTE,
-            true,
-            geometry::STRIDE as i32,
-            48,
-        );
+        for attribute in 5..=7 {
+            gl.enable_vertex_attrib_array(attribute);
+            gl.vertex_attrib_pointer_with_i32(
+                attribute,
+                4,
+                Gl::UNSIGNED_BYTE,
+                true,
+                geometry::STRIDE as i32,
+                48 + (attribute as i32 - 5) * 4,
+            );
+        }
         gl.enable(Gl::DEPTH_TEST);
         gl.depth_func(Gl::LEQUAL);
         Ok(Self {
@@ -487,6 +488,7 @@ impl Renderer {
             wall: None,
             updated: 0.,
             last: -1.,
+            refresh_picture: false,
             blocked: false,
             plane: [0.; 5],
             strip: [0.; 4],
@@ -520,8 +522,8 @@ impl Renderer {
             self.tv = model;
         }
         if !self.replace_texture(5, &assets.plate)
-            || assets.sky.is_some_and(|b| !self.replace_texture(10, &b))
-            || assets.still.is_some_and(|b| !self.replace_texture(11, &b))
+            || assets.sky.is_some_and(|b| !self.replace_texture(9, &b))
+            || assets.still.is_some_and(|b| !self.replace_texture(10, &b))
         {
             return false;
         }
@@ -529,12 +531,9 @@ impl Renderer {
         true
     }
     fn replace_texture(&mut self, unit: usize, bytes: &[u8]) -> bool {
-        let Ok(mut img) = webp(bytes) else {
+        let Ok(img) = webp(bytes) else {
             return false;
         };
-        if unit == 11 {
-            super::lounge::transmission(img.as_mut());
-        }
         let Driver::Gl(driver) = &mut self.driver else {
             if let Driver::Gpu(gpu) = &mut self.driver {
                 gpu.replace(unit, &img);
@@ -562,6 +561,11 @@ impl Renderer {
         }
         gl.active_texture(Gl::TEXTURE4);
         ok
+    }
+    // A paused seek can present a new frame after currentTime has
+    // already changed. Keep the picture and the light field in lockstep.
+    pub(super) fn refresh_picture(&mut self) {
+        self.refresh_picture = true;
     }
     pub fn needs_frame(&self, s: &Scene) -> bool {
         if self.moving {
@@ -665,6 +669,13 @@ impl Renderer {
             "data-edge-light",
             s.backlight() && s.spin.get().abs() < 0.14,
         );
+        let stamp = v.current_time();
+        let upload = s.screen
+            && !v.seeking()
+            && v.ready_state() >= 2
+            && v.video_width() > 0
+            && v.video_height() > 0
+            && (self.refresh_picture || self.last != stamp);
         let captions = s.song.is_some() || v.has_attribute("data-cc-active");
         let Driver::Gl(driver) = &mut self.driver else {
             if let Driver::Gpu(gpu) = &mut self.driver {
@@ -672,22 +683,13 @@ impl Renderer {
                 let composite = display_only || s.screen && captions;
                 flag(&s.root, "data-display-only", display_only);
                 flag(v, "data-edge-filter", display_only);
-                if s.screen
-                    && !display_only
-                    && self.last != v.current_time()
-                    && v.ready_state() >= 2
-                    && v.video_width() > 0
-                {
+                if upload && !display_only {
                     gpu.upload(
                         v,
-                        super::show::light_mix(
-                            self.last,
-                            v.current_time(),
-                            v.paused(),
-                            v.playback_rate(),
-                        ),
+                        super::show::light_mix(self.last, stamp, v.paused(), v.playback_rate()),
                     );
-                    self.last = v.current_time();
+                    self.last = stamp;
+                    self.refresh_picture = false;
                 }
                 flag(v, "data-room-plane", composite && s.song.is_none());
                 flag(&s.root, "data-composite", composite);
@@ -695,7 +697,7 @@ impl Renderer {
             return;
         };
         let gl = &driver.gl;
-        if s.screen && !self.blocked && self.last != v.current_time() && v.ready_state() >= 2 {
+        if upload && !self.blocked {
             if gl
                 .tex_image_2d_with_u32_and_u32_and_html_video_element(
                     Gl::TEXTURE_2D,
@@ -709,11 +711,12 @@ impl Renderer {
             {
                 driver.sample_lights(super::show::light_mix(
                     self.last,
-                    v.current_time(),
+                    stamp,
                     v.paused(),
                     v.playback_rate(),
                 ));
-                self.last = v.current_time();
+                self.last = stamp;
+                self.refresh_picture = false;
             } else {
                 self.blocked = true;
             }

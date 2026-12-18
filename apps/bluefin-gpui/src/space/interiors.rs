@@ -21,7 +21,6 @@ use std::f32::consts::{PI, TAU};
 type Chart = [f32; 4];
 const MATTE: u32 = 0x570000;
 const POLISH: u32 = 0x4500ff;
-const DETAIL: u32 = 0x65ff91;
 fn map([l, t, r, b]: Chart, u: f32, v: f32) -> [f32; 2] {
     [(l + (r - l) * u) / 630., (t + (b - t) * v) / 315.]
 }
@@ -914,7 +913,6 @@ impl Mesh {
     fn apartment(&mut self, forms: &Forms) {
         let walnut = [164., 104., 172., 193.];
         let trim = [220., 190., 266., 201.];
-        let floor = [179., 206., 211., 215.];
         // Match the rear wall and window reveals. Never stretch the reference
         // photograph (including its baked-in shadow) over the TV surround.
         self.panel(
@@ -1051,90 +1049,323 @@ impl Mesh {
             [143., 146., 154., 158.],
             19,
         );
-        // Marble, books, cut crystal and flowers are individual occluders.
+        // One stack of physical support planes. All heights are in metres.
+        let blank = [0.; 4];
+        let floor = 0.425;
+        let underside = floor + 0.258;
+        let slab = underside + 0.048;
+        let plate = slab + 0.004;
+        let lower_book = 0.023;
         self.drum(
-            [0., 0.594, -0.776],
-            [0.848, 0.241, 0.37],
-            [252., 248., 378., 258.],
-            floor,
-            MATTE,
+            [0., (floor + underside) * 0.5, -0.765],
+            [0.802, underside - floor, 0.386],
+            blank,
+            blank,
+            160,
         );
         self.drum(
-            [0., 0.707, -0.776],
-            [0.992, 0.048, 0.406],
-            [236., 240., 393., 249.],
-            [263., 240., 327., 247.],
-            DETAIL,
+            [0., (underside + slab) * 0.5, -0.765],
+            [0.992, slab - underside, 0.547],
+            blank,
+            blank,
+            159,
         );
-        let books = [249., 226., 287., 237.];
-        self.joinery(
-            [-0.286, 0.753, -0.717],
-            [0.21, 0.044, 0.11],
-            books,
-            books,
-            books,
-            DETAIL,
-        );
-        let crystal = [289., 216., 309., 231.];
-        self.drum(
-            [-0.093, 0.776, -0.759],
-            [0.091, 0.09, 0.091],
-            crystal,
-            crystal,
-            DETAIL,
-        );
-        // The flower colours come from individual crops on the original table.
-        for (x, y, z, w, h, tilt, u, v) in [
-            (-0.159, 0.837, -0.721, 0.11, 0.103, 0.91, 375., 198.),
-            (-0.068, 0.896, -0.765, 0.148, 0.111, 0.65, 453., 157.),
-            (0.028, 0.841, -0.784, 0.094, 0.096, 0.72, 524., 197.),
-            (-0.183, 0.866, -0.821, 0.098, 0.092, 0.89, 349., 176.),
-            (-0.019, 0.816, -0.717, 0.068, 0.06, 1.16, 475., 215.),
+        // Stack two clothbound folios with the fore edges facing the seat.
+        for (x, y, z, w, d, h, yaw, binding) in [
+            (
+                -0.263, slab, -0.707, 0.238, 0.148, lower_book, 0.50_f32, 161,
+            ),
+            (
+                -0.275,
+                slab + lower_book,
+                -0.717,
+                0.203,
+                0.134,
+                0.022,
+                0.52_f32,
+                162,
+            ),
         ] {
-            let chart = [
-                (u - 17.) * 0.63,
-                (v - 15.) * 315. / 537.,
-                (u + 17.) * 0.63,
-                (v + 15.) * 315. / 537.,
-            ];
+            let (sn, cs) = yaw.sin_cos();
+            let width = [cs, 0., sn];
+            let depth = [-sn, 0., cs];
+            let mut cover = |c: V, w: f32, h: f32, d: f32, finish| {
+                let (u, v, t) = (scale(width, w), [0., h, 0.], scale(depth, d));
+                for k in [-1., 1.] {
+                    self.panel(at(c, scale(t, k * 0.5)), scale(u, k), v, blank, finish);
+                    self.panel(at(c, scale(u, k * 0.5)), scale(t, -k), v, blank, finish);
+                    self.panel(at(c, scale(v, k * 0.5)), u, scale(t, -k), blank, finish);
+                }
+            };
+            for dy in [0.001, h - 0.001] {
+                cover([x, y + dy, z], w, 0.002, d, binding);
+            }
+            let c = [x, y + h * 0.5, z];
+            cover(c, w - 0.005, h - 0.004, d - 0.006, 164);
+            cover(
+                at(c, scale(depth, d * 0.5 - 0.0015)),
+                w,
+                h - 0.004,
+                0.003,
+                binding,
+            );
+        }
+        let vase = [-0.100, slab, -0.781];
+        self.table_vessel(
+            vase,
+            &[
+                (0.0007, 0.),
+                (0., 0.033),
+                (0., 0.038),
+                (0.006, 0.046),
+                (0.048, 0.041),
+                (0.062, 0.04),
+                (0.066, 0.041),
+                (0.066, 0.038),
+                (0.062, 0.037),
+                (0.009, 0.04),
+            ],
+            32,
+            156,
+        );
+        for (i, (x, y, z, w, h, yaw, tilt)) in [
+            (-0.161, 0.851, -0.731, 0.097, 0.087, -0.58, 1.06),
+            (-0.067, 0.897, -0.806, 0.171, 0.079, 0.26, 0.194),
+            (0.040, 0.854, -0.796, 0.089, 0.069, 1.39, 1.12),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             forms.place(
                 self,
                 5,
                 [x, y, z],
-                [w, h, w],
-                [(x + 0.08) * 5., tilt],
-                chart,
-                0x00009b,
+                [w, h, w * 0.968],
+                [yaw, tilt],
+                blank,
+                151 + i as u32,
             );
-            let leaf = [294., 211., 300., 216.];
-            self.soft(
-                [(x - 0.093) * 0.5, 0.816, z],
-                [w * 0.79, 0.046, 0.071],
-                0.87,
-                leaf,
-                MATTE,
-            );
+            self.cut_stem(vase, [x, y, z], i as f32, 0.0024);
         }
+        for k in 0..9 {
+            let angle = k as f32 * 2.39996 + 0.51;
+            let (sn, cs) = angle.sin_cos();
+            self.grid(4, 6, 154, |u, v| {
+                let t = u * 2. - 1.;
+                let l = 0.11 + 0.017 * cs + 0.021 * (angle * 0.86).sin();
+                let r = l * v;
+                let dx = (t * 0.012 + 0.019 * v * sn) * (PI * v).sin();
+                let pos = [
+                    vase[0] + sn * r + cs * dx,
+                    0.831 + 0.036 * (PI * v * 0.83).sin()
+                        - 0.006 * t.abs()
+                        - (0.015 + 0.026 * sn) * v * v,
+                    -0.781 + cs * r - sn * dx,
+                ];
+                (pos, unit([cs * t * 0.52, 1., -sn * t * 0.52]), [u, v])
+            });
+        }
+        // Arching leaflets at the upper bud and below the two guard blooms.
+        for (x, y, z, w, h, d) in [
+            (-0.185, 0.897, -0.823, -0.051, 0.013, 0.013),
+            (-0.185, 0.897, -0.823, 0.046, 0.009, 0.039),
+            (-0.181, 0.886, -0.825, -0.061, -0.019, 0.018),
+            (-0.114, 0.82, -0.765, -0.046, -0.025, 0.064),
+            (-0.097, 0.811, -0.762, 0.019, 0.003, 0.06),
+            (-0.082, 0.834, -0.797, 0.08, -0.038, 0.009),
+        ] {
+            self.grid(3, 5, 154, |u, v| {
+                let t = 2. * u - 1.;
+                let spread = 0.011 * t * (PI * v).sin();
+                let arch = 0.023 * (PI * v).sin();
+                let p = [
+                    x + w * v + d * spread * 16.,
+                    y + h * v + arch - 0.018 * v * v - 0.003 * t.abs(),
+                    z + d * v - w * spread * 16.,
+                ];
+                (p, unit([t * d * 12., 1., -w * t * 12.]), [u, v])
+            });
+        }
+        // Three smaller, still folded heads between the open peonies.
+        for (j, (x, y, z, r, tag)) in [
+            (-0.231, 0.853, -0.853, 0.029, 153),
+            (-0.191, 0.910, -0.831, 0.018, 151),
+            (-0.037, 0.834, -0.691, 0.025, 151),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.cut_stem(vase, [x, y, z], j as f32 + 3., 0.0018);
+            for j in 0..5 {
+                let a = j as f32 * 1.256637;
+                let (sn, cs) = a.sin_cos();
+                self.grid(2, 4, 154, |u, v| {
+                    let t = u * 2. - 1.;
+                    let w = r * (PI * v).sin() * 0.51 * t;
+                    let d = r * (0.12 + v + 0.48 * v * v);
+                    let p = [
+                        x + sn * d + cs * w,
+                        y + r * (-0.81 + 0.54 * (v * 3.6).sin() - 0.15 * t * t),
+                        z + cs * d - sn * w,
+                    ];
+                    (p, unit([sn, 1., cs]), [u, v])
+                });
+            }
+            for j in 0..9 {
+                self.grid(4, 4, tag, |u, v| {
+                    let t = u * 2. - 1.;
+                    let a = j as f32 * 2.40 + t * (0.5 + 0.56 * v);
+                    let (sn, cs) = a.sin_cos();
+                    let b = v * 2.18 - 1.18;
+                    let l = 1.07 - j as f32 * 0.069;
+                    let radius = r * l * (b.cos() + 0.18 * t * t * v);
+                    let p = [
+                        x + sn * radius,
+                        y + r * (b.sin() - 0.39 * t * t * v + 0.10 * (a * 8.).sin() * v),
+                        z + cs * radius,
+                    ];
+                    (p, unit([sn, b.sin(), cs]), [0.98, 0.25 + v * 0.70])
+                });
+            }
+        }
+        // Spun brass drinks tray. A raised rolled edge encloses the
+        // decanter and candle. The rocks glass stands on the marble.
+        self.table_vessel(
+            [0.268, slab, -0.757],
+            &[
+                (0.0006, 0.),
+                (0., 0.143),
+                (0., 0.152),
+                (0.002, 0.158),
+                (0.015, 0.158),
+                (0.016, 0.157),
+                (0.015, 0.155),
+                (0.004, 0.154),
+                (0.004, 0.10),
+                (0.004, 0.052),
+                (0.004, 0.),
+            ],
+            44,
+            168,
+        );
+        self.table_vessel(vase, &[(0.04, 0.039), (0.038, 0.037), (0.038, 0.)], 24, 169);
+        self.table_vessel(
+            [0.242, plate, -0.728],
+            &[(0.061, 0.050), (0.059, 0.046), (0.059, 0.)],
+            24,
+            170,
+        );
         forms.place(
             self,
             2,
-            [0.241, 0.811, -0.8],
-            [0.106, 0.159, 0.106],
+            [0.242, plate + 0.0695, -0.728],
+            [0.104, 0.139, 0.104],
             [0.; 2],
-            [
-                649. * 0.63,
-                181. * 315. / 537.,
-                715. * 0.63,
-                292. * 315. / 537.,
-            ],
-            0x00009b,
+            blank,
+            155,
         );
-        for (x, y, z, w, h, u, v) in [
-            (0.35, 0.765, -0.802, 0.067, 0.068, 372., 222.),
-            (0.019, 0.766, -0.65, 0.066, 0.07, 318., 233.),
-        ] {
-            let label = [u - w * 70., v - h * 70., u + w * 70., v + h * 70.];
-            self.drum([x, y, z], [w, h, w], label, label, DETAIL);
-        }
+        // Rolled rim, inner wall, thick foot and liquid meniscus.
+        let glass = [0.014, slab, -0.596];
+        self.table_vessel(
+            glass,
+            &[
+                (0.0005, 0.),
+                (0., 0.025),
+                (0., 0.03),
+                (0.002, 0.033),
+                (0.010, 0.034),
+                (0.012, 0.033),
+                (0.054, 0.034),
+                (0.060, 0.035),
+                (0.062, 0.034),
+                (0.062, 0.032),
+                (0.060, 0.032),
+                (0.013, 0.031),
+                (0.011, 0.028),
+                (0.011, 0.),
+            ],
+            36,
+            157,
+        );
+        self.table_vessel(
+            glass,
+            &[(0.03, 0.031), (0.028, 0.030), (0.028, 0.)],
+            32,
+            158,
+        );
+        // The wax and thick glass come from the open jar. A separate
+        // cotton wick and flame sit at its centre, in front of the lip.
+        forms.place(
+            self,
+            6,
+            [0.362, plate + 0.029, -0.762],
+            [0.070, 0.058, 0.070],
+            [0.; 2],
+            blank,
+            165,
+        );
+        self.table_vessel(
+            [0.362, 0.773, -0.762],
+            &[(0., 0.0012), (0.016, 0.0008)],
+            8,
+            166,
+        );
+        self.grid(14, 9, 167, |u, t| {
+            let (sn, cs) = (u * TAU).sin_cos();
+            let r = 0.0041 * (PI * t).sin().max(0.).powf(0.72) * (1.37 - 1.01 * t);
+            (
+                [
+                    0.362 + sn * r + 0.0024 * t * t,
+                    0.781 + t * 0.0155,
+                    -0.762 + cs * r,
+                ],
+                [sn, 0., cs],
+                [u, t],
+            )
+        });
+    }
+
+    fn cut_stem(&mut self, vase: V, end: V, i: f32, radius: f32) {
+        let (sn, cs) = (i * 2.39996).sin_cos();
+        // Cross under the water, then fan out above the neck.
+        let path = [
+            at(vase, [sn * 0.031, 0.010, cs * 0.031]),
+            at(vase, [sn * 0.013, 0.046, cs * 0.013]),
+            at(vase, [-sn * 0.010, 0.06, -cs * 0.010]),
+            at(vase, [-sn * 0.021, 0.073, -cs * 0.021]),
+            at(scale(end, 0.53), scale(at(vase, [0., 0.107, 0.]), 0.47)),
+            end,
+        ];
+        self.grid(6, 5, 154, |u, v| {
+            let j = (v * 5.).round() as usize;
+            let dir = at(path[(j + 1).min(5)], scale(path[j.saturating_sub(1)], -1.));
+            let (a, b) = (u * TAU).sin_cos();
+            let len = dir[0].hypot(dir[1]).max(1e-7);
+            let e = unit(dir);
+            let side = [-dir[1] / len, dir[0] / len, 0.];
+            let up = [
+                -e[2] * side[1],
+                e[2] * side[0],
+                e[0] * side[1] - e[1] * side[0],
+            ];
+            let n = at(scale(side, a), scale(up, b));
+            (at(path[j], scale(n, radius)), n, [u, v])
+        });
+    }
+
+    fn table_vessel(&mut self, base: V, profile: &[(f32, f32)], sides: usize, finish: u32) {
+        let count = profile.len() - 1;
+        self.grid(sides, count, finish, |u, v| {
+            let j = (v * count as f32).round() as usize;
+            let (h, r) = profile[j];
+            let (y0, r0) = profile[j.saturating_sub(1)];
+            let (y1, r1) = profile[(j + 1).min(count)];
+            let (sn, cs) = (u * TAU).sin_cos();
+            (
+                at(base, [r * sn, h, r * cs]),
+                unit([sn * (y1 - y0), r0 - r1, cs * (y1 - y0)]),
+                [u, v],
+            )
+        });
     }
 }

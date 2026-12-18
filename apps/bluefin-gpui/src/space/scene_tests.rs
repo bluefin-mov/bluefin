@@ -30,10 +30,13 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
                 assert!(mesh.plane[3] > 0. && mesh.plane[4] > 0.);
             }
             assert_eq!(
-                mesh.split as usize * 4,
-                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[id], 65536 * 4)
-                    .unwrap()
-                    .len()
+                mesh.split as usize * 6 + 448,
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+                    kit.lights[id],
+                    65536 * 6 + 448
+                )
+                .unwrap()
+                .len()
             );
             assert!(mesh.split <= 65536);
             assert_eq!(mesh.indices.len() % 6, 0);
@@ -71,7 +74,7 @@ fn reject_truncated_lighting_or_out_of_range_blender_indices() {
     let lengths = kit.lights.iter().map(|s| s.len()).sum::<usize>();
     kit.lights[0] = &[];
     assert!(Mesh::build(&kit, 0, true, 1., false, MODEL, 0).is_none());
-    let (_, _, _, _, _, _, _, forms, _) = crate::cabinets::room_pack(SCENE).unwrap();
+    let (_, _, _, _, _, _, forms, _) = crate::cabinets::room_pack(SCENE).unwrap();
     let mut corrupted = SCENE.to_vec();
     let start = SCENE.len() - forms.len() - lengths - 24;
     let first = start + 4 + 9 * u16::from_le_bytes([forms[0], forms[1]]) as usize;
@@ -330,11 +333,221 @@ fn phosphor_sources_follow_the_actual_tube_for_each_aspect() {
 }
 
 #[test]
+fn light_profiles_preserve_white_and_resolve_shadowed_screen_regions() {
+    let kit = Kit::read(SCENE).unwrap();
+    for (id, kind) in [0, 5, 4, 1, 2, 10].into_iter().enumerate() {
+        let mesh = Mesh::build(&kit, kind, true, 16. / 9., false, MODEL, id).unwrap();
+        let gain = if id == 0 { 51 } else { 50 };
+        let lit = || {
+            mesh.data
+                .chunks_exact(STRIDE)
+                .take(mesh.split as usize)
+                .filter(|v| v[gain] > 7)
+        };
+        // A white picture must reproduce the traced energy irrespective
+        // of source direction, within the rounding of the six weights.
+        assert!(
+            lit().all(
+                |v| (252..=258).contains(&v[52..58].iter().map(|&x| u16::from(x)).sum::<u16>())
+            )
+        );
+        for patch in 0..6 {
+            assert!(
+                lit().any(|v| v[52 + patch] > 120),
+                "room {id}, patch {patch}"
+            );
+        }
+        assert!(
+            lit().any(|v| v[58] < 5),
+            "missing indirect return in room {id}"
+        );
+        if id == 0 {
+            assert!(
+                lit().all(|v| v[58] == 0),
+                "direct tube light is computed at playback"
+            );
+        } else {
+            assert!(
+                lit().any(|v| v[58] > 170),
+                "missing direct illumination in room {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn penthouse_candle_and_drinks_have_independent_geometry_and_lighting() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 10, true, 16. / 9., false, MODEL, 5).unwrap();
+    let section = |tag: u8| {
+        mesh.data
+            .chunks_exact(STRIDE)
+            .take(mesh.split as usize)
+            .filter(move |v| {
+                float(&v[32..]) == 52. && (float(&v[44..]) * 255.).round() as u8 == tag
+            })
+    };
+    for tag in 151..=153 {
+        assert!(section(tag).count() > 1200);
+        assert!(section(tag).any(|v| float(&v[28..]) > 0.55));
+    }
+    let points = |tag| section(tag).map(|v| [float(v), float(&v[4..]), float(&v[8..])]);
+    let top = |tag| points(tag).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let slab = top(159);
+    let plate = slab + 0.004;
+    assert!((slab - 0.731).abs() < 0.00001);
+    assert!(
+        points(168)
+            .filter(|[x, _, z]| (x - 0.268).hypot(z + 0.757) < 0.151)
+            .all(|[_, y, _]| (y - plate).abs() < 0.00001 || y < slab + 0.001)
+    );
+    // A single low vertex is not a stable base. Require distributed
+    // contact in all quadrants and no vertex below the supporting face.
+    for (tag, cx, cz, plane) in [
+        (159, 0., -0.765, top(160)),
+        (161, -0.263, -0.707, slab),
+        (162, -0.275, -0.717, top(161)),
+        (156, -0.1, -0.781, slab),
+        (157, 0.014, -0.596, slab),
+        (168, 0.268, -0.757, slab),
+        (155, 0.242, -0.728, plate),
+        (165, 0.362, -0.762, plate),
+    ] {
+        let mut contact = 0u8;
+        for [x, y, z] in points(tag) {
+            assert!(y >= plane - 0.00001, "interpenetration on {tag}");
+            let yaw: f32 = match tag {
+                161 => 0.5,
+                162 => 0.52,
+                _ => 0.,
+            };
+            let (sn, cs) = yaw.sin_cos();
+            let u = cs * (x - cx) + sn * (z - cz);
+            let v = cs * (z - cz) - sn * (x - cx);
+            if (y - plane).abs() < 0.00001 && u.abs() > 0.005 && v.abs() > 0.005 {
+                contact |= 1 << ((u > 0.) as u8 + 2 * (v > 0.) as u8);
+            }
+            if tag == 159 {
+                continue;
+            }
+            // Account for the chords of the faceted table and rolled tray.
+            assert!((x / 0.496).hypot((z + 0.765) / 0.2735) < 0.996);
+            let to_tray = (x - 0.268).hypot(z + 0.757);
+            if matches!(tag, 155 | 165) {
+                assert!(to_tray < 0.153);
+                if tag == 155 {
+                    assert!(x < 0.306);
+                } else {
+                    assert!(x > 0.31);
+                }
+            } else if tag != 168 {
+                assert!(to_tray > 0.158);
+            }
+            if tag == 162 {
+                let (sn, cs) = 0.50_f32.sin_cos();
+                let (dx, dz) = (x + 0.263, z + 0.707);
+                assert!((cs * dx + sn * dz).abs() < 0.119);
+                assert!((cs * dz - sn * dx).abs() < 0.074);
+            }
+        }
+        assert_eq!(contact, 15, "unstable base on {tag}");
+    }
+    // Six stems must enter the water without clipping through the vase.
+    let submerged: Vec<_> = points(154).filter(|p| p[1] < 0.769).collect();
+    assert_eq!(submerged.len(), 6 * 7);
+    assert!(
+        submerged
+            .iter()
+            .all(|[x, y, z]| *y > slab + 0.008 && (x + 0.1).hypot(z + 0.781) < 0.036)
+    );
+    for (tag, height) in [(158, 0.759), (169, 0.769), (170, 0.794)] {
+        assert!(section(tag).any(|v| (float(&v[4..]) - height).abs() < 0.0001));
+    }
+    let tip = top(167) - top(165);
+    assert!((0.003..0.004).contains(&tip));
+    assert!(
+        section(168).any(|v| v[59] > 40),
+        "candle should illuminate brass"
+    );
+    assert!(
+        section(159).any(|v| v[59] > 10),
+        "candle should illuminate marble"
+    );
+    assert!(
+        section(155).any(|v| v[59] > 15),
+        "candle should reach crystal"
+    );
+}
+
+#[test]
+fn penthouse_bloom_silhouettes_and_flame_follow_the_reference_camera() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 10, true, 16. / 9., false, MODEL, 5).unwrap();
+    // Reference bounds are measured in the 1712 by 919 composition. Check
+    // the raw control cage before petal subdivision and partial occlusion.
+    let (sn, cs) = 0.304_f32.sin_cos();
+    for (tag, skip, count, expected) in [
+        (151, 0, 1360, [586., 294., 717., 398.]),
+        (152, 0, 1360, [673., 210., 870., 342.]),
+        (153, 0, 1360, [847., 282., 952., 379.]),
+        (151, 1360, 225, [601., 218., 646., 262.]),
+        (151, 1585, 225, [775., 345., 846., 406.]),
+        (153, 1360, 225, [540., 272., 617., 333.]),
+        (167, 0, 150, [1302., 397., 1314., 416.]),
+    ] {
+        let mut bounds = [1712_f32, 919., 0., 0.];
+        let mut seen = 0;
+        for p in mesh
+            .data
+            .chunks_exact(STRIDE)
+            .take(mesh.split as usize)
+            .filter(|p| float(&p[32..]) == 52. && (float(&p[44..]) * 255.).round() as u8 == tag)
+            .skip(skip)
+            .take(count)
+        {
+            let (x, y, z) = (float(p), float(&p[4..]) - 1.262, float(&p[8..]) - 0.886);
+            let scale = 2140. / (-sn * y - cs * z);
+            let (u, v) = (856. + x * scale, 459.5 - (cs * y - sn * z) * scale);
+            bounds = [
+                bounds[0].min(u),
+                bounds[1].min(v),
+                bounds[2].max(u),
+                bounds[3].max(v),
+            ];
+            seen += 1;
+        }
+        assert_eq!(seen, count);
+        let tolerance = if tag == 167 { 2. } else { 11. };
+        for (measured, reference) in bounds.into_iter().zip(expected) {
+            assert!(
+                (measured - reference).abs() <= tolerance,
+                "{tag} at {skip}: {bounds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_corrupt_direction_index_cannot_address_another_light_record() {
+    let mut kit = Kit::read(SCENE).unwrap();
+    let mut decoded =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 6 + 448)
+            .unwrap();
+    *decoded.last_mut().unwrap() = 64;
+    let damaged = miniz_oxide::deflate::compress_to_vec_zlib(&decoded, 1);
+    kit.lights[0] = &damaged;
+    assert!(Mesh::build(&kit, 0, true, 1., false, MODEL, 0).is_none());
+}
+
+#[test]
 fn den_transfer_distinguishes_shadow_from_light_bounced_around_furniture() {
     let kit = Kit::read(SCENE).unwrap();
     let field =
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 4).unwrap();
-    let samples = || field.chunks_exact(4);
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 6 + 448)
+            .unwrap();
+    let count = (field.len() - 448) / 6;
+    let samples =
+        || (0..count).map(|i| std::array::from_fn::<_, 4, _>(|channel| field[channel * count + i]));
     assert!(samples().any(|v| v[2] > 150 && v[3] > 0));
     assert!(samples().any(|v| v[2] == 0 && v[3] >= 5));
     assert!(samples().any(|v| v[2] > 0 && v[2] < 100));
