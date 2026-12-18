@@ -141,6 +141,10 @@ async function exercise(page, name, shot) {
         }
       }
       await ready.waitFor({ timeout: 18000 })
+      if (await page.evaluate(() => document.fullscreenEnabled && matchMedia('(any-pointer: coarse)').matches)) {
+        assert(await decoder.evaluate(v => document.fullscreenElement === document.documentElement &&
+          v.hasAttribute('data-tv-fullscreen')), 'Channel or movie tap lost its fullscreen activation')
+      }
       const control = hit
       const choose = async (index, id) => {
         await hit('picture')
@@ -360,7 +364,11 @@ async function exercise(page, name, shot) {
       }
       await shot('extended')
       await control('minimize')
-      await page.waitForTimeout(650)
+      await page.waitForFunction(v => {
+        const box = v.getBoundingClientRect()
+        return !document.querySelector('#bf-room') && box.width === 80 && box.height === 45 &&
+          Math.abs(box.y - 706) <= 1 && Math.abs(box.x - 18) <= 1
+      }, decoder)
     } else {
       await tap(44, 32)
     }

@@ -10,7 +10,7 @@ uniform sampler2D transferMap,waterfront,stillLife;
 flat in vec3 cell0,cell1,cell2,cell3,cell4,cell5;
 uniform vec4 lamp, feet,aperture;
 uniform vec4 daylight;
-uniform vec4 panelBox,stripBox;
+uniform vec4 panelBox,stripBox,phosphor[12];
 uniform float amplitude, spin;
 uniform bool composite, auditorium, cabinet, hasPicture, led, lines, curved;
 out vec4 color;
@@ -172,7 +172,7 @@ void main(){
     vec2 path=vec2(shift.x*cs-shift.z*sn,-shift.y)*.031*ratio/max(ratio.x,ratio.y);
     vec2 beamUV=m==26&&curved?base.rg+path:uv;
     float fieldPitch=length(vec2(dFdx(beamUV.y),dFdy(beamUV.y)));
-    // The light guides stay fixed to the lower rail and the two upper returns.
+    // The light guides stay fixed to the console top and the two upper returns.
     if (m==56 || (finishId==10 && m==52 && int(base.b*255.+.5)==233)) {
         if (!led) {color=vec4(.035,.038,.041,1.);return;}
         if (!hasPicture) {
@@ -183,7 +183,7 @@ void main(){
         vec2 anchor=vec2(col,.022+.17*clamp((abs(p.x)-1.14)/.64,0.,1.));
         vec2 axis=vec2(0.,.038);
         if (m==56) {
-            anchor=vec2(uv.x,1.);
+            anchor=vec2(.5+p.x/2.17,1.);
             axis=vec2(.027,0.);
         }
         vec3 emissionRGB=vec3(0.);
@@ -974,6 +974,7 @@ void main(){
         }
         // Use the calibrated practicals for varnish, aged brass and glaze.
         // Woven cane has a much broader and weaker lobe than the lacquer.
+        bool crt=phosphor[1].w>0.;
         if(finish==255 || finish==216 || finish==217 || finish==218 || finish==219 || cane){
             vec3 properties=vec3(.47,.035,.046);
             if(cane){properties=vec3(.81,.012,.009);}
@@ -992,23 +993,93 @@ void main(){
             float response=gloss*mix(properties.y,1.,rim);
             float windowAxis=abs(reflected.x);
             room+=skylight*response*min(indirect.y,.78)*windowAxis*windowAxis;
-            if(hasPicture){
+            if(hasPicture && !crt){
                 vec3 toPanel=normalize(vec3(0.,1.22,-1.47)-p);
                 float spot=pow(max(0.,dot(reflected,toPanel)),4.+20.*gloss);
                 vec3 panelLight=(cell0+cell1+cell2+cell3+cell4+cell5)/6.;
                 room+=specTint*response*spot*min(1.,indirect.z)*panelLight;
             }
         }
-        if(hasPicture){
+        if(hasPicture && !crt){
             vec3 panel=(cell0+cell1+cell2+cell3+cell4+cell5)/6.;
             float area=clamp(1.84/max(.01,-aperture.x*aperture.y),.18,2.2);
             room+=diffuse*panel*min(indirect.z,1.)*area*(finishId==10?.41:1.4);
             if(led)room+=diffuse*(edgeLight*min(indirect.w,2.)*.47+ledFlux*min(1.,.18+3.*indirect.w));
         }
-        // The illuminated wall follows the finite rear emitters, including
-        // the deeper CRT shells. Retain the den's calibrated bezel response.
-        // Only the browser compositor needs a projected mask for its halo.
-        if(hasPicture && led && stripBox.z>0.){
+        // Integrate the visible phosphor area in cabinet space. Each patch
+        // emits into its outward hemisphere. Cosines at both ends and the
+        // projected solid angle stop the face shining through its own case.
+        float transmitted=0.;
+        if (crt && led && (hasPicture || composite)) {
+            vec3 offset=p-vec3(0.,.722,-1.59);
+            vec3 pos=vec3(cs*offset.x-sn*offset.z,offset.y,sn*offset.x+cs*offset.z);
+            vec3 recv=vec3(cs*N.x-sn*N.z,N.y,sn*N.x+cs*N.z);
+            vec3 mirror=reflect(-V,N);
+            vec3 specDir=vec3(cs*mirror.x-sn*mirror.z,mirror.y,sn*mirror.x+cs*mirror.z);
+            float gloss=(finish==255 || finish==217 || finish==216)?.089:.009;
+            vec3 lights[6]=vec3[6](cell0,cell1,cell2,cell3,cell4,cell5);
+            // The plate is photographed under a tungsten key. Neutralise
+            // its cast for light coming from the picture, preserving grain.
+            vec3 pigment=mix(diffuse,photo*vec3(.53,.74,.95),.46);
+            vec3 incident=vec3(0.);
+            vec3 bounced=vec3(0.);
+            float visible=0.;
+            for(int j=0;j<6;j++){
+                vec3 toLight=phosphor[j*2].xyz-pos;
+                vec4 face=phosphor[j*2+1];
+                float r2=max(.00001,dot(toLight,toLight));
+                vec3 dir=toLight*inversesqrt(r2);
+                float omega=face.w/(3.14159*r2+face.w);
+                float cosines=max(0.,dot(recv,dir))*max(0.,-dot(normalize(face.xyz),dir));
+                float fall=omega*cosines;
+                float lobe=max(0.,dot(specDir,dir));
+                float lobe4=lobe*lobe*lobe*lobe;
+                incident+=lights[j]*fall*(pigment+gloss*lobe4*lobe4*lobe4);
+                // A short-range diffuse return from the cabinet and nearby
+                // surfaces preserves left/right colour as the set turns.
+                bounced+=lights[j]*omega*max(0.,.31+.69*dot(recv,dir));
+                visible+=fall;
+            }
+            // Retain the baked secondary bounce and a much weaker, diffuse
+            // leak through the vents behind the chassis. No perimeter strip.
+            float bounce=.83*min(1.,indirect.z)+.16*min(1.,indirect.w);
+            vec3 side=mix((cell0+cell3)*.5,(cell2+cell5)*.5,smoothstep(-1.4,1.4,pos.x));
+            vec3 mean=mix((cell1+cell4)*.5,side,.66);
+            vec3 vent=vec3(pos.x,pos.y-panelBox.y,pos.z+.31);
+            float leak=smoothstep(.34,.58,-pos.z)*max(0.,recv.z)/(.45+dot(vent,vent));
+            if (hasPicture) {
+                vec3 bounceLight=(.31*bounced+mean*(bounce+.21*leak))*contact;
+                room+=amplitude*(8.1*incident+pigment*bounceLight);
+            }else{
+                // Only the browser sees these pixels. Weight its filtered
+                // edge colours by the same receiving surfaces and distance.
+                vec2 extents=vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y);
+                vec2 border=abs((pos.xy-panelBox.xy)/extents);
+                float fade=1.-smoothstep(.63,1.08,max(border.x,border.y));
+                float wall=.105*leak+.19*bounce;
+                transmitted=min(.32,sqrt(amplitude)*fade*(1.42*visible+wall));
+            }
+        }
+        // The lower diffuser rests on the shelf. Use the closest point on
+        // its finite length for short-range spill onto plaster and walnut.
+        if (finishId==10 && led && abs(p.y-.666)<.38 && p.z< -1.38) {
+            float dx=clamp(p.x,-1.085,1.085);
+            vec3 d=vec3(dx,.666,-1.669)-p;
+            float r2=dot(d,d);
+            float receive=max(0.,dot(N,d))*inversesqrt(r2+.00005);
+            float fall=receive*(1.-smoothstep(.04,.1444,r2))/(1.+240.*r2);
+            if (hasPicture && fall>.0001) {
+                vec2 q=vec2(clamp(.5+dx/2.17,.022,.978),.978);
+                vec3 rgb=textureLod(decoder,q,0.).rgb;
+                vec3 mid=textureLod(decoder,.68*q+.16,0.).rgb;
+                vec3 flux=mix(rgb*rgb,mid*mid,.6*(1.-smoothstep(.0,.10,length(rgb))));
+                room+=flux*amplitude*fall*(.23+diffuse*.89);
+            }else{
+                transmitted=min(.54,spillMask*fall*.67);
+            }
+        }
+        // Flat panels also have wall-facing emitters behind the frame.
+        if(!crt && hasPicture && led && stripBox.z>0.){
             // Resolve the diffuser on the receiving surface in metres.
             vec3 off=p-vec3(0.,.722,-1.59);
             float ca=cos(spin),sa=sin(spin);
@@ -1027,7 +1098,7 @@ void main(){
                 vec3 pigment=mix(vec3(.61),photo,.44);
                 room+=edgeLight*pigment*flux*(finishId==10?.195:.285);
             }
-        }else if(p.z < -1.62 && led && aperture.x>0. && abs(spin)<.14){
+        }else if(!crt && p.z < -1.62 && led && aperture.x>0. && abs(spin)<.14){
             vec2 st=ray.xy/(-ray.z)*aperture.xy+aperture.zw;
             vec2 edge=clamp(st,vec2(0.),vec2(1.));
             float ratio=-aperture.y/aperture.x;
@@ -1048,7 +1119,7 @@ void main(){
                     vec3 spill=edgeLight;
                     room+=spill*falloff*(.09+photo*.14)*(1.-smoothstep(.27,.47,distance));
                 }else if(composite){
-                    float through=min(.94,(finishId<=6 || (finishId==7 && stripBox.y<-.14) ? .26:.62)*sqrt(amplitude))*falloff*(1.-smoothstep(.12,.32,distance));
+                    float through=min(.94,.62*sqrt(amplitude))*falloff*(1.-smoothstep(.12,.32,distance));
                     color=vec4(sqrt(room)*(1.-through*.48),1.-through);return;
                 }
             }
@@ -1069,8 +1140,8 @@ void main(){
                 room+=edgeLight*recess*(.012+falloff*(.27+.36*edge)+albedo*.17);
             }
         }
-        float lower=exp(-abs(p.y-.502)*32.)*step(p.z,-1.15);
-        float reflection=spillMask*min(.27,.22*lower+.086*min(1.,indirect.z)+.06*min(1.,indirect.w));
+        float lower=exp(-abs(p.y-.666)*32.)*step(p.z,-1.415);
+        float reflection=max(transmitted,spillMask*min(.27,.22*lower+.086*min(1.,indirect.z)+.06*min(1.,indirect.w)));
         color=vec4(sqrt(room/(1.+room*.2))*(1.-reflection),1.-reflection);return;
     }
     if(m<16){
@@ -1208,7 +1279,34 @@ void main(){
             incident+=reflected*reflected*(.26+.48*max(0.,N.y-N.z));
         }
     }
-    if(cabinet && hasPicture && led && !auditorium && m!=30){
+    float lipGlow=0.;
+    // The inner lip sees the nearby phosphor through the edge of the glass.
+    // Measure from the face in cabinet space, including the asymmetric bezel.
+    if (cabinet && (hasPicture || composite) && led && phosphor[1].w>0.) {
+        vec3 d=p-vec3(0.,.722,-1.59);
+        vec3 local=vec3(cs*d.x-sn*d.z,d.y,sn*d.x+cs*d.z)-panelBox.xyz;
+        vec2 size=vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y);
+        vec2 outside=max(abs(local.xy)-size*.5,vec2(0.));
+        float gap=length(vec3(outside,.74*local.z));
+        if (gap<.146) {
+            vec2 uvEdge=clamp(.5+local.xy*vec2(1.,-1.)/size,vec2(.035),vec2(.965));
+            vec2 normal2=vec2(cs*N.x-sn*N.z,N.y);
+            float inward=clamp(-dot(normal2,local.xy)/max(.001,length(local.xy)),0.,1.);
+            float scatter=(1.-smoothstep(.035,.146,gap))/(1.+1500.*gap*gap);
+            vec3 tinting=(.014+.16*inward+.18*a*a)*scatter;
+            if (hasPicture) {
+                // A recess reflects a band of colour along the edge.
+                float along=step(abs(local.x/size.x),abs(local.y/size.y));
+                vec2 stepUV=vec2(along,1.-along)*(.013+gap*.47);
+                vec3 c=textureLod(decoder,uvEdge,0.).rgb;
+                vec3 lo=textureLod(decoder,uvEdge-stepUV,0.).rgb;
+                vec3 hi=textureLod(decoder,uvEdge+stepUV,0.).rgb;
+                emission+=amplitude*(.44*c*c+.28*(lo*lo+hi*hi))*tinting;
+            }else{
+                lipGlow=min(.39,sqrt(amplitude*dot(tinting,vec3(.333))));
+            }
+        }
+    }else if(cabinet && hasPicture && led && !auditorium && m!=30){
         vec3 rim=textureLod(decoder,vec2(clamp(.5+p.x/max(.1,panelBox.w),.08,.92),.94),0.).rgb;
         float polish=m==22?.059:.01;
         float reflected=pow(1.-min(1.,abs(dot(N,V))),2.);
@@ -1217,5 +1315,5 @@ void main(){
     }
     float occlusion=max(.035,floorAO);
     vec3 linear=(a*a*incident+shine*l.y*lamp.w*tint)*occlusion+emission;
-    color=vec4(sqrt(linear/(1.+.37*linear)),1.);
+    color=vec4(sqrt(linear/(1.+.37*linear))*(1.-lipGlow),1.-lipGlow);
 }

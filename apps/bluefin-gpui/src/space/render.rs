@@ -253,6 +253,7 @@ impl GlPass {
             "aperture",
             "panelBox",
             "stripBox",
+            "phosphor[0]",
             "amplitude",
             "daylight",
             "hasPicture",
@@ -551,6 +552,10 @@ impl Renderer {
             match &mut self.driver {
                 Driver::Gl(p) => {
                     p.gl.uniform4fv_with_f32_array(p.uniforms.get("feet"), &mesh.feet);
+                    p.gl.uniform4fv_with_f32_array(
+                        p.uniforms.get("phosphor[0]"),
+                        mesh.phosphor.as_flattened(),
+                    );
                     p.indices = (mesh.indices.len() / 2) as i32;
                     if p.indices > 0 {
                         p.gl.buffer_data_with_u8_array(

@@ -87,7 +87,7 @@ vec3 ledColor(vec3 c) {
 void main(){
     transport=paths;
     bool guest=visitor.w>0.;
-    float angle=guest?-visitor.z:spin;
+    float angle=guest?-visitor.z:(material==56.?0.:spin);
     float c=cos(angle),s=sin(angle);
     mat3 turn=mat3(c,0.,-s, 0.,1.,0., s,0.,c);
     p=cabinet?turn*position+vec3(0.,.722,-1.59):position;
@@ -110,16 +110,10 @@ void main(){
     gl_Position=projection*view*vec4(p-eye,1.);
     cell0=cell1=cell2=cell3=cell4=cell5=vec3(0.);
     if(material==52.){
-        if(hasPicture && finishId!=10 && finishId!=9) {
+        if(hasPicture && !tube && finishId!=10 && finishId!=9) {
             // A sparse area sample is enough for indirect colour.
             cell0=radiance(vec2(1,0));cell1=radiance(vec2(1,1));
             cell0=(cell0+cell1)*.5;
-            if(tube){
-                vec3 side=mix(radiance(vec2(0.,1.)),radiance(vec2(2.,1.)),smoothstep(-.85,.85,p.x));
-                cell0=mix(cell0,side,.42);
-                edgeLight=ledColor(.52*cell0);
-                cell0*=1.76*amplitude;
-            }
             cell1=cell2=cell3=cell4=cell5=cell0;
         }else if(hasPicture){
             cell0=radiance(vec2(0,0));cell1=radiance(vec2(1,0));cell2=radiance(vec2(2,0));
