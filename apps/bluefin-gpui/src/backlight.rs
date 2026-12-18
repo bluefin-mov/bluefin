@@ -180,7 +180,7 @@ impl Bluefin {
                     state.borrow_mut().pending = false;
                     owner
                         .update(cx, |ui, cx| {
-                            if ui.room.leds && ui.room.gallery.is_none() && ui.player.is_some() {
+                            if ui.room.video_leds() && ui.room.gallery.is_none() && ui.player.is_some() {
                                 cx.notify();
                             }
                         })

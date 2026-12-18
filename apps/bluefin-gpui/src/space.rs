@@ -40,7 +40,7 @@ enum Command {
     Failed,
     Minimize,
     Light(room::Light),
-    Backlight(bool),
+    Backlight(room::VideoLeds),
     Volume(f32),
     Next,
     Lines,
@@ -120,8 +120,8 @@ struct Scene {
     closed: Cell<bool>,
     daylight: Cell<[f32; 4]>,
     lamp: Cell<[f32; 4]>,
-    led: Cell<bool>,
-    led_choice: Cell<bool>,
+    leds: Cell<room::VideoLeds>,
+    host_led: Cell<bool>,
     faded: Cell<f32>,
     auto_dim: Cell<bool>,
     auto_white: Cell<bool>,
@@ -157,11 +157,11 @@ impl Scene {
         }
     }
     fn backlight(&self) -> bool {
-        self.led.get()
-            || (!self.led_choice.get()
-                && !self.follower()
-                && self.screen
-                && matches!(self.kind.get(), 1 | 10))
+        self.screen && self.song.is_none() && if self.follower() {
+            self.host_led.get()
+        } else {
+            self.leds.get().enabled(self.kind.get())
+        }
     }
     fn lighting(&self) -> [f32; 4] {
         let mut light = self.lamp.get();
@@ -348,7 +348,7 @@ impl Scene {
                 },
             );
         }
-        for key in ["play", "rewind", "forward", "native"] {
+        for key in ["play", "rewind", "forward", "native", "led"] {
             if let Some(b) = self.button(key) {
                 flag(&b, "disabled", follower);
             }
@@ -426,11 +426,11 @@ impl Scene {
             "bright" => send(Command::Light(Brighter)),
             "dim" => send(Command::Light(Dim)),
             "auto" => send(Command::Light(Auto)),
-            "led" => {
-                let on = !self.backlight();
-                self.led_choice.set(true);
-                self.led.set(on);
-                send(Command::Backlight(on));
+            "led" if self.screen && !self.follower() => {
+                let mut lights = self.leds.get();
+                lights.toggle(self.kind.get());
+                self.leds.set(lights);
+                send(Command::Backlight(lights));
             }
             _ => (),
         }
@@ -1066,7 +1066,7 @@ impl Gallery {
     pub fn ready(&self) -> bool {
         self.scene.root.has_attribute("data-ready")
     }
-    pub fn open(&self, lamp: [f32; 4], led: bool, choice: bool, white: bool) -> bool {
+    pub fn open(&self, lamp: [f32; 4], leds: room::VideoLeds, white: bool) -> bool {
         let s = &self.scene;
         if !s.video.is_connected()
             || s.closed.get()
@@ -1085,10 +1085,9 @@ impl Gallery {
         {
             s.video.set_controls(false);
         }
-        let chosen = s.led_choice.replace(choice) != choice;
         let changed = s.lamp.replace(lamp) != lamp;
         let balance = s.auto_white.replace(white) != white;
-        if s.led.replace(led) != led || chosen || changed || balance {
+        if s.leds.replace(leds) != leds || changed || balance {
             s.sync();
             s.wake();
         }
@@ -1156,8 +1155,8 @@ impl Gallery {
             dirty: Cell::new(true),
             closed: Cell::new(false),
             lamp: Cell::new(ui.room.lamp()),
-            led: Cell::new(ui.room.leds),
-            led_choice: Cell::new(ui.room.led_choice),
+            leds: Cell::new(ui.room.leds),
+            host_led: Cell::new(false),
             faded: Cell::new(ui.room.lamp()[3]),
             auto_dim: Cell::new(true),
             auto_white: Cell::new(ui.room.auto_white),
@@ -1454,9 +1453,8 @@ impl Bluefin {
                                 scene.sync();
                                 scene.wake();
                             }
-                            Command::Backlight(on) => {
-                                ui.room.led_choice = true;
-                                ui.room.leds = on;
+                            Command::Backlight(lights) => {
+                                ui.room.leds = lights;
                                 ui.room.halo.clear();
                             }
                             Command::Volume(delta) => ui.room_volume(delta),
