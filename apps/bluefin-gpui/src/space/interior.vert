@@ -156,7 +156,13 @@ void main(){
         p+=(eye-vec3(0.,1.278,.13))*(1.-.0076);
     }
     if(material==57.){
-        vec3 star=vec3(dot(westAxis.xyz,normal),dot(upAxis.xyz,normal),dot(northAxis.xyz,normal));
+        // Apply the two catalogue proper motions before Earth's rotation.
+        // Refraction acts on altitude, leaving true azimuth unchanged.
+        vec3 equatorial=normalize(normal+(position-vec3(31.,34.,62.))*harbor.w);
+        vec3 geometric=vec3(dot(westAxis.xyz,equatorial),dot(upAxis.xyz,equatorial),dot(northAxis.xyz,equatorial));
+        float h=max(-1.,degrees(asin(clamp(geometric.y,-1.,1.))));
+        float lift=max(0.,.00029464/tan(radians(h+10.3/(h+5.11))));
+        vec3 star=normalize(geometric+lift*normalize(vec3(0.,1.,0.)-geometric*geometric.y));
         vec3 right=normalize(cross(star,vec3(0.,1.,0.)));
         p=eye+30.*(star+.004*(texcoord.x*right+texcoord.y*cross(right,star)));
     }

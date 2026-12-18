@@ -125,7 +125,7 @@ struct Scene {
     dirty: Cell<bool>,
     closed: Cell<bool>,
     daylight: Cell<[f32; 8]>,
-    manhattan: Cell<[f32; 24]>,
+    manhattan: Cell<(i64, geometry::sky::Uniforms)>,
     lamp: Cell<[f32; 4]>,
     leds: Cell<room::VideoLeds>,
     faded: Cell<f32>,
@@ -158,15 +158,36 @@ struct Scene {
 }
 
 impl Scene {
-    fn sky_uniforms(&self) -> [f32; 28] {
-        let mut sky = [0.; 28];
-        sky[..24].copy_from_slice(&self.manhattan.get());
-        if !self.screen || self.kind.get() != 10 {
-            sky[..8].copy_from_slice(&self.daylight.get());
-            sky[23] = 0.;
-        }
-        if matches!(self.room_id(), 2 | 5) {
-            let now = js_sys::Date::now() / 1000.;
+    fn sky_uniforms(&self) -> geometry::sky::Uniforms {
+        let id = self.room_id();
+        let now = if matches!(id, 2 | 5) {
+            js_sys::Date::now() / 1000.
+        } else {
+            0.
+        };
+        let mut sky = if id == 5 {
+            // Recheck UTC at presentation, including the first frame after
+            // waking a suspended tab. Keep orbit math out of the frame loop.
+            let (last, cached) = self.manhattan.get();
+            let tick = now.floor() as i64;
+            if tick == last {
+                cached
+            } else {
+                let updated = geometry::sky::new_york(now);
+                self.manhattan.set((tick, updated));
+                updated
+            }
+        } else {
+            let mut local = [0.; geometry::sky::WORDS];
+            local[..8].copy_from_slice(&self.daylight.get());
+            local[9] = -1.;
+            local[11] = 0.0045;
+            local[28..32].fill(1.);
+            local[40..43].fill(1.);
+            local[43] = local[5];
+            local
+        };
+        if matches!(id, 2 | 5) {
             // Bounded phase keeps ripples precise on mobile GPUs. Vessels
             // traverse integer numbers of routes over the same period.
             if !self.reduced {
@@ -1278,10 +1299,6 @@ impl Scene {
                         && index < if self.screen { TELEVISIONS.len() } else { 10 }
                     {
                         self.auto.set(false);
-                        if self.screen && index == 10 {
-                            self.manhattan
-                                .set(geometry::sky::new_york(js_sys::Date::now() / 1000.));
-                        }
                         self.kind.set(index);
                         self.reset();
                         self.tray("playback");
@@ -1531,7 +1548,7 @@ impl Gallery {
             look: Cell::new([0.; 2]),
             eye: Cell::new([0.; 3]),
             daylight: Cell::new([0.; 8]),
-            manhattan: Cell::new(geometry::sky::new_york(js_sys::Date::now() / 1000.)),
+            manhattan: Cell::new((i64::MIN, [0.; geometry::sky::WORDS])),
             zoom: Cell::new(1.),
             drag: Cell::new(None),
             pull: Cell::new(None),
@@ -1610,8 +1627,7 @@ impl Gallery {
                     let utc = (js_sys::Date::now() / 1000.) as i64;
                     let minute = utc.div_euclid(60);
                     if room.screen && room.kind.get() == 10 {
-                        let sky = geometry::sky::new_york(utc as f64);
-                        if room.manhattan.replace(sky) != sky {
+                        if room.manhattan.get().0 != utc {
                             room.wake();
                         }
                     }

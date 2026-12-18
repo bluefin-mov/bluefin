@@ -320,6 +320,10 @@ impl GlPass {
             "upAxis",
             "northAxis",
             "harbor",
+            "solarFlux",
+            "lunarFlux",
+            "incidenceMoon",
+            "optics",
             "hasPicture",
             "composite",
             "led",
@@ -751,6 +755,10 @@ impl Renderer {
             "upAxis",
             "northAxis",
             "harbor",
+            "solarFlux",
+            "lunarFlux",
+            "incidenceMoon",
+            "optics",
         ]
         .into_iter()
         .zip(sky.chunks_exact(4))

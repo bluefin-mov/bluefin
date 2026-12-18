@@ -77,15 +77,25 @@ impl Mesh {
         // The normal slot stores an equatorial J2000 unit vector. Draw
         // one tiny billboard per star, without a full-screen star lookup.
         // The vertices coincide outside the scenery during light baking.
-        for row in include_bytes!("../../assets/bright-stars.bin").chunks_exact(6) {
+        for row in include_bytes!("../../assets/bright-stars.bin").chunks_exact(10) {
             let ra = u16::from_le_bytes([row[0], row[1]]) as f32 * TAU / 65536.;
             let dec = i16::from_le_bytes([row[2], row[3]]) as f32 * (PI / 2.) / 32767.;
             let (s, c) = ra.sin_cos();
             let (y, r) = dec.sin_cos();
+            // Hipparcos mu_alpha* already includes cos(dec). Store the
+            // equatorial tangent velocity per millennium on the coincident
+            // vertices, keeping them outside the room during light baking.
+            let motion = |i| i16::from_le_bytes([row[i], row[i + 1]]) as f32 * (PI / 648000.);
+            let (ra_rate, dec_rate) = (motion(6), motion(8));
+            let drift = [
+                31. - s * ra_rate - c * y * dec_rate,
+                34. + c * ra_rate - s * y * dec_rate,
+                62. + r * dec_rate,
+            ];
             let base = self.count() as u16;
             let colour = (row[4] as u32) << 8 | (row[5] as i8 as i32 + 128) as u32;
             for uv in [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]] {
-                self.point([31., 34., 62.], [c * r, s * r, y], uv, 57., colour);
+                self.point(drift, [c * r, s * r, y], uv, 57., colour);
             }
             for i in [0, 1, 2, 0, 2, 3] {
                 self.indices.extend_from_slice(&(base + i).to_le_bytes());

@@ -9,7 +9,7 @@ uniform highp int finishId;
 uniform sampler2D waterfront,stillLife;
 in vec4 screenFlux;
 flat in vec3 cell0,cell1,cell2,cell3,cell4,cell5;
-uniform vec4 harbor;
+uniform vec4 harbor,solarFlux,lunarFlux,incidenceMoon,optics;
 uniform vec4 lamp, feet,aperture;
 uniform vec4 daylight,solar,luna,westAxis,upAxis;
 uniform vec4 panelBox,stripBox,phosphor[12];
@@ -333,6 +333,52 @@ vec3 facadeMap(vec2 q,float lod){
     if(lod<1.){return mix(cityMap(vec2(q.x*2./3.,q.y)),middle,lod);}
     return mix(middle,cityMap(vec2((4.+q.x)/6.,.5+.25*q.y)),lod-1.);
 }
+// Trace a finite disc back through the actual two banks of glazing.
+// The penumbra widens with the distance from the frame.
+float apertureLight(vec3 p,vec3 N,vec3 ray,float radius) {
+    if(abs(ray.x)<.018){return 0.;}
+    float bank=sign(ray.x);
+    float span=(1.755*bank-p.x)/ray.x;
+    if(span<=0.){return 0.;}
+    vec3 hit=p+ray*span;
+    float east=step(.0,bank);
+    float left=mix(-1.786,.312,east);
+    float pitchZ=mix(.6044,.462,east);
+    float gap=min(min(hit.z-left,1.236-hit.z),min(hit.y-.449,2.011-hit.y));
+    float frame=abs(fract((hit.z-left)/pitchZ+.5)-.5)*pitchZ;
+    float blur=.002+radius*span;
+    float beam=smoothstep(-blur,blur,gap)*smoothstep(.014-blur,.014+blur,frame);
+    float pane=.92*(1.-pow(1.-abs(ray.x),5.));
+    return pane*beam*max(0.,dot(N,ray));
+}
+
+// The reflected cone arrives from below, through the same apertures.
+// Bound the specular footprint to the visible harbour grid at sea level.
+// Integrate the wave slopes here so a still room does not shimmer.
+vec3 throughGlass(vec3 p,vec3 N,vec4 source,vec4 power) {
+    if(source.y< -.01 || power.g<=.00001){return vec3(0.);}
+    float direct=power.w*apertureLight(p,N,source.xyz,source.w);
+    vec3 fromBay=source.xyz*vec3(1.,-1.,1.);
+    float rangeX=.458*abs(source.x)/max(.001,source.y);
+    float bay=smoothstep(1.54,2.1,rangeX)*(1.-smoothstep(22.,31.,rangeX));
+    float fresnel=.0204+.9796*pow(1.-max(0.,source.y),5.);
+    float bounce=bay*fresnel*apertureLight(p,N,fromBay,.047);
+    return power.rgb*(direct+.39*bounce);
+}
+
+// Inverse vertical compression of the disc by differential refraction.
+vec3 discOffset(vec3 ray,vec3 axis,float flatten) {
+    vec3 top=vec3(0.,1.,0.)-axis*axis.y;
+    vec3 q=ray-axis;
+    return q+top*((flatten-1.)*q.y/max(.000001,dot(top,top)));
+}
+
+// Relative optical path through the atmosphere. The horizon is finite
+// because a grazing ray leaves Earth's curved shell.
+float airMass(float height) {
+    float h=clamp(height,0.,1.);
+    return 1./(h+.50572*pow(6.07995+degrees(asin(h)),-1.6364));
+}
 void main(){
     vec3 N=normalize(n);
     vec3 V=normalize(eye-p);
@@ -357,31 +403,22 @@ void main(){
     vec3 twilight=vec3(.053,.083,.19)*daylight.z;
     vec3 horizon=mix(vec3(.034,.057,.105),vec3(.73,.824,.974),daylight.x);
     vec3 skylight=horizon*vec3(1.,1.-.24*gold,1.-.56*gold)+vec3(.46,.086,.012)*gold+twilight;
-    float lunarAltitude=smoothstep(-.01,.15,luna.y);
+    float lunarAltitude=smoothstep(-.009,.013,luna.y);
     float phase=westAxis.w;
     float full=upAxis.w;
     float night=1.-smoothstep(-.205,-.035,solar.y);
-    float moonlight=lunarAltitude*night*phase*phase*(.35+.65*full);
-    vec3 silver=vec3(.61,.768,1.);
-    if(finishId==10){
-        skylight+=silver*moonlight*.091;
-    }
-    // Trace the solar ray back to the apartment glazing. Feather the
-    // window reveal and mullion shadows in world units, including at dusk.
+    vec3 silver=vec3(.68,.798,1.);
+    float moonlight=lunarFlux.g*night;
     vec3 windowSun=vec3(0.);
-    if(finishId==10 && abs(solar.x)>.035 && solar.y>0.){
-        float bank=sign(solar.x);
-        float span=(1.748*bank-p.x)/solar.x;
-        vec3 hit=p+solar.xyz*span;
-        float east=step(.0,bank);
-        float left=mix(-1.786,.312,east);
-        float pitchZ=mix(.6044,.462,east);
-        float gap=min(min(hit.z-left,1.236-hit.z),min(hit.y-.449,2.011-hit.y));
-        float frame=abs(fract((hit.z-left)/pitchZ+.5)-.5)*pitchZ;
-        float blur=.012+.014*abs(span);
-        float beam=smoothstep(-blur,blur,gap)*smoothstep(.009-blur,.019+blur,frame);
-        float incidence=max(0.,dot(N,solar.xyz));
-        windowSun=mix(vec3(1.,.905,.774),vec3(1.,.421,.109),daylight.y)*beam*incidence*smoothstep(.0,.104,solar.y);
+    if(finishId==10){
+        // Exposure adapts after sunset. Diffuse skylight still reaches
+        // the far wall when the directional source is behind a building.
+        vec3 reflected=lunarFlux.rgb*silver*night;
+        skylight+=reflected*.088;
+        if(m==52){
+            windowSun=throughGlass(p,N,solar,solarFlux)
+                +silver*(.145*night)*throughGlass(p,N,luna,lunarFlux);
+        }
     }
     // The curtained living rooms face south. The woven fabric and
     // finite opening spread the sunlight and soften the edges of the pool.
@@ -604,15 +641,14 @@ void main(){
         float day=daylight.x;
         float altitude=clamp(-V.y,0.,1.);
         float mu=clamp(dot(-V,solar.xyz),-1.,1.);
-        float sunlit=smoothstep(-.021,.025,solar.y);
+        float sunlit=smoothstep(-.014,.027,solar.y)*optics.z;
         float rim=1.-smoothstep(.0,.46,altitude);
-        vec3 air=mix(vec3(.037,.063,.126),vec3(.162,.426,.751),sqrt(day));
-        vec3 haze=mix(vec3(.113,.145,.249),vec3(.86,.903,.974),sqrt(day));
-        vec3 copper=mix(vec3(1.,.361,.161),vec3(1.,.68,.373),smoothstep(-.08,.16,solar.y));
-        float arc=pow(max(0.,mu),14.);
-        vec3 halo=vec3(1.,.754,.438)*(.34*arc+1.7*pow(max(0.,mu),660.))*sunlit;
-        vec3 tintSky=mix(haze,copper,gold*.92)+daylight.z*vec3(.371,.116,.182);
-        vec3 mist=mix(air+twilight,tintSky,rim)+halo;
+        vec3 air=mix(vec3(.023,.042,.094),vec3(.134,.347,.641),sqrt(day));
+        vec3 haze=mix(vec3(.099,.121,.194),vec3(.733,.812,.912),sqrt(day));
+        vec3 copper=mix(vec3(1.,.333,.128),vec3(1.,.68,.373),smoothstep(-.08,.16,solar.y));
+        float facingSun=.23+.77*max(0.,mu);
+        vec3 tintSky=mix(haze,copper,daylight.y*facingSun*.86)+daylight.z*vec3(.405,.114,.163)*facingSun;
+        vec3 mist=mix(air+twilight,tintSky,rim);
         vec3 radiance=mist;
         if(m==62){
             // Earth curvature is baked in the survey mesh. Haze increases
@@ -699,41 +735,63 @@ void main(){
             // Apparent angular radii in radians. Use the actual fragment ray
             // to shade a sphere, so the crescent always faces the Sun.
             vec3 ray=-V;
-            vec3 offset=ray-luna.xyz;
+            vec3 offset=discOffset(ray,luna.xyz,optics.y);
             float sep=length(offset);
-            float pixelAngle=clamp(pixelWidth/max(.01,length(p-eye)),.000035,.0035);
+            float pixelAngle=clamp(pixelWidth/max(.01,length(p-eye.xyz)),.000035,.0035);
             float aa=.59*pixelAngle;
             float lunarDisk=1.-smoothstep(luna.w-aa,luna.w+aa,sep);
+            float mass=airMass(ray.y);
+            vec3 loss=exp(-vec3(.086,.155,.305)*(mass-1.));
+            // Beer-Lambert extinction, Rayleigh angular response and
+            // forward aerosol scattering (Henyey-Greenstein, g = .76).
+            vec3 scatter=1.-exp(-vec3(.045,.108,.265)*mass);
+            vec3 rayleigh=scatter*(.75+.75*mu*mu);
+            float aerosol=.4224*pow(max(.0576,1.5776-1.52*mu),-1.5);
+            vec3 forward=solarFlux.rgb*(.013+.011*rim)*aerosol*(1.-exp(-.116*mass));
+            // Intersect the viewing ray with an 8 km molecular layer and
+            // test the solar ray against the limb of the Earth from there.
+            // Distances in Earth radii, h = (8 - .060) / 6378.137.
+            float layer=sqrt(altitude*altitude+.002491)-altitude;
+            float limb=optics.w+layer*mu+.0501;
+            float illuminated=smoothstep(-.036,.026,limb);
+            float twilightBand=daylight.z*pow(max(.0,mu),4.)*exp(-altitude*7.);
+            vec3 scattered=mist+sqrt(day)*(.355*rayleigh+.023*rim)+forward+twilightBand*vec3(.39,.136,.025);
+            vec3 atmosphere=scattered*(1.-.36*daylight.z*(1.-illuminated));
             vec2 q=ray.xz/(.135+ray.y);
             vec2 drift=vec2(q.x*.71+.71*q.y,q.x*.71-q.y*.71);
             float broad=pattern(drift*vec2(1.7,2.4));
             float vapour=.51*broad+.29*pattern(drift*vec2(4.7,8.1)+broad)+.135*pattern(q*18.)+.065*pattern(q*35.);
             float cirrus=smoothstep(.43,.735,vapour)*(.31+.16*rim)*smoothstep(.012,.11,ray.y);
-            radiance=mix(mist,mix(vec3(.65,.762,.893),copper,gold),cirrus*(.1+.9*day+gold*.53));
-            float solarDisk=1.-smoothstep(solar.w-aa,solar.w+aa,length(ray-solar.xyz));
-            radiance+=vec3(1.,.89,.642)*sunlit*solarDisk;
+            radiance=mix(atmosphere,mix(vec3(.65,.762,.893),copper,gold),cirrus*(.1+.9*day+gold*.53));
+            float solarDisk=1.-smoothstep(solar.w-aa,solar.w+aa,length(discOffset(ray,solar.xyz,optics.x)));
             float fogLoss=1.-cirrus*.54;
+            // Soft shoulder on scattered light. Leave headroom for the
+            // much brighter solar disc and its narrow forward aureole.
+            float core=pow(max(0.,mu),3150.);
+            radiance+=solarFlux.rgb*core*.42;
+            vec3 excess=max(vec3(0.),radiance-.59);
+            radiance=min(radiance,vec3(.59))+.395*excess/(.395+excess);
+            radiance+=solarDisk*sqrt(loss)*vec3(2.6,2.25,1.8)*fogLoss;
             if(m==57){
                 float magnitude=base.g*5.1-1.5;
                 float index=clamp((base.b*255.-113.)/98.,0.,1.);
                 vec3 white=mix(vec3(.68,.81,1.),vec3(1.,.72,.49),index);
-                float spread=.168+.14*pixelAngle/.002;
+                float spread=.205+.225*pixelAngle/.002;
                 float point=exp(-dot(uv,uv)/(spread*spread));
-                float clear=night*fogLoss*smoothstep(.014,.275,ray.y)*(1.-moonlight*.36);
-                radiance+=point*white*clear*min(1.5,.943*exp(-.488*magnitude));
+                float clear=night*fogLoss*(1.-moonlight*(.29+.64*exp(-sep*6.)));
+                radiance+=point*white*sqrt(loss)*clear*min(1.62,1.51*exp(-.46*magnitude));
             }
-            float glow=phase*phase*(.178+.822*full);
-            float scatter=exp(-sep*138.)*.71+exp(-sep*28.)*.144+exp(-sep*7.)*.038;
-            radiance+=silver*glow*scatter*lunarAltitude*fogLoss*(1.-.97*day);
-            if(lunarDisk>.0 && ray.y> -.01){
+            float halo=exp(-sep*138.)*.88+exp(-sep*28.)*.161+exp(-sep*7.)*.049;
+            radiance+=silver*lunarFlux.rgb*halo*lunarAltitude*fogLoss*(1.-.97*day);
+            if(lunarDisk>.0){
                 vec3 tangent=offset/max(.0001,luna.w);
                 vec3 surface=normalize(tangent-luna.xyz*sqrt(max(.0,1.-dot(tangent,tangent))));
-                float light=dot(surface,solar.xyz);
+                float light=dot(surface,incidenceMoon.xyz);
                 float lit=smoothstep(-.019,.025,light)*(.74+.26*max(0.,light));
-                vec3 disc=vec3(1.,.964,.884)*lit*(.82+.71*full);
+                vec3 disc=mix(vec3(.26,.056,.018),vec3(1.,.964,.884),incidenceMoon.w)*lit*(.82+.71*full);
                 vec3 earthshine=vec3(.028,.045,.076)*(1.-phase)*night;
                 vec3 veil=mist*(.16+.72*day);
-                radiance=mix(radiance,disc*fogLoss+veil+earthshine,lunarDisk);
+                radiance=mix(radiance,veil+sqrt(loss)*(disc*fogLoss+earthshine),lunarDisk);
             }
         }else if(base.r<.7){
             // Gravity waves and band-limited capillary detail. Reflect into
@@ -782,12 +840,14 @@ void main(){
             vec3 wall=mix(lamps*(.05+.89*bank.g),(.23+bank.r*.53)*vec3(.69,.821,1.),sqrt(day));
             vec3 reflected=mix(mist,wall,smoothstep(.006,.174,bank.b));
             float shoreLights=night*(.039+.064*lamps.x)*exp(-7.*abs(tangent.y));
-            float path=pow(max(0.,dot(bounced,solar.xyz)),281.)*sunlit;
-            float moonPath=pow(max(0.,dot(bounced,luna.xyz)),306.);
-            float glossy=.02+.98*pow(1.-clamp(dot(V,slope),0.,1.),5.);
+            // Integrate the finite highlight about the reflected wave
+            // normal, with the same incident spectra as the room.
+            float path=pow(clamp(dot(bounced,solar.xyz),0.,1.),281.);
+            float moonPath=pow(clamp(dot(bounced,luna.xyz),0.,1.),306.);
+            float glossy=.0204+.9796*pow(1.-clamp(dot(V,slope),0.,1.),5.);
             vec3 river=mix(vec3(.024,.041,.066)+day*vec3(.062,.17,.221),reflected,.14+.64*glossy);
-            float horizon=smoothstep(.001,.052,V.y);
-            radiance=mix(tintSky*.88,river*(.98+(.104+.19*clarity)*chop)+lamps*shoreLights,horizon)+path*copper*.94+silver*moonlight*moonPath*.65;
+            vec3 glitter=solarFlux.rgb*path*2.13+silver*lunarFlux.rgb*moonPath*1.86*night;
+            radiance=mix(tintSky*.88,river*(.98+(.104+.19*clarity)*chop)+lamps*shoreLights,horizon)+sqrt(glossy)*glitter;
             radiance+=foam*mix(vec3(.126,.168,.21),vec3(.82,.87,.88),day)+hullMirror*mix(vec3(.62,.386,.163),vec3(.17,.21,.235),day);
         }else if(base.r<.9){
             float lampPower=noise(vec2(floor(uv.x/35.),7.));
