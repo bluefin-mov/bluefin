@@ -3,6 +3,7 @@ struct Scene {
     project: mat4x4f, view: mat4x4f, eye: vec4f, lamp: vec4f, feet: vec4f,
     media: vec4f, effects: vec4f, visitors: array<vec4f,5>,aperture:vec4f,sky:vec4f,panelBox:vec4f,stripBox:vec4f,
     phosphor:array<vec4f,12>,solar:vec4f,luna:vec4f,westAxis:vec4f,upAxis:vec4f,northAxis:vec4f,harbor:vec4f,
+    solarFlux:vec4f,lunarFlux:vec4f,incidenceMoon:vec4f,optics:vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -83,7 +84,13 @@ struct Vertex {
         p+=(scene.eye.xyz-vec3f(0.,1.278,.13))*(1.-.0076);
     }
     if material==57. {
-        let star=vec3f(dot(scene.westAxis.xyz,n),dot(scene.upAxis.xyz,n),dot(scene.northAxis.xyz,n));
+        // Apply the two catalogue proper motions before Earth's rotation.
+        // Refraction acts on altitude, leaving true azimuth unchanged.
+        let equatorial:vec3f=normalize(n+(point-vec3f(31.,34.,62.))*scene.harbor.w);
+        let geometric:vec3f=vec3f(dot(scene.westAxis.xyz,equatorial),dot(scene.upAxis.xyz,equatorial),dot(scene.northAxis.xyz,equatorial));
+        let h:f32=max(-1.,degrees(asin(clamp(geometric.y,-1.,1.))));
+        let lift:f32=max(0.,.00029464/tan(radians(h+10.3/(h+5.11))));
+        let star:vec3f=normalize(geometric+lift*normalize(vec3f(0.,1.,0.)-geometric*geometric.y));
         let right=normalize(cross(star,vec3f(0.,1.,0.)));
         p=scene.eye.xyz+30.*(star+.004*(uv.x*right+uv.y*cross(right,star)));
     }
@@ -494,6 +501,52 @@ fn facadeMap(q:vec2f,lod:f32)->vec3f{
     if(lod<1.){return mix(cityMap(vec2f(q.x*2./3.,q.y)),middle,lod);}
     return mix(middle,cityMap(vec2f((4.+q.x)/6.,.5+.25*q.y)),lod-1.);
 }
+// Trace a finite disc back through the actual two banks of glazing.
+// The penumbra widens with the distance from the frame.
+fn apertureLight(p:vec3f,n:vec3f,ray:vec3f,radius:f32)->f32 {
+    if(abs(ray.x)<.018){return 0.;}
+    let bank:f32=sign(ray.x);
+    let span:f32=(1.755*bank-p.x)/ray.x;
+    if(span<=0.){return 0.;}
+    let hit:vec3f=p+ray*span;
+    let east:f32=step(.0,bank);
+    let left:f32=mix(-1.786,.312,east);
+    let pitchZ:f32=mix(.6044,.462,east);
+    let gap:f32=min(min(hit.z-left,1.236-hit.z),min(hit.y-.449,2.011-hit.y));
+    let frame:f32=abs(fract((hit.z-left)/pitchZ+.5)-.5)*pitchZ;
+    let blur:f32=.002+radius*span;
+    let beam:f32=smoothstep(-blur,blur,gap)*smoothstep(.014-blur,.014+blur,frame);
+    let pane:f32=.92*(1.-pow(1.-abs(ray.x),5.));
+    return pane*beam*max(0.,dot(n,ray));
+}
+
+// The reflected cone arrives from below, through the same apertures.
+// Bound the specular footprint to the visible harbour grid at sea level.
+// Integrate the wave slopes here so a still room does not shimmer.
+fn throughGlass(p:vec3f,n:vec3f,source:vec4f,power:vec4f)->vec3f {
+    if(source.y< -.01 || power.g<=.00001){return vec3f(0.);}
+    let direct:f32=power.w*apertureLight(p,n,source.xyz,source.w);
+    let fromBay:vec3f=source.xyz*vec3f(1.,-1.,1.);
+    let rangeX:f32=.458*abs(source.x)/max(.001,source.y);
+    let bay:f32=smoothstep(1.54,2.1,rangeX)*(1.-smoothstep(22.,31.,rangeX));
+    let fresnel:f32=.0204+.9796*pow(1.-max(0.,source.y),5.);
+    let bounce:f32=bay*fresnel*apertureLight(p,n,fromBay,.047);
+    return power.rgb*(direct+.39*bounce);
+}
+
+// Inverse vertical compression of the disc by differential refraction.
+fn discOffset(ray:vec3f,axis:vec3f,flatten:f32)->vec3f {
+    let top:vec3f=vec3f(0.,1.,0.)-axis*axis.y;
+    let q:vec3f=ray-axis;
+    return q+top*((flatten-1.)*q.y/max(.000001,dot(top,top)));
+}
+
+// Relative optical path through the atmosphere. The horizon is finite
+// because a grazing ray leaves Earth's curved shell.
+fn airMass(height:f32)->f32 {
+    let h:f32=clamp(height,0.,1.);
+    return 1./(h+.50572*pow(6.07995+degrees(asin(h)),-1.6364));
+}
 @fragment fn fs(i:Vertex)->@location(0) vec4f {
     let p=i.p;let uv=i.uv;let m=i.m;
     var n=normalize(i.n);let v=normalize(scene.eye.xyz-p);
@@ -520,31 +573,22 @@ fn facadeMap(q:vec2f,lod:f32)->vec3f{
     let twilight=vec3f(.053,.083,.19)*scene.sky.z;
     let horizon=mix(vec3f(.034,.057,.105),vec3f(.73,.824,.974),scene.sky.x);
     var skylight=horizon*vec3f(1.,1.-.24*gold,1.-.56*gold)+vec3f(.46,.086,.012)*gold+twilight;
-    let lunarAltitude=smoothstep(-.01,.15,scene.luna.y);
-    let phase=scene.westAxis.w;
-    let full=scene.upAxis.w;
-    let night=1.-smoothstep(-.205,-.035,scene.solar.y);
-    let moonlight=lunarAltitude*night*phase*phase*(.35+.65*full);
-    let silver=vec3f(.61,.768,1.);
-    if(era==10){
-        skylight+=silver*moonlight*.091;
-    }
-    // Trace the solar ray back to the apartment glazing. Feather the
-    // window reveal and mullion shadows in world units, including at dusk.
+    let lunarAltitude:f32=smoothstep(-.009,.013,scene.luna.y);
+    let phase:f32=scene.westAxis.w;
+    let full:f32=scene.upAxis.w;
+    let night:f32=1.-smoothstep(-.205,-.035,scene.solar.y);
+    let silver:vec3f=vec3f(.68,.798,1.);
+    let moonlight:f32=scene.lunarFlux.g*night;
     var windowSun:vec3f=vec3f(0.);
-    if(era==10 && abs(scene.solar.x)>.035 && scene.solar.y>0.){
-        let bank=sign(scene.solar.x);
-        let span=(1.748*bank-p.x)/scene.solar.x;
-        let hit:vec3f=p+scene.solar.xyz*span;
-        let east=step(.0,bank);
-        let left=mix(-1.786,.312,east);
-        let pitchZ=mix(.6044,.462,east);
-        let gap=min(min(hit.z-left,1.236-hit.z),min(hit.y-.449,2.011-hit.y));
-        let frame=abs(fract((hit.z-left)/pitchZ+.5)-.5)*pitchZ;
-        let blur=.012+.014*abs(span);
-        let beam=smoothstep(-blur,blur,gap)*smoothstep(.009-blur,.019+blur,frame);
-        let incidence=max(0.,dot(n,scene.solar.xyz));
-        windowSun=mix(vec3f(1.,.905,.774),vec3f(1.,.421,.109),scene.sky.y)*beam*incidence*smoothstep(.0,.104,scene.solar.y);
+    if(era==10){
+        // Exposure adapts after sunset. Diffuse skylight still reaches
+        // the far wall when the directional source is behind a building.
+        let reflected:vec3f=scene.lunarFlux.rgb*silver*night;
+        skylight+=reflected*.088;
+        if(m==52){
+            windowSun=throughGlass(p,n,scene.solar,scene.solarFlux)
+                +silver*(.145*night)*throughGlass(p,n,scene.luna,scene.lunarFlux);
+        }
     }
     // The curtained living rooms face south. The woven fabric and
     // finite opening spread the sunlight and soften the edges of the pool.
@@ -767,15 +811,14 @@ fn facadeMap(q:vec2f,lod:f32)->vec3f{
         let day=scene.sky.x;
         let altitude=clamp(-v.y,0.,1.);
         let mu=clamp(dot(-v,scene.solar.xyz),-1.,1.);
-        let sunlit=smoothstep(-.021,.025,scene.solar.y);
-        let rim=1.-smoothstep(.0,.46,altitude);
-        let air:vec3f=mix(vec3f(.037,.063,.126),vec3f(.162,.426,.751),sqrt(day));
-        let haze:vec3f=mix(vec3f(.113,.145,.249),vec3f(.86,.903,.974),sqrt(day));
-        let copper:vec3f=mix(vec3f(1.,.361,.161),vec3f(1.,.68,.373),smoothstep(-.08,.16,scene.solar.y));
-        let arc=pow(max(0.,mu),14.);
-        let halo:vec3f=vec3f(1.,.754,.438)*(.34*arc+1.7*pow(max(0.,mu),660.))*sunlit;
-        let tintSky:vec3f=mix(haze,copper,gold*.92)+scene.sky.z*vec3f(.371,.116,.182);
-        let mist:vec3f=mix(air+twilight,tintSky,rim)+halo;
+        let sunlit:f32=smoothstep(-.014,.027,scene.solar.y)*scene.optics.z;
+        let rim:f32=1.-smoothstep(.0,.46,altitude);
+        let air:vec3f=mix(vec3f(.023,.042,.094),vec3f(.134,.347,.641),sqrt(day));
+        let haze:vec3f=mix(vec3f(.099,.121,.194),vec3f(.733,.812,.912),sqrt(day));
+        let copper:vec3f=mix(vec3f(1.,.333,.128),vec3f(1.,.68,.373),smoothstep(-.08,.16,scene.solar.y));
+        let facingSun:f32=.23+.77*max(0.,mu);
+        let tintSky:vec3f=mix(haze,copper,scene.sky.y*facingSun*.86)+scene.sky.z*vec3f(.405,.114,.163)*facingSun;
+        let mist:vec3f=mix(air+twilight,tintSky,rim);
         var radiance:vec3f=mist;
         if(m==62){
             // Earth curvature is baked in the survey mesh. Haze increases
@@ -861,42 +904,64 @@ fn facadeMap(q:vec2f,lod:f32)->vec3f{
         }else if(i.base.r<.2 && v.y<=0.){
             // Apparent angular radii in radians. Use the actual fragment ray
             // to shade a sphere, so the crescent always faces the Sun.
-            let ray=-v;
-            let offset=ray-scene.luna.xyz;
-            let sep=length(offset);
-            let pixelAngle=clamp(pixelWidth/max(.01,length(p-scene.eye.xyz)),.000035,.0035);
-            let aa=.59*pixelAngle;
-            let lunarDisk=1.-smoothstep(scene.luna.w-aa,scene.luna.w+aa,sep);
-            let q=ray.xz/(.135+ray.y);
-            let drift=vec2f(q.x*.71+.71*q.y,q.x*.71-q.y*.71);
-            let broad=ripples(drift*vec2f(1.7,2.4));
-            let vapour=.51*broad+.29*ripples(drift*vec2f(4.7,8.1)+broad)+.135*ripples(q*18.)+.065*ripples(q*35.);
-            let cirrus=smoothstep(.43,.735,vapour)*(.31+.16*rim)*smoothstep(.012,.11,ray.y);
-            radiance=mix(mist,mix(vec3f(.65,.762,.893),copper,gold),cirrus*(.1+.9*day+gold*.53));
-            let solarDisk=1.-smoothstep(scene.solar.w-aa,scene.solar.w+aa,length(ray-scene.solar.xyz));
-            radiance+=vec3f(1.,.89,.642)*sunlit*solarDisk;
-            let fogLoss=1.-cirrus*.54;
+            let ray:vec3f=-v;
+            let offset:vec3f=discOffset(ray,scene.luna.xyz,scene.optics.y);
+            let sep:f32=length(offset);
+            let pixelAngle:f32=clamp(pixelWidth/max(.01,length(p-scene.eye.xyz)),.000035,.0035);
+            let aa:f32=.59*pixelAngle;
+            let lunarDisk:f32=1.-smoothstep(scene.luna.w-aa,scene.luna.w+aa,sep);
+            let mass:f32=airMass(ray.y);
+            let loss:vec3f=exp(-vec3f(.086,.155,.305)*(mass-1.));
+            // Beer-Lambert extinction, Rayleigh angular response and
+            // forward aerosol scattering (Henyey-Greenstein, g = .76).
+            let scatter:vec3f=1.-exp(-vec3f(.045,.108,.265)*mass);
+            let rayleigh:vec3f=scatter*(.75+.75*mu*mu);
+            let aerosol:f32=.4224*pow(max(.0576,1.5776-1.52*mu),-1.5);
+            let forward:vec3f=scene.solarFlux.rgb*(.013+.011*rim)*aerosol*(1.-exp(-.116*mass));
+            // Intersect the viewing ray with an 8 km molecular layer and
+            // test the solar ray against the limb of the Earth from there.
+            // Distances in Earth radii, h = (8 - .060) / 6378.137.
+            let layer:f32=sqrt(altitude*altitude+.002491)-altitude;
+            let limb:f32=scene.optics.w+layer*mu+.0501;
+            let illuminated:f32=smoothstep(-.036,.026,limb);
+            let twilightBand:f32=scene.sky.z*pow(max(.0,mu),4.)*exp(-altitude*7.);
+            let scattered:vec3f=mist+sqrt(day)*(.355*rayleigh+.023*rim)+forward+twilightBand*vec3f(.39,.136,.025);
+            let atmosphere:vec3f=scattered*(1.-.36*scene.sky.z*(1.-illuminated));
+            let q:vec2f=ray.xz/(.135+ray.y);
+            let drift:vec2f=vec2f(q.x*.71+.71*q.y,q.x*.71-q.y*.71);
+            let broad:f32=ripples(drift*vec2f(1.7,2.4));
+            let vapour:f32=.51*broad+.29*ripples(drift*vec2f(4.7,8.1)+broad)+.135*ripples(q*18.)+.065*ripples(q*35.);
+            let cirrus:f32=smoothstep(.43,.735,vapour)*(.31+.16*rim)*smoothstep(.012,.11,ray.y);
+            radiance=mix(atmosphere,mix(vec3f(.65,.762,.893),copper,gold),cirrus*(.1+.9*day+gold*.53));
+            let solarDisk:f32=1.-smoothstep(scene.solar.w-aa,scene.solar.w+aa,length(discOffset(ray,scene.solar.xyz,scene.optics.x)));
+            let fogLoss:f32=1.-cirrus*.54;
+            // Soft shoulder on scattered light. Leave headroom for the
+            // much brighter solar disc and its narrow forward aureole.
+            let core:f32=pow(max(0.,mu),3150.);
+            radiance+=scene.solarFlux.rgb*core*.42;
+            let excess:vec3f=max(vec3f(0.),radiance-.59);
+            radiance=min(radiance,vec3f(.59))+.395*excess/(.395+excess);
+            radiance+=solarDisk*sqrt(loss)*vec3f(2.6,2.25,1.8)*fogLoss;
             if(m==57){
-                let magnitude=i.base.g*5.1-1.5;
-                let index=clamp((i.base.b*255.-113.)/98.,0.,1.);
-                let white=mix(vec3f(.68,.81,1.),vec3f(1.,.72,.49),index);
-                let spread=.168+.14*pixelAngle/.002;
-                let point=exp(-dot(uv,uv)/(spread*spread));
-                let clear=night*fogLoss*smoothstep(.014,.275,ray.y)*(1.-moonlight*.36);
-                radiance+=point*white*clear*min(1.5,.943*exp(-.488*magnitude));
+                let magnitude:f32=i.base.g*5.1-1.5;
+                let index:f32=clamp((i.base.b*255.-113.)/98.,0.,1.);
+                let white:vec3f=mix(vec3f(.68,.81,1.),vec3f(1.,.72,.49),index);
+                let spread:f32=.205+.225*pixelAngle/.002;
+                let point:f32=exp(-dot(uv,uv)/(spread*spread));
+                let clear:f32=night*fogLoss*(1.-moonlight*(.29+.64*exp(-sep*6.)));
+                radiance+=point*white*sqrt(loss)*clear*min(1.62,1.51*exp(-.46*magnitude));
             }
-            let glow=phase*phase*(.178+.822*full);
-            let scatter=exp(-sep*138.)*.71+exp(-sep*28.)*.144+exp(-sep*7.)*.038;
-            radiance+=silver*glow*scatter*lunarAltitude*fogLoss*(1.-.97*day);
-            if(lunarDisk>.0 && ray.y> -.01){
-                let tangent=offset/max(.0001,scene.luna.w);
-                let surface=normalize(tangent-scene.luna.xyz*sqrt(max(.0,1.-dot(tangent,tangent))));
-                let light=dot(surface,scene.solar.xyz);
-                let lit=smoothstep(-.019,.025,light)*(.74+.26*max(0.,light));
-                let disc=vec3f(1.,.964,.884)*lit*(.82+.71*full);
-                let earthshine=vec3f(.028,.045,.076)*(1.-phase)*night;
-                let veil=mist*(.16+.72*day);
-                radiance=mix(radiance,disc*fogLoss+veil+earthshine,lunarDisk);
+            let halo:f32=exp(-sep*138.)*.88+exp(-sep*28.)*.161+exp(-sep*7.)*.049;
+            radiance+=silver*scene.lunarFlux.rgb*halo*lunarAltitude*fogLoss*(1.-.97*day);
+            if(lunarDisk>.0){
+                let tangent:vec3f=offset/max(.0001,scene.luna.w);
+                let surface:vec3f=normalize(tangent-scene.luna.xyz*sqrt(max(.0,1.-dot(tangent,tangent))));
+                let light:f32=dot(surface,scene.incidenceMoon.xyz);
+                let lit:f32=smoothstep(-.019,.025,light)*(.74+.26*max(0.,light));
+                let disc:vec3f=mix(vec3f(.26,.056,.018),vec3f(1.,.964,.884),scene.incidenceMoon.w)*lit*(.82+.71*full);
+                let earthshine:vec3f=vec3f(.028,.045,.076)*(1.-phase)*night;
+                let veil:vec3f=mist*(.16+.72*day);
+                radiance=mix(radiance,veil+sqrt(loss)*(disc*fogLoss+earthshine),lunarDisk);
             }
         }else if(i.base.r<.7){
             // Gravity waves and band-limited capillary detail. Reflect into
@@ -945,12 +1010,14 @@ fn facadeMap(q:vec2f,lod:f32)->vec3f{
             let wall=mix(lamps*(.05+.89*bank.g),(.23+bank.r*.53)*vec3f(.69,.821,1.),sqrt(day));
             let reflected=mix(mist,wall,smoothstep(.006,.174,bank.b));
             let shoreLights=night*(.039+.064*lamps.x)*exp(-7.*abs(tangent.y));
-            let path=pow(max(0.,dot(bounced,scene.solar.xyz)),281.)*sunlit;
-            let moonPath=pow(max(0.,dot(bounced,scene.luna.xyz)),306.);
-            let glossy=.02+.98*pow(1.-clamp(dot(v,slope),0.,1.),5.);
-            let river=mix(vec3f(.024,.041,.066)+day*vec3f(.062,.17,.221),reflected,.14+.64*glossy);
-            let horizon=smoothstep(.001,.052,v.y);
-            radiance=mix(tintSky*.88,river*(.98+(.104+.19*clarity)*chop)+lamps*shoreLights,horizon)+path*copper*.94+silver*moonlight*moonPath*.65;
+            // Integrate the finite highlight about the reflected wave
+            // normal, with the same incident spectra as the room.
+            let path:f32=pow(clamp(dot(bounced,scene.solar.xyz),0.,1.),281.);
+            let moonPath:f32=pow(clamp(dot(bounced,scene.luna.xyz),0.,1.),306.);
+            let glossy:f32=.0204+.9796*pow(1.-clamp(dot(v,slope),0.,1.),5.);
+            let river:vec3f=mix(vec3f(.024,.041,.066)+day*vec3f(.062,.17,.221),reflected,.14+.64*glossy);
+            let glitter:vec3f=scene.solarFlux.rgb*path*2.13+silver*scene.lunarFlux.rgb*moonPath*1.86*night;
+            radiance=mix(tintSky*.88,river*(.98+(.104+.19*clarity)*chop)+lamps*shoreLights,horizon)+sqrt(glossy)*glitter;
             radiance+=foam*mix(vec3f(.126,.168,.21),vec3f(.82,.87,.88),day)+hullMirror*mix(vec3f(.62,.386,.163),vec3f(.17,.21,.235),day);
         }else if(i.base.r<.9){
             let lampPower=grain(vec2f(floor(uv.x/35.),7.));
