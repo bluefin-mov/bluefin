@@ -16,7 +16,9 @@ mod geometry;
 mod gpu;
 mod lounge;
 mod party;
+mod presenter;
 mod render;
+mod show;
 mod voice;
 mod xr;
 
@@ -99,6 +101,7 @@ struct Scene {
     root: HtmlElement,
     canvas: HtmlCanvasElement,
     layout: Cell<Option<render::Layout>>,
+    presentation: RefCell<Option<presenter::Presentation>>,
     video: HtmlVideoElement,
     screen: bool,
     #[cfg(feature = "static-site")]
@@ -128,6 +131,13 @@ struct Scene {
     auto_dim: Cell<bool>,
     auto_white: Cell<bool>,
     entered: Cell<f64>,
+    on_demand: bool,
+    episode: bool,
+    credits: Cell<Option<f64>>,
+    phase: Cell<show::Phase>,
+    curtain: Cell<show::Curtains>,
+    drawn_opening: Cell<f32>,
+    aisle: Cell<f32>,
     lines: Cell<bool>,
     curve: Cell<bool>,
     spin: Cell<f32>,
@@ -172,19 +182,70 @@ impl Scene {
         light[3] = self.faded.get();
         light
     }
-    // The projector replaces the cabinet, so its unused foot shadow
-    // uniform carries the track and dowser positions in both backends.
-    fn show_cues(&self) -> [f32; 4] {
-        let elapsed = (motion::now() - self.entered.get()) as f32;
-        let ramp = |start: f32, length: f32| {
-            let t = if self.reduced {
-                1.
-            } else {
-                ((elapsed - start) / length).clamp(0., 1.)
+    // Chapters may arrive after the first decoded picture. Read them on
+    // media events, not on the display clock. Never enable subtitle tracks.
+    fn credit_marker(&self) -> Option<f64> {
+        if let Some(start) = self.credits.get() {
+            return Some(start);
+        }
+        use web_sys::{TextTrackKind, TextTrackMode};
+        let tracks = self.video.text_tracks()?;
+        for track in (0..tracks.length()).filter_map(|i| tracks.get(i)) {
+            if !matches!(
+                track.kind(),
+                TextTrackKind::Chapters | TextTrackKind::Metadata
+            ) {
+                continue;
+            }
+            if track.kind() == TextTrackKind::Chapters && track.mode() == TextTrackMode::Disabled {
+                track.set_mode(TextTrackMode::Hidden);
+            }
+            let Some(cues) = track.cues() else {
+                continue;
             };
-            t * t * (3. - 2. * t)
-        };
-        [ramp(140., 1950.), ramp(280., 1400.), 0., 0.]
+            for i in (0..cues.length()).rev().take(64) {
+                let Some(cue) = cues.get(i) else {
+                    continue;
+                };
+                let start = cue.start_time();
+                if start > 0.
+                    && start < self.video.duration()
+                    && (show::credit_label(&cue.id())
+                        || (cue.is_instance_of::<web_sys::VttCue>()
+                            && show::credit_label(&cue.text())))
+                {
+                    self.credits.set(Some(start));
+                    return Some(start);
+                }
+            }
+        }
+        None
+    }
+    fn update_phase(&self) {
+        if !self.on_demand {
+            return;
+        }
+        let phase = show::phase(
+            self.video.duration(),
+            self.video.current_time(),
+            self.video.ended(),
+            self.credit_marker(),
+            self.episode,
+        );
+        if self.phase.replace(phase) != phase {
+            let closing = phase == show::Phase::End;
+            self.curtain
+                .set(self.curtain.get().change(motion::now(), closing));
+            flag(&self.root, "data-credits", phase == show::Phase::Credits);
+            flag(&self.root, "data-finale", closing);
+            self.wake();
+        }
+    }
+    // In the auditorium the foot-shadow uniform drives the two curtain
+    // tracks, projector shutter and a separate aisle lighting circuit.
+    fn show_cues(&self) -> [f32; 4] {
+        let [opening, shutter] = self.curtain.get().position(motion::now(), self.reduced);
+        [opening, shutter, self.aisle.get(), 0.]
     }
     fn meter(&self) -> f32 {
         if self.screen {
@@ -382,6 +443,14 @@ impl Scene {
             "data-expanded",
             television::expanded(&self.video),
         );
+        let local_fullscreen = self.video_only_fullscreen();
+        if let Some(b) = self.button("zoom-tv") {
+            flag(
+                &b,
+                "hidden",
+                !local_fullscreen || television::expanded(&self.video),
+            );
+        }
         if let Some(b) = self.button("expand") {
             let full = television::expanded(&self.video);
             let _ = b.set_attribute("aria-pressed", if full { "true" } else { "false" });
@@ -389,6 +458,8 @@ impl Scene {
                 "aria-label",
                 if full {
                     "Exit full screen TV"
+                } else if local_fullscreen {
+                    "Full screen room"
                 } else {
                     "Full screen TV"
                 },
@@ -580,6 +651,11 @@ impl Scene {
             return;
         }
         self.entered.set(motion::now());
+        self.curtain.set(show::Curtains {
+            at: self.entered.get(),
+            closing: self.phase.get() == show::Phase::End,
+            ..Default::default()
+        });
         self.faded.set(self.lamp.get()[3]);
         let _ = self.root.set_attribute("data-interior", &id.to_string());
         self.status("");
@@ -619,25 +695,58 @@ impl Scene {
             && self.root.has_attribute("data-ready")
             && motion::now() - self.entered.get() > 480.
             && !self.video.paused();
-        let presenting = self.theater() && self.show_cues()[0] < 1.;
-        if presenting {
+        let end = self.phase.get() == show::Phase::End;
+        let credits = self.phase.get() == show::Phase::Credits && self.auto_dim.get();
+        let opening = self.show_cues()[0];
+        let presenting = self.theater() && opening != if end { 0. } else { 1. };
+        let walking = if !self.theater() || !self.auto_dim.get() {
+            0.
+        } else if end {
+            1.
+        } else if credits {
+            0.68
+        } else {
+            0.
+        };
+        let aisle = self.aisle.get();
+        let changing = (walking - aisle).abs() > 0.002 && !self.reduced;
+        if walking != aisle {
+            self.aisle.set(if changing {
+                walking + (aisle - walking) * (-elapsed / 1100.).exp()
+            } else {
+                walking
+            });
             self.dirty.set(true);
         }
-        let target = if !dim {
+        // Draw the exact final curtain position before going idle.
+        if self.theater() && (self.drawn_opening.replace(opening) != opening || presenting) {
+            self.dirty.set(true);
+        }
+        let selected = self.lamp.get()[3];
+        let target = if end && self.auto_dim.get() {
             1.
-        } else if self.theater() && self.show_cues()[0] < 0.72 {
-            0.45
+        } else if !dim {
+            selected
+        } else if self.theater() && opening < 0.72 {
+            0.45 * selected
+        } else if credits {
+            selected * if self.theater() { 0.09 } else { 0.17 }
         } else if self.screen && self.song.is_none() {
             0.
         } else {
-            0.78
+            0.78 * selected
         };
-        let target = target * self.lamp.get()[3];
         let previous = self.faded.get();
         let delta_light = target - previous;
         let fading = delta_light.abs() > 0.004 && !self.reduced;
         if delta_light != 0. {
-            let t = if dim { 515. } else { 240. };
+            let t = if end || credits && dim {
+                1050.
+            } else if dim {
+                515.
+            } else {
+                240.
+            };
             self.faded.set(if fading {
                 target - delta_light * (-elapsed / t).exp()
             } else {
@@ -671,6 +780,10 @@ impl Scene {
             if xr.is_some() || changed || (moving && renderer.needs_frame(self)) || renderer.moving
             {
                 renderer.update(self);
+                if self.presentation.borrow().is_some() && self.root.has_attribute("data-composite")
+                {
+                    self.stop_presentation(false);
+                }
                 if let Some(session) = xr.as_ref() {
                     renderer.stereo(&frame, session);
                 } else {
@@ -687,6 +800,7 @@ impl Scene {
             }
         }
         if presenting
+            || changing
             || fading
             || moving
             || delta.abs() > 0.0001
@@ -818,6 +932,9 @@ impl Scene {
         {
             return;
         }
+        if kind == "pagehide" {
+            self.stop_presentation(false);
+        }
         if kind == "pagehide" || kind == "emptied" || kind == "error" {
             party::leave(self);
             if kind != "pagehide" {
@@ -828,6 +945,12 @@ impl Scene {
         // Adaptive streams may change dimensions between renditions. Keep
         // the selected room and rebuild only the screen for its new ratio.
         // The Automatic action explicitly re-evaluates the selection.
+        if matches!(
+            kind.as_str(),
+            "playing" | "ended" | "pause" | "timeupdate" | "durationchange" | "seeked"
+        ) {
+            self.update_phase();
+        }
         if matches!(kind.as_str(), "timeupdate" | "durationchange") {
             self.lyrics();
             if !self.root.has_attribute("data-idle") {
@@ -1127,7 +1250,13 @@ impl Scene {
                     });
                     self.tray(if active { "playback" } else { k });
                 }
-                "expand" => {
+                "expand" if self.presentation.borrow().is_some() => (),
+                "expand" if !television::expanded(&self.video) && self.video_only_fullscreen() => {
+                    if self.present().is_none() {
+                        television::expand(&self.video);
+                    }
+                }
+                "expand" | "zoom-tv" => {
                     if !television::expanded(&self.video) && self.party.borrow().is_none() {
                         self.walk_mode.set(false);
                         self.reset();
@@ -1289,6 +1418,7 @@ impl Gallery {
             root,
             canvas,
             layout: Cell::new(None),
+            presentation: RefCell::new(None),
             video: media.clone(),
             screen,
             #[cfg(feature = "static-site")]
@@ -1322,6 +1452,13 @@ impl Gallery {
             auto_dim: Cell::new(true),
             auto_white: Cell::new(ui.room.auto_white),
             entered: Cell::new(0.),
+            on_demand: screen && song.is_none() && ui.playing.as_ref()?.shelf != Shelf::Live,
+            episode: ui.playing.as_ref()?.shelf == Shelf::Series,
+            credits: Cell::new(show::plan_marker(&ui.playing.as_ref()?.plan)),
+            phase: Default::default(),
+            curtain: Default::default(),
+            drawn_opening: Cell::new(0.),
+            aisle: Default::default(),
             curve: Cell::new(ui.room.curved),
             lines: Cell::new(ui.room.lines),
             spin: Cell::new(0.),
@@ -1404,6 +1541,7 @@ impl Gallery {
             })));
         d.body()?.append_child(&scene.root).ok()?;
         scene.match_video();
+        scene.update_phase();
         scene.reset();
         let clock = Rc::downgrade(&scene);
         wasm_bindgen_futures::spawn_local(async move {
@@ -1485,6 +1623,7 @@ impl Drop for Gallery {
     fn drop(&mut self) {
         let s = &self.scene;
         s.closed.set(true);
+        s.presentation.take();
         party::leave(s);
         if let Some(session) = s.xr.borrow_mut().take() {
             session.end();

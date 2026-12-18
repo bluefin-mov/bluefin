@@ -14,6 +14,9 @@ pub struct Pass {
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
     group: Option<g::BindGroup>,
+    emitters: g::RenderPipeline,
+    source: Option<g::BindGroup>,
+    blend: Option<f32>,
     depth: Option<g::TextureView>,
     mesh: Option<g::Buffer>,
     indices: Option<g::Buffer>,
@@ -105,6 +108,45 @@ impl Pass {
             depth_stencil:Some(g::DepthStencilState{format:g::TextureFormat::Depth24Plus,depth_write_enabled:Some(true),
                 depth_compare:Some(g::CompareFunction::LessEqual),stencil:Default::default(),bias:Default::default()}),
         });
+        let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
+            label: Some("Video light sources"),
+            source: g::ShaderSource::Wgsl(include_str!("light.wgsl").into()),
+        });
+        // One tiny render target holds the running linear-light average.
+        // Fixed-function blending avoids a copy or readback of the history.
+        let component = g::BlendComponent {
+            src_factor: g::BlendFactor::Constant,
+            dst_factor: g::BlendFactor::OneMinusConstant,
+            operation: g::BlendOperation::Add,
+        };
+        let emitters = d.create_render_pipeline(&g::RenderPipelineDescriptor {
+            label: Some("Sample room lights"),
+            layout: None,
+            vertex: g::VertexState {
+                module: &integrator,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(g::FragmentState {
+                module: &integrator,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(g::ColorTargetState {
+                    format: g::TextureFormat::Rgba8Unorm,
+                    blend: Some(g::BlendState {
+                        color: component,
+                        alpha: g::BlendComponent::REPLACE,
+                    }),
+                    write_mask: g::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+            depth_stencil: None,
+        });
         let uniform = d.create_buffer(&g::BufferDescriptor {
             label: None,
             size: UNIFORM_BYTES as u64,
@@ -116,11 +158,12 @@ impl Pass {
             mag_filter: g::FilterMode::Linear,
             ..Default::default()
         });
-        let mut maps = Vec::with_capacity(12);
+        let mut maps = Vec::with_capacity(13);
         for unit in 0..12 {
             let img = render::pixels(unit, &kit, tv, album).ok()?;
             maps.push(image_view(&ctx, &img));
         }
+        maps.push(allocate(&ctx, 12, 5, true));
         let memory = memory.pop();
         let validation = validation.pop();
         if memory.await.is_some() || validation.await.is_some() || ctx.device_lost() {
@@ -139,6 +182,9 @@ impl Pass {
             sampler,
             maps,
             group: None,
+            emitters,
+            source: None,
+            blend: None,
             depth: None,
             mesh: None,
             indices: None,
@@ -183,10 +229,12 @@ impl Pass {
         (v.current_src().starts_with("blob:") || v.cross_origin().is_some())
             && v.video_width().max(v.video_height()) <= lim
     }
-    pub fn upload(&mut self, v: &HtmlVideoElement) {
+    pub fn upload(&mut self, v: &HtmlVideoElement, mix: f32) {
+        self.blend = Some(mix);
         let (w, h) = (v.video_width(), v.video_height());
         if self.maps[4].texture().width() != w || self.maps[4].texture().height() != h {
             self.maps[4] = allocate(&self.ctx, w, h, true);
+            self.source = None;
             self.group = None;
         }
         let movie = self.maps[4].texture();
@@ -300,6 +348,47 @@ impl Pass {
         }
         q.write_buffer(&self.uniform, 0, &bytes);
         let mut encoder = d.create_command_encoder(&Default::default());
+        if let Some(mix) = self.blend.take() {
+            let source = self.source.get_or_insert_with(|| {
+                d.create_bind_group(&g::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.emitters.get_bind_group_layout(0),
+                    entries: &[
+                        g::BindGroupEntry {
+                            binding: 0,
+                            resource: g::BindingResource::TextureView(&self.maps[4]),
+                        },
+                        g::BindGroupEntry {
+                            binding: 1,
+                            resource: g::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                })
+            });
+            let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
+                label: Some("Integrate video light"),
+                color_attachments: &[Some(g::RenderPassColorAttachment {
+                    view: &self.maps[12],
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: g::Operations {
+                        load: g::LoadOp::Load,
+                        store: g::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.emitters);
+            pass.set_bind_group(0, &*source, &[]);
+            let a = mix as f64;
+            pass.set_blend_constant(g::Color {
+                r: a,
+                g: a,
+                b: a,
+                a,
+            });
+            pass.draw(0..3, 0..1);
+        }
         {
             let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
                 label: Some("Room and screen"),

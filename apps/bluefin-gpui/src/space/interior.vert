@@ -19,24 +19,31 @@ out vec2 uv;
 flat out int m;
 uniform bool led,hasPicture;
 uniform vec4 aperture;
-uniform sampler2D decoder;
+uniform sampler2D zones;
+vec3 zone(float row,float u){
+    float count=row>1.5?8.:12.;
+    return textureLod(zones,vec2(clamp(u*count,.5,count-.5)/12.,(row+.5)/5.),0.).rgb;
+}
+// Opal covers scatter neighbouring LED output along the extrusion.
+// A normalized 1:4:6:4:1 kernel in linear light, folded into three
+// bilinear taps. Clamp within this row at the end caps.
+vec3 diffuser(float row,float u) {
+    float pitch=row>1.5?1./8.:1./12.;
+    float centre=clamp(u,.5*pitch,1.-.5*pitch);
+    float delta=1.2*pitch;
+    return .375*zone(row,centre)+.3125*(zone(row,centre-delta)+zone(row,centre+delta));
+}
+vec3 rimLight(vec2 q){
+    vec2 d=abs(q-.5);
+    float side=smoothstep(-.08,.08,d.x-d.y);
+    return mix(diffuser(step(.5,q.y),q.x),diffuser(2.+step(.5,q.x),q.y),side);
+}
+
 out vec3 edgeLight;
 uniform highp int finishId;
 flat out vec3 cell0,cell1,cell2,cell3,cell4,cell5;
 vec3 radiance(vec2 cell){
-    vec3 sum=vec3(0.);
-    for(int j=0;j<2;j++)for(int k=0;k<2;k++){
-        vec2 q=(cell+(vec2(k,j)+.5)/2.)/vec2(3.,2.);
-        vec3 rgb=textureLod(decoder,q,0.).rgb;
-        sum+=rgb*rgb;
-    }
-    return sum/4.;
-}
-vec3 strip(vec2 q,vec2 inset){
-    vec2 pos=clamp(q,.027,.973);
-    vec3 rim=textureLod(decoder,pos,0.).rgb;
-    vec3 inside=textureLod(decoder,pos+inset,0.).rgb;
-    return mix(rim*rim,inside*inside,.21+.61*(1.-smoothstep(.0,.09,max(rim.r,max(rim.g,rim.b)))));
+    return textureLod(zones,vec2((cell.x+3.*cell.y+.5)/12.,.9),0.).rgb;
 }
 // Individually sampled perimeter LEDs. Integrate in cabinet coordinates,
 // with emitter cosine, receiver cosine, finite die size and inverse square
@@ -44,7 +51,7 @@ vec3 strip(vec2 q,vec2 inset){
 // visibility and indirect light. Separate strip UVs drive the wall inlays.
 uniform vec4 panelBox,stripBox;
 out vec3 ledFlux;
-vec3 ledBank(vec3 point,vec3 normal){
+mat2x3 ledBank(vec3 point,vec3 normal,bool spread){
     bool calibrated=stripBox.z==0.;
     vec2 size=calibrated?vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y)*.957:stripBox.zw;
     vec3 pos=point-vec3(0.,.722,-1.59);
@@ -52,7 +59,8 @@ vec3 ledBank(vec3 point,vec3 normal){
     mat3 local=mat3(c,0.,s, 0.,1.,0., -s,0.,c);
     vec3 center=calibrated?panelBox.xyz-vec3(0.,0.,.055):vec3(0.,stripBox.x,stripBox.y);
     vec3 d=local*pos-center;
-    if(d.z>=0.)return vec3(0.);
+    if(d.z>=0. && !spread)return mat2x3(0.);
+    vec4 indirect=vec4(0.);
     vec3 receive=local*normal;
     vec3 incident=vec3(0.);
     for(int j=0;j<40;j++){
@@ -64,22 +72,21 @@ vec3 ledBank(vec3 point,vec3 normal){
         vec3 delta=vec3(l,0.)-d;
         float r2=dot(delta,delta)+.32*width*width;
         float weight=width*max(0.,dot(receive,delta))*delta.z/(r2*r2);
-        vec3 rgb=textureLod(decoder,clamp(edge,.021,.979),0.).rgb;
-        incident+=rgb*rgb*weight;
+        float row=j>=24?float(2+(j-24)/8):float(j/12);
+        vec3 power=zone(row,j>=24?v:u);
+        incident+=power*max(0.,weight);
+        // Integrate overlapping footprints of the reflected strip in
+        // linear light. The footprint widens naturally with distance.
+        float footprint=r2+.028;
+        indirect+=vec4(power,1.)*(width/(footprint*footprint));
     }
-    return incident*.148;
+    return mat2x3(incident*.148,indirect.rgb/max(.00001,indirect.a));
 }
 vec3 perimeterColor(vec3 ray) {
     vec2 d=ray.xy*aperture.xy+(aperture.zw-.5)*max(0.,-ray.z);
     float radius=max(.00001,max(abs(d.x),abs(d.y)));
     vec2 edge=0.5+0.5*d/radius;
-    bool side=abs(d.x)>abs(d.y);
-    vec2 axis=side?vec2(0.,.046):vec2(.027,0.);
-    vec2 inset=(.5-edge)*.216;
-    vec3 mid=strip(edge,inset);
-    vec3 nearPair=strip(edge+axis,inset)+strip(edge-axis,inset);
-    vec3 farPair=strip(edge+2.*axis,inset)+strip(edge-2.*axis,inset);
-    return (mid*4.+nearPair*2.+farPair)*.1;
+    return rimLight(edge);
 }
 vec3 ledColor(vec3 c) {
     return max(vec3(0.),c*1.11-vec3(.11*dot(c,vec3(.213,.715,.072))))*amplitude;
@@ -102,8 +109,17 @@ void main(){
     ledFlux=vec3(0.);
     bool tube=finishId<=6 || (finishId==7 && stripBox.y<-.14);
     if(material==52. && led && hasPicture && aperture.x>0. && !tube && finishId!=9) {
-        ledFlux=ledBank(p,n);
-        edgeLight=perimeterColor(p-(finishId==10?vec3(0.,1.278,.13):vec3(0.,1.211,.714)));
+        int finish=int(albedo.b*255.+.5);
+        bool spread=stripBox.z>0. && (finish==0 || (finish>=195 && finish<=200) ||
+            finish==220 || finish==221 || finish==234 || finish==235);
+        mat2x3 bank=ledBank(p,n,spread);
+        ledFlux=bank[0];
+        if(finishId==10 && p.z< -1.38 && p.y<.67 && finish==255) {
+            // Console lacquer reflects the covered strip along the shelf.
+            edgeLight=diffuser(1.,.5+p.x/2.17);
+        }
+        else if(spread)edgeLight=bank[1];
+        else edgeLight=perimeterColor(p-(finishId==10?vec3(0.,1.278,.13):vec3(0.,1.211,.714)));
     }
     ledFlux=ledColor(ledFlux);
     edgeLight=ledColor(edgeLight);

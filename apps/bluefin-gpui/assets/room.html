@@ -19,6 +19,7 @@ video[data-room-plane]:not(:fullscreen):not([data-native-player]) {
  opacity:1!important;clip-path:none!important;filter:none!important;pointer-events:none!important;border-radius:0!important
 }
 video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([data-native-player]) {filter:url(#bf-video-spill)!important}
+#bf-room-output {position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none}
 #bf-room[data-composite] :is([data-key=vr],[data-key=ar],[data-key=curve]) {display:none}
 
 #bf-room {
@@ -110,7 +111,7 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
          picture. The browser composites them through the room's light mask.
          No second decoder, readback or copy of the video is needed. -->
     <filter id="bf-video-spill" x="-70%" y="-63%" width="240%" height="226%" color-interpolation-filters="sRGB">
-      <feGaussianBlur in="SourceGraphic" stdDeviation="28 44" result="blur"/>
+      <feGaussianBlur in="SourceGraphic" stdDeviation="58 58" result="blur"/>
       <feOffset in="blur" x="44" y="0" width="8" height="1024" result="west"/>
       <feOffset in="blur" x="972" y="0" width="8" height="1024" result="east"/>
       <feOffset in="blur" x="0" y="65" width="1024" height="8" result="north"/>
@@ -122,9 +123,9 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
       <feMerge result="extended">
         <feMergeNode in="leftEdge"/><feMergeNode in="rightEdge"/>
         <feMergeNode in="topEdge"/><feMergeNode in="bottomEdge"/>
-        <feMergeNode in="SourceGraphic"/>
+        <feMergeNode in="blur"/>
       </feMerge>
-      <feGaussianBlur in="extended" stdDeviation="36 49" result="light"/>
+      <feGaussianBlur in="extended" stdDeviation="52 52" result="light"/>
       <feColorMatrix in="light" type="saturate" values="1.12" result="vivid"/>
       <feMerge><feMergeNode in="vivid"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
@@ -155,7 +156,7 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
     <div class="tray" id="room-view" hidden>
       <div class="row"><button data-key="spin">Rear</button><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button></div>
       <div class="row"><button data-key="far">Step back</button><button data-key="home">Center</button><button data-key="skyline" hidden>City view</button><button data-key="near">Closer</button></div>
-      <div class="row"><button data-key="walk">Walk around</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
+      <div class="row"><button data-key="zoom-tv" hidden>Fill with TV</button><button data-key="walk">Walk around</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
     </div>
     <div class="tray" id="room-lighting" hidden>
       <div class="row"><button data-key="power">Room</button><button data-key="fade">Auto dim</button><button class="step" data-key="dim" aria-label="Dim room">−</button><button class="step" data-key="bright" aria-label="Brighten room">+</button></div>

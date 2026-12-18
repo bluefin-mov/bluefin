@@ -18,6 +18,7 @@ struct Scene {
 @group(0) @binding(11) var transferMap: texture_2d<f32>;
 @group(0) @binding(12) var waterfront:texture_2d<f32>;
 @group(0) @binding(13) var stillLife:texture_2d<f32>;
+@group(0) @binding(14) var zones:texture_2d<f32>;
 struct Vertex {
     @builtin(position) pos:vec4f,
     @location(0) p:vec3f, @location(1) n:vec3f, @location(2) uv:vec2f,
@@ -61,8 +62,17 @@ struct Vertex {
     if material==52. && scene.media.w>.5 && scene.media.y>.5 && scene.aperture.x>0. {
         let tube=scene.media.x<=6. || (scene.media.x==7. && scene.stripBox.y<-.14);
         if !tube && scene.media.x!=9. {
-            ledFlux=ledBank(p,n);
-            edgeLight=perimeterColor(p-select(vec3f(0.,1.211,.714),vec3f(0.,1.278,.13),scene.media.x==10.));
+            let finish=i32(base.b*255.+.5);
+            let spread=scene.stripBox.z>0. && (finish==0 || (finish>=195 && finish<=200) ||
+                finish==220 || finish==221 || finish==234 || finish==235);
+            let bank=ledBank(p,n,spread);
+            ledFlux=bank[0];
+            if scene.media.x==10. && p.z< -1.38 && p.y<.67 && finish==255 {
+                // Console lacquer reflects the covered strip along the shelf.
+                edgeLight=diffuser(1.,.5+p.x/2.17);
+            }
+            else if spread {edgeLight=bank[1];}
+            else {edgeLight=perimeterColor(p-select(vec3f(0.,1.211,.714),vec3f(0.,1.278,.13),scene.media.x==10.));}
         }
     }
     ledFlux=ledColor(ledFlux);
@@ -87,18 +97,50 @@ fn ledColor(c:vec3f)->vec3f {
 fn tex(t:texture_2d<f32>,q:vec2f)->vec3f {
     return textureSampleLevel(t,linearSampler,q,0.).rgb;
 }
-// Use the same six area emitters as the offline integrator. Samples
-// never leave the GPU. Squaring approximates the video transfer curve.
+// Light receivers only see integrated emitter colours, never picture UVs.
+fn zone(row:f32,u:f32)->vec3f {
+    let count=select(12.,8.,row>1.5);
+    return tex(zones,vec2f(clamp(u*count,.5,count-.5)/12.,(row+.5)/5.));
+}
+// Opal covers scatter neighbouring LED output along the extrusion.
+// A normalized 1:4:6:4:1 kernel in linear light, folded into three
+// bilinear taps. Clamp within this row at the end caps.
+fn diffuser(row:f32,u:f32)->vec3f {
+    let pitch=select(1./12.,1./8.,row>1.5);
+    let centre=clamp(u,.5*pitch,1.-.5*pitch);
+    let delta=1.2*pitch;
+    return .375*zone(row,centre)+.3125*(zone(row,centre-delta)+zone(row,centre+delta));
+}
+fn rimLight(q:vec2f)->vec3f {
+    let d=abs(q-.5);
+    let side=smoothstep(-.08,.08,d.x-d.y);
+    return mix(diffuser(step(.5,q.y),q.x),diffuser(2.+step(.5,q.x),q.y),side);
+}
+// The wall behind the panel is a second, broad emitter. Evaluate its
+// nearest illuminated point in cabinet space. Light reflected by the
+// plaster reaches the ceiling and returns in front of the LED plane,
+// even though those faces cannot see the rear-facing diodes directly.
+// RGB is integrated edge power. Alpha carries the matching footprint
+// for browser-composited video. Never project picture UVs on the wall.
+fn wallBounce(p:vec3f,n:vec3f,cs:f32,sn:f32,readable:bool,edge:vec3f)->vec4f {
+    let d=p-vec3f(0.,.722,-1.59);
+    let mount=scene.stripBox;
+    let pos=vec3f(cs*d.x-sn*d.z,d.y,sn*d.x+cs*d.z)-vec3f(0.,mount.x,mount.y);
+    let halfPanel=mount.zw*.5;
+    let drift=abs(pos.xy)-halfPanel;
+    let spill=max(drift,vec2f(0.));
+    let depth=pos.z+.085;
+    let range2=dot(spill,spill)+depth*depth;
+    let localN=vec3f(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
+    let toward=vec3f(clamp(pos.xy,-halfPanel,halfPanel)-pos.xy,-depth);
+    let cosine=max(0.,dot(localN,toward)*inverseSqrt(.014+range2));
+    let plaster=max(0.,localN.z)/(1.+54.*depth*depth);
+    let gain=(.055+.88*cosine+.93*plaster)/(1.+5.8*range2);
+    if !readable {return vec4f(0.,0.,0.,gain);}
+    return vec4f(edge*gain,0.);
+}
 fn radiance(cell:vec2f)->vec3f {
-    var sum=vec3f(0.);
-    for(var j=0;j<2;j++){
-        for(var k=0;k<2;k++){
-            let q=(cell+(vec2f(f32(k),f32(j))+.5)/2.)/vec2f(3.,2.);
-            let rgb=tex(movie,q);
-            sum+=rgb*rgb;
-        }
-    }
-    return sum/4.;
+    return tex(zones,vec2f((cell.x+3.*cell.y+.5)/12.,.9));
 }
 fn blob(q:vec2f)->f32 {return 1./(1.+dot(q,q));}
 fn grain(x:vec2f)->f32 {
@@ -116,12 +158,6 @@ fn lamp(delta:vec3f,n:vec3f,v:vec3f,r:f32)->vec2f {
     let g=1./((nl*(1.-k)+k)*(nv*(1.-k)+k));
     let spec=a2*g/(12.56637*d*d);
     return vec2f(.09+nl,nl*spec)/(.42+dot(delta,delta));
-}
-fn strip(q:vec2f,inset:vec2f)->vec3f{
-    let pos=clamp(q,vec2f(.027),vec2f(.973));
-    let rim=tex(movie,pos);
-    let inside=tex(movie,pos+inset);
-    return mix(rim*rim,inside*inside,.21+.61*(1.-smoothstep(.0,.09,max(rim.r,max(rim.g,rim.b)))));
 }
 // The panorama is 1774 x 887. These masks stay registered to the room
 // when the camera rotates. The glazing is self-luminous, with cutouts
@@ -207,7 +243,7 @@ fn fixtures(p:vec2f,photo:vec3f,level:f32,balance:vec3f)->vec3f {
 // with emitter cosine, receiver cosine, finite die size and inverse square
 // falloff. This runs on the room vertices only. The transport bake supplies
 // visibility and indirect light. Separate strip UVs drive the wall inlays.
-fn ledBank(p:vec3f,n:vec3f)->vec3f {
+fn ledBank(p:vec3f,n:vec3f,spread:bool)->mat2x3f {
     let panel=scene.panelBox;
     let mount=scene.stripBox;
     let calibrated=mount.z==0.;
@@ -217,7 +253,8 @@ fn ledBank(p:vec3f,n:vec3f)->vec3f {
     let local=mat3x3f(vec3f(c,0.,s),vec3f(0.,1.,0.),vec3f(-s,0.,c));
     let center=select(vec3f(0.,mount.x,mount.y),panel.xyz-vec3f(0.,0.,.055),calibrated);
     let d=local*pos-center;
-    if d.z>=0. {return vec3f(0.);}
+    if d.z>=0. && !spread {return mat2x3f(vec3f(0.),vec3f(0.));}
+    var indirect=vec4f(0.);
     let normal=local*n;
     var incident=vec3f(0.);
     for(var j=0;j<40;j++){
@@ -229,22 +266,21 @@ fn ledBank(p:vec3f,n:vec3f)->vec3f {
         let delta=vec3f(l,0.)-d;
         let r2=dot(delta,delta)+.32*width*width;
         let weight=width*max(0.,dot(normal,delta))*delta.z/(r2*r2);
-        let rgb=tex(movie,clamp(edge,vec2f(.021),vec2f(.979)));
-        incident+=rgb*rgb*weight;
+        let row=select(f32(j/12),2.+floor(f32(j-24)/8.),j>=24);
+        let power=zone(row,select(u,v,j>=24));
+        incident+=power*max(0.,weight);
+        // Integrate overlapping footprints of the reflected strip in
+        // linear light. The footprint widens naturally with distance.
+        let footprint=r2+.028;
+        indirect+=vec4f(power,1.)*(width/(footprint*footprint));
     }
-    return incident*.148;
+    return mat2x3f(incident*.148,indirect.rgb/max(.00001,indirect.a));
 }
 fn perimeterColor(ray:vec3f)->vec3f {
     let d=ray.xy*scene.aperture.xy+(scene.aperture.zw-.5)*max(0.,-ray.z);
     let radius=max(.00001,max(abs(d.x),abs(d.y)));
     let edge=0.5+0.5*d/radius;
-    let side=abs(d.x)>abs(d.y);
-    let axis=select(vec2f(.027,0.),vec2f(0.,.046),side);
-    let inset=(.5-edge)*.216;
-    let mid=strip(edge,inset);
-    let nearPair=strip(edge+axis,inset)+strip(edge-axis,inset);
-    let farPair=strip(edge+2.*axis,inset)+strip(edge-2.*axis,inset);
-    return (mid*4.+nearPair*2.+farPair)*.1;
+    return rimLight(edge);
 }
 @fragment fn fs(i:Vertex)->@location(0) vec4f {
     let p=i.p;let uv=i.uv;let m=i.m;
@@ -290,21 +326,12 @@ fn perimeterColor(ray:vec3f)->vec3f {
             var transmit=min(.98,.83*sqrt(scene.effects.w));
             return vec4f(.0,.0,.0,1.-transmit);
         }
-        var col=.5+.5*p.x/max(.02,abs(p.x));
-        var anchor=vec2f(col,.022+.17*clamp((abs(p.x)-1.14)/.64,0.,1.));
-        var axis=vec2f(0.,.038);
-        if (m==56) {
-            anchor=vec2f(.5+p.x/2.17,1.);
-            axis=vec2f(.027,0.);
-        }
-        var emissionRGB=vec3f(0.);
-        for (var j=-2;j<=2;j++) {
-            var at=anchor+axis*f32(j);
-            var sampleRGB=tex(movie,clamp(at,vec2f(.022),vec2f(.978)));
-            var middle=tex(movie,clamp(.68*at+.16,vec2f(0.),vec2f(1.)));
-            emissionRGB+=mix(sampleRGB*sampleRGB,middle*middle,.6*(1.-smoothstep(.0,.10,length(sampleRGB))));
-        }
-        emissionRGB*=.31*scene.effects.w;
+        let col=.022+.17*clamp((abs(p.x)-1.14)/.64,0.,1.);
+        let row=select(2.+step(0.,p.x),1.,m==56);
+        let u=select(col,.5+p.x/2.17,m==56);
+        let milk=diffuser(row,u);
+        let cover=.87+.13*abs(dot(n,v));
+        let emissionRGB=1.55*scene.effects.w*milk*cover;
         return vec4f(sqrt(emissionRGB/(1.+.55*emissionRGB)),1.);
     }
     if (cinema && (m==52 || m==54 || m==55)) {
@@ -316,6 +343,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
         var halfSize=scene.stripBox.zw*.5;
         var opening=scene.feet.x;
         var shutter=scene.feet.y;
+        let aisle=scene.feet.z;
         var film=vec3f(.3,.33,.37);
         if (hasPicture) {
             film=mix(mix(i.cell0,i.cell3,.5),mix(i.cell2,i.cell5,.5),smoothstep(-2.5,2.5,p.x))*.56+(i.cell1+i.cell4)*.22;
@@ -368,21 +396,11 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let pilot=(1.-smoothstep(3.,4.,p.y))*(.051+.19*opal*opal);
             selfLight=vec3f(1.,.56,.216)*(pilot+scene.lamp.w*(1.62+.75*opal));
         } else if (finish==230) {
-            selfLight=vec3f(.31,.093,.013);
+            selfLight=vec3f(.31,.093,.013)*(1.+2.4*aisle);
         } else if (finish==231) {
-            // Look back through a frosted projection port. Only fragments
-            // on the small lens sample the reversed picture, on the GPU.
-            var q=(p.xy-lens.xy)/.154;
-            var portColor=film;
-            if (hasPicture) {
-                portColor=vec3f(0.);
-                for (var j=-1;j<=1;j++) {
-                    for (var k=-1;k<=1;k++) {
-                        var st=.5+q*vec2f(.44,-.44)+.087*vec2f(f32(j),f32(k));
-                        portColor+=tex(movie,clamp(st,vec2f(.01),vec2f(.99)))/9.;
-                    }
-                }
-            }
+            // The frosted port shows only a broad reversed wash.
+            let q=(p.xy-lens.xy)/.154;
+            let portColor=mix(film,mix((i.cell2+i.cell5)*.5,(i.cell0+i.cell3)*.5,smoothstep(-1.,1.,q.x)),.5);
             selfLight=(portColor*1.78+.087)*shutter*(1.-.44*dot(q,q));
         }
         var wallLamp=vec3f(sign(p.x)*3.915,1.99,-2.015);
@@ -460,7 +478,11 @@ fn perimeterColor(ray:vec3f)->vec3f {
         if (finish==238 || finish==239) {
             stage+=vec3f(.073,.023,.024)*(.3+scene.lamp.w)*(.16+.94*sheen);
         }
-        if (finish==230) {stage+=vec3f(.18,.074,.016);}
+        // The aisle circuit comes up before the house. Light fades
+        // across the steps and catches the seat edges nearest the aisles.
+        let floorWash=exp(-2.8*max(0.,p.y))*(.19+.81*smoothstep(1.8,3.64,abs(p.x)));
+        stage+=aisle*floorWash*(.041+.42*pigment*pigment)*vec3f(1.,.49,.18);
+        if (finish==230) {stage+=vec3f(.18,.074,.016)*(1.+1.1*aisle);}
         if (finish==229) {stage+=vec3f(.082,.046,.021)*max(0.,n.y);}
         var radius=length((p.xy-lens.xy)/.154);
         if (p.z>3.56 && radius<2.1) {
@@ -747,6 +769,11 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let outer=1.-smoothstep(.56,.627,max(border.y,border.x*.91));
             spillMask=outer*smoothstep(.001,.021,max(border.x,border.y))*sqrt(scene.effects.w);
         }
+        var bounce=vec4f(0.);
+        if scene.media.w>.5 && scene.stripBox.z>0. && !cinema && scene.phosphor[1].w==0. &&
+            (hasPicture || spillMask>0.) && (finish==0 || (finish>=195 && finish<=200) || finish>=220) {
+            bounce=wallBounce(p,n,cs,sn,hasPicture,i.edgeLight);
+        }
         if(finish>=195 && finish<=200){
             var wall=step(.5,abs(n.x));
             var wide=step(.5,abs(n.y));
@@ -828,14 +855,22 @@ fn perimeterColor(ray:vec3f)->vec3f {
                 var d=length(vec2f(side,p.y-1.998));
                 var strip=1.-step(.5,abs(f32(finish)-199.));
                 var edge=vec3f(0.);
-                if(hasPicture){edge=i.edgeLight;}
+                if hasPicture {
+                    edge=i.edgeLight;
+                    if strip>.5 {
+                        let u=.16+.84*clamp((p.z+1.48)/2.674,0.,1.);
+                        let rear=smoothstep(-.12,.12,(p.z-1.194)-(abs(p.x)-1.646));
+                        edge=scene.effects.w*mix(diffuser(2.+step(0.,p.x),u),diffuser(1.,.5+p.x/3.30),rear);
+                    }
+                }
                 flux+=edge*(strip*1.44+(1.-strip)*.147/(1.+150.*d*d));
             }
             if(scene.media.w>.5 && hasPicture){
                 flux+=paint*paint*(i.ledFlux*.8+i.edgeLight*.51*min(indirect.w,1.6));
             }
             let coveDist=length(vec2f(min(abs(abs(p.x)-1.646),abs(p.z-1.194)),p.y-1.998));
-            let trimMask=min(.97,spillMask*select(.21/(1.+103.*coveDist*coveDist),.90,finish==199));
+            if finish!=199 && finish!=200 {flux+=bounce.rgb*(.037+paint*.68);}
+            let trimMask=min(.97,spillMask*(.38*bounce.a+select(.21/(1.+103.*coveDist*coveDist),.90,finish==199)));
             return vec4f(sqrt(flux/(1.+flux*.69))*(1.-trimMask),1.-trimMask);
         }
         if(finish==191 || finish==192 || finish==193){brightness=.24+1.61*paths.x;}
@@ -941,7 +976,8 @@ fn perimeterColor(ray:vec3f)->vec3f {
                     result+=finishColor*i.ledFlux*.82+i.edgeLight*(.37*strip+.076*wash+.033*min(1.,indirect.w))*(1.-.73*frame);
                 }
             }
-            let rim=spillMask*(.65*exp(-245.*abs(top-.039))+.167*exp(-9.*top))*(1.-.8*frame);
+            result+=bounce.rgb*(.049+pigment*.66)*(1.-.72*frame);
+            let rim=spillMask*(.32*bounce.a+.65*exp(-245.*abs(top-.039))+.167*exp(-9.*top))*(1.-.8*frame);
             return vec4f(sqrt(result/(1.+result*.2))*(1.-rim),1.-rim);
         }
         if finish==219 {
@@ -1035,13 +1071,11 @@ fn perimeterColor(ray:vec3f)->vec3f {
                         let r=abs(st-.5);
                         let lobe=(1.-smoothstep(.33,.62,max(r.x,r.y)))*marble;
                         if lobe>.001 {
-                            let dx=vec2f(.038,.017);
-                            let dy=vec2f(.013,-.057);
-                            let c=.25*(tex(movie,st-dx)+tex(movie,st+dx)+tex(movie,st-dy)+tex(movie,st+dy));
+                            let c=mix(left,right,smoothstep(.13,.87,st.x));
                             let fresnel=.045+.955*pow(1.-abs(v.y),5.);
                             let shadow=1.-.79*pool(pixel,vec2f(842.,659.),vec2f(35.,19.))
                                 -.58*pool(pixel,vec2f(891.,682.),vec2f(25.,12.));
-                            room+=c*c*lobe*fresnel*(.24+photo.g*.85)*max(.08,shadow);
+                            room+=c*lobe*fresnel*(.24+photo.g*.85)*max(.08,shadow);
                         }
                     }
                 }
@@ -1187,10 +1221,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let receive=max(0.,dot(n,d))*inverseSqrt(r2+.00005);
             let fall=receive*(1.-smoothstep(.04,.1444,r2))/(1.+240.*r2);
             if (hasPicture && fall>.0001) {
-                let q=vec2f(clamp(.5+dx/2.17,.022,.978),.978);
-                let rgb=tex(movie,q);
-                let mid=tex(movie,.68*q+.16);
-                let flux=mix(rgb*rgb,mid*mid,.6*(1.-smoothstep(.0,.10,length(rgb))));
+                let flux=diffuser(1.,.5+dx/2.17);
                 room+=flux*scene.effects.w*fall*(.23+diffuse*.89);
             }else{
                 transmitted=min(.54,spillMask*fall*.67);
@@ -1243,6 +1274,11 @@ fn perimeterColor(ray:vec3f)->vec3f {
                 }
             }
         }
+        var diffuseSpill=0.;
+        if finish==0 && p.z< -1.58 {
+            room+=bounce.rgb*(.081+photo*.30);
+            diffuseSpill=.27*bounce.a;
+        }
         if (finish==234 || finish==235) {
             // Quarter-sawn walnut, with a deep shadow between the battens.
             let lip=step(234.5,f32(finish));
@@ -1254,13 +1290,15 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let falloff=exp(-17.*abs(p.y-1.986));
             let edge=pow(1.-min(1.,abs(dot(n,v))),4.);
             let direct=scene.lamp.rgb*scene.lamp.w*(.18+1.55*min(1.,indirect.x))+.055;
-            room=albedo*albedo*direct*recess;
+            let grainResponse=(1.-.83*lip)*(.38+.62*max(0.,n.z)+.81*abs(n.x));
+            room=albedo*albedo*direct*recess+bounce.rgb*grainResponse*(.054+.48*albedo);
+            diffuseSpill=bounce.a*grainResponse*.31;
             if (hasPicture) {
                 room+=i.edgeLight*recess*(.012+falloff*(.27+.36*edge)+albedo*.17);
             }
         }
         let lower=exp(-abs(p.y-.666)*32.)*step(p.z,-1.415);
-        let reflection=max(transmitted,spillMask*min(.27,.22*lower+.086*min(1.,indirect.z)+.06*min(1.,indirect.w)));
+        let reflection=max(transmitted,spillMask*min(.47,diffuseSpill+.22*lower+.086*min(1.,indirect.z)+.06*min(1.,indirect.w)));
         return vec4f(sqrt(room/(1.+room*.2))*(1.-reflection),1.-reflection);
     }
     if(m==20 || m==26){
@@ -1294,7 +1332,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
         let border=tube*smoothstep(.69,1.04,rolloff);
         let veil=(.012+.048*border+.19*rimLight)*level*tube;
         let reflection=glint*scene.lamp.rgb+veil*vec3f(.86,.94,1.);
-        let transmission=shade*(1.-glint)*(1.-.17*border-veil);
+        let transmission=select(1.,scene.feet.y,cinema)*shade*(1.-glint)*(1.-.17*border-veil);
 
         if scene.media.z>.5 {return vec4f(reflection,1.-transmission);}
         var signal=vec3f(.045,.061,.085);
@@ -1361,8 +1399,8 @@ fn perimeterColor(ray:vec3f)->vec3f {
         let glow=blob(vec2f(dist*5.,(p.y-1.78)*1.8))*smoothstep(2.24,2.97,abs(p.x));
         incident=vec3f(.055,.048,.06)+level*vec3f(.30,.19,.15)*(.42+.8*max(0.,n.y))+tint*(.05+level)*glow*1.3;
         if hasPicture && m==36 {
-            let reflected=tex(movie,vec2f(clamp(p.x*.2+.5,0.,1.),.76));
-            incident+=reflected*reflected*(.26+.48*max(0.,n.y-n.z));
+            let reflected=diffuser(1.,p.x*.2+.5);
+            incident+=reflected*(.26+.48*max(0.,n.y-n.z));
         }
     }
     var lipGlow=0.;
@@ -1381,22 +1419,16 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let scatter=(1.-smoothstep(.035,.146,gap))/(1.+1500.*gap*gap);
             let tinting=(.014+.16*inward+.18*a*a)*scatter;
             if (hasPicture) {
-                // A recess reflects a band of colour along the edge.
-                let along=step(abs(local.x/size.x),abs(local.y/size.y));
-                let stepUV=vec2f(along,1.-along)*(.013+gap*.47);
-                let c=tex(movie,uvEdge);
-                let lo=tex(movie,uvEdge-stepUV);
-                let hi=tex(movie,uvEdge+stepUV);
-                emission+=scene.effects.w*(.44*c*c+.28*(lo*lo+hi*hi))*tinting;
+                emission+=scene.effects.w*rimLight(uvEdge)*tinting;
             }else{
                 lipGlow=min(.39,sqrt(scene.effects.w*dot(tinting,vec3f(.333))));
             }
         }
     }else if i.batch==1u && hasPicture && scene.media.w>.5 && !cinema && m!=30 {
-        let rim=tex(movie,vec2f(clamp(.5+p.x/max(.1,scene.panelBox.w),.08,.92),.94));
+        let rim=diffuser(1.,.5+p.x/max(.1,scene.panelBox.w));
         let polish=select(.01,.059,m==22);
         let reflected=pow(1.-min(1.,abs(dot(n,v))),2.);
-        emission+=rim*rim*(polish*(.18+.82*reflected))*scene.effects.w;
+        emission+=rim*(polish*(.18+.82*reflected))*scene.effects.w;
         incident+=scene.effects.w*vec3f(.082,.074,.066);
     }
     let lit=(a*a*incident+shine*l.y*level*tint)+emission;
