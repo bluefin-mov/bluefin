@@ -2,7 +2,7 @@
 struct Scene {
     project: mat4x4f, view: mat4x4f, eye: vec4f, lamp: vec4f, feet: vec4f,
     media: vec4f, effects: vec4f, visitors: array<vec4f,5>,aperture:vec4f,sky:vec4f,panelBox:vec4f,stripBox:vec4f,
-    phosphor:array<vec4f,12>,solar:vec4f,
+    phosphor:array<vec4f,12>,solar:vec4f,luna:vec4f,eastAxis:vec4f,upAxis:vec4f,southAxis:vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -55,8 +55,16 @@ struct Vertex {
         p.x+=sign(point.x)*(travel*(1.-uv.x)-.002);
         normal=normalize(vec3f(n.x*2.96/(3.333-travel),0.,1.));
     }
+    if material==57. {
+        let star=vec3f(dot(scene.eastAxis.xyz,n),dot(scene.upAxis.xyz,n),dot(scene.southAxis.xyz,n));
+        let right=normalize(cross(star,vec3f(0.,1.,0.)));
+        p=scene.eye.xyz+30.*(star+.004*(uv.x*right+uv.y*cross(right,star)));
+    }
     var clip=scene.project*scene.view*vec4f(p-scene.eye.xyz,1.);
     clip.z=(clip.z+clip.w)*.5;
+    // Celestial geometry sits behind the river, buildings and glazing.
+    if material==53. && base.r<.2 {clip.z=.999999*clip.w;}
+    if material==57. {clip.z=.999994*clip.w;}
     var edgeLight=vec3f(0.);
     var ledFlux=vec3f(0.);
     if material==52. && scene.media.w>.5 && scene.media.y>.5 && scene.aperture.x>0. {
@@ -147,6 +155,12 @@ fn grain(x:vec2f)->f32 {
     var a=fract(x.xyx*vec3f(.1031,.103,.0973));
     a+=dot(a,a.yzx+33.33);
     return fract((a.x+a.y)*a.z);
+}
+fn ripples(v:vec2f)->f32 {
+    let i=floor(v);
+    let a=fract(v);
+    let f=a*a*(3.-2.*a);
+    return mix(mix(grain(i),grain(i+vec2f(1.,0.)),f.x),mix(grain(i+vec2f(0.,1.)),grain(i+1.),f.x),f.y);
 }
 // Diffuse and normalized GGX response from a finite area emitter.
 fn lamp(delta:vec3f,n:vec3f,v:vec3f,r:f32)->vec2f {
@@ -282,6 +296,15 @@ fn perimeterColor(ray:vec3f)->vec3f {
     let edge=0.5+0.5*d/radius;
     return rimLight(edge);
 }
+// Transmission from the phosphor through the pressed faceplate. Use
+// the refracted path length in glass (n=1.52) for absorption and the
+// external angle for the reciprocal Fresnel term, for eye and room rays.
+fn glassThrough(cosine:f32)->f32 {
+    let c=clamp(cosine,0.,1.);
+    let r=1.-c;
+    let glassCos=sqrt(1.-.4328255*(1.-c*c));
+    return (.9574-.9574*r*r*r*r*r)*exp(-.048/glassCos);
+}
 @fragment fn fs(i:Vertex)->@location(0) vec4f {
     let p=i.p;let uv=i.uv;let m=i.m;
     var n=normalize(i.n);let v=normalize(scene.eye.xyz-p);
@@ -307,7 +330,16 @@ fn perimeterColor(ray:vec3f)->vec3f {
     let gold=scene.sky.y*(.39+.61*sunSide);
     let twilight=vec3f(.053,.083,.19)*scene.sky.z;
     let horizon=mix(vec3f(.034,.057,.105),vec3f(.73,.824,.974),scene.sky.x);
-    let skylight=horizon*vec3f(1.,1.-.24*gold,1.-.56*gold)+vec3f(.46,.086,.012)*gold+twilight;
+    var skylight=horizon*vec3f(1.,1.-.24*gold,1.-.56*gold)+vec3f(.46,.086,.012)*gold+twilight;
+    let lunarAltitude=smoothstep(-.01,.15,scene.luna.y);
+    let phase=scene.eastAxis.w;
+    let full=scene.upAxis.w;
+    let night=1.-smoothstep(-.205,-.035,scene.solar.y);
+    let moonlight=lunarAltitude*night*phase*phase*(.35+.65*full);
+    let silver=vec3f(.61,.768,1.);
+    if(era==10){
+        skylight+=silver*moonlight*.091;
+    }
     // Trace the solar ray back to the apartment glazing. Feather the
     // window reveal and mullion shadows in world units, including at dusk.
     var windowSun:vec3f=vec3f(0.);
@@ -316,14 +348,31 @@ fn perimeterColor(ray:vec3f)->vec3f {
         let span=(1.748*bank-p.x)/scene.solar.x;
         let hit:vec3f=p+scene.solar.xyz*span;
         let east=step(.0,bank);
-        let left=mix(-1.493,.32,east);
-        let pitchZ=mix(.592,.454,east);
-        let gap=min(min(hit.z-left,mix(.873,1.228,east)-hit.z),min(hit.y-.71,1.855-hit.y));
+        let left=mix(-1.786,.312,east);
+        let pitchZ=mix(.6044,.462,east);
+        let gap=min(min(hit.z-left,1.236-hit.z),min(hit.y-.449,2.011-hit.y));
         let frame=abs(fract((hit.z-left)/pitchZ+.5)-.5)*pitchZ;
         let blur=.012+.014*abs(span);
-        let beam=smoothstep(-blur,blur,gap)*smoothstep(.014-blur,.026+blur,frame);
+        let beam=smoothstep(-blur,blur,gap)*smoothstep(.009-blur,.019+blur,frame);
         let incidence=max(0.,dot(n,scene.solar.xyz));
         windowSun=mix(vec3f(1.,.905,.774),vec3f(1.,.421,.109),scene.sky.y)*beam*incidence*smoothstep(.0,.104,scene.solar.y);
+    }
+    // The curtained living rooms face south. The woven fabric and
+    // finite opening spread the sunlight and soften the edges of the pool.
+    if((era==5 || era==6 || era==7) && scene.solar.y>0.){
+        let sun=vec3f(-scene.solar.x,scene.solar.y,-scene.solar.z);
+        let denRoom=1.-step(.5,abs(f32(era)-5.));
+        let loftRoom=1.-step(.5,abs(f32(era)-7.));
+        let span=max(0.,(p.z+2.61)/max(.045,-sun.z));
+        let hit=p.xy+sun.xy*span;
+        let centre=mix(2.48,2.09,denRoom)-.24*loftRoom;
+        let size=vec2f(.435+.48*denRoom+.295*loftRoom,1.01+.24*denRoom-.2*loftRoom);
+        let gap=size-abs(hit-vec2f(centre,1.68+.13*loftRoom));
+        let blur=.062+span*(.23-.19*loftRoom);
+        let apertureMask=smoothstep(-blur,blur,min(gap.x,gap.y))*smoothstep(.0,.22,-sun.z);
+        let sunshine=mix(vec3f(.962,.89,.765),vec3f(1.,.402,.126),scene.sky.y);
+        let incidence=max(0.,dot(n,sun));
+        windowSun=sunshine*apertureMask*incidence*(.126+.47*loftRoom)*smoothstep(.0,.135,sun.y);
     }
     // Virtual phosphor sits behind the pressed glass. Refract the eye ray
     // into the slab (index 1.52) and intersect its inner tangent plane.
@@ -515,7 +564,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
         }
         return vec4f(sqrt(stage/(1.+stage*.67))*(1.-through),1.-through);
     }
-    if(m==53){
+    if(m==53 || m==57){
         // Solar altitude sets the sky, and the position of the eye determines
         // the apparent scattering angle. No clock loop or moving sky texture.
         let day=scene.sky.x;
@@ -531,22 +580,76 @@ fn perimeterColor(ray:vec3f)->vec3f {
         let tintSky:vec3f=mix(haze,copper,gold*.92)+scene.sky.z*vec3f(.371,.116,.182);
         let mist:vec3f=mix(air+twilight,tintSky,rim)+halo;
         var radiance:vec3f=mist;
-        if(i.base.r<.2){
+        if(i.base.r<.2 && v.y<=0.){
+            // Apparent angular radii in radians. Use the actual fragment ray
+            // to shade a sphere, so the crescent always faces the Sun.
+            let ray=-v;
+            let offset=ray-scene.luna.xyz;
+            let sep=length(offset);
+            let pixelAngle=clamp(pixelWidth/max(.01,length(p-scene.eye.xyz)),.000035,.0035);
+            let aa=.59*pixelAngle;
+            let lunarDisk=1.-smoothstep(scene.luna.w-aa,scene.luna.w+aa,sep);
             let q:vec2f=vec2f(.5+.38*v.z,.055+.152*v.y);
             let cloud:vec3f=tex(waterfront,clamp(q,vec2f(.002),vec2f(.998,.231)));
             let cirrus=smoothstep(.15,.61,cloud.b*2.4)*(.19+.11*rim);
             radiance=mix(mist,mix(vec3f(.65,.762,.893),copper,gold),cirrus*(.1+.9*day+gold*.53));
-            radiance+=vec3f(1.,.89,.642)*sunlit*smoothstep(.999973,.999999,mu);
-        }else if(i.base.r<.8){
-            // Break the reflection along the waterline. Only the light from
-            // a small footprint of the sky or lit windows reaches each facet.
-            let wave:vec2f=vec2f(p.z*14.,p.x*69.);
-            let chop=grain(floor(wave))-.5;
-            let path=pow(max(0.,dot(reflect(-v,n),scene.solar.xyz)),53.)*sunlit;
-            let streak=grain(floor(vec2f(v.z*87.+chop,v.y*2.)));
-            let city:vec3f=mix(vec3f(.014,.037,.072),vec3f(.583,.367,.218),pow(streak,8.)*(.57+chop));
-            let river:vec3f=mix(city,vec3f(.037,.094,.156)+mist*.32,sqrt(day));
-            radiance=river*(.91+.20*chop)+path*copper*(.48+.41*chop);
+            let solarDisk=1.-smoothstep(scene.solar.w-aa,scene.solar.w+aa,length(ray-scene.solar.xyz));
+            radiance+=vec3f(1.,.89,.642)*sunlit*solarDisk;
+            let fogLoss=1.-cirrus*.54;
+            if(m==57){
+                let magnitude=i.base.g*5.1-1.5;
+                let index=clamp((i.base.b*255.-113.)/98.,0.,1.);
+                let white=mix(vec3f(.68,.81,1.),vec3f(1.,.72,.49),index);
+                let spread=.168+.14*pixelAngle/.002;
+                let point=exp(-dot(uv,uv)/(spread*spread));
+                let clear=night*fogLoss*smoothstep(.014,.275,ray.y)*(1.-moonlight*.36);
+                radiance+=point*white*clear*min(1.5,.943*exp(-.488*magnitude));
+            }
+            let glow=phase*phase*(.178+.822*full);
+            let scatter=exp(-sep*138.)*.71+exp(-sep*28.)*.144+exp(-sep*7.)*.038;
+            radiance+=silver*glow*scatter*lunarAltitude*fogLoss*(1.-.97*day);
+            if(lunarDisk>.0 && ray.y> -.01){
+                let tangent=offset/max(.0001,scene.luna.w);
+                let surface=normalize(tangent-scene.luna.xyz*sqrt(max(.0,1.-dot(tangent,tangent))));
+                let light=dot(surface,scene.solar.xyz);
+                let lit=smoothstep(-.019,.025,light)*(.74+.26*max(0.,light));
+                let disc=vec3f(1.,.964,.884)*lit*(.82+.71*full);
+                let earthshine=vec3f(.028,.045,.076)*(1.-phase)*night;
+                let veil=mist*(.16+.72*day);
+                radiance=mix(radiance,disc*fogLoss+veil+earthshine,lunarDisk);
+            }
+        }else if(i.base.r<.7){
+            // Continue the water plane below the near window and out to
+            // the horizon. Filter fine ripples as their spacing recedes.
+            let eyePos=scene.eye.xyz;
+            let distanceToWater=(eyePos.y-.82)/max(.0001,v.y);
+            let waterPoint=eyePos-v*min(45.,distanceToWater);
+            let wave=vec2f(waterPoint.z*11.,abs(waterPoint.x)*62.);
+            let clarity=1.-smoothstep(2.3,9.,distanceToWater);
+            let swell=ripples(wave*.36)-.5;
+            let chop=swell+.61*clarity*(ripples(wave)-.5);
+            let bounced=reflect(-v,vec3f(0.,1.,0.));
+            let path=pow(max(0.,dot(bounced,scene.solar.xyz)),53.)*sunlit;
+            let moonPath=pow(max(0.,dot(bounced,scene.luna.xyz)),142.);
+            let slope=-v.z/max(.01,abs(v.x));
+            let bank=mix(7.45,9.2,step(0.,v.x))+max(0.,-slope)*1.6;
+            let quay=(eyePos.z-.53+slope*bank)/.0076+chop*27.;
+            let block=floor(quay/56.);
+            let lampPower=grain(vec2f(block,7.));
+            let lampHue=mix(vec3f(.44,.65,.98),vec3f(1.,.547,.205),lampPower);
+            let plume=abs(fract(quay/56.)-.5);
+            let streak=(.17+.48*lampPower)*exp(-plume*10.)*(.49+.77*chop);
+            let isNear=smoothstep(.0,.025,v.y)*(1.-smoothstep(.23,.45,v.y));
+            let city=vec3f(.022,.047,.087)+lampHue*(.031+streak)*isNear;
+            let river=mix(city,vec3f(.037,.094,.156)+mist*.32,sqrt(day));
+            radiance=river*(.94+.24*chop)+path*copper*(.48+.41*chop)+silver*moonlight*moonPath*(.45+.64*chop);
+        }else if(i.base.r<.9){
+            let block=floor(uv.x/56.);
+            let lampPower=grain(vec2f(block,7.));
+            let lampHue=mix(vec3f(.44,.65,.98),vec3f(1.,.547,.205),lampPower);
+            let delta=vec2f(56.*(fract(uv.x/56.)-.5),uv.y-3.7);
+            let glow=1./(1.+.33*dot(delta,delta));
+            radiance=vec3f(.045,.054,.072)+day*.203+lampHue*glow*(.66+.65*lampPower)*night;
         }else{
             // Window bays are measured in building metres. Integrate detail
             // below pixel scale, leaving the outline stable as the head turns.
@@ -556,9 +659,12 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let face=clamp(dot(n,scene.solar.xyz),0.,1.);
             let row=grain(floor(grid*vec2f(.24,1.))+district*191.);
             let suite=grain(floor(grid)+i.base.gb*82.);
-            let footprint=1.-smoothstep(1.04,3.1,widthUV);
-            let glass=(1.-smoothstep(.31,.422,max(pane.x,pane.y*1.14)))*footprint+.328*(1.-footprint);
-            let awake=smoothstep(.48,.73,row*.54+suite*.46)*(1.-smoothstep(.0,.29+district*.19,day));
+            let footprint=1.-smoothstep(.62,2.84,widthUV);
+            let blur=.054+.22*min(1.,widthUV*.8);
+            let glass=mix(.39,1.-smoothstep(.36-blur,.36+blur,max(pane.x,pane.y*1.14)),footprint);
+            let block=grain(floor(grid*vec2f(.064,.23))+i.base.gb*181.);
+            let occupancy=mix(.19+.24*block,smoothstep(.43,.795,row*.56+suite*.27+block*.17),.39+.61*footprint);
+            let awake=occupancy*(1.-smoothstep(.0,.29+district*.19,day));
             let inside:vec3f=mix(vec3f(1.,.681,.331),vec3f(.772,.893,1.),smoothstep(.28,.73,district));
             let stone:vec3f=mix(vec3f(.316,.26,.233),vec3f(.692,.635,.558),i.base.b);
             let steel:vec3f=mix(stone,vec3f(.176,.258,.34),smoothstep(.35,.63,district));
@@ -567,7 +673,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let reflection:vec3f=mix(vec3f(.031,.05,.093),vec3f(.23,.379,.513),day)+glint*copper*.85;
             let lit:vec3f=mix(facade,reflection*(.69+.32*row),glass)+inside*(glass*awake*.94);
             let roof=step(.8,n.y);
-            let fog=.075+.48*smoothstep(5.,23.,abs(p.x));
+            let fog=.075+.58*smoothstep(5.,23.,abs(p.x));
             radiance=mix(mix(lit,facade*.71,roof),tintSky,fog);
         }
         let fresnel=.043+.93*pow(1.-abs(v.x),5.);
@@ -813,6 +919,71 @@ fn perimeterColor(ray:vec3f)->vec3f {
             (hasPicture || spillMask>0.) && (finish==0 || (finish>=195 && finish<=200) || finish>=220) {
             bounce=wallBounce(p,n,cs,sn,hasPicture,i.edgeLight);
         }
+        let crt=scene.phosphor[1].w>0.;
+        var tubeLight=vec3f(0.);
+        var tubeSpec=vec3f(0.);
+        var highlight=vec3f(0.);
+        // Integrate the visible phosphor area in cabinet space. Each patch
+        // emits into its outward hemisphere. Cosines at both ends and the
+        // projected solid angle stop the face shining through its own case.
+        var transmitted=0.;
+        if (crt && scene.media.w>.5 && (hasPicture || scene.media.z>.5)) {
+            let offset=p-vec3f(0.,.722,-1.59);
+            let pos=vec3f(cs*offset.x-sn*offset.z,offset.y,sn*offset.x+cs*offset.z);
+            let recv=vec3f(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
+            let mirror=reflect(-v,n);
+            let specDir=vec3f(cs*mirror.x-sn*mirror.z,mirror.y,sn*mirror.x+cs*mirror.z);
+            let gloss=select(.009,.089,finish==255 || finish==217 || finish==216);
+            var lights=array<vec3f,6>(i.cell0,i.cell1,i.cell2,i.cell3,i.cell4,i.cell5);
+            var incident=vec3f(0.);
+            var bounced=vec3f(0.);
+            var visible=0.;
+            for(var j=0;j<6;j++){
+                let toLight=scene.phosphor[j*2].xyz-pos;
+                let face=scene.phosphor[j*2+1];
+                let r2=max(.00001,dot(toLight,toLight));
+                let dir=toLight*inverseSqrt(r2);
+                let omega=face.w/(3.14159*r2+face.w);
+                let emissionCos=max(0.,-dot(face.xyz,dir));
+                let through=glassThrough(emissionCos);
+                let fall=omega*max(0.,dot(recv,dir))*emissionCos*through;
+                let lobe=max(0.,dot(specDir,dir));
+                let lobe4=lobe*lobe*lobe*lobe;
+                incident+=lights[j]*fall;
+                highlight+=lights[j]*(fall*gloss*lobe4*lobe4*lobe4);
+                // A short-range diffuse return from the cabinet and nearby
+                // surfaces preserves left/right colour as the set turns.
+                bounced+=lights[j]*(omega*emissionCos*through)*max(0.,.31+.69*dot(recv,dir));
+                visible+=fall;
+            }
+            // The Den stores screen visibility and two diffuse paths
+            // separately. Release the fixed-cabinet shadow as the set
+            // turns and keep the six moving source normals authoritative.
+            let fixedView=1.-smoothstep(.0,.64,abs(scene.eye.w));
+            let den=1.-step(.5,abs(scene.media.x-5.));
+            let shadow=mix(1.,min(1.,indirect.z),den*fixedView);
+            let returnLight=mix(.83*min(1.,indirect.z)+.16*min(1.,indirect.w),
+                15.6*min(.124,indirect.w),den);
+            let side=mix((i.cell0+i.cell3)*.5,(i.cell2+i.cell5)*.5,smoothstep(-1.4,1.4,pos.x));
+            let mean=mix((i.cell1+i.cell4)*.5,side,.66);
+            let vent=vec3f(pos.x,pos.y-scene.panelBox.y,pos.z+.31);
+            let leak=smoothstep(.34,.58,-pos.z)*max(0.,recv.z)/(.45+dot(vent,vent));
+            if (hasPicture) {
+                let scatter=mix(mean,(i.cell0+i.cell1+i.cell2+i.cell3+i.cell4+i.cell5)/6.,.63);
+                let bounceLight=.21*bounced+scatter*returnLight+mean*.16*leak;
+                let gain=scene.effects.w*mix(8.1,13.8,den);
+                tubeLight=gain*shadow*incident+scene.effects.w*bounceLight;
+                tubeSpec=gain*shadow*highlight;
+            }else{
+                // Only the browser sees these pixels. Weight its filtered
+                // edge colours by the same receiving surfaces and distance.
+                let extents=vec2f(scene.panelBox.w,-scene.panelBox.w*scene.aperture.x/scene.aperture.y);
+                let border=abs((pos.xy-scene.panelBox.xy)/extents);
+                let fade=1.-smoothstep(.63,1.08,max(border.x,border.y));
+                let wall=.105*leak+.19*returnLight;
+                transmitted=min(.32,sqrt(scene.effects.w)*fade*(1.42*visible*shadow+wall));
+            }
+        }
         if(finish>=195 && finish<=200){
             var wall=step(.5,abs(n.x));
             var wide=step(.5,abs(n.y));
@@ -876,7 +1047,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
             var white=scene.lamp.rgb*level;
             var film=(i.cell0+i.cell1+i.cell2+i.cell3+i.cell4+i.cell5)/6.;
             var light=white*(.072+gain*1.24)+skylight*min(indirect.y,1.36);
-            if(hasPicture){light+=film*min(indirect.z,1.7);}
+            if(crt){light+=tubeLight;}else if(hasPicture){light+=film*min(indirect.z,1.7);}
             if(finish==199){paint=vec3f(.28,.27,.26);}
             var reflected=reflect(-v,n);
             var flux=paint*paint*(light+2.48*windowSun+.002);
@@ -890,7 +1061,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
                 var fresnel=mix(paint*paint,vec3f(1.),grazing);
                 flux+=fresnel*(white*min(.83,key.y*gain)*.7+light*(.057+.12*grazing));
                 var facing=pow(max(0.,dot(reflected,normalize(vec3f(0.,1.26,-1.57)-p))),12.);
-                if(hasPicture){flux+=fresnel*film*min(1.,indirect.z)*facing;}
+                if(crt){flux+=tubeSpec;}else if(hasPicture){flux+=fresnel*film*min(1.,indirect.z)*facing;}
             }
             // Modelled cove and its receiving surfaces share the direction
             // of each TV edge sample, even when the eye faces the rear wall.
@@ -946,7 +1117,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let lit=trans*scene.lamp.rgb*bulb*(1.-.985*copper);
             let reflected=surface*surface*(.024+.15*brightness*level+skylight*indirect.y);
             let rim=.035+.965*pow(1.-mu,5.);
-            let glassLight=lit+reflected+rim*(.179*level+.081*skylight);
+            let glassLight=lit+reflected+surface*surface*tubeLight+tubeSpec+rim*(.179*level+.081*skylight);
             return vec4f(sqrt(glassLight/(1.+glassLight*.41)),1.);
         }
         if finish>=208 && finish<=212 {
@@ -1303,7 +1474,6 @@ fn perimeterColor(ray:vec3f)->vec3f {
         }
         // Use the calibrated practicals for varnish, aged brass and glaze.
         // Woven cane has a much broader and weaker lobe than the lacquer.
-        let crt=scene.phosphor[1].w>0.;
         if finish==255 || finish==216 || finish==217 || finish==218 || finish==219 || cane {
             var properties=vec3f(.47,.035,.046);
             if cane {properties=vec3f(.81,.012,.009);}
@@ -1335,59 +1505,11 @@ fn perimeterColor(ray:vec3f)->vec3f {
             room+=diffuse*panel*min(indirect.z,1.)*area*select(1.4,.41,era==10);
             if scene.media.w>.5 {room+=diffuse*(i.edgeLight*min(indirect.w,2.)*.47+i.ledFlux*min(1.,.18+3.*indirect.w));}
         }
-        // Integrate the visible phosphor area in cabinet space. Each patch
-        // emits into its outward hemisphere. Cosines at both ends and the
-        // projected solid angle stop the face shining through its own case.
-        var transmitted=0.;
-        if (crt && scene.media.w>.5 && (hasPicture || scene.media.z>.5)) {
-            let offset=p-vec3f(0.,.722,-1.59);
-            let pos=vec3f(cs*offset.x-sn*offset.z,offset.y,sn*offset.x+cs*offset.z);
-            let recv=vec3f(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
-            let mirror=reflect(-v,n);
-            let specDir=vec3f(cs*mirror.x-sn*mirror.z,mirror.y,sn*mirror.x+cs*mirror.z);
-            let gloss=select(.009,.089,finish==255 || finish==217 || finish==216);
-            var lights=array<vec3f,6>(i.cell0,i.cell1,i.cell2,i.cell3,i.cell4,i.cell5);
-            // The plate is photographed under a tungsten key. Neutralise
-            // its cast for light coming from the picture, preserving grain.
+        if(crt && hasPicture){
+            // Correct the colour cast of tungsten-lit reference materials
+            // before modulating them by light from the playing picture.
             let pigment=mix(diffuse,photo*vec3f(.53,.74,.95),.46);
-            var incident=vec3f(0.);
-            var bounced=vec3f(0.);
-            var visible=0.;
-            for(var j=0;j<6;j++){
-                let toLight=scene.phosphor[j*2].xyz-pos;
-                let face=scene.phosphor[j*2+1];
-                let r2=max(.00001,dot(toLight,toLight));
-                let dir=toLight*inverseSqrt(r2);
-                let omega=face.w/(3.14159*r2+face.w);
-                let cosines=max(0.,dot(recv,dir))*max(0.,-dot(normalize(face.xyz),dir));
-                let fall=omega*cosines;
-                let lobe=max(0.,dot(specDir,dir));
-                let lobe4=lobe*lobe*lobe*lobe;
-                incident+=lights[j]*fall*(pigment+gloss*lobe4*lobe4*lobe4);
-                // A short-range diffuse return from the cabinet and nearby
-                // surfaces preserves left/right colour as the set turns.
-                bounced+=lights[j]*omega*max(0.,.31+.69*dot(recv,dir));
-                visible+=fall;
-            }
-            // Retain the baked secondary bounce and a much weaker, diffuse
-            // leak through the vents behind the chassis. No perimeter strip.
-            let bounce=.83*min(1.,indirect.z)+.16*min(1.,indirect.w);
-            let side=mix((i.cell0+i.cell3)*.5,(i.cell2+i.cell5)*.5,smoothstep(-1.4,1.4,pos.x));
-            let mean=mix((i.cell1+i.cell4)*.5,side,.66);
-            let vent=vec3f(pos.x,pos.y-scene.panelBox.y,pos.z+.31);
-            let leak=smoothstep(.34,.58,-pos.z)*max(0.,recv.z)/(.45+dot(vent,vent));
-            if (hasPicture) {
-                let bounceLight=(.31*bounced+mean*(bounce+.21*leak))*contact;
-                room+=scene.effects.w*(8.1*incident+pigment*bounceLight);
-            }else{
-                // Only the browser sees these pixels. Weight its filtered
-                // edge colours by the same receiving surfaces and distance.
-                let extents=vec2f(scene.panelBox.w,-scene.panelBox.w*scene.aperture.x/scene.aperture.y);
-                let border=abs((pos.xy-scene.panelBox.xy)/extents);
-                let fade=1.-smoothstep(.63,1.08,max(border.x,border.y));
-                let wall=.105*leak+.19*bounce;
-                transmitted=min(.32,sqrt(scene.effects.w)*fade*(1.42*visible+wall));
-            }
+            room+=pigment*tubeLight*contact+tubeSpec;
         }
         // The lower diffuser rests on the shelf. Use the closest point on
         // its finite length for short-range spill onto plaster and walnut.
@@ -1511,7 +1633,8 @@ fn perimeterColor(ray:vec3f)->vec3f {
         let border=tube*smoothstep(.69,1.04,rolloff);
         let veil=(.012+.048*border+.19*rimLight)*level*tube;
         let reflection=glint*scene.lamp.rgb+veil*vec3f(.86,.94,1.);
-        let transmission=select(1.,scene.feet.y,cinema)*shade*(1.-glint)*(1.-.17*border-veil);
+        let paneThrough=mix(1.,sqrt(glassThrough(abs(dot(n,v)))),tube);
+        let transmission=select(1.,scene.feet.y,cinema)*paneThrough*shade*(1.-glint)*(1.-.17*border-veil);
 
         if scene.media.z>.5 {return vec4f(reflection,1.-transmission);}
         var signal=vec3f(.045,.061,.085);

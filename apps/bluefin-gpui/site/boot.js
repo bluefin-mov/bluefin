@@ -116,7 +116,7 @@ async function start(retry) {
 async function lock() {
   if (closing) return
   closing = true
-  document.body.style.visibility = 'hidden'
+  document.documentElement.setAttribute('data-arriving', '')
   await vault?.flush()
   location.reload()
 }
@@ -129,7 +129,7 @@ window.addEventListener('storage', event => {
   else if (!vault && !button.disabled && profileChanged(event.key)) location.reload()
 })
 window.addEventListener('pagehide', () => {
-  document.body.style.visibility = 'hidden'
+  document.documentElement.setAttribute('data-arriving', '')
 })
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
 
@@ -197,3 +197,13 @@ try {
   label.textContent = 'Storage unavailable'
   notice.textContent = 'Allow site storage for bluefin and reload.'
 }
+
+// The stylesheet and the passkey controller may finish in either order.
+const theme = document.querySelector('#bluefin-theme')
+function reveal() {
+  theme.media = 'all'
+  document.documentElement.removeAttribute('data-arriving')
+  window.dispatchEvent(new Event('bluefin-ready'))
+}
+if (theme.sheet) reveal()
+else theme.addEventListener('load', reveal, {once:true})

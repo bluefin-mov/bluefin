@@ -315,6 +315,10 @@ impl GlPass {
             "amplitude",
             "daylight",
             "solar",
+            "luna",
+            "eastAxis",
+            "upAxis",
+            "southAxis",
             "hasPicture",
             "composite",
             "led",
@@ -734,8 +738,20 @@ impl Renderer {
         gl.uniform1i(u.get("lines"), s.lines.get() as i32);
         gl.uniform1i(u.get("auditorium"), s.theater() as i32);
         gl.uniform1f(u.get("spin"), if s.theater() { 0. } else { s.spin.get() });
-        gl.uniform4fv_with_f32_array(u.get("daylight"), &s.daylight.get()[..4]);
-        gl.uniform4fv_with_f32_array(u.get("solar"), &s.daylight.get()[4..]);
+        let sky = s.sky_uniforms();
+        for (name, data) in [
+            "daylight",
+            "solar",
+            "luna",
+            "eastAxis",
+            "upAxis",
+            "southAxis",
+        ]
+        .into_iter()
+        .zip(sky.chunks_exact(4))
+        {
+            gl.uniform4fv_with_f32_array(u.get(name), data);
+        }
         gl.uniform1f(u.get("amplitude"), s.meter());
         if s.theater() {
             gl.uniform4fv_with_f32_array(u.get("feet"), &s.show_cues());

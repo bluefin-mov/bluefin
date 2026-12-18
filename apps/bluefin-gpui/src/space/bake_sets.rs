@@ -9,6 +9,7 @@ type V = [f32; 3];
 #[derive(Default)]
 struct Mesh {
     chair: Option<(V, f32, V)>,
+    exterior: Vec<bool>,
     vertices: Vec<(V, V, f32, f32)>,
     indices: Vec<u8>,
 }
@@ -16,7 +17,8 @@ impl Mesh {
     fn count(&self) -> i32 {
         self.vertices.len() as i32
     }
-    fn point(&mut self, p: V, n: V, _: [f32; 2], _: f32, finish: u32) {
+    fn point(&mut self, p: V, n: V, _: [f32; 2], material: f32, finish: u32) {
+        self.exterior.push(matches!(material, 53. | 57.));
         let (p, n) = self.seated_furniture(p, n);
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
@@ -55,6 +57,7 @@ impl Mesh {
     }
 }
 mod interiors;
+mod tube;
 fn at(a: V, b: V) -> V {
     std::array::from_fn(|j| a[j] + b[j])
 }
@@ -212,6 +215,26 @@ impl World {
         hit
     }
 }
+// Trace the same vintage cabinet used by playback. A ray leaving
+// the phosphor must exit through glass, never through the wooden case.
+fn den_cabinet() -> World {
+    let data = include_bytes!("../../assets/cabinets/heritage.bin");
+    let len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let mut mesh = Mesh::default();
+    for v in data[8..8 + len].chunks_exact(16) {
+        let (p, n, _, glass) = tube::vertex(v, 0.12, 0., 1.37 / 0.73, 0.2284);
+        mesh.indices
+            .extend_from_slice(&(mesh.vertices.len() as u16).to_le_bytes());
+        mesh.vertices.push((
+            at(p, [0., 0.722, -1.59]),
+            n,
+            0.,
+            if glass { 1. } else { 0. },
+        ));
+    }
+    World::scene(&mesh)
+}
+
 struct Emitter {
     p: V,
     x: V,
@@ -299,7 +322,7 @@ fn sources(id: usize) -> Vec<Emitter> {
     }
     if matches!(id, 1 | 2 | 5) {
         let (p, x, y) = match id {
-            5 => ([-1.755, 1.29, -0.44], [0., 0., 1.8], [0., 1.26, 0.]),
+            5 => ([-1.755, 1.23, -0.275], [0., 0., 2.995], [0., 1.56, 0.]),
             2 => ([2.24, 1.81, -2.61], [1.46, 0., 0.], [0., 1.62, 0.]),
             _ => ([2.48, 1.68, -2.6], [0.87, 0., 0.], [0., 2.02, 0.]),
         };
@@ -307,9 +330,9 @@ fn sources(id: usize) -> Vec<Emitter> {
     }
     if id == 5 {
         add(
-            [1.755, 1.29, 0.774],
+            [1.755, 1.23, 0.774],
             [0., 0., 0.90],
-            [0., 1.26, 0.],
+            [0., 1.56, 0.],
             1,
             0.93,
         );
@@ -347,6 +370,25 @@ fn sources(id: usize) -> Vec<Emitter> {
             _ => (),
         }
     }
+    // At its reference 16:9 size the Den tube sits on the 722 mm
+    // sideboard. Bake at the phosphor, not at the centre of the case.
+    // Its two channels hold direct visibility and indirect return.
+    if id == 0 {
+        let scale = 1.37 / (0.61 + 0.12);
+        let (w, h) = (0.48 * scale, 0.27 * scale);
+        add(
+            [
+                -0.065402 * scale,
+                0.722 + 0.259181 * scale,
+                -1.59 + 0.1924 * scale,
+            ],
+            [w, 0., 0.],
+            [0., h, 0.],
+            2,
+            w * h / PI,
+        );
+        return all;
+    }
     let (y, z, w, h) = match id {
         4 => (1.79, -2.31, 4.50, 2.28),
         5 => (1.278, -1.572, 1.67, 0.94),
@@ -377,10 +419,49 @@ fn sources(id: usize) -> Vec<Emitter> {
     }
     all
 }
-fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8; 4] {
+fn integrate(
+    world: &World,
+    lights: &[Emitter],
+    p: V,
+    n: V,
+    seed: usize,
+    cabinet: Option<&World>,
+) -> [u8; 4] {
+    let den = cabinet.is_some();
     let p = at(p, scale(n, 0.002));
     let mut e = [0.; 4];
-    let direct = |p: V, n: V, q: V, s: &Emitter| {
+    let direct = |p: V, n: V, mut q: V, s: &Emitter| {
+        if s.channel == 2
+            && let Some(case) = cabinet
+        {
+            // Each sample has its own depth on the crowned faceplate.
+            let probe = at(q, [0., 0., 0.12]);
+            let Some((r, normal, _, pass)) = case.trace(probe, [0., 0., -1.], 0.29) else {
+                return 0.;
+            };
+            if pass == 0. {
+                return 0.;
+            }
+            q = at(
+                [q[0], q[1], probe[2] - r],
+                scale(normal, -tube::DEPTH * s.y[1]),
+            );
+            let to_receiver = sub(p, q);
+            let Some((exit, _, _, pass)) = case.trace(q, to_receiver, 1.) else {
+                return 0.;
+            };
+            if pass == 0. {
+                return 0.;
+            }
+            let epsilon = 0.0005 / dot(to_receiver, to_receiver).sqrt().max(0.001);
+            if let Some((_, _, _, 0.)) = case.trace(
+                at(q, scale(to_receiver, exit + epsilon)),
+                to_receiver,
+                1. - exit - epsilon,
+            ) {
+                return 0.;
+            }
+        }
         let d = sub(q, p);
         let r2 = dot(d, d);
         let cos = dot(n, d);
@@ -416,6 +497,7 @@ fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8;
     // vertices so the penumbra remains coherent on fine joinery.
     const SAMPLES: u32 = 16;
     const BOUNCES: usize = 32;
+    let mut unobstructed = 0.;
     for s in lights {
         for i in 0..SAMPLES {
             let q = at(
@@ -428,8 +510,17 @@ fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8;
                     ),
                 ),
             );
+            if den && s.channel == 2 {
+                let d = sub(q, p);
+                let r2 = dot(d, d).max(0.000001);
+                unobstructed += s.power * (-d[2]).max(0.) * dot(n, d).max(0.)
+                    / (r2 * (0.056 + r2) * SAMPLES as f32);
+            }
             e[s.channel] += direct(p, n, q, s) / SAMPLES as f32;
         }
+    }
+    if den {
+        e[2] = (e[2] / unobstructed.max(1e-7)).clamp(0., 1.);
     }
     // Cosine-weighted diffuse bounce paths from a deterministic hemisphere.
     let t = norm(cross(
@@ -449,9 +540,47 @@ fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8;
             scale(at(scale(t, c), scale(b, s)), u.sqrt()),
         );
         if let Some((r, m, albedo, _)) = world.trace(p, d, 12.) {
-            let q = at(at(p, scale(d, r)), scale(m, 0.002));
-            for light in lights {
-                e[light.channel] += direct(q, m, light.p, light) * albedo / BOUNCES as f32;
+            let mut q = at(at(p, scale(d, r)), scale(m, 0.002));
+            let mut normal = m;
+            let mut fraction = albedo / BOUNCES as f32;
+            // A second diffuse reflection carries light around occluding
+            // furniture and onto walls behind the screen. Sampling only
+            // alternate rays at depth two keeps the estimator unbiased.
+            for depth in 0..2 {
+                for light in lights {
+                    let channel = if den && light.channel == 2 {
+                        3
+                    } else {
+                        light.channel
+                    };
+                    let source = if light.channel == 2 {
+                        let a = ((i * 13 + depth * 7) % BOUNCES) as f32;
+                        let b = ((i * 7 + depth * 13) % BOUNCES) as f32;
+                        at(
+                            light.p,
+                            at(
+                                scale(light.x, (a + 0.5) / BOUNCES as f32 - 0.5),
+                                scale(light.y, (b + 0.5) / BOUNCES as f32 - 0.5),
+                            ),
+                        )
+                    } else {
+                        light.p
+                    };
+                    e[channel] += direct(q, normal, source, light) * fraction;
+                }
+                if depth == 1 || i % 2 != 0 {
+                    break;
+                }
+                let (sin, cos) = (i as f32 * 1.748 + seed as f32 * 0.718).sin_cos();
+                let y = ((i * 17 + seed * 7) % 127) as f32 / 63.5 - 0.992;
+                let h = (1. - y * y).sqrt();
+                let ray = norm(at(normal, [cos * h, y, sin * h]));
+                let Some((r2, n2, reflectance, _)) = world.trace(q, ray, 12.) else {
+                    break;
+                };
+                q = at(at(q, scale(ray, r2)), scale(n2, 0.002));
+                fraction *= 2. * reflectance;
+                normal = n2;
             }
         }
     }
@@ -490,6 +619,7 @@ fn main() -> io::Result<()> {
         let mut mesh = Mesh::default();
         mesh.interior(id, &forms);
         let scene = World::scene(&mesh);
+        let cabinet = (id == 0).then(den_cabinet);
         let lights = sources(id);
         if let Some(dir) = std::env::var_os("BLUEFIN_CYCLES") {
             let mut file = io::BufWriter::new(std::fs::File::create(
@@ -525,11 +655,16 @@ fn main() -> io::Result<()> {
                 let mesh = &mesh;
                 let lights = &lights;
                 let scene = &scene;
+                let cabinet = cabinet.as_ref();
                 let start = j * mesh.vertices.len().div_ceil(6);
                 pool.spawn(move || {
                     for (i, out) in chunk.iter_mut().enumerate() {
                         let (p, n, _, _) = mesh.vertices[start + i];
-                        *out = integrate(scene, lights, p, n, start + i);
+                        // Skyline and celestial emitters shade themselves. Their
+                        // slots stay zero and compress to a few bytes.
+                        if !mesh.exterior[start + i] {
+                            *out = integrate(scene, lights, p, n, start + i, cabinet);
+                        }
                     }
                 });
             }

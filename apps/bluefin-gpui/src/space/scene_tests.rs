@@ -193,10 +193,24 @@ fn window_banks_and_sleeves_are_geometry() {
         if id == 5 {
             // The OLED surround, both window returns and rear wall share
             // a continuous plaster material. Cushions use their own finish.
-            for (axis, sign, extent) in [(0, -1., 1.7), (0, 1., 1.7), (8, -1., 1.67), (8, 1., 1.2)]
-            {
+            for (axis, sign, extent) in [(0, 1., 1.7), (8, -1., 1.67), (8, 1., 1.2)] {
                 assert!(points().any(|v| material(v, 221) && float(&v[axis..]) * sign > extent));
             }
+            // No opaque sill or header on the west face. Verify the
+            // corner posts meet both slabs and the entire star catalogue loads.
+            assert!(!points().any(|v| material(v, 221)
+                && float(v) < -1.72
+                && float(&v[8..]) > -1.68
+                && float(&v[8..]) < 1.19));
+            for z in [-1.786, 1.236] {
+                for y in [0.425, 2.035] {
+                    assert!(points().any(|v| material(v, 220)
+                        && float(v) < -1.70
+                        && (float(&v[4..]) - y).abs() < 0.002
+                        && (float(&v[8..]) - z).abs() < 0.02));
+                }
+            }
+            assert_eq!(points().filter(|v| float(&v[32..]) == 57.).count(), 233 * 4);
             assert!(points().any(|v| material(v, 105)));
             assert!(points().any(|v| material(v, 223)));
             for side in [-1., 1.] {
@@ -238,12 +252,32 @@ fn phosphor_sources_follow_the_actual_tube_for_each_aspect() {
                     quality > 0.85 && nz > 0.5 && area > 0.,
                     "{kind} {aspect} {j} {pair:?}"
                 );
-                assert!((z - pz).abs() < h.min(w) * 0.13);
+                // Reconstruct the outer sample by traversing the glass
+                // along its normal. It must land on an actual tube vertex.
+                let depth = 0.031 * h.min(w);
+                let outer: [f32; 3] = std::array::from_fn(|i| pair[0][i] + depth * pair[1][i]);
+                assert!(mesh.data.chunks_exact(STRIDE).any(|vertex| {
+                    float(&vertex[32..]) == 26.
+                        && (0..3).all(|i| (float(&vertex[4 * i..]) - outer[i]).abs() < 1e-5)
+                }));
+                assert!(z - pz > 0.5 * depth && z - pz < h.min(w) * 0.16);
                 assert!(((px - x) / w - (j % 3) as f32 / 3. + 1. / 3.).abs() < 0.12);
                 assert!(((py - y) / h + (j / 3) as f32 / 2. - 0.25).abs() < 0.12);
             }
         }
     }
+}
+
+#[test]
+fn den_transfer_distinguishes_shadow_from_light_bounced_around_furniture() {
+    let kit = Kit::read(SCENE).unwrap();
+    let field =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 4).unwrap();
+    let samples = || field.chunks_exact(4);
+    assert!(samples().any(|v| v[2] > 150 && v[3] > 0));
+    assert!(samples().any(|v| v[2] == 0 && v[3] >= 5));
+    assert!(samples().any(|v| v[2] > 0 && v[2] < 100));
+    assert!(samples().any(|v| v[1] > 40 && v[2] == 0));
 }
 
 #[test]
