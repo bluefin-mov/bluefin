@@ -89,13 +89,12 @@ async fn attach(s: &Rc<Scene>, session: &JsValue, ar: bool) -> Result<Session, J
             .create_element("canvas")?
             .dyn_into::<HtmlCanvasElement>()?;
         let scene = cabinets::resource("furnishings.bin").await.ok_or("room")?;
-        let print = cabinets::resource("nocturne.webp").await.ok_or("art")?;
         let model = if s.screen {
             cabinets::model().await.ok_or("model")?
         } else {
             Vec::new()
         };
-        let gl = render::Renderer::compatibility(&canvas, scene, model, &print, s.art.as_deref())?;
+        let gl = render::Renderer::compatibility(&canvas, scene, model, s.art.as_deref())?;
         let context = gl.context().ok_or("WebGL2")?;
         replacement = Some(gl);
         context

@@ -1,45 +1,53 @@
-//! World-space model of the apartment, in metres. The upholstery and wood
-//! are projected from the calibrated seat. The same solids are used to bake
-//! light transport offline and to tessellate the visible shells at runtime.
+//! Offline light-transfer proxies and the calibration used by the material shader.
 use std::f32::consts::PI;
 type V = [f32; 3];
 pub const SEAT: V = [0., 1.278, 0.13];
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy)]
 enum Shape {
     Box,
     Oval,
     Drum,
 }
+#[cfg(not(target_family = "wasm"))]
 struct Solid {
     center: V,
     inv: V,
     shape: Shape,
     reflectance: f32,
 }
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy)]
 struct Hit {
     t: f32,
     normal: V,
     reflectance: f32,
 }
+#[cfg(not(target_family = "wasm"))]
 pub struct Room(Vec<Solid>);
+#[cfg(not(target_family = "wasm"))]
 fn scaled(a: V, b: V) -> V {
     [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
 }
+#[cfg(not(target_family = "wasm"))]
 fn sub(a: V, b: V) -> V {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
+#[cfg(not(target_family = "wasm"))]
 fn add(o: V, d: V, t: f32) -> V {
     [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t]
 }
+#[cfg(not(target_family = "wasm"))]
 pub fn dot(a: V, b: V) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+#[cfg(not(target_family = "wasm"))]
 pub fn unit(v: V) -> V {
     let q = 1. / dot(v, v).max(1e-16).sqrt();
     v.map(|s| s * q)
 }
+#[cfg(not(target_family = "wasm"))]
 impl Room {
     pub fn new() -> Self {
         use Shape::*;

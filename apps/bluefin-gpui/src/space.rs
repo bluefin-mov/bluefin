@@ -64,6 +64,7 @@ struct Scene {
     on_video: RefCell<Option<Closure<dyn FnMut()>>>,
     dirty: Cell<bool>,
     closed: Cell<bool>,
+    daylight: Cell<f32>,
     lamp: Cell<[f32; 4]>,
     led: Cell<bool>,
     led_choice: Cell<bool>,
@@ -133,14 +134,12 @@ impl Scene {
     fn seated(&self) -> bool {
         !self.walk_mode.get() && self.xr.borrow().is_none() && self.party.borrow().is_none()
     }
-    fn surround(&self) -> Option<usize> {
-        self.seated().then(|| {
-            if self.kind.get() == 10 {
-                5
-            } else {
-                geometry::era(self.screen, self.kind.get())
-            }
-        })
+    fn room_id(&self) -> usize {
+        if self.screen && self.kind.get() == 10 {
+            5
+        } else {
+            geometry::era(self.screen, self.kind.get())
+        }
     }
     fn theater(&self) -> bool {
         self.screen && self.kind.get() == 2
@@ -408,24 +407,15 @@ impl Scene {
         id.is_some()
     }
     fn finish(self: &Rc<Self>) {
-        let era = geometry::era(self.screen, self.kind.get());
-        let id = self.surround().map_or(era, |i| i + 5);
-        if id == 4 {
-            self.finish.set(Some(4));
-            return;
-        }
+        let id = self.room_id();
         if self.finish.replace(Some(id)) == Some(id) {
             return;
         }
+        self.reset();
         let weak = Rc::downgrade(self);
         wasm_bindgen_futures::spawn_local(async move {
             let plate = cabinets::resource(
                 [
-                    "den.webp",
-                    "parlor.webp",
-                    "loft.webp",
-                    "cinema.webp",
-                    "",
                     "den-360.webp",
                     "parlor-360.webp",
                     "loft-360.webp",
@@ -435,7 +425,7 @@ impl Scene {
                 ][id],
             );
             let room_map = |name| async move {
-                if id == 10 {
+                if id == 5 {
                     cabinets::resource(name).await
                 } else {
                     None
@@ -513,9 +503,7 @@ impl Scene {
         } else if !self.screen {
             0.78
         } else {
-            [0.64, 0.57, 0.61, 0.48, 0.22, 0.34][self
-                .surround()
-                .unwrap_or_else(|| geometry::era(true, self.kind.get()))]
+            [0.64, 0.57, 0.61, 0.48, 0.22, 0.34][self.room_id()]
         };
         let target = target * self.lamp.get()[3];
         let delta_light = target - self.faded.get();
@@ -541,8 +529,8 @@ impl Scene {
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             self.finish();
             // Keep the playing picture in the flat player until the initial
-            // panorama exists. Don't briefly flash an unrelated 3D set.
-            if self.primary && !self.root.has_attribute("data-ready") && !renderer.has_panorama() {
+            // room texture is ready. Don't briefly flash an unrelated 3D set.
+            if !renderer.has_interior(self.finish.get()) {
                 return;
             }
             let changed = self.dirty.replace(false);
@@ -577,16 +565,23 @@ impl Scene {
             return;
         }
         let [x, y, z] = self.eye.get();
+        // Keep the camera inside the circulation area of the actual set.
+        let (side, front, rear) = match self.room_id() {
+            5 => (0.63, -0.48, 0.62),
+            4 => (0.32, -0.52, 2.85),
+            _ => (1.63, -0.76, 1.12),
+        };
         let (a, b) = self.look.get()[0].sin_cos();
         self.eye.set([
-            (x + forward * a + right * b).clamp(-2.4, 2.4),
+            (x + forward * a + right * b).clamp(-side, side),
             y,
-            (z - forward * b + right * a).clamp(if self.theater() { -0.46 } else { -0.81 }, 1.36),
+            (z - forward * b + right * a).clamp(front, rear),
         ]);
     }
     fn mark_camera(&self) {
         let [yaw, pitch] = self.look.get();
-        let offset = yaw.abs() + pitch.abs() + (self.zoom.get() - 1.).abs() > 0.001;
+        let displaced = self.eye.get() != geometry::seat(self.room_id());
+        let offset = displaced || yaw.abs() + pitch.abs() + (self.zoom.get() - 1.).abs() > 0.001;
         flag(&self.root, "data-offset", offset);
         if offset {
             flag(&self.root, "data-explored", true);
@@ -594,11 +589,7 @@ impl Scene {
     }
     fn reset(&self) {
         self.look.set([0., 0.]);
-        self.eye.set(if self.theater() {
-            [0., 1.54, 0.48]
-        } else {
-            [0., 1.278, 0.13]
-        });
+        self.eye.set(geometry::seat(self.room_id()));
         self.zoom.set(1.);
         self.mark_camera();
         self.pinch.set(None);
@@ -772,7 +763,6 @@ impl Scene {
                 let _ = self.canvas.set_pointer_capture(id);
                 if let Some((first, ax, ay, _)) = self.drag.get()
                     && id != first
-                    && self.seated()
                 {
                     self.pinch.set(Some(Pinch {
                         fingers: [(first, ax, ay), (id, x, y)],
@@ -786,11 +776,24 @@ impl Scene {
             } else if let Some(mut pinch) = self.pinch.get() {
                 if let Some(point) = pinch.fingers.iter_mut().find(|p| p.0 == id) {
                     if kind == "pointermove" {
+                        if !self.seated() {
+                            // Each finger contributes half of the centroid displacement.
+                            let step = 1.2
+                                / self
+                                    .canvas
+                                    .client_width()
+                                    .min(self.canvas.client_height())
+                                    .max(1) as f32;
+                            self.walk((point.2 - y) * step, (x - point.1) * step);
+                        }
                         *point = (id, x, y);
                         let [(_, ax, ay), (_, bx, by)] = pinch.fingers;
-                        self.zoom.set(
-                            (pinch.zoom * (ax - bx).hypot(ay - by) / pinch.start).clamp(0.42, 2.9),
-                        );
+                        if self.seated() {
+                            self.zoom.set(
+                                (pinch.zoom * (ax - bx).hypot(ay - by) / pinch.start)
+                                    .clamp(0.42, 2.9),
+                            );
+                        }
                         self.pinch.set(Some(pinch));
                     } else if kind == "pointerup" || kind == "pointercancel" {
                         self.pinch.set(None);
@@ -1108,6 +1111,7 @@ impl Gallery {
             song,
             look: Cell::new([0.; 2]),
             eye: Cell::new([0.; 3]),
+            daylight: Cell::new(0.),
             zoom: Cell::new(1.),
             drag: Cell::new(None),
             pull: Cell::new(None),
@@ -1160,6 +1164,23 @@ impl Gallery {
         d.body()?.append_child(&scene.root).ok()?;
         scene.match_video();
         scene.reset();
+        let clock = Rc::downgrade(&scene);
+        wasm_bindgen_futures::spawn_local(async move {
+            loop {
+                {
+                    let Some(room) = clock.upgrade().filter(|room| !room.closed.get()) else {
+                        break;
+                    };
+                    use chrono::Timelike;
+                    let now = chrono::Local::now();
+                    let sun = geometry::sun(now.hour() as f32 + now.minute() as f32 / 60.);
+                    if room.daylight.replace(sun) != sun {
+                        room.wake();
+                    }
+                }
+                host::delay(60000).await;
+            }
+        });
         // A stalled asset request must not trap someone in a loading layer.
         let loading = Rc::downgrade(&scene);
         if primary {
@@ -1179,23 +1200,19 @@ impl Gallery {
         let weak = Rc::downgrade(&scene);
         wasm_bindgen_futures::spawn_local(async move {
             let result = async {
-                let (kit, print, model) = futures_util::future::join3(
-                    cabinets::resource("furnishings.bin"),
-                    cabinets::resource("nocturne.webp"),
-                    async {
+                let (kit, model) =
+                    futures_util::future::join(cabinets::resource("furnishings.bin"), async {
                         if screen {
                             cabinets::model().await
                         } else {
                             Some(Vec::new())
                         }
-                    },
-                )
-                .await;
+                    })
+                    .await;
                 let kit = kit.ok_or("kit")?;
-                let print = print.ok_or("painting")?;
                 let model = model.ok_or("model")?;
                 let s = weak.upgrade().ok_or("closed")?;
-                render::Renderer::new(&s.canvas, kit, model, &print, art.as_deref()).await
+                render::Renderer::new(&s.canvas, kit, model, art.as_deref()).await
             }
             .await;
             let Some(s) = weak.upgrade() else { return };
