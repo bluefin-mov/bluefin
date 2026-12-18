@@ -271,6 +271,33 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 }
                 let front = cam([0., 0.]);
                 let [x, y, z, w, h] = mesh.plane;
+                // The expanded picture uses the available rectangle even
+                // with different amounts of scenery behind each toolbar.
+                let mut close = cam([0., 0.]);
+                let fill = if matches!(kind, 0 | 5..=8) {
+                    0.92
+                } else {
+                    0.985
+                };
+                close.focus(mesh.plane, aspect, 1., fill);
+                let viewport = [aspect * 480., 480.];
+                close.viewport([viewport[0] + 56., 643.], [47., 64., viewport[0], 480.]);
+                let edge = |s: f32| {
+                    let [px, py, d] = close.project(
+                        [x + s * w * 0.5, y + 0.722 + s * h * 0.5, z - 1.59],
+                        viewport[0] + 56.,
+                        643.,
+                    );
+                    [(px / d - 47.) / viewport[0], (py / d - 64.) / 480.]
+                };
+                let a = edge(-1.);
+                let b = edge(1.);
+                for axis in 0..2 {
+                    assert!((a[axis] + b[axis] - 1.).abs() < 0.0001);
+                    assert!((0. ..=1.).contains(&a[axis]) && (0. ..=1.).contains(&b[axis]));
+                }
+                assert!(((b[0] - a[0]).max(a[1] - b[1]) - fill).abs() < 0.0001);
+                assert!(((b[0] - a[0]) * aspect / (a[1] - b[1]) - w / h).abs() < 0.001);
                 if kind == 2 {
                     let projected = |u: f32, v: f32| {
                         let [px, py, d] =

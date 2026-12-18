@@ -83,10 +83,15 @@ impl Bluefin {
         } else {
             (1600., 900., SCREENS[index])
         };
-        let scale = (width / iw)
-            .max(height / ih)
-            .min(width * 0.94 / w)
-            .min(height * 0.87 / h);
+        let enlarged = host::television::expanded(&video);
+        let scale = if enlarged {
+            (width / w).min(height / h) * 0.985
+        } else {
+            (width / iw)
+                .max(height / ih)
+                .min(width * 0.94 / w)
+                .min(height * 0.87 / h)
+        };
         // Keep the entire aperture visible, recentering an off-axis CRT only
         // as far as the frame allows. Never stretch the room to fill a gap.
         let origin = |edge: f32, span: f32, image: f32, focus: f32| {

@@ -32,33 +32,115 @@ pub(crate) fn native(v: &HtmlVideoElement) -> bool {
         .is_some_and(|el| &el == <HtmlVideoElement as AsRef<web_sys::Element>>::as_ref(v))
 }
 
+// Track only fullscreen sessions started by this player. An already
+// fullscreen Bluefin window belongs to its user, even after TV is closed.
+const REQUEST: &str = "data-tv-request";
+const FULLSCREEN_EVENTS: [&str; 4] = [
+    "fullscreenchange",
+    "webkitfullscreenchange",
+    "fullscreenerror",
+    "webkitfullscreenerror",
+];
+
+fn current(d: &web_sys::Document) -> Option<web_sys::Element> {
+    d.fullscreen_element().or_else(|| {
+        js_sys::Reflect::get(d, &"webkitFullscreenElement".into())
+            .ok()?
+            .dyn_into()
+            .ok()
+    })
+}
+
+fn settle(value: wasm_bindgen::JsValue, video: Option<HtmlVideoElement>) {
+    if let Ok(promise) = value.dyn_into::<js_sys::Promise>() {
+        wasm_bindgen_futures::spawn_local(async move {
+            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err()
+                && let Some(v) = video
+            {
+                // Retain in-page framing when fullscreen is unavailable or denied.
+                let _ = v.remove_attribute(REQUEST);
+            }
+        });
+    }
+}
+
 pub(crate) fn collapse(video: &HtmlVideoElement) {
     let _ = video.remove_attribute(EXPANDED);
+    let _ = video.remove_attribute(REQUEST);
     if video.has_attribute(OWNER) {
         let _ = video.remove_attribute(OWNER);
         if let Some(d) = video.owner_document()
-            && d.fullscreen_element().is_some()
-            && d.fullscreen_element() == d.document_element()
+            && current(&d).is_some()
+            && current(&d) == d.document_element()
         {
-            d.exit_fullscreen();
+            for name in ["exitFullscreen", "webkitExitFullscreen"] {
+                if let Ok(method) = js_sys::Reflect::get(&d, &name.into())
+                    && let Some(f) = method.dyn_ref::<js_sys::Function>()
+                    && let Ok(result) = f.call0(&d)
+                {
+                    settle(result, None);
+                    break;
+                }
+            }
         }
+    }
+}
+
+fn request_screen(video: &HtmlVideoElement) {
+    let Some(d) = video.owner_document() else {
+        return;
+    };
+    if current(&d).is_some() || video.has_attribute(REQUEST) {
+        return;
+    }
+    let Some(root) = d.document_element() else {
+        return;
+    };
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"navigationUI".into(), &"hide".into());
+    for name in ["requestFullscreen", "webkitRequestFullscreen"] {
+        if let Ok(method) = js_sys::Reflect::get(&root, &name.into())
+            && let Some(f) = method.dyn_ref::<js_sys::Function>()
+        {
+            let _ = video.set_attribute(REQUEST, "");
+            let result = if name == "requestFullscreen" {
+                f.call1(&root, &options)
+            } else {
+                f.call0(&root)
+            };
+            if let Ok(result) = result {
+                settle(result, Some(video.clone()));
+                return;
+            }
+            let _ = video.remove_attribute(REQUEST);
+        }
+    }
+}
+
+// Spend a touch activation while the decoder is being started, before
+// metadata and the room assets arrive. Autoplay has no such activation.
+pub(crate) fn launch(video: &HtmlVideoElement) {
+    let Some(w) = web_sys::window() else { return };
+    if w.match_media("(any-pointer: coarse) and (display-mode: browser)")
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.matches())
+        && js_sys::Reflect::get(&w.navigator(), &"userActivation".into())
+            .and_then(|u| js_sys::Reflect::get(&u, &"isActive".into()))
+            .ok()
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    {
+        request_screen(video);
     }
 }
 
 pub(crate) fn expand(video: &HtmlVideoElement) {
     if expanded(video) {
         collapse(video);
-        return;
-    }
-    // iPhone can always fill the visible viewport even where the browser
-    // only permits a video element to enter system fullscreen.
-    let _ = video.set_attribute(EXPANDED, "");
-    if let Some(d) = video.owner_document()
-        && d.fullscreen_enabled()
-        && d.fullscreen_element().is_none()
-        && let Some(root) = d.document_element()
-    {
-        let _ = root.request_fullscreen();
+    } else {
+        let _ = video.set_attribute(EXPANDED, "");
+        request_screen(video);
     }
 }
 
@@ -329,16 +411,24 @@ impl Controls {
                 idle.reveal(&panel, &v);
                 return;
             }
-            if kind == "fullscreenchange" {
-                idle.reveal(&panel, &v);
-                if expanded(&v) && !native(&v) {
-                    if doc.fullscreen_element().is_some() {
-                        let _ = v.set_attribute(OWNER, "");
-                    } else if v.has_attribute(OWNER) && !v.has_attribute("data-native-player") {
-                        collapse(&v);
-                    }
-                    let _ = tx.unbounded_send(Update::State);
+            if FULLSCREEN_EVENTS.contains(&kind.as_str()) {
+                if kind.ends_with("error") {
+                    let _ = v.remove_attribute(REQUEST);
+                    return;
                 }
+                idle.reveal(&panel, &v);
+                let active = current(&doc);
+                if v.has_attribute(REQUEST) && active.is_some() && active == doc.document_element()
+                {
+                    let _ = v.remove_attribute(REQUEST);
+                    let _ = v.set_attribute(OWNER, "");
+                } else if active.is_none()
+                    && v.has_attribute(OWNER)
+                    && !v.has_attribute("data-native-player")
+                {
+                    collapse(&v);
+                }
+                let _ = tx.unbounded_send(Update::State);
                 return;
             }
             let Some(target) = event
@@ -591,10 +681,12 @@ impl Controls {
             root.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref())
                 .ok()?;
         }
-        video
-            .owner_document()?
-            .add_event_listener_with_callback("fullscreenchange", listener.as_ref().unchecked_ref())
-            .ok()?;
+        for name in FULLSCREEN_EVENTS {
+            video
+                .owner_document()?
+                .add_event_listener_with_callback(name, listener.as_ref().unchecked_ref())
+                .ok()?;
+        }
         for name in MEDIA {
             video
                 .add_event_listener_with_callback(name, listener.as_ref().unchecked_ref())
@@ -611,10 +703,12 @@ impl Controls {
 impl Drop for Controls {
     fn drop(&mut self) {
         if let Some(d) = self.root.owner_document() {
-            let _ = d.remove_event_listener_with_callback(
-                "fullscreenchange",
-                self.listener.as_ref().unchecked_ref(),
-            );
+            for name in FULLSCREEN_EVENTS {
+                let _ = d.remove_event_listener_with_callback(
+                    name,
+                    self.listener.as_ref().unchecked_ref(),
+                );
+            }
         }
         for name in MEDIA {
             let _ = self

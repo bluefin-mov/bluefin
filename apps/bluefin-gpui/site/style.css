@@ -32,6 +32,10 @@ canvas { display: block }
   @media (display-mode: browser) and (pointer: coarse) {
     html:not(:fullscreen) {
       --reach: clamp(64px, 8svh, 80px);
+      /* The room and any separately composited video share document
+         coordinates with the app canvas. Only the transport is inset. */
+      --bf-room-anchor: absolute;
+      --bf-room-height: calc(100lvh + 2 * var(--reach));
       scroll-snap-type: y mandatory;
       overscroll-behavior: none;
       scrollbar-width: none;
