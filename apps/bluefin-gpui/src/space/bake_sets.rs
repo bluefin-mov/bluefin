@@ -10,6 +10,7 @@ type V = [f32; 3];
 struct Mesh {
     chair: Option<(V, f32, V)>,
     exterior: Vec<bool>,
+    surface: Vec<(f32, u32)>,
     vertices: Vec<(V, V, f32, f32)>,
     indices: Vec<u8>,
 }
@@ -18,7 +19,9 @@ impl Mesh {
         self.vertices.len() as i32
     }
     fn point(&mut self, p: V, n: V, _: [f32; 2], material: f32, finish: u32) {
-        self.exterior.push(matches!(material, 53. | 57.));
+        self.surface.push((material, finish));
+        self.exterior
+            .push(matches!(material, 53. | 57. | 58. | 59. | 60. | 61. | 62.));
         let (p, n) = self.seated_furniture(p, n);
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
@@ -135,6 +138,10 @@ impl World {
     fn scene(mesh: &Mesh) -> Self {
         let mut faces = vec![];
         for tri in mesh.indices.chunks_exact(6) {
+            let idx = u16::from_le_bytes([tri[0], tri[1]]) as usize;
+            if mesh.exterior.get(idx) == Some(&true) {
+                continue;
+            }
             let [a, b, c] = [0, 2, 4]
                 .map(|j| mesh.vertices[u16::from_le_bytes([tri[j], tri[j + 1]]) as usize].0);
             let (ab, ac) = (sub(b, a), sub(c, a));
@@ -586,6 +593,72 @@ fn integrate(
     }
     e.map(|v| ((v / (1. + v)).sqrt() * 255.).round() as u8)
 }
+// Orthogonal slices of an angular reflection map. Project actual city
+// triangles from the river at water level, keeping facade light, window
+// emission and distance independent so the shader can change the hour.
+fn river(mesh: &Mesh) -> io::Result<()> {
+    let mut pixels = vec![[0u8; 3]; 2048 * 256];
+    let mut depth = vec![0f32; 2048 * 256];
+    for triangle in mesh.indices.chunks_exact(6) {
+        let ids = [0, 2, 4].map(|i| u16::from_le_bytes([triangle[i], triangle[i + 1]]) as usize);
+        let (tag, paint) = mesh.surface[ids[0]];
+        if !(tag == 53. && paint >= 0xcc0000 || tag == 59. || tag == 61. || tag == 62.) {
+            continue;
+        }
+        let ps = ids.map(|i| mesh.vertices[i].0);
+        let east = if ps[0][0] < 0. { 0 } else { 1024 };
+        let [a, b, c] = ps.map(|[x, y, z]| {
+            let r = 1. / x.abs().max(0.01);
+            [512. + (z - 0.13) * r * 256., (y - 0.82) * r * 610., r]
+        });
+        let (u, v) = (sub(b, a), sub(c, a));
+        let det = u[0] * v[1] - v[0] * u[1];
+        if det.abs() < 0.0001 {
+            continue;
+        }
+        let range = |i: usize, n: f32| {
+            a[i].min(b[i]).min(c[i]).max(0.) as usize
+                ..a[i].max(b[i]).max(c[i]).ceil().min(n) as usize
+        };
+        let normal = mesh.vertices[ids[0]].1;
+        for y in range(1, 256.) {
+            for x in range(0, 1024.) {
+                let (dx, dy) = (x as f32 + 0.5 - a[0], y as f32 + 0.5 - a[1]);
+                let m = (dx * v[1] - dy * v[0]) / det;
+                let n = (dy * u[0] - dx * u[1]) / det;
+                if m < 0. || n < 0. || m + n > 1. {
+                    continue;
+                }
+                let r = a[2] + m * u[2] + n * v[2];
+                let i = y * 2048 + x + east;
+                if r <= depth[i] {
+                    continue;
+                }
+                depth[i] = r;
+                let hash = ((paint as usize % 251) * 733 + x * 337 + y * 121 + 17 * x * y) % 283;
+                let windows = if tag == 61. {
+                    140
+                } else if tag == 59. {
+                    0
+                } else if paint == 0xcc0000 {
+                    if x % 11 == 0 { 255 } else { 21 }
+                } else if hash < 67 {
+                    151 + hash
+                } else {
+                    16
+                };
+                pixels[i] = [
+                    (46. + normal[0].abs() * 76. + (paint & 63) as f32) as u8,
+                    windows as u8,
+                    (r * 1290.).min(255.) as u8,
+                ];
+            }
+        }
+    }
+    let mut out = io::stdout().lock();
+    out.write_all(b"P6\n2048 256\n255\n")?;
+    out.write_all(pixels.as_flattened())
+}
 fn main() -> io::Result<()> {
     let pack = include_bytes!("../../assets/cabinets/furnishings.bin");
     assert!(matches!(&pack[..4], b"BFK5" | b"BFK6"));
@@ -604,9 +677,20 @@ fn main() -> io::Result<()> {
     let weave = textile.as_deref().unwrap_or(&pack[start + 4..end]);
     assert!(weave.starts_with(b"RIFF") && &weave[8..12] == b"WEBP");
     let size = u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
-    let import = std::env::args_os().nth(1).map(std::fs::read).transpose()?;
+    let import = std::env::args_os()
+        .nth(1)
+        .filter(|name| name != "--river")
+        .map(std::fs::read)
+        .transpose()?;
     let library = import.as_deref().unwrap_or(&pack[end + 4..end + 4 + size]);
     let forms = interiors::Forms::read(library).expect("invalid Blender library");
+    if std::env::args().nth(1).as_deref() == Some("--river") {
+        let mut mesh = Mesh::default();
+        mesh.interior(5, &forms);
+        eprintln!("Penthouse geometry uses {} vertices", mesh.vertices.len());
+        assert!(mesh.vertices.len() <= 65536, "harbour index overflow");
+        return river(&mesh);
+    }
     io::stdout().write_all(b"BFK6")?;
     io::stdout().write_all(&pack[4..original])?;
     io::stdout().write_all(&(irradiance.len() as u32).to_le_bytes())?;

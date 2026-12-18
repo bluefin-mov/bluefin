@@ -4,7 +4,7 @@
 use super::*;
 const TRIM: u32 = 197;
 const BRASS: u32 = 198;
-const COVE: u32 = 199;
+const COVE: u32 = 233;
 const BULB: u32 = 200;
 
 impl Mesh {
@@ -87,13 +87,47 @@ impl Mesh {
         let length = back - front;
         let mid = (front + back) * 0.5;
         if id == 5 {
-            // Continuous recessed channel, including the return over the sofa.
+            // The header is flush with the inside of the window jambs.
+            // A single opal diffuser spans five mitred runs, ending over
+            // the two walnut panels. The centre above the TV stays clear.
+            let jamb = 1.72;
+            let wall = -1.634;
+            let end = 1.144;
             for k in [-1., 1.] {
-                self.stock([k * 1.681, hi - 0.018, mid], [0.073, 0.036, length], TRIM);
-                self.stock([k * 1.646, hi - 0.037, mid], [0.014, 0.009, length], COVE);
+                self.stock(
+                    [k * (jamb + x) * 0.5, hi - 0.013, mid],
+                    [x - jamb, 0.026, length],
+                    TRIM,
+                );
                 self.ceiling_spot([k * 1.44, hi - 0.041, 0.735], 0.046);
             }
-            self.stock([0., hi - 0.037, 1.194], [3.30, 0.009, 0.014], COVE);
+            let route = |i: usize, t: f32| {
+                let inset = t * 0.014;
+                let side = jamb - inset;
+                let (x, z) = [
+                    (-end, wall + inset),
+                    (-side, wall + inset),
+                    (-side, back - inset),
+                    (side, back - inset),
+                    (side, wall + inset),
+                    (end, wall + inset),
+                ][i];
+                [x, hi - 0.015 + inset, z]
+            };
+            for (i, normal) in [
+                [0., -1., 1.],
+                [1., -1., 0.],
+                [0., -1., -1.],
+                [-1., -1., 0.],
+                [0., -1., 1.],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.grid(1, 1, COVE, |u, v| {
+                    (route(i + u as usize, v), unit(normal), [i as f32 + u, v])
+                });
+            }
             self.stock([0., 1.444, 1.221], [2.26, 0.422, 0.04], TRIM);
             for j in -18..=18 {
                 self.stock([j as f32 * 0.06, 1.444, 1.189], [0.037, 0.414, 0.026], TRIM);

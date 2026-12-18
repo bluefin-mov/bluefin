@@ -227,7 +227,6 @@ fn reference_textures_fit_the_host_limits() {
         &include_bytes!("../assets/cabinets/loft-360.webp")[..],
         &include_bytes!("../assets/cabinets/cinema-360.webp")[..],
         &include_bytes!("../assets/cabinets/oled-360.webp")[..],
-        &include_bytes!("../assets/cabinets/waterfront.webp")[..],
     ] {
         assert!(bytes.len() <= 512 * 1024);
         let (w, h) =
@@ -236,6 +235,23 @@ fn reference_textures_fit_the_host_limits() {
                 .unwrap();
         assert_eq!(w, 2 * h);
         assert!(w <= 2048);
+    }
+}
+
+#[test]
+fn waterfront_contains_the_filtered_material_pyramid() {
+    let atlas = include_bytes!("../assets/cabinets/waterfront.webp");
+    assert!(atlas.len() <= 256 * 1024);
+    // One 1024×512 base level and two smaller levels to its right.
+    let pixels = image::load_from_memory_with_format(atlas, image::ImageFormat::WebP).unwrap();
+    assert_eq!((pixels.width(), pixels.height()), (1536, 512));
+    let pixels = pixels.to_rgb8();
+    for (left, top, width) in [(0, 0, 1024), (1024, 0, 512), (1024, 256, 256)] {
+        for row in 0..4 {
+            let y = top + row * width / 8;
+            let layer = image::imageops::crop_imm(&pixels, left, y, width, width / 8).to_image();
+            assert!(layer.pixels().any(|p| p.0.iter().any(|&c| c > 64)));
+        }
     }
 }
 

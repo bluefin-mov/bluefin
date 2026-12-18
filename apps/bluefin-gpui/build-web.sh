@@ -30,7 +30,41 @@ cargo +nightly build "${features[@]}" --profile web-release --locked --lib --tar
 wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
 cp site/room-mic.js assets/cabinets/*.webp assets/cabinets/heritage.bin assets/cabinets/furnishings.bin "$stage/"
-cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js,assets/legal/font-notices.txt} "$stage/"
+cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js} "$stage/"
+cat > "$stage/font-notices.txt" <<'CREDITS'
+Bluefin room assets
+
+Statue of Liberty 3D Scan by gomeasure3d, via Objaverse and Sketchfab
+https://doi.org/10.5281/zenodo.10307962
+Simplified, reoriented, rescaled and recoloured.
+CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+
+HYG Database v4.1 by David Nash
+https://github.com/astronexus/HYG-Database
+The selected and compressed bright-star catalogue retains its licence.
+CC BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0/
+
+City of New York 3D Model, NYC Building Footprints and NYC Shoreline
+https://maps.nyc.gov/download/3dmodel/
+https://data.cityofnewyork.us/d/5zhs-2jue
+https://data.cityofnewyork.us/d/59xk-wagz
+
+US Census Bureau, TIGER/Line 2025 area water
+https://www2.census.gov/geo/tiger/TIGER2025/AREAWATER/
+FAA Digital Obstacle File, November 2026
+https://www.faa.gov/air_traffic/flight_info/aeronav/digital_products/dof/
+USGS 3DEP Lidar Point Cloud, NJ_NE6County_B23, sampled for the port
+https://www.usgs.gov/3d-elevation-program/what-3dep
+Terrain elevation from USGS via Mapzen Terrain Tiles
+https://github.com/tilezen/joerd/blob/master/docs/attribution.md
+
+Facade materials by ambientCG, CC0
+https://ambientcg.com/
+
+Font notices
+
+CREDITS
+cat ../bluefin-universal/assets/legal/font-notices.txt >> "$stage/font-notices.txt"
 printf '\nInter variable font\n' >> "$stage/font-notices.txt"
 cat assets/inter/OFL.txt >> "$stage/font-notices.txt"
 printf '\nLora variable font\n' >> "$stage/font-notices.txt"

@@ -316,9 +316,10 @@ impl GlPass {
             "daylight",
             "solar",
             "luna",
-            "eastAxis",
+            "westAxis",
             "upAxis",
-            "southAxis",
+            "northAxis",
+            "harbor",
             "hasPicture",
             "composite",
             "led",
@@ -743,9 +744,10 @@ impl Renderer {
             "daylight",
             "solar",
             "luna",
-            "eastAxis",
+            "westAxis",
             "upAxis",
-            "southAxis",
+            "northAxis",
+            "harbor",
         ]
         .into_iter()
         .zip(sky.chunks_exact(4))

@@ -967,10 +967,6 @@ impl Mesh {
                     234,
                 );
             }
-            // A narrow, recessed profile over the slats. The return runs
-            // toward the viewer, joining the long side-wall cove.
-            self.stock([1.462 * k, 1.986, -1.627], [0.637, 0.013, 0.018], 233);
-            self.stock([1.647 * k, 1.998, -1.48], [0.013, 0.013, 0.30], 233);
             self.loudspeaker(k * 1.246);
             let leather = if k < 0. {
                 [230., 277., 299., 291.]

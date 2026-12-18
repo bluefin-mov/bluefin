@@ -10,8 +10,9 @@ out vec4 transport;
 uniform mat4 projection, view;
 uniform vec3 eye;
 uniform float spin, amplitude;
+uniform vec4 harbor;
 uniform vec4 feet;
-uniform vec4 eastAxis,upAxis,southAxis;
+uniform vec4 westAxis,upAxis,northAxis;
 uniform vec4 visitor;
 uniform vec3 fabric;
 uniform bool cabinet;
@@ -124,12 +125,41 @@ void main(){
     }
     ledFlux=ledColor(ledFlux);
     edgeLight=ledColor(edgeLight);
+    if(material==53. && albedo.r>.3 && albedo.r<.7){
+        // Long gravity waves. Phase is shared with hull motion and normals.
+        float t=harbor.x*.006135923;
+        p.y+=.0026*sin(dot(p.xz,vec2(8.,-5.))-t*138.)+
+             .0014*cos(dot(p.xz,vec2(3.,12.))-t*160.);
+    }
+    if(material==58. || material==60.){
+        float twin=step(59.,material);
+        float signZ=1.-2.*twin;
+        float t=harbor.x*.006135923;
+        float phase=fract(.5+.298*twin+harbor.x*(4.-twin)/1024.);
+        float x=-2.86-1.45*twin;
+        float z=(phase-.5)*signZ*(15.6+7.2*twin);
+        float roll=.018*sin(t*211.+x);
+        float pitch=.016*sin(t*132.+z*.56);
+        vec3 hull=position*.0076;
+        float heave=.0026*sin(8.*x-5.*z-t*138.)+.0014*cos(3.*x+12.*z-t*160.);
+        p=vec3(x,.82+heave,z)+vec3(signZ*(hull.x-roll*hull.y),
+               hull.y+roll*hull.x-pitch*hull.z,signZ*(hull.z+pitch*hull.y));
+        n=vec3(signZ*normal.x,normal.y,signZ*normal.z);
+    }
+    // Exterior geometry uses one scene unit per 131.58 m. Translate
+    // around the eye so a metre walked indoors is also a metre outdoors.
+    if(material==53. || (material>=58. && material<=62.)){
+        p+=(eye-vec3(0.,1.278,.13))*(1.-.0076);
+    }
     if(material==57.){
-        vec3 star=vec3(dot(eastAxis.xyz,normal),dot(upAxis.xyz,normal),dot(southAxis.xyz,normal));
+        vec3 star=vec3(dot(westAxis.xyz,normal),dot(upAxis.xyz,normal),dot(northAxis.xyz,normal));
         vec3 right=normalize(cross(star,vec3(0.,1.,0.)));
         p=eye+30.*(star+.004*(texcoord.x*right+texcoord.y*cross(right,star)));
     }
     gl_Position=projection*view*vec4(p-eye,1.);
+    if((material==62. || material==53. || material==59.) && gl_Position.w>30.){
+        gl_Position.z=gl_Position.w-.03003*(1.-(gl_Position.w-30.)/160.);
+    }
     if(material==53. && albedo.r<.2)gl_Position.z=.999998*gl_Position.w;
     if(material==57.)gl_Position.z=.999988*gl_Position.w;
     cell0=cell1=cell2=cell3=cell4=cell5=vec3(0.);
