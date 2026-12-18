@@ -157,11 +157,17 @@ impl Scene {
         }
     }
     fn backlight(&self) -> bool {
-        self.screen && self.song.is_none() && if self.follower() {
+        if !self.screen || self.song.is_some() {
+            return false;
+        }
+        if self.follower() {
             self.host_led.get()
         } else {
             self.leds.get().enabled(self.kind.get())
         }
+    }
+    fn darkened(&self) -> bool {
+        self.auto_dim.get() && self.screen && self.faded.get() == 0.
     }
     fn lighting(&self) -> [f32; 4] {
         let mut light = self.lamp.get();
@@ -371,7 +377,7 @@ impl Scene {
         }
         television::update_time(&self.root, &self.video);
         for (key, disabled) in [
-            ("dim", self.lamp.get()[3] <= 0.),
+            ("dim", self.lamp.get()[3] <= 0. || self.darkened()),
             ("bright", self.lamp.get()[3] >= 1. && (!self.auto_dim.get() || self.faded.get() >= 1.)),
         ] {
             if let Some(b) = self.button(key) {
@@ -385,7 +391,7 @@ impl Scene {
             ("led", self.backlight()),
             ("fade", self.auto_dim.get()),
             ("auto", self.auto_white.get()),
-            ("power", self.lamp.get()[3] > 0.),
+            ("power", self.lamp.get()[3] > 0. && !self.darkened()),
         ] {
             if let Some(b) = self.button(key) {
                 let _ = b.set_attribute("aria-pressed", if on { "true" } else { "false" });
@@ -415,8 +421,21 @@ impl Scene {
                 );
                 send(Command::Next);
             }
-            "power" => send(Command::Light(Power)),
-            "color" => send(Command::Light(Color)),
+            "power" => {
+                // When auto-dim already turned the room dark, one press
+                // restores the saved level without toggling it down to zero.
+                let restore = self.darkened() && self.lamp.get()[3] > 0.;
+                self.auto_dim.set(false);
+                if !restore {
+                    send(Command::Light(Power));
+                }
+            }
+            "color" | "auto" => {
+                if self.darkened() {
+                    self.auto_dim.set(false);
+                }
+                send(Command::Light(if k == "color" { Color } else { Auto }));
+            }
             "dim" | "bright" if self.auto_dim.replace(false) => {
                 send(Command::Light(FromFade {
                     fraction: self.faded.get(),
@@ -425,7 +444,6 @@ impl Scene {
             }
             "bright" => send(Command::Light(Brighter)),
             "dim" => send(Command::Light(Dim)),
-            "auto" => send(Command::Light(Auto)),
             "led" if self.screen && !self.follower() => {
                 let mut lights = self.leds.get();
                 lights.toggle(self.kind.get());
@@ -550,36 +568,35 @@ impl Scene {
         {
             let _ = self.root.set_attribute("data-idle", "");
         }
-        // Room-specific exposure response. Use elapsed time, never frame
-        // counts. Pause restores house light. Opening a tray preserves the current exposure.
+        // Fade only the house circuit. Video, cove lighting and sunlight
+        // are independent. Pause restores the chosen pre-show brightness.
         let dim = self.auto_dim.get()
             && self.root.has_attribute("data-ready")
             && motion::now() - self.entered.get() > 480.
-            && !self.video.paused()
-            && !self.root.has_attribute("data-party");
+            && !self.video.paused();
         let target = if !dim {
             1.
-        } else if !self.screen {
-            0.78
+        } else if self.screen && self.song.is_none() {
+            0.
         } else {
-            [0.47, 0.44, 0.52, 0.34, 0.065, 0.13][self.room_id()]
+            0.78
         };
         let target = target * self.lamp.get()[3];
         let previous = self.faded.get();
         let delta_light = target - previous;
         let fading = delta_light.abs() > 0.004 && !self.reduced;
         if delta_light != 0. {
-            let t = if dim && target > 0. { 680. } else { 240. };
+            let t = if dim { 515. } else { 240. };
             self.faded.set(if fading {
                 target - delta_light * (-elapsed / t).exp()
             } else {
                 target
             });
-            if self.auto_dim.get() && self.lamp.get()[3] >= 1.
-                && (previous >= 1.) != (self.faded.get() >= 1.)
-                && let Some(b) = self.button("bright")
+            if self.auto_dim.get()
+                && ((previous == 0.) != (self.faded.get() == 0.)
+                    || (previous >= 1.) != (self.faded.get() >= 1.))
             {
-                flag(&b, "disabled", self.faded.get() >= 1.);
+                self.sync();
             }
             self.dirty.set(true);
         }

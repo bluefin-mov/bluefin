@@ -230,6 +230,11 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
             let mesh = Mesh::build(&kit, kind, true, ratio, false, MODEL, id).unwrap();
             for aspect in [0.45, 0.462, 0.75, 1., 1.78, 2.16] {
                 let cam = |look| camera::Camera::new(id, seat, look, aspect, 1., true, mesh.plane);
+                if kind != 0 {
+                    let [cy, depth, w, h] = mesh.strip;
+                    assert!(depth < mesh.plane[2] && cy > 0. && w > 0. && h > 0.);
+                    assert!(depth > [-1.09, -1.09, -1.09, -1.09, -3.29, -0.094][id]);
+                }
                 let front = cam([0., 0.]);
                 let [x, y, z, w, h] = mesh.plane;
                 for sign in [-1., 1.] {

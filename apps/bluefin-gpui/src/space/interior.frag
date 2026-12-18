@@ -10,7 +10,7 @@ uniform sampler2D transferMap,waterfront,stillLife;
 flat in vec3 cell0,cell1,cell2,cell3,cell4,cell5;
 uniform vec4 lamp, feet,aperture;
 uniform vec4 daylight;
-uniform vec4 panelBox;
+uniform vec4 panelBox,stripBox;
 uniform float amplitude, spin;
 uniform bool composite, auditorium, cabinet, hasPicture, led, lines, curved;
 out vec4 color;
@@ -812,7 +812,29 @@ void main(){
             room+=diffuse*panel*min(indirect.z,1.)*area*(finishId==10?.41:1.4);
             if(led)room+=diffuse*(edgeLight*min(indirect.w,2.)*.47+ledFlux*min(1.,.18+3.*indirect.w));
         }
-        if(p.z < -1.62 && led && aperture.x>0. && abs(spin)<.14){
+        // The illuminated wall follows the finite rear emitters, including
+        // the deeper CRT shells. Retain the den's calibrated bezel response.
+        // Only the browser compositor needs a projected mask for its halo.
+        if(hasPicture && led && stripBox.z>0.){
+            // Resolve the diffuser on the receiving surface in metres.
+            vec3 off=p-vec3(0.,.722,-1.59);
+            float ca=cos(spin),sa=sin(spin);
+            vec3 local=vec3(ca*off.x-sa*off.z,off.y,sa*off.x+ca*off.z);
+            float gap=stripBox.y-local.z;
+            float scatter=finishId==10?.037:.105;
+            room+=ledFlux*scatter*(.57+photo)*(.76+.24*min(1.,indirect.w));
+            if(gap>0. && gap<1.65){
+                float fan=auditorium?.19:.49;
+                vec2 span=stripBox.zw*.5*(1.+fan*gap);
+                vec2 e=abs(local.xy-vec2(0.,stripBox.x))-span;
+                float dist=length(max(e,vec2(0.)))+min(0.,max(e.x,e.y));
+                float width=auditorium?.103+.18*gap:.067+.187*gap;
+                float cosIn=max(0.,sa*N.x+ca*N.z);
+                float flux=cosIn/((1.+gap*gap)*(1.+dist*dist/(width*width)));
+                vec3 pigment=mix(vec3(.61),photo,.44);
+                room+=edgeLight*pigment*flux*(finishId==10?.195:.285);
+            }
+        }else if(p.z < -1.62 && led && aperture.x>0. && abs(spin)<.14){
             vec2 st=ray.xy/(-ray.z)*aperture.xy+aperture.zw;
             vec2 edge=clamp(st,vec2(0.),vec2(1.));
             float ratio=-aperture.y/aperture.x;

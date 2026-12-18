@@ -1,7 +1,7 @@
 // Same metre-scale geometry and camera as the WebGL / XR path.
 struct Scene {
     project: mat4x4f, view: mat4x4f, eye: vec4f, lamp: vec4f, feet: vec4f,
-    media: vec4f, effects: vec4f, visitors: array<vec4f,5>,aperture:vec4f,sky:vec4f,panelBox:vec4f,
+    media: vec4f, effects: vec4f, visitors: array<vec4f,5>,aperture:vec4f,sky:vec4f,panelBox:vec4f,stripBox:vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -194,11 +194,14 @@ fn fixtures(p:vec2f,photo:vec3f,level:f32,balance:vec3f)->vec3f {
 // visibility and indirect light. Separate strip UVs drive the wall inlays.
 fn ledBank(p:vec3f,n:vec3f)->vec3f {
     let panel=scene.panelBox;
-    let size=vec2f(panel.w,-panel.w*scene.aperture.x/scene.aperture.y);
+    let mount=scene.stripBox;
+    let calibrated=mount.z==0.;
+    let size=select(mount.zw,vec2f(panel.w,-panel.w*scene.aperture.x/scene.aperture.y)*.957,calibrated);
     let pos=p-vec3f(0.,.722,-1.59);
     let c=cos(scene.eye.w);let s=sin(scene.eye.w);
     let local=mat3x3f(vec3f(c,0.,s),vec3f(0.,1.,0.),vec3f(-s,0.,c));
-    let d=local*pos-panel.xyz+vec3f(0.,0.,.055);
+    let center=select(vec3f(0.,mount.x,mount.y),panel.xyz-vec3f(0.,0.,.055),calibrated);
+    let d=local*pos-center;
     if d.z>=0. {return vec3f(0.);}
     let normal=local*n;
     var incident=vec3f(0.);
@@ -206,8 +209,8 @@ fn ledBank(p:vec3f,n:vec3f)->vec3f {
         let u=(f32(j%12)+.5)/12.;
         let v=(f32(j%8)+.5)/8.;
         let edge=select(vec2f(u,f32(j/12)),vec2f(f32((j-24)/8),v),j>=24);
-        let width=select(size.x/12.,size.y/8.,j>=24);
-        let l=(edge-.5)*size*vec2f(.957,-.957);
+        let width=select(size.x/12.,size.y/8.,j>=24)/select(1.,.957,calibrated);
+        let l=(edge-.5)*size*vec2f(1.,-1.);
         let delta=vec3f(l,0.)-d;
         let r2=dot(delta,delta)+.32*width*width;
         let weight=width*max(0.,dot(normal,delta))*delta.z/(r2*r2);
@@ -912,7 +915,31 @@ fn perimeterColor(ray:vec3f)->vec3f {
             room+=diffuse*panel*min(indirect.z,1.)*area*select(1.4,.41,era==10);
             if scene.media.w>.5 {room+=diffuse*(i.edgeLight*min(indirect.w,2.)*.47+i.ledFlux*min(1.,.18+3.*indirect.w));}
         }
-        if p.z < -1.62 && scene.media.w>.5 && scene.aperture.x>0. && abs(scene.eye.w)<.14 {
+        // The illuminated wall follows the finite rear emitters, including
+        // the deeper CRT shells. Retain the den's calibrated bezel response.
+        // Only the browser compositor needs a projected mask for its halo.
+        if hasPicture && scene.media.w>.5 && scene.stripBox.z>0. {
+            // Resolve the narrow core between vertices. The diffuser fans
+            // outward from the rear perimeter onto the receiving surface.
+            // All lengths are in metres, independent of camera position.
+            let mount=scene.stripBox;
+            let off=p-vec3f(0.,.722,-1.59);
+            let local=vec3f(cs*off.x-sn*off.z,off.y,sn*off.x+cs*off.z);
+            let gap=mount.y-local.z;
+            let scatter=select(.105,.037,era==10);
+            room+=i.ledFlux*scatter*(.57+photo)*(.76+.24*min(1.,indirect.w));
+            if gap>0. && gap<1.65 {
+                let fan=select(.49,.19,cinema);
+                let span=mount.zw*.5*(1.+fan*gap);
+                let e=abs(local.xy-vec2f(0.,mount.x))-span;
+                let dist=length(max(e,vec2f(0.)))+min(0.,max(e.x,e.y));
+                let width=select(.067+.187*gap,.103+.18*gap,cinema);
+                let cosIn=max(0.,sn*n.x+cs*n.z);
+                let flux=cosIn/((1.+gap*gap)*(1.+dist*dist/(width*width)));
+                let pigment=mix(vec3f(.61),photo,.44);
+                room+=i.edgeLight*pigment*flux*select(.285,.195,era==10);
+            }
+        }else if p.z < -1.62 && scene.media.w>.5 && scene.aperture.x>0. && abs(scene.eye.w)<.14 {
             let st=ray.xy/(-ray.z)*scene.aperture.xy+scene.aperture.zw;
             let edge=clamp(st,vec2f(0.),vec2f(1.));
             let ratio=-scene.aperture.y/scene.aperture.x;
