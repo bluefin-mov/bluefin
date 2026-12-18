@@ -33,6 +33,9 @@ pub struct Mesh {
     // Local foot centres, half-width and half-depth for contact shadows.
     pub feet: [f32; 4],
     pub plane: [f32; 5],
+    // Six samples of the actual phosphor mesh. Consecutive vec4s hold
+    // a point in cabinet space and its outward normal, in picture order.
+    pub phosphor: [[f32; 4]; 12],
     // Rear strip in cabinet coordinates (centre height, depth, width,
     // height). A zero width selects the original den's calibrated collar.
     pub strip: [f32; 4],
@@ -166,6 +169,17 @@ impl Mesh {
         // patch of upholstery must never duplicate the light falling on it.
         let [mut r, mut g, b] = tint(color);
         if material == TUBE {
+            // Match the six video sampling cells to the curved faceplate once
+            // at mesh construction, including the offset on the vintage set.
+            let col = ((uv[0] * 3.) as usize).min(2);
+            let row = ((uv[1] * 2.) as usize).min(1);
+            let a = 2 * (row * 3 + col);
+            let delta =
+                (uv[0] * 3. - col as f32 - 0.5).powi(2) + (uv[1] * 2. - row as f32 - 0.5).powi(2);
+            if n[2] > 0. && 1. - delta > self.phosphor[a][3] {
+                self.phosphor[a] = [p[0], p[1], p[2], 1. - delta];
+                self.phosphor[a + 1] = [n[0], n[1], n[2], self.plane[3] * self.plane[4] / 6.];
+            }
             // Trace from the phosphor back to the virtual deflection centre.
             // Use the depth of this vertex, including the asymmetric roll-off
             // at the edge of the scanned glass. Calibrate at the active rim.
@@ -841,10 +855,11 @@ impl Mesh {
         self.plane = [0., 0.556, 0.018, w, h];
         self.strip = [0.556, -0.020, w - 0.032, h - 0.032];
         self.front([0., 0.556, 0.018], w, h, SCREEN, WHITE);
-        // A diffuser on the underside, just below the lower bezel.
+        // Fixed diffuser on the console top (y=.661) at the wall reveal.
+        // Keep the light outside the baked mesh and independent of panel size.
         self.block(
-            [0., 0.556 - h * 0.5 - 0.021, 0.],
-            [w - 0.018, 0.010, 0.018],
+            [0., 0.666 - 0.722, -1.669 + 1.59],
+            [2.17, 0.010, 0.015],
             56.,
             WHITE,
         );

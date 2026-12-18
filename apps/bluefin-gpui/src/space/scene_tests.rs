@@ -186,6 +186,37 @@ fn window_banks_and_sleeves_are_geometry() {
 }
 
 #[test]
+fn phosphor_sources_follow_the_actual_tube_for_each_aspect() {
+    let kit = Kit::read(SCENE).unwrap();
+    for kind in [0, 5, 6, 7, 8] {
+        for aspect in [4. / 3., 16. / 9., 2.39] {
+            let mesh = Mesh::build(
+                &kit,
+                kind,
+                true,
+                aspect,
+                false,
+                MODEL,
+                geometry::era(true, kind),
+            )
+            .unwrap();
+            let [x, y, z, w, h] = mesh.plane;
+            for (j, pair) in mesh.phosphor.chunks_exact(2).enumerate() {
+                let [px, py, pz, quality] = pair[0];
+                let [_, _, nz, area] = pair[1];
+                assert!(
+                    quality > 0.85 && nz > 0.5 && area > 0.,
+                    "{kind} {aspect} {j} {pair:?}"
+                );
+                assert!((z - pz).abs() < h.min(w) * 0.13);
+                assert!(((px - x) / w - (j % 3) as f32 / 3. + 1. / 3.).abs() < 0.12);
+                assert!(((py - y) / h + (j / 3) as f32 / 2. - 0.25).abs() < 0.12);
+            }
+        }
+    }
+}
+
+#[test]
 fn each_interior_has_independent_light_paths_and_room_materials() {
     let kit = Kit::read(SCENE).unwrap();
     for (id, kind) in [0, 5, 4, 1, 2, 10].into_iter().enumerate() {
@@ -229,12 +260,16 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
                         && float(&v[4..]) > 1.97)
                 );
             }
-            assert!(
-                mesh.data
-                    .chunks_exact(STRIDE)
-                    .any(|v| float(&v[32..]) == 56.
-                        && float(&v[4..]) < mesh.plane[1] - mesh.plane[4] * 0.5)
-            );
+            let strip = mesh
+                .data
+                .chunks_exact(STRIDE)
+                .filter(|v| float(&v[32..]) == 56.);
+            assert_eq!(strip.clone().count(), 36);
+            for v in strip {
+                assert!((0.6609..=0.6711).contains(&(float(&v[4..]) + 0.722)));
+                assert!((-1.684..=-1.64).contains(&(float(&v[8..]) - 1.59)));
+                assert!(float(v).abs() <= 1.105);
+            }
         } else {
             assert!(room().any(|v| matches!(finish(v), 189 | 190) && float(&v[8..]) > 1.5));
             assert!(room().any(|v| finish(v) == 191));

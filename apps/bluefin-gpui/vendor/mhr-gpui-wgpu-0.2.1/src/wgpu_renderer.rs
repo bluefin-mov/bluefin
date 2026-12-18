@@ -1077,11 +1077,16 @@ impl WgpuRenderer {
         };
         let resources = &mut core.resources;
 
-        // Wait for any in-flight GPU work to complete before destroying textures
-        if let Err(e) = resources.device.poll(wgpu::PollType::Wait {
+        // WebGL fences can complete only after yielding to the browser.
+        // Retire finished work without blocking rotation or toolbar resizes.
+        #[cfg(target_family = "wasm")]
+        let poll = wgpu::PollType::Poll;
+        #[cfg(not(target_family = "wasm"))]
+        let poll = wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
-        }) {
+        };
+        if let Err(e) = resources.device.poll(poll) {
             warn!("Failed to poll device during resize: {e:?}");
         }
 

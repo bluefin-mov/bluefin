@@ -21,6 +21,7 @@ pub struct Pass {
     feet: [f32; 4],
     plane: [f32; 5],
     strip: [f32; 4],
+    phosphor: [[f32; 4]; 12],
 }
 
 fn allocate(ctx: &WgpuContext, width: u32, height: u32, dynamic: bool) -> g::TextureView {
@@ -54,7 +55,7 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
     );
     view
 }
-const UNIFORM_BYTES: usize = 352;
+const UNIFORM_BYTES: usize = 352 + 12 * 16;
 impl Pass {
     pub async fn new(
         canvas: &HtmlCanvasElement,
@@ -145,6 +146,7 @@ impl Pass {
             feet: [0.; 4],
             plane: [0.; 5],
             strip: [0.; 4],
+            phosphor: [[0.; 4]; 12],
         })
     }
     pub fn geometry(&mut self, m: &geometry::Mesh) {
@@ -169,6 +171,7 @@ impl Pass {
         self.bounds = [m.split as u32, m.actor as u32, m.count() as u32];
         self.feet = m.feet;
         self.strip = m.strip;
+        self.phosphor = m.phosphor;
         self.plane = m.plane;
     }
     pub fn replace(&mut self, unit: usize, img: &image::RgbaImage) {
@@ -255,6 +258,7 @@ impl Pass {
         let mut values = [0f32; UNIFORM_BYTES / 4];
         values[80..84].copy_from_slice(&self.plane[..4]);
         values[84..88].copy_from_slice(&self.strip);
+        values[88..].copy_from_slice(self.phosphor.as_flattened());
         values[76..80].copy_from_slice(&s.daylight.get());
         values[..16].copy_from_slice(&camera.projection);
         values[16..32].copy_from_slice(&camera.view);

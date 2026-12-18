@@ -73,15 +73,19 @@ pub(crate) fn collapse(video: &HtmlVideoElement) {
             && current(&d).is_some()
             && current(&d) == d.document_element()
         {
-            for name in ["exitFullscreen", "webkitExitFullscreen"] {
-                if let Ok(method) = js_sys::Reflect::get(&d, &name.into())
-                    && let Some(f) = method.dyn_ref::<js_sys::Function>()
-                    && let Ok(result) = f.call0(&d)
-                {
-                    settle(result, None);
-                    break;
-                }
-            }
+            exit_page(&d);
+        }
+    }
+}
+
+fn exit_page(d: &web_sys::Document) {
+    for name in ["exitFullscreen", "webkitExitFullscreen"] {
+        if let Ok(method) = js_sys::Reflect::get(&d, &name.into())
+            && let Some(f) = method.dyn_ref::<js_sys::Function>()
+            && let Ok(result) = f.call0(&d)
+        {
+            settle(result, None);
+            break;
         }
     }
 }
@@ -93,35 +97,96 @@ fn request_screen(video: &HtmlVideoElement) {
     if current(&d).is_some() || video.has_attribute(REQUEST) {
         return;
     }
-    let Some(root) = d.document_element() else {
-        return;
-    };
+    let _ = video.set_attribute(REQUEST, "");
+    if let Some(result) = request_page(&d, true) {
+        settle(result, Some(video.clone()));
+    } else {
+        let _ = video.remove_attribute(REQUEST);
+    }
+}
+
+fn request_page(d: &web_sys::Document, legacy: bool) -> Option<wasm_bindgen::JsValue> {
+    let root = d.document_element()?;
     let options = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&options, &"navigationUI".into(), &"hide".into());
     for name in ["requestFullscreen", "webkitRequestFullscreen"] {
         if let Ok(method) = js_sys::Reflect::get(&root, &name.into())
             && let Some(f) = method.dyn_ref::<js_sys::Function>()
         {
-            let _ = video.set_attribute(REQUEST, "");
             let result = if name == "requestFullscreen" {
                 f.call1(&root, &options)
-            } else {
+            } else if legacy {
                 f.call0(&root)
+            } else {
+                continue;
             };
             if let Ok(result) = result {
-                settle(result, Some(video.clone()));
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+// A live channel needs an asynchronous playback grant. Keep ownership of
+// the fullscreen request with that grant until the decoder takes it over.
+// Dropping a failed or cancelled tune also handles a late browser reply.
+pub(crate) struct ChannelLaunch(Option<wasm_bindgen_futures::JsFuture>);
+impl ChannelLaunch {
+    pub(crate) fn request() -> Option<Self> {
+        let d = web_sys::window()?.document()?;
+        if !touch_activation() || current(&d).is_some() {
+            return None;
+        }
+        let reply = request_page(&d, false)?
+            .dyn_into::<js_sys::Promise>()
+            .ok()?;
+        Some(Self(Some(reply.into())))
+    }
+    pub(crate) fn attach(mut self, v: &HtmlVideoElement) {
+        self.finish(Some(v.clone()));
+    }
+    fn finish(&mut self, v: Option<HtmlVideoElement>) {
+        let Some(reply) = self.0.take() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            if reply.await.is_err() {
                 return;
             }
-            let _ = video.remove_attribute(REQUEST);
-        }
+            let Some(d) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            if current(&d).is_none() || current(&d) != d.document_element() {
+                return;
+            }
+            if let Some(video) = v.filter(|v| v.is_connected()) {
+                let _ = video.set_attribute(OWNER, "");
+            } else {
+                exit_page(&d);
+            }
+        });
+    }
+}
+impl Drop for ChannelLaunch {
+    fn drop(&mut self) {
+        self.finish(None);
     }
 }
 
 // Spend a touch activation while the decoder is being started, before
 // metadata and the room assets arrive. Autoplay has no such activation.
 pub(crate) fn launch(video: &HtmlVideoElement) {
-    let Some(w) = web_sys::window() else { return };
-    if w.match_media("(any-pointer: coarse) and (display-mode: browser)")
+    if touch_activation() {
+        request_screen(video);
+    }
+}
+
+fn touch_activation() -> bool {
+    let Some(w) = web_sys::window() else {
+        return false;
+    };
+    w.match_media("(any-pointer: coarse) and (display-mode: browser)")
         .ok()
         .flatten()
         .is_some_and(|m| m.matches())
@@ -130,9 +195,6 @@ pub(crate) fn launch(video: &HtmlVideoElement) {
             .ok()
             .and_then(|v| v.as_bool())
             == Some(true)
-    {
-        request_screen(video);
-    }
 }
 
 pub(crate) fn expand(video: &HtmlVideoElement) {

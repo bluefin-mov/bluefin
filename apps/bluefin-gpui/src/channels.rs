@@ -265,6 +265,8 @@ pub struct Directory {
     pub schedule: Option<host::Pending>,
     pub next: Option<String>,
     plan: Option<(Tile, host::Pending)>,
+    #[cfg(target_family = "wasm")]
+    launch: Option<host::television::ChannelLaunch>,
     batch: Vec<String>,
     delay: Option<instance::Job<()>>,
 }
@@ -547,10 +549,18 @@ impl Directory {
         input["channelId"] = json!(t.id);
         let job = host::directory(input)?;
         self.plan = Some((t, job));
+        #[cfg(target_family = "wasm")]
+        if self.launch.is_none() {
+            self.launch = host::television::ChannelLaunch::request();
+        }
         Ok(())
     }
     pub fn cancel_tuning(&mut self) {
-        self.plan = None
+        self.plan = None;
+        #[cfg(target_family = "wasm")]
+        {
+            self.launch = None;
+        }
     }
     pub fn listing_pending(&self, id: &str) -> bool {
         self.schedule.is_some() && self.batch.iter().any(|channel| channel == id)
@@ -639,6 +649,8 @@ impl Bluefin {
         let Some(res) = job.poll() else { return };
         let mut channel = tile.clone();
         dir.plan = None;
+        #[cfg(target_family = "wasm")]
+        let launch = dir.launch.take();
         let result = res.and_then(|mut v| {
             let p = host::preferences()?;
             verified(&p, &channel, &v)?;
@@ -656,6 +668,10 @@ impl Bluefin {
         });
         match result {
             Ok(player) => {
+                #[cfg(target_family = "wasm")]
+                if let Some(request) = launch {
+                    request.attach(&player.0);
+                }
                 channel.plan = Value::Null;
                 self.player = Some(instance::Player::Public(player));
                 self.playing = Some(channel);

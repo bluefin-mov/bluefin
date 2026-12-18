@@ -174,9 +174,9 @@ video surface. The AR view places the cabinet in front of you.
 **Lighting** adjusts the room lights and color. **Auto dim** lowers
 the house lights for playback and restores them on pause. A separate
 slider sets picture lighting for this TV during the session. **Video LEDs**
-follows the picture edges on flat panels, including the lower rail and
-side coves in City OLED. **Tube glow** adjusts the light from a CRT and
-its softer rear spill. **Screen bounce** adjusts the light reflected
+follows the picture edges on flat panels, including the strip on the
+console below the City OLED and the side coves. **Tube glow** adjusts
+the light cast by the curved glass and the softer spill behind the set. **Screen bounce** adjusts the light reflected
 from the theater screen. The controls affect the virtual rooms only.
 
 The city lights follow local time independently of the room dimmer.
