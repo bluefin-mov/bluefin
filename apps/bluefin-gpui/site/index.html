@@ -20,6 +20,14 @@
 </head>
 <body>
   <video id="media" controls playsinline hidden></video>
+  <div id="update" hidden>
+    <button type="button">Update Bluefin</button>
+    <button type="button" aria-label="Update on next launch">Later</button>
+  </div>
+  <div id="playback-notice" hidden>
+    <span role="status" aria-atomic="true"></span>
+    <button type="button" aria-label="Dismiss playback message">×</button>
+  </div>
   <div id="media-status" role="status"></div>
   <main id="gate">
     <div class="welcome">

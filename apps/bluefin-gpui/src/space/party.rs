@@ -329,7 +329,7 @@ impl Party {
         } else {
             if b.len() < 33 + COUNT * 7
                 || !(1..COUNT).contains(&(b[0] as usize))
-                || b[1] as usize >= if s.screen { OPTIONS } else { 10 }
+                || b[1] as usize >= if s.screen { TELEVISIONS.len() } else { 10 }
             {
                 return false;
             }

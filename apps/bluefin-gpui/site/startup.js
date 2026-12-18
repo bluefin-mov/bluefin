@@ -20,16 +20,54 @@ async function trusted(bytes, manifest) {
 
 async function cached(manifest) {
   const entry = await (await caches.open(cacheName)).match(cacheKey)
-  if (!entry || entry.headers.get('X-Bluefin-Digest') !== manifest.digest) return
-  const bytes = await receive(entry, manifest.size)
-  if (await trusted(bytes, manifest)) return bytes
+  if (!entry) return
+  const digest = entry.headers.get('X-Bluefin-Digest')
+  const source = [manifest, manifest.delta?.base].find(m => m && (digest === m.digest || digest === m.raw))
+  if (!source) return
+  const raw = digest === source.raw
+  const size = raw ? source.unpacked : source.size
+  const bytes = await receive(entry, size)
+  if (await trusted(bytes, {size,digest})) return {bytes, raw, source}
 }
 
-async function remember(bytes, manifest) {
+async function remember(bytes, digest) {
   const cache = await caches.open(cacheName)
   await cache.put(cacheKey, new Response(bytes, {
-    headers: { 'X-Bluefin-Digest':manifest.digest, 'Content-Type':'application/octet-stream' }
+    headers: { 'X-Bluefin-Digest':digest, 'Content-Type':'application/octet-stream' }
   }))
+}
+
+function inflate(bytes, size) {
+  return receive(new Response(new Response(bytes).body.pipeThrough(new DecompressionStream('gzip'))),size)
+}
+
+// Patch into a separate, bounded buffer. Never write partial data over the
+// last working version. The resulting Wasm must match this release exactly.
+async function upgrade(hit, manifest, signal, progress) {
+  const patch = manifest.delta
+  const response = await timed(fetch(new URL('update.bin',file), {
+    credentials:'omit', mode:'same-origin', redirect:'error', signal
+  }), 12000)
+  const data = await receive(response,patch.size,progress)
+  if (!await trusted(data,patch)) throw Error('Invalid update')
+  const base = hit.raw ? hit.bytes : await inflate(hit.bytes,hit.source.unpacked)
+  const edits = await inflate(data,patch.unpacked)
+  const view = new DataView(edits.buffer)
+  const bytes = new Uint8Array(manifest.unpacked)
+  let pos = 0, end = 0
+  const word = () => { const n = view.getUint32(pos,true); pos += 4; return n }
+  while (pos < edits.length) {
+    const size = word()
+    bytes.set(edits.subarray(pos,pos+size),end)
+    pos += size
+    end += size
+    const start = word(), count = word()
+    if (start+count > base.length) throw Error('Invalid copy')
+    bytes.set(base.subarray(start,start+count),end)
+    end += count
+  }
+  if (end !== bytes.length || !await trusted(bytes,{size:end,digest:manifest.raw})) throw Error('Incomplete update')
+  return {bytes,raw:true}
 }
 
 // Size comes from the build, never from the response. A slow, advancing
@@ -60,8 +98,16 @@ async function receive(response, size, progress) {
 
 async function binary(manifest, signal, progress, retry) {
   // Storage is optional. A broken cache must never prevent a network start.
-  const hit = await timed(cached(manifest), 650).catch(() => null)
-  if (hit) return hit
+  const hit = await timed(cached(manifest), 2500).catch(() => null)
+  if (hit?.source === manifest) return hit
+  if (hit && !retry) {
+    try {
+      const updated = await upgrade(hit,manifest,signal,progress)
+      signal.throwIfAborted()
+      void remember(updated.bytes,manifest.raw).catch(() => {})
+      return updated
+    } catch {} // Missing, interrupted or invalid delta. Fetch a verified full copy.
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted()
     const request = new AbortController()
@@ -75,8 +121,8 @@ async function binary(manifest, signal, progress, retry) {
       }), 12000)
       const bytes = await receive(response, manifest.size, progress)
       if (!await timed(trusted(bytes, manifest), 5000)) throw Error('Invalid binary')
-      void remember(bytes, manifest).catch(() => {})
-      return bytes
+      void remember(bytes, manifest.digest).catch(() => {})
+      return {bytes,raw:false}
     } catch (error) {
       abort()
       if (attempt || signal.aborted) throw error
@@ -88,7 +134,8 @@ async function binary(manifest, signal, progress, retry) {
 
 // Compile before calling the generated bindings. Only a compiled, verified
 // module can start GPUI and there can be only one window per document.
-async function compile(bytes, size) {
+async function compile({bytes,raw:unpacked}, size) {
+  if (unpacked) return timed(WebAssembly.compile(bytes),18000)
   const decompress = () => new Response(bytes).body.pipeThrough(new DecompressionStream('gzip'))
   if (WebAssembly.compileStreaming) {
     try {

@@ -21,11 +21,11 @@ pub(super) fn gradient(
 
 pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
     let (tint, alpha) = if selected {
-        (PERIWINKLE, 165)
+        (PERIWINKLE, 151)
     } else if ink == NAVY {
-        (SILVER, 69)
+        (SILVER, 59)
     } else {
-        (SILVER, 26)
+        (SILVER, 20)
     };
     let color = rgba((tint << 8) | alpha);
     let pane = div().absolute().inset_0().rounded(px(radius));
@@ -34,11 +34,11 @@ pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
     #[cfg(target_family = "wasm")]
     return pane
         .border_1()
-        .border_color(rgba((SILVER << 8) | 50))
+        .border_color(rgba(((if ink == NAVY { NAVY } else { PAPER }) << 8) | 46))
         .bg(linear_gradient(
-            150.,
-            linear_color_stop(rgba((tint << 8) | (alpha + 20)), 0.),
-            linear_color_stop(color, 1.),
+            154.,
+            linear_color_stop(rgba((tint << 8) | (alpha + 36)), 0.),
+            linear_color_stop(color, 0.78),
         ));
     #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
     return lens(pane, radius, color);
@@ -58,9 +58,9 @@ pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
     {
         let light = ink == NAVY;
         let tint = if light {
-            (PAPER << 8) | 198
+            (PAPER << 8) | 174
         } else {
-            (NAVY << 8) | 177
+            (NAVY << 8) | 148
         };
         let pane = div().absolute().inset_0().rounded(px(radius));
         lens(pane, radius, rgba(tint)).child(
@@ -69,11 +69,11 @@ pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
                 .inset_0()
                 .rounded(px(radius))
                 .border_1()
-                .border_color(rgba((SILVER << 8) | 60))
+                .border_color(rgba((SILVER << 8) | 32))
                 .bg(linear_gradient(
                     149.,
-                    linear_color_stop(rgba((SILVER << 8) | 36), 0.),
-                    linear_color_stop(rgba((SILVER << 8) | 16), 1.),
+                    linear_color_stop(rgba((PAPER << 8) | 23), 0.),
+                    linear_color_stop(rgba((SILVER << 8) | 5), 1.),
                 )),
         )
     }
@@ -174,8 +174,15 @@ pub(super) fn moving_glass(radius: f32, ink: u32, offset: f32, cx: &App) -> gpui
     } else {
         (offset / 96.).sin()
     };
-    let edge = rgba((SILVER << 8) | (40. + 14. * phase) as u32);
-    glass(radius, ink, false).child(
+    let edge = rgba((PAPER << 8) | (28. + 16. * phase) as u32);
+    // At rest the header sits over an empty margin. Only copy its
+    // backdrop once content actually passes under the floating group.
+    let pane = if offset.abs() > 0.5 {
+        navigation(radius, ink)
+    } else {
+        glass(radius, ink, false)
+    };
+    pane.child(
         div()
             .absolute()
             .inset_0()

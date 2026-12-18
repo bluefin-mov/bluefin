@@ -102,36 +102,36 @@ pub(super) async fn model() -> Option<Vec<u8>> {
 
 #[cfg(target_family = "wasm")]
 pub(super) async fn resource(file: &str) -> Option<Vec<u8>> {
-    use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
-    let window = web_sys::window()?;
     #[cfg(feature = "static-site")]
-    let path = {
-        let css = window
-            .document()?
-            .get_element_by_id("bluefin-theme")?
-            .get_attribute("href")?;
-        let id = css.strip_prefix("/assets/")?.strip_suffix("/style.css")?;
-        if id.len() != 24 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return None;
+    let buffer = {
+        use wasm_bindgen::prelude::*;
+        #[wasm_bindgen]
+        extern "C" {
+            #[wasm_bindgen(js_name = bluefinRoomAsset)]
+            fn asset(name: &str) -> js_sys::Promise;
         }
-        format!("/assets/{id}/{file}")
+        JsFuture::from(asset(file)).await.ok()?
     };
     #[cfg(not(feature = "static-site"))]
-    let path = format!("./{file}");
-    let init = web_sys::RequestInit::new();
-    init.set_credentials(web_sys::RequestCredentials::Omit);
-    init.set_redirect(web_sys::RequestRedirect::Error);
-    init.set_mode(web_sys::RequestMode::SameOrigin);
-    let response = JsFuture::from(window.fetch_with_str_and_init(&path, &init))
-        .await
-        .ok()?
-        .dyn_into::<web_sys::Response>()
-        .ok()?;
-    if !response.ok() {
-        return None;
-    }
-    let buffer = JsFuture::from(response.array_buffer().ok()?).await.ok()?;
+    let buffer = {
+        use wasm_bindgen::JsCast;
+        let window = web_sys::window()?;
+        let path = format!("./{file}");
+        let init = web_sys::RequestInit::new();
+        init.set_credentials(web_sys::RequestCredentials::Omit);
+        init.set_redirect(web_sys::RequestRedirect::Error);
+        init.set_mode(web_sys::RequestMode::SameOrigin);
+        let response = JsFuture::from(window.fetch_with_str_and_init(&path, &init))
+            .await
+            .ok()?
+            .dyn_into::<web_sys::Response>()
+            .ok()?;
+        if !response.ok() {
+            return None;
+        }
+        JsFuture::from(response.array_buffer().ok()?).await.ok()?
+    };
     let bytes = js_sys::Uint8Array::new(&buffer);
     let maximum = if file == "furnishings.bin" {
         1048576

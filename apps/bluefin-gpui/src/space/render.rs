@@ -588,7 +588,15 @@ impl Renderer {
         };
         // Bound the long axis of the perspective frustum. An unbounded
         // field of view turned straight rooms into a fisheye at wide zoom.
-        let f = (nominal * s.zoom.get()).max(0.805 * aspect.max(1.));
+        let mut f = (nominal * s.zoom.get()).max(0.805 * aspect.max(1.));
+        // A wide projection screen can extend past both edges on a phone.
+        // Fit its physical width at the seated position, allowing manual zoom.
+        if s.theater() && aspect < 0.85 {
+            let [_, _, z, width, _] = self.plane;
+            let distance = geometry::seat(s.room_id())[2] + 1.59 - z;
+            let fit = 1.78 * distance * aspect / width.max(0.1);
+            f = (0.96_f32.min(fit) * s.zoom.get()).max(fit.min(0.65));
+        }
         let [yaw, pitch] = s.look.get();
         let (a, b) = yaw.sin_cos();
         let (c, d) = pitch.sin_cos();

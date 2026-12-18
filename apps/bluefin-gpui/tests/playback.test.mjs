@@ -121,3 +121,87 @@ test('AirPlay opens once on the active public element and never on a previous pl
   assert.deepEqual(calls, [receiver, movie])
   assert.equal(prompts(), 0)
 })
+
+function feedback(t) {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const message = {textContent:''}
+  const close = new EventTarget()
+  const notice = {hidden:true, querySelector:key => key === 'button' ? close : message}
+  const browser = {navigator:{}, document:{getElementById:key => key === 'playback-notice' && notice}}
+  const api = controls(browser)
+  const attach = () => {
+    const v = Object.assign(new EventTarget(), {
+      paused:false, currentTime:0, readyState:0, isConnected:true,
+      hasAttribute(name) {return !!this[name]},
+      emit(type) {this.dispatchEvent(new Event(type))}
+    })
+    api.attach(v,'Title','',false)
+    return v
+  }
+  return {api, attach, message, notice, close, tick:ms=>t.mock.timers.tick(ms)}
+}
+
+test('a decoder retry and an arbitrarily slow stream never become a terminal error', t => {
+  const {attach,message,notice,tick} = feedback(t)
+  const v = attach()
+  v.error = {code:4}
+  v.emit('error')
+  // The native fallback clears the error in the same event dispatch.
+  v.error = null
+  v.emit('emptied')
+  v.emit('loadstart')
+  tick(100)
+  assert(notice.hidden)
+  tick(120000)
+  assert.equal(message.textContent,'Loading…')
+  v.readyState = 3
+  v.emit('canplay')
+  assert(notice.hidden)
+  v.currentTime = 12
+  v.readyState = 1
+  v.emit('waiting')
+  tick(1000)
+  assert.equal(message.textContent,'Buffering…')
+  v.emit('playing')
+  assert(notice.hidden)
+  v.emit('stalled')
+  v.emit('pause')
+  tick(5000)
+  assert(notice.hidden)
+})
+
+test('HLS recovery, terminal errors, dismissal and ownership are independent of Media Session', t => {
+  const {api,attach,notice,close,tick} = feedback(t)
+  const v = attach()
+  v['data-hls-managed'] = true
+  v.error = {code:3}
+  v.emit('error')
+  tick(1)
+  assert(notice.hidden)
+  v['data-stream-failed'] = true
+  v.emit('error')
+  tick(5)
+  assert(!notice.hidden && !close.hidden)
+  close.dispatchEvent(new Event('click'))
+  assert(notice.hidden)
+  v.emit('error')
+  tick(5)
+  assert(!notice.hidden)
+  v.emit('playing')
+  assert(notice.hidden)
+  v.emit('error')
+  const next = attach()
+  next.emit('playing')
+  v.emit('error')
+  tick(1000)
+  assert(notice.hidden)
+  next.error = {code:1}
+  next.emit('error')
+  tick(1000)
+  assert(notice.hidden)
+  next.error = {code:2}
+  next.emit('error')
+  api.clear(next)
+  tick(1000)
+  assert(notice.hidden)
+})

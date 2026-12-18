@@ -26,6 +26,9 @@ video[data-room-plane][data-edge-light]:not(:fullscreen):not([data-native-player
 
 #bf-room {position:fixed;inset:0;z-index:36;touch-action:none;overflow:hidden}
 #bf-room canvas {display:block!important;width:100%!important;height:100%!important;position:absolute!important;inset:0!important;cursor:grab;touch-action:none;opacity:0;transition:opacity .26s}
+#bf-room[data-loading] {visibility:hidden;pointer-events:none}
+body:has(#bf-room[data-loading]) #bf-tv [data-action=room] {font-size:0}
+body:has(#bf-room[data-loading]) #bf-tv [data-action=room]::after {content:"Cancel 3D";font-size:11px}
 #bf-room[data-ready] canvas {opacity:1}
 #bf-room canvas:active {cursor:grabbing}
 #bf-room:not([data-tv]) [data-tv],#bf-room[data-tv] [data-radio],#bf-room:not([data-tv]) :is([data-key=cc],[data-key=expand]),#bf-room:not([data-ready]) .deck,#bf-room[data-theater] [data-key=spin],#bf-room[data-party] .bar {display:none}
@@ -49,7 +52,7 @@ video[data-room-plane][data-edge-light]:not(:fullscreen):not([data-native-player
 #bf-room:not([data-ready]) .guide,#bf-room:not([data-seated]) .guide span,#bf-room:is([data-explored],[data-edit]) .guide span,#bf-room:not([data-offset]) .guide button,#bf-room[data-edit] .guide button {display:none}
 @keyframes bf-hint {0%,79% {opacity:1}100% {opacity:0}}
 @media(prefers-reduced-motion:reduce) {#bf-room .guide span {animation-timing-function:step-end}#bf-room canvas {transition:none}}
-#bf-room:not([data-ready]) .head :is(.picker,.outputs),#bf-room:not([data-ready]) [data-key=minimize],#bf-room[data-ready][data-tv]:not([data-sing]) .head [data-key=close],#bf-room[data-sing] :is([data-key=minimize],[data-key=flat],[data-key=oled]) {display:none}
+#bf-room:not([data-ready]) .head :is(.picker,.outputs),#bf-room:not([data-ready]) [data-key=minimize],#bf-room[data-ready][data-tv]:not([data-sing]) .head [data-key=close],#bf-room[data-sing] :is([data-key=minimize],[data-key=flat],[data-key=oled],[data-key=den]) {display:none}
 #bf-room .head [data-key=minimize] {touch-action:none;cursor:grab}
 #bf-room[data-pulling] .head [data-key=minimize] {cursor:grabbing}
 @media(prefers-reduced-motion:no-preference){
@@ -109,12 +112,12 @@ video[data-room-plane][data-edge-light]:not(:fullscreen):not([data-native-player
   <div class="deck">
     <!--transport-->
     <div class="tray" id="room-picture" hidden>
-      <div class="row"><button data-tv data-key="match" title="Match video aspect">Auto</button><button class="step" data-key="reverse" aria-label="Previous room">‹</button><button data-tv data-key="oled">OLED</button><button class="step" data-key="next" aria-label="Next room">›</button><button data-key="spin">Rear</button></div>
+      <div class="row"><button data-tv data-key="match" title="Match video aspect">Auto</button><button class="step" data-key="reverse" aria-label="Previous room">‹</button><button data-tv data-key="den">’70s den</button><button data-tv data-key="oled">City OLED</button><button class="step" data-key="next" aria-label="Next room">›</button><button data-key="spin">Rear</button></div>
       <div class="row" data-tv><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button></div>
     </div>
     <div class="tray" id="room-view" hidden>
-      <div class="row"><button data-key="far">Step back</button><button data-key="home">Center</button><button data-key="near">Closer</button></div>
-      <div class="row"><button data-tv data-key="flat">Simple player</button><button data-key="walk">Walk around</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
+      <div class="row"><button data-key="far">Step back</button><button data-key="home">Center</button><button data-key="skyline" hidden>City view</button><button data-key="near">Closer</button></div>
+      <div class="row"><button data-tv data-key="flat">2D room</button><button data-key="walk">Walk around</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
     </div>
     <div class="tray" id="room-lighting" hidden>
       <div class="row"><button data-key="power">Lights</button><button data-key="fade">Auto dim</button><button class="step" data-key="dim" aria-label="Dim room">−</button><button class="step" data-key="bright" aria-label="Brighten room">+</button></div>

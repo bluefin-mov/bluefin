@@ -61,7 +61,33 @@ canvas { display: block }
 }
 svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; width: 1.22em; height: 1.22em; flex: none }
 #media:not([hidden]) { position: fixed; left: 0; top: calc(50% + (env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 2); transform: translateY(-50%); width: 100%; height: auto; max-height: calc(100% - 136px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); object-fit: contain; z-index: 10; background: var(--navy) }
-#media-status:not(:empty) { position: fixed; bottom: calc(80px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); width: min(90%, 32rem); padding: 12px 16px; border: 1px solid var(--edge); border-radius: 16px; text-align: center; z-index: 11; color: var(--silver); background: var(--navy) }
+#update, #media-status:not(:empty), #playback-notice {
+  position: fixed; z-index: 40; left: 50%; transform: translateX(-50%);
+  bottom: calc(80px + env(safe-area-inset-bottom)); width: max-content; max-width: min(90%,32rem);
+  padding: 12px 18px; text-align: center; color: #eef3fa; background: var(--navy);
+  border: 1px solid #eef3fa40; border-top-color: #eef3fa78; border-radius: 26px;
+  box-shadow: 0 6px 24px #02091340, inset 0 1px 2px #eef3fa21;
+}
+#playback-notice {
+  top: 42%; bottom: auto; transform: translate(-50%,-50%); pointer-events: none;
+  display: flex; align-items: center; gap: 6px; font-size: .9rem; font-weight: 550;
+}
+#update { top: max(8px,env(safe-area-inset-top)); bottom: auto; padding: 2px 8px; font-size: .9rem }
+#update button { color: inherit; border-radius: 24px; padding: 0 12px }
+#update button:last-child { color: #d3dcf5 }
+#playback-notice:has(button:not([hidden])) { padding: 5px 5px 5px 16px }
+#playback-notice button {
+  flex: none; pointer-events: auto; width: 44px; border-radius: 50%; color: inherit;
+  background-color: #eef3fa25; font: 500 24px/1 system-ui;
+}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
+  @media not (prefers-reduced-transparency:reduce) {
+    #update, #media-status:not(:empty), #playback-notice {
+      background: linear-gradient(155deg,#eef3fa21,transparent 48%),#071828ae;
+      -webkit-backdrop-filter: saturate(155%) blur(16px); backdrop-filter: saturate(155%) blur(16px);
+    }
+  }
+}
 #gate {
   position: fixed; inset: 0; z-index: 12;
   height: 100%; height: 100dvh; overflow: auto; isolation: isolate;
@@ -105,7 +131,8 @@ button {
 }
 .actions button, .done {
   min-height: 54px; border-radius: 17px; padding: .72rem;
-  background: #8088a518; border: 1px solid var(--edge);
+  background: linear-gradient(155deg,#eef3fa15,transparent 60%),#8088a518; border: 1px solid var(--edge);
+  box-shadow: inset 0 1px 1px #eef3fa35, 0 4px 14px #07182814;
   letter-spacing: -.012em; font-weight: 590;
 }
 @supports (corner-shape: superellipse(1.5)) {
@@ -205,10 +232,19 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
   max-height: calc(100dvh - max(12px,env(safe-area-inset-top)) - max(12px,env(safe-area-inset-bottom)));
   border-radius: 29px;
   background: linear-gradient(153deg,var(--tile),transparent 52%),var(--paper);
+  box-shadow: inset 0 1px 1px #eef3fa42, 0 14px 44px #02091335;
   text-align: center;
   scrollbar-width: thin;
   overflow-y: auto;
   -webkit-user-select: text; user-select: text
+}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
+  @media not (prefers-reduced-transparency:reduce) {
+    #connect-dialog {
+      background-color: color-mix(in srgb,var(--paper) 83%,transparent);
+      -webkit-backdrop-filter: saturate(145%) blur(22px); backdrop-filter: saturate(145%) blur(22px);
+    }
+  }
 }
 #connect-dialog header, #connect-dialog .edit, #connect-dialog .tools {
   display:flex; align-items:center; gap:8px;

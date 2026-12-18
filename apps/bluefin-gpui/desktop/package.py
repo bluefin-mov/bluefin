@@ -15,7 +15,7 @@ types = {'.gz':'application/gzip','.svg':'image/svg+xml','.webp':'image/webp','.
          '.woff2':'font/woff2','.bin':'application/octet-stream','':'text/plain'}
 player = bytearray()
 for path in sorted(root.rglob('*')):
-    if not path.is_file() or path.name in ('_headers', 'source.tar.gz', 'desktop.bin'):
+    if not path.is_file() or path.name in ('_headers', 'source.tar.gz', 'desktop.bin', 'update.bin'):
         continue
     key = ('/' + path.relative_to(root).as_posix()).encode()
     data = path.read_bytes()

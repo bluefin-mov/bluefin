@@ -1,6 +1,8 @@
 //! Shared lighting controls for receivers and video players. The
 //! picture always occupies an unobstructed, aspect-fitted native video plane.
 use super::*;
+#[cfg(target_family = "wasm")]
+mod seat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Display {
@@ -180,6 +182,8 @@ fn fit(width: f32, height: f32, ratio: f32) -> (f32, f32) {
 const HUES: [u32; 5] = [0xffa75b, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
 pub(super) struct Room {
     #[cfg(target_family = "wasm")]
+    seat: seat::Seat,
+    #[cfg(target_family = "wasm")]
     pub(super) studio: crate::turntable::Studio,
     pub output_help: bool,
     pub environment: listening::Environment,
@@ -215,6 +219,8 @@ pub(super) struct Room {
 impl Default for Room {
     fn default() -> Self {
         Self {
+            #[cfg(target_family = "wasm")]
+            seat: Default::default(),
             environment: Default::default(),
             #[cfg(target_family = "wasm")]
             gallery: None,
@@ -357,6 +363,23 @@ impl Room {
             .position(|view| *view == self.view)
             .unwrap_or_default()
     }
+    // One identity for the native decoder backdrop and the interactive scene.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn television(&self) -> usize {
+        self.edition.unwrap_or_else(|| {
+            if !self.manual && self.view == Display::Panel {
+                10
+            } else {
+                self.skin_index()
+            }
+        })
+    }
+    #[cfg(target_family = "wasm")]
+    pub(super) fn choose(&mut self, index: usize) {
+        let base = [0, 1, 2, 3, 4, 5, 0, 5, 4, 1, 1][index];
+        self.change(base as isize - self.skin_index() as isize);
+        self.edition = (index >= 6).then_some(index);
+    }
     pub(super) fn heritage(&self) -> bool {
         self.view == Display::Heritage
     }
@@ -433,6 +456,10 @@ impl Room {
             #[cfg(target_family = "wasm")]
             {
                 self.edition = None;
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                self.seat = Default::default();
             }
             self.current = id.to_owned();
         }
@@ -597,8 +624,7 @@ impl Bluefin {
         let _ = w;
         self.video_element().is_some_and(|v| {
             v.get_attribute("data-native-player").as_deref() != Some("inline")
-                && !v.has_attribute("data-stream-failed")
-                && v.error().is_none()
+                && !host::playback_failed(&v)
         })
     }
     #[cfg(target_family = "wasm")]

@@ -29,6 +29,21 @@ module on standard input and writes gzip to standard output. For example,
 a wrapper can run `libdeflate-gzip -12 -c`. Packaging checks the decoded
 bytes against the original module before writing the release.
 
+## Incremental releases
+
+Set `BLUEFIN_PREVIOUS_WASM` to the previous public build’s
+`bluefin.wasm.bin` when building an update. The packager compares the
+decompressed modules, emits a compressed patch when it saves at least
+15%, and always ships the complete player for new installations and
+recovery. Run `node tests/atomic-update.mjs <previous-site> <new-site>`
+to check the upgrade, warm reload, and damaged patch fallback.
+
+Publish the index, manifest and versioned assets together. The app checks
+for a release when it becomes visible and every five minutes while open.
+At the idle sign-in screen it refreshes automatically. An unlocked session
+can choose **Update Bluefin** or **Later** without interrupting playback.
+The next launch uses the current release.
+
 ## Rust and browser boundaries
 
 Rust owns input, motion, layout and local media parsing. WebAssembly builds
@@ -110,11 +125,13 @@ TV fills the available viewport. Tap to reveal or hide the controls.
 Playback controls fade while you watch. For videos with a duration, use
 the timeline or skip ten seconds in either direction. When the first
 video frame arrives, Bluefin loads the matching interactive room. The
-simple player remains available if the room cannot load.
+fixed view plays while the room loads and remains available on failure.
+Choose **Cancel 3D** to keep the fixed view. **Rooms** retries the room.
 
 Drag anywhere on the picture to look around. Pinch or scroll to zoom.
 Tap **Center** to bring the TV back into view. Tap the room name at the
-top to choose any room, or use **Rooms → OLED** for the waterfront lounge.
+top to choose a TV, or use **Rooms → City OLED** and **Rooms → ’70s den**.
+In City OLED, **View → City view** turns toward the window.
 **Rooms → Auto** follows the decoded picture as the source changes.
 Portrait video opens in the studio, classic formats in the den,
 widescreen in OLED and scope formats in the auditorium. **Lighting**
@@ -145,10 +162,9 @@ arrow keys or WASD. On touch screens drag one finger to look around and
 two fingers to move. Choose **Sit down** to return to the same room and
 pinch to zoom. **Rear** turns the cabinet.
 
-**View → Simple player** switches video to a fixed view. Swipe horizontally
-to switch TVs or open **TV style** to adjust the picture. On a tube TV
-choose **Rotate** or **Move**, drag the set and tap **Done**. **Reset**
-restores the front view. Tap **Rooms** to look around again. The same
+**View → 2D room** switches to a portrait or landscape render of the
+same set. Swipe horizontally to switch TVs or open **TV style** to adjust
+the picture. Tap **Rooms** to look around again. The same
 media element keeps playing. Browser Back leaves an explicitly opened
 room and returns to the previous player.
 
@@ -214,11 +230,12 @@ document. In iPhone Safari, use **Share → Add to Home Screen** and enable
 
 ## Opening a profile
 
-After unlocking the profile, the browser verifies the size and
-SHA-256 of the compressed public player before decoding it. A single Cache
-Storage entry can hold the verified player between visits. Every read checks
-the current build digest again. Private preferences, library data and keys
-stay out of that cache. Cache access is optional.
+After unlocking the profile, the browser checks the size and SHA-256
+digest of a downloaded player or patch. Patched modules have a separate
+digest check before compilation. Cache Storage holds one verified player
+and a separate set of public room assets keyed by name and verified by
+content digest. Every cache read is checked. No profiles, credentials or
+media enter these caches. Storage is optional.
 
 The download meter counts received bytes. After 12 seconds without data the
 app retries once. Streaming compilation can fall back to buffered compilation

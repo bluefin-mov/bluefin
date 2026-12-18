@@ -3,16 +3,17 @@
 const players = new WeakMap()
 
 export async function startStream(video, source) {
+  stopStream(video)
+  video.setAttribute('data-hls-managed', '')
   const owner = {}
   players.set(video, owner)
-  const status = document.querySelector('#media-status')
   function failed() {
     if (players.get(video) !== owner) return
+    players.delete(video)
     owner.hls?.destroy()
-    owner.hls = undefined
+    video.removeAttribute('data-hls-managed')
     video.setAttribute("data-stream-failed", "")
     video.dispatchEvent(new Event("error"))
-    status.textContent = 'This stream is unavailable. Go back to try another title.'
   }
   try {
     const root = new URL(source)
@@ -36,7 +37,7 @@ export async function startStream(video, source) {
       if (!data.fatal || players.get(video) !== owner) return
       if (!recovered && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
         recovered = true
-        hls.recoverMediaError()
+        try { hls.recoverMediaError() } catch { failed() }
       } else failed()
     })
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -57,8 +58,8 @@ export async function startStream(video, source) {
 
 export function stopStream(video) {
   const owner = players.get(video)
-  if (!owner) { document.querySelector('#media-status').textContent = ''; return }
   players.delete(video)
-  owner.hls?.destroy()
-  document.querySelector('#media-status').textContent = ''
+  owner?.hls?.destroy()
+  video.removeAttribute('data-hls-managed')
+  video.removeAttribute('data-stream-failed')
 }
