@@ -223,6 +223,12 @@ size while the usable control area follows viewport and safe-area changes.
 The Home artwork can extend behind the status area. The header and tabs
 stay inside it. Installed web apps use the standalone viewport.
 
+Video rooms extend behind Safari’s floating bars. The controls stay
+inside the visible area. Starting video by touch also requests browser
+fullscreen when the browser permits it. Choose **Full screen TV** to
+bring the screen forward while keeping its proportions and room effects.
+Choose it again to return to the room. **Native** opens the device player.
+
 On browsers that expose the Fullscreen API, choose **Full screen** in
 **More**. This action includes native video and dialogs in the same
 document. In iPhone Safari, use **Share → Add to Home Screen** and enable

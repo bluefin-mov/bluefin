@@ -548,6 +548,9 @@ impl Player {
             // The viewer can still explicitly present the video fullscreen.
             Self::play(&video);
         }
+        if item.screen_media() && !video.hidden() {
+            television::launch(&video);
+        }
         Ok(Self(video, checkpoint, return_focus, radio))
     }
     pub fn toggle(&self) {

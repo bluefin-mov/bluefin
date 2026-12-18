@@ -98,6 +98,7 @@ impl Interior {
 struct Scene {
     root: HtmlElement,
     canvas: HtmlCanvasElement,
+    layout: Cell<Option<render::Layout>>,
     video: HtmlVideoElement,
     screen: bool,
     #[cfg(feature = "static-site")]
@@ -381,6 +382,18 @@ impl Scene {
             "data-expanded",
             television::expanded(&self.video),
         );
+        if let Some(b) = self.button("expand") {
+            let full = television::expanded(&self.video);
+            let _ = b.set_attribute("aria-pressed", if full { "true" } else { "false" });
+            let _ = b.set_attribute(
+                "aria-label",
+                if full {
+                    "Exit full screen TV"
+                } else {
+                    "Full screen TV"
+                },
+            );
+        }
         if let Some(b) = self.button("cc") {
             flag(
                 &b,
@@ -783,6 +796,23 @@ impl Scene {
         if self.closed.get() {
             return;
         }
+        if matches!(
+            kind.as_str(),
+            "resize" | "scroll" | "fullscreenchange" | "webkitfullscreenchange"
+        ) {
+            self.layout.set(None);
+            self.wake();
+            if kind != "resize"
+                || !event
+                    .target()
+                    .is_some_and(|t| t.is_instance_of::<HtmlVideoElement>())
+            {
+                if kind.ends_with("fullscreenchange") {
+                    self.sync();
+                }
+                return;
+            }
+        }
         if (kind == "error" && !host::playback_failed(&self.video))
             || (kind == "emptied" && self.video.has_attribute("data-hls-managed"))
         {
@@ -1044,6 +1074,9 @@ impl Scene {
                     flag(&self.root, "data-party", false)
                 }
                 "Escape" if self.root.has_attribute("data-edit") => self.tray("playback"),
+                "Escape" if self.screen && television::expanded(&self.video) => {
+                    television::collapse(&self.video);
+                }
                 "Escape" if self.screen && self.song.is_none() => send(Command::Minimize),
                 "Escape" => send(Command::Close),
                 " " if key.is_some() => return,
@@ -1094,7 +1127,14 @@ impl Scene {
                     });
                     self.tray(if active { "playback" } else { k });
                 }
-                "expand" => television::expand(&self.video),
+                "expand" => {
+                    if !television::expanded(&self.video) && self.party.borrow().is_none() {
+                        self.walk_mode.set(false);
+                        self.reset();
+                        self.spin.set(0.);
+                    }
+                    television::expand(&self.video);
+                }
                 "cc" => television::captions(&self.video),
                 "pip" => television::pip(&self.video, &self.root),
                 "rewind" | "forward" if !self.follower() && self.video.duration().is_finite() => {
@@ -1204,7 +1244,11 @@ impl Gallery {
         }
         let changed = s.lamp.replace(lamp) != lamp;
         let balance = s.auto_white.replace(white) != white;
-        if s.leds.replace(leds) != leds || changed || balance {
+        if s.leds.replace(leds) != leds
+            || changed
+            || balance
+            || s.root.has_attribute("data-expanded") != television::expanded(&s.video)
+        {
             s.sync();
             s.wake();
         }
@@ -1244,6 +1288,7 @@ impl Gallery {
         let scene = Rc::new(Scene {
             root,
             canvas,
+            layout: Cell::new(None),
             video: media.clone(),
             screen,
             #[cfg(feature = "static-site")]
@@ -1326,7 +1371,15 @@ impl Gallery {
                 .add_event_listener_with_callback(name, cb)
                 .ok()?;
         }
-        window.add_event_listener_with_callback("resize", cb).ok()?;
+        for kind in ["resize", "scroll"] {
+            window.add_event_listener_with_callback(kind, cb).ok()?;
+            if let Some(viewport) = window.visual_viewport() {
+                viewport.add_event_listener_with_callback(kind, cb).ok()?;
+            }
+        }
+        for kind in ["fullscreenchange", "webkitfullscreenchange"] {
+            d.add_event_listener_with_callback(kind, cb).ok()?;
+        }
         window
             .add_event_listener_with_callback("pagehide", cb)
             .ok()?;
@@ -1448,7 +1501,17 @@ impl Drop for Gallery {
             let _ = s.video.remove_event_listener_with_callback(name, cb);
         }
         if let Some(w) = web_sys::window() {
-            let _ = w.remove_event_listener_with_callback("resize", cb);
+            for kind in ["resize", "scroll"] {
+                let _ = w.remove_event_listener_with_callback(kind, cb);
+                if let Some(viewport) = w.visual_viewport() {
+                    let _ = viewport.remove_event_listener_with_callback(kind, cb);
+                }
+            }
+            if let Some(d) = w.document() {
+                for kind in ["fullscreenchange", "webkitfullscreenchange"] {
+                    let _ = d.remove_event_listener_with_callback(kind, cb);
+                }
+            }
             let _ = w.remove_event_listener_with_callback("pagehide", cb);
         }
         if s.pull.get().is_some() {

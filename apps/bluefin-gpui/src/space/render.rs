@@ -14,6 +14,96 @@ enum Driver {
     Gl(GlPass),
     Gpu(Box<gpu::Pass>),
 }
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    extent: [f32; 2],
+    picture: [f32; 4],
+}
+impl Layout {
+    fn measure(s: &Scene, w: f32, h: f32) -> Self {
+        // The room uses a stable document-sized backing on mobile Safari.
+        // Inset just the controls into the live visual viewport. Recompute
+        // on viewport events, never on individual movie frames.
+        let window = web_sys::window().unwrap();
+        let rect = s.canvas.get_bounding_client_rect();
+        // Safari sometimes keeps a keyboard-sized VisualViewport after
+        // the input mirror is disarmed. Conversely clientHeight can stay at
+        // the short, toolbar-visible height after rotating into landscape.
+        // innerHeight follows Safari's bars in both cases. Follow the visual
+        // viewport itself for real text editing and page zoom.
+        let document = s.root.owner_document().unwrap();
+        let root = document.document_element().unwrap();
+        let editing = document.active_element().is_some_and(|e| {
+            e.matches(
+                "input:not([type=range]),textarea:not([inputmode=none]),[contenteditable=true]",
+            )
+            .unwrap_or(false)
+        });
+        let (left, top, width, height) = match window.visual_viewport() {
+            Some(v)
+                if v.width() > 0.
+                    && v.height() > 0.
+                    && (editing || (v.scale() - 1.).abs() > 0.001 || v.offset_left() != 0.) =>
+            {
+                (v.offset_left(), v.offset_top(), v.width(), v.height())
+            }
+            _ => (
+                0.,
+                0.,
+                window
+                    .inner_width()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| *v > 0.)
+                    .unwrap_or_else(|| root.client_width() as f64),
+                window
+                    .inner_height()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| *v > 0.)
+                    .unwrap_or_else(|| root.client_height() as f64),
+            ),
+        };
+        let x = left - rect.left();
+        let y = top - rect.top();
+        let inset = [
+            x as f32,
+            y as f32,
+            w - (x + width) as f32,
+            h - (y + height) as f32,
+        ]
+        .map(|d| d.max(0.));
+        let [l, t, r, b] = inset;
+        let _ = s
+            .root
+            .style()
+            .set_property("--bf-controls", &format!("{t}px {r}px {b}px {l}px"));
+        // Padding is a probe for env(safe-area-inset-*). Absolute children
+        // still draw across the entire padding box, including the notch.
+        let mut safe = inset;
+        if let Ok(Some(style)) = window.get_computed_style(&s.root) {
+            for (edge, name) in safe.iter_mut().zip([
+                "padding-left",
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+            ]) {
+                *edge += style
+                    .get_property_value(name)
+                    .unwrap_or_default()
+                    .trim_end_matches("px")
+                    .parse::<f32>()
+                    .unwrap_or(0.);
+            }
+        }
+        let [x, y, right, bottom] = safe;
+        Self {
+            extent: [w, h],
+            picture: [x, y, (w - x - right).max(1.), (h - y - bottom).max(1.)],
+        }
+    }
+}
+
 pub struct Renderer {
     driver: Driver,
     set: Option<(usize, u32, bool)>,
@@ -612,15 +702,34 @@ impl Renderer {
             c.set_height(ch);
         }
 
-        let camera = camera::Camera::new(
+        let layout = s
+            .layout
+            .get()
+            .filter(|v| v.extent == [w, h])
+            .unwrap_or_else(|| {
+                let next = Layout::measure(s, w, h);
+                s.layout.set(Some(next));
+                next
+            });
+        let aspect = layout.picture[2] / layout.picture[3];
+        let mut camera = camera::Camera::new(
             s.room_id(),
             s.eye.get(),
             s.look.get(),
-            w / h,
+            aspect,
             s.zoom.get(),
             s.seated(),
             self.plane,
         );
+        if s.screen && s.seated() && television::expanded(&s.video) {
+            camera.focus(
+                self.plane,
+                aspect,
+                s.zoom.get(),
+                if s.tube() { 0.92 } else { 0.985 },
+            );
+        }
+        camera.viewport(layout.extent, layout.picture);
         if s.root.has_attribute("data-composite") {
             self.composite(s, w, h, &camera);
         }

@@ -110,14 +110,43 @@ impl Camera {
         }
     }
 
+    // The decoder and the GPU see the same off-axis frustum. Expand the
+    // scenery into the space under browser chrome without stretching the
+    // picture or moving the optical centre into an obscured area.
+    pub fn viewport(&mut self, [w, h]: [f32; 2], [x, y, width, height]: [f32; 4]) {
+        let sx = width / w;
+        let sy = height / h;
+        self.projection[0] *= sx;
+        self.projection[5] *= sy;
+        self.projection[8] = self.projection[8] * sx + 1. - (2. * x + width) / w;
+        self.projection[9] = self.projection[9] * sy + (2. * y + height) / h - 1.;
+    }
+
+    // A full-screen TV is a closer view through the same lens. The bezel,
+    // curved raster, reflections and any occluders stay on their own meshes.
+    pub fn focus(
+        &mut self,
+        [x, y, z, width, height]: [f32; 5],
+        aspect: f32,
+        zoom: f32,
+        margin: f32,
+    ) {
+        let distance = (self.eye[2] + 1.59 - z).max(0.01);
+        let f = 2. * margin * zoom * distance * (aspect / width).min(1. / height);
+        self.projection[0] = f / aspect;
+        self.projection[5] = f;
+        self.projection[8] = (x - self.eye[0]) * self.projection[0] / distance;
+        self.projection[9] = (y + 0.722 - self.eye[1]) * f / distance;
+    }
+
     pub fn project(&self, point: [f32; 3], w: f32, h: f32) -> [f32; 3] {
         let v = self.view;
         let [x, y, z] = [0, 1, 2].map(|j| point[j] - self.eye[j]);
         let axis = |j: usize| v[j] * x + v[j + 4] * y + v[j + 8] * z;
         let depth = -axis(2);
         [
-            (depth + self.projection[0] * axis(0)) * w * 0.5,
-            (depth - self.projection[5] * axis(1)) * h * 0.5,
+            (depth * (1. - self.projection[8]) + self.projection[0] * axis(0)) * w * 0.5,
+            (depth * (1. + self.projection[9]) - self.projection[5] * axis(1)) * h * 0.5,
             depth,
         ]
     }

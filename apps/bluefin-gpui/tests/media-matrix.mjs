@@ -130,8 +130,15 @@ async function exercise(page, name, shot) {
         if (await room.evaluate(e => e.hasAttribute('data-idle'))) await tap(193, 319)
       }
       const hit = async key => {
-        await show()
-        await room.locator('[data-key=' + key + ']').tap()
+        // A software renderer can take longer than the auto-hide interval
+        // between hit testing and dispatch. Reopen only for control taps.
+        const hidden = page.locator('#bf-room[data-idle]')
+        await page.addLocatorHandler(hidden, () => page.touchscreen.tap(193, 319))
+        try {
+          await room.locator('[data-key=' + key + ']').tap()
+        } finally {
+          await page.removeLocatorHandler(hidden)
+        }
       }
       await ready.waitFor({ timeout: 18000 })
       const control = hit
@@ -175,9 +182,13 @@ async function exercise(page, name, shot) {
         }
         const offset = page.locator('#bf-room[data-offset]')
         const scenery = () => page.screenshot({clip: { x: 35, y: 170, width: 315, height: 120 }})
-        await show()
-        await tap(193, 319)
         const idle = () => room.evaluate(r => r.hasAttribute('data-idle'))
+        // Synchronize to a complete fade. A screenshot can finish just as
+        // the controls disappear, reversing the meaning of the next tap.
+        await page.locator('#bf-room[data-idle]').waitFor()
+        await tap(193, 319)
+        assert(!await idle(), 'A tap should reveal the transport')
+        await tap(193, 319)
         assert(await idle(), 'A tap should dismiss the transport')
         const front = await scenery()
         await fingers('Start', 195)
@@ -316,6 +327,8 @@ async function exercise(page, name, shot) {
         await page.waitForFunction(() => !document.querySelector('video[src]')?.paused)
         await control('expand')
         await page.waitForFunction(() => document.querySelector('video[data-tv-expanded]'))
+        assert.equal(await button('expand').getAttribute('aria-pressed'), 'true')
+        assert.equal(await button('expand').getAttribute('aria-label'), 'Exit full screen TV')
         for (const [action, value] of [['lines','false'],['curve',String(composited)]]) {
           assert.equal(await button(action).getAttribute('aria-pressed'), value)
         }
@@ -323,6 +336,8 @@ async function exercise(page, name, shot) {
         await shot('expanded')
         await control('expand')
         await page.waitForFunction(() => !document.fullscreenElement && !document.querySelector('video[data-tv-expanded]'))
+        assert.equal(await button('expand').getAttribute('aria-pressed'), 'false')
+        assert(await decoder.evaluate((m,src) => m.currentSrc === src && !m.paused, before[1]))
         await page.waitForTimeout(500)
       }
       // Exercise the extended canvas used behind mobile browser chrome.
