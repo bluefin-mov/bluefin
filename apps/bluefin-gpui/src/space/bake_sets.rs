@@ -26,6 +26,10 @@ impl Mesh {
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
         let albedo = match finish & 255 {
+            151..=153 => 0.57,
+            155..=158 | 165 | 169 | 170 => 0.038,
+            159 | 160 => 0.05,
+            168 => 0.16,
             224 | 226 | 228 => 0.08, // velour, carpet and acoustic wall fabric
             225 => 0.39,             // brass
             227 => 0.025,            // stage masking
@@ -47,6 +51,13 @@ impl Mesh {
             _ => 0.31,
         };
         let transmission = match finish & 255 {
+            151..=153 => 0.29,       // thin petals
+            154 => 0.15,             // leaves
+            155 => 0.75,             // filled decanter
+            156 | 157 | 165 => 0.88, // cut crystal and jar
+            169 => 0.96,
+            158 | 170 => 0.67, // liquor
+            167 => 1.,         // emission volume
             200 | 201 => 0.91,
             126 => 0.18,
             188 => 0.62,
@@ -243,6 +254,7 @@ fn den_cabinet() -> World {
 }
 
 struct Emitter {
+    projected: bool,
     p: V,
     x: V,
     y: V,
@@ -253,6 +265,7 @@ fn sources(id: usize) -> Vec<Emitter> {
     let mut all = vec![];
     let mut add = |p, x, y, channel, power| {
         all.push(Emitter {
+            projected: id == 4 && channel == 2,
             p,
             x,
             y,
@@ -321,7 +334,15 @@ fn sources(id: usize) -> Vec<Emitter> {
             }
             bulb([1.56, 1.15, -0.996], 0.088, 0.112);
             bulb([-1.485, 0.956, -0.98], 0.077, 0.119);
-            bulb([0.35, 0.821, -0.802], 0.022, 0.008);
+            // Independent candle circuit. Origin is inside the luminous
+            // part of the wick flame, with a finite vertical extent.
+            add(
+                [0.363, 0.788, -0.762],
+                [0.009, 0., 0.],
+                [0., 0.018, 0.],
+                4,
+                0.0033,
+            );
         }
     }
     if id == 0 {
@@ -426,6 +447,16 @@ fn sources(id: usize) -> Vec<Emitter> {
     }
     all
 }
+// The light buffer measures six linear radiances. Trace each patch
+// separately, including paths whose last segment is in shadow.
+#[derive(Clone, Copy, Default)]
+struct Transport {
+    gains: [u8; 5],
+    profile: [f32; 7],
+}
+fn patch(u: f32, v: f32) -> usize {
+    (u * 3.) as usize + if v < 0.5 { 3 } else { 0 }
+}
 fn integrate(
     world: &World,
     lights: &[Emitter],
@@ -433,10 +464,11 @@ fn integrate(
     n: V,
     seed: usize,
     cabinet: Option<&World>,
-) -> [u8; 4] {
+) -> Transport {
+    let mut profile = [0.; 7];
     let den = cabinet.is_some();
     let p = at(p, scale(n, 0.002));
-    let mut e = [0.; 4];
+    let mut e = [0.; 5];
     let direct = |p: V, n: V, mut q: V, s: &Emitter| {
         if s.channel == 2
             && let Some(case) = cabinet
@@ -498,7 +530,20 @@ fn integrate(
         } else {
             1.
         };
-        s.power * transmission * cosine * cos / (r2.sqrt() * (0.056 + r2))
+        if s.projected {
+            // Lens to projection fabric, followed by the ordinary area
+            // emitter integral from the fabric into the auditorium. Aim the
+            // lens down the optical axis, normalizing at the image centre.
+            let lens = [0., 3.27, 3.596];
+            let axis = sub(s.p, lens);
+            let beam = sub(q, lens);
+            let axial = dot(norm(axis), norm(beam)).max(0.);
+            let incidence = -norm(beam)[2];
+            let throw = dot(axis, axis) / dot(beam, beam);
+            transmission *= 0.86 * incidence * throw * axial.powi(4);
+        }
+        let softening = if s.channel == 4 { 0.00013 } else { 0.056 };
+        s.power * transmission * cosine * cos / (r2.sqrt() * (softening + r2))
     };
     // Stratify both emitter dimensions. Use the same samples on adjacent
     // vertices so the penumbra remains coherent on fine joinery.
@@ -506,24 +551,25 @@ fn integrate(
     const BOUNCES: usize = 32;
     let mut unobstructed = 0.;
     for s in lights {
-        for i in 0..SAMPLES {
-            let q = at(
-                s.p,
-                at(
-                    scale(s.x, (i as f32 + 0.5) / SAMPLES as f32 - 0.5),
-                    scale(
-                        s.y,
-                        (i.reverse_bits() as f32 / 4294967296.) + 0.5 / SAMPLES as f32 - 0.5,
-                    ),
-                ),
-            );
+        let samples = if s.channel == 2 { 48 } else { SAMPLES };
+        for i in 0..samples {
+            let u = (i as f32 + 0.5) / samples as f32;
+            let v = i.reverse_bits() as f32 / 4294967296. + 0.5 / samples as f32;
+            let q = at(s.p, at(scale(s.x, u - 0.5), scale(s.y, v - 0.5)));
             if den && s.channel == 2 {
                 let d = sub(q, p);
                 let r2 = dot(d, d).max(0.000001);
                 unobstructed += s.power * (-d[2]).max(0.) * dot(n, d).max(0.)
-                    / (r2 * (0.056 + r2) * SAMPLES as f32);
+                    / (r2 * (0.056 + r2) * samples as f32);
             }
-            e[s.channel] += direct(p, n, q, s) / SAMPLES as f32;
+            let power = direct(p, n, q, s) / samples as f32;
+            e[s.channel] += power;
+            // The tube evaluates direct exit rays at playback for its
+            // adjustable aspect and cabinet angle. Only bake its return.
+            if !den && s.channel == 2 {
+                profile[patch(u, v)] += power;
+                profile[6] += power;
+            }
         }
     }
     if den {
@@ -573,7 +619,13 @@ fn integrate(
                     } else {
                         light.p
                     };
-                    e[channel] += direct(q, normal, source, light) * fraction;
+                    let power = direct(q, normal, source, light) * fraction;
+                    e[channel] += power;
+                    if light.channel == 2 {
+                        let u = (source[0] - light.p[0]) / light.x[0] + 0.5;
+                        let v = (source[1] - light.p[1]) / light.y[1] + 0.5;
+                        profile[patch(u, v)] += power;
+                    }
                 }
                 if depth == 1 || i % 2 != 0 {
                     break;
@@ -591,7 +643,78 @@ fn integrate(
             }
         }
     }
-    e.map(|v| ((v / (1. + v)).sqrt() * 255.).round() as u8)
+    let total = e[if den { 3 } else { 2 }];
+    Transport {
+        gains: e.map(|v| ((v / (1. + v)).sqrt() * 255.).round() as u8),
+        profile: if total > 0.000004 {
+            profile.map(|v| v / total)
+        } else {
+            [0.; 7]
+        },
+    }
+}
+
+// Vector quantize the angular distribution per set. Absolute energy remains
+// independent of the dictionary so a compressed shadow stays a shadow.
+fn encode(result: &[Transport]) -> Vec<u8> {
+    const COUNT: usize = 64;
+    let mut table = [[0f32; 7]; COUNT];
+    let mut label = vec![0u8; result.len()];
+    let dist = |a: &[f32; 7], b: &[f32; 7]| -> f32 { (0..7).map(|j| (a[j] - b[j]).powi(2)).sum() };
+    // Farthest point initialization keeps narrow openings represented.
+    let mut nearest = vec![f32::MAX; result.len()];
+    for k in 1..COUNT {
+        let mut best = 0;
+        for (i, t) in result.iter().enumerate() {
+            nearest[i] = nearest[i].min(dist(&t.profile, &table[k - 1]));
+            if nearest[i] > nearest[best] {
+                best = i;
+            }
+        }
+        table[k] = result[best].profile;
+    }
+    for _ in 0..12 {
+        let mut sums = [[0.; 7]; COUNT];
+        let mut sizes = [0u32; COUNT];
+        for (t, index) in result.iter().zip(label.iter_mut()) {
+            if t.profile == [0.; 7] {
+                continue;
+            }
+            let mut best = 1;
+            let mut score = f32::MAX;
+            for (k, entry) in table.iter().enumerate().skip(1) {
+                let error = dist(&t.profile, entry);
+                if error < score {
+                    best = k;
+                    score = error;
+                }
+            }
+            *index = best as u8;
+            for (x, y) in sums[best].iter_mut().zip(t.profile) {
+                *x += y;
+            }
+            sizes[best] += 1;
+        }
+        for k in 1..COUNT {
+            if sizes[k] > 0 {
+                table[k] = sums[k].map(|x| x / sizes[k] as f32);
+            }
+        }
+    }
+    // Store channels in planes so broad areas of complete occlusion
+    // compress even where another emitter illuminates fine details.
+    let mut data = Vec::with_capacity(6 * result.len() + COUNT * 7);
+    for channel in 0..4 {
+        data.extend(result.iter().map(|t| t.gains[channel]));
+    }
+    // The flame is much dimmer than the display. Quantize the square
+    // root to six bits so distant areas compress into uniform runs.
+    data.extend(result.iter().map(|t| t.gains[4] & 0xfc));
+    for row in table {
+        data.extend(row.map(|v| (255. * v).round() as u8));
+    }
+    data.extend(label);
+    miniz_oxide::deflate::compress_to_vec_zlib(&data, 9)
 }
 // Orthogonal slices of an angular reflection map. Project actual city
 // triangles from the river at water level, keeping facade light, window
@@ -661,15 +784,19 @@ fn river(mesh: &Mesh) -> io::Result<()> {
 }
 fn main() -> io::Result<()> {
     let pack = include_bytes!("../../assets/cabinets/furnishings.bin");
-    assert!(matches!(&pack[..4], b"BFK5" | b"BFK6"));
+    assert!(matches!(&pack[..4], b"BFK6" | b"BFK7" | b"BFK8"));
     let mut end = 4;
-    for _ in 0..5 {
+    for _ in 0..4 {
         end += 4 + u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
     }
     let original = end;
+    if &pack[..4] == b"BFK6" {
+        end += 4 + u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
+    }
+    let atlas_start = end;
     end += 4 + u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
     let atlas = std::env::args_os().nth(2).map(std::fs::read).transpose()?;
-    let irradiance = atlas.as_deref().unwrap_or(&pack[original + 4..end]);
+    let irradiance = atlas.as_deref().unwrap_or(&pack[atlas_start + 4..end]);
     assert!(irradiance.starts_with(b"RIFF") && &irradiance[8..12] == b"WEBP");
     let start = end;
     end += 4 + u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
@@ -691,7 +818,21 @@ fn main() -> io::Result<()> {
         assert!(mesh.vertices.len() <= 65536, "harbour index overflow");
         return river(&mesh);
     }
-    io::stdout().write_all(b"BFK6")?;
+    // Export exactly the same indexed surfaces to Cycles as the web player.
+    if let Some(path) = std::env::var_os("BLUEFIN_TABLE") {
+        let mut mesh = Mesh::default();
+        mesh.interior(5, &forms);
+        let mut out = io::BufWriter::new(std::fs::File::create(path)?);
+        out.write_all(&(mesh.vertices.len() as u32).to_le_bytes())?;
+        for (&(p, n, _, _), &(material, finish)) in mesh.vertices.iter().zip(&mesh.surface) {
+            for v in p.into_iter().chain(n) {
+                out.write_all(&v.to_le_bytes())?;
+            }
+            out.write_all(&(if material == 52. { finish } else { 0 }).to_le_bytes())?;
+        }
+        return out.write_all(&mesh.indices);
+    }
+    io::stdout().write_all(b"BFK8")?;
     io::stdout().write_all(&pack[4..original])?;
     io::stdout().write_all(&(irradiance.len() as u32).to_le_bytes())?;
     io::stdout().write_all(irradiance)?;
@@ -730,7 +871,7 @@ fn main() -> io::Result<()> {
                 }
             }
         }
-        let mut result = vec![[0u8; 4]; mesh.vertices.len()];
+        let mut result = vec![Transport::default(); mesh.vertices.len()];
         std::thread::scope(|pool| {
             for (j, chunk) in result
                 .chunks_mut(mesh.vertices.len().div_ceil(6))
@@ -759,7 +900,7 @@ fn main() -> io::Result<()> {
             scene.faces.len()
         );
         let mut writer = io::stdout().lock();
-        let output = miniz_oxide::deflate::compress_to_vec_zlib(result.as_flattened(), 9);
+        let output = encode(&result);
         writer.write_all(&(output.len() as u32).to_le_bytes())?;
         writer.write_all(&output)?;
     }

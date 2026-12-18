@@ -155,18 +155,17 @@ type RoomPack<'a> = (
     &'a [u8],
     &'a [u8],
     &'a [u8],
-    &'a [u8],
     [&'a [u8]; 6],
 );
 pub(super) fn room_pack(bytes: &[u8]) -> Option<RoomPack<'_>> {
-    let mut rest = bytes.strip_prefix(b"BFK6")?;
+    let mut rest = bytes.strip_prefix(b"BFK8")?;
     let mut webp = || {
         let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
         let (part, tail) = rest.get(4..)?.split_at_checked(n)?;
         rest = tail;
         (part.starts_with(b"RIFF") && part.get(8..12)? == b"WEBP").then_some(part)
     };
-    let (screen, atlas, wood, hardware, transfer) = (webp()?, webp()?, webp()?, webp()?, webp()?);
+    let (screen, atlas, wood, hardware) = (webp()?, webp()?, webp()?, webp()?);
     let irradiance = webp()?;
     let weave = webp()?;
     let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
@@ -182,20 +181,18 @@ pub(super) fn room_pack(bytes: &[u8]) -> Option<RoomPack<'_>> {
         rest = tail;
     }
     rest.is_empty().then_some((
-        screen, atlas, wood, hardware, transfer, irradiance, weave, forms, lights,
+        screen, atlas, wood, hardware, irradiance, weave, forms, lights,
     ))
 }
 #[test]
 fn furnished_rooms_fit_the_lazy_route() {
     let b = include_bytes!("../assets/cabinets/furnishings.bin");
     assert!(b.len() <= 1_048_576);
-    let (screen, atlas, wood, hardware, transfer, irradiance, weave, forms, lights) =
-        room_pack(b).unwrap();
+    let (screen, atlas, wood, hardware, irradiance, weave, forms, lights) = room_pack(b).unwrap();
     for (bytes, size) in [
         (screen, (1536, 3456)),
         (wood, (512, 1536)),
         (hardware, (1152, 1536)),
-        (transfer, (512, 512)),
         (irradiance, (1536, 1344)),
         (atlas, (1152, 384)),
         (weave, (384, 768)),
@@ -207,16 +204,18 @@ fn furnished_rooms_fit_the_lazy_route() {
             size
         );
     }
-    assert_eq!(forms.len(), 48624);
+    assert_eq!(forms.len(), 77_037);
     assert!(atlas.starts_with(b"RIFF"));
     for samples in lights {
         let light =
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(samples, 65536 * 4).unwrap();
-        assert!(light.chunks_exact(4).any(|c| c[0] > 0 && c[2] > 0));
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(samples, 65536 * 6 + 448)
+                .unwrap();
+        let count = (light.len() - 448) / 6;
+        assert!((0..count).any(|i| light[i] > 0 && light[2 * count + i] > 0));
     }
     assert!(room_pack(&b[..b.len() - 1]).is_none());
     assert!(room_pack(&b[..screen.len()]).is_none());
-    assert!(room_pack(b"BFK6\xff\xff\xff\xff").is_none());
+    assert!(room_pack(b"BFK8\xff\xff\xff\xff").is_none());
 }
 
 #[test]
@@ -273,7 +272,20 @@ fn tabletop_detail_fits_the_optional_image_route() {
     assert!(data.len() <= 512 * 1024);
     let reader =
         image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::WebP);
-    assert_eq!(reader.into_dimensions().unwrap(), (1712, 919));
+    assert_eq!(reader.into_dimensions().unwrap(), (1408, 1920));
+    let image = image::load_from_memory_with_format(data, image::ImageFormat::WebP)
+        .unwrap()
+        .into_rgba8();
+    let layers: Vec<_> = image.as_raw().chunks_exact(1408 * 640 * 4).collect();
+    let samples = |layer: &[u8]| layer.chunks_exact(4).filter(|v| v[0] > 64).count();
+    for plane in &layers {
+        assert!(samples(plane) > 1000);
+    }
+    assert_ne!(layers[0], layers[1]);
+    assert!(samples(layers[2]) < samples(layers[0]));
+    // The material mask stores reciprocal depth on the first layer only.
+    assert!(layers[0].chunks_exact(4).any(|v| (1..255).contains(&v[3])));
+    assert!(layers[1].chunks_exact(4).all(|v| v[3] == 255));
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

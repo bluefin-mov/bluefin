@@ -62,7 +62,7 @@ for i in map(int, args[1:] or range(6)):
         channel = int(source[9])
         # Channel 3 is integrated separately on the CPU so individual strips
         # can change independently of the programme projected onto the screen.
-        if channel == 3:
+        if channel >= 3:
             continue
         emitter = bpy.data.lights.new(("Fixture","Exterior","Display")[channel], 'AREA')
         emitter.shape = 'RECTANGLE'

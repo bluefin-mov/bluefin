@@ -101,7 +101,7 @@ impl Pass {
             label:Some("Listening room"),layout:None,
             vertex:g::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),
             buffers:&[g::VertexBufferLayout{array_stride:geometry::STRIDE as u64,step_mode:g::VertexStepMode::Vertex,
-                attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4]}]},
+                attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4,6=>Unorm8x4,7=>Unorm8x4]}]},
             fragment:Some(g::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),
                 targets:&[Some(g::ColorTargetState{format,blend:None,write_mask:g::ColorWrites::ALL})]}),
             primitive:Default::default(),multisample:Default::default(),multiview_mask:None,cache:None,
@@ -158,8 +158,8 @@ impl Pass {
             mag_filter: g::FilterMode::Linear,
             ..Default::default()
         });
-        let mut maps = Vec::with_capacity(13);
-        for unit in 0..12 {
+        let mut maps = Vec::with_capacity(12);
+        for unit in 0..11 {
             let img = render::pixels(unit, &kit, tv, album).ok()?;
             maps.push(image_view(&ctx, &img));
         }
@@ -370,7 +370,7 @@ impl Pass {
             let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
                 label: Some("Integrate video light"),
                 color_attachments: &[Some(g::RenderPassColorAttachment {
-                    view: &self.maps[12],
+                    view: &self.maps[11],
                     resolve_target: None,
                     depth_slice: None,
                     ops: g::Operations {

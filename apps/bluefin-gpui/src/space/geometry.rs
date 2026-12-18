@@ -7,7 +7,7 @@ pub mod sky;
 #[path = "tube.rs"]
 mod tube;
 type V = [f32; 3];
-pub const STRIDE: usize = 52;
+pub const STRIDE: usize = 60;
 const WHITE: u32 = 0xffffff;
 const SOLID: f32 = 16.;
 const WOOD: f32 = 17.;
@@ -34,7 +34,6 @@ pub struct Mesh {
     pub data: Vec<u8>,
     // Only the room batch reuses vertices. Other batches are lists.
     pub indices: Vec<u8>,
-    apartment_lighting: bool,
     // Local foot centres, half-width and half-depth for contact shadows.
     pub feet: [f32; 4],
     pub plane: [f32; 5],
@@ -54,13 +53,12 @@ pub struct Kit<'a> {
     pub hardware: &'a [u8],
     pub weave: &'a [u8],
     pub irradiance: &'a [u8],
-    pub transfer: &'a [u8],
     pub timber: &'a [u8],
     pub lights: [&'a [u8]; 6],
 }
 impl<'a> Kit<'a> {
     pub fn read(data: &'a [u8]) -> Option<Self> {
-        let (_, texture, timber, hardware, transfer, irradiance, weave, forms, lights) =
+        let (_, texture, timber, hardware, irradiance, weave, forms, lights) =
             crate::cabinets::room_pack(data)?;
         Some(Self {
             forms: interiors::Forms::read(forms)?,
@@ -68,7 +66,6 @@ impl<'a> Kit<'a> {
             weave,
             hardware,
             irradiance,
-            transfer,
             timber,
             lights,
         })
@@ -207,16 +204,12 @@ impl Mesh {
             let gain = (throw - 0.077 * height) / (throw - sag);
             [r, g] = uv.map(|v| (v - 0.5) * gain + 0.5);
         }
-        if self.apartment_lighting && material == 52. {
-            let [x, y, z] = at(p, scale(super::lounge::SEAT, -1.));
-            [r, g] = super::lounge::project(x.atan2(-z), (-y).atan2(x.hypot(z)));
-        }
         for f in [
             p[0], p[1], p[2], n[0], n[1], n[2], uv[0], uv[1], material, r, g, b,
         ] {
             self.data.extend_from_slice(&f.to_le_bytes());
         }
-        self.data.extend_from_slice(&[0; 4]);
+        self.data.extend_from_slice(&[0; 12]);
     }
     pub fn count(&self) -> i32 {
         (self.data.len() / STRIDE) as i32
@@ -870,26 +863,29 @@ impl Mesh {
         model: &[u8],
         id: usize,
     ) -> Option<Self> {
-        let mut mesh = Self {
-            apartment_lighting: id == 5,
-            ..Self::default()
-        };
+        let mut mesh = Self::default();
         mesh.interior(id, &kit.forms);
         // Only inflate the selected room. Bound expansion by the actual
         // number of vertices, never by a number supplied by the download.
-        let target = mesh.count() as usize * 4;
+        let count = mesh.count() as usize;
+        let target = count * 6 + 64 * 7;
         let light =
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights.get(id)?, target)
                 .ok()?;
         if light.len() != target {
             return None;
         }
-        for (v, s) in mesh
-            .data
-            .chunks_exact_mut(STRIDE)
-            .zip(light.chunks_exact(4))
-        {
-            v[48..].copy_from_slice(s);
+        // Expand one byte per receiver into six angular weights and
+        // a direct fraction. The last byte holds independent candle light.
+        let (gains, directional) = light.split_at(count * 5);
+        let (table, labels) = directional.split_at(64 * 7);
+        for (i, (v, &label)) in mesh.data.chunks_exact_mut(STRIDE).zip(labels).enumerate() {
+            let index = usize::from(label) * 7;
+            for channel in 0..4 {
+                v[48 + channel] = gains[channel * count + i];
+            }
+            v[59] = gains[4 * count + i];
+            v[52..59].copy_from_slice(table.get(index..index + 7)?);
         }
         mesh.split = mesh.count();
         if screen && kind == 2 {

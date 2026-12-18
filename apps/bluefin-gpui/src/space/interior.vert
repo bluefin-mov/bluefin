@@ -6,7 +6,10 @@ layout(location=2) in vec2 texcoord;
 layout(location=3) in float material;
 layout(location=4) in vec3 albedo;
 layout(location=5) in vec4 paths;
+layout(location=6) in vec4 distribution;
+layout(location=7) in vec4 remaining;
 out vec4 transport;
+out vec4 screenFlux;
 uniform mat4 projection, view;
 uniform vec3 eye;
 uniform float spin, amplitude;
@@ -20,7 +23,7 @@ out vec3 p,n,base;
 out vec2 uv;
 flat out int m;
 uniform bool led,hasPicture;
-uniform vec4 aperture;
+uniform vec4 aperture,lamp;
 uniform sampler2D zones;
 vec3 zone(float row,float u){
     float count=row>1.5?8.:12.;
@@ -45,7 +48,8 @@ out vec3 edgeLight;
 uniform highp int finishId;
 flat out vec3 cell0,cell1,cell2,cell3,cell4,cell5;
 vec3 radiance(vec2 cell){
-    return textureLod(zones,vec2((cell.x+3.*cell.y+.5)/12.,.9),0.).rgb;
+    vec3 encoded=textureLod(zones,vec2((cell.x+3.*cell.y+.5)/12.,.9),0.).rgb;
+    return encoded*encoded;
 }
 // Individually sampled perimeter LEDs. Integrate in cabinet coordinates,
 // with emitter cosine, receiver cosine, finite die size and inverse square
@@ -163,18 +167,25 @@ void main(){
     if(material==53. && albedo.r<.2)gl_Position.z=.999998*gl_Position.w;
     if(material==57.)gl_Position.z=.999988*gl_Position.w;
     cell0=cell1=cell2=cell3=cell4=cell5=vec3(0.);
-    if(material==52.){
-        if(hasPicture && !tube && finishId!=10 && finishId!=9) {
-            // A sparse area sample is enough for indirect colour.
-            cell0=radiance(vec2(1,0));cell1=radiance(vec2(1,1));
-            cell0=(cell0+cell1)*.5;
-            cell1=cell2=cell3=cell4=cell5=cell0;
-        }else if(hasPicture){
-            cell0=radiance(vec2(0,0));cell1=radiance(vec2(1,0));cell2=radiance(vec2(2,0));
-            cell3=radiance(vec2(0,1));cell4=radiance(vec2(1,1));cell5=radiance(vec2(2,1));
-        }
+    screenFlux=vec4(0.);
+    if((material==52. || material==54. || material==55.) && hasPicture){
+        cell0=radiance(vec2(0,0));cell1=radiance(vec2(1,0));cell2=radiance(vec2(2,0));
+        cell3=radiance(vec2(0,1));cell4=radiance(vec2(1,1));cell5=radiance(vec2(2,1));
+        vec3 avg=(cell0+cell1+cell2+cell3+cell4+cell5)/6.;
+        float adaption=1.+1.88/(1.+28.*dot(avg,vec3(.213,.715,.072))+5.*lamp.w);
+        cell0*=adaption;cell1*=adaption;cell2*=adaption;
+        cell3*=adaption;cell4*=adaption;cell5*=adaption;
+        vec3 source=distribution.x*cell0+distribution.y*cell1+distribution.z*cell2
+                   +distribution.w*cell3+remaining.x*cell4+remaining.y*cell5;
+        float coeff=finishId==5?paths.w:paths.z;
+        float e=coeff*coeff;
+        screenFlux=vec4(source*(e/max(.02,1.-e)),remaining.z);
     }
     uv=texcoord;
     m=int(material+.5);
     base=(guest && m==35)?fabric:albedo;
+    if(material==52. && finishId==10){
+        float flame=remaining.w*remaining.w;
+        base.r=flame/max(.025,1.-flame);
+    }
 }

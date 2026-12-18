@@ -184,17 +184,3 @@ fn seat_rays_land_on_solid_surfaces_and_round_trip_the_projection() {
         }
     }
 }
-
-#[test]
-fn recessed_light_is_visible_between_the_blooms_and_through_glass() {
-    let mut pixels = vec![255; 1712 * 919 * 4];
-    transmission(&mut pixels);
-    let t = |x: usize, y: usize| pixels[(y * 1712 + x) * 4 + 3];
-    assert_eq!(t(767, 279), 0);
-    assert_eq!(t(579, 252), 255);
-    assert_eq!(t(837, 339), 255);
-    assert_eq!(t(1103, 312), 255);
-    assert_eq!(t(1183, 326), 106);
-    assert_eq!(t(1183, 297), 255);
-    assert!(pixels.chunks_exact(4).all(|p| p[..3] == [255; 3]));
-}

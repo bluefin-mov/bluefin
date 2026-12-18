@@ -45,6 +45,9 @@ void main(){
         float peak=max(light.r,max(light.g,light.b));
         light*=pow(max(peak,.001),-.56);
         light+=vec3(.024)*max(0.,1.-peak*12.);
+    }else{
+        // Preserve dark screen detail in the normalized 8-bit light buffer.
+        light=sqrt(light);
     }
     color=vec4(light,1.);
 }
