@@ -194,7 +194,7 @@ pub(super) struct Room {
     hue: usize,
     level: u8,
     previous: u8,
-    auto_white: bool,
+    pub(super) auto_white: bool,
     daylight: u32,
     clock: Option<gpui::Task<()>>,
     pub leds: bool,
@@ -211,7 +211,6 @@ pub(super) struct Room {
     pub(super) lines: bool,
     #[cfg(target_family = "wasm")]
     pub(super) curved: bool,
-    pub swipe: Option<(u64, f32, f32)>,
     pub meters: bool,
     #[cfg(target_family = "wasm")]
     pub hiss: bool,
@@ -246,10 +245,9 @@ impl Default for Room {
             edition: None,
             #[cfg(target_family = "wasm")]
             radio_edition: None,
-            lines: false,
+            lines: true,
             #[cfg(target_family = "wasm")]
             curved: true,
-            swipe: None,
             meters: true,
             #[cfg(target_family = "wasm")]
             hiss: true,
@@ -1245,7 +1243,6 @@ impl Bluefin {
                 tube,
                 model: has_cabinet,
                 pan: self.room.studio.pan,
-                skin: view.label(),
                 lamp: self.room.color(),
                 level: self.room.level,
                 auto: self.room.auto_white,

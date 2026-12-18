@@ -160,6 +160,7 @@ impl GlPass {
             "spin",
             "feet",
             "aperture",
+            "panelBox",
             "amplitude",
             "daylight",
             "hasPicture",
@@ -504,13 +505,14 @@ impl Renderer {
         gl.uniform1i(u.get("composite"), composite as i32);
         gl.uniform1i(u.get("hasPicture"), (!composite && self.last >= 0.) as i32);
         gl.uniform4fv_with_f32_array(u.get("lamp"), &s.lighting());
+        gl.uniform4fv_with_f32_array(u.get("panelBox"), &self.plane[..4]);
         gl.uniform4fv_with_f32_array(u.get("aperture"), &aperture(self.plane, s));
         gl.uniform1i(u.get("led"), s.backlight() as i32);
         gl.uniform1i(u.get("curved"), s.curve.get() as i32);
         gl.uniform1i(u.get("lines"), s.lines.get() as i32);
         gl.uniform1i(u.get("auditorium"), s.theater() as i32);
         gl.uniform1f(u.get("spin"), if s.theater() { 0. } else { s.spin.get() });
-        gl.uniform1f(u.get("daylight"), s.daylight.get());
+        gl.uniform4fv_with_f32_array(u.get("daylight"), &s.daylight.get());
         gl.uniform1f(u.get("amplitude"), s.meter());
     }
 

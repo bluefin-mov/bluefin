@@ -210,7 +210,6 @@ pub(super) fn listener(cx: &Context<Bluefin>) -> gpui::Div {
                         #[cfg(target_family = "wasm")]
                         if ui.room.studio.pan && ui.room.heritage() && !ui.music.expanded() {
                             ui.pull = Pull::default();
-                            ui.room.swipe = None;
                             return;
                         }
                         if ui.music.expanded()
@@ -222,25 +221,6 @@ pub(super) fn listener(cx: &Context<Bluefin>) -> gpui::Div {
                             cx.stop_propagation();
                             cx.notify();
                             return;
-                        }
-                        if ui.playing.as_ref().is_some_and(|t| t.screen_media()) {
-                            let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
-                            if e.phase == Started {
-                                ui.room.swipe = Some((e.id.0, x, y));
-                            }
-                            if e.phase == Ended
-                                && let Some((id, ax, ay)) = ui.room.swipe.take()
-                                && e.id.0 == id
-                                && (x - ax).abs() > 48.
-                                && (x - ax).abs() > 1.7 * (y - ay).abs()
-                            {
-                                ui.room.change(if x < ax { 1 } else { -1 });
-                                ui.pull = Pull::default();
-                                w.prevent_default();
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
-                            }
                         }
                         if ui.player.is_some() && ui.can_pull_player() {
                             if let Some(drag) = ui.pull.player(

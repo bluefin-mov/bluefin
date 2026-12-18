@@ -461,11 +461,6 @@ impl Controls {
                         airplay(&v, &panel);
                         return;
                     }
-                    "match" => Update::AutoView,
-                    "den" => Update::Choose(0),
-                    "oled" => Update::Choose(10),
-                    "previous" => Update::View(-1),
-                    "skin" => Update::View(1),
                     "rewind" | "forward" => {
                         let end = v.duration();
                         if end.is_finite() && end > 0. {
@@ -587,15 +582,6 @@ impl Controls {
                 contact.last = (x, y);
             } else {
                 flag(&panel, "data-grip", false);
-                if kind == "pointerup"
-                    && contact.turn == Some(true)
-                    && !panel.has_attribute("data-rotate")
-                    && !panel.has_attribute("data-adjust")
-                    && dx.abs() > 44.
-                    && dx.abs() > 1.4 * dy.abs()
-                {
-                    let _ = tx.unbounded_send(Update::View(if dx < 0. { 1 } else { -1 }));
-                }
                 if suppress && !panel.has_attribute("data-away") {
                     idle.reveal(&panel, &v);
                 }
@@ -675,7 +661,6 @@ pub(crate) struct Options {
     pub tube: bool,
     pub model: bool,
     pub pan: bool,
-    pub skin: &'static str,
     pub lamp: u32,
     pub level: u8,
     pub auto: bool,
@@ -769,17 +754,14 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
             let _ = e.set_attribute("aria-pressed", if on { "true" } else { "false" });
         }
     }
-    for (name, text) in [
-        ("skin", options.skin),
-        (
-            "power",
-            if options.level == 0 {
-                "Lights on"
-            } else {
-                "Lights off"
-            },
-        ),
-    ] {
+    for (name, text) in [(
+        "power",
+        if options.level == 0 {
+            "Lights on"
+        } else {
+            "Lights off"
+        },
+    )] {
         if let Some(e) = button(name) {
             e.set_text_content(Some(text));
         }

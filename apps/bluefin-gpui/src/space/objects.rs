@@ -13,23 +13,312 @@ impl Mesh {
         finish: u32,
         profile: &[(f32, f32)],
     ) {
-        self.grid(16, profile.len() - 1, finish, |u, v| {
-            let j = (v * (profile.len() - 1) as f32).round() as usize;
-            let (y, r) = profile[j];
-            let (a, b) = profile[j.saturating_sub(1)];
-            let (d, e) = profile[(j + 1).min(profile.len() - 1)];
-            let (s, k) = (TAU * u).sin_cos();
-            let n = unit([
-                s * (d - a) / size[0],
-                (b - e) / size[1],
-                k * (d - a) / size[2],
-            ]);
-            (
-                at(c, [s * r * size[0], y * size[1], k * r * size[2]]),
-                n,
-                map(chart, 0.5 + 0.5 * s, 1. - y),
-            )
-        });
+        self.grid(
+            if matches!(finish, 189 | 190) { 32 } else { 16 },
+            profile.len() - 1,
+            finish,
+            |u, v| {
+                let j = (v * (profile.len() - 1) as f32).round() as usize;
+                let (y, r) = profile[j];
+                let (a, b) = profile[j.saturating_sub(1)];
+                let (d, e) = profile[(j + 1).min(profile.len() - 1)];
+                let (s, k) = (TAU * u).sin_cos();
+                let n = unit([
+                    s * (d - a) / size[0],
+                    (b - e) / size[1],
+                    k * (d - a) / size[2],
+                ]);
+                (
+                    at(c, [s * r * size[0], y * size[1], k * r * size[2]]),
+                    n,
+                    if finish == 189 || finish == 190 {
+                        [u, y]
+                    } else {
+                        map(chart, 0.5 + 0.5 * s, 1. - y)
+                    },
+                )
+            },
+        );
+    }
+
+    fn rear_rail(&mut self, c: V, size: V) {
+        let cut = [247., 185., 254., 213.];
+        self.joinery(c, size, cut, cut, cut, 192);
+    }
+    // Build the rear wall in the correct plane. Reuse the original prints
+    // and shelves as isolated charts, without the pendant baked into them.
+    pub(super) fn rear_finish(&mut self, id: usize, z: f32, h: f32, width: f32) {
+        for (y, d) in [(h - 0.053, 0.087), (h - 0.117, 0.041), (0.088, 0.137)] {
+            self.rear_rail([0., y, z - 0.042], [2. * width, d, d]);
+        }
+        let frame = |room: &mut Self, x: f32, y: f32, w: f32, h: f32, chart: Chart| {
+            room.panel([x, y, z - 0.041], [-w, 0., 0.], [0., h, 0.], chart, 145);
+            for sign in [-1., 1.] {
+                room.rear_rail(
+                    [x + sign * w * 0.5, y, z - 0.044],
+                    [0.045, h + 0.045, 0.054],
+                );
+                room.rear_rail([x, y + sign * h * 0.5, z - 0.044], [w, 0.045, 0.054]);
+            }
+        };
+        match id {
+            0 | 2 => {
+                let x = if id == 0 { 0.96 } else { 0.59 };
+                let w = if id == 0 { 1.37 } else { 2.61 };
+                for side in [-1., 0., 1.] {
+                    self.rear_rail([x + side * w * 0.5, 1.24, z - 0.152], [0.056, 2.48, 0.29]);
+                }
+                for j in 0..=4 {
+                    let y = 0.68 + 0.446 * j as f32;
+                    self.rear_rail([x, y, z - 0.152], [w + 0.076, 0.045, 0.315]);
+                    if j == 4 {
+                        break;
+                    }
+                    for sign in [-1., 1.] {
+                        // Rounded bindings jut out from the shelf by different
+                        // amounts. Each has its own head, shoulders and spine.
+                        let count = if id == 0 { 10 } else { 12 };
+                        let width = (w * 0.5 - 0.069) / count as f32;
+                        for book in 0..count {
+                            let seed = (book as f32 + 19. * j as f32 + 53. * sign) * 2.381;
+                            let center = x
+                                + sign * w * 0.25
+                                + width * (book as f32 + 0.5 - count as f32 * 0.5);
+                            let depth = z - 0.277 + 0.033 * seed.sin();
+                            let height = 0.314 + 0.052 * (seed * 5.).cos() + 0.022 * seed.sin();
+                            self.grid(3, 1, 193, |u, v| {
+                                let angle = (u - 0.5) * 2.69;
+                                let (sx, sz) = angle.sin_cos();
+                                (
+                                    [
+                                        center + sx * width * 0.504,
+                                        y + 0.022 + (1. - v) * height,
+                                        depth - 0.016 * sz,
+                                    ],
+                                    unit([sx * 0.36, 0., -sz]),
+                                    [u + seed.floor() * 2., v],
+                                )
+                            });
+                        }
+                    }
+                }
+                self.plant(
+                    [x - 0.13, 2.49, z - 0.192],
+                    0.458,
+                    [178., 114., 185., 119.],
+                    [199., 97., 210., 105.],
+                    13,
+                );
+                if id == 0 {
+                    frame(self, -1.59, 1.629, 0.62, 1.024, [490., 117., 505., 149.]);
+                    self.drum(
+                        [2.12, 0.808, 1.79],
+                        [1.16, 0.049, 1.16],
+                        [250., 183., 277., 188.],
+                        [270., 176., 335., 182.],
+                        255,
+                    );
+                    self.plant(
+                        [2.12, 0.838, 1.79],
+                        0.417,
+                        [174., 116., 180., 120.],
+                        [205., 90., 211., 105.],
+                        10,
+                    );
+                }
+            }
+            1 => {
+                frame(self, -0.62, 2.271, 0.924, 0.66, [261., 106., 286., 131.]);
+                frame(self, 0.62, 2.271, 0.924, 0.66, [345., 114., 368., 131.]);
+                self.rear_rail([0., 0.886, z - 0.238], [2.354, 0.069, 0.46]);
+                self.plant(
+                    [0., 0.93, z - 0.26],
+                    0.711,
+                    [204., 201., 213., 211.],
+                    [208., 155., 218., 167.],
+                    17,
+                );
+            }
+            3 => {
+                for j in -3..=3 {
+                    self.rear_rail([j as f32 * 0.813, 1.563, z - 0.017], [0.018, 3.09, 0.032]);
+                }
+            }
+            4 => {
+                for k in [-1., 1.] {
+                    self.rear_rail([k * 0.515, 1.56, z - 0.045], [1.016, 3.12, 0.068]);
+                    for x in [0.08, 0.98, 1.72, 3.39, 4.13] {
+                        self.rear_rail([k * x, 2.172, z - 0.094], [0.045, 4.34, 0.056]);
+                    }
+                    for y in [2.78, 3.09, 3.68, 4.16] {
+                        self.rear_rail([k * 2.252, y, z - 0.112], [4.51, 0.059, 0.086]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // The rear fixtures sit in front of the wall finish. The angular UV
+    // follows the glass around the whole bowl, including its underside.
+    pub(super) fn rear_fixtures(&mut self, id: usize) {
+        let brass = [311., 62., 313., 69.];
+        let glass = [310., 36., 318., 44.];
+        let top = [
+            (0., 1.),
+            (0.12, 0.88),
+            (0.21, 0.12),
+            (0.95, 0.12),
+            (1., 0.53),
+        ];
+        match id {
+            0 | 2 => {
+                let (x, z) = if id == 0 {
+                    (-1.44, 2.08)
+                } else {
+                    (-1.74, 2.12)
+                };
+                self.vessel([x, 2.315, z], [0.068, 0.885, 0.068], brass, 216, &top);
+                if id == 0 {
+                    // Cream hall bowl and the amber leaded pendant over the table.
+                    self.vessel([2.12, 2., 1.79], [0.053, 1.2, 0.053], brass, 216, &top);
+                    self.vessel(
+                        [2.12, 1.821, 1.79],
+                        [0.055, 0.135, 0.055],
+                        glass,
+                        194,
+                        &[
+                            (0., 0.),
+                            (0.09, 0.63),
+                            (0.28, 0.96),
+                            (0.45, 1.),
+                            (0.63, 0.875),
+                            (0.84, 0.41),
+                            (1., 0.31),
+                        ],
+                    );
+                    self.vessel(
+                        [2.12, 1.947, 1.79],
+                        [0.026, 0.092, 0.026],
+                        brass,
+                        216,
+                        &[(0., 1.), (0.37, 1.), (0.42, 0.71), (1., 0.71)],
+                    );
+                    self.vessel(
+                        [2.12, 1.76, 1.79],
+                        [0.354, 0.322, 0.354],
+                        glass,
+                        189,
+                        &[
+                            (0., 1.),
+                            (0.17, 0.995),
+                            (0.38, 0.953),
+                            (0.58, 0.85),
+                            (0.78, 0.64),
+                            (0.93, 0.38),
+                            (1., 0.09),
+                        ],
+                    );
+                    for (y, r) in [(1.769, 0.357), (1.847, 0.353), (2.078, 0.089)] {
+                        self.vessel(
+                            [2.12, y, 1.79],
+                            [r, 0.009, r],
+                            brass,
+                            216,
+                            &[(0., 0.96), (0.5, 1.), (1., 0.96)],
+                        );
+                    }
+                    self.vessel(
+                        [x, 2.09, z],
+                        [0.343, 0.233, 0.343],
+                        glass,
+                        190,
+                        &[
+                            (0., 0.09),
+                            (0.13, 0.47),
+                            (0.42, 0.83),
+                            (0.81, 1.),
+                            (0.88, 0.98),
+                            (1., 0.6),
+                        ],
+                    );
+                    for (y, r) in [(2.092, 0.082), (2.274, 0.345)] {
+                        self.vessel(
+                            [x, y, z],
+                            [r, 0.012, r],
+                            brass,
+                            216,
+                            &[(0., 0.96), (0.5, 1.), (1., 0.96)],
+                        );
+                    }
+                } else {
+                    for j in 0..3 {
+                        let r = 0.177 + j as f32 * 0.072;
+                        self.vessel(
+                            [x, 2.02 + j as f32 * 0.113, z],
+                            [r, 0.12, r],
+                            glass,
+                            190,
+                            &[(0., 1.), (0.19, 0.88), (0.79, 0.49), (1., 0.1)],
+                        );
+                    }
+                }
+            }
+            1 => {
+                self.vessel([1.46, 0., 2.16], [0.187, 1.555, 0.187], brass, 216, &top);
+                self.vessel(
+                    [1.46, 1.452, 2.16],
+                    [0.281, 0.365, 0.281],
+                    glass,
+                    190,
+                    &[
+                        (0., 1.),
+                        (0.08, 0.976),
+                        (0.59, 0.72),
+                        (0.97, 0.62),
+                        (1., 0.61),
+                    ],
+                );
+            }
+            3 => {
+                for x in [-1.74, 1.74] {
+                    self.vessel([x, 0., 2.178], [0.157, 1.88, 0.157], brass, 216, &top);
+                    self.vessel(
+                        [x, 1.662, 2.178],
+                        [0.237, 0.222, 0.237],
+                        brass,
+                        216,
+                        &[(0., 1.), (0.44, 0.91), (0.86, 0.58), (1., 0.13)],
+                    );
+                    self.vessel(
+                        [x, 1.65, 2.178],
+                        [0.223, 0.034, 0.223],
+                        glass,
+                        190,
+                        &[(0., 0.), (0.44, 0.86), (1., 1.)],
+                    );
+                }
+            }
+            4 => {
+                for x in [-3.84, -1.39, 1.39, 3.84] {
+                    self.vessel(
+                        [x, 1.965, 3.839],
+                        [0.109, 0.542, 0.109],
+                        glass,
+                        190,
+                        &[(0., 0.21), (0.18, 0.77), (0.91, 1.), (1., 0.65)],
+                    );
+                    self.vessel(
+                        [x, 1.793, 3.839],
+                        [0.074, 0.185, 0.074],
+                        brass,
+                        216,
+                        &[(0., 0.15), (0.74, 0.64), (1., 1.)],
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 
     // Separate curved blades with a centre fold. The azimuth advances by

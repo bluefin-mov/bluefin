@@ -121,9 +121,8 @@ async function exercise(page, name, shot) {
       }
     }
     if (video) {
-      const tv = page.locator('#bf-tv')
-      const button = action => tv.locator('.bar [data-action=' + action + ']')
       const room = page.locator('#bf-room')
+      const button = key => room.locator('.bar [data-key=' + key + ']')
       const ready = page.locator('#bf-room[data-ready][data-seated]')
       const decoder = await active.elementHandle()
       const before = await decoder.evaluate(v => [v.currentTime, v.currentSrc, v.videoWidth / v.videoHeight])
@@ -135,12 +134,15 @@ async function exercise(page, name, shot) {
         await room.locator('[data-key=' + key + ']').tap()
       }
       await ready.waitFor({ timeout: 18000 })
-      const control = async action => {
-        if (await tv.evaluate(e => e.hasAttribute('data-away'))) {
-          await tv.locator('.picture').tap()
-          await page.waitForTimeout(300)
-        }
-        await button(action).tap()
+      const control = hit
+      const choose = async (index, id) => {
+        await hit('picture')
+        assert.equal(await room.locator('.room-list button').count(), 11)
+        await hit('room-' + index)
+        await page.locator('#bf-room[data-interior="' + id + '"]').waitFor()
+        assert.equal(await button('room-' + index).getAttribute('aria-pressed'), 'true')
+        assert.equal(await button('picture').getAttribute('aria-expanded'), 'false')
+        assert(await decoder.evaluate((v,src) => v.isConnected && v.currentSrc === src, before[1]))
       }
       assert(!await active.evaluate(m => m.controls), 'Unexpected browser controls in TV mode')
       const captions = m => Array.from(m.textTracks).filter(t => ['captions','subtitles'].includes(t.kind)).map(t => t.mode)
@@ -150,7 +152,7 @@ async function exercise(page, name, shot) {
       if (process.env.BLUEFIN_QA_ROOMS) {
         const driver=await room.locator('canvas').getAttribute('data-renderer')
         assert(['webgpu','webgl2'].includes(driver))
-        const expected=before[2]<1?'Studio':before[2]<1.56?'Vintage TV':before[2]<2?'OLED':'Cinema'
+        const expected=before[2]<1?'Studio loft':before[2]<1.56?'’70s den':before[2]<2?'City OLED':'Movie theater'
         assert.equal(await room.locator('.name').textContent(),expected)
         await page.waitForFunction(([m,t])=>!m.paused && m.currentTime>t+.35,[decoder,before[0]])
         // Freeze before the screenshot. On software adapters a capture
@@ -197,47 +199,34 @@ async function exercise(page, name, shot) {
         await hit('center')
         await offset.waitFor({state:'detached'})
         await show()
-        const choose = room.getByRole('combobox', {name:'Choose room'})
-        await choose.selectOption({ label:'Flat screen' })
-        assert.equal(await room.locator('.name').textContent(),'Flat screen')
-        await hit('picture')
-        await hit('oled')
-        await ready.waitFor()
-        assert.equal(await room.locator('.name').textContent(),'OLED')
+        assert.equal(await room.locator('.name').textContent(),expected,'Dragging must only move the camera')
+        assert.equal(await room.locator('[data-key=flat],[data-key=den],[data-key=oled],select[data-key=choose]').count(), 0)
+        for (const [kind, interior] of [[0,0],[5,1],[4,2],[1,3],[2,4],[6,0],[7,1],[8,2],[3,3],[9,3],[10,5]]) {
+          await choose(kind, interior)
+          assert(await decoder.evaluate(v => v.paused))
+        }
+        assert.equal(await button('led').getAttribute('aria-pressed'),'true')
         await hit('picture')
         await hit('match')
         await page.waitForFunction(n=>document.querySelector('#bf-room .name')?.textContent===n,expected)
         assert.equal(await room.locator('[data-key=match]').getAttribute('aria-pressed'),'true')
-        await hit('picture')
         await hit('play')
         await page.waitForFunction(m => !m.paused, decoder)
         const mode=await room.evaluate(r=>r.hasAttribute('data-composite')?'compositor':'texture')
         console.log('Room playback',name,driver,mode,expected)
       }
-      await hit('view')
-      await hit('flat')
-      await room.waitFor({state:'detached'})
-      await tv.waitFor({state:'visible'})
       if (process.env.BLUEFIN_QA_ROOMS) {
         const initiallyOn = await button('led').getAttribute('aria-pressed') === 'true'
         for (const enabled of [!initiallyOn, initiallyOn]) {
           const start = await decoder.evaluate(v => v.currentTime)
           await control('lighting')
           await control('led')
-          await page.waitForFunction(on => document.querySelector('#bf-tv')?.hasAttribute('data-light') === on, enabled)
-          if (await button('lighting').getAttribute('aria-expanded') === 'true') await control('lighting')
+          await page.waitForFunction(on => document.querySelector('#bf-room [data-key=led]')?.getAttribute('aria-pressed') === String(on), enabled)
+          await control('lighting')
           await page.waitForFunction(([v,t]) => !v.paused && v.currentTime > t + .3, [decoder,start])
           assert(await decoder.evaluate((v,src) => v.isConnected && v.currentSrc === src, before[1]))
-          if (!enabled) assert.equal(await page.locator('#bf-reflection:visible').count(), 0)
-          if (!await tv.evaluate(e => e.hasAttribute('data-away'))) await tv.locator('.picture').tap()
-          await page.waitForTimeout(350)
           await shot(enabled ? 'backlight-on' : 'backlight-off')
         }
-        await control('room')
-        await ready.waitFor()
-        await page.goBack()
-        await room.waitFor({state:'detached'})
-        await tv.waitFor({state:'visible'})
       }
       assert(await decoder.evaluate((v,src)=>v.isConnected && !v.paused && v.currentSrc===src,before[1]))
       if (name === 'live') {
@@ -286,7 +275,7 @@ async function exercise(page, name, shot) {
         assert.equal(await page.evaluate(() => window.nativeVisits), 2)
         await active.evaluate(m => {delete m.webkitEnterFullscreen})
         await control('play')
-        await tv.locator('[data-action=play][aria-label="Play"]').waitFor({state:'visible'})
+        await room.locator('[data-key=play][aria-label="Play"]').waitFor({state:'visible'})
         assert(await active.evaluate(m => m.paused))
         const position = () => active.evaluate(m => m.currentTime)
         const t = await position()
@@ -296,31 +285,25 @@ async function exercise(page, name, shot) {
           await control('rewind')
           assert(Math.abs(await position() - t) < 0.25)
         }
-        const dock = await tv.locator('.deck').boundingBox()
+        const dock = await room.locator('.deck').boundingBox()
         assert(dock.y > 575 && dock.y + dock.height <= 844, 'Playback controls should clear the picture')
         assert(!await button('lines').isVisible())
-        await control('picture')
-        assert.equal(await button('picture').getAttribute('aria-expanded'), 'true')
-        // Auto selects a flat screen for widescreen sources. CRT effects
-        // are specific to tube cabinets and remain independently adjustable.
-        for (let i=0; i<6 && !await button('lines').isVisible(); i++) {
-          const previous = await button('skin').textContent()
-          await control('previous')
-          await page.waitForFunction(label=>document.querySelector('#bf-tv [data-action=skin]').textContent!==label,previous)
-        }
+        await choose(0,0)
+        await control('view')
         await control('lines')
-        await control('curve')
+        const composited=await room.evaluate(r=>r.hasAttribute('data-composite'))
+        if (!composited) await control('curve')
         await control('lighting')
         assert(!await button('lines').isVisible())
-        assert(await button('hue').isVisible())
-        assert(!await button('in').isVisible())
+        assert(await button('color').isVisible())
+        assert(!await button('near').isVisible())
         await control('lighting')
         assert(await active.evaluate(m => m.paused))
         await control('play')
         await page.waitForFunction(() => !document.querySelector('video[src]')?.paused)
         await control('expand')
         await page.waitForFunction(() => document.querySelector('video[data-tv-expanded]'))
-        for (const [action, value] of [['lines','true'],['curve','false']]) {
+        for (const [action, value] of [['lines','false'],['curve',String(composited)]]) {
           assert.equal(await button(action).getAttribute('aria-pressed'), value)
         }
         assert.notEqual(await page.evaluate(() => document.fullscreenElement?.tagName), 'VIDEO')
@@ -331,7 +314,7 @@ async function exercise(page, name, shot) {
       }
       // Exercise the extended canvas used behind mobile browser chrome.
       // A fixed video would drift down by exactly the document scroll.
-      const bounds = await active.boundingBox()
+      const bounds = await room.locator('canvas').boundingBox()
       await page.evaluate(() => {
         const css = document.styleSheets[0]
         for (const rule of [
@@ -343,7 +326,7 @@ async function exercise(page, name, shot) {
       })
       await page.waitForTimeout(500)
       assert.equal(await page.evaluate(() => scrollY), 68)
-      const after = await active.boundingBox()
+      const after = await room.locator('canvas').boundingBox()
       if (await active.evaluate(m => !m.dataset.bluefinSurface)) {
         assert(Math.abs(bounds.y - after.y) <= 2, 'Picture shifted away from the bezel')
       }
@@ -455,17 +438,19 @@ async function exercise(page, name, shot) {
       await room.waitFor({timeout:18000})
       const change=async k=>room.locator('[data-key='+k+']').tap()
       if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(188,313)
-      await change('picture')
       const styles=new Set()
       for(let i=0;i<10;i++){
+        if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(188,313)
+        await change('picture')
+        assert.equal(await room.locator('.room-list button').count(),10)
+        await change('room-'+i)
         const name=await room.locator('.name').textContent()
         styles.add(name)
         await shot('radio-room-'+i)
         assert(await level()>0.001,'Radio stopped during a room change')
-        await change('next')
-        await page.waitForFunction(n=>document.querySelector('#bf-room .name')?.textContent!==n,name)
       }
       assert.equal(styles.size,10)
+      if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(188,313)
       await change('close')
       await room.waitFor({state:'detached'})
       assert(await level()>0.001,'Radio stopped leaving room')

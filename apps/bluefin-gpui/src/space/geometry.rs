@@ -70,11 +70,59 @@ pub fn seat(id: usize) -> [f32; 3] {
         _ => [0., 1.211, 0.714],
     }
 }
-// A local clock curve requires no device location or timezone lookup service.
-pub fn sun(hour: f32) -> f32 {
-    let height = ((hour - 6.) * std::f32::consts::PI / 12.).sin();
-    let t = ((height + 0.18) / 0.77).clamp(0., 1.);
-    t * t * (3. - 2. * t)
+// IANA tzdb 2026c zone.tab (public domain) and links, rounded to 0.1°.
+// These are representative cities, never the viewer's precise coordinates.
+pub fn zone(name: &str) -> Option<[f32; 2]> {
+    include_str!("../../assets/zone-centres.tsv")
+        .lines()
+        .find_map(|row| {
+            let (key, rest) = row.split_once('\t')?;
+            if key != name {
+                return None;
+            }
+            let (lat, lon) = rest.split_once('\t')?;
+            Some([lat.parse().ok()?, lon.parse().ok()?])
+        })
+}
+
+// NOAA's fractional-year approximation, evaluated only once per minute.
+// Output: daylight, low-sun warmth, blue twilight, eastward component.
+pub fn sun(
+    ordinal: u32,
+    year_days: u32,
+    minutes: i32,
+    offset: i32,
+    site: Option<[f32; 2]>,
+) -> [f32; 4] {
+    use std::f32::consts::{PI, TAU};
+    let local = minutes as f32;
+    let (elevation, east) = if let Some([lat, lon]) = site {
+        let g = TAU / year_days as f32 * (ordinal as f32 - 1.5 + local / 1440.);
+        let (s, c) = g.sin_cos();
+        let (s2, c2) = (2. * g).sin_cos();
+        let (s3, c3) = (3. * g).sin_cos();
+        let eq = 229.18 * (0.000075 + 0.001868 * c - 0.032077 * s - 0.014615 * c2 - 0.040849 * s2);
+        let decl = 0.006918 - 0.399912 * c + 0.070257 * s - 0.006758 * c2 + 0.000907 * s2
+            - 0.002697 * c3
+            + 0.00148 * s3;
+        let angle = (local + eq + 4. * lon - offset as f32) * PI / 720. - PI;
+        let (sl, cl) = lat.to_radians().sin_cos();
+        let (sd, cd) = decl.sin_cos();
+        (sl * sd + cl * cd * angle.cos(), -cd * angle.sin())
+    } else {
+        // A privacy-restricted browser may supply only the wall clock.
+        let angle = local * PI / 720. - PI;
+        (0.77 * angle.cos(), -angle.sin())
+    };
+    let altitude = elevation.clamp(-1., 1.).asin().to_degrees();
+    let ramp = |lo: f32, hi: f32| {
+        let t = ((altitude - lo) / (hi - lo)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let day = 0.27 * ramp(-8., 4.) + 0.73 * ramp(-1., 39.);
+    let warm = ramp(-5., 2.) * (1. - ramp(4., 18.));
+    let blue = ramp(-14., -6.) * (1. - ramp(-5., 1.));
+    [day, warm, blue, east]
 }
 
 pub fn era(screen: bool, kind: usize) -> usize {
@@ -114,6 +162,17 @@ impl Mesh {
         // Derive it once from the static geometry. Cropping or reusing a
         // patch of upholstery must never duplicate the light falling on it.
         let [mut r, mut g, b] = tint(color);
+        if material == TUBE {
+            // Trace from the phosphor back to the virtual deflection centre.
+            // Use the depth of this vertex, including the asymmetric roll-off
+            // at the edge of the scanned glass. Calibrate at the active rim.
+            // The ordinary UV is retained for the uncorrected image toggle.
+            let height = self.plane[4].min(self.plane[3]);
+            let throw = 1.21 * height;
+            let sag = (self.plane[2] - p[2]).clamp(0., 0.12 * height);
+            let gain = (throw - 0.077 * height) / (throw - sag);
+            [r, g] = uv.map(|v| (v - 0.5) * gain + 0.5);
+        }
         if self.apartment_lighting && material == 52. {
             let [x, y, z] = at(p, scale(super::lounge::SEAT, -1.));
             [r, g] = super::lounge::project(x.atan2(-z), (-y).atan2(x.hypot(z)));
@@ -212,7 +271,7 @@ impl Mesh {
         self.plane = [
             -0.065402 * unit,
             (0.030781 + crate::room::FOOT + dh * 0.5) * unit,
-            0.,
+            0.1924 * unit,
             (0.36 + dw) * unit,
             (0.27 + dh) * unit,
         ];
@@ -242,15 +301,41 @@ impl Mesh {
             } else {
                 [word(v, 8) as f32 / 65535., word(v, 10) as f32 / 65535.]
             };
-            self.point(
-                p,
-                [normal(v, 12), normal(v, 14), -normal(v, 13)],
-                uv,
-                if glass { TUBE } else { HERITAGE },
-                WHITE,
-            );
+            let mut n = [normal(v, 12), normal(v, 14), -normal(v, 13)];
+            if glass {
+                n[0] *= 0.36 / (0.36 + dw);
+                n[1] *= 0.27 / (0.27 + dh);
+            }
+            self.point(p, n, uv, if glass { TUBE } else { HERITAGE }, WHITE);
         }
         Some(())
+    }
+
+    fn faceplate(&mut self, tube: bool) {
+        let [x, y, z, w, h] = self.plane;
+        if !tube {
+            self.front([x, y, z], w, h, SCREEN, WHITE);
+            return;
+        }
+        // A pressed faceplate returns to the casting on all four sides.
+        // Derivatives of the same surface supply the optical normals.
+        let depth = w.min(h) * 0.077;
+        self.plane[2] = z + depth;
+        for row in 0..18 {
+            for col in 0..24 {
+                for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 0), (0, 1), (1, 1)] {
+                    let u = (col + i) as f32 / 24.;
+                    let v = (row + j) as f32 / 18.;
+                    let a = 2. * u - 1.;
+                    let b = 1. - 2. * v;
+                    let ax = 1. - a * a;
+                    let ay = 1. - b * b;
+                    let point = [x + w * a * 0.5, y + h * b * 0.5, z + depth * ax * ay];
+                    let n = [4. * depth * a * ay / w, 4. * depth * b * ax / h, 1.];
+                    self.point(point, n, [u, v], TUBE, 0);
+                }
+            }
+        }
     }
 
     fn cabinet(&mut self, kind: usize, screen: bool, ratio: f32, record: bool) {
@@ -378,13 +463,7 @@ impl Mesh {
                     }
                 }
                 self.plane = [0., sy, z + 0.003, sw, sh];
-                self.front(
-                    [0., sy, z + 0.003],
-                    sw,
-                    sh,
-                    if i < 3 { TUBE } else { SCREEN },
-                    WHITE,
-                );
+                self.faceplate(i < 3);
                 if i < 3 {
                     for sign in [-1., 1.] {
                         self.dial(
@@ -431,13 +510,7 @@ impl Mesh {
         let badge = if screen { 0.139 } else { 0.110 };
         if screen {
             self.plane = [0., y + 0.015, z + 0.002, width - 0.08, height - 0.11];
-            self.front(
-                [0., y + 0.015, z + 0.002],
-                width - 0.08,
-                height - 0.11,
-                if kind == 5 { TUBE } else { SCREEN },
-                WHITE,
-            );
+            self.faceplate(kind == 5);
         } else {
             let upright = kind == 0 || kind == 4;
             let wide = kind == 2 || kind == 3 || kind == 5;

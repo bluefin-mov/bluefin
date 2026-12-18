@@ -1,5 +1,6 @@
 //! Fixed views baked from the same seated camera. Each entry is the screen
-//! aperture in the original render, independent of viewport and media aspect.
+//! aperture at the bezel. The crown of a convex tube sits closer to the
+//! viewer than its rim, so the rim sets the bounds of the fixed picture.
 use super::*;
 const SCREENS: [[f32; 4]; space::TELEVISIONS.len()] = [
     [598., 362., 316., 178.],
@@ -157,7 +158,6 @@ impl Bluefin {
             tube,
             model: false,
             pan: false,
-            skin: space::TELEVISIONS[index],
             lamp: self.room.color(),
             level: self.room.level,
             auto: self.room.auto_white,
