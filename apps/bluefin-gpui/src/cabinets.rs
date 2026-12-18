@@ -146,7 +146,7 @@ pub(super) async fn resource(file: &str) -> Option<Vec<u8>> {
 }
 
 // All optional room imagery travels together on the existing lazy route.
-// The six WebP payloads precede the versioned furniture mesh and atlas.
+// Material textures and the Blender library precede the light transfer for six interiors.
 type RoomPack<'a> = (
     &'a [u8],
     &'a [u8],
@@ -155,37 +155,50 @@ type RoomPack<'a> = (
     &'a [u8],
     &'a [u8],
     &'a [u8],
+    &'a [u8],
+    [&'a [u8]; 6],
 );
 pub(super) fn room_pack(bytes: &[u8]) -> Option<RoomPack<'_>> {
-    let mut rest = bytes.strip_prefix(b"BFK3")?;
+    let mut rest = bytes.strip_prefix(b"BFK5")?;
     let mut webp = || {
         let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
         let (part, tail) = rest.get(4..)?.split_at_checked(n)?;
         rest = tail;
         (part.starts_with(b"RIFF") && part.get(8..12)? == b"WEBP").then_some(part)
     };
-    Some((
-        webp()?,
-        webp()?,
-        webp()?,
-        webp()?,
-        webp()?,
-        webp()?,
-        rest.strip_prefix(b"BFK1")?,
+    let (screen, atlas, wood, hardware, transfer) = (webp()?, webp()?, webp()?, webp()?, webp()?);
+    let irradiance = webp()?;
+    let weave = webp()?;
+    let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    let (forms, mut rest) = rest.get(4..)?.split_at_checked(n)?;
+    let mut lights = [&[][..]; 6];
+    for samples in &mut lights {
+        let count = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        if !(1..=65536).contains(&count) {
+            return None;
+        }
+        let (values, tail) = rest.get(4..)?.split_at_checked(count * 3)?;
+        *samples = values;
+        rest = tail;
+    }
+    rest.is_empty().then_some((
+        screen, atlas, wood, hardware, transfer, irradiance, weave, forms, lights,
     ))
 }
 #[test]
 fn furnished_rooms_fit_the_lazy_route() {
     let b = include_bytes!("../assets/cabinets/furnishings.bin");
     assert!(b.len() <= 1_048_576);
-    let (screen, lights, wood, stage, hardware, transfer, mesh) = room_pack(b).unwrap();
+    let (screen, atlas, wood, hardware, transfer, irradiance, weave, forms, lights) =
+        room_pack(b).unwrap();
     for (bytes, size) in [
         (screen, (1536, 3456)),
-        (lights, (768, 1024)),
         (wood, (512, 1536)),
-        (stage, (864, 1944)),
         (hardware, (1152, 1536)),
         (transfer, (512, 512)),
+        (irradiance, (1536, 1344)),
+        (atlas, (1152, 384)),
+        (weave, (384, 768)),
     ] {
         assert_eq!(
             image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::WebP)
@@ -194,13 +207,18 @@ fn furnished_rooms_fit_the_lazy_route() {
             size
         );
     }
-    assert!(!mesh.is_empty());
+    assert_eq!(forms.len(), 48624);
+    assert!(atlas.starts_with(b"RIFF"));
+    for samples in lights {
+        assert!(samples.chunks_exact(3).any(|c| c[0] > 0 && c[2] > 0));
+    }
+    assert!(room_pack(&b[..b.len() - 1]).is_none());
     assert!(room_pack(&b[..screen.len()]).is_none());
-    assert!(room_pack(b"BFK3\xff\xff\xff\xff").is_none());
+    assert!(room_pack(b"BFK5\xff\xff\xff\xff").is_none());
 }
 
 #[test]
-fn panoramas_fit_the_host_limits_and_cover_a_complete_sphere() {
+fn reference_textures_fit_the_host_limits() {
     for bytes in [
         &include_bytes!("../assets/cabinets/den-360.webp")[..],
         &include_bytes!("../assets/cabinets/parlor-360.webp")[..],
@@ -228,3 +246,7 @@ fn tabletop_detail_fits_the_optional_image_route() {
         image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::WebP);
     assert_eq!(reader.into_dimensions().unwrap(), (1712, 919));
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "space/scene_tests.rs"]
+mod scene_tests;

@@ -16,7 +16,7 @@ enum Driver {
 }
 pub struct Renderer {
     driver: Driver,
-    set: Option<(usize, u32, bool, Option<usize>)>,
+    set: Option<(usize, u32, bool)>,
     split: i32,
     count: i32,
     actor: i32,
@@ -33,7 +33,7 @@ pub struct Renderer {
 // Project an eye ray to normalized screen coordinates for the light
 // reflected on the wall. Black or unsampleable pictures need no readback.
 pub(super) fn aperture([x, y, z, w, h]: [f32; 5], s: &Scene) -> [f32; 4] {
-    let [ex, ey, ez] = s.eye.get();
+    let [ex, ey, ez] = geometry::seat(s.room_id());
     let d = ez + 1.59 - z;
     if w <= 0. || h <= 0. {
         return [0.; 4];
@@ -86,16 +86,15 @@ pub(super) fn pixels(
     unit: usize,
     kit: &geometry::Kit<'_>,
     tv: &[u8],
-    print: &[u8],
     album: Option<&RenderImage>,
 ) -> Result<image::RgbaImage, JsValue> {
     Ok(match unit {
         0 => webp(kit.texture)?,
-        6 => webp(kit.lighting)?,
+        6 => webp(kit.irradiance)?,
         7 => webp(kit.timber)?,
         8 => webp(kit.hardware)?,
         9 => webp(kit.transfer)?,
-        1 => webp(print)?,
+        1 => webp(kit.weave)?,
         2 if !tv.is_empty() => {
             let len = u32::from_le_bytes(
                 tv.get(4..8)
@@ -134,7 +133,6 @@ impl GlPass {
         canvas: &HtmlCanvasElement,
         source: &[u8],
         tv: &[u8],
-        print: &[u8],
         album: Option<&RenderImage>,
     ) -> Result<Self, JsValue> {
         let options = js_sys::Object::new();
@@ -163,6 +161,7 @@ impl GlPass {
             "feet",
             "aperture",
             "amplitude",
+            "daylight",
             "hasPicture",
             "composite",
             "led",
@@ -196,7 +195,7 @@ impl GlPass {
             let t = gl.create_texture().ok_or("texture")?;
             gl.active_texture(Gl::TEXTURE0 + unit as u32);
             gl.bind_texture(Gl::TEXTURE_2D, Some(&t));
-            let pixels = pixels(unit, &kit, tv, print, album)?;
+            let pixels = pixels(unit, &kit, tv, album)?;
             gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
                 Gl::TEXTURE_2D,
                 0,
@@ -239,8 +238,24 @@ impl GlPass {
             .enumerate()
         {
             gl.enable_vertex_attrib_array(i as u32);
-            gl.vertex_attrib_pointer_with_i32(i as u32, size, Gl::FLOAT, false, 48, offset);
+            gl.vertex_attrib_pointer_with_i32(
+                i as u32,
+                size,
+                Gl::FLOAT,
+                false,
+                geometry::STRIDE as i32,
+                offset,
+            );
         }
+        gl.enable_vertex_attrib_array(5);
+        gl.vertex_attrib_pointer_with_i32(
+            5,
+            4,
+            Gl::UNSIGNED_BYTE,
+            true,
+            geometry::STRIDE as i32,
+            48,
+        );
         gl.enable(Gl::DEPTH_TEST);
         gl.depth_func(Gl::LEQUAL);
         Ok(Self {
@@ -259,23 +274,21 @@ impl Renderer {
         canvas: &HtmlCanvasElement,
         source: Vec<u8>,
         tv: Vec<u8>,
-        print: &[u8],
         album: Option<&RenderImage>,
     ) -> Result<Self, JsValue> {
-        if let Some(pass) = gpu::Pass::new(canvas, &source, &tv, print, album).await {
+        if let Some(pass) = gpu::Pass::new(canvas, &source, &tv, album).await {
             canvas.set_attribute("data-renderer", "webgpu")?;
             return Ok(Self::create(Driver::Gpu(Box::new(pass)), source, tv));
         }
-        Self::compatibility(canvas, source, tv, print, album)
+        Self::compatibility(canvas, source, tv, album)
     }
     pub fn compatibility(
         canvas: &HtmlCanvasElement,
         source: Vec<u8>,
         tv: Vec<u8>,
-        print: &[u8],
         album: Option<&RenderImage>,
     ) -> Result<Self, JsValue> {
-        let gl = GlPass::new(canvas, &source, &tv, print, album)?;
+        let gl = GlPass::new(canvas, &source, &tv, album)?;
         canvas.set_attribute("data-renderer", "webgl2")?;
         Ok(Self::create(Driver::Gl(gl), source, tv))
     }
@@ -297,8 +310,8 @@ impl Renderer {
             tv,
         }
     }
-    pub fn has_panorama(&self) -> bool {
-        matches!(self.wall, Some(5..))
+    pub fn has_interior(&self, expected: Option<usize>) -> bool {
+        self.wall.is_some() && self.wall == expected
     }
     pub fn finish(&mut self, id: usize, bytes: &[u8]) -> bool {
         if !self.replace_texture(5, bytes) {
@@ -402,20 +415,17 @@ impl Renderer {
         } else {
             (v.video_width() as f32 / v.video_height() as f32).clamp(0.38, 3.5)
         };
-        let surround = s.surround().filter(|id| self.wall == Some(5 + id));
-        if s.theater() && surround.is_none() && self.wall != Some(4) {
-            if let Some((_, _, _, stage, _, _, _)) = crate::cabinets::room_pack(&self.source) {
-                let plate = stage.to_vec();
-                self.finish(4, &plate);
-            }
-        }
-        let key = (k, ratio.to_bits(), s.record, surround);
-        flag(&s.root, "data-seated", surround.is_some());
+        let key = (k, ratio.to_bits(), s.record);
+        flag(&s.root, "data-seated", s.seated());
         if self.set != Some(key)
             && let Some(kit) = geometry::Kit::read(&self.source)
         {
-            let mesh =
-                geometry::Mesh::build(&kit, k, s.screen, ratio, s.record, &self.tv, surround);
+            let Some(mesh) =
+                geometry::Mesh::build(&kit, k, s.screen, ratio, s.record, &self.tv, s.room_id())
+            else {
+                let _ = s.tx.unbounded_send(super::Command::Failed);
+                return;
+            };
             self.set = Some(key);
 
             self.plane = mesh.plane;
@@ -443,7 +453,7 @@ impl Renderer {
         flag(
             v,
             "data-edge-light",
-            s.backlight() && surround.is_some() && s.spin.get().abs() < 0.14,
+            s.backlight() && s.spin.get().abs() < 0.14,
         );
         let captions = s.song.is_some() || v.has_attribute("data-cc-active");
         let Driver::Gl(driver) = &mut self.driver else {
@@ -487,17 +497,7 @@ impl Renderer {
             }
         }
         let u = &driver.uniforms;
-        let era = geometry::era(s.screen, k);
-        gl.uniform1i(
-            u.get("finishId"),
-            if let Some(id) = surround {
-                5 + id as i32
-            } else if self.wall == Some(era) {
-                era as i32
-            } else {
-                -1
-            },
-        );
+        gl.uniform1i(u.get("finishId"), 5 + s.room_id() as i32);
         let composite = s.screen && (self.blocked || captions);
         flag(&s.video, "data-room-plane", composite && s.song.is_none());
         flag(&s.root, "data-composite", composite);
@@ -510,6 +510,7 @@ impl Renderer {
         gl.uniform1i(u.get("lines"), s.lines.get() as i32);
         gl.uniform1i(u.get("auditorium"), s.theater() as i32);
         gl.uniform1f(u.get("spin"), if s.theater() { 0. } else { s.spin.get() });
+        gl.uniform1f(u.get("daylight"), s.daylight.get());
         gl.uniform1f(u.get("amplitude"), s.meter());
     }
 
@@ -578,13 +579,16 @@ impl Renderer {
         }
 
         let aspect = w / h;
-        let f = if s.theater() {
+        let nominal = if s.theater() {
             (0.956 * aspect).min(1.50)
-        } else if s.kind.get() == 10 && s.seated() {
+        } else if s.kind.get() == 10 {
             (1.42 * aspect).min(1.37)
         } else {
             ((if s.record { 1.87 } else { 2.03 }) * aspect).min(1.55)
-        } * s.zoom.get();
+        };
+        // Bound the long axis of the perspective frustum. An unbounded
+        // field of view turned straight rooms into a fisheye at wide zoom.
+        let f = (nominal * s.zoom.get()).max(0.805 * aspect.max(1.));
         let [yaw, pitch] = s.look.get();
         let (a, b) = yaw.sin_cos();
         let (c, d) = pitch.sin_cos();
@@ -633,7 +637,6 @@ impl Renderer {
                 [cw, ch],
                 projection,
                 view,
-                self.wall,
                 self.last >= 0.,
                 &self.visitors,
             ),
@@ -650,7 +653,7 @@ impl Renderer {
     // so visitors, bezels and furniture can occlude the picture.
     fn composite(&self, s: &Scene, w: f32, h: f32, f: f32, view: &[f32; 16]) {
         let [x, y, z, width, height] = self.plane;
-        let [ex, ey, ez] = s.eye.get();
+        let [ex, ey, ez] = geometry::seat(s.room_id());
         let (sn, cs) = if s.theater() {
             (0., 1.)
         } else {

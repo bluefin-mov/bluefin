@@ -141,7 +141,9 @@ through the song. The mini player keeps its standard layout.
 
 Choose **Room** on a receiver or **Karaoke room** for a song with timed
 lyrics in Sing. Under **View**, **Walk around** enables movement with the
-arrow keys. Choose **Sit down** to return. **Rear** turns the cabinet.
+arrow keys or WASD. On touch screens drag one finger to look around and
+two fingers to move. Choose **Sit down** to return to the same room and
+pinch to zoom. **Rear** turns the cabinet.
 
 **View → Simple player** switches video to a fixed view. Swipe horizontally
 to switch TVs or open **TV style** to adjust the picture. On a tube TV
@@ -159,9 +161,10 @@ video surface. The AR view places the cabinet in front of you.
 **Auto dim** lowers the room light during playback and restores it when
 paused. **Video LEDs** uses colors from the picture edges. In the OLED
 lounge the coves, fluted panels and low console share that control.
-With the lights and LEDs off, the picture itself still lights the seated
-OLED room. The ceiling, furniture and floor respond independently to six
-regions of the picture. The city remains lit outside. When
+With the lights and LEDs off, the picture still lights the room. The OLED
+ceiling, furniture and floor respond independently to six regions of the
+picture. Exterior lighting follows the local clock without requesting
+location access. Room controls leave the city lights alone. When
 the browser restricts frame access, **Edge glow** uses a browser filter
 on the original picture where supported. Independent strip colors require
 access to the video texture. These controls do not operate physical lights.

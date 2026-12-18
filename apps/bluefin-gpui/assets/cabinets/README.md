@@ -14,35 +14,42 @@ The tube has a 360 × 270 mm reference aperture. Its UVs project the 162 origina
 
 ## Listening rooms
 
-The framed *Nocturne* print reinterprets the original landscape under a full moon. The same WebP supplies both the flat player composition and the texture on a framed canvas inside the 3D room. The room scenes use four furnishing schemes, each shared by related cabinets. The display, speaker cabinets, console, architectural details, light sources and record sleeve are built in Rust. The browser room shares the WebGPU device and queue with the player. The same geometry runs on WebGL2 for fallback and WebXR. Both paths use the original decoder.
+Den, Parlor, Loft, Cinema, Auditorium and OLED use the six original AI-generated 2:1 images as material sources. Each surface has its own UV chart. The geometry, camera and depth buffer are shared across seated playback, walking and WebXR. WebGPU uses the player's device and queue. WebGL2 uses the same meshes and decoder. The flat player remains available.
 
-Each seated environment uses one on-demand 2:1 WebP panorama. Den, Parlor, Loft and Cinema extend the original stills. The auditorium extends the Blender stage and the OLED lounge is an original design. The six panoramas, waterfront and tabletop detail are AI-generated. A calibrated perspective projection gives the table, vase, flowers, shadows and reflections a shared high-resolution material when viewed up close. The waterfront is a separate, independently lit arc seen through the window openings. The camera rotates about the calibrated seat. The OLED view projects its photograph onto a depth mesh computed from the room solids. The other panoramas use a sphere. The cabinet and screen have independent geometry. Perimeter lights use regions of the decoded picture. The OLED alcove has dedicated masks for its plaster wall, coves, panels and console.
+The rooms use metre coordinates with Y up. The design reconstructs visible objects and estimates hidden surfaces. Some decorations remain in their material charts. The OLED windows look out onto separate building faces, sides, roofs and water in forced perspective. The original generated waterfront and tabletop supply their textures. The speaker battens, cases, cabinet doors, fabric folds, books and glassware occlude one another. The screen is an independent mesh. The Den's crochet and cane take their colour from the reference. Small Cycles renders of modelled stitches and woven strips add fine relief. The visible pattern guides the estimated stitch spacing. The 156 LP sleeves in the Den and 150 in the Loft have separate spines, jackets and edge faces. The speaker drivers have recessed cones, rubber suspension, dust caps and alloy rims with separate reflectance and roughness values.
 
-The optional furnishings.bin pack starts with BFK3. It stores six WebP images, each prefixed by its little-endian u32 byte length. These contain the Blender auditorium render, the baked light response, the surface maps adapted from [Dark Wood](https://polyhaven.com/a/dark_wood) under [CC0](https://polyhaven.com/license), the stage projection, the original cabinet render atlas and the OLED light transfer map. The remaining BFK1 section contains ten indexed meshes. Each mesh has little-endian u32 vertex and index counts, 14-byte vertices (XYZ in 1/5000 m units, signed normal, atlas tile and unorm16 UV) and u16 triangle indices. The rest is a 4 × 4 WebP atlas. The props were reduced and repacked from these [Poly Haven CC0](https://polyhaven.com/license) assets, in file order.
+### Optional pack
 
-- [ArmChair 01](https://polyhaven.com/a/ArmChair_01)
-- [mid century lounge chair](https://polyhaven.com/a/mid_century_lounge_chair)
-- [sofa 02](https://polyhaven.com/a/sofa_02)
-- [GreenChair 01](https://polyhaven.com/a/GreenChair_01)
-- [side table 01](https://polyhaven.com/a/side_table_01)
-- [Rockingchair 01](https://polyhaven.com/a/Rockingchair_01)
-- [potted plant 02](https://polyhaven.com/a/potted_plant_02)
-- [desk lamp arm 01](https://polyhaven.com/a/desk_lamp_arm_01)
-- [industrial wall lamp](https://polyhaven.com/a/industrial_wall_lamp)
-- [round wooden table 01](https://polyhaven.com/a/round_wooden_table_01)
+The four-byte header is BFK5. All sizes, counts and indices are little-endian. Seven WebP images follow, each prefixed by its u32 byte count. In order these are the flat auditorium, Bluefin labels, [Dark Wood](https://polyhaven.com/a/dark_wood) maps from Poly Haven under [CC0](https://polyhaven.com/license), cabinet artwork, OLED screen transfer, the six Cycles views and the weave swatches.
 
+The next u32 gives the byte size of the Blender library. Each template has u16 vertex and triangle counts. Vertices contain three signed 16-bit coordinates in 1/65534 units and three signed 8-bit normal components. Three u16 indices make a triangle. The six final blocks have a u32 vertex count and three bytes per vertex. Four square-root encoded, six-bit weights represent room lights, outside light, the screen and the rear strips, from least to most significant bits. Rebuild after changing geometry, light placement or vertex order.
 
-### OLED light transport
+### Lighting
 
-The offline Rust renderer in `src/space/bake.rs` uses the same walls, ceiling, speakers, console, rug, table and upholstery as the fixed-seat mesh. It integrates the visible area of six screen regions and one additional diffuse bounce, with occlusion on each path. The 512 × 512 map stores the top and bottom halves of the screen vertically. RGB stores the left, middle and right coefficients with square-root encoding. The shaders combine those weights with the decoded frame. The 16∶9 reference panel is area-scaled for other formats. Reflections are approximations. Switching to free movement uses a separate walkable set.
+The two OLED windows face different sections of the waterfront. Separate geometry carries sky, tower and water materials. A smooth daylight curve uses local device time without requesting location. Night illumination fades at staggered thresholds across the towers. The exterior stays independent of the room dimmer.
 
-Rebuild the sixth length-prefixed entry from the app directory using the following commands. The intermediate files stay outside the source tree.
+The Rust integrator traces eight shadow samples per area source and twelve cosine-weighted bounce paths at each vertex. Blender Cycles integrates the same geometry at the six seats with five diffuse bounces. The RGB channels separate fixtures, exterior and the screen. A ray from the seat addresses the matching chart when looking around. As the camera moves away, shading uses the vertex weights. This avoids moving a baked shadow across a foreground object.
+
+For OLED, the additional 512 × 512 map in slot five is a calibrated approximation based on the solids in `lounge.rs`. The upper and lower halves represent the upper and lower screen rows. RGB separates three columns. Shaders combine those responses with colors sampled on the GPU from the current video. Rear strip lighting uses the nearest screen perimeter. Screen sizes other than the reference are area-scaled. Specular highlights, reflections and the local time daylight curve are approximations.
+
+### Rebuilding
+
+Run from the GPUI app directory with Rust, Blender 4.5 LTS and FFmpeg with WebP support. The pack supplies the existing cabinet materials. Keep temporary geometry, renders and local file metadata out of the release.
 
 ```sh
+set -eu
 scratch=$(mktemp -d)
+blender -b --factory-startup --python-exit-code 1 -P src/space/forms.py -- "$scratch/forms.bin"
+blender -b --factory-startup --python-exit-code 1 -P src/space/weave.py -- "$scratch"
+ffmpeg -loglevel error -i "$scratch/crochet.png" -i "$scratch/cane.png" -filter_complex 'vstack=inputs=2,format=yuv420p' -frames:v 1 -map_metadata -1 -c:v libwebp -quality 89 -compression_level 6 "$scratch/weave.webp"
+rustc --edition=2024 -O src/space/bake_sets.rs -o "$scratch/bake-sets"
+BLUEFIN_CYCLES="$scratch" "$scratch/bake-sets" "$scratch/forms.bin" > /dev/null
+blender -b --factory-startup --python-exit-code 1 -P src/space/irradiance.py -- "$scratch"
+ffmpeg -loglevel error -framerate 1 -i "$scratch/light%d.png" -vf 'tile=2x3,format=yuv420p' -frames:v 1 -map_metadata -1 -c:v libwebp -quality 84 -compression_level 6 "$scratch/light.webp"
+"$scratch/bake-sets" "$scratch/forms.bin" "$scratch/light.webp" "$scratch/weave.webp" > "$scratch/furnishings.bin"
+test "$(wc -c < "$scratch/furnishings.bin")" -le 1048576
+cp "$scratch/furnishings.bin" assets/cabinets/furnishings.bin
 rustc --edition=2024 --test -O src/space/bake.rs -o "$scratch/check"
 "$scratch/check"
-rustc --edition=2024 -O src/space/bake.rs -o "$scratch/bake"
-"$scratch/bake" > "$scratch/transport.ppm"
-ffmpeg -i "$scratch/transport.ppm" -codec:v libwebp -quality 98 -compression_level 6 "$scratch/transport.webp"
+cargo test --locked --features render-tests --lib cabinets
 ```

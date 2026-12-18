@@ -53,12 +53,12 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
     );
     view
 }
+const UNIFORM_BYTES: usize = 320;
 impl Pass {
     pub async fn new(
         canvas: &HtmlCanvasElement,
         source: &[u8],
         tv: &[u8],
-        print: &[u8],
         album: Option<&RenderImage>,
     ) -> Option<Self> {
         let ctx = overlay::shared()?;
@@ -95,8 +95,8 @@ impl Pass {
         let pipeline=d.create_render_pipeline(&g::RenderPipelineDescriptor{
             label:Some("Listening room"),layout:None,
             vertex:g::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),
-            buffers:&[g::VertexBufferLayout{array_stride:48,step_mode:g::VertexStepMode::Vertex,
-                attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3]}]},
+            buffers:&[g::VertexBufferLayout{array_stride:geometry::STRIDE as u64,step_mode:g::VertexStepMode::Vertex,
+                attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4]}]},
             fragment:Some(g::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),
                 targets:&[Some(g::ColorTargetState{format,blend:None,write_mask:g::ColorWrites::ALL})]}),
             primitive:Default::default(),multisample:Default::default(),multiview_mask:None,cache:None,
@@ -105,7 +105,7 @@ impl Pass {
         });
         let uniform = d.create_buffer(&g::BufferDescriptor {
             label: None,
-            size: 304,
+            size: UNIFORM_BYTES as u64,
             usage: g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -116,7 +116,7 @@ impl Pass {
         });
         let mut maps = Vec::with_capacity(12);
         for unit in 0..12 {
-            let img = render::pixels(unit, &kit, tv, print, album).ok()?;
+            let img = render::pixels(unit, &kit, tv, album).ok()?;
             maps.push(image_view(&ctx, &img));
         }
         let memory = memory.pop();
@@ -207,7 +207,6 @@ impl Pass {
         [w, h]: [u32; 2],
         projection: [f32; 16],
         view: [f32; 16],
-        wall: Option<usize>,
         picture: bool,
         people: &[Option<[f32; 3]>; party::COUNT],
     ) {
@@ -251,7 +250,8 @@ impl Pass {
                 entries: &entries,
             })
         });
-        let mut values = [0f32; 76];
+        let mut values = [0f32; UNIFORM_BYTES / 4];
+        values[76] = s.daylight.get();
         values[..16].copy_from_slice(&projection);
         values[16..32].copy_from_slice(&view);
         values[32..35].copy_from_slice(&s.eye.get());
@@ -260,16 +260,9 @@ impl Pass {
         }
         values[36..40].copy_from_slice(&s.lighting());
         values[40..44].copy_from_slice(&self.feet);
-        let era = geometry::era(s.screen, s.kind.get());
         let composite = s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
-            if let Some(id) = s.surround().filter(|id| wall == Some(5 + id)) {
-                5. + id as f32
-            } else if wall == Some(era) {
-                era as f32
-            } else {
-                -1.
-            },
+            5. + s.room_id() as f32,
             f32::from(picture && !composite),
             f32::from(composite),
             f32::from(s.backlight()),
@@ -288,7 +281,7 @@ impl Pass {
             }
         }
         values[72..76].copy_from_slice(&render::aperture(self.plane, s));
-        let mut bytes = [0u8; 304];
+        let mut bytes = [0u8; UNIFORM_BYTES];
         for (slot, v) in bytes.chunks_exact_mut(4).zip(values) {
             slot.copy_from_slice(&v.to_le_bytes());
         }
