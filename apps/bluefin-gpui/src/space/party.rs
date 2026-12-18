@@ -354,7 +354,7 @@ impl Party {
             }
             let light = [5, 6, 7, 8].map(|i| b[i] as f32 / 255.);
             changed |= s.lamp.replace(light) != light;
-            changed |= s.led.replace(b[2] != 0) != (b[2] != 0);
+            changed |= s.host_led.replace(b[2] != 0) != (b[2] != 0);
             changed |= s.kind.replace(b[1] as usize) != b[1] as usize;
             if echo > 0. && echo < now {
                 let sample = ((now - echo) / 2000.).min(0.65);

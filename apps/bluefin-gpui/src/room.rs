@@ -180,6 +180,27 @@ fn fit(width: f32, height: f32, ratio: f32) -> (f32, f32) {
 }
 
 const HUES: [u32; 5] = [0xffa75b, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
+// A manual change belongs to one TV, even when several share an interior.
+// The projector has no rear panel. Its accent lighting is opt-in too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct VideoLeds([bool; 11]);
+impl Default for VideoLeds {
+    fn default() -> Self {
+        Self(std::array::from_fn(|tv| {
+            // Flat screen, Wide, Studio, Aurora and City OLED.
+            matches!(tv, 1 | 3 | 4 | 9 | 10)
+        }))
+    }
+}
+impl VideoLeds {
+    pub(super) fn enabled(self, tv: usize) -> bool {
+        self.0[tv]
+    }
+    pub(super) fn toggle(&mut self, tv: usize) {
+        self.0[tv] = !self.0[tv];
+    }
+}
+
 pub(super) struct Room {
     #[cfg(target_family = "wasm")]
     seat: seat::Seat,
@@ -197,8 +218,7 @@ pub(super) struct Room {
     pub(super) auto_white: bool,
     daylight: u32,
     clock: Option<gpui::Task<()>>,
-    pub leds: bool,
-    pub led_choice: bool,
+    pub(super) leds: VideoLeds,
     pub halo: crate::backlight::Halo,
     current: String,
     automatic: Display,
@@ -231,8 +251,7 @@ impl Default for Room {
             daylight: HUES[0],
             auto_white: true,
             clock: None,
-            leds: false,
-            led_choice: false,
+            leds: VideoLeds::default(),
             halo: Default::default(),
             #[cfg(target_family = "wasm")]
             studio: Default::default(),
@@ -308,12 +327,7 @@ impl Room {
                 }
             }
             Light::Led => {
-                #[cfg(target_family = "wasm")]
-                let active = self.video_leds();
-                #[cfg(not(target_family = "wasm"))]
-                let active = self.leds;
-                self.led_choice = true;
-                self.leds = !active;
+                self.leds.toggle(self.television());
                 self.halo.clear();
             }
         }
@@ -372,7 +386,6 @@ impl Room {
             .position(|v| *v == Display::automatic(ratio))
             .unwrap_or(1)
     }
-    #[cfg(target_family = "wasm")]
     pub fn skin_index(&self) -> usize {
         Display::ALL
             .iter()
@@ -380,8 +393,10 @@ impl Room {
             .unwrap_or_default()
     }
     // One identity for the native decoder backdrop and the interactive scene.
-    #[cfg(target_family = "wasm")]
     pub(super) fn television(&self) -> usize {
+        #[cfg(not(target_family = "wasm"))]
+        return self.skin_index();
+        #[cfg(target_family = "wasm")]
         self.edition.unwrap_or_else(|| {
             if !self.manual && self.view == Display::Panel {
                 10
@@ -390,9 +405,8 @@ impl Room {
             }
         })
     }
-    #[cfg(target_family = "wasm")]
     pub(super) fn video_leds(&self) -> bool {
-        self.leds || (!self.led_choice && matches!(self.television(), 1 | 10))
+        self.leds.enabled(self.television())
     }
     #[cfg(target_family = "wasm")]
     pub(super) fn choose(&mut self, index: usize) {
@@ -617,7 +631,7 @@ impl Room {
                     d.child(
                         Self::step("backlight", "LED")
                             .min_w(px(40.))
-                            .when(self.leds, |d| {
+                            .when(self.video_leds(), |d| {
                                 d.bg(rgba(0xffffff28)).text_color(rgb(0xb5f3fc))
                             })
                             .on_click(cx.listener(|ui, _, _, cx| {
@@ -1084,7 +1098,7 @@ impl Bluefin {
                         )
                     })
                     .child(self.room.spill());
-                if self.room.leds && !moving && !failed {
+                if self.room.video_leds() && !moving && !failed {
                     auditorium = auditorium.child(
                         div()
                             .absolute()
@@ -1210,7 +1224,7 @@ impl Bluefin {
         }
         #[cfg(not(target_family = "wasm"))]
         let can_project = false;
-        if self.room.leds && !failed && !moving && !theater {
+        if self.room.video_leds() && !failed && !moving && !theater {
             #[allow(unused_mut)]
             let mut fixture = backlight::Fixture {
                 size: if has_cabinet {
@@ -1268,7 +1282,7 @@ impl Bluefin {
                 lamp: self.room.color(),
                 level: self.room.level,
                 auto: self.room.auto_white,
-                led: self.room.leds,
+                led: self.room.video_leds(),
             };
             return div()
                 .size_full()
@@ -1492,6 +1506,31 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_leds_follow_the_panel_and_keep_overrides_separate() {
+        let mut lights = VideoLeds::default();
+        let defaults = [false, true, false, true, true, false, false, false, false, true, true];
+        for tv in 0..defaults.len() {
+            lights.toggle(tv);
+            for (other, initial) in defaults.iter().enumerate() {
+                assert_eq!(lights.enabled(other), *initial ^ (tv == other));
+            }
+            lights.toggle(tv);
+        }
+        let mut room = Room::default();
+        room.select("modern", 16. / 9.);
+        assert!(room.video_leds());
+        room.adjust(Light::Led);
+        assert!(!room.video_leds());
+        room.select("classic", 4. / 3.);
+        assert!(!room.video_leds());
+        room.adjust(Light::Led);
+        room.select("modern", 16. / 9.);
+        assert!(!room.video_leds());
+        room.select("classic", 4. / 3.);
+        assert!(room.video_leds());
+    }
+
     #[test]
     fn manual_steps_never_reverse_direction_after_auto_dim() {
         let mut room = Room::default();

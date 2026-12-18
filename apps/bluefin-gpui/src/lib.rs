@@ -3114,7 +3114,7 @@ impl Bluefin {
         self.room.refresh_light(cx);
         #[cfg(target_family = "wasm")]
         if let Some(gallery) = &self.room.gallery {
-            if gallery.open(self.room.lamp(), self.room.leds, self.room.led_choice, self.room.auto_white) {
+            if gallery.open(self.room.lamp(), self.room.leds, self.room.auto_white) {
                 if gallery.ready() {
                     return div().size_full();
                 }
