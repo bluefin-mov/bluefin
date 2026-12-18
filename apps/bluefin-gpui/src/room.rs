@@ -265,6 +265,8 @@ pub(crate) enum Light {
     Dim,
     Color,
     Brighter,
+    #[cfg(any(target_family = "wasm", test))]
+    FromFade { fraction: f32, brighter: bool },
     Auto,
     Led,
 }
@@ -281,6 +283,18 @@ impl Room {
             }
             Light::Dim => self.level = self.level.saturating_sub(1),
             Light::Brighter => self.level = (self.level + 1).min(5),
+            #[cfg(any(target_family = "wasm", test))]
+            Light::FromFade { fraction, brighter } => {
+                // The first manual step leaves automatic dimming. Choose the
+                // next detent in the requested direction from the *visible*
+                // intensity, including during a playback fade.
+                let scaled = fraction.clamp(0., 1.) * 5.;
+                self.level = if brighter {
+                    (scaled.floor() as u8 + 1).min(5)
+                } else {
+                    (scaled.ceil() as u8).saturating_sub(1)
+                };
+            }
             Light::Color => {
                 self.auto_white = false;
                 self.hue = (self.hue + 1) % HUES.len();
@@ -294,8 +308,12 @@ impl Room {
                 }
             }
             Light::Led => {
+                #[cfg(target_family = "wasm")]
+                let active = self.video_leds();
+                #[cfg(not(target_family = "wasm"))]
+                let active = self.leds;
                 self.led_choice = true;
-                self.leds = !self.leds;
+                self.leds = !active;
                 self.halo.clear();
             }
         }
@@ -371,6 +389,10 @@ impl Room {
                 self.skin_index()
             }
         })
+    }
+    #[cfg(target_family = "wasm")]
+    pub(super) fn video_leds(&self) -> bool {
+        self.leds || (!self.led_choice && matches!(self.television(), 1 | 10))
     }
     #[cfg(target_family = "wasm")]
     pub(super) fn choose(&mut self, index: usize) {
@@ -1470,6 +1492,23 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_steps_never_reverse_direction_after_auto_dim() {
+        let mut room = Room::default();
+        for i in 0..=1000 {
+            let fraction = i as f32 / 1000.;
+            for brighter in [false, true] {
+                room.adjust(Light::FromFade { fraction, brighter });
+                let change = room.level as f32 / 5. - fraction;
+                assert!(change.abs() <= 0.20001);
+                if brighter {
+                    assert!(change > 0. || i == 1000);
+                } else {
+                    assert!(change < 0. || i == 0);
+                }
+            }
+        }
+    }
     #[test]
     fn auto_uses_decoded_shape_and_keeps_overrides_local_to_the_title() {
         for (ratio, display) in [

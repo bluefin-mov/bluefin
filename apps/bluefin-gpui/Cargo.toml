@@ -16,6 +16,10 @@ static-site = ["bluefin-catalog/guide", "bluefin-universal/bundled-connect-polic
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[[example]]
+name = "bake-sets"
+path = "src/space/bake_sets.rs"
+
 [dependencies]
 bluefin-contract = { path = "../../crates/bluefin-contract" }
 bluefin-universal = { path = "../bluefin-universal", default-features = false }
@@ -29,6 +33,7 @@ bluefin-catalog = { path = "../../crates/bluefin-catalog" }
 gpui = { package = "mhr-gpui", version = "=0.2.1", default-features = false }
 gpui_platform = { package = "mhr-gpui-platform", version = "=0.2.1", default-features = false, features = ["x11", "runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+miniz_oxide = "0.9"
 serde_json = "1"
 roxmltree = "0.21.2"
 

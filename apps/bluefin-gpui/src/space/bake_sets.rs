@@ -1,4 +1,6 @@
 //! Build the lighting coefficients for the six reference sets. Run offline.
+//! cargo run --release --example bake-sets > furnishings.new.bin
+//! Replace assets/cabinets/furnishings.bin only after the bake succeeds.
 //! Trace against the same indexed triangles used for playback. No camera,
 //! machine paths or platform-specific data are embedded in the output.
 use std::f32::consts::PI;
@@ -17,6 +19,10 @@ impl Mesh {
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
         let albedo = match finish & 255 {
+            195 => 0.62, // plaster
+            196 => 0.24,
+            197 => 0.19,
+            198 => 0.11,
             126 => 0.16,        // dense drapery
             209..=212 => 0.055, // loudspeaker surrounds and grille
             216 | 217 => 0.09,  // brass or glazed surfaces
@@ -27,6 +33,7 @@ impl Mesh {
             _ => 0.31,
         };
         let transmission = match finish & 255 {
+            200 | 201 => 0.91,
             126 => 0.18,
             188 => 0.62,
             189 => 0.49,
@@ -295,6 +302,39 @@ fn sources(id: usize) -> Vec<Emitter> {
             0.93,
         );
     }
+    // Light from the loft return glazing and the sconces along the walls.
+    if id == 2 {
+        add(
+            [3.035, 1.80, -0.18],
+            [0., 0., 2.72],
+            [0., 1.75, 0.],
+            1,
+            1.59,
+        );
+    }
+    for k in [-1., 1.] {
+        let mut practical = |p, w, power| add(p, [0., w, 0.], [0., 0., w], 0, power);
+        match id {
+            0 => practical([k * 2.85, 1.97, 1.29], 0.185, 0.72),
+            1 => {
+                for z in [-1.31, 1.53] {
+                    practical([k * 2.85, 1.99, z], 0.125, 0.53);
+                }
+            }
+            2 => practical([k * 2.84, 2.29, 1.94], 0.147, 0.62),
+            3 => {
+                for z in [-1.23, 0., 1.23] {
+                    practical([k * 2.92, 3.055, z], 0.38, 0.51);
+                }
+            }
+            4 => {
+                for z in [-1.425, 0.565, 2.555] {
+                    practical([k * 4.307, 2.226, z], 0.34, 1.87);
+                }
+            }
+            _ => (),
+        }
+    }
     let (y, z, w, h) = match id {
         4 => (1.54, -2.31, 4.4, 2.2),
         5 => (1.278, -1.572, 1.67, 0.94),
@@ -344,7 +384,9 @@ fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8;
             }
             t += r + 0.00025;
         }
-        let cosine = if s.channel == 3 {
+        let cosine = if s.channel == 1 {
+            dot(norm(cross(s.x, s.y)), d).abs() / r2.sqrt()
+        } else if s.channel == 3 {
             (d[2] / r2.sqrt()).max(0.)
         } else if s.channel == 2 {
             (-d[2] / r2.sqrt()).max(0.)
@@ -400,7 +442,7 @@ fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8;
 }
 fn main() -> io::Result<()> {
     let pack = include_bytes!("../../assets/cabinets/furnishings.bin");
-    assert_eq!(&pack[..4], b"BFK5");
+    assert!(matches!(&pack[..4], b"BFK5" | b"BFK6"));
     let mut end = 4;
     for _ in 0..5 {
         end += 4 + u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
@@ -419,7 +461,8 @@ fn main() -> io::Result<()> {
     let import = std::env::args_os().nth(1).map(std::fs::read).transpose()?;
     let library = import.as_deref().unwrap_or(&pack[end + 4..end + 4 + size]);
     let forms = interiors::Forms::read(library).expect("invalid Blender library");
-    io::stdout().write_all(&pack[..original])?;
+    io::stdout().write_all(b"BFK6")?;
+    io::stdout().write_all(&pack[4..original])?;
     io::stdout().write_all(&(irradiance.len() as u32).to_le_bytes())?;
     io::stdout().write_all(irradiance)?;
     io::stdout().write_all(&(weave.len() as u32).to_le_bytes())?;
@@ -480,15 +523,8 @@ fn main() -> io::Result<()> {
             scene.faces.len()
         );
         let mut writer = io::stdout().lock();
-        writer.write_all(&(result.len() as u32).to_le_bytes())?;
-        let mut output = Vec::with_capacity(result.len() * 3);
-        for channels in result {
-            let mut bits = 0u32;
-            for (i, v) in channels.into_iter().enumerate() {
-                bits |= ((v as u32 * 63 + 127) / 255) << (i * 6);
-            }
-            output.extend_from_slice(&bits.to_le_bytes()[..3]);
-        }
+        let output = miniz_oxide::deflate::compress_to_vec_zlib(result.as_flattened(), 9);
+        writer.write_all(&(output.len() as u32).to_le_bytes())?;
         writer.write_all(&output)?;
     }
     Ok(())

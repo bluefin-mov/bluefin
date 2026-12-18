@@ -536,7 +536,10 @@ impl Player {
             start_stream(&video, src);
             return Ok(Self(video, checkpoint, return_focus, radio));
         }
-        if (radio.is_some() || (item.screen_media() && src.starts_with("https://"))) && !playlist {
+        // Give native HLS the same opportunity to feed the GPU as direct
+        // files. Checkpoint retries an initial CORS failure once without
+        // the attribute, keeping the native decoder and compositor spill.
+        if (radio.is_some() && !playlist) || (item.screen_media() && src.starts_with("https://")) {
             video.set_cross_origin(Some("anonymous"));
         }
         video.set_src(src);

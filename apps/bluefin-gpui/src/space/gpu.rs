@@ -205,8 +205,7 @@ impl Pass {
         &mut self,
         s: &Scene,
         [w, h]: [u32; 2],
-        projection: [f32; 16],
-        view: [f32; 16],
+        camera: &camera::Camera,
         picture: bool,
         people: &[Option<[f32; 3]>; party::COUNT],
     ) {
@@ -253,9 +252,9 @@ impl Pass {
         let mut values = [0f32; UNIFORM_BYTES / 4];
         values[80..84].copy_from_slice(&self.plane[..4]);
         values[76..80].copy_from_slice(&s.daylight.get());
-        values[..16].copy_from_slice(&projection);
-        values[16..32].copy_from_slice(&view);
-        values[32..35].copy_from_slice(&s.eye.get());
+        values[..16].copy_from_slice(&camera.projection);
+        values[16..32].copy_from_slice(&camera.view);
+        values[32..35].copy_from_slice(&camera.eye);
         if !s.theater() {
             values[35] = s.spin.get();
         }
@@ -264,7 +263,7 @@ impl Pass {
         let composite = s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
             5. + s.room_id() as f32,
-            f32::from(picture && !composite),
+            f32::from(picture),
             f32::from(composite),
             f32::from(s.backlight()),
         ]);

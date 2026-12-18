@@ -159,7 +159,7 @@ type RoomPack<'a> = (
     [&'a [u8]; 6],
 );
 pub(super) fn room_pack(bytes: &[u8]) -> Option<RoomPack<'_>> {
-    let mut rest = bytes.strip_prefix(b"BFK5")?;
+    let mut rest = bytes.strip_prefix(b"BFK6")?;
     let mut webp = || {
         let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
         let (part, tail) = rest.get(4..)?.split_at_checked(n)?;
@@ -174,10 +174,10 @@ pub(super) fn room_pack(bytes: &[u8]) -> Option<RoomPack<'_>> {
     let mut lights = [&[][..]; 6];
     for samples in &mut lights {
         let count = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-        if !(1..=65536).contains(&count) {
+        if !(1..=270_336).contains(&count) {
             return None;
         }
-        let (values, tail) = rest.get(4..)?.split_at_checked(count * 3)?;
+        let (values, tail) = rest.get(4..)?.split_at_checked(count)?;
         *samples = values;
         rest = tail;
     }
@@ -210,11 +210,13 @@ fn furnished_rooms_fit_the_lazy_route() {
     assert_eq!(forms.len(), 48624);
     assert!(atlas.starts_with(b"RIFF"));
     for samples in lights {
-        assert!(samples.chunks_exact(3).any(|c| c[0] > 0 && c[2] > 0));
+        let light =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(samples, 65536 * 4).unwrap();
+        assert!(light.chunks_exact(4).any(|c| c[0] > 0 && c[2] > 0));
     }
     assert!(room_pack(&b[..b.len() - 1]).is_none());
     assert!(room_pack(&b[..screen.len()]).is_none());
-    assert!(room_pack(b"BFK5\xff\xff\xff\xff").is_none());
+    assert!(room_pack(b"BFK6\xff\xff\xff\xff").is_none());
 }
 
 #[test]

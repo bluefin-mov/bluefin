@@ -27,7 +27,12 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
             if screen {
                 assert!(mesh.plane[3] > 0. && mesh.plane[4] > 0.);
             }
-            assert_eq!(mesh.split as usize * 3, kit.lights[id].len());
+            assert_eq!(
+                mesh.split as usize * 4,
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[id], 65536 * 4)
+                    .unwrap()
+                    .len()
+            );
             assert!(mesh.split <= 65536);
             assert_eq!(mesh.indices.len() % 6, 0);
             for i in mesh.indices.chunks_exact(2) {
@@ -204,6 +209,69 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
             assert!(
                 room().any(|v| finish(v) == 126 && float(&v[24..]) > 1. && float(&v[28..]) > 2.)
             );
+        }
+    }
+}
+
+#[path = "camera.rs"]
+mod camera;
+
+#[test]
+fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
+    let kit = Kit::read(SCENE).unwrap();
+    for kind in 0..11 {
+        let id = if kind == 10 {
+            5
+        } else {
+            geometry::era(true, kind)
+        };
+        let seat = geometry::seat(id);
+        for ratio in [4. / 3., 16. / 9., 2.39, 9. / 16.] {
+            let mesh = Mesh::build(&kit, kind, true, ratio, false, MODEL, id).unwrap();
+            for aspect in [0.45, 0.462, 0.75, 1., 1.78, 2.16] {
+                let cam = |look| camera::Camera::new(id, seat, look, aspect, 1., true, mesh.plane);
+                let front = cam([0., 0.]);
+                let [x, y, z, w, h] = mesh.plane;
+                for sign in [-1., 1.] {
+                    let [px, py, d] = front.project(
+                        [x + sign * w * 0.5, 0.722 + y + sign * h * 0.5, z - 1.59],
+                        aspect,
+                        1.,
+                    );
+                    assert!(
+                        d > 0.
+                            && (0.0..=aspect).contains(&(px / d))
+                            && (0.0..=1.).contains(&(py / d)),
+                        "kind {kind}, aspect {aspect}, ratio {ratio}, at {},{}",
+                        px / d,
+                        py / d
+                    );
+                }
+                for look in [[0., -0.93], [1.4, 0.37], [-2.6, -0.78], [3.14, 1.31]] {
+                    let c = cam(look);
+                    assert_eq!(c.projection, front.projection);
+                    assert!(c.projection[0] >= 1. && c.projection[5] >= 1.);
+                    let delta = |i: usize| c.eye[i] - front.eye[i];
+                    let displacement = delta(0).hypot(delta(1)).hypot(delta(2));
+                    assert!((0.04..0.25).contains(&displacement));
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            let dot: f32 = (0..3)
+                                .map(|axis| c.view[i + 4 * axis] * c.view[j + 4 * axis])
+                                .sum();
+                            assert!((dot - f32::from(i == j)).abs() < 1e-5);
+                        }
+                    }
+                    // The equivalent native projection stays on the same
+                    // perspective line as the GPU quad for every head pose.
+                    let points = [-1., 0., 1.].map(|offset| {
+                        c.project([x + w * offset * 0.5, y + 0.722, z - 1.59], aspect, 1.)
+                    });
+                    for j in 0..3 {
+                        assert!((points[0][j] + points[2][j] - 2. * points[1][j]).abs() < 1e-5);
+                    }
+                }
+            }
         }
     }
 }

@@ -669,19 +669,21 @@ impl Mesh {
             ..Self::default()
         };
         mesh.interior(id, &kit.forms);
-        let light = kit.lights.get(id)?;
-        if mesh.count() as usize * 3 != light.len() {
+        // Only inflate the selected room. Bound expansion by the actual
+        // number of vertices, never by a number supplied by the download.
+        let target = mesh.count() as usize * 4;
+        let light =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights.get(id)?, target)
+                .ok()?;
+        if light.len() != target {
             return None;
         }
         for (v, s) in mesh
             .data
             .chunks_exact_mut(STRIDE)
-            .zip(light.chunks_exact(3))
+            .zip(light.chunks_exact(4))
         {
-            let code = u32::from_le_bytes([s[0], s[1], s[2], 0]);
-            for (j, dst) in v[48..].iter_mut().enumerate() {
-                *dst = ((((code >> (6 * j)) & 63) * 255 + 31) / 63) as u8;
-            }
+            v[48..].copy_from_slice(s);
         }
         mesh.split = mesh.count();
         if screen && kind == 2 {

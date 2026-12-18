@@ -11,6 +11,7 @@ use std::{
 };
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlVideoElement};
+mod camera;
 mod geometry;
 mod gpu;
 mod lounge;
@@ -54,6 +55,46 @@ struct Pinch {
     zoom: f32,
 }
 type Drag = (i32, f32, f32, [f32; 2]);
+struct Interior {
+    plate: Vec<u8>,
+    sky: Option<Vec<u8>>,
+    still: Option<Vec<u8>>,
+    vintage: Option<Vec<u8>>,
+}
+impl Interior {
+    async fn load(id: usize, vintage: bool) -> Option<Self> {
+        let plate = cabinets::resource(
+            [
+                "den-360.webp",
+                "parlor-360.webp",
+                "loft-360.webp",
+                "cinema-360.webp",
+                "auditorium-360.webp",
+                "oled-360.webp",
+            ][id],
+        );
+        let optional = |needed, name| async move {
+            if needed {
+                cabinets::resource(name).await.map(Some)
+            } else {
+                Some(None)
+            }
+        };
+        let (plate, sky, still, vintage) = futures_util::future::join4(
+            plate,
+            optional(matches!(id, 2 | 5), "waterfront.webp"),
+            optional(id == 5, "still-life.webp"),
+            optional(vintage, "heritage.bin"),
+        )
+        .await;
+        Some(Self {
+            plate: plate?,
+            sky: sky?,
+            still: still?,
+            vintage: vintage?,
+        })
+    }
+}
 struct Scene {
     root: HtmlElement,
     canvas: HtmlCanvasElement,
@@ -331,7 +372,7 @@ impl Scene {
         television::update_time(&self.root, &self.video);
         for (key, disabled) in [
             ("dim", self.lamp.get()[3] <= 0.),
-            ("bright", self.lamp.get()[3] >= 1.),
+            ("bright", self.lamp.get()[3] >= 1. && (!self.auto_dim.get() || self.faded.get() >= 1.)),
         ] {
             if let Some(b) = self.button(key) {
                 flag(&b, "disabled", disabled);
@@ -353,9 +394,6 @@ impl Scene {
     }
     fn shared(&self, k: &str) {
         use room::Light::*;
-        if matches!(k, "dim" | "bright") {
-            self.auto_dim.set(false);
-        }
         let send = |cmd| {
             let _ = self.tx.unbounded_send(cmd);
         };
@@ -379,6 +417,12 @@ impl Scene {
             }
             "power" => send(Command::Light(Power)),
             "color" => send(Command::Light(Color)),
+            "dim" | "bright" if self.auto_dim.replace(false) => {
+                send(Command::Light(FromFade {
+                    fraction: self.faded.get(),
+                    brighter: k == "bright",
+                }));
+            }
             "bright" => send(Command::Light(Brighter)),
             "dim" => send(Command::Light(Dim)),
             "auto" => send(Command::Light(Auto)),
@@ -442,60 +486,40 @@ impl Scene {
         self.reset();
         self.status("Loading room…");
         let weak = Rc::downgrade(self);
+        // A radio doesn't need the vintage TV. Den variants share the
+        // interior, so prepare the cabinet on either TV's first visit.
+        let vintage = self.screen && id == 0;
         wasm_bindgen_futures::spawn_local(async move {
-            let plate = cabinets::resource(
-                [
-                    "den-360.webp",
-                    "parlor-360.webp",
-                    "loft-360.webp",
-                    "cinema-360.webp",
-                    "auditorium-360.webp",
-                    "oled-360.webp",
-                ][id],
-            );
-            let room_map = |name| async move {
-                if id == 5 {
-                    cabinets::resource(name).await
-                } else {
-                    None
-                }
-            };
-            let (image, sky, still) = futures_util::future::join3(
-                plate,
-                room_map("waterfront.webp"),
-                room_map("still-life.webp"),
-            )
-            .await;
-            let Some(s) = weak
-                .upgrade()
-                .filter(|s| !s.closed.get() && s.finish.get() == Some(id))
-            else {
-                return;
-            };
-            if let Some(bytes) = image
-                && (id != 5 || (sky.is_some() && still.is_some()))
-                && let Some(renderer) = s.renderer.borrow_mut().as_mut()
-            {
-                renderer.lounge(sky.as_deref(), still.as_deref());
-                if !renderer.finish(id, &bytes) {
-                    if s.screen && s.song.is_none() {
-                        let _ = s.tx.unbounded_send(Command::Failed);
-                    } else {
-                        s.status("Couldn’t display that room. Choose another room to retry.");
-                    }
-                    return;
-                }
-                s.entered.set(motion::now());
-                s.faded.set(s.lamp.get()[3]);
-                let _ = s.root.set_attribute("data-interior", &id.to_string());
-                s.status("");
-                s.wake();
-            } else if s.screen && s.song.is_none() {
-                let _ = s.tx.unbounded_send(Command::Failed);
-            } else {
-                s.status("Room background unavailable. Choose another room to retry.");
+            let assets = Interior::load(id, vintage).await;
+            if let Some(scene) = weak.upgrade() {
+                scene.install(id, assets);
             }
         });
+    }
+
+    fn install(&self, id: usize, assets: Option<Interior>) {
+        if self.closed.get() || self.finish.get() != Some(id) || self.room_id() != id {
+            return;
+        }
+        let ok = assets.is_some_and(|assets| {
+            self.renderer
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|r| r.install(id, assets))
+        });
+        if !ok {
+            if self.screen && self.song.is_none() {
+                let _ = self.tx.unbounded_send(Command::Failed);
+            } else {
+                self.status("Couldn’t display that room. Choose another room to retry.");
+            }
+            return;
+        }
+        self.entered.set(motion::now());
+        self.faded.set(self.lamp.get()[3]);
+        let _ = self.root.set_attribute("data-interior", &id.to_string());
+        self.status("");
+        self.wake();
     }
     fn redraw(self: &Rc<Self>, at: f64, frame: JsValue) {
         self.frame.set(None);
@@ -527,12 +551,11 @@ impl Scene {
             let _ = self.root.set_attribute("data-idle", "");
         }
         // Room-specific exposure response. Use elapsed time, never frame
-        // counts. A paused player and the lighting tray restore house light.
+        // counts. Pause restores house light. Opening a tray preserves the current exposure.
         let dim = self.auto_dim.get()
             && self.root.has_attribute("data-ready")
             && motion::now() - self.entered.get() > 480.
             && !self.video.paused()
-            && !self.root.has_attribute("data-edit")
             && !self.root.has_attribute("data-party");
         let target = if !dim {
             1.
@@ -542,7 +565,8 @@ impl Scene {
             [0.47, 0.44, 0.52, 0.34, 0.065, 0.13][self.room_id()]
         };
         let target = target * self.lamp.get()[3];
-        let delta_light = target - self.faded.get();
+        let previous = self.faded.get();
+        let delta_light = target - previous;
         let fading = delta_light.abs() > 0.004 && !self.reduced;
         if delta_light != 0. {
             let t = if dim && target > 0. { 680. } else { 240. };
@@ -551,13 +575,19 @@ impl Scene {
             } else {
                 target
             });
+            if self.auto_dim.get() && self.lamp.get()[3] >= 1.
+                && (previous >= 1.) != (self.faded.get() >= 1.)
+                && let Some(b) = self.button("bright")
+            {
+                flag(&b, "disabled", self.faded.get() >= 1.);
+            }
             self.dirty.set(true);
         }
         let xr = self.xr.borrow();
         let mut moving = xr.is_some();
         if !moving && !self.video.paused() {
             moving = if self.screen {
-                !self.root.has_attribute("data-composite") && !self.wait_video()
+                !self.root.has_attribute("data-display-only") && !self.wait_video()
             } else {
                 !self.reduced
             };
@@ -696,9 +726,9 @@ impl Scene {
             }
             return;
         }
-        if kind == "resize" {
-            self.match_video();
-        }
+        // Adaptive streams may change dimensions between renditions. Keep
+        // the selected room and rebuild only the screen for its new ratio.
+        // The Automatic action explicitly re-evaluates the selection.
         if matches!(kind.as_str(), "timeupdate" | "durationchange") {
             self.lyrics();
             if !self.root.has_attribute("data-idle") {
@@ -846,13 +876,14 @@ impl Scene {
             } else if let Some((contact, ax, ay, [yaw, pitch])) = self.drag.get()
                 && id == contact
             {
-                let factor = 1.25
-                    / (self
-                        .canvas
-                        .client_width()
-                        .min(self.canvas.client_height())
-                        .max(1) as f32
-                        * self.zoom.get().sqrt());
+                // Pixel motion scales with focal length, not the short side
+                // of the screen. Rotating the device keeps the same feel.
+                let span = self
+                    .canvas
+                    .client_width()
+                    .max(self.canvas.client_height())
+                    .max(1) as f32;
+                let factor = 1.64 / (span * self.zoom.get().max(1.));
                 if matches!(kind.as_str(), "pointermove" | "pointerup")
                     && (ax - x).hypot(ay - y) >= 4.
                 {
@@ -1035,7 +1066,7 @@ impl Gallery {
     pub fn ready(&self) -> bool {
         self.scene.root.has_attribute("data-ready")
     }
-    pub fn open(&self, lamp: [f32; 4], led: bool, white: bool) -> bool {
+    pub fn open(&self, lamp: [f32; 4], led: bool, choice: bool, white: bool) -> bool {
         let s = &self.scene;
         if !s.video.is_connected()
             || s.closed.get()
@@ -1054,9 +1085,10 @@ impl Gallery {
         {
             s.video.set_controls(false);
         }
+        let chosen = s.led_choice.replace(choice) != choice;
         let changed = s.lamp.replace(lamp) != lamp;
         let balance = s.auto_white.replace(white) != white;
-        if s.led.replace(led) != led || changed || balance {
+        if s.led.replace(led) != led || chosen || changed || balance {
             s.sync();
             s.wake();
         }
@@ -1239,8 +1271,7 @@ impl Gallery {
                 host::delay(60000).await;
             }
         });
-        // A slow room download leaves the matching still and its native
-        // controls usable. Swap only after the first complete frame.
+        // Keep the decoder and controls usable during the single handoff.
         if primary {
             flag(&scene.root, "data-loading", true);
         }
@@ -1248,28 +1279,28 @@ impl Gallery {
         let _ = scene.root.focus();
 
         let art = scene.art.clone();
+        let first = scene.room_id();
+        scene.finish.set(Some(first));
         let weak = Rc::downgrade(&scene);
         wasm_bindgen_futures::spawn_local(async move {
-            let result = async {
-                let (kit, model) =
-                    futures_util::future::join(cabinets::resource("furnishings.bin"), async {
-                        if screen {
-                            cabinets::model().await
-                        } else {
-                            Some(Vec::new())
-                        }
-                    })
-                    .await;
-                let kit = kit.ok_or("kit")?;
-                let model = model.ok_or("model")?;
+            let build = async {
+                let kit = cabinets::resource("furnishings.bin").await.ok_or("kit")?;
                 let s = weak.upgrade().ok_or("closed")?;
-                render::Renderer::new(&s.canvas, kit, model, art.as_deref()).await
-            }
-            .await;
-            let Some(s) = weak.upgrade() else { return };
+                render::Renderer::new(&s.canvas, kit, Vec::new(), art.as_deref()).await
+            };
+            let (result, assets) =
+                futures_util::future::join(build, Interior::load(first, screen && first == 0))
+                    .await;
+            let Some(s) = weak.upgrade().filter(|s| !s.closed.get()) else {
+                return;
+            };
             if let Ok(renderer) = result {
                 s.renderer.replace(Some(renderer));
-                s.wake();
+                if s.room_id() == first {
+                    s.install(first, assets);
+                } else {
+                    s.finish();
+                }
                 xr::detect(&s);
             } else if s.screen && s.song.is_none() {
                 let _ = s.tx.unbounded_send(Command::Failed);
@@ -1308,6 +1339,7 @@ impl Drop for Gallery {
         }
         flag(&s.video, "data-room-plane", false);
         flag(&s.video, "data-edge-light", false);
+        flag(&s.video, "data-edge-filter", false);
         let _ = s.video.style().remove_property("--bf-plane");
         s.root.remove();
     }
@@ -1414,7 +1446,14 @@ impl Bluefin {
                             } else {
                                 ui.room.radio_style
                             }),
-                            Command::Light(key) => ui.room.adjust(key),
+                            Command::Light(key) => {
+                                ui.room.adjust(key);
+                                ui.room.refresh_light(cx);
+                                scene.lamp.set(ui.room.lamp());
+                                scene.auto_white.set(ui.room.auto_white);
+                                scene.sync();
+                                scene.wake();
+                            }
                             Command::Backlight(on) => {
                                 ui.room.led_choice = true;
                                 ui.room.leds = on;

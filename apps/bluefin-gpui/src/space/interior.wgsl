@@ -457,7 +457,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
         // of device orientation, zoom, screen shape and current gaze.
         let lens=ray.xy*vec2f(1.,-12./7.)/max(.001,-ray.z*2.6);
         let weight=(1.-smoothstep(.44,.5,max(abs(lens.x),abs(lens.y))))*
-            (1.-smoothstep(0.,.12,length(viewRay-ray)))*step(.001,-ray.z);
+            step(.001,-ray.z);
         if weight>0. {
             let tile=vec2f(f32((era-5)%2),f32((era-5)/2));
             let field=tex(lightmap,(tile+clamp(.5+lens,vec2f(.002),vec2f(.998)))/vec2f(2.,3.));
@@ -522,6 +522,111 @@ fn perimeterColor(ray:vec3f)->vec3f {
         // Dedicated speaker materials. No colour or reflections are copied
         // from the photographed baffle. All source vectors are world-space.
         let finish=i32(i.base.b*255.+.5);
+        // Metre-scale finishes for the architectural shell. Neither the
+        // sample coordinates nor the irradiance depend on camera position.
+        // Native, display-only streams pass through a browser filter.
+        // Only admit its edge bands outside the real aperture. Use the
+        // moving eye here so nothing shines through a foreground object.
+        var spillMask=0.;
+        if !hasPicture && scene.media.z>.5 && scene.media.w>.5 && era==10 && viewRay.z<0. && abs(scene.eye.w)<.14 {
+            let size=vec2f(scene.panelBox.w,-scene.panelBox.w*scene.aperture.x/scene.aperture.y);
+            let center=scene.panelBox.xyz+vec3f(0.,.722,-1.59);
+            let pos=scene.eye.xyz+viewRay*((center.z-scene.eye.z)/viewRay.z);
+            let border=abs((pos.xy-center.xy)/size)-.5;
+            let outer=1.-smoothstep(.56,.627,max(border.y,border.x*.91));
+            spillMask=outer*smoothstep(.001,.021,max(border.x,border.y));
+        }
+        if(finish>=195 && finish<=200){
+            var wall=step(.5,abs(n.x));
+            var wide=step(.5,abs(n.y));
+            var st=mix(vec2(mix(p.x,p.z,wall),p.y),p.xz,wide);
+            var fade=1.-smoothstep(.0007,.0045,pixelWidth);
+            var speckle=grain(floor(st*479.))-.5;
+            var nap=grain(floor(st*vec2f(151.,92.)))-.5;
+            var timberAxis=st.x+.0019*sin(st.y*8.6+st.x*3.1);
+            var stave=timberAxis*4.6;
+            var joint=1.-smoothstep(.006,.017+pixelWidth*3.,abs(fract(st.x*4.6)-.5));
+            var grainTone=.88+.24*grain(vec2f(floor(stave+.5),83.));
+            var veins=.072*sin(56.3*stave+2.7*sin(stave*8.4))+.08*nap+.19*speckle*fade;
+            var wood=vec3f(.406,.228,.128)*grainTone*(1.+veins);
+            var paint=vec3f(.57,.526,.439);
+            var gloss=.78;
+            if(finish==195){
+                if(era==5){paint=vec3f(.538,.461,.372);}
+                if(era==6){paint=vec3f(.79,.716,.612);}
+                if(era==7){paint=vec3f(.413,.35,.30);}
+                if(era==8){paint=vec3f(.335,.307,.284);}
+                if(era==9){paint=vec3f(.198,.137,.103);}
+                if(era==10){paint=vec3f(.285,.272,.254);}
+                paint*=1.+.23*fade*speckle+.071*nap;
+            }
+            if(finish==196){
+                paint=wood*(1.-.54*joint);
+                if(era==6){
+                    var tile=abs(fract(st*vec2f(1.45,1.21))*2.-1.);
+                    paint=tex(plate,(vec2f(307.,114.)+tile*vec2f(22.,24.))/vec2f(630.,315.));
+                    if(p.y<1.06){paint=wood*.71;}
+                }
+                if(era==7){
+                    var unit=vec2f(st.x*3.4+floor(st.y*12.)*.5,st.y*12.);
+                    var edge=abs(fract(unit)-.5);
+                    var grout=smoothstep(.42,.498,max(edge.x*.97,edge.y)+nap*.052);
+                    var brick=vec3f(.451,.252,.167)*(.7+.63*grain(floor(unit)));
+                    paint=mix(brick,vec3f(.425,.371,.316),grout*.82)*(1.+.18*nap);
+                }
+                if(era==8){paint=vec3f(.159,.145,.134)*(1.+.16*nap);}
+                if(era==9){paint=vec3f(.34,.058,.043)*(.96+.11*nap);}
+            }
+            if(finish==197 || finish==198){
+                gloss=.47;
+                paint=wood*.844;
+                if(era==6 && p.y>3.){paint=vec3f(.754,.669,.554);}
+                if(era==7){paint=vec3f(.136,.13,.122)*(1.+.1*speckle);}
+                if(era==9){paint=vec3f(.262,.119,.069)*(1.+.2*nap);}
+                if(era==10){paint=wood*.57;}
+                if(finish==198){
+                    paint=vec3f(.61,.421,.237)*(1.+.083*nap);
+                    gloss=.294;
+                    if(era==7 || era==10){paint=vec3f(.173,.17,.176);}
+                }
+            }
+            var gain=min(2.38,indirect.x);
+            var white=scene.lamp.rgb*level;
+            var film=(i.cell0+i.cell1+i.cell2+i.cell3+i.cell4+i.cell5)/6.;
+            var light=white*(.072+gain*1.24)+skylight*min(indirect.y,1.36);
+            if(hasPicture){light+=film*min(indirect.z,1.7);}
+            if(finish==199){paint=vec3f(.28,.27,.26);}
+            var reflected=reflect(-v,n);
+            var flux=paint*paint*(light+.002);
+            if(finish==200){
+                var filament=.48+.52*abs(dot(n,v));
+                flux+=white*vec3f(4.72,4.24,3.625)*filament;
+            }
+            if(finish==197 || finish==198){
+                var key=lamp(source-p,n,v,gloss)+lamp(overhead-p,n,v,gloss);
+                var grazing=pow(1.-clamp(abs(dot(n,v)),0.,1.),5.);
+                var fresnel=mix(paint*paint,vec3f(1.),grazing);
+                flux+=fresnel*(white*min(.83,key.y*gain)*.7+light*(.057+.12*grazing));
+                var facing=pow(max(0.,dot(reflected,normalize(vec3f(0.,1.26,-1.57)-p))),12.);
+                if(hasPicture){flux+=fresnel*film*min(1.,indirect.z)*facing;}
+            }
+            // Modelled cove and its receiving surfaces share the direction
+            // of each TV edge sample, even when the eye faces the rear wall.
+            if(scene.media.w>.5 && era==10){
+                var side=min(abs(abs(p.x)-1.646),abs(p.z-1.194));
+                var d=length(vec2f(side,p.y-1.998));
+                var strip=1.-step(.5,abs(f32(finish)-199.));
+                var edge=vec3f(0.);
+                if(hasPicture){edge=i.edgeLight;}
+                flux+=edge*(strip*1.44+(1.-strip)*.147/(1.+150.*d*d));
+            }
+            if(scene.media.w>.5 && hasPicture){
+                flux+=paint*paint*(i.ledFlux*.8+i.edgeLight*.51*min(indirect.w,1.6));
+            }
+            let coveDist=length(vec2f(min(abs(abs(p.x)-1.646),abs(p.z-1.194)),p.y-1.998));
+            let trimMask=spillMask*select(.21/(1.+103.*coveDist*coveDist),.90,finish==199);
+            return vec4f(sqrt(flux/(1.+flux*.69))*(1.-trimMask),1.-trimMask);
+        }
         if(finish==191 || finish==192 || finish==193){brightness=.24+1.61*paths.x;}
         if finish==194 {
             let bulbLight=.03+scene.lamp.rgb*level*(3.8+2.6*max(dot(n,v),0.));
@@ -625,7 +730,8 @@ fn perimeterColor(ray:vec3f)->vec3f {
                     result+=finishColor*i.ledFlux*.82+i.edgeLight*(.37*strip+.076*wash+.033*min(1.,indirect.w))*(1.-.73*frame);
                 }
             }
-            return vec4f(sqrt(result/(1.+result*.2)),1.);
+            let rim=spillMask*(.65*exp(-245.*abs(top-.039))+.167*exp(-9.*top))*(1.-.8*frame);
+            return vec4f(sqrt(result/(1.+result*.2))*(1.-rim),1.-rim);
         }
         if finish==219 {
             // The atlas records are tilted in the photograph. Pick the ink
@@ -749,7 +855,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
             }
         }
         // Warm self-emission at the actual shade and stair-light surfaces.
-        if abs(i.base.b-.737)<.003 {room+=photo*photo*level*vec3f(1.12,.96,.76);}
+        if abs(i.base.b-.737)<.003 {room+=(photo*photo+.19)*level*scene.lamp.rgb*vec3f(1.86,1.71,1.47);}
         if abs(i.base.b-.608)<.003 {room*=.58+.63*abs(dot(n,normalize(vec3f(-.42,.83,.32))));}
         // These coefficients are in world space. Fixture and exterior
         // terms are independent of the decoder and the viewer direction.
@@ -826,12 +932,14 @@ fn perimeterColor(ray:vec3f)->vec3f {
                     let spill=i.edgeLight;
                     room+=spill*falloff*(.09+photo*.14)*(1.-smoothstep(.27,.47,distance));
                 }else if scene.media.z>.5 {
-                    let through=.62*falloff*(1.-smoothstep(.12,.28,distance));
+                    let through=.62*falloff*(1.-smoothstep(.12,.32,distance));
                     return vec4f(sqrt(room)*(1.-through*.48),1.-through);
                 }
             }
         }
-        return vec4f(sqrt(room/(1.+room*.2)),1.);
+        let lower=exp(-abs(p.y-.502)*32.)*step(p.z,-1.15);
+        let reflection=spillMask*min(.27,.22*lower+.086*min(1.,indirect.z)+.06*min(1.,indirect.w));
+        return vec4f(sqrt(room/(1.+room*.2))*(1.-reflection),1.-reflection);
     }
     if(m==20 || m==26){
         if m==26 && i.base.b<.5 {
