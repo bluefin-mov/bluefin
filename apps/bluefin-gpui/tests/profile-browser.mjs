@@ -49,7 +49,9 @@ try {
   const page = await session()
   await page.goto(origin)
   if (!portable) {
-    await page.click('#desktop')
+    assert.deepEqual((await page.locator('#gate nav button').allTextContents()).map(s=>s.trim()),
+      ['Add to Home Screen','Privacy'])
+    await page.click('#install')
     assert(await page.isVisible('#desktop-file[download="Bluefin-Desktop.zip"]'))
     if (process.env.BLUEFIN_DESKTOP_SHA256 && !local) {
       const ready = page.waitForEvent('download')
@@ -157,7 +159,7 @@ try {
       }, supported)
       await p.goto(origin)
       await p.waitForSelector('#install[hidden]',{state:'attached'})
-      assert(await p.isVisible('#desktop'))
+      assert.deepEqual(await p.locator('#gate nav button:visible').evaluateAll(nodes => nodes.map(n=>n.id)), ['about'])
       await p.click('#unlock')
       await p.waitForFunction(() => document.querySelector('#unlock').textContent.includes('Finish'))
       await p.reload()

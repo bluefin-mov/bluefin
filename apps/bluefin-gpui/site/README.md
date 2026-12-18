@@ -45,7 +45,7 @@ using an FFmpeg build with libx264.
 BLUEFIN_TEST_FFMPEG="$(command -v ffmpeg)" cargo test --locked --features render-tests --lib local_media:: -- --include-ignored
 ```
 
-Choose **Desktop** before unlocking or **Settings → Install & desktop**
+Choose **Add to Home Screen → Download desktop player** before unlocking or **Settings → Install & desktop**
 in the player. The [portable preview](../desktop/README.md) contains one
 copy of the web player and launchers for Windows x64, Linux x64 and macOS
 on Intel and Apple silicon. Build it by setting `BLUEFIN_DESKTOP_DIR`

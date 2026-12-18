@@ -8,7 +8,8 @@ with webdriver.Safari() as browser:
     def find(selector):
         return wait.until(lambda driver: driver.find_element(By.CSS_SELECTOR, selector))
     browser.get('https://bluefin.mov/')
-    find('#desktop').click()
+    assert find('#install').text == 'Add to Home Screen'
+    find('#install').click()
     assert find('#desktop-file').get_attribute('href').endswith('/desktop.bin')
     find('#install-guide .done').click()
     assert find('#unlock').is_enabled()
