@@ -650,7 +650,6 @@ fn panel(v: &HtmlVideoElement) -> Option<HtmlElement> {
         .ok()
 }
 pub(crate) fn hide(video: &HtmlVideoElement) {
-    flag(video, "data-flat-glow", false);
     if let Some(root) = panel(video) {
         root.set_hidden(true);
     }
@@ -701,17 +700,6 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
         options,
         settings: [paused, active, available, full],
     };
-    // A broadcaster may allow presentation without canvas pixel access.
-    // In that case the browser itself composites the unmodified picture
-    // over its diffuse perimeter, with no second decoder or readback.
-    flag(
-        video,
-        "data-flat-glow",
-        options.led
-            && !options.tube
-            && !video.current_src().starts_with("blob:")
-            && video.cross_origin().is_none(),
-    );
     let first = root.hidden();
     if LAST.replace(Some(placement)) == Some(placement) && !first {
         return;
@@ -727,6 +715,7 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
         video.set_controls(false);
     }
     for (name, on) in [
+        ("data-light", options.led),
         ("data-side", width > height),
         ("data-wide", width > height && width >= 520.),
         ("data-expanded", full),

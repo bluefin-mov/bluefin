@@ -12,15 +12,10 @@
 #bf-tv:not([data-model]) .model,#bf-tv:not([data-tube]) .tube {display:none!important}
 #bf-tv .notice {padding:6px;text-align:center}
 video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#000d;color:white}
-video[data-flat-glow]:not(:fullscreen):not([data-native-player]):not([data-room-plane]):not([data-bluefin-surface]):not([data-bluefin-tube]) {filter:url(#bf-flat-spill)}
+#bf-reflection {display:none;position:absolute;z-index:1;pointer-events:none;mix-blend-mode:screen}
+#bf-tv[data-light]:not([hidden]) ~ #bf-reflection {display:block}
+#bf-reflection canvas {width:100%;height:100%}
 </style>
-<svg aria-hidden="true" width="0" height="0" style="position:absolute">
- <defs><filter id="bf-flat-spill" x="-30%" y="-44%" width="160%" height="188%" color-interpolation-filters="sRGB" primitiveUnits="objectBoundingBox">
-   <feGaussianBlur in="SourceGraphic" stdDeviation=".066 .11" result="blur"/>
-   <feColorMatrix in="blur" type="saturate" values="1.5" result="spill"/>
-   <feMerge><feMergeNode in="spill"/><feMergeNode in="SourceGraphic"/></feMerge>
- </filter></defs>
-</svg>
 <button class="target picture" data-action="show" aria-label="Show or hide TV controls" tabindex="-1"></button>
 <div class="bar" role="group" aria-label="TV controls">
   <div class="head">

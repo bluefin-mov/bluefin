@@ -18,39 +18,7 @@ struct Out {
     @location(3) local: vec3<f32>,
     @location(4) world: vec3<f32>,
 }
-@vertex fn vs(@builtin(instance_index) zone:u32, @builtin(vertex_index) vertex:u32, @location(0) p: vec4<i32>, @location(1) st: vec2<f32>, @location(2) n: vec4<f32>) -> Out {
-    // One strip per edge. Interpolate between adjacent LEDs rather
-    // than sampling the picture once per illuminated wall pixel.
-    if zone>0u {
-        let edge=(zone-1u)/32u;
-        let vertical=edge>=2u;
-        let signum=select(-1.,1.,(edge&1u)==1u);
-        let corner=array<vec2<f32>,6>(vec2(0.,0.),vec2(1.,0.),vec2(0.,1.),vec2(0.,1.),vec2(1.,0.),vec2(1.,1.))[vertex];
-        let t=(f32((zone-1u)%32u)+corner.x)/32.;
-        let near=select(.035,.965,signum>0.);
-        let along=select(vec2(1.,0.),vec2(0.,1.),vertical);
-        let inward=along.yx*(-signum);
-        let st=select(vec2(t,1.-near),vec2(near,1.-t),vertical);
-        let inside=select(-inward,inward,vertical);
-        var energy=vec3(0.);
-        for(var i=-5;i<=5;i++){
-            let pos=st+along*f32(i)*(.017+.019*corner.y);
-            let a=textureSampleLevel(program,linear_sampler,pos,0.).rgb;
-            let b=textureSampleLevel(program,linear_sampler,pos+inside*.08,0.).rgb;
-            energy+=max(a*a,b*b*.73)/11.;
-        }
-        let size=vec2(.61,.467)+scene.field.xy;
-        let extent=vec2(size.x*abs(scene.optics.x)+.49*abs(scene.optics.y),size.y);
-        let local=select(vec2(2.*t-1.,signum),vec2(signum,2.*t-1.),vertical);
-        var led:Out;
-        led.coord=vec4(scene.view.xy+local*(.486*extent+vec2(.24*corner.y))*scene.view.zw,.99,1.);
-        led.glass=2;
-        led.uv=vec2(corner.y,0.);
-        led.local=vec3(0.);
-        led.normal=vec3(0.);
-        led.world=sqrt(energy);
-        return led;
-    }
+@vertex fn vs(@location(0) p: vec4<i32>, @location(1) st: vec2<f32>, @location(2) n: vec4<f32>) -> Out {
     let original = vec3<f32>(p.xyz) / 10000.;
     let rel = original.xz-vec2(-.065402,.030781);
     let glass = p.w==1;
@@ -85,11 +53,6 @@ struct Out {
     // Integrate the line beam across a physical pixel and cut off past Nyquist.
     let cycles=abs(dpdy(phase))+abs(dpdx(phase));
     var rgb: vec3<f32>;
-    if in.glass==2 {
-        let color=select(in.world,pow(in.world,vec3(2.2)),scene.optics.z>0.);
-        let amount=.68*max(max(in.world.x,in.world.y),in.world.z);
-        return vec4(color,amount*(1.-smoothstep(0.,1.,t.x))*exp(-1.5*t.x));
-    }
     if in.glass==0 {
         // Mirror-repeat the undisturbed band of material between the
         // two fixed end caps. In particular, speaker holes stay circular.

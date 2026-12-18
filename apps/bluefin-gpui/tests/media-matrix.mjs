@@ -219,6 +219,20 @@ async function exercise(page, name, shot) {
       await room.waitFor({state:'detached'})
       await tv.waitFor({state:'visible'})
       if (process.env.BLUEFIN_QA_ROOMS) {
+        const initiallyOn = await button('led').getAttribute('aria-pressed') === 'true'
+        for (const enabled of [!initiallyOn, initiallyOn]) {
+          const start = await decoder.evaluate(v => v.currentTime)
+          await control('lighting')
+          await control('led')
+          await page.waitForFunction(on => document.querySelector('#bf-tv')?.hasAttribute('data-light') === on, enabled)
+          if (await button('lighting').getAttribute('aria-expanded') === 'true') await control('lighting')
+          await page.waitForFunction(([v,t]) => !v.paused && v.currentTime > t + .3, [decoder,start])
+          assert(await decoder.evaluate((v,src) => v.isConnected && v.currentSrc === src, before[1]))
+          if (!enabled) assert.equal(await page.locator('#bf-reflection:visible').count(), 0)
+          if (!await tv.evaluate(e => e.hasAttribute('data-away'))) await tv.locator('.picture').tap()
+          await page.waitForTimeout(350)
+          await shot(enabled ? 'backlight-on' : 'backlight-off')
+        }
         await control('room')
         await ready.waitFor()
         await page.goBack()

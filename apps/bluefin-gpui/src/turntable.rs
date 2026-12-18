@@ -144,7 +144,6 @@ pub(super) struct Surface {
     pub lines: bool,
     pub curve: bool,
     pub lamp: [f32; 4],
-    pub leds: bool,
 }
 impl Surface {
     pub fn submit(self, rect: Bounds<Pixels>, scale: f32) {
@@ -254,9 +253,6 @@ impl Surface {
             pass.set_pipeline(&p.pipeline);
             pass.set_bind_group(0, &p.bind, &[]);
             pass.set_vertex_buffer(0, p.mesh.slice(..));
-            if sample && self.leds {
-                pass.draw(0..6, 1..129);
-            }
             pass.draw(0..(self.model.verts.len() / 16) as u32, 0..1);
         }));
     }

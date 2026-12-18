@@ -1,12 +1,16 @@
-//! Ambient lighting for planar players. The WebGPU cabinet instead reads
-//! its existing picture texture directly in the vertex shader.
+//! Lighting for the fixed camera. The media stays on the original decoder.
+//! Only a thumbnail is needed for all four strips and the reflected picture.
 use super::*;
+use cabinets::Cabinet;
+use std::{cell::RefCell, rc::Rc};
+
+mod surface;
 
 #[derive(Default)]
 pub(super) struct Halo {
-    cache: std::rc::Rc<std::cell::RefCell<Option<(Colors, Arc<RenderImage>)>>>,
+    cache: Rc<RefCell<surface::Cache>>,
     #[cfg(target_family = "wasm")]
-    data: std::cell::RefCell<Sampler>,
+    data: Rc<RefCell<Sampler>>,
 }
 
 impl Halo {
@@ -15,53 +19,92 @@ impl Halo {
     }
 }
 
-const N: usize = 8;
-type Colors = [[u32; N]; 4];
+const W: usize = 128;
+const H: usize = 72;
+const N: usize = 48;
+const REFLECTION: usize = 12;
+type Color = [u8; 3];
+type Strip = [Color; N];
 
-fn perimeter(mut sample: impl FnMut(f32, f32) -> [u8; 3]) -> Colors {
-    std::array::from_fn(|side| {
+#[derive(PartialEq)]
+struct Light {
+    edges: [Strip; 4],
+    mirror: [Strip; REFLECTION],
+}
+
+// Ignore symmetric encoded black bars, not individual dark zones of a scene.
+// Inspect the complete row/column so a black patch never moves its own LED.
+fn bars(len: usize, mut dark: impl FnMut(usize) -> bool) -> usize {
+    let limit = len / 4;
+    for i in 0..=limit {
+        if !dark(i) || !dark(len - 1 - i) {
+            return i;
+        }
+    }
+    0
+}
+
+fn radiance(c: Color) -> [f32; 3] {
+    c.map(|v| f32::from(v).powi(2))
+}
+
+fn perimeter(sample: impl Fn(usize, usize) -> Color) -> Light {
+    let dark = |x, y| sample(x, y).into_iter().max().unwrap_or(0) <= 14;
+    let top = bars(H, |y| (0..W).step_by(3).all(|x| dark(x, y)));
+    let left = bars(W, |x| (top..H - top).step_by(2).all(|y| dark(x, y)));
+    let (width, height) = (W - left * 2, H - top * 2);
+    let edges = std::array::from_fn(|side| {
+        let (span, depth) = if side < 2 {
+            (width, height)
+        } else {
+            (height, width)
+        };
         std::array::from_fn(|i| {
-            let mut energy = [0.; 3];
-            for j in 0..5 {
-                let t = (i as f32 + (j as f32 - 2.) * 0.33 + 0.5) / N as f32;
-                let edge = |depth| match side {
-                    0 => (t, depth),
-                    1 => (t, 1. - depth),
-                    2 => (depth, t),
-                    _ => (1. - depth, t),
-                };
-                let (x, y) = edge(0.04);
-                let a = sample(x, y);
-                let (x, y) = edge(0.12);
-                let b = sample(x, y);
+            let mut sum = [0.; 3];
+            // Integrate the first few percent of the active image in linear
+            // light. No channel-wise maxima or 'fill' from the centre.
+            for (j, weight) in [0.56, 0.30, 0.14].into_iter().enumerate() {
+                let d = (j * depth + 32) / 64;
                 for k in 0..3 {
-                    energy[k] +=
-                        (f32::from(a[k]).powi(2)).max(f32::from(b[k]).powi(2) * 0.73) * 0.2;
+                    let a = (6 * i + 2 * k + 1) * span / (6 * N);
+                    let (x, y) = match side {
+                        0 => (a, d),
+                        1 => (a, height - 1 - d),
+                        2 => (d, a),
+                        _ => (width - 1 - d, a),
+                    };
+                    let energy = radiance(sample(left + x, top + y));
+                    for (value, c) in sum.iter_mut().zip(energy) {
+                        *value += c * (weight / 3.);
+                    }
                 }
             }
-            energy.into_iter().fold(0, |color, value| {
-                color << 8 | (value.sqrt() as u32).min(255)
-            })
+            sum.map(|v| v.sqrt().round() as u8)
         })
-    })
+    });
+    let mirror = std::array::from_fn(|row| {
+        std::array::from_fn(|i| {
+            let x = left + (2 * i + 1) * width / (2 * N);
+            let y = top + height - 1 - row * height / (REFLECTION * 3);
+            sample(x, y)
+        })
+    });
+    Light { edges, mirror }
 }
 
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 struct Sampler {
     canvas: Option<web_sys::CanvasRenderingContext2d>,
-    colors: Option<Colors>,
-    blocked: bool,
-    last: f64,
+    light: Option<Rc<Light>>,
+    last: Option<f64>,
     pending: bool,
 }
 
 #[cfg(target_family = "wasm")]
 impl Sampler {
-    fn read(&mut self, v: &web_sys::HtmlVideoElement) -> Option<Colors> {
+    fn read(&mut self, v: &web_sys::HtmlVideoElement) -> Option<Light> {
         use wasm_bindgen::JsCast;
-        const W: u32 = 24;
-        const H: u32 = 14;
         if self.canvas.is_none() {
             let c = web_sys::window()?
                 .document()?
@@ -69,9 +112,16 @@ impl Sampler {
                 .ok()?
                 .dyn_into::<web_sys::HtmlCanvasElement>()
                 .ok()?;
-            c.set_width(W);
-            c.set_height(H);
-            self.canvas = Some(c.get_context("2d").ok()??.dyn_into().ok()?);
+            c.set_width(W as u32);
+            c.set_height(H as u32);
+            let settings = js_sys::Object::new();
+            js_sys::Reflect::set(&settings, &"willReadFrequently".into(), &true.into()).ok()?;
+            self.canvas = Some(
+                c.get_context_with_context_options("2d", &settings)
+                    .ok()??
+                    .dyn_into()
+                    .ok()?,
+            );
         }
         let ctx = self.canvas.as_ref()?;
         ctx.draw_image_with_html_video_element_and_dw_and_dh(v, 0., 0., W as f64, H as f64)
@@ -82,57 +132,68 @@ impl Sampler {
             .data()
             .0;
         Some(perimeter(|x, y| {
-            let coord = |s: f32, n: u32| (s * n as f32).floor().clamp(0., (n - 1) as f32) as u32;
-            let k = ((coord(y, H) * W + coord(x, W)) * 4) as usize;
+            let k = (y * W + x) * 4;
             [data[k], data[k + 1], data[k + 2]]
         }))
     }
 }
 
+enum Frame {
+    Pixels(Rc<Light>),
+    #[cfg(target_family = "wasm")]
+    Display(web_sys::HtmlVideoElement, f64),
+}
+
 impl Bluefin {
     #[cfg(target_family = "wasm")]
-    fn edge_colors(&self, cx: &mut Context<Self>) -> Option<Colors> {
+    fn edge_colors(&self, cx: &mut Context<Self>) -> Option<Frame> {
         let v = self.video_element()?;
-        if !turntable::Model::permitted(&v)
-            || !(v.current_src().starts_with("blob:") || v.cross_origin().is_some())
-        {
+        if !turntable::Model::permitted(&v) {
             return None;
         }
         let mut state = self.room.halo.data.borrow_mut();
-        if state.blocked {
-            return None;
+        let time = v.current_time();
+        let readable = v.current_src().starts_with("blob:") || v.cross_origin().is_some();
+        if (!state.pending || v.paused()) && state.last != Some(time) {
+            state.last = Some(time);
+            state.light = if readable {
+                state.read(&v).map(Rc::new)
+            } else {
+                None
+            };
         }
-        if !state.pending && (state.colors.is_none() || state.last != v.current_time()) {
-            state.last = v.current_time();
-            state.colors = state.read(&v);
-            if state.colors.is_none() {
-                state.blocked = true;
-                return None;
-            }
-        }
+        let light = match state.light.clone() {
+            Some(data) if readable => Frame::Pixels(data),
+            _ => Frame::Display(v.clone(), state.last?),
+        };
         if !v.paused() && !state.pending {
             state.pending = true;
+            let weak = Rc::downgrade(&self.room.halo.data);
+            // Only the diffuse wall field is rate-limited. The native picture
+            // keeps its own presentation cadence. Ignore stale source timers.
             let timer = cx
                 .background_executor()
-                .timer(std::time::Duration::from_millis(100));
+                .timer(std::time::Duration::from_millis(55));
             cx.spawn(async move |owner, cx| {
                 timer.await;
-                owner
-                    .update(cx, |ui, cx| {
-                        ui.room.halo.data.borrow_mut().pending = false;
-                        if ui.room.leds && ui.player.is_some() {
-                            cx.notify();
-                        }
-                    })
-                    .ok();
+                if let Some(state) = weak.upgrade() {
+                    state.borrow_mut().pending = false;
+                    owner
+                        .update(cx, |ui, cx| {
+                            if ui.room.leds && ui.room.gallery.is_none() && ui.player.is_some() {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                }
             })
             .detach();
         }
-        state.colors
+        Some(light)
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn edge_colors(&self, _cx: &mut Context<Self>) -> Option<Colors> {
+    fn edge_colors(&self, _cx: &mut Context<Self>) -> Option<Frame> {
         let f = self.frame.as_ref()?;
         let size = f.size(0);
         let (w, h) = (size.width.0 as usize, size.height.0 as usize);
@@ -140,19 +201,25 @@ impl Bluefin {
         if w == 0 || h == 0 || bytes.len() < w * h * 4 {
             return None;
         }
-        Some(perimeter(|x, y| {
-            let coord = |s: f32, n: usize| ((s * n as f32) as usize).min(n - 1);
-            let k = (coord(y, h) * w + coord(x, w)) * 4;
+        Some(Frame::Pixels(Rc::new(perimeter(|x, y| {
+            let k = (((y * 2 + 1) * h / (2 * H)) * w + (x * 2 + 1) * w / (2 * W)) * 4;
             [bytes[k + 2], bytes[k + 1], bytes[k]]
-        }))
+        }))))
     }
 
-    pub(super) fn backlight(&self, width: f32, height: f32, cx: &mut Context<Self>) -> gpui::Div {
-        // Native surfaces can use a compositor glow over this low
-        // intensity wall color when a stream has no readable texture.
-        let edges = self.edge_colors(cx).unwrap_or([[self.room.color(); N]; 4]);
+    pub(super) fn backlight(&self, fixture: Fixture, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(light) = self.edge_colors(cx) else {
+            return div().absolute();
+        };
         let cache = self.room.halo.cache.clone();
-        let (dw, dh) = (width * 1.76, height * 1.96);
+        let scene = self.room.environment.scene.unwrap_or(Cabinet::Den);
+        let art = self.cabinets.image(scene);
+        let desk = self.room.environment.desk.clone();
+        let lamp = self.room.lamp();
+        let [width, height] = fixture.size;
+        let [x, y] = fixture.offset;
+        let spread = width.min(height) * 0.55;
+        let (dw, dh) = (width + 2. * spread, height + 2. * spread);
         div()
             .absolute()
             .top(gpui::relative(0.5))
@@ -160,80 +227,81 @@ impl Bluefin {
             .child(
                 gpui::canvas(
                     |_, _, _| (),
-                    move |b, _, window, _| {
-                        let mut cache = cache.borrow_mut();
-                        if cache.as_ref().is_none_or(|(colors, _)| *colors != edges) {
-                            let light = image_for(diffuse(&edges));
-                            if let Some((_, old)) = cache.replace((edges, light)) {
-                                let _ = window.drop_image(old);
-                            }
-                        }
-                        if let Some((_, image)) = &*cache {
-                            let _ = window.paint_image(
-                                b,
-                                b,
-                                Default::default(),
-                                image.clone(),
-                                0,
-                                false,
-                            );
-                        }
+                    move |bounds, _, window, cx| {
+                        let surface = art.clone().and_then(|i| i.get_render_image(window, cx));
+                        let key = surface::Layout::new(
+                            scene,
+                            fixture,
+                            bounds,
+                            desk.get(),
+                            lamp,
+                            window.viewport_size(),
+                            surface.is_some(),
+                        );
+                        cache
+                            .borrow_mut()
+                            .paint(key, light, surface.as_deref(), window);
                     },
                 )
                 .absolute()
-                .left(px(-dw * 0.5))
-                .top(px(-dh * 0.5))
+                .left(px(x - dw * 0.5))
+                .top(px(y - dh * 0.5))
                 .w(px(dw))
                 .h(px(dh)),
             )
     }
 }
 
-#[test]
-fn backlight_preserves_screen_directions() {
-    let edges = perimeter(|x, y| {
-        if y < 0.15 {
-            [252, 0, 0]
-        } else if y > 0.85 {
-            [0, 0, 245]
-        } else if x < 0.5 {
-            [0, 225, 0]
-        } else {
-            [213, 213, 0]
-        }
-    });
-    assert_eq!(edges[0][3], 0xfc0000);
-    assert_eq!(edges[1][4], 0x0000f5);
-    assert_eq!(edges[2][3], 0x00e100);
-    assert_eq!(edges[3][3], 0xd5d500);
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Fixture {
+    pub size: [f32; 2],
+    pub offset: [f32; 2],
+    pub panel: bool,
 }
 
-// A small continuous field avoids hard seams on backends without
-// shadow blur. Scale it with the same bilinear sampler as the artwork.
-fn diffuse(edges: &Colors) -> image::RgbaImage {
-    image::RgbaImage::from_fn(88, 68, |x, y| {
-        let x = (x as f32 + 0.5) / 88. * 1.76 - 0.88;
-        let y = (y as f32 + 0.5) / 68. * 1.96 - 0.98;
-        let mut energy = [0.; 3];
-        let mut weight = 0.;
-        for (side, colors) in edges.iter().enumerate() {
-            let (a, b) = if side < 2 { (x, y) } else { (y, x) };
-            let depth = (b - if side % 2 == 0 { -0.5 } else { 0.5 }).abs();
-            if depth > 0.46 {
-                continue;
-            }
-            for (i, &color) in colors.iter().enumerate() {
-                let dx = a + 0.5 - (i as f32 + 0.5) / N as f32;
-                let q = 1. + (dx * 7.).powi(2) + (depth * 4.8).powi(2);
-                let factor = 1. / (q * q);
-                weight += factor;
-                for (k, sum) in energy.iter_mut().enumerate() {
-                    *sum += factor * ((color >> (16 - k * 8)) & 255) as f32;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_follow_the_active_frame_even_with_encoded_mattes() {
+        for (left, top) in [(0, 0), (11, 0), (0, 9), (7, 5)] {
+            let f = perimeter(|x, y| {
+                if x < left || x >= W - left || y < top || y >= H - top {
+                    [0; 3]
+                } else if y < top + 4 {
+                    [252, 0, 0]
+                } else if y >= H - top - 4 {
+                    [0, 0, 245]
+                } else if x < left + 6 {
+                    [0, 225, 0]
+                } else if x >= W - left - 6 {
+                    [213, 213, 0]
+                } else {
+                    [255; 3]
                 }
-            }
+            });
+            assert_eq!(
+                f.edges.map(|v| v[N / 2]),
+                [[252, 0, 0], [0, 0, 245], [0, 225, 0], [213, 213, 0]]
+            );
         }
-        let [r, g, b] = energy.map(|v| (v / weight.max(0.001_f32)) as u8);
-        let alpha = (r.max(g).max(b) as f32 * 0.66 * weight.min(1.7) / 1.7) as u8;
-        image::Rgba([r, g, b, alpha])
-    })
+    }
+
+    #[test]
+    fn preserves_orientation_and_does_not_invent_light_from_black() {
+        let f = perimeter(|x, y| [x as u8 + 26, y as u8 + 20, 0]);
+        for side in 0..4 {
+            let k = usize::from(side >= 2);
+            assert!(f.edges[side].windows(2).all(|a| a[1][k] > a[0][k]));
+        }
+        assert!(f.mirror[0][4][1] > f.mirror[5][4][1]);
+        assert!(
+            perimeter(|_, _| [0; 3])
+                .edges
+                .into_iter()
+                .flatten()
+                .all(|p| p == [0; 3])
+        );
+    }
 }
