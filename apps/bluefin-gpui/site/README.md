@@ -19,7 +19,7 @@ The test rejects third-party traffic at startup, exercises cancellation, creates
 passkey, renders the GPUI canvas, saves a preference, locks and reopens the
 profile, and verifies rejection of tampered ciphertext.
 
-The static player uses passkeys or a local passphrase and has no dependency on Apple
+The static player uses passkeys exclusively and has no dependency on Apple
 signing or an Apple account. Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
@@ -313,17 +313,21 @@ The build rejects any file above the 25 MiB asset limit.
 
 ## Privacy and limits
 
-- A passkey needs user verification and WebAuthn PRF support. If creation
-  returns no PRF output, Bluefin keeps only the public credential ID and
-  a random salt so the next attempt can finish with the same passkey.
-  **Use existing passkey** can also find a previously created credential.
-- **Use a passphrase instead** creates a new encrypted local profile. Use
-  a unique passphrase with at least 16 characters and save it securely.
-  Bluefin derives key material with PBKDF2-HMAC-SHA256, 600,000 iterations
-  and a random 32-byte salt. It cannot switch methods on an existing profile.
-  There is no central account or password reset. Clearing browser storage or
-  losing the passkey or passphrase can permanently remove access.
-- The origin holds the credential ID or key derivation method, random salt,
+- Bluefin requires a passkey and user verification. Browsers without
+  WebAuthn cannot enter. Use **Use existing passkey** to select a passkey
+  already in your manager. After registration, some providers require one
+  more confirmation. Bluefin keeps the credential ID, public key when
+  available, and a random salt so reloading can finish that same enrollment.
+- Persistent profiles require WebAuthn PRF encryption. A provider without
+  PRF can authorize a temporary session with a signed, user-verified
+  assertion using a passkey enrolled here. Bluefin verifies the challenge,
+  origin, relying party, flags and signature before offering this option.
+  Settings and connections stay in memory. A temporary session cannot
+  open or replace a saved profile. If your existing profile needs PRF,
+  choose the original passkey and a compatible provider.
+- There is no password sign-in, hosted account or recovery service.
+  Losing the passkey or clearing site storage can permanently remove access.
+- The origin holds the credential ID, random salt,
   nonce and AES-GCM ciphertext. A fresh HKDF-derived, non-exportable key is held in memory
   while unlocked. The profile does not protect against hostile scripts running
   in this origin or someone with access to the unlocked browser.

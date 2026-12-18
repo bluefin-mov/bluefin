@@ -14,7 +14,9 @@ Install the web app in your normal browser to keep your existing web profile.
 The launcher serves the bundled web player only on IPv4 loopback at
 http://localhost:48327/. It cannot serve arbitrary files, manage a media
 server or make a library available to other devices. Settings belong to a
-separate local browser profile. Use a unique passphrase. Catalog features
+separate local browser profile. Create a passkey for this local player.
+This passkey is separate from bluefin.mov. Browsers and passkey managers
+must support WebAuthn on localhost. Catalog features
 that require the hosted Bluefin service are available on bluefin.mov.
 Internet media and connected libraries require a network connection.
 

@@ -21,6 +21,7 @@ async function lock(){
   await acquired;
 }
 function database(){
+  if (profile?.temporary) throw Error('This passkey supports temporary connections only. Turn off Remember this device.');
   if(!globalThis.isSecureContext||globalThis.location?.protocol!=='https:'||!globalThis.crypto?.subtle)throw Error('Protected device storage requires this trusted HTTPS page');
   return databasePromise||=new Promise((resolve,reject)=>{
     let value;try{value=indexedDB.open(NAME,1);}catch(_){reject(Error('Protected device storage is unavailable'));return;}

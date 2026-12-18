@@ -1,6 +1,15 @@
 // This origin has no relying-party server or user directory. Authentication
 // means possession of a key that can open the local, authenticated ciphertext.
-const STORE = 'bluefin.browser.v1'
+const ORIGINAL = 'bluefin.browser.v1'
+// Preserve any incompatible preview data without accepting it for login
+// or replacing it when the user creates a passkey profile.
+const SEPARATE = 'bluefin.browser.passkey.v1'
+function storeName() {
+  const record = localStorage.getItem(ORIGINAL)
+  return localStorage.getItem(SEPARATE) !== null || (record && JSON.parse(record).version === 2)
+    ? SEPARATE : ORIGINAL
+}
+export const profileChanged = key => !key || key === ORIGINAL || key === SEPARATE
 const encoder = new TextEncoder()
 const random = size => crypto.getRandomValues(new Uint8Array(size))
 const base64 = bytes => {
@@ -18,24 +27,27 @@ const preference = key => key.startsWith('bluefin.gpui.') ||
 // can never silently enroll another credential.
 const PENDING = 'bluefin.enrollment.v1'
 export function profileState() {
-  const raw = localStorage.getItem(STORE)
-  if (raw !== null) return parse(raw).version === 2 ? 'phrase' : 'passkey'
-  return localStorage.getItem(PENDING) === null ? 'new' : 'pending'
+  const raw = localStorage.getItem(storeName())
+  if (raw !== null) {
+    parse(raw)
+    return 'passkey'
+  }
+  const draft = readEnrollment()
+  return draft ? draft.temporary ? 'temporary' : 'pending' : 'new'
 }
 
-function pending() {
+function readEnrollment() {
   const record = JSON.parse(localStorage.getItem(PENDING))
   if (!record) return
   const id = decode(record.id)
   const salt = decode(record.salt)
   if (!id.length || id.length > 1023 || salt.length !== 32) throw Error('Invalid enrollment')
-  return { id, salt }
+  return { ...record, id, salt }
 }
 
 function parse(raw) {
   const record = JSON.parse(raw)
-  if (!(record?.version === 1 && record.id && record.id.length <= 2048 ||
-        record?.version === 2 && record.kdf === 'PBKDF2-SHA256-600000') ||
+  if (record?.version !== 1 || !record.id || record.id.length > 2048 ||
       decode(record.salt).length !== 32 || decode(record.iv).length !== 12 || !record.ciphertext) {
     throw Error('Invalid saved profile')
   }
@@ -51,10 +63,11 @@ async function derive(prf, salt, domain) {
 }
 
 export async function openProfile(onConflict, discover = false) {
+  const STORE = storeName()
   const previous = localStorage.getItem(STORE)
   const saved = previous === null ? null : parse(previous)
-  if (saved && saved.version !== 1) throw Error('Passphrase required')
-  const draft = saved || discover ? null : pending()
+  const enrolled = saved ? null : readEnrollment()
+  const draft = discover ? null : enrolled
   const creating = !saved && !draft && !discover
   if (creating) {
     // Check that even a fresh profile can write before asking the OS to enroll.
@@ -82,44 +95,29 @@ export async function openProfile(onConflict, discover = false) {
   const rawId = new Uint8Array(credential.rawId)
   if (client.origin !== location.origin || client.crossOrigin || client.challenge !== url64(challenge) ||
       client.type !== (creating ? 'webauthn.create' : 'webauthn.get') ||
-      !rawId.length || (id && base64(id) !== base64(rawId))) throw Error('Unexpected credential')
+      !rawId.length || rawId.length > 1023 || (id && base64(id) !== base64(rawId))) throw Error('Unexpected credential')
   const header = { version: 1, id: base64(rawId), salt: base64(salt) }
   if (creating && localStorage.getItem(STORE) === null) {
-    localStorage.setItem(PENDING, JSON.stringify(header))
+    const key = credential.response.getPublicKey?.()
+    const alg = credential.response.getPublicKeyAlgorithm?.()
+    const signer = key && [-7,-257].includes(alg) ? {spki:base64(new Uint8Array(key)), alg} : {}
+    localStorage.setItem(PENDING, JSON.stringify({...header,...signer}))
   }
   const result = credential.getClientExtensionResults().prf
   const secret = result?.results?.first
   if (secret?.byteLength !== 32) {
     if (creating) return { pending: true }
+    if (!saved && enrolled?.spki && header.id === base64(enrolled.id) &&
+        await verifySession(credential.response, enrolled) && localStorage.getItem(STORE) === null) {
+      localStorage.setItem(PENDING, JSON.stringify({...header, spki:enrolled.spki, alg:enrolled.alg, temporary:true}))
+      return temporaryProfile()
+    }
     throw new DOMException('This credential did not return a profile key.', 'NotSupportedError')
   }
-  return unlock(previous, saved, header, new Uint8Array(secret), salt, onConflict)
-}
-
-// An explicit alternative for a new local profile. Never derive key material
-// from a public credential ID, a signature or an unverified login assertion.
-export async function openWithPhrase(phrase, creating, onConflict) {
-  const previous = localStorage.getItem(STORE)
-  const saved = previous === null ? null : parse(previous)
-  if ((saved && saved.version !== 2) || creating !== !saved ||
-      typeof phrase !== 'string' || phrase.length < 16 || phrase.length > 512) {
-    throw Error('Invalid profile or passphrase')
-  }
-  const salt = saved ? decode(saved.salt) : random(32)
-  const header = { version: 2, kdf: 'PBKDF2-SHA256-600000', salt: base64(salt) }
-  const bytes = encoder.encode(phrase)
-  const key = await crypto.subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveBits'])
-  bytes.fill(0)
-  const secret = await crypto.subtle.deriveBits({
-    name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000
-  }, key, 256)
-  return unlock(previous, saved, header, new Uint8Array(secret), salt, onConflict)
-}
-
-async function unlock(previous, saved, header, secret, salt, onConflict) {
+  const bytes = new Uint8Array(secret)
   const [key, deviceKey, libraryKey] = await Promise.all([
     'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1'
-  ].map(domain => derive(secret, salt, domain))).finally(() => secret.fill(0))
+  ].map(domain => derive(bytes, salt, domain))).finally(() => bytes.fill(0))
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
   let last = previous
   const values = new Map()
@@ -140,7 +138,7 @@ async function unlock(previous, saved, header, secret, salt, onConflict) {
       key, encoder.encode(JSON.stringify([...values])))
     const next = JSON.stringify({ ...header, iv: base64(iv), ciphertext: base64(new Uint8Array(body)) })
     await navigator.locks.request(STORE, () => {
-      if (localStorage.getItem(STORE) !== last) throw Error('Profile changed')
+      if (storeName() !== STORE || localStorage.getItem(STORE) !== last) throw Error('Profile changed')
       localStorage.setItem(STORE, next)
       last = next
     })
@@ -163,4 +161,56 @@ async function unlock(previous, saved, header, secret, salt, onConflict) {
   })
   const connect = Object.freeze({ namespace: url64(salt), deviceKey, libraryKey })
   return { preferences, connect, flush: () => pending }
+}
+
+// ES256 assertions carry a DER SEQUENCE of two positive INTEGERs. Web Crypto
+// verifies a pair of fixed-width P-256 coordinates. Reject non-canonical DER.
+function es256(bytes) {
+  if (bytes[0] !== 0x30 || bytes[1] !== bytes.length - 2 || bytes.length > 72) throw Error('Invalid signature')
+  const raw = new Uint8Array(64)
+  let at = 2
+  for (const end of [32,64]) {
+    if (bytes[at++] !== 2) throw Error('Invalid integer')
+    const n = bytes[at++]
+    if (!n || n > 33 || at + n > bytes.length || bytes[at] >= 128 ||
+        (n > 1 && bytes[at] === 0 && bytes[at+1] < 128)) throw Error('Invalid length')
+    const start = at + Number(bytes[at] === 0)
+    at += n
+    if (at - start > 32) throw Error('Invalid coordinate')
+    raw.set(bytes.subarray(start,at),end - (at - start))
+  }
+  if (at !== bytes.length) throw Error('Trailing signature bytes')
+  return raw
+}
+
+// A non-PRF passkey may only authorize a fresh in-memory session. Verify
+// the assertion against the public key captured at registration. A synced
+// ID alone cannot authorize one, and it can never open a saved vault.
+async function verifySession(response, enrolled) {
+  const auth = new Uint8Array(response.authenticatorData)
+  if (auth.length < 37 || (auth[32] & 5) !== 5 || (auth[32] & 16 && !(auth[32] & 8))) return false
+  const hash = async bytes => new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
+  const rp = await hash(encoder.encode(location.hostname))
+  if (!rp.every((b,i) => auth[i] === b)) return false
+  const data = new Uint8Array(auth.length + 32)
+  data.set(auth)
+  data.set(await hash(response.clientDataJSON),auth.length)
+  const ec = enrolled.alg === -7
+  if (!ec && enrolled.alg !== -257) return false
+  const algorithm = ec ? {name:'ECDSA',namedCurve:'P-256'} : {name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'}
+  const key = await crypto.subtle.importKey('spki',decode(enrolled.spki),algorithm,false,['verify'])
+  const signature = new Uint8Array(response.signature)
+  return crypto.subtle.verify({name:algorithm.name,hash:'SHA-256'},key,ec ? es256(signature) : signature,data)
+}
+
+function temporaryProfile() {
+  const values = new Map()
+  const preferences = Object.freeze({
+    getItem(key) { return values.get(key) ?? null },
+    setItem(key,value) {
+      if (!preference(key) || typeof value !== 'string') throw Error('Invalid preference')
+      values.set(key,value)
+    }
+  })
+  return {temporary:true, preferences, connect:Object.freeze({temporary:true}), flush:async () => {}}
 }

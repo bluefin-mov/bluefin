@@ -97,6 +97,7 @@ const request = value => new Promise((resolve,reject) => {
   value.onerror = () => {clearTimeout(timer);reject(Error('Protected connection storage unavailable'));};
 });
 function database() {
+  if (bluefinProfile?.temporary) throw Error('This passkey supports temporary connections only. Turn off Remember this device.');
   if (!globalThis.isSecureContext || location.protocol !== 'https:') throw Error('Use a trusted HTTPS address');
   return databasePromise ||= new Promise((resolve,reject) => {
     let open;

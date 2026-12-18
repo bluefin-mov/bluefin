@@ -13,7 +13,6 @@ const playwright = createRequire(import.meta.url)('playwright')
 const browser = await playwright[engine === 'chrome' ? 'chromium' : engine].launch(
   engine === 'chrome' ? {channel:'chrome'} : {})
 const store = 'bluefin.browser.v1'
-const testPhrase = 'a temporary local test phrase 324'
 const errors = []
 async function session() {
   const page = await browser.newPage({serviceWorkers:'block'})
@@ -42,11 +41,6 @@ async function session() {
   })
   return page
 }
-async function submit(page, value) {
-  await page.locator('#phrase').fill(value)
-  if (await page.locator('#repeat').isVisible()) await page.locator('#repeat').fill(value)
-  await page.locator('#phrase-submit').click()
-}
 async function player(page) {
   await page.waitForFunction(() => !document.querySelector('#gate') && document.querySelector('body > canvas')?.width > 0)
 }
@@ -66,29 +60,76 @@ try {
     }
     await page.keyboard.press('Escape')
   }
-  await page.waitForSelector('#unlock:enabled')
-  if (await page.isVisible('#passphrase')) await page.click('#passphrase')
-  else await page.click('#unlock')
-  await submit(page, testPhrase)
-  await player(page)
-  await page.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.compatibility', 'encrypted test preference'))
-  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).ciphertext.length > 66, store)
-  const saved = await page.evaluate(key => localStorage.getItem(key), store)
-  assert(!saved.includes(testPhrase) && !saved.includes('encrypted test preference'))
-  await page.reload()
-  assert(!await page.isVisible('#existing'))
-  await page.click('#unlock')
-  await submit(page, 'this is the wrong passphrase')
-  await page.waitForSelector('#notice:not(:empty)')
-  assert.equal(await page.evaluate(key => localStorage.getItem(key), store),saved)
-  assert.equal(await page.evaluate(() => typeof window.bluefinPreferences),'undefined')
-  await page.click('#unlock')
-  await submit(page, testPhrase)
-  await player(page)
-  assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.compatibility')), 'encrypted test preference')
+  assert.equal(await page.locator('input[type=password]').count(), 0)
   await page.context().close()
-  console.log('Encrypted profile setup, failed unlock, reopen and render passed')
-  if (!portable) {
+
+  const unavailable = await session()
+  await unavailable.addInitScript(() => Object.defineProperty(window,'PublicKeyCredential',{value:undefined}))
+  await unavailable.goto(origin)
+  await unavailable.waitForFunction(() => document.querySelector('#unlock').textContent.includes('Passkeys required'))
+  assert(await unavailable.isDisabled('#unlock'))
+  assert(!await unavailable.isVisible('#existing'))
+  assert(!await unavailable.isVisible('body > canvas'))
+  await unavailable.context().close()
+
+  if (['chrome','chromium'].includes(engine)) {
+    for (const hasPrf of [false,true]) {
+      const p = await session()
+      const cdp = await p.context().newCDPSession(p)
+      await cdp.send('WebAuthn.enable')
+      const {authenticatorId} = await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{
+        protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',hasResidentKey:true,
+        hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true,hasPrf,hasHmacSecret:hasPrf
+      }})
+      await p.goto(origin)
+      const advance = async () => {
+        await p.click('#unlock')
+        await p.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
+      }
+      await advance()
+      if (await p.isVisible('#unlock')) {
+        await p.reload()
+        if (!hasPrf) {
+          // Keep the public ID and flags intact, corrupt only the signature.
+          await p.evaluate(() => {
+            const get = navigator.credentials.get.bind(navigator.credentials)
+            Object.defineProperty(navigator.credentials,'get',{configurable:true,value:async options=>{
+              const credential = await get(options)
+              const bytes = new Uint8Array(credential.response.signature)
+              bytes[bytes.length - 1] ^= 1
+              Object.defineProperty(credential.response,'signature',{value:bytes.buffer})
+              return credential
+            }})
+          })
+          await advance()
+          assert(await p.isVisible('#notice:not(:empty)'))
+          assert(!await p.isVisible('body > canvas'))
+          await p.reload()
+        }
+        await advance()
+      }
+      if (!hasPrf) {
+        assert.match(await p.locator('#unlock').innerText(),/Continue for this session/)
+        await advance()
+      }
+      await player(p)
+      assert.equal((await cdp.send('WebAuthn.getCredentials',{authenticatorId})).credentials.length,1)
+      await p.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.compatibility','test preference'))
+      if (hasPrf) await p.waitForFunction(key=>JSON.parse(localStorage.getItem(key)).ciphertext.length>66,store)
+      const saved = await p.evaluate(key=>localStorage.getItem(key),store)
+      assert.equal(Boolean(saved),hasPrf)
+      assert(!saved?.includes('test preference'))
+      await p.reload()
+      assert(!await p.isVisible('body > canvas'))
+      await advance()
+      if (!hasPrf) await advance()
+      await player(p)
+      assert.equal(await p.evaluate(()=>bluefinPreferences.getItem('bluefin.gpui.compatibility')),hasPrf?'test preference':null)
+      await p.context().close()
+      console.log('CTAP2 user verification, lock and reopen passed',hasPrf?'with PRF':'with signed temporary session')
+    }
+  }
+  {
     // Model the two distinct authenticator outcomes with deterministic
     // responses. Actual CTAP2 PRF and user verification run in static-browser.
     for (const supported of [false,true]) {
@@ -124,14 +165,15 @@ try {
       if (supported) {
         await player(p)
         await p.reload()
-        assert(!await p.isVisible('#passphrase'))
+        assert(!await p.isVisible('#existing'))
         await p.click('#unlock')
         await player(p)
       } else {
         await p.waitForSelector('#notice:not(:empty)')
         assert.equal(await p.evaluate(k => localStorage.getItem(k), store),null)
         await p.click('#unlock')
-        await p.waitForSelector('#phrase:visible')
+        await p.waitForSelector('#notice:not(:empty)')
+        assert(!await p.isVisible('body > canvas'))
       }
       assert.equal(await p.evaluate(() => sessionStorage.creates), '1')
       await p.context().close()
