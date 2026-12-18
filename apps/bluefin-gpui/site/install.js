@@ -6,7 +6,6 @@ const standalone = matchMedia('(display-mode: standalone)')
 const dark = matchMedia('(prefers-color-scheme: dark)')
 const appleIcon = document.querySelector('link[rel="apple-touch-icon"]')
 let pending
-const desktop = document.querySelector('#desktop')
 const promptButton = document.querySelector('#use-prompt')
 const portable = document.querySelector('meta[name="bluefin-player"]')?.content === 'portable'
 let installed = false
@@ -28,9 +27,8 @@ function visibility() {
   document.querySelector('#install-state').textContent = portable ?
     'You’re running the portable desktop player. Open bluefin.mov for the latest version.' :
     standaloneApp() ? 'You’re using the installed web app.' :
-    installed ? 'The web app is installed in this browser.' :
-    'Already installed? Open bluefin from your apps. This browser can’t confirm every installation.'
-  document.documentElement.setAttribute('data-installable', '')
+    installed ? 'The web app is installed in this browser.' : ''
+  document.documentElement.toggleAttribute('data-installable', !button.hidden)
 }
 
 // Check only this manifest. Never probe nearby ports, guess from cookies,
@@ -119,14 +117,14 @@ async function install() {
   const prompt = pending
   pending = undefined
   visibility()
-  if (prompt) {
-    try { await prompt.prompt(); return } catch { /* Show manual directions. */ }
-  }
-  showGuide(true)
+  try { await prompt?.prompt() } catch { /* The guide still shows the manual steps. */ }
 }
-button.addEventListener('click', install)
+button.addEventListener('click', () => {
+  const mobile = /Android|iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  showGuide(mobile)
+})
 promptButton.addEventListener('click', install)
-desktop.addEventListener('click', showGuide)
 window.addEventListener('bluefin-install', showGuide)
 guide.addEventListener('keydown', event => event.stopPropagation())
 guide.addEventListener('keyup', event => event.stopPropagation())
