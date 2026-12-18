@@ -28,7 +28,7 @@ impl Route {
             title: app.detail.as_ref().map(|t| t.id.clone()),
             reader: app.reader.is_some(),
             player: app.player.is_some(),
-            room: app.room.gallery.is_some(),
+            room: app.room_separate(),
             settings: if app.shelf == Shelf::Settings {
                 app.settings.title()
             } else {
@@ -149,7 +149,7 @@ impl Bluefin {
             if self.data_pending
                 || self.trail.entries.is_empty()
                 || self.trail.entries[self.trail.at].route.player != self.player.is_some()
-                || self.trail.entries[self.trail.at].route.room != self.room.gallery.is_some()
+                || self.trail.entries[self.trail.at].route.room != self.room_separate()
             {
                 let route = Route::current(self);
                 self.trail.save(Entry {

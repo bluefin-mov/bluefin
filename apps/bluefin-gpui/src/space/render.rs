@@ -297,10 +297,15 @@ impl Renderer {
             tv,
         }
     }
-    pub fn finish(&mut self, id: usize, bytes: &[u8]) {
-        if self.replace_texture(5, bytes) {
-            self.wall = Some(id);
+    pub fn has_panorama(&self) -> bool {
+        matches!(self.wall, Some(5..))
+    }
+    pub fn finish(&mut self, id: usize, bytes: &[u8]) -> bool {
+        if !self.replace_texture(5, bytes) {
+            return false;
         }
+        self.wall = Some(id);
+        true
     }
     pub fn lounge(&mut self, sky: Option<&[u8]>, still: Option<&[u8]>) {
         if let Some(bytes) = sky {
