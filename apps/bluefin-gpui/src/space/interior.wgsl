@@ -46,19 +46,37 @@ struct Vertex {
     }
     let c=cos(angle);let s=sin(angle);
     let turn=mat3x3f(vec3f(c,0.,-s),vec3f(0.,1.,0.),vec3f(s,0.,c));
-    let p=turn*point+off;
+    var p=turn*point+off;
+    var normal=turn*n;
+    if material==54. {
+        let travel=scene.feet.x*(scene.panelBox.w*.5+.012);
+        p.x+=sign(point.x)*(travel*(1.-uv.x)-.002);
+        normal=normalize(vec3f(n.x*2.96/(3.333-travel),0.,1.));
+    }
     var clip=scene.project*scene.view*vec4f(p-scene.eye.xyz,1.);
     clip.z=(clip.z+clip.w)*.5;
     var edgeLight=vec3f(0.);
     var ledFlux=vec3f(0.);
     if material==52. && scene.media.w>.5 && scene.media.y>.5 && scene.aperture.x>0. {
-        ledFlux=ledBank(p,n);
-        edgeLight=perimeterColor(p-select(select(vec3f(0.,1.211,.714),vec3f(0.,1.278,.13),scene.media.x==10.),vec3f(0.,1.54,.48),scene.media.x==9.));
+        let tube=scene.media.x<=6. || (scene.media.x==7. && scene.stripBox.y<-.14);
+        if !tube && scene.media.x!=9. {
+            ledFlux=ledBank(p,n);
+            edgeLight=perimeterColor(p-select(vec3f(0.,1.211,.714),vec3f(0.,1.278,.13),scene.media.x==10.));
+        }
     }
+    ledFlux=ledColor(ledFlux);
+    edgeLight=ledColor(edgeLight);
     var patches:array<vec3f,6>;
     if material==52. && scene.media.y>.5 {
-        if scene.media.x!=10. {
-            let mean=.5*(radiance(vec2f(1.,0.))+radiance(vec2f(1.,1.)));
+        if scene.media.x!=10. && scene.media.x!=9. {
+            let tube=scene.media.x<=6. || (scene.media.x==7. && scene.stripBox.y<-.14);
+            var mean=.5*(radiance(vec2f(1.,0.))+radiance(vec2f(1.,1.)));
+            if tube {
+                let side=mix(radiance(vec2f(0.,1.)),radiance(vec2f(2.,1.)),smoothstep(-.85,.85,p.x));
+                mean=mix(mean,side,.42);
+                edgeLight=ledColor(.52*mean);
+                mean*=1.76*scene.effects.w;
+            }
             for(var index=0;index<6;index++){patches[index]=mean;}
         } else {
             for(var index=0;index<6;index++){
@@ -66,8 +84,11 @@ struct Vertex {
             }
         }
     }
-    return Vertex(clip,p,turn*n,uv,i32(material+.5),tint,batch,ledFlux,edgeLight,transport,
+    return Vertex(clip,p,normal,uv,i32(material+.5),tint,batch,ledFlux,edgeLight,transport,
         patches[0],patches[1],patches[2],patches[3],patches[4],patches[5]);
+}
+fn ledColor(c:vec3f)->vec3f {
+    return max(vec3f(0.),c*1.11-vec3f(.11*dot(c,vec3f(.213,.715,.072))))*scene.effects.w;
 }
 fn tex(t:texture_2d<f32>,q:vec2f)->vec3f {
     return textureSampleLevel(t,linearSampler,q,0.).rgb;
@@ -268,6 +289,199 @@ fn perimeterColor(ray:vec3f)->vec3f {
     let path=vec2f(shift.x*cs-shift.z*sn,-shift.y)*.031*ratio/max(ratio.x,ratio.y);
     let beamUV=select(uv,i.base.rg+path,m==26 && scene.effects.x>.5);
     let fieldPitch=length(vec2f(dpdx(beamUV.y),dpdy(beamUV.y)));
+    // The light guides stay fixed to the lower rail and the two upper returns.
+    if (m==56 || (era==10 && m==52 && i32(i.base.b*255.+.5)==233)) {
+        if (scene.media.w<.5) {return vec4f(.035,.038,.041,1.);}
+        if (!hasPicture) {
+            var transmit=min(.98,.83*sqrt(scene.effects.w));
+            return vec4f(.0,.0,.0,1.-transmit);
+        }
+        var col=.5+.5*p.x/max(.02,abs(p.x));
+        var anchor=vec2f(col,.022+.17*clamp((abs(p.x)-1.14)/.64,0.,1.));
+        var axis=vec2f(0.,.038);
+        if (m==56) {
+            anchor=vec2f(uv.x,1.);
+            axis=vec2f(.027,0.);
+        }
+        var emissionRGB=vec3f(0.);
+        for (var j=-2;j<=2;j++) {
+            var at=anchor+axis*f32(j);
+            var sampleRGB=tex(movie,clamp(at,vec2f(.022),vec2f(.978)));
+            var middle=tex(movie,clamp(.68*at+.16,vec2f(0.),vec2f(1.)));
+            emissionRGB+=mix(sampleRGB*sampleRGB,middle*middle,.6*(1.-smoothstep(.0,.10,length(sampleRGB))));
+        }
+        emissionRGB*=.31*scene.effects.w;
+        return vec4f(sqrt(emissionRGB/(1.+.55*emissionRGB)),1.);
+    }
+    if (cinema && (m==52 || m==54 || m==55)) {
+        // The room sees the front of a large diffuse screen. There are
+        // no perimeter LEDs or illuminated borders behind a projection.
+        var finish=i32(i.base.b*255.+.5);
+        var lens=vec3f(0.,3.27,3.596);
+        var centre=vec3f(0.,1.79,-2.31);
+        var halfSize=scene.stripBox.zw*.5;
+        var opening=scene.feet.x;
+        var shutter=scene.feet.y;
+        var film=vec3f(.3,.33,.37);
+        if (hasPicture) {
+            film=mix(mix(i.cell0,i.cell3,.5),mix(i.cell2,i.cell5,.5),smoothstep(-2.5,2.5,p.x))*.56+(i.cell1+i.cell4)*.22;
+        }
+        // Each material receives its own baked occlusion and direct irradiance.
+        var energy=i.transport*i.transport;
+        energy=energy/max(vec4f(.025),1.-energy);
+        var patternNoise=grain(floor((p.xy+p.z*vec2f(.33,.76))*864.));
+        var sheen=pow(1.-abs(clamp(dot(n,v),-1.,1.)),3.);
+        var pigment=vec3f(.137,.083,.068);
+        var selfLight=vec3f(0.);
+        var metal=0.;
+        if (finish==224) {
+            let mohair=tex(plate,vec2f(.507,.005)+uv*vec2f(.486,.489));
+            // On the crown use the cloth's horizontal grain. Front UVs
+            // become nearly edge-on here and would smear the fabric.
+            let pile=tex(plate,vec2f(.62,.22)+fract((p.xz+p.y*vec2f(.1,.45))*.96)*.18);
+            pigment=mix(mohair,pile*1.21,smoothstep(.28,.87,abs(n.y)))*(.98+.16*patternNoise+.32*sheen);
+        } else if (finish==238 || finish==239) {
+            pigment=tex(plate,vec2f(.704,.115)+uv*.117)*.67;
+            metal=.09;
+        } else if (finish==236) {
+            pigment=tex(plate,vec2f(.004,.506)+.488*vec2f(fract(uv.x*8.),1.-uv.y));
+            metal=.23* pigment.r;
+        } else if (finish==237) {
+            let drape=tex(plate,vec2f(.01,.05)+vec2f(uv.y*.27,uv.x*.381));
+            pigment=drape*(.54+.68*max(0.,n.z));
+        } else if (finish==225) {
+            let gilt=vec2f(.008+.48*fract((p.y+p.z+p.x*.27)*.7),.507+.014*fract(p.x*5.));
+            let patina=tex(plate,gilt);
+            let edge=pow(1.-abs(clamp(dot(n,v),-1.,1.)),2.);
+            pigment=mix(vec3f(.64,.382,.149),patina,.41)*(.78+.46*edge+.18*patternNoise);
+            metal=.46;
+        } else if (finish==226) {
+            var weave=cos((p.x+p.z)*48.)*cos((p.x-p.z)*48.);
+            pigment=vec3f(.23,.065,.053)*(.73+.16*weave+.21*patternNoise);
+        } else if (finish==227) {
+            pigment=vec3f(.024,.018,.022);
+        } else if (finish==228) {
+            let along=p.x+p.z;
+            let wallGrid=vec2f(fract(along*.643),clamp(1.-p.y/4.6,0.,1.));
+            pigment=tex(plate,vec2f(.504,.505)+wallGrid*.49)*.81;
+            metal=.22*smoothstep(.18,.55,pigment.g);
+        } else if (finish==232) {
+            let moulding=vec2f(fract((p.x+p.z)*.93),fract(p.y*.54+p.z*.62));
+            let walnut=tex(plate,vec2f(.504,.505)+vec2f(.016,.48)*moulding);
+            pigment=mix(walnut*.81,vec3f(.215,.147,.119),smoothstep(4.38,4.50,p.y));
+        } else if (finish==229) {
+            let opal=abs(dot(n,v));
+            let pilot=(1.-smoothstep(3.,4.,p.y))*(.051+.19*opal*opal);
+            selfLight=vec3f(1.,.56,.216)*(pilot+scene.lamp.w*(1.62+.75*opal));
+        } else if (finish==230) {
+            selfLight=vec3f(.31,.093,.013);
+        } else if (finish==231) {
+            // Look back through a frosted projection port. Only fragments
+            // on the small lens sample the reversed picture, on the GPU.
+            var q=(p.xy-lens.xy)/.154;
+            var portColor=film;
+            if (hasPicture) {
+                portColor=vec3f(0.);
+                for (var j=-1;j<=1;j++) {
+                    for (var k=-1;k<=1;k++) {
+                        var st=.5+q*vec2f(.44,-.44)+.087*vec2f(f32(j),f32(k));
+                        portColor+=tex(movie,clamp(st,vec2f(.01),vec2f(.99)))/9.;
+                    }
+                }
+            }
+            selfLight=(portColor*1.78+.087)*shutter*(1.-.44*dot(q,q));
+        }
+        var wallLamp=vec3f(sign(p.x)*3.915,1.99,-2.015);
+        var ceilingLamp=vec3f(sign(p.x)*.92,4.43,.53);
+        var d=normalize(centre-p);
+        var solid=halfSize.x*halfSize.y/(.15+dot(centre-p,centre-p));
+        var reception=clamp(energy.z*.85+max(dot(n,d),0.)*solid*max(0.,-d.z),0.,1.8);
+        var bounce=scene.effects.w*shutter*opening*min(1.,halfSize.x*halfSize.y*.51);
+        var house=tint*scene.lamp.w*(.17+min(2.9,energy.x)*1.5);
+        var stage=pigment*pigment*(house+.015+film*(reception*1.55+.029)*bounce);
+        stage+=metal*(tint*scene.lamp.w*(.29*pow(max(0.,dot(reflect(-v,n),normalize(wallLamp-p))),18.)+.15*pow(max(0.,dot(reflect(-v,n),normalize(ceilingLamp-p))),32.))+.028*film*bounce);
+        // Low amber pilot lamps remain on after the main house cue.
+        if (finish==225 || finish==236 || finish==228 || finish==232) {
+            let trim=exp(-abs(p.y-3.72)*4.2)+.39*exp(-abs(p.y-1.17)*5.);
+            let shaft=exp(-abs(abs(p.x)-3.91)*3.2);
+            let sideLamp=vec3f(4.34,2.226,.565+clamp(round((p.z-.565)/1.99),-1.,1.)*1.99);
+            let rearLamp=vec3f(1.39+2.45*step(2.615,abs(p.x)),2.24,3.89);
+            let atWall=vec3f(abs(p.x),p.yz);
+            let range=min(distance(wallLamp,p),min(distance(atWall,sideLamp),distance(atWall,rearLamp)));
+            let local=.28/(1.+22.*range*range);
+            stage+=pigment*pigment*vec3f(1.,.59,.27)*(.045+.17*trim+.17*shaft+local);
+            stage+=vec3f(1.,.46,.16)*(.092*local+metal*.09*sheen);
+        }
+        if (m==54 || finish==237) {
+            // Keep the material attached to its moving seam. Falloff is
+            // evaluated in metres so the fabric moves through the light.
+            let woven=vec2f(.004,.004)+uv*.492;
+            let cloth=tex(plate,woven);
+            let foot=exp(-1.6*max(0.,p.y-.3));
+            let graze=.22+.78*max(0.,n.z-.37*sign(p.x)*n.x);
+            let key=.58+.42*cos(4.1*p.x+.2*p.y);
+            let fall=.36+.66*foot+.67*key;
+            let wash=(.089+scene.lamp.w*(.86+.37*(1.-opening)))*vec3f(1.,.75,.59);
+            let diffuse=(wash*fall+.22*film*bounce)*(.4+.60*graze);
+            if (m==54) {
+                stage=cloth*cloth*diffuse+cloth*(.011+.049*sheen);
+            } else {
+                stage=pigment*pigment*diffuse*(.55+.45*max(0.,n.z));
+            }
+        }
+        if (m==55) {stage=vec3f(.00056,.00036,.00046)*(.21+scene.lamp.w);}
+        // Clip the eye segment against the six planes of the projector
+        // frustum. Its length in the haze is the single-scattering weight.
+        var extent=centre-lens;
+        var ray=p-scene.eye.xyz;
+        var rel=scene.eye.xyz-lens;
+        var low=0.;
+        var high=1.;
+        for (var j=0;j<6;j++) {
+            var plane=vec3f(0.,0.,-1.);
+            var bias=0.;
+            if (j==1) {plane.z=1.;bias=-extent.z;}
+            if (j>1) {
+                var dir=vec2f(1.,0.);
+                if (j>=4) {dir=vec2f(0.,1.);}
+                var spread=dot(dir,halfSize);
+                if (j==3 || j==5) {dir=-dir;}
+                plane=vec3f(dir,(spread-dot(dir,extent.xy))/extent.z);
+            }
+            var dist=dot(plane,rel)+bias;
+            var rate=dot(plane,ray);
+            if (rate>.00001) {low=max(low,-dist/rate);}
+            else if (rate<-.00001) {high=min(high,-dist/rate);}
+            else if (dist<0.) {high=-1.;}
+        }
+        var thickness=max(0.,high-low)*length(ray);
+        var aim=max(.0,dot(-v,normalize(lens-scene.eye.xyz)));
+        var forward=pow(aim,38.);
+        var haze=(film+.037)*shutter*(thickness*(.0048+.036*forward)+.082*pow(aim,125.));
+        // A cross-lit nap catches highlights along the top of each seat.
+        if (finish==224) {
+            var crown=max(0.,n.y-.27*n.z);
+            stage+=film*bounce*(.003+.039*crown*crown+.017*sheen)*(.27+.73*reception);
+        }
+        if (finish==238 || finish==239) {
+            stage+=vec3f(.073,.023,.024)*(.3+scene.lamp.w)*(.16+.94*sheen);
+        }
+        if (finish==230) {stage+=vec3f(.18,.074,.016);}
+        if (finish==229) {stage+=vec3f(.082,.046,.021)*max(0.,n.y);}
+        var radius=length((p.xy-lens.xy)/.154);
+        if (p.z>3.56 && radius<2.1) {
+            var ring=exp(-abs(radius-1.11)*92.)+.38*exp(-abs(radius-1.31)*64.);
+            stage+=(film+.16)*(.082*ring+.024*exp(-radius*radius))*shutter;
+        }
+        stage+=selfLight+haze;
+        // Compositor-only streams keep the native picture. Admit a faint
+        // diffuse wash on nearby seats, away from the screen surround.
+        var through=0.;
+        if (!hasPicture && scene.media.z>.5 && p.z>-.9 && p.z<scene.eye.xyz.z && finish==224) {
+            through=min(.16,.08*reception*bounce);
+        }
+        return vec4f(sqrt(stage/(1.+stage*.67))*(1.-through),1.-through);
+    }
     if m==53 {
         let view=tex(waterfront,uv);
         // High transmission head-on and increasing Fresnel loss at grazing angles.
@@ -537,7 +751,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let pos=scene.eye.xyz+viewRay*((center.z-scene.eye.z)/viewRay.z);
             let border=abs((pos.xy-center.xy)/size)-.5;
             let outer=1.-smoothstep(.56,.627,max(border.y,border.x*.91));
-            spillMask=outer*smoothstep(.001,.021,max(border.x,border.y));
+            spillMask=outer*smoothstep(.001,.021,max(border.x,border.y))*sqrt(scene.effects.w);
         }
         if(finish>=195 && finish<=200){
             var wall=step(.5,abs(n.x));
@@ -627,7 +841,7 @@ fn perimeterColor(ray:vec3f)->vec3f {
                 flux+=paint*paint*(i.ledFlux*.8+i.edgeLight*.51*min(indirect.w,1.6));
             }
             let coveDist=length(vec2f(min(abs(abs(p.x)-1.646),abs(p.z-1.194)),p.y-1.998));
-            let trimMask=spillMask*select(.21/(1.+103.*coveDist*coveDist),.90,finish==199);
+            let trimMask=min(.97,spillMask*select(.21/(1.+103.*coveDist*coveDist),.90,finish==199));
             return vec4f(sqrt(flux/(1.+flux*.69))*(1.-trimMask),1.-trimMask);
         }
         if(finish==191 || finish==192 || finish==193){brightness=.24+1.61*paths.x;}
@@ -959,9 +1173,25 @@ fn perimeterColor(ray:vec3f)->vec3f {
                     let spill=i.edgeLight;
                     room+=spill*falloff*(.09+photo*.14)*(1.-smoothstep(.27,.47,distance));
                 }else if scene.media.z>.5 {
-                    let through=.62*falloff*(1.-smoothstep(.12,.32,distance));
+                    let through=min(.94,select(.62,.26,era<=6 || (era==7 && scene.stripBox.y<-.14))*sqrt(scene.effects.w))*falloff*(1.-smoothstep(.12,.32,distance));
                     return vec4f(sqrt(room)*(1.-through*.48),1.-through);
                 }
+            }
+        }
+        if (finish==234 || finish==235) {
+            // Quarter-sawn walnut, with a deep shadow between the battens.
+            let lip=step(234.5,f32(finish));
+            let boardNumber=floor((abs(p.x)-1.146)/.048);
+            let st=fract(vec2f((p.x+p.z*.2)*.42+boardNumber*.271,p.y*.42+boardNumber*.057));
+            let fibres=tex(timber,vec2f(st.x,.002+st.y*.327));
+            let albedo=vec3f(.19,.098,.051)+fibres*vec3f(.64,.45,.34);
+            let recess=(1.-.85*lip)*(.37+.63*max(0.,n.z));
+            let falloff=exp(-17.*abs(p.y-1.986));
+            let edge=pow(1.-min(1.,abs(dot(n,v))),4.);
+            let direct=scene.lamp.rgb*scene.lamp.w*(.18+1.55*min(1.,indirect.x))+.055;
+            room=albedo*albedo*direct*recess;
+            if (hasPicture) {
+                room+=i.edgeLight*recess*(.012+falloff*(.27+.36*edge)+albedo*.17);
             }
         }
         let lower=exp(-abs(p.y-.502)*32.)*step(p.z,-1.15);
@@ -1069,19 +1299,13 @@ fn perimeterColor(ray:vec3f)->vec3f {
             let reflected=tex(movie,vec2f(clamp(p.x*.2+.5,0.,1.),.76));
             incident+=reflected*reflected*(.26+.48*max(0.,n.y-n.z));
         }
-        if era==4 && i.batch==0u && p.z<.45 && (p.z< -2.06 || p.y>2.85 || abs(p.x)>2.88) {
-            let st=vec2f(.5)+vec2f(p.x,(1.54-p.y)/2.25)*(.479/max(.01,.48-p.z));
-            let mask=(1.-smoothstep(.47,.507,abs(st.x-.5)))*(1.-smoothstep(.47,.5,abs(st.y-.5)))*(1.-smoothstep(.579,.6,st.y));
-            let film=tex(plate,st);
-            a*=1.-mask*.74;
-            emission+=film*film*(.08+level*vec3f(1.56,1.46,1.35))*(.75+.45*scene.lamp.rgb)*mask;
-        }
     }
-    if scene.media.w>.5 && hasPicture && i.batch==0u {
-        let q=select(vec2f(p.x*.56+.5,1.-(p.y-.715)*1.21),vec2f(p.x/4.4+.5,.5-(p.y-1.54)/2.2),cinema);
-        let edge=clamp(q,vec2f(.04),vec2f(.96));
-        let glow=tex(movie,edge);
-        incident+=3.7*glow*glow*blob((q-edge)*4.)*blob(vec2f(p.z+2.,0.)*2.4);
+    if i.batch==1u && hasPicture && scene.media.w>.5 && !cinema && m!=30 {
+        let rim=tex(movie,vec2f(clamp(.5+p.x/max(.1,scene.panelBox.w),.08,.92),.94));
+        let polish=select(.01,.059,m==22);
+        let reflected=pow(1.-min(1.,abs(dot(n,v))),2.);
+        emission+=rim*rim*(polish*(.18+.82*reflected))*scene.effects.w;
+        incident+=scene.effects.w*vec3f(.082,.074,.066);
     }
     let lit=(a*a*incident+shine*l.y*level*tint)+emission;
     return vec4f(sqrt(lit/(1.+.37*lit)),1.);

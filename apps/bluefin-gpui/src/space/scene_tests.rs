@@ -192,6 +192,13 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
         let mesh = Mesh::build(&kit, kind, true, 16. / 9., false, MODEL, id).unwrap();
         let room = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
         for channel in [0, 2, 3] {
+            if id == 4 && channel == 3 {
+                assert!(
+                    room().all(|v| v[51] == 0),
+                    "no LEDs behind the theater screen"
+                );
+                continue;
+            }
             assert!(
                 room().any(|v| v[48 + channel] > 0),
                 "room {id}, emitter {channel}"
@@ -201,11 +208,38 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
             assert!(room().any(|v| v[49] > 0), "missing window in {id}");
         }
         let finish = |v: &[u8]| (float(&v[44..]) * 255.).round() as u8;
-        if id != 5 {
+        if id == 4 {
+            for material in 224..=232 {
+                assert!(
+                    room().any(|v| finish(v) == material),
+                    "auditorium material {material}"
+                );
+            }
+            assert!(room().any(|v| finish(v) == 231 && float(&v[8..]) > 3.5));
+            let curtains = mesh
+                .data
+                .chunks_exact(STRIDE)
+                .filter(|v| float(&v[32..]) == 54.);
+            assert_eq!(curtains.count(), 2 * 144 * 10 * 6);
+        } else if id == 5 {
+            for side in [-1., 1.] {
+                assert!(
+                    room().any(|v| finish(v) == 233
+                        && float(v) * side > 1.62
+                        && float(&v[4..]) > 1.97)
+                );
+            }
+            assert!(
+                mesh.data
+                    .chunks_exact(STRIDE)
+                    .any(|v| float(&v[32..]) == 56.
+                        && float(&v[4..]) < mesh.plane[1] - mesh.plane[4] * 0.5)
+            );
+        } else {
             assert!(room().any(|v| matches!(finish(v), 189 | 190) && float(&v[8..]) > 1.5));
             assert!(room().any(|v| finish(v) == 191));
         }
-        if matches!(id, 0 | 1 | 4) {
+        if matches!(id, 0 | 1) {
             assert!(
                 room().any(|v| finish(v) == 126 && float(&v[24..]) > 1. && float(&v[28..]) > 2.)
             );
@@ -237,6 +271,34 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 }
                 let front = cam([0., 0.]);
                 let [x, y, z, w, h] = mesh.plane;
+                if kind == 2 {
+                    let projected = |u: f32, v: f32| {
+                        let [px, py, d] =
+                            front.project([x + u * w, 0.722 + y + v * h, z - 1.59], aspect, 1.);
+                        [px / d, py / d]
+                    };
+                    let a = projected(-0.5, -0.5);
+                    let b = projected(0.5, 0.5);
+                    assert!(((b[0] - a[0]) / (a[1] - b[1]) - ratio).abs() < 0.0001);
+                    assert_eq!([w, h], [mesh.strip[2], mesh.strip[3]]);
+                    // No headrest should cover a lower corner in portrait.
+                    let low = a[1];
+                    for vertex in mesh.data.chunks_exact(STRIDE).take(mesh.split as usize) {
+                        if (float(&vertex[44..]) * 255.).round() as u8 != 224
+                            || float(&vertex[8..]) < -1.6
+                        {
+                            continue;
+                        }
+                        let pos = [float(vertex), float(&vertex[4..]), float(&vertex[8..])];
+                        let [px, py, d] = front.project(pos, aspect, 1.);
+                        if d > 0. && (a[0]..=b[0]).contains(&(px / d)) {
+                            assert!(
+                                py / d >= low,
+                                "seat intersects aperture at {pos:?} for {aspect} and {ratio}"
+                            );
+                        }
+                    }
+                }
                 for sign in [-1., 1.] {
                     let [px, py, d] = front.project(
                         [x + sign * w * 0.5, 0.722 + y + sign * h * 0.5, z - 1.59],

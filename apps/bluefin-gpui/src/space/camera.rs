@@ -21,7 +21,11 @@ impl Camera {
         // Choose the distance first. A short lens on tall or panoramic
         // windows used to magnify objects dramatically near both edges.
         let long = aspect.max(1.);
-        let mut focal = 1.22 * long;
+        // Show the flanking slats and cove in the apartment's resting view.
+        let mut focal = if room == 5 { 1.11 * long } else { 1.22 * long };
+        if room == 4 && aspect > 1. {
+            focal = 1.068 * long;
+        }
         let mut origin = anchor;
         if seated {
             let [x, _, z, width, _] = plane;
@@ -30,21 +34,24 @@ impl Camera {
                 5 => 1.71,
                 _ => (width + 2. * x.abs() + 0.12).max(1.43),
             };
-            let reach = [1.36, 1.36, 1.36, 1.36, 3.48, 0.566][room];
+            let reach = [1.36, 1.36, 1.36, 1.36, 3.23, 0.566][room];
             let rest = [1.23, 1.23, 1.23, 1.23, 1.79, 0.53][room];
             let setback = (span * focal / (1.84 * aspect) - (seat(room)[2] + 1.59 - z))
                 .clamp(rest - seat(room)[2], reach - seat(room)[2]);
             origin[2] += setback;
             // The auditorium has a raked central aisle.
             if room == 4 {
-                origin[1] += 0.126 * setback;
+                // Clear the headrests even at the back of the rake on a tall phone.
+                origin[1] += 0.222 * setback;
+                // Keep the aperture and its borders inside panoramic windows.
+                focal = focal.min(1.78 * (origin[2] + 1.59 - z) / (plane[4] + 0.16));
             }
             let fit = 1.88 * (origin[2] + 1.59 - z) * aspect / span;
-            focal = focal.min(fit.max(1.07 * long));
+            focal = focal.min(if room == 4 { fit } else { fit.max(1.07 * long) });
         }
         let f = if zoom < 1. {
             // Keep some zoom-out travel without ever reaching fisheye angles.
-            focal + (1.04 * long - focal) * ((1. - zoom) / 0.58).clamp(0., 1.)
+            focal + ((1.04 * long).min(focal) - focal) * ((1. - zoom) / 0.58).clamp(0., 1.)
         } else {
             focal * zoom
         };

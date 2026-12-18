@@ -3162,7 +3162,7 @@ impl Bluefin {
         }
         let mut view = if tile.screen_media() && !self.television {
             let aspect = self.picture_aspect();
-            self.room.select(&tile.id, aspect);
+            self.room.select_media(tile, aspect);
             #[cfg(target_family = "wasm")]
             if !finished && self.tv_only(w) && let Some(video) = self.video_element() {
                 // One decoder, then one complete room. Never flash the 2D

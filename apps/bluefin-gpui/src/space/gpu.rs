@@ -263,7 +263,12 @@ impl Pass {
             values[35] = s.spin.get();
         }
         values[36..40].copy_from_slice(&s.lighting());
-        values[40..44].copy_from_slice(&self.feet);
+        let mount = if s.theater() {
+            s.show_cues()
+        } else {
+            self.feet
+        };
+        values[40..44].copy_from_slice(&mount);
         let composite = s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
             5. + s.room_id() as f32,

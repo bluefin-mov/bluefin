@@ -22,6 +22,34 @@ impl Display {
         Self::Studio,
         Self::Tube,
     ];
+    fn for_title(shelf: Shelf, kind: &str, category: &str, aspect: f32) -> Self {
+        let tv = |label: &str| {
+            [
+                "episode",
+                "series",
+                "show",
+                "season",
+                "tvchannel",
+                "tv shows",
+                "live",
+                "tv",
+                "channel",
+            ]
+            .iter()
+            .any(|name| label.eq_ignore_ascii_case(name))
+        };
+        if matches!(shelf, Shelf::Live | Shelf::Guide | Shelf::Series) || tv(kind) || tv(category) {
+            Self::Heritage
+        } else if shelf == Shelf::Movies
+            || kind.eq_ignore_ascii_case("movie")
+            || category.eq_ignore_ascii_case("film")
+            || category.eq_ignore_ascii_case("movie")
+        {
+            Self::Panel
+        } else {
+            Self::automatic(aspect)
+        }
+    }
     fn automatic(aspect: f32) -> Self {
         if aspect < 1.0 {
             Self::Studio
@@ -183,18 +211,20 @@ const HUES: [u32; 5] = [0xffa75b, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
 // A manual change belongs to one TV, even when several share an interior.
 // Every TV and the theater surround start with the video backlight on.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct VideoLeds([bool; 11]);
+pub(super) struct VideoLeds {
+    level: [u8; 11],
+}
 impl Default for VideoLeds {
     fn default() -> Self {
-        Self([true; 11])
+        Self { level: [65; 11] }
     }
 }
 impl VideoLeds {
-    pub(super) fn enabled(self, tv: usize) -> bool {
-        self.0[tv]
+    pub(super) fn level(self, tv: usize) -> u8 {
+        self.level[tv]
     }
-    pub(super) fn toggle(&mut self, tv: usize) {
-        self.0[tv] = !self.0[tv];
+    pub(super) fn set_level(&mut self, tv: usize, level: u8) {
+        self.level[tv] = level.clamp(1, 100);
     }
 }
 
@@ -282,9 +312,11 @@ pub(crate) enum Light {
     Color,
     Brighter,
     #[cfg(any(target_family = "wasm", test))]
-    FromFade { fraction: f32, brighter: bool },
+    FromFade {
+        fraction: f32,
+        brighter: bool,
+    },
     Auto,
-    Led,
 }
 impl Room {
     pub(crate) fn adjust(&mut self, key: Light) {
@@ -322,10 +354,6 @@ impl Room {
                 if self.auto_white && self.level == 0 {
                     self.level = self.previous;
                 }
-            }
-            Light::Led => {
-                self.leds.toggle(self.television());
-                self.halo.clear();
             }
         }
     }
@@ -377,10 +405,13 @@ impl Room {
         }));
     }
     #[cfg(target_family = "wasm")]
-    pub fn auto_index(ratio: f32) -> usize {
+    pub fn default_television(&self) -> usize {
+        if self.automatic == Display::Panel {
+            return 10;
+        }
         Display::ALL
             .iter()
-            .position(|v| *v == Display::automatic(ratio))
+            .position(|v| *v == self.automatic)
             .unwrap_or(1)
     }
     pub fn skin_index(&self) -> usize {
@@ -401,9 +432,6 @@ impl Room {
                 self.skin_index()
             }
         })
-    }
-    pub(super) fn video_leds(&self) -> bool {
-        self.leds.enabled(self.television())
     }
     #[cfg(target_family = "wasm")]
     pub(super) fn choose(&mut self, index: usize) {
@@ -478,7 +506,18 @@ impl Room {
             self.edition = None;
         }
     }
-    pub fn select(&mut self, id: &str, aspect: f32) {
+    pub fn select_media(&mut self, tile: &Tile, aspect: f32) {
+        let kind = tile.plan["item"]["kind"].as_str().unwrap_or_default();
+        self.select_view(
+            &tile.id,
+            Display::for_title(tile.shelf, kind, &tile.category, aspect),
+        );
+    }
+    #[cfg(test)]
+    fn select(&mut self, id: &str, aspect: f32) {
+        self.select_view(id, Display::automatic(aspect));
+    }
+    fn select_view(&mut self, id: &str, preferred: Display) {
         if self.current != id {
             self.halo.clear();
             self.manual = false;
@@ -494,7 +533,7 @@ impl Room {
             }
             self.current = id.to_owned();
         }
-        self.automatic = Display::automatic(aspect);
+        self.automatic = preferred;
         if !self.manual {
             self.view = self.automatic;
         }
@@ -623,20 +662,7 @@ impl Room {
                             ui.room.adjust(Light::Auto);
                             cx.notify();
                         })),
-                )
-                .when(video, |d| {
-                    d.child(
-                        Self::step("backlight", "LED")
-                            .min_w(px(40.))
-                            .when(self.video_leds(), |d| {
-                                d.bg(rgba(0xffffff28)).text_color(rgb(0xb5f3fc))
-                            })
-                            .on_click(cx.listener(|ui, _, _, cx| {
-                                ui.room.adjust(Light::Led);
-                                cx.notify();
-                            })),
-                    )
-                });
+                );
         #[cfg(target_family = "wasm")]
         let row = row.when(!video, |d| {
             d.child(
@@ -1095,7 +1121,7 @@ impl Bluefin {
                         )
                     })
                     .child(self.room.spill());
-                if self.room.video_leds() && !moving && !failed {
+                if !moving && !failed {
                     auditorium = auditorium.child(
                         div()
                             .absolute()
@@ -1221,7 +1247,7 @@ impl Bluefin {
         }
         #[cfg(not(target_family = "wasm"))]
         let can_project = false;
-        if self.room.video_leds() && !failed && !moving && !theater {
+        if !failed && !moving && !theater {
             #[allow(unused_mut)]
             let mut fixture = backlight::Fixture {
                 size: if has_cabinet {
@@ -1279,7 +1305,6 @@ impl Bluefin {
                 lamp: self.room.color(),
                 level: self.room.level,
                 auto: self.room.auto_white,
-                led: self.room.video_leds(),
             };
             return div()
                 .size_full()
@@ -1504,27 +1529,30 @@ impl Bluefin {
 mod tests {
     use super::*;
     #[test]
+    fn titles_choose_their_room_independently_of_decoded_dimensions() {
+        for r in [0.57, 1.33, 1.78, 2.39] {
+            for shelf in [Shelf::Live, Shelf::Series, Shelf::Guide] {
+                assert_eq!(Display::for_title(shelf, "movie", "", r), Display::Heritage);
+            }
+            assert_eq!(
+                Display::for_title(Shelf::Movies, "movie", "", r),
+                Display::Panel
+            );
+            assert_eq!(
+                Display::for_title(Shelf::Movies, "movie", "Episode", r),
+                Display::Heritage
+            );
+        }
+    }
+    #[test]
     fn video_leds_follow_the_panel_and_keep_overrides_separate() {
         let mut lights = VideoLeds::default();
-        let defaults = [true; 11];
-        for tv in 0..defaults.len() {
-            lights.toggle(tv);
-            for (other, initial) in defaults.iter().enumerate() {
-                assert_eq!(lights.enabled(other), *initial ^ (tv == other));
-            }
-            lights.toggle(tv);
-        }
-        let mut room = Room::default();
-        room.select("modern", 16. / 9.);
-        assert!(room.video_leds());
-        room.adjust(Light::Led);
-        assert!(!room.video_leds());
-        room.select("classic", 4. / 3.);
-        assert!(room.video_leds());
-        room.select("modern", 16. / 9.);
-        assert!(!room.video_leds());
-        room.select("classic", 4. / 3.);
-        assert!(room.video_leds());
+        lights.set_level(10, 92);
+        assert_eq!(lights.level(10), 92);
+        assert_eq!(lights.level(0), 65);
+        lights.set_level(0, 0);
+        assert_eq!(lights.level(0), 1);
+        assert_eq!(lights.level(10), 92);
     }
 
     #[test]

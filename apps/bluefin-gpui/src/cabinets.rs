@@ -226,7 +226,6 @@ fn reference_textures_fit_the_host_limits() {
         &include_bytes!("../assets/cabinets/parlor-360.webp")[..],
         &include_bytes!("../assets/cabinets/loft-360.webp")[..],
         &include_bytes!("../assets/cabinets/cinema-360.webp")[..],
-        &include_bytes!("../assets/cabinets/auditorium-360.webp")[..],
         &include_bytes!("../assets/cabinets/oled-360.webp")[..],
         &include_bytes!("../assets/cabinets/waterfront.webp")[..],
     ] {
@@ -238,6 +237,18 @@ fn reference_textures_fit_the_host_limits() {
         assert_eq!(w, 2 * h);
         assert!(w <= 2048);
     }
+}
+
+#[test]
+fn theater_materials_fit_the_optional_image_route() {
+    let atlas = include_bytes!("../assets/cabinets/auditorium-360.webp");
+    assert!(atlas.len() <= 512 * 1024);
+    let (w, h) =
+        image::ImageReader::with_format(std::io::Cursor::new(atlas), image::ImageFormat::WebP)
+            .into_dimensions()
+            .unwrap();
+    assert_eq!(w, h);
+    assert!(w <= 2048);
 }
 
 #[test]

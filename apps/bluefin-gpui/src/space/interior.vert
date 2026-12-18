@@ -9,7 +9,8 @@ layout(location=5) in vec4 paths;
 out vec4 transport;
 uniform mat4 projection, view;
 uniform vec3 eye;
-uniform float spin;
+uniform float spin, amplitude;
+uniform vec4 feet;
 uniform vec4 visitor;
 uniform vec3 fabric;
 uniform bool cabinet;
@@ -80,6 +81,9 @@ vec3 perimeterColor(vec3 ray) {
     vec3 farPair=strip(edge+2.*axis,inset)+strip(edge-2.*axis,inset);
     return (mid*4.+nearPair*2.+farPair)*.1;
 }
+vec3 ledColor(vec3 c) {
+    return max(vec3(0.),c*1.11-vec3(.11*dot(c,vec3(.213,.715,.072))))*amplitude;
+}
 void main(){
     transport=paths;
     bool guest=visitor.w>0.;
@@ -89,17 +93,33 @@ void main(){
     p=cabinet?turn*position+vec3(0.,.722,-1.59):position;
     n=cabinet?turn*normal:normal;
     if(guest){p=turn*position+vec3(visitor.x,0.,visitor.y);n=turn*normal;}
+    if(material==54.){
+        float travel=feet.x*(panelBox.w*.5+.012);
+        p.x+=sign(position.x)*(travel*(1.-texcoord.x)-.002);
+        n=normalize(vec3(normal.x*2.96/(3.333-travel),0.,1.));
+    }
     edgeLight=vec3(0.);
     ledFlux=vec3(0.);
-    if(material==52. && led && hasPicture && aperture.x>0.)ledFlux=ledBank(p,n);
-    if(material==52. && led && hasPicture && aperture.x>0.)edgeLight=perimeterColor(p-(finishId==9?vec3(0.,1.54,.48):(finishId==10?vec3(0.,1.278,.13):vec3(0.,1.211,.714))));
+    bool tube=finishId<=6 || (finishId==7 && stripBox.y<-.14);
+    if(material==52. && led && hasPicture && aperture.x>0. && !tube && finishId!=9) {
+        ledFlux=ledBank(p,n);
+        edgeLight=perimeterColor(p-(finishId==10?vec3(0.,1.278,.13):vec3(0.,1.211,.714)));
+    }
+    ledFlux=ledColor(ledFlux);
+    edgeLight=ledColor(edgeLight);
     gl_Position=projection*view*vec4(p-eye,1.);
     cell0=cell1=cell2=cell3=cell4=cell5=vec3(0.);
     if(material==52.){
-        if(hasPicture && finishId!=10) {
+        if(hasPicture && finishId!=10 && finishId!=9) {
             // A sparse area sample is enough for indirect colour.
             cell0=radiance(vec2(1,0));cell1=radiance(vec2(1,1));
             cell0=(cell0+cell1)*.5;
+            if(tube){
+                vec3 side=mix(radiance(vec2(0.,1.)),radiance(vec2(2.,1.)),smoothstep(-.85,.85,p.x));
+                cell0=mix(cell0,side,.42);
+                edgeLight=ledColor(.52*cell0);
+                cell0*=1.76*amplitude;
+            }
             cell1=cell2=cell3=cell4=cell5=cell0;
         }else if(hasPicture){
             cell0=radiance(vec2(0,0));cell1=radiance(vec2(1,0));cell2=radiance(vec2(2,0));

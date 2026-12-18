@@ -19,7 +19,10 @@ impl Mesh {
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
         let albedo = match finish & 255 {
-            195 => 0.62, // plaster
+            224 | 226 | 228 => 0.08, // velour, carpet and acoustic wall fabric
+            225 => 0.39,             // brass
+            227 => 0.025,            // stage masking
+            195 => 0.62,             // plaster
             196 => 0.24,
             197 => 0.19,
             198 => 0.11,
@@ -256,7 +259,7 @@ fn sources(id: usize) -> Vec<Emitter> {
         }
         4 => {
             for k in [-1., 1.] {
-                bulb([k * 3.915, 1.99, -2.642], 0.124, 2.1);
+                bulb([k * 3.915, 1.99, -2.015], 0.124, 2.1);
                 for x in [3.84, 1.39] {
                     bulb([k * x, 2.24, 3.839], 0.094, 0.92);
                 }
@@ -336,11 +339,16 @@ fn sources(id: usize) -> Vec<Emitter> {
         }
     }
     let (y, z, w, h) = match id {
-        4 => (1.54, -2.31, 4.4, 2.2),
+        4 => (1.79, -2.31, 4.50, 2.28),
         5 => (1.278, -1.572, 1.67, 0.94),
         _ => (1.24, -1.48, 1.37, 0.81),
     };
     add([0., y, z], [w, 0., 0.], [0., h, 0.], 2, w * h / PI);
+    if id == 4 {
+        // The projection fabric is reflective. The room receives only the
+        // forward diffuse screen emitter, with no light behind the masking.
+        return all;
+    }
     // Finite emitters along the four edges on the reverse side of the display.
     for k in [-1., 1.] {
         add(
