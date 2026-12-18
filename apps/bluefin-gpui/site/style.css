@@ -263,14 +263,6 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
 @media (max-height:680px) {#connect-dialog {padding:14px 18px} #pair-qr {width:min(100%,240px)} #connect-dialog header {margin-bottom:2px}}
 @media (max-width:355px) {#connect-dialog #pair-copy svg {display:none} #connect-dialog #pair-code {letter-spacing:0}}
 
-#passphrase { font-size: .9rem; margin-top: .28rem; border-radius: 12px; padding-inline: .7rem }
-#phrase-form label { display: block; margin: .85rem 0; font-size: .9rem }
-#phrase-form input {
-  width: 100%; font: inherit; font-size: 17px; padding: .7rem; margin-top: .34rem; color: var(--ink);
-  background: #8088a51c; border: 1px solid var(--edge); border-radius: 12px;
-}
-#phrase-form input:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px }
-
 .download, #use-prompt {
   display: flex; align-items: center; justify-content: center; min-height: 48px;
   font-weight: 620; text-decoration: none; background: #c2cced; border-radius: 14px;

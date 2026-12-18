@@ -1,6 +1,6 @@
 import './install.js'
 import { launch } from './startup.js'
-import { openProfile, openWithPhrase, profileState } from './vault.js'
+import { openProfile, profileState, profileChanged } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
 import { controls } from './playback.js'
@@ -48,73 +48,24 @@ const label = button.querySelector('span')
 const existing = document.querySelector('#existing')
 document.querySelector('#about').onclick = () => document.querySelector('#privacy').showModal()
 
-const alternative = document.querySelector('#passphrase')
-const dialog = document.querySelector('#phrase-dialog')
-const form = document.querySelector('#phrase-form')
-const secret = document.querySelector('#phrase')
-const repeat = document.querySelector('#repeat')
-const portable = document.querySelector('meta[name="bluefin-player"]')?.content === 'portable'
-const passkeys = !portable && Boolean(globalThis.PublicKeyCredential && navigator.credentials?.get && navigator.credentials.create)
-let preferPhrase = !passkeys
-let phraseMode = false
-let creatingPhrase = false
+let signedSession
 let vault
 
 function ready() {
-  let state
-  try { state = profileState() } catch {
-    label.textContent = 'Profile unavailable'
-    notice.textContent = 'Check site storage and reload. Your saved data has not been replaced.'
-    button.disabled = true
-    existing.hidden = alternative.hidden = true
-    return
-  }
-  const saved = state === 'passkey' || state === 'phrase'
-  phraseMode = state === 'phrase' || (!saved && preferPhrase)
-  existing.hidden = saved || !passkeys
-  alternative.hidden = saved || phraseMode
-  label.textContent = phraseMode ? (saved ? 'Unlock with passphrase' : 'Create a passphrase') :
-    state === 'new' ? 'Create a passkey' : state === 'pending' ? 'Finish with passkey' : 'Unlock with passkey'
-  hint.textContent = saved ? 'Welcome back.' :
-    state === 'pending' && !phraseMode ? 'Confirm the passkey you just created to finish setup.' :
-    phraseMode ? 'Protect this browser profile with a private passphrase.' :
+  const state = profileState()
+  existing.hidden = state === 'passkey'
+  label.textContent = signedSession ? 'Continue for this session' :
+    state === 'new' ? 'Create a passkey' :
+    state === 'pending' ? 'Finish with passkey' : 'Unlock with passkey'
+  hint.textContent = signedSession ? 'Passkey verified. This provider can’t encrypt a saved profile. Settings and connections will last only until you reload or lock.' :
+    state === 'pending' ? 'Confirm the passkey you just created to finish setup.' :
+    state === 'temporary' ? 'Sign in with your passkey for a temporary session.' :
+    state === 'passkey' ? 'Welcome back.' :
       'A private player for your movies, music, books, podcasts and live TV.'
-  button.disabled = state === 'passkey' && !passkeys
-  if (button.disabled) notice.textContent = 'Enable passkeys in this browser to unlock your saved profile.'
-  existing.disabled = alternative.disabled = false
+  button.disabled = false
+  existing.disabled = false
 }
 
-function askPhrase() {
-  if (button.disabled || dialog.open) return
-  creatingPhrase = profileState() !== 'phrase'
-  form.reset()
-  repeat.disabled = !creatingPhrase
-  repeat.parentElement.hidden = !creatingPhrase
-  secret.autocomplete = creatingPhrase ? 'new-password' : 'current-password'
-  document.querySelector('#phrase-title').textContent = creatingPhrase ? 'Create a passphrase' : 'Unlock your profile'
-  document.querySelector('#phrase-help').textContent = creatingPhrase ?
-    'Use at least 16 characters. Save it somewhere safe. It encrypts this browser’s profile and cannot be reset.' :
-    'Enter the passphrase for this browser.'
-  document.querySelector('#phrase-submit').textContent = creatingPhrase ? 'Create profile' : 'Unlock'
-  dialog.showModal()
-  secret.focus()
-}
-dialog.onclose = () => { form.reset(); repeat.setCustomValidity('') }
-repeat.oninput = secret.oninput = () => repeat.setCustomValidity('')
-form.onsubmit = event => {
-  event.preventDefault()
-  if (creatingPhrase && repeat.value !== secret.value) {
-    repeat.setCustomValidity('Enter the same passphrase twice.')
-    repeat.reportValidity()
-    return
-  }
-  const value = secret.value
-  form.reset()
-  dialog.close()
-  void enter(false, value)
-}
-alternative.onclick = askPhrase
-document.querySelector('#phrase-close').onclick = () => dialog.close()
 const meter = document.querySelector('#load-progress')
 const restart = document.querySelector('#restart')
 const gate = document.querySelector('#gate')
@@ -140,7 +91,7 @@ const ui = {
 
 async function start(retry) {
   button.disabled = true
-  existing.hidden = alternative.hidden = true
+  existing.hidden = true
   gate.setAttribute('data-opening', '')
   meter.hidden = false
   notice.textContent = ''
@@ -157,7 +108,7 @@ async function start(retry) {
   meter.hidden = true
   restart.hidden = false
   reload = result.reload
-  hint.textContent = 'Your profile is saved on this device.'
+  hint.textContent = vault.temporary ? 'Signed in for this session.' : 'Your profile is saved on this device.'
   notice.textContent = {
     download: 'The download stopped. Check your connection and try again.',
     interface: 'The app files did not load. Reload for the latest version.',
@@ -180,43 +131,50 @@ async function lock() {
 restart.addEventListener('click', lock)
 window.addEventListener('bluefin-lock', lock)
 window.addEventListener('storage', event => {
-  if (vault && (!event.key || event.key === 'bluefin.browser.v1')) void lock()
+  if ((vault || signedSession) && profileChanged(event.key)) void lock()
+  else if (!vault && !button.disabled && profileChanged(event.key)) location.reload()
 })
 window.addEventListener('pagehide', () => {
   document.body.style.visibility = 'hidden'
 })
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
 
-button.addEventListener('click', () => !vault && phraseMode ? askPhrase() : enter(false))
+button.addEventListener('click', () => enter(false))
 existing.addEventListener('click', () => enter(true))
 
-async function enter(discover, phrase) {
+async function enter(discover) {
   if (button.disabled) return
   if (vault) return reload ? lock() : start(true)
   button.disabled = true
-  existing.disabled = alternative.disabled = true
-  label.textContent = phrase ? 'Unlocking…' : 'Waiting for passkey…'
+  existing.disabled = true
+  label.textContent = 'Waiting for passkey…'
   notice.textContent = ''
   try {
-    const conflict = () => {
+    const accepted = !discover && signedSession && performance.now() < signedSession.expires
+    const session = signedSession
+    signedSession = null
+    const profile = accepted ? session.profile : await openProfile(() => {
       document.querySelector('#media-status').textContent = 'Preferences could not be saved. Reload to reopen the saved profile.'
-    }
-    const profile = phrase ? await openWithPhrase(phrase, creatingPhrase, conflict) :
-      await openProfile(conflict, discover)
+    }, discover)
     if (profile.pending) return ready()
+    if (profile.temporary && !accepted) {
+      signedSession = {profile, expires:performance.now() + 60000}
+      return ready()
+    }
     vault = profile
     Object.defineProperties(globalThis, {
       bluefinPreferences: { value: vault.preferences },
       bluefinConnectStorage: { value: vault.connect }
     })
   } catch (error) {
-    const unsupported = error.name === 'NotSupportedError'
-    if (unsupported) preferPhrase = true
-    ready()
-    if (button.disabled) return
-    notice.textContent = phrase ? 'Couldn’t open the profile. Check the passphrase and site storage.' :
-      unsupported ? (phraseMode ? 'This passkey can’t encrypt a profile here. Use a passphrase or choose another existing passkey.' :
-        'This provider did not return the encryption key. Use the original passkey with a provider that supports PRF.') :
+    try { ready() } catch {
+      label.textContent = 'Profile unavailable'
+      notice.textContent = 'Check site storage and reload. Your saved data has not been replaced.'
+      return
+    }
+    notice.textContent = error.name === 'NotSupportedError' ?
+      (profileState() === 'passkey' ? 'Your saved profile needs the original passkey and a provider that supports PRF encryption.' :
+        'This provider couldn’t verify a profile key. Use a compatible passkey or a different passkey manager.') :
       error.name === 'NotAllowedError' ? 'Passkey request cancelled. Try again.' :
       'Couldn’t unlock this profile. Check your passkey and site storage, then try again.'
     return
@@ -233,21 +191,13 @@ try {
   if (!isSecureContext || window.top !== window || !['bluefin.mov', 'localhost', '127.0.0.1'].includes(location.hostname)) {
     label.textContent = 'Open bluefin.mov'
     notice.textContent = 'Only the official secure address can open this profile.'
-  } else if (!globalThis.crypto?.subtle || !navigator.locks ||
+  } else if (!globalThis.PublicKeyCredential || !navigator.credentials?.get || !navigator.credentials.create ||
+      !globalThis.crypto?.subtle || !navigator.locks ||
       !globalThis.DecompressionStream || !globalThis.WebAssembly) {
-    label.textContent = 'Browser update needed'
-    notice.textContent = 'Use a current browser with secure storage and WebAssembly.'
+    label.textContent = 'Passkeys required'
+    notice.textContent = 'Use a current browser with passkeys and WebAssembly enabled.'
   } else {
     ready()
-    // Absence of capability information is not a negative result.
-    if (passkeys && PublicKeyCredential.getClientCapabilities) {
-      PublicKeyCredential.getClientCapabilities().then(caps => {
-        if (caps['extension:prf'] === false && !button.disabled && !vault && profileState() === 'new') {
-          preferPhrase = true
-          ready()
-        }
-      }).catch(() => {})
-    }
   }
 } catch {
   label.textContent = 'Storage unavailable'

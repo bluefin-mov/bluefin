@@ -16,7 +16,8 @@ from zipfile import ZipFile
 def main():
     target = sys.argv[1]
     if target == '--live':
-        with urlopen('https://bluefin.mov/', timeout=20) as response:
+        headers = {'User-Agent': 'Mozilla/5.0 (compatible; BluefinPlayerTest/1.0)'}
+        with urlopen(Request('https://bluefin.mov/', headers=headers), timeout=20) as response:
             link = re.search(rb'href="(/assets/[0-9a-f]{24}/desktop.bin)"', response.read())[1].decode()
         with urlopen('https://bluefin.mov'+link, timeout=60) as response:
             data = response.read(26*1024*1024)

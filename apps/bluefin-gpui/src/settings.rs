@@ -618,7 +618,7 @@ impl Settings {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
                     "Lock bluefin",
-                    "Require your passkey or passphrase to reopen",
+                    "Require your passkey to reopen this profile",
                     Op::LockBrowser,
                 ));
                 #[cfg(target_family = "wasm")]

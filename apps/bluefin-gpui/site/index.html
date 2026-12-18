@@ -38,7 +38,6 @@
           <button id="restart" hidden>Lock and reload</button>
           <button id="existing" hidden>Use existing passkey</button>
         </div>
-        <button type="button" id="passphrase" hidden>Use a passphrase instead</button>
         <p role="status" id="notice"></p>
         <noscript>bluefin requires JavaScript and WebAssembly.</noscript>
         <nav aria-label="More options">
@@ -57,20 +56,10 @@
         </nav>
       </section>
     </div>
-    <dialog id="phrase-dialog" aria-labelledby="phrase-title" aria-describedby="phrase-help">
-      <button id="phrase-close" type="button" class="close" aria-label="Close">×</button>
-      <h2 id="phrase-title">Create a passphrase</h2>
-      <p id="phrase-help"></p>
-      <form method="dialog" id="phrase-form">
-        <label>Passphrase<input id="phrase" type="password" required minlength="16" maxlength="512" autocomplete="new-password"></label>
-        <label>Confirm passphrase<input id="repeat" type="password" required minlength="16" maxlength="512" autocomplete="new-password"></label>
-        <button id="phrase-submit" class="done">Create profile</button>
-      </form>
-    </dialog>
     <dialog id="privacy" aria-labelledby="privacy-title">
       <form method="dialog"><button class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button></form>
       <h2 id="privacy-title">Privacy in bluefin</h2>
-      <p>Your passkey or local passphrase unlocks encrypted preferences, playback positions, reading progress and subscriptions in this browser. Your passkey manager may sync the key. Clearing site data removes the profile.</p>
+      <p>Your passkey unlocks encrypted preferences, playback positions, reading progress and subscriptions in this browser. When a passkey can sign in but cannot encrypt data, Bluefin can offer a temporary session. Your passkey manager may sync the key. Clearing site data removes the profile.</p>
       <p>An existing bluefin passkey can open a new profile here. Your preferences and connected libraries stay on the original device until you link them. Files you add stay in this tab.</p>
       <p>bluefin has no central account or tracking service. Cloudflare receives site requests. Media providers, Connect relays and connected libraries can receive requests when you use those features.</p>
       <footer><a href="/LICENSE" download>License</a><a href="/font-notices.txt" download>Fonts</a><a href="/assets/BUILD_ID/source.tar.gz" download>Source code</a></footer>
