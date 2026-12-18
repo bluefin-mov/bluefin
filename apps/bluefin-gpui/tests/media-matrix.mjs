@@ -204,8 +204,7 @@ async function exercise(page, name, shot) {
         for (const [kind, interior] of [[0,0],[5,1],[4,2],[1,3],[2,4],[6,0],[7,1],[8,2],[3,3],[9,3],[10,5]]) {
           await choose(kind, interior)
           assert(await decoder.evaluate(v => v.paused))
-          const modern = [1,3,4,9,10].includes(kind)
-          assert.equal(await button('led').getAttribute('aria-pressed'), String(modern), 'Video LEDs for TV ' + kind)
+          assert.equal(await button('led').getAttribute('aria-pressed'), 'true', 'Video LEDs for TV ' + kind)
         }
         // A choice on the OLED must not change either a vintage CRT or
         // another modern panel. Restore defaults before testing Automatic.
@@ -214,7 +213,7 @@ async function exercise(page, name, shot) {
           await hit('led')
           await hit('lighting')
           await choose(0,0)
-          assert.equal(await button('led').getAttribute('aria-pressed'),'false')
+          assert.equal(await button('led').getAttribute('aria-pressed'),'true')
           await choose(3,3)
           assert.equal(await button('led').getAttribute('aria-pressed'),'true')
           await choose(10,5)

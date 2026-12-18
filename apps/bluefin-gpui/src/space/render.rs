@@ -27,6 +27,7 @@ pub struct Renderer {
     last: f64,
     blocked: bool,
     plane: [f32; 5],
+    strip: [f32; 4],
     source: Vec<u8>,
     tv: Vec<u8>,
 }
@@ -161,6 +162,7 @@ impl GlPass {
             "feet",
             "aperture",
             "panelBox",
+            "stripBox",
             "amplitude",
             "daylight",
             "hasPicture",
@@ -307,6 +309,7 @@ impl Renderer {
             last: -1.,
             blocked: false,
             plane: [0.; 5],
+            strip: [0.; 4],
             source,
             tv,
         }
@@ -446,6 +449,7 @@ impl Renderer {
             self.set = Some(key);
 
             self.plane = mesh.plane;
+            self.strip = mesh.strip;
             self.split = mesh.split;
             self.count = mesh.count();
             self.actor = mesh.actor;
@@ -525,6 +529,7 @@ impl Renderer {
         );
         gl.uniform4fv_with_f32_array(u.get("lamp"), &s.lighting());
         gl.uniform4fv_with_f32_array(u.get("panelBox"), &self.plane[..4]);
+        gl.uniform4fv_with_f32_array(u.get("stripBox"), &self.strip);
         gl.uniform4fv_with_f32_array(u.get("aperture"), &aperture(self.plane, s));
         gl.uniform1i(u.get("led"), s.backlight() as i32);
         gl.uniform1i(u.get("curved"), s.curve.get() as i32);

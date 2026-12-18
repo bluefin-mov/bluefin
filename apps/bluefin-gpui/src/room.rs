@@ -181,15 +181,12 @@ fn fit(width: f32, height: f32, ratio: f32) -> (f32, f32) {
 
 const HUES: [u32; 5] = [0xffa75b, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
 // A manual change belongs to one TV, even when several share an interior.
-// The projector has no rear panel. Its accent lighting is opt-in too.
+// Every TV and the theater surround start with the video backlight on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct VideoLeds([bool; 11]);
 impl Default for VideoLeds {
     fn default() -> Self {
-        Self(std::array::from_fn(|tv| {
-            // Flat screen, Wide, Studio, Aurora and City OLED.
-            matches!(tv, 1 | 3 | 4 | 9 | 10)
-        }))
+        Self([true; 11])
     }
 }
 impl VideoLeds {
@@ -1509,7 +1506,7 @@ mod tests {
     #[test]
     fn video_leds_follow_the_panel_and_keep_overrides_separate() {
         let mut lights = VideoLeds::default();
-        let defaults = [false, true, false, true, true, false, false, false, false, true, true];
+        let defaults = [true; 11];
         for tv in 0..defaults.len() {
             lights.toggle(tv);
             for (other, initial) in defaults.iter().enumerate() {
@@ -1523,8 +1520,7 @@ mod tests {
         room.adjust(Light::Led);
         assert!(!room.video_leds());
         room.select("classic", 4. / 3.);
-        assert!(!room.video_leds());
-        room.adjust(Light::Led);
+        assert!(room.video_leds());
         room.select("modern", 16. / 9.);
         assert!(!room.video_leds());
         room.select("classic", 4. / 3.);

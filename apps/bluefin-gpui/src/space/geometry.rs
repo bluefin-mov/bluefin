@@ -33,6 +33,9 @@ pub struct Mesh {
     // Local foot centres, half-width and half-depth for contact shadows.
     pub feet: [f32; 4],
     pub plane: [f32; 5],
+    // Rear strip in cabinet coordinates (centre height, depth, width,
+    // height). A zero width selects the original den's calibrated collar.
+    pub strip: [f32; 4],
     pub split: i32,
     pub actor: i32,
 }
@@ -261,6 +264,8 @@ impl Mesh {
         let width = (2.20 * ratio).min(4.4);
         // The shared media batch uses a local origin at the counter pivot.
         self.plane = [0., 0.818, -0.72, width, width / ratio];
+        // Recessed strip in the 7 mm reveal between cloth and masking.
+        self.strip = [0.818, -0.722, width, width / ratio];
         self.front([0., 0.818, -0.72], width, width / ratio, SCREEN, WHITE);
     }
 
@@ -382,6 +387,9 @@ impl Mesh {
         };
         let z = depth * 0.5;
         let y = height * 0.5 + 0.035;
+        if screen {
+            self.strip = [y, -z - 0.009, width * 0.92, height * 0.85];
+        }
         self.feet = [width * 0.348, 0., 0.037, depth * 0.455];
         let shell = edition.map_or(if screen && kind != 5 { 0x22252b } else { wood }, |i| {
             [0x744421, 0x54261b, 0xba3914, 0x141f2c][i]
@@ -645,6 +653,7 @@ impl Mesh {
         );
         self.front([0., 0.556, 0.017], w + 0.013, h + 0.013, SOLID, 0x040506);
         self.plane = [0., 0.556, 0.018, w, h];
+        self.strip = [0.556, -0.020, w - 0.032, h - 0.032];
         self.front([0., 0.556, 0.018], w, h, SCREEN, WHITE);
         self.front(
             [0., 0.556 - h * 0.5 - 0.006, 0.019],

@@ -41,14 +41,16 @@ vec3 strip(vec2 q,vec2 inset){
 // with emitter cosine, receiver cosine, finite die size and inverse square
 // falloff. This runs on the room vertices only. The transport bake supplies
 // visibility and indirect light. Separate strip UVs drive the wall inlays.
-uniform vec4 panelBox;
+uniform vec4 panelBox,stripBox;
 out vec3 ledFlux;
 vec3 ledBank(vec3 point,vec3 normal){
-    vec2 size=vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y);
+    bool calibrated=stripBox.z==0.;
+    vec2 size=calibrated?vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y)*.957:stripBox.zw;
     vec3 pos=point-vec3(0.,.722,-1.59);
     float c=cos(spin),s=sin(spin);
     mat3 local=mat3(c,0.,s, 0.,1.,0., -s,0.,c);
-    vec3 d=local*pos-panelBox.xyz+vec3(0.,0.,.055);
+    vec3 center=calibrated?panelBox.xyz-vec3(0.,0.,.055):vec3(0.,stripBox.x,stripBox.y);
+    vec3 d=local*pos-center;
     if(d.z>=0.)return vec3(0.);
     vec3 receive=local*normal;
     vec3 incident=vec3(0.);
@@ -56,8 +58,8 @@ vec3 ledBank(vec3 point,vec3 normal){
         float u=(float(j%12)+.5)/12.;
         float v=(float(j%8)+.5)/8.;
         vec2 edge=j>=24?vec2(float((j-24)/8),v):vec2(u,float(j/12));
-        float width=j>=24?size.y/8.:size.x/12.;
-        vec2 l=(edge-.5)*size*vec2(.957,-.957);
+        float width=(j>=24?size.y/8.:size.x/12.)/(calibrated?.957:1.);
+        vec2 l=(edge-.5)*size*vec2(1.,-1.);
         vec3 delta=vec3(l,0.)-d;
         float r2=dot(delta,delta)+.32*width*width;
         float weight=width*max(0.,dot(receive,delta))*delta.z/(r2*r2);
