@@ -215,15 +215,76 @@ fn window_banks_and_sleeves_are_geometry() {
             assert!(points().any(|v| material(v, 223)));
             for side in [-1., 1.] {
                 let exterior =
-                    || points().filter(|v| float(&v[32..]) == 53. && side * float(v) > 7.);
+                    || points().filter(|v| float(&v[32..]) == 53. && side * float(v) > 5.);
                 assert!(exterior().any(|v| float(&v[36..]) == 0.));
+                // Lower Manhattan has towers. The opposite sightline has
+                // Liberty Island, low-rise buildings and Fort Wood.
                 assert!(exterior().any(|v| float(&v[36..]) == 1.));
                 // The room overlooks the river from 60 m above the surface
                 // in the compressed exterior coordinate system.
                 assert!(exterior().any(|v| float(&v[16..]) > 0.99
                     && (float(&v[4..]) - 0.82).abs() < 0.001
                     && (float(&v[36..]) - 119. / 255.).abs() < 0.001));
-                assert!(exterior().filter(|v| float(&v[36..]) == 1.).count() > 4000);
+                if side < 0. {
+                    assert!(exterior().filter(|v| float(&v[36..]) == 1.).count() > 4000);
+                }
+            }
+            // Independent WGS84 bearings from the harbour viewpoint.
+            // Check the actual mesh, including the mast and torch, and
+            // ensure the line of sight clears the nearest pane dividers.
+            let bearing = |v: &[u8]| {
+                let x = float(v);
+                let z = float(&v[8..]) - 0.13;
+                (36.5 + (-z).atan2(-x).to_degrees()).rem_euclid(360.)
+            };
+            let top = |tag: f32| {
+                points()
+                    .filter(|v| float(&v[32..]) == tag)
+                    .max_by(|a, b| float(&a[4..]).total_cmp(&float(&b[4..])))
+                    .unwrap()
+            };
+            let torch = top(61.);
+            let needle = points()
+                .filter(|v| float(&v[32..]) == 53. && float(&v[36..]) == 1.)
+                .max_by(|a, b| float(&a[4..]).total_cmp(&float(&b[4..])))
+                .unwrap();
+            assert!((bearing(needle) - 44.216).abs() < 0.08);
+            assert!((bearing(torch) - 228.247).abs() < 1.);
+            assert!((float(&torch[4..]) - (0.82 + 95.3 * 0.0076)).abs() < 0.001);
+            for (v, lo, hi) in [(needle, -0.55, -0.005), (torch, 0.34, 0.74)] {
+                let pane = 0.13 + 1.755 * (float(&v[8..]) - 0.13) / float(v).abs();
+                assert!((lo..hi).contains(&pane));
+            }
+            // The tower heads sit on the surveyed East River axis.
+            // Distant land, bridge cables and buildings use separate faces.
+            let far = || points().filter(|v| float(&v[32..]) == 62.);
+            for part in 0..=6 {
+                assert!(far().any(|v| float(&v[28..]) == part as f32));
+            }
+            // A bridge floating over open water or an island against
+            // empty sky would pass a test of the landmarks alone. Check
+            // depth layers on those same sightlines from the seat.
+            let behind = |heading: f32, kind: f32, range: std::ops::Range<f32>, height: f32| {
+                far().any(|v| {
+                    let metres = float(v).hypot(float(&v[8..]) - 0.13) / 0.0076;
+                    (bearing(v) - heading).abs() < 0.7
+                        && float(&v[28..]) == kind
+                        && range.contains(&metres)
+                        && float(&v[24..]) > height
+                })
+            };
+            assert!(behind(67.5, 0., 4200.0..11000.0, -4.));
+            assert!(behind(67.5, 4., 6000.0..7000.0, 100.));
+            assert!(behind(228.25, 6., 3900.0..4400.0, 12.));
+            assert!(behind(228.25, 5., 3900.0..4400.0, 65.));
+            assert!(behind(228.25, 4., 10000.0..15000.0, 15.));
+            for (bearing_deg, metres) in [(66.2, 83.), (67.5, 102.4), (180.8, 211.)] {
+                assert!(far().any(|v| float(&v[28..]) == 2.
+                    && (float(&v[24..]) - metres).abs() < 1.
+                    && (bearing(v) - bearing_deg).abs() < 0.5));
+            }
+            for tag in [58., 60.] {
+                assert!(points().filter(|v| float(&v[32..]) == tag).count() > 150);
             }
         }
     }
@@ -359,13 +420,24 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
                 .filter(|v| float(&v[32..]) == 54.);
             assert_eq!(curtains.count(), 2 * 144 * 10 * 6);
         } else if id == 5 {
-            for side in [-1., 1.] {
-                assert!(
-                    room().any(|v| finish(v) == 233
-                        && float(v) * side > 1.62
-                        && float(&v[4..]) > 1.97)
-                );
+            // Every mitre meets along its entire diffuser edge. There
+            // must be no hanging return, overlap or segment above the TV.
+            let strip: Vec<_> = room()
+                .filter(|v| float(&v[32..]) == 52. && finish(v) == 233)
+                .collect();
+            assert_eq!(strip.len(), 5 * 4);
+            for seam in 0..4 {
+                let j = seam * 4;
+                for k in [0, 2] {
+                    assert_eq!(&strip[j + 1 + k][..12], &strip[j + 4 + k][..12]);
+                }
             }
+            for v in &strip {
+                let (x, y, z) = (float(v).abs(), float(&v[4..]), float(&v[8..]));
+                assert!((2.019..2.035).contains(&y));
+                assert!(x > 1.70 || z > 1.23 || (z < -1.61 && x >= 1.14));
+            }
+            assert!(strip.iter().all(|v| float(&v[8..]) > -1.64));
             let strip = mesh
                 .data
                 .chunks_exact(STRIDE)

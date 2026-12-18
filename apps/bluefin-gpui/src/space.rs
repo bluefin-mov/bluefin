@@ -158,10 +158,22 @@ struct Scene {
 }
 
 impl Scene {
-    fn sky_uniforms(&self) -> [f32; 24] {
-        let mut sky = self.manhattan.get();
+    fn sky_uniforms(&self) -> [f32; 28] {
+        let mut sky = [0.; 28];
+        sky[..24].copy_from_slice(&self.manhattan.get());
         if !self.screen || self.kind.get() != 10 {
             sky[..8].copy_from_slice(&self.daylight.get());
+            sky[23] = 0.;
+        }
+        if matches!(self.room_id(), 2 | 5) {
+            let now = js_sys::Date::now() / 1000.;
+            // Bounded phase keeps ripples precise on mobile GPUs. Vessels
+            // traverse integer numbers of routes over the same period.
+            if !self.reduced {
+                sky[24] = now.rem_euclid(1024.) as f32;
+            }
+            sky[25] = sky[23];
+            sky[26] = ((now + geometry::sky::LONGITUDE * 240.).rem_euclid(86400.) / 3600.) as f32;
         }
         sky
     }
@@ -769,7 +781,18 @@ impl Scene {
             self.dirty.set(true);
         }
         let xr = self.xr.borrow();
-        let mut moving = xr.is_some();
+        // The waterfront remains alive with the film paused. Let the
+        // browser suspend animation when the window is out of sight.
+        let [yaw, pitch] = self.look.get();
+        let river = !self.reduced
+            && !self.root.has_attribute("data-loading")
+            && match self.room_id() {
+                5 => yaw.sin().abs() > 0.52,
+                2 => yaw.sin() > 0.55,
+                _ => false,
+            }
+            && pitch.abs() < 0.82;
+        let mut moving = xr.is_some() || river;
         if !moving && !self.video.paused() {
             moving = if self.screen {
                 !self.root.has_attribute("data-display-only") && !self.wait_video()
@@ -785,7 +808,11 @@ impl Scene {
                 return;
             }
             let changed = self.dirty.replace(false);
-            if xr.is_some() || changed || (moving && renderer.needs_frame(self)) || renderer.moving
+            if xr.is_some()
+                || changed
+                || river
+                || (moving && renderer.needs_frame(self))
+                || renderer.moving
             {
                 renderer.update(self);
                 if self.presentation.borrow().is_some() && self.root.has_attribute("data-composite")

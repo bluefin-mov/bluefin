@@ -1,4 +1,4 @@
-//! Apparent sky for the Penthouse. UTC in, east/up/south unit vectors out.
+//! Apparent sky for the Penthouse. UTC in, room-space unit vectors out.
 //! USNO solar coordinates and sidereal time, Schlyter lunar elements with
 //! the dominant periodic corrections. The independent fixtures use DE440s.
 use std::f64::consts::{PI, TAU};
@@ -33,6 +33,12 @@ fn prec([x, y, z]: V, t: f64) -> V {
     spin([c * x + s * z, y, c * z - s * x], -a)
 }
 
+// Viewpoint above Upper New York Bay. Bearings are clockwise from true
+// north. The skyline, harbour and Liberty Island share this projection.
+const LAT: f64 = 40.69430;
+pub const LONGITUDE: f64 = -74.03710;
+const HEADING: f64 = 36.5;
+
 pub fn new_york(seconds: f64) -> [f32; 24] {
     // Greenwich rotation uses UTC. The orbital clock is approximately
     // TT for contemporary dates. No time zone or device position is read.
@@ -40,9 +46,9 @@ pub fn new_york(seconds: f64) -> [f32; 24] {
     let d = ut + 69.184 / 86400.;
     let t = d / 36525.;
     let eps = (23.439291 - 0.013004 * t).to_radians();
-    let sidereal = angle(280.46061837 + 360.98564736629 * ut + 0.000387933 * t * t - 74.006);
+    let sidereal = angle(280.46061837 + 360.98564736629 * ut + 0.000387933 * t * t + LONGITUDE);
     let (s, c) = sidereal.sin_cos();
-    let (sl, cl) = 40.7128_f64.to_radians().sin_cos();
+    let (sl, cl) = LAT.to_radians().sin_cos();
     let local = [[-s, c, 0.], [c * cl, s * cl, sl], [-c * sl, -s * sl, cl]];
     let horizon = |p: V| local.map(|v| dot(v, p));
 
@@ -116,11 +122,16 @@ pub fn new_york(seconds: f64) -> [f32; 24] {
     for (axis, slot) in local.into_iter().zip(result[12..].chunks_exact_mut(4)) {
         slot[..3].copy_from_slice(&prec(axis, t).map(|v| v as f32));
     }
-    // Alt-azimuth calculations use north. The room is right-handed:
-    // x points east, y points up and the camera faces north along -z.
-    for i in [6, 10, 20, 21, 22] {
-        result[i] = -result[i];
+    // Rotate both local directions and the equatorial-to-room basis.
+    // Applying the same transform to stars keeps the sky rigid at all dates.
+    let (s, c) = angle(HEADING).sin_cos();
+    for (i, j) in [(4, 6), (8, 10), (12, 20), (13, 21), (14, 22)] {
+        let (east, north) = (result[i] as f64, result[j] as f64);
+        result[i] = (-s * east - c * north) as f32;
+        result[j] = (-c * east + s * north) as f32;
     }
+    result[3] = result[4];
+    result[23] = tribute(seconds, sun[1]) as f32;
     result[15] = fraction as f32;
     // A continuous opposition surge, confined to nights around full Moon.
     let peak = ((fraction - 0.976) / 0.021).clamp(0., 1.);
@@ -128,100 +139,136 @@ pub fn new_york(seconds: f64) -> [f32; 24] {
     result
 }
 
+// September 11 evening through September 12 dawn in New York.
+// Midnight is inside the observance. Daylight and other nights stay dark.
+fn tribute(utc: f64, altitude: f64) -> f64 {
+    use chrono::Datelike;
+    let Some(evening) = chrono::DateTime::from_timestamp(utc as i64 - 16 * 3600, 0) else {
+        return 0.;
+    };
+    // In September, New York's local noon falls at 16:00 UTC.
+    if (evening.month(), evening.day()) != (9, 11) {
+        return 0.;
+    }
+    let a = ((-altitude - 0.0145) / 0.079).clamp(0., 1.);
+    a * a * (3. - 2. * a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn sky_agrees_with_jpl_from_lower_manhattan() {
+    fn tribute_follows_the_local_evening_across_midnight() {
+        let on = |month, day, h| {
+            use chrono::TimeZone;
+            let stamp = chrono::Utc
+                .with_ymd_and_hms(2026, month, day, h, 0, 0)
+                .unwrap();
+            new_york(stamp.timestamp() as f64)[23]
+        };
+        for (month, day, h) in [
+            (9, 11, 2),
+            (9, 11, 17),
+            (9, 12, 14),
+            (9, 13, 2),
+            (10, 12, 3),
+        ] {
+            assert_eq!(on(month, day, h), 0.);
+        }
+        assert_eq!(on(9, 12, 2), 1.);
+        assert_eq!(on(9, 12, 7), 1.);
+    }
+    #[test]
+    fn sky_agrees_with_jpl_from_upper_new_york_bay() {
         // Skyfield + DE440s. UTC, unrefracted topocentric altitude/azimuth
         // of Sun, Moon and Sirius (fixed J2000), and illuminated fraction.
         let direction = |alt: f64, az: f64| {
             let (sa, ca) = angle(alt).sin_cos();
-            let (sz, cz) = angle(az).sin_cos();
-            [ca * sz, sa, -ca * cz]
+            let (sz, cz) = angle(az - 36.5).sin_cos();
+            [-ca * cz, sa, -ca * sz]
         };
         let (s, c) = angle(6.75248 * 15.).sin_cos();
         let (a, b) = angle(-16.71612).sin_cos();
         for (utc, sa, sz, ma, mz, sta, stz, phase) in [
             (
-                1797628500.,
-                1.64994,
-                236.69826,
-                41.79636,
-                117.67717,
-                -40.40448,
-                76.50498,
-                0.672246,
+                1797628500.0,
+                1.67981,
+                236.67805,
+                41.78392,
+                117.63184,
+                -40.43173,
+                76.49533,
+                0.672249,
             ),
             (
-                1782036000.,
-                4.92184,
-                63.09229,
-                -48.67665,
-                347.61913,
-                -30.37857,
-                86.33787,
-                0.450931,
+                1782036000.0,
+                4.89245,
+                63.07151,
+                -48.68949,
+                347.5688,
+                -30.40329,
+                86.32753,
+                0.450927,
             ),
             (
-                1790499600.,
-                -21.13513,
-                73.10458,
-                29.52886,
-                253.59798,
-                24.26147,
-                143.57605,
+                1790499600.0,
+                -21.16306,
+                73.0885,
+                29.55694,
+                253.5842,
+                24.26235,
+                143.54227,
                 0.994662,
             ),
             (
-                1768780800.,
-                -23.03547,
-                262.33909,
-                -23.39112,
-                258.27896,
-                11.85414,
-                124.67974,
+                1768780800.0,
+                -23.00963,
+                262.31236,
+                -23.36444,
+                258.25315,
+                11.84528,
+                124.65345,
                 0.001074,
             ),
             (
-                1786555800.,
-                63.33495,
-                195.75246,
-                63.80368,
-                195.67875,
-                17.27344,
-                228.27569,
-                0.000017,
+                1786555800.0,
+                63.35915,
+                195.69695,
+                63.82823,
+                195.62173,
+                17.30335,
+                228.25482,
+                1.7e-05,
             ),
             (
-                1804226400.,
-                -53.48393,
-                22.25839,
-                -45.21832,
-                75.74807,
-                -1.53146,
-                249.06596,
+                1804226400.0,
+                -53.50997,
+                22.21808,
+                -45.24542,
+                75.73974,
+                -1.50283,
+                249.04545,
                 0.090561,
             ),
             (
-                1798075200.,
-                -42.04284,
-                274.00854,
-                43.43449,
-                89.53779,
-                8.13587,
-                120.46202,
+                1798075200.0,
+                -42.02061,
+                273.97014,
+                43.41046,
+                89.49973,
+                8.12493,
+                120.43776,
                 0.999037,
             ),
             (
-                1797573600.,
-                -67.61666,
-                44.41227,
-                -1.60029,
-                279.42406,
-                32.53142,
-                181.44245,
-                0.597429,
+                1797573600.0,
+                -67.64637,
+                44.38251,
+                -1.58006,
+                279.40353,
+                32.5505,
+                181.40742,
+                0.597428,
             ),
         ] {
             let sky = new_york(utc);

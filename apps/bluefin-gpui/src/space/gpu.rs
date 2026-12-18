@@ -58,7 +58,7 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
     );
     view
 }
-const UNIFORM_BYTES: usize = 352 + 17 * 16;
+const UNIFORM_BYTES: usize = 352 + 18 * 16;
 impl Pass {
     pub async fn new(
         canvas: &HtmlCanvasElement,

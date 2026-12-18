@@ -2,7 +2,7 @@
 struct Scene {
     project: mat4x4f, view: mat4x4f, eye: vec4f, lamp: vec4f, feet: vec4f,
     media: vec4f, effects: vec4f, visitors: array<vec4f,5>,aperture:vec4f,sky:vec4f,panelBox:vec4f,stripBox:vec4f,
-    phosphor:array<vec4f,12>,solar:vec4f,luna:vec4f,eastAxis:vec4f,upAxis:vec4f,southAxis:vec4f,
+    phosphor:array<vec4f,12>,solar:vec4f,luna:vec4f,westAxis:vec4f,upAxis:vec4f,northAxis:vec4f,harbor:vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -55,13 +55,44 @@ struct Vertex {
         p.x+=sign(point.x)*(travel*(1.-uv.x)-.002);
         normal=normalize(vec3f(n.x*2.96/(3.333-travel),0.,1.));
     }
+    if(material==53. && base.r>.3 && base.r<.7){
+        // Long gravity waves. Phase is shared with hull motion and normals.
+        let t=scene.harbor.x*.006135923;
+        p.y+=.0026*sin(dot(p.xz,vec2f(8.,-5.))-t*138.)+
+             .0014*cos(dot(p.xz,vec2f(3.,12.))-t*160.);
+    }
+    if(material==58. || material==60.){
+        let twin=step(59.,material);
+        let signZ=1.-2.*twin;
+        let t=scene.harbor.x*.006135923;
+        let phase=fract(.5+.298*twin+scene.harbor.x*(4.-twin)/1024.);
+        let x=-2.86-1.45*twin;
+        let z=(phase-.5)*signZ*(15.6+7.2*twin);
+        let roll=.018*sin(t*211.+x);
+        let pitch=.016*sin(t*132.+z*.56);
+        let hull=point*.0076;
+        let heave=.0026*sin(8.*x-5.*z-t*138.)+.0014*cos(3.*x+12.*z-t*160.);
+        p=vec3f(x,.82+heave,z)+vec3f(signZ*(hull.x-roll*hull.y),
+               hull.y+roll*hull.x-pitch*hull.z,signZ*(hull.z+pitch*hull.y));
+        normal=vec3f(signZ*n.x,n.y,signZ*n.z);
+    }
+    // Exterior geometry uses one scene unit per 131.58 m. Translate
+    // around the eye so a metre walked indoors is also a metre outdoors.
+    if(material==53. || (material>=58. && material<=62.)){
+        p+=(scene.eye.xyz-vec3f(0.,1.278,.13))*(1.-.0076);
+    }
     if material==57. {
-        let star=vec3f(dot(scene.eastAxis.xyz,n),dot(scene.upAxis.xyz,n),dot(scene.southAxis.xyz,n));
+        let star=vec3f(dot(scene.westAxis.xyz,n),dot(scene.upAxis.xyz,n),dot(scene.northAxis.xyz,n));
         let right=normalize(cross(star,vec3f(0.,1.,0.)));
         p=scene.eye.xyz+30.*(star+.004*(uv.x*right+uv.y*cross(right,star)));
     }
     var clip=scene.project*scene.view*vec4f(p-scene.eye.xyz,1.);
     clip.z=(clip.z+clip.w)*.5;
+    // Retain precision indoors. Beyond 30 units extend the depth
+    // interval continuously out to the hills beyond the bridges.
+    if (material==62. || material==53. || material==59.) && clip.w>30. {
+        clip.z=clip.w-.015015*(1.-(clip.w-30.)/160.);
+    }
     // Celestial geometry sits behind the river, buildings and glazing.
     if material==53. && base.r<.2 {clip.z=.999999*clip.w;}
     if material==57. {clip.z=.999994*clip.w;}
@@ -305,6 +336,28 @@ fn glassThrough(cosine:f32)->f32 {
     let glassCos=sqrt(1.-.4328255*(1.-c*c));
     return (.9574-.9574*r*r*r*r*r)*exp(-.048/glassCos);
 }
+fn coveColor(p:vec3f)->vec3f {
+    // One arc length follows each short front return to its side.
+    // Crossfade to the bottom edge samples as it turns behind the sofa.
+    let front=.16*clamp((abs(p.x)-1.144)/.569,0.,1.);
+    let run=.84*clamp((p.z+1.627)/2.87,0.,1.);
+    let rear=smoothstep(-.145,.145,(p.z-1.243)-(abs(p.x)-1.713));
+    let side=diffuser(2.+step(0.,p.x),front+run);
+    return mix(side,diffuser(1.,.5+p.x/3.426),rear);
+}
+fn coveDistance(p:vec3f)->f32 {
+    let front=length(vec2f(max(0.,1.144-abs(p.x)),p.z+1.627));
+    let side=length(vec2f(abs(p.x)-1.713,max(0.,-1.627-p.z)));
+    return length(vec2f(min(front,min(side,abs(p.z-1.243))),p.y-2.027));
+}
+fn cityMap(q:vec2f)->vec3f{return tex(waterfront,q);}
+fn facadeMap(q:vec2f,lod:f32)->vec3f{
+    // Three offline area-filtered scales keep fine windows stable as
+    // their footprint changes without generating mipmaps during playback.
+    let middle=cityMap(vec2f((2.+q.x)/3.,.5*q.y));
+    if(lod<1.){return mix(cityMap(vec2f(q.x*2./3.,q.y)),middle,lod);}
+    return mix(middle,cityMap(vec2f((4.+q.x)/6.,.5+.25*q.y)),lod-1.);
+}
 @fragment fn fs(i:Vertex)->@location(0) vec4f {
     let p=i.p;let uv=i.uv;let m=i.m;
     var n=normalize(i.n);let v=normalize(scene.eye.xyz-p);
@@ -332,7 +385,7 @@ fn glassThrough(cosine:f32)->f32 {
     let horizon=mix(vec3f(.034,.057,.105),vec3f(.73,.824,.974),scene.sky.x);
     var skylight=horizon*vec3f(1.,1.-.24*gold,1.-.56*gold)+vec3f(.46,.086,.012)*gold+twilight;
     let lunarAltitude=smoothstep(-.01,.15,scene.luna.y);
-    let phase=scene.eastAxis.w;
+    let phase=scene.westAxis.w;
     let full=scene.upAxis.w;
     let night=1.-smoothstep(-.205,-.035,scene.solar.y);
     let moonlight=lunarAltitude*night*phase*phase*(.35+.65*full);
@@ -392,10 +445,8 @@ fn glassThrough(cosine:f32)->f32 {
             var transmit=min(.98,.83*sqrt(scene.effects.w));
             return vec4f(vec3f(.105*sqrt(scene.effects.w)),1.-transmit);
         }
-        let col=.022+.17*clamp((abs(p.x)-1.14)/.64,0.,1.);
-        let row=select(2.+step(0.,p.x),1.,m==56);
-        let u=select(col,.5+p.x/2.17,m==56);
-        let milk=diffuser(row,u);
+        var milk=vec3f(0.);
+        if(m==56){milk=diffuser(1.,.5+p.x/2.17);}else{milk=coveColor(p);}
         let cover=.87+.13*abs(dot(n,v));
         let emissionRGB=1.55*scene.effects.w*milk*cover;
         return vec4f(sqrt(emissionRGB/(1.+.55*emissionRGB)),1.);
@@ -564,7 +615,7 @@ fn glassThrough(cosine:f32)->f32 {
         }
         return vec4f(sqrt(stage/(1.+stage*.67))*(1.-through),1.-through);
     }
-    if(m==53 || m==57){
+    if(m==53 || m==57 || m==58 || m==59 || m==60 || m==61 || m==62){
         // Solar altitude sets the sky, and the position of the eye determines
         // the apparent scattering angle. No clock loop or moving sky texture.
         let day=scene.sky.x;
@@ -580,7 +631,88 @@ fn glassThrough(cosine:f32)->f32 {
         let tintSky:vec3f=mix(haze,copper,gold*.92)+scene.sky.z*vec3f(.371,.116,.182);
         let mist:vec3f=mix(air+twilight,tintSky,rim)+halo;
         var radiance:vec3f=mist;
-        if(i.base.r<.2 && v.y<=0.){
+        if(m==62){
+            // Earth curvature is baked in the survey mesh. Haze increases
+            // with optical distance, including across the far harbour.
+            let rangeKm=length(p-scene.eye.xyz)/7.6;
+            let fog=1.-exp(-rangeKm*mix(.080,.118,day));
+            let fogTone=mix(vec3f(.183,.192,.294),tintSky,sqrt(day));
+            let terrain=mix(vec3f(.036,.061,.106),vec3f(.124,.209,.237),sqrt(day));
+            let station=(p.xz-scene.eye.xz*.9924)*131.579;
+            let patternSeed=grain(floor(station*.074));
+            let facadeLight=grain(floor(vec2f((station.y+station.x)*.14,uv.x*.29)));
+            if(uv.y<.5){
+                radiance=terrain*(.83+.29*patternSeed)+night*vec3f(.91,.531,.234)*smoothstep(.87,1.,patternSeed)*.33;
+            }else if(uv.y<3.5){
+                let deck=1.-step(.25,abs(uv.y-1.));
+                let cable=step(2.5,uv.y);
+                let mark=fract((station.x+station.y)*.036);
+                let bulb=smoothstep(.89,1.,mark);
+                let lamps=mix(vec3f(1.,.628,.276),vec3f(.829,.925,1.),cable);
+                radiance=vec3f(.23,.272,.319)*(.34+.82*day)+lamps*night*(.06+(deck+.45*cable)*bulb);
+            }else if(uv.y>4.5){
+                // Port equipment rises above the lighter warehouse and container roofs.
+                let truss=1.-step(5.5,uv.y);
+                let iron=mix(vec3f(.294,.322,.359),vec3f(.453,.228,.135),truss);
+                let beacon=truss*smoothstep(57.,68.,uv.x)*smoothstep(.77,.92,facadeLight);
+                radiance=iron*(.15+.83*day)*(.81+.32*patternSeed);
+                radiance+=night*(vec3f(.98,.296,.068)*beacon+vec3f(.864,.591,.284)*smoothstep(.825,.958,facadeLight)*.55);
+            }else{
+                let concrete=mix(vec3f(.186,.209,.254),vec3f(.393,.357,.32),patternSeed);
+                radiance=concrete*(.159+.824*sqrt(day))+night*vec3f(.75,.614,.408)*smoothstep(.67,.93,facadeLight);
+            }
+            radiance=mix(radiance,fogTone,fog*.87);
+        }else if(m==61){
+            // The copper, granite and Fort Wood are separate receivers.
+            // Model grazing floodlights rising from the plinth at night.
+            let cloth=step(48.5,uv.x);
+            let lawn=1.-step(.25,abs(uv.y-2.));
+            let pedestal=mix(i.base,vec3f(.761,.697,.572),1.-step(.5,uv.y));
+            let patina=mix(pedestal,i.base,cloth);
+            let finish=mix(patina,vec3f(.338,.448,.189),lawn);
+            let facing=max(0.,dot(n,scene.solar.xyz));
+            let skyLight=mix(vec3f(.621,.73,.83),vec3f(.91,.749,.611),gold);
+            let directSun=mix(vec3f(1.,.945,.83),copper,gold);
+            let direct=directSun*sunlit*facing*.78+skyLight*(.32+.14*n.y)*sqrt(day);
+            let grazing=max(.0,dot(n,normalize(vec3f(-.55,-.82,.29))));
+            let wash=mix(vec3f(1.,.772,.534),vec3f(.762,1.,.917),cloth);
+            let lamps=(.29+.72*grazing+.44*abs(n.x))*(1.-lawn)*smoothstep(2.,13.,uv.x);
+            let flame=smoothstep(91.9,93.8,uv.x)*(1.-step(.5,uv.y));
+            radiance=finish*(direct+.083+night*lamps*wash)+flame*vec3f(1.38,.89,.213);
+            let local=p-(scene.eye.xyz-vec3f(0.,1.278,.13))*(1.-.0076);
+            let site=(local.xz-vec2f(6.2745,1.43472))/.0076;
+            let stoneJoint=abs(fract(uv.x*.685)-.5);
+            let grit=ripples(site*.83+uv.x*.512);
+            if(uv.y<1.5 && uv.x<49.){
+                radiance*=.764+.237*grit+.141*smoothstep(.036,.09,stoneJoint);
+                radiance+=vec3f(.09,.08,.075)*smoothstep(3.,25.,uv.x);
+            }
+            if(lawn>.5){
+                let r=length(site);
+                let walk=1.-smoothstep(3.,4.,min(abs(r-55.),min(abs(r-49.),abs(site.x)+max(0.,-site.y))));
+                let grass=.71+.43*ripples(site*.206)+.12*grit;
+                let shade=1.-.55*(1.-smoothstep(39.,58.,r));
+                radiance=mix(radiance*grass*shade,vec3f(.645,.585,.493)*(.17+.75*sqrt(day)),walk);
+                radiance+=night*vec3f(.355,.228,.074)*exp(-.046*abs(r-42.));
+            }
+            if(uv.y>3.5){
+                let leaf=ripples(site*.62+uv.x*.55);
+                let canopy=.48+.34*n.y+.49*leaf;
+                radiance=i.base*canopy*(.21+.52*sqrt(day)+.6*facing*sunlit);
+                radiance+=vec3f(.086,.071,.037)*night*leaf;
+            }
+            radiance=mix(radiance,tintSky,.071);
+        }else if(m==58 || m==60){
+            let cabin=step(.79,i.base.r)*step(.64,i.base.g)*(1.-step(.6,abs(n.y)));
+            let pane=cabin*smoothstep(.11,.23,uv.y)*(1.-smoothstep(.76,.89,uv.y))*smoothstep(.045,.105,abs(fract(uv.x*.69)-.5));
+            let paint=i.base*(.165+.56*sqrt(day)+.34*sunlit*max(0.,dot(n,scene.solar.xyz)));
+            let wheelhouse=mix(vec3f(1.,.803,.498),mist*.43,day);
+            radiance=mix(paint,wheelhouse,pane);
+            if(i.base.r>.37 && i.base.r<.39 && uv.y>.77){radiance+=vec3f(.84,.18,.04)*night;}
+        }else if(m==59){
+            if(i.base.r<.22 && uv.y>.52+.47*ripples(vec2f(uv.x*.147,2.))){discard;}
+            radiance=i.base*(.18+.74*sqrt(day))*(.71+.43*ripples(uv*vec2f(.22,3.)));
+        }else if(i.base.r<.2 && v.y<=0.){
             // Apparent angular radii in radians. Use the actual fragment ray
             // to shade a sphere, so the crescent always faces the Sun.
             let ray=-v;
@@ -589,9 +721,11 @@ fn glassThrough(cosine:f32)->f32 {
             let pixelAngle=clamp(pixelWidth/max(.01,length(p-scene.eye.xyz)),.000035,.0035);
             let aa=.59*pixelAngle;
             let lunarDisk=1.-smoothstep(scene.luna.w-aa,scene.luna.w+aa,sep);
-            let q:vec2f=vec2f(.5+.38*v.z,.055+.152*v.y);
-            let cloud:vec3f=tex(waterfront,clamp(q,vec2f(.002),vec2f(.998,.231)));
-            let cirrus=smoothstep(.15,.61,cloud.b*2.4)*(.19+.11*rim);
+            let q=ray.xz/(.135+ray.y);
+            let drift=vec2f(q.x*.71+.71*q.y,q.x*.71-q.y*.71);
+            let broad=ripples(drift*vec2f(1.7,2.4));
+            let vapour=.51*broad+.29*ripples(drift*vec2f(4.7,8.1)+broad)+.135*ripples(q*18.)+.065*ripples(q*35.);
+            let cirrus=smoothstep(.43,.735,vapour)*(.31+.16*rim)*smoothstep(.012,.11,ray.y);
             radiance=mix(mist,mix(vec3f(.65,.762,.893),copper,gold),cirrus*(.1+.9*day+gold*.53));
             let solarDisk=1.-smoothstep(scene.solar.w-aa,scene.solar.w+aa,length(ray-scene.solar.xyz));
             radiance+=vec3f(1.,.89,.642)*sunlit*solarDisk;
@@ -619,62 +753,135 @@ fn glassThrough(cosine:f32)->f32 {
                 radiance=mix(radiance,disc*fogLoss+veil+earthshine,lunarDisk);
             }
         }else if(i.base.r<.7){
-            // Continue the water plane below the near window and out to
-            // the horizon. Filter fine ripples as their spacing recedes.
-            let eyePos=scene.eye.xyz;
+            // Gravity waves and band-limited capillary detail. Reflect into
+            // the two banks baked from the same shoreline and tower faces.
+            let eyePos=mix(vec3f(0.,1.278,.13),scene.eye.xyz,.0076);
             let distanceToWater=(eyePos.y-.82)/max(.0001,v.y);
             let waterPoint=eyePos-v*min(45.,distanceToWater);
-            let wave=vec2f(waterPoint.z*11.,abs(waterPoint.x)*62.);
-            let clarity=1.-smoothstep(2.3,9.,distanceToWater);
-            let swell=ripples(wave*.36)-.5;
-            let chop=swell+.61*clarity*(ripples(wave)-.5);
-            let bounced=reflect(-v,vec3f(0.,1.,0.));
-            let path=pow(max(0.,dot(bounced,scene.solar.xyz)),53.)*sunlit;
-            let moonPath=pow(max(0.,dot(bounced,scene.luna.xyz)),142.);
-            let slope=-v.z/max(.01,abs(v.x));
-            let bank=mix(7.45,9.2,step(0.,v.x))+max(0.,-slope)*1.6;
-            let quay=(eyePos.z-.53+slope*bank)/.0076+chop*27.;
-            let block=floor(quay/56.);
-            let lampPower=grain(vec2f(block,7.));
-            let lampHue=mix(vec3f(.44,.65,.98),vec3f(1.,.547,.205),lampPower);
-            let plume=abs(fract(quay/56.)-.5);
-            let streak=(.17+.48*lampPower)*exp(-plume*10.)*(.49+.77*chop);
-            let isNear=smoothstep(.0,.025,v.y)*(1.-smoothstep(.23,.45,v.y));
-            let city=vec3f(.022,.047,.087)+lampHue*(.031+streak)*isNear;
-            let river=mix(city,vec3f(.037,.094,.156)+mist*.32,sqrt(day));
-            radiance=river*(.94+.24*chop)+path*copper*(.48+.41*chop)+silver*moonlight*moonPath*(.45+.64*chop);
+            let t=scene.harbor.x*.006135923;
+            let wave=waterPoint.zx*vec2f(19.,47.);
+            let clarity=1.-smoothstep(2.3,12.,distanceToWater);
+            let swell=ripples(wave*.32+.58*vec2f(sin(t*83.),cos(t*61.)))-.5;
+            let chop=swell+.72*clarity*(ripples(wave+vec2f(cos(t*168.),sin(t*153.)))-.5);
+            let a=.0026*cos(dot(waterPoint.xz,vec2f(8.,-5.))-t*138.);
+            let b=-.0014*sin(dot(waterPoint.xz,vec2f(3.,12.))-t*160.);
+            var foam=0.;
+            var wake=0.;
+            var hullMirror=0.;
+            if(waterPoint.x<0.){
+                // The wake follows each hull in local coordinates. Kelvin
+                // half-angle asin(1/3), broken foam and twin propeller wash.
+                for(var k=0;k<2;k++){
+                    let twin=f32(k);
+                    let signZ=1.-2.*twin;
+                    let run=fract(.5+.298*twin+scene.harbor.x*(4.-twin)/1024.);
+                    let x=-2.86-1.45*twin;
+                    let z=(run-.5)*signZ*(15.6+7.2*twin);
+                    let behind=(z-waterPoint.z)*signZ;
+                    let crosswise=abs(waterPoint.x-x);
+                    let band=crosswise-.036-.354*max(0.,behind);
+                    let power=smoothstep(-.12,.04,behind)*(1.-smoothstep(.21,1.8,behind));
+                    let froth=exp(-abs(band)*82.)+.83*exp(-abs(crosswise-.027)*49.-max(0.,behind)*3.);
+                    foam+=power*froth*(.48+.26*chop);
+                    wake+=power*sin(182.*band-156.*t)*exp(-abs(band)*16.);
+                    let mirror=waterPoint.xz+vec2f(-.09-.066*chop,.018*chop)-vec2f(x,z);
+                    hullMirror+=exp(-abs(mirror.x)*21.)*(1.-smoothstep(.06,.12,abs(mirror.y)));
+                }
+            }
+            let breaker=.155+.685*clarity;
+            let slope=normalize(vec3f((-8.*a-3.*b+chop*.115+.071*wake)*breaker,1.,(5.*a-12.*b+swell*.034)*breaker));
+            let bounced=reflect(-v,slope);
+            let tangent=bounced.zy/max(.12,abs(bounced.x));
+            let coord=clamp(vec2f(.5+.25*tangent.x,2.3828*tangent.y),vec2f(.011),vec2f(.989));
+            let reflectUv=vec2f(.5*(step(0.,bounced.x)+coord.x),.75+coord.y*.25);
+            let bank=facadeMap(reflectUv,1.79-.68*clarity);
+            let lamps=mix(vec3f(.46,.679,1.),vec3f(1.,.596,.26),ripples(vec2f(coord.x*73.,.6)));
+            let wall=mix(lamps*(.05+.89*bank.g),(.23+bank.r*.53)*vec3f(.69,.821,1.),sqrt(day));
+            let reflected=mix(mist,wall,smoothstep(.006,.174,bank.b));
+            let shoreLights=night*(.039+.064*lamps.x)*exp(-7.*abs(tangent.y));
+            let path=pow(max(0.,dot(bounced,scene.solar.xyz)),281.)*sunlit;
+            let moonPath=pow(max(0.,dot(bounced,scene.luna.xyz)),306.);
+            let glossy=.02+.98*pow(1.-clamp(dot(v,slope),0.,1.),5.);
+            let river=mix(vec3f(.024,.041,.066)+day*vec3f(.062,.17,.221),reflected,.14+.64*glossy);
+            let horizon=smoothstep(.001,.052,v.y);
+            radiance=mix(tintSky*.88,river*(.98+(.104+.19*clarity)*chop)+lamps*shoreLights,horizon)+path*copper*.94+silver*moonlight*moonPath*.65;
+            radiance+=foam*mix(vec3f(.126,.168,.21),vec3f(.82,.87,.88),day)+hullMirror*mix(vec3f(.62,.386,.163),vec3f(.17,.21,.235),day);
         }else if(i.base.r<.9){
-            let block=floor(uv.x/56.);
-            let lampPower=grain(vec2f(block,7.));
+            let lampPower=grain(vec2f(floor(uv.x/35.),7.));
             let lampHue=mix(vec3f(.44,.65,.98),vec3f(1.,.547,.205),lampPower);
-            let delta=vec2f(56.*(fract(uv.x/56.)-.5),uv.y-3.7);
-            let glow=1./(1.+.33*dot(delta,delta));
-            radiance=vec3f(.045,.054,.072)+day*.203+lampHue*glow*(.66+.65*lampPower)*night;
+            let delta=vec2f(35.*(fract(uv.x/35.)-.5),uv.y-3.7);
+            let glow=1./(1.+.44*dot(delta,delta));
+            radiance=vec3f(.045,.054,.072)+day*(.17+.084*ripples(uv))+lampHue*glow*(.66+.65*lampPower)*night;
         }else{
-            // Window bays are measured in building metres. Integrate detail
-            // below pixel scale, leaving the outline stable as the head turns.
+            // Eight material sets in metre space, with separate emission
+            // and roughness. Fade detail below one resolvable window bay.
             let district=i.base.g;
-            let grid:vec2f=uv/vec2f(1.68+district*.96,3.12+i.base.b*.91);
-            let pane:vec2f=abs(fract(grid)-.5);
-            let face=clamp(dot(n,scene.solar.xyz),0.,1.);
-            let row=grain(floor(grid*vec2f(.24,1.))+district*191.);
-            let suite=grain(floor(grid)+i.base.gb*82.);
-            let footprint=1.-smoothstep(.62,2.84,widthUV);
-            let blur=.054+.22*min(1.,widthUV*.8);
-            let glass=mix(.39,1.-smoothstep(.36-blur,.36+blur,max(pane.x,pane.y*1.14)),footprint);
-            let block=grain(floor(grid*vec2f(.064,.23))+i.base.gb*181.);
-            let occupancy=mix(.19+.24*block,smoothstep(.43,.795,row*.56+suite*.27+block*.17),.39+.61*footprint);
-            let awake=occupancy*(1.-smoothstep(.0,.29+district*.19,day));
-            let inside:vec3f=mix(vec3f(1.,.681,.331),vec3f(.772,.893,1.),smoothstep(.28,.73,district));
-            let stone:vec3f=mix(vec3f(.316,.26,.233),vec3f(.692,.635,.558),i.base.b);
-            let steel:vec3f=mix(stone,vec3f(.176,.258,.34),smoothstep(.35,.63,district));
-            let facade:vec3f=steel*(.15+sqrt(day)*.48)+steel*mix(vec3f(1.),copper,gold)*face*.77*sunlit;
-            let glint=pow(max(0.,dot(reflect(-v,n),scene.solar.xyz)),69.)*sunlit;
-            let reflection:vec3f=mix(vec3f(.031,.05,.093),vec3f(.23,.379,.513),day)+glint*copper*.85;
-            let lit:vec3f=mix(facade,reflection*(.69+.32*row),glass)+inside*(glass*awake*.94);
+            let tower=(1.-step(.5,abs(i.base.b*255.-116.)))*(1.-step(.5,abs(i.base.g*255.-62.)));
+            let tile=mix(floor(district*7.999),5.,tower);
+            let span=mix(mix(100.,116.,tile),mix(mix(21.,52.,step(2.5,tile)),45.-16.*(1.-step(.5,abs(tile-5.))),step(3.5,tile)),step(1.5,tile));
+            let st=fract(uv*vec2f(.97,-1.)/span+i.base.bg*.97);
+            let lod=clamp(log2(max(1.,widthUV*107./span)),0.,2.);
+            let pad=(.5*exp2(lod)+.4)/128.;
+            let at=(vec2f(tile,0.)+pad+(1.-2.*pad)*st)/vec2f(8.,4.);
+            let paint=facadeMap(at,lod);
+            let interior=facadeMap(at+vec2f(0.,.25),lod);
+            let rough=facadeMap(at+vec2f(0.,.50),lod).r;
+            let detail=1.-smoothstep(1.04,5.,widthUV);
+            let stone=mix(vec3f(.262,.281,.318),paint,.48+.52*detail);
+            let finishTint=mix(vec3f(1.09,.941,.806),vec3f(.704,.884,1.16),district);
+            let glazing=(1.-rough)*(.72+.24*detail);
+            let face=max(0.,dot(n,scene.solar.xyz));
+            let mirrorRay=reflect(-v,n);
+            let glint=pow(max(0.,dot(mirrorRay,scene.solar.xyz)),mix(218.,11.,rough))*sunlit;
+            let reflection=mix(air,tintSky,.63-.5*clamp(mirrorRay.y,-.6,.9))+glint*copper;
+            let stoneLight=stone*(.14+.58*sqrt(day))+stone*mix(vec3f(1.),copper,gold)*face*.86*sunlit;
+            let facade=mix(stoneLight,reflection*(.41+.27*face),glazing*.72)*finishTint;
+            // Each suite has stable arrival and departure times. The
+            // schedule wraps at solar noon to keep midnight continuous.
+            let suite=grain(floor(uv/vec2f(8.,3.6))+i.base.gb*64.);
+            let clock=fract(scene.harbor.z/24.+.5)*24.;
+            let closing=7.+9.2*suite+district*1.5;
+            let occupied=1.-smoothstep(closing,closing+.12,clock)+smoothstep(17.+suite,18.+suite,clock);
+            let awake=night*(.12+.88*min(1.,occupied));
+            let office=mix(vec3f(.105,.098,.084),interior,.32+.68*detail);
+            let lampTone=mix(vec3f(1.07,.719,.408),vec3f(.658,.863,1.08),smoothstep(.24,.79,district));
+            let intensity=.71+.74*smoothstep(.08,.61,office.g);
+            let heightFade=smoothstep(.82,2.78,p.y);
+            let towerSheen=mix(.67,1.12,heightFade)*(.83+.31*face);
+            let glassSky=mix(vec3f(.04,.074,.14),mix(vec3f(.085,.173,.254),tintSky,.49+.22*heightFade),sqrt(day));
+            let glazingTint=mix(vec3f(.123,.204,.258),glassSky*.78+.18*face,abs(n.x));
+            let skyFacing=.41+.59*smoothstep(-.66,.72,mirrorRay.z);
+            let towerFace=glazingTint*(.53+.54*skyFacing)+facade*.28;
+            let rowLight=grain(vec2f(floor(uv.y/4.),district*29.));
+            let highRise=night*(.13+.87*occupied)*(.13+.41*smoothstep(.54,.92,rowLight));
+            let lit=mix(facade*towerSheen,towerFace,tower*.92)+awake*office*lampTone*intensity+lampTone*highRise*.38;
             let roof=step(.8,n.y);
-            let fog=.075+.58*smoothstep(5.,23.,abs(p.x));
-            radiance=mix(mix(lit,facade*.71,roof),tintSky,fog);
+            let fog=.038+.49*smoothstep(11.,39.,length(p-scene.eye.xyz));
+            radiance=mix(mix(lit,stoneLight*.65,roof),tintSky,fog);
+            if(tower>.5 && uv.y>429.){
+                let antenna=step(442.,uv.y);
+                let warning=smoothstep(532.,538.,uv.y);
+                radiance=mix(vec3f(.41,.56,.72),vec3f(.69,.779,.97),night)*(.68+.32*antenna);
+                radiance=mix(radiance,vec3f(1.,.225,.095),warning*night);
+            }
+        }
+        // Tribute in Light, Battery Parking Garage roof (40.707310,
+        // -74.014347). Use the Lower Manhattan sightline and scale, then
+        // clip each column against the depth of the actual visible face.
+        if(scene.harbor.y>0. && v.x>.05){
+            let eyePos=mix(vec3f(0.,1.278,.13),scene.eye.xyz,.0076);
+            for(var k=0;k<2;k++){
+                let delta=vec2f(-17.51996,-5.08428)+(2.*f32(k)-1.)*vec2f(-.06156,.11876)-eyePos.xz;
+                let along=dot(delta,-v.xz)/max(.00001,dot(v.xz,v.xz));
+                let across=length(delta+v.xz*along);
+                let height=eyePos.y-v.y*along-1.015;
+                if(height>0. && along<length(p-scene.eye.xyz)){
+                    let radius=.0556+.009*height;
+                    let core=1.-smoothstep(.48,1.32,across/radius);
+                    let scatter=.21*exp(-.57*across/radius);
+                    radiance+=vec3f(.446,.57,.74)*(.85*core+scatter)*scene.harbor.y*exp(-height*.148);
+                }
+            }
         }
         let fresnel=.043+.93*pow(1.-abs(v.x),5.);
         return vec4f(radiance*(1.-.64*fresnel)+vec3f(.014,.019,.029)*fresnel,1.);
@@ -1048,7 +1255,6 @@ fn glassThrough(cosine:f32)->f32 {
             var film=(i.cell0+i.cell1+i.cell2+i.cell3+i.cell4+i.cell5)/6.;
             var light=white*(.072+gain*1.24)+skylight*min(indirect.y,1.36);
             if(crt){light+=tubeLight;}else if(hasPicture){light+=film*min(indirect.z,1.7);}
-            if(finish==199){paint=vec3f(.28,.27,.26);}
             var reflected=reflect(-v,n);
             var flux=paint*paint*(light+2.48*windowSun+.002);
             if(finish==200){
@@ -1063,29 +1269,17 @@ fn glassThrough(cosine:f32)->f32 {
                 var facing=pow(max(0.,dot(reflected,normalize(vec3f(0.,1.26,-1.57)-p))),12.);
                 if(crt){flux+=tubeSpec;}else if(hasPicture){flux+=fresnel*film*min(1.,indirect.z)*facing;}
             }
-            // Modelled cove and its receiving surfaces share the direction
-            // of each TV edge sample, even when the eye faces the rear wall.
-            if(scene.media.w>.5 && era==10){
-                var side=min(abs(abs(p.x)-1.646),abs(p.z-1.194));
-                var d=length(vec2f(side,p.y-1.998));
-                var strip=1.-step(.5,abs(f32(finish)-199.));
-                var edge=vec3f(0.);
-                if hasPicture {
-                    edge=i.edgeLight;
-                    if strip>.5 {
-                        let u=.16+.84*clamp((p.z+1.48)/2.674,0.,1.);
-                        let rear=smoothstep(-.12,.12,(p.z-1.194)-(abs(p.x)-1.646));
-                        edge=scene.effects.w*mix(diffuser(2.+step(0.,p.x),u),diffuser(1.,.5+p.x/3.30),rear);
-                    }
-                }
-                flux+=edge*(strip*1.44+(1.-strip)*.24/(1.+125.*d*d));
+            // The nearby plaster sees the same colour as the opal cover.
+            let coveDist=coveDistance(p);
+            if(scene.media.w>.5 && era==10 && hasPicture && coveDist<.48){
+                let fall=(1.-smoothstep(.26,.48,coveDist))/(1.+152.*coveDist*coveDist);
+                flux+=scene.effects.w*coveColor(p)*(.35*fall);
             }
             if(scene.media.w>.5 && hasPicture){
                 flux+=paint*paint*(i.ledFlux*.8+i.edgeLight*.51*min(indirect.w,1.6));
             }
-            let coveDist=length(vec2f(min(abs(abs(p.x)-1.646),abs(p.z-1.194)),p.y-1.998));
-            if finish!=199 && finish!=200 {flux+=bounce.rgb*(.037+paint*.68);}
-            let trimMask=min(.97,spillMask*(.38*bounce.a+select(.21/(1.+103.*coveDist*coveDist),.90,finish==199)));
+            if(finish!=200){flux+=bounce.rgb*(.037+paint*.68);}
+            let trimMask=min(.97,spillMask*(.38*bounce.a+.21/(1.+103.*coveDist*coveDist)));
             return vec4f(sqrt(flux/(1.+flux*.69))*(1.-trimMask),1.-trimMask);
         }
         if(finish==191 || finish==192 || finish==193){brightness=.24+1.61*paths.x;}
