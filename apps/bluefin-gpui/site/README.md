@@ -132,12 +132,12 @@ Drag the picture to look around without revealing the controls. Pinch
 or scroll to zoom. Tap once to show the controls and again to hide them.
 Choose **Center** to face the screen. Open **Rooms** to change the set.
 
-**Automatic** opens TV episodes and live channels in **’70s den**, and
-movies in **City OLED**. The video determines the screen dimensions.
-Changing quality or picture shape keeps the selected room. In City OLED,
+**Automatic** opens TV episodes and live channels in **Den**, and
+movies in **Penthouse**. The video determines the screen dimensions.
+Changing quality or picture shape keeps the selected room. In Penthouse,
 **View → City view** turns toward the windows.
 
-In **Movie theater**, the curtains open to the picture edges. The house
+In **Theater**, the curtains open to the picture edges. The house
 lights dim in stages while the aisle markers stay lit. With **Auto dim**
 on, the aisle and room lights rise gently at the start of the credits.
 Bluefin uses an end-credits marker when present. For unmarked movies
@@ -180,7 +180,7 @@ video surface. The AR view places the cabinet in front of you.
 the house lights for playback and restores them on pause. A separate
 slider sets picture lighting for this TV during the session. **Video LEDs**
 follows the picture edges on flat panels, including the strip on the
-console below the City OLED and the side coves. **Tube glow** adjusts
+console below the Penthouse TV and the side coves. **Tube glow** adjusts
 the light cast by the curved glass and the softer spill behind the set. **Screen bounce** adjusts the light reflected
 from the theater screen. The controls affect the virtual rooms only.
 

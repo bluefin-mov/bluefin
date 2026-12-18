@@ -83,6 +83,12 @@ fn reject_truncated_lighting_or_out_of_range_blender_indices() {
 fn outside_light_uses_the_local_clock_and_keeps_night_and_day_distinct() {
     use geometry::{sun, zone};
     let clock = |hour| sun(80, 365, hour * 60, 0, None);
+    for hour in 0..24 {
+        let sky = clock(hour);
+        assert!((sky[4..7].iter().map(|f| f * f).sum::<f32>() - 1.).abs() < 1e-5);
+        assert_eq!(sky[4], sky[3]);
+    }
+    assert!(clock(0)[5] < 0. && clock(12)[5] > 0.);
     assert_eq!(clock(0)[0], 0.);
     assert_eq!(clock(12)[0], 1.);
     assert!(clock(6)[1] > 0. && clock(6)[3] > 0. && clock(18)[3] < 0.);
@@ -175,13 +181,35 @@ fn window_banks_and_sleeves_are_geometry() {
         };
         assert_eq!(points().filter(|v| material(v, 219)).count(), sleeves * 24);
         assert!(points().any(|v| material(v, 218)));
+        if id == 0 {
+            for code in [240, 241, 242] {
+                assert!(points().any(|v| material(v, code)));
+            }
+            assert!(points().any(|v| material(v, 240) && float(v) < -6.));
+            for side in [-1., 1.] {
+                assert!(points().any(|v| material(v, 60) && float(&v[8..]) * side > 0.8));
+            }
+        }
         if id == 5 {
+            // The OLED surround, both window returns and rear wall share
+            // a continuous plaster material. Cushions use their own finish.
+            for (axis, sign, extent) in [(0, -1., 1.7), (0, 1., 1.7), (8, -1., 1.67), (8, 1., 1.2)]
+            {
+                assert!(points().any(|v| material(v, 221) && float(&v[axis..]) * sign > extent));
+            }
+            assert!(points().any(|v| material(v, 105)));
+            assert!(points().any(|v| material(v, 223)));
             for side in [-1., 1.] {
                 let exterior =
                     || points().filter(|v| float(&v[32..]) == 53. && side * float(v) > 7.);
                 assert!(exterior().any(|v| float(&v[36..]) == 0.));
                 assert!(exterior().any(|v| float(&v[36..]) == 1.));
-                assert!(exterior().any(|v| float(&v[16..]) > 0.99 && float(&v[4..]) < 0.));
+                // The room overlooks the river from 60 m above the surface
+                // in the compressed exterior coordinate system.
+                assert!(exterior().any(|v| float(&v[16..]) > 0.99
+                    && (float(&v[4..]) - 0.82).abs() < 0.001
+                    && (float(&v[36..]) - 119. / 255.).abs() < 0.001));
+                assert!(exterior().filter(|v| float(&v[36..]) == 1.).count() > 4000);
             }
         }
     }
@@ -214,6 +242,48 @@ fn phosphor_sources_follow_the_actual_tube_for_each_aspect() {
                 assert!(((px - x) / w - (j % 3) as f32 / 3. + 1. / 3.).abs() < 0.12);
                 assert!(((py - y) / h + (j / 3) as f32 / 2. - 0.25).abs() < 0.12);
             }
+        }
+    }
+}
+
+#[test]
+fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
+    let room = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
+    let shawl =
+        || room().filter(|v| (float(&v[44..]) * 255.).round() == 60. && float(&v[8..]) < 0.);
+    assert!(shawl().count() > 4000);
+    let mut hem = ([0.; 2], 0);
+    let mut crown = ([0.; 2], 0);
+    for v in shawl() {
+        let (x, y, z) = (float(v), float(&v[4..]), float(&v[8..]));
+        assert!(x < 2.79 && z > -1.68 && z < -0.12);
+        // Both edges hang low. Use distance along the yarn to distinguish
+        // the free edge in front of the seat from the one down its back.
+        let part = if y < 0.34 && float(&v[24..]) > 2.4 * 6.7 {
+            &mut hem
+        } else if y > 1.34 {
+            &mut crown
+        } else {
+            continue;
+        };
+        part.0[0] += x;
+        part.0[1] += z;
+        part.1 += 1;
+    }
+    assert!(hem.1 > 0 && crown.1 > 0);
+    let direction = |i: usize| hem.0[i] / (hem.1 as f32) - crown.0[i] / (crown.1 as f32);
+    assert!(direction(0) < -0.38 && direction(1) > 0.34);
+    // All four feet remain on the carpet and under the turned seat.
+    for dx in [-0.379, 0.379] {
+        for dz in [-0.325, 0.328] {
+            let x = 1.955 + 0.578 * dx - 0.816 * dz;
+            let z = -0.94 + 0.816 * dx + 0.578 * dz;
+            assert!(
+                room().any(|v| float(&v[4..]).abs() < 0.001
+                    && (float(v) - x).hypot(float(&v[8..]) - z) < 0.06)
+            );
         }
     }
 }

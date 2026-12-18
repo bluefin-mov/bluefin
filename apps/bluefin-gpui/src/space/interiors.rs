@@ -257,13 +257,15 @@ impl Mesh {
                         196,
                     );
                 }
+            } else if id == 0 && k < 0. {
+                self.passage();
             } else {
                 self.panel(
                     [x * k, mid, front + deep],
                     [0., 0., (back - front) * k],
                     facing,
                     [0.; 4],
-                    196,
+                    if id == 0 { 240 } else { 196 },
                 );
             }
             self.panel(
@@ -309,14 +311,14 @@ impl Mesh {
             [2. * x, 0., 0.],
             [0., hi - cut, 0.],
             [left, top, right, lip],
-            MATTE,
+            if id == 0 { 240 } else { MATTE },
         );
         self.panel(
             [0., cut * 0.5, -z],
             [2. * reveal, 0., 0.],
             [0., cut, 0.],
             [l, lip - 12., r, lip],
-            MATTE,
+            if id == 0 { 240 } else { MATTE },
         );
         for k in [-1., 1.] {
             self.panel(
@@ -328,7 +330,7 @@ impl Mesh {
                 } else {
                     [if id == 3 { 413. } else { r + 0.5 }, lip, right, bottom]
                 },
-                MATTE,
+                if id == 0 { 240 } else { MATTE },
             );
         }
         // Fill the wall behind each free-standing light with the adjacent
@@ -396,6 +398,18 @@ impl Mesh {
             edge,
             MATTE,
         );
+        if id == 0 {
+            // A separate, flat art print in a stepped walnut and brass frame.
+            self.stock([0., pos[1], front + 0.062], [1.61, 1.095, 0.031], 197);
+            self.stock([0., pos[1], front + 0.082], [1.534, 1.023, 0.017], 198);
+            self.panel(
+                [0., pos[1], front + 0.093],
+                [1.483, 0., 0.],
+                [0., 0.989, 0.],
+                [0., 0., 630., 315.],
+                242,
+            );
+        }
         self.millwork(id, forms);
         match id {
             1 => {
@@ -489,7 +503,8 @@ impl Mesh {
         for i in -1..=1 {
             let x = i as f32 * 1.04;
             self.soft([x, 0.34, 1.67], [1.11, 0.56, 1.03], 0.3, cloth, MATTE);
-            self.soft([x, 0.77, 2.05], [1.08, 1., 0.38], 0.4, cloth, MATTE);
+            let (centre, height) = if id == 0 { (0.72, 0.9) } else { (0.77, 1.) };
+            self.soft([x, centre, 2.05], [1.08, height, 0.38], 0.4, cloth, MATTE);
         }
         if id == 3 {
             self.drum(
@@ -651,13 +666,7 @@ impl Mesh {
                     wood,
                     POLISH,
                 );
-                self.drum(
-                    [1.955, 0.443, -2.048],
-                    [0.107, 0.895, 0.107],
-                    wood,
-                    wood,
-                    POLISH,
-                );
+                self.reading_corner();
                 forms.place(
                     self,
                     1,
@@ -906,12 +915,14 @@ impl Mesh {
         let walnut = [164., 104., 172., 193.];
         let trim = [220., 190., 266., 201.];
         let floor = [179., 206., 211., 215.];
+        // Match the rear wall and window reveals. Never stretch the reference
+        // photograph (including its baked-in shadow) over the TV surround.
         self.panel(
             [0., 1.23, -1.8],
             [3.56, 0., 0.],
             [0., 1.61, 0.],
             [157., 77., 473., 203.],
-            MATTE,
+            221,
         );
         self.joinery(
             [0., 1.235, -1.728],
@@ -919,7 +930,7 @@ impl Mesh {
             [219., 77., 411., 187.],
             trim,
             walnut,
-            MATTE,
+            221,
         );
         self.joinery(
             [0., 0.569, -1.565],
@@ -984,7 +995,7 @@ impl Mesh {
                 } else {
                     [71., 193., 90., 207.]
                 },
-                0x490069,
+                223,
             );
             for z in [-0.318, 0.22, 0.758] {
                 self.soft(
@@ -1005,8 +1016,8 @@ impl Mesh {
                 MATTE,
             );
             self.soft(
-                [x, 0.96, 1.024],
-                [1.09, 0.72, 0.335],
+                [x, 0.908, 1.024],
+                [1.09, 0.504, 0.335],
                 0.41,
                 [271., 266., 402., 289.],
                 MATTE,

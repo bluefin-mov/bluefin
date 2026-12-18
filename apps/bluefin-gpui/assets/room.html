@@ -52,7 +52,7 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
 #bf-room:not([data-ready]) .guide,#bf-room:not([data-seated]) .guide span,#bf-room:is([data-explored],[data-edit]) .guide span,#bf-room:not([data-offset]) .guide button,#bf-room[data-edit] .guide button {display:none}
 @keyframes bf-hint {0%,79% {opacity:1}100% {opacity:0}}
 @media(prefers-reduced-motion:reduce) {#bf-room .guide span {animation-timing-function:step-end}#bf-room canvas {transition:none}}
-#bf-room:not([data-ready]) .head :is(.picker,.outputs),#bf-room:not([data-ready]) [data-key=minimize],#bf-room[data-ready][data-tv]:not([data-sing]) .head [data-key=close],#bf-room[data-sing] [data-key=minimize] {display:none}
+#bf-room:not([data-ready]) .head :is(.picker,.outputs),#bf-room:not([data-ready]) [data-key=minimize],#bf-room[data-ready][data-tv]:not([data-sing]) .head [data-key=close],#bf-room[data-sing] :is([data-key=minimize],[data-key=collapse]) {display:none}
 #bf-room .head [data-key=minimize] {touch-action:none;cursor:grab}
 #bf-room[data-pulling] .head [data-key=minimize] {cursor:grabbing}
 @media(prefers-reduced-motion:no-preference){
@@ -103,6 +103,15 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
  #bf-room .deck:has(#room-picture:not([hidden])) {max-width:688px}
  #bf-room .room-list {grid-template-columns:repeat(4,minmax(0,1fr));max-height:calc(100dvh - 194px)}
 }
+#bf-room[data-tv] .room-list :is([data-key=room-0],[data-key=room-10],[data-key=room-2]) {
+  grid-column:1/-1;font-weight:680;font-size:14px;min-height:44px;letter-spacing:.01em;
+}
+#bf-room[data-tv] .room-list :is([data-key=room-0],[data-key=room-10]) {background-color:#b4d7fc19}
+@media(orientation:landscape) and (max-height:480px){
+ #bf-room[data-tv] .room-list {grid-template-columns:repeat(6,minmax(0,1fr));max-height:calc(100dvh - 163px)}
+ #bf-room[data-tv] .room-list button {grid-column:span 2}
+ #bf-room[data-tv] .room-list :is([data-key=room-0],[data-key=room-10],[data-key=room-2]) {grid-column:span 2}
+}
 </style>
 <div class="lyric-screen"><span></span><strong></strong><span></span></div>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
@@ -126,7 +135,12 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
         <feMergeNode in="blur"/>
       </feMerge>
       <feGaussianBlur in="extended" stdDeviation="52 52" result="light"/>
-      <feColorMatrix in="light" type="saturate" values="1.12" result="vivid"/>
+      <feColorMatrix in="light" type="saturate" values="1.12"/>
+      <feComponentTransfer result="vivid">
+        <feFuncR type="gamma" amplitude=".96" exponent=".62" offset=".04"/>
+        <feFuncG type="gamma" amplitude=".96" exponent=".62" offset=".04"/>
+        <feFuncB type="gamma" amplitude=".96" exponent=".62" offset=".04"/>
+      </feComponentTransfer>
       <feMerge><feMergeNode in="vivid"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
   </defs>
@@ -174,6 +188,7 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
         <button data-key="lighting" aria-expanded="false" aria-controls="room-lighting"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg>Lighting</button>
       </div>
       <div class="group">
+        <button data-tv data-key="collapse" class="collapse" aria-label="Minimize to mini player" title="Minimize to mini player"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
         <button data-key="view" aria-expanded="false" aria-controls="room-view"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>View</button>
         <button data-tv data-key="native" title="Open the device video player"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>Native</button>
         <button data-radio data-key="volume" aria-controls="room-volume" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 9h4l6-5v16l-6-5H3zM17 9q3 3 0 6m3-9q5 6 0 12"/></svg>Volume</button>

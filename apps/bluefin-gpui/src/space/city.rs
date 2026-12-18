@@ -1,4 +1,4 @@
-//! Waterfront elevations. All chart boundaries refer to the original waterfront.
+//! New York waterfront elevations and room windows.
 //! Set back the far bank in forced perspective to fit the camera's depth range.
 use super::*;
 
@@ -102,125 +102,95 @@ impl Mesh {
         self.bank(-1.);
         self.bank(1.);
     }
+    // View-dependent detail set from NYC Open Data building footprints.
+    // Quarter-metre centres and roof heights, metre spans and a quarter-turn
+    // bearing in 256 steps. World depth and height use the same scale.
     pub(super) fn bank(&mut self, side: f32) {
-        let z = |u: f32, d: f32| {
-            if side < 0. {
-                0.13 + (495. - u) * 0.00236 * d
-            } else {
-                0.13 + (u - 323.) * 0.00275 * d
-            }
-        };
-        let y = |v: f32, d: f32| 1.278 + (252. - v) * 0.00246 * d;
-        let front = |s: &mut Mesh, d: f32, l: f32, t: f32, r: f32, b: f32, chart: Chart| {
-            s.exterior(
-                [
-                    [side * d, y(t, d), z(l, d)],
-                    [side * d, y(t, d), z(r, d)],
-                    [side * d, y(b, d), z(r, d)],
-                    [side * d, y(b, d), z(l, d)],
-                ],
-                chart,
-                [-side, 0., 0.],
-            );
-        };
-        front(self, 12.5, -160., -70., 1160., 356., [0., 0., 1000., 118.]);
-        front(
-            self,
-            11.55,
-            -100.,
-            262.,
-            1100.,
-            397.,
-            [0., 277., 1000., 340.],
-        );
-        // Individual tower limits, parapet heights and setbacks, in image order.
-        // The lit faces, side returns, roof caps and antennae are depth tested.
-        for (l, t, r, d) in [
-            (7., 232., 39., 9.8),
-            (46., 206., 78., 8.7),
-            (78., 173., 108., 8.2),
-            (124., 226., 157., 9.4),
-            (156., 205., 175., 10.6),
-            (185., 237., 221., 8.6),
-            (234., 163., 263., 7.4),
-            (271., 274., 294., 9.1),
-            (306., 176., 347., 8.5),
-            (351., 255., 373., 10.4),
-            (379., 158., 417., 7.8),
-            (432., 217., 457., 9.2),
-            (466., 278., 492., 9.6),
-            (490., 220., 513., 10.3),
-            (522., 238., 549., 8.2),
-            (569., 209., 585., 9.4),
-            (616., 211., 655., 8.7),
-            (688., 190., 718., 7.5),
-            (721., 235., 736., 9.4),
-            (740., 243., 758., 8.7),
-            (765., 202., 793., 8.3),
-            (820., 242., 849., 9.4),
-            (848., 190., 885., 8.1),
-            (909., 247., 934., 9.2),
-            (949., 217., 975., 8.6),
-            (980., 255., 999., 10.5),
-        ] {
-            front(self, d, l, t, r, 332., [l, t, r, 332.]);
-            let back = d + (r - l) * 0.002 * d;
-            let (h, b) = (y(t, d), y(332., d));
-            for (u, k) in [(l, 1.), (r, -1.)] {
-                let p = z(u, d);
-                self.exterior(
-                    [
-                        [side * d, h, p],
-                        [side * back, h, p],
-                        [side * back, b, p],
-                        [side * d, b, p],
-                    ],
-                    [u, t, u + 6. * k, 332.],
-                    [0., 0., -side * k],
-                );
-            }
-            self.exterior(
-                [
-                    [side * back, h, z(l, d)],
-                    [side * back, h, z(r, d)],
-                    [side * d, h, z(r, d)],
-                    [side * d, h, z(l, d)],
-                ],
-                [l, t, r, t + 2.],
-                [0., 1., 0.],
-            );
-            if l == 234. || l == 688. {
-                let mid = (l + r) * 0.5;
-                front(
-                    self,
-                    d,
-                    mid - 7.,
-                    t - 10.,
-                    mid + 7.,
-                    t,
-                    [mid - 7., t - 10., mid + 7., t],
-                );
-                front(
-                    self,
-                    d,
-                    mid - 1.,
-                    119.,
-                    mid + 1.,
-                    t - 9.,
-                    [mid - 1., 119., mid + 1., t - 9.],
-                );
-            }
-        }
-        // A horizontal reflecting surface meets the bank below the towers.
+        let sea = 0.82;
+        let scale = 0.0076;
         self.exterior(
             [
-                [side * 10., -0.08, 12.],
-                [side * 10., -0.08, -12.],
-                [side * 1.8, -0.08, -2.16],
-                [side * 1.8, -0.08, 2.16],
+                [side * 31., 35., -68.],
+                [side * 31., 35., 68.],
+                [side * 31., -8., 68.],
+                [side * 31., -8., -68.],
+            ],
+            [0., 0., 1000., 118.],
+            [-side, 0., 0.],
+        );
+        self.exterior(
+            [
+                [side * 31., sea, 62.],
+                [side * 31., sea, -62.],
+                [side * 1.79, sea, -3.6],
+                [side * 1.79, sea, 3.6],
             ],
             [0., 330., 1000., 500.],
             [0., 1., 0.],
         );
+        for (id, row) in include_bytes!("../../assets/skyline.bin")
+            .chunks_exact(9)
+            .enumerate()
+        {
+            let metres = |i: usize| i16::from_le_bytes([row[i], row[i + 1]]) as f32 * 0.25;
+            let x = metres(0);
+            if x * side <= 0. {
+                continue;
+            }
+            let z = metres(2);
+            let h = metres(4);
+            let (a, b) = (f32::from(row[8]) * PI / 512.).sin_cos();
+            let width = f32::from(row[6]);
+            let depth = f32::from(row[7]);
+            let mut tier = |start: f32, end: f32, w: f32, d: f32, taper: f32| {
+                let corner = |u: f32, v: f32, y: f32, s: f32| {
+                    [
+                        (x + (b * u * w - a * v * d) * s) * scale,
+                        sea + y * scale,
+                        0.53 + (z + (a * u * w + b * v * d) * s) * scale,
+                    ]
+                };
+                let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+                let top = corners.map(|(u, v)| corner(u, v, end, taper));
+                let base = corners.map(|(u, v)| corner(u, v, start, 1.));
+                let mut quad = |points: [V; 4], n: V, uv: [[f32; 2]; 4]| {
+                    let first = self.count() as u16;
+                    let finish = 0xff0000 | (((id as u32 * 73) % 251) << 8) | (id as u32 % 239);
+                    for (p, q) in points.into_iter().zip(uv) {
+                        self.point(p, n, q, 53., finish);
+                    }
+                    for j in [0, 1, 2, 0, 2, 3] {
+                        self.indices.extend_from_slice(&(first + j).to_le_bytes());
+                    }
+                };
+                for j in 0..4 {
+                    let k = (j + 1) % 4;
+                    let n = [[a, 0., -b], [b, 0., a], [-a, 0., b], [-b, 0., -a]][j];
+                    let span = if j % 2 == 0 { w } else { d };
+                    quad(
+                        [base[j], base[k], top[k], top[j]],
+                        n,
+                        [[0., start], [span, start], [span, end], [0., end]],
+                    );
+                }
+                quad(top, [0., 1., 0.], [[0., 0.], [w, 0.], [w, d], [0., d]]);
+            };
+            // Taper the tallest tower at the battery and model the stepped
+            // crowns and masts separately from the illuminated curtain walls.
+            if side < 0. && h > 420. {
+                tier(0., h, width, depth, 0.64);
+                tier(h, h + 12., 26., 26., 0.85);
+                tier(h + 12., 541., 3., 3., 0.28);
+            } else if h > 175. {
+                tier(0., h * 0.74, width, depth, 1.);
+                tier(h * 0.74, h * 0.94, width * 0.78, depth * 0.78, 1.);
+                tier(h * 0.94, h, width * 0.52, depth * 0.52, 0.8);
+                if h > 355. {
+                    tier(h, h + 57., 4., 4., 0.26);
+                }
+            } else {
+                tier(0., h, width, depth, 1.);
+            }
+        }
     }
 }

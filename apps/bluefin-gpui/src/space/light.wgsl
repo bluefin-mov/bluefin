@@ -14,6 +14,7 @@
     if id.x>=select(count,6.,row==4) {return vec4f(0.);}
     var sum=vec3f(0.);
     var inner=vec3f(0.);
+    var field=vec3f(0.);
     // Stable, staggered strata break up alignment with text and fine stripes.
     for (var j=0;j<64;j++) {
         let x=f32(j%8);
@@ -31,13 +32,27 @@
             let h=select(d,1.-d,row%2==1);
             let b=textureSampleLevel(picture,linearSampler,select(vec2f(u,h),vec2f(h,u),side),0.).rgb;
             inner+=b*b;
+            // A deep, converging band still sees the picture behind letterboxing.
+            let t=st.y*4.;
+            let r=mix(u,.5,.28+.59*t);
+            let f=mix(.225,.495,t);
+            let w=select(f,1.-f,row%2==1);
+            let a=textureSampleLevel(picture,linearSampler,select(vec2f(r,w),vec2f(w,r),side),0.).rgb;
+            field+=a*a;
         }
     }
     var light=sum/64.;
     if row!=4 {
-        // If a black border covers this zone, look farther into the image.
-        let coverage=smoothstep(.001,.019,max(light.r,max(light.g,light.b)));
-        light=mix(inner/16.,light,.14+.86*coverage);
+        // Prefer the nearest band with a usable signal. Lift shadows before
+        // the 8-bit temporal blend, preserving hue and a dim neutral idle bias.
+        inner/=16.;
+        field/=16.;
+        let nearWeight=smoothstep(.001,.023,max(light.r,max(light.g,light.b)));
+        let midWeight=smoothstep(.001,.018,max(inner.r,max(inner.g,inner.b)));
+        light=mix(mix(field,inner,.24+.76*midWeight),light,.2+.8*nearWeight);
+        let peak=max(light.r,max(light.g,light.b));
+        light*=pow(max(peak,.001),-.56);
+        light+=vec3f(.024)*max(0.,1.-peak*12.);
     }
     return vec4f(light,1.);
 }

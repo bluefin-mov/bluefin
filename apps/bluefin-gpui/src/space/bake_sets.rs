@@ -8,6 +8,7 @@ use std::io::{self, Write};
 type V = [f32; 3];
 #[derive(Default)]
 struct Mesh {
+    chair: Option<(V, f32, V)>,
     vertices: Vec<(V, V, f32, f32)>,
     indices: Vec<u8>,
 }
@@ -16,13 +17,18 @@ impl Mesh {
         self.vertices.len() as i32
     }
     fn point(&mut self, p: V, n: V, _: [f32; 2], _: f32, finish: u32) {
+        let (p, n) = self.seated_furniture(p, n);
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
         let albedo = match finish & 255 {
             224 | 226 | 228 => 0.08, // velour, carpet and acoustic wall fabric
             225 => 0.39,             // brass
             227 => 0.025,            // stage masking
-            195 => 0.62,             // plaster
+            195 => 0.62,
+            221 => 0.42,             // smooth plaster
+            223 | 105 => 0.11,       // upholstery
+            234 | 235 | 240 => 0.17, // walnut
+            241 => 0.20,             // dense pile
             196 => 0.24,
             197 => 0.19,
             198 => 0.11,
@@ -235,6 +241,9 @@ fn sources(id: usize) -> Vec<Emitter> {
             bulb([-1.44, 2.239, 2.08], 0.24, 1.8);
             bulb([2.12, 1.876, 1.79], 0.172, 1.74);
             bulb([-2.19, 2.65, -2.174], 0.084, 0.37);
+            bulb([2.832, 1.184, 0.487], 0.145, 0.73);
+            bulb([-4.52, 2.16, 0.66], 0.18, 1.44);
+            bulb([-6.16, 2.16, 0.66], 0.18, 0.87);
             bulb([0.92, 2.8, 2.21], 0.084, 0.31);
         }
         1 => {
