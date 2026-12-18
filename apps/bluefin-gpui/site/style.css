@@ -40,6 +40,15 @@ canvas { display: block }
       overscroll-behavior: none;
       scrollbar-width: none;
     }
+    /* Landscape Safari may show both a toolbar and a row of tabs.
+       Extend the scene behind both while leaving the controls inset. */
+    @media (orientation: landscape) {
+      html:not(:fullscreen):has(#bf-room[data-tv]) {
+        --reach: max(144px, env(safe-area-inset-top));
+        overflow-y: auto;
+        background: transparent;
+      }
+    }
     html:not(:fullscreen) body { height: auto; overflow: visible }
     html:not(:fullscreen) body::before {
       content: ""; position: absolute; top: var(--reach); left: 0; right: 0; height: 1px;

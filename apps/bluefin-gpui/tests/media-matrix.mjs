@@ -343,6 +343,35 @@ async function exercise(page, name, shot) {
         assert.equal(await button('expand').getAttribute('aria-pressed'), 'false')
         assert(await decoder.evaluate((m,src) => m.currentSrc === src && !m.paused, before[1]))
         await page.waitForTimeout(500)
+        if (!composited) {
+          // Exercise the video-only fullscreen path with a real canvas
+          // stream. Only WebKit's presentation events are simulated.
+          await page.evaluate(() => {
+            Object.defineProperty(document, 'fullscreenEnabled', {configurable:true,value:false})
+            Object.defineProperty(document, 'webkitFullscreenEnabled', {configurable:true,value:false})
+            Object.defineProperty(HTMLVideoElement.prototype, 'webkitEnterFullscreen', {
+              configurable:true, value() {
+                this.dispatchEvent(new Event('webkitbeginfullscreen'))
+                this.dataset.entered = ''
+              }
+            })
+          })
+          await control('expand')
+          const output = page.locator('#bf-room-output[data-entered]')
+          await output.waitFor({state:'attached',timeout:7000})
+          const track = await output.evaluateHandle(v => v.srcObject.getVideoTracks()[0])
+          assert(await output.evaluate(v => v.videoWidth > 0 && v.muted &&
+            v.srcObject.getAudioTracks().length === 0 && v.srcObject.active))
+          await output.evaluate(v => v.dispatchEvent(new Event('webkitendfullscreen')))
+          await output.waitFor({state:'detached'})
+          assert.equal(await track.evaluate(t => t.readyState), 'ended')
+          assert(await decoder.evaluate((m,src) => m.currentSrc === src && !m.paused, before[1]))
+          await page.evaluate(() => {
+            delete document.fullscreenEnabled
+            delete document.webkitFullscreenEnabled
+            delete HTMLVideoElement.prototype.webkitEnterFullscreen
+          })
+        }
       }
       // Exercise the extended canvas used behind mobile browser chrome.
       // A fixed video would drift down by exactly the document scroll.

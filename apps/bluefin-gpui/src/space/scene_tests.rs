@@ -4,6 +4,8 @@
 mod geometry;
 #[path = "lounge.rs"]
 mod lounge;
+#[path = "show.rs"]
+mod show;
 use geometry::{Kit, Mesh, STRIDE};
 const SCENE: &[u8] = include_bytes!("../../assets/cabinets/furnishings.bin");
 const MODEL: &[u8] = include_bytes!("../../assets/cabinets/heritage.bin");

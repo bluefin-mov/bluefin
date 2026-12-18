@@ -4,6 +4,8 @@ use web_sys::{WebGl2RenderingContext as Gl, WebGlProgram, WebGlTexture, WebGlUni
 struct GlPass {
     gl: Gl,
     program: WebGlProgram,
+    integrator: WebGlProgram,
+    lights: web_sys::WebGlFramebuffer,
     uniforms: std::collections::HashMap<&'static str, WebGlUniformLocation>,
     textures: Vec<WebGlTexture>,
     vertices: web_sys::WebGlBuffer,
@@ -20,6 +22,53 @@ pub(super) struct Layout {
     picture: [f32; 4],
 }
 impl Layout {
+    fn safe_area(s: &Scene) -> [f32; 4] {
+        let mut safe = [0.; 4];
+        let window = web_sys::window().unwrap();
+        if let Ok(Some(style)) = window.get_computed_style(&s.root) {
+            for (edge, name) in safe.iter_mut().zip([
+                "padding-left",
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+            ]) {
+                *edge += style
+                    .get_property_value(name)
+                    .unwrap_or_default()
+                    .trim_end_matches("px")
+                    .parse::<f32>()
+                    .unwrap_or(0.);
+            }
+        }
+        safe
+    }
+    fn presentation(s: &Scene, w: f32, h: f32) -> Self {
+        let win = web_sys::window().unwrap();
+        let (w, h) = if let Ok(screen) = win.screen()
+            && let (Ok(a), Ok(b)) = (screen.width(), screen.height())
+            && a > 0
+            && b > 0
+        {
+            let (short, long) = (a.min(b) as f32, a.max(b) as f32);
+            let [left, top, right, bottom] = Self::safe_area(s);
+            if win
+                .match_media("(orientation: landscape)")
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.matches())
+            {
+                ((long - left - right).max(short), short)
+            } else {
+                (short, (long - top - bottom).max(short))
+            }
+        } else {
+            (w, h)
+        };
+        Self {
+            extent: [w, h],
+            picture: [0., 0., w, h],
+        }
+    }
     fn measure(s: &Scene, w: f32, h: f32) -> Self {
         // The room uses a stable document-sized backing on mobile Safari.
         // Inset just the controls into the live visual viewport. Recompute
@@ -80,21 +129,9 @@ impl Layout {
             .set_property("--bf-controls", &format!("{t}px {r}px {b}px {l}px"));
         // Padding is a probe for env(safe-area-inset-*). Absolute children
         // still draw across the entire padding box, including the notch.
-        let mut safe = inset;
-        if let Ok(Some(style)) = window.get_computed_style(&s.root) {
-            for (edge, name) in safe.iter_mut().zip([
-                "padding-left",
-                "padding-top",
-                "padding-right",
-                "padding-bottom",
-            ]) {
-                *edge += style
-                    .get_property_value(name)
-                    .unwrap_or_default()
-                    .trim_end_matches("px")
-                    .parse::<f32>()
-                    .unwrap_or(0.);
-            }
+        let mut safe = Self::safe_area(s);
+        for (edge, extra) in safe.iter_mut().zip(inset) {
+            *edge += extra;
         }
         let [x, y, right, bottom] = safe;
         Self {
@@ -136,12 +173,9 @@ pub(super) fn aperture([x, y, z, w, h]: [f32; 5], s: &Scene) -> [f32; 4] {
         0.5 + (y + 0.722 - ey) / h,
     ]
 }
-fn program(gl: &Gl) -> Result<WebGlProgram, JsValue> {
+fn program(gl: &Gl, vertex: &str, fragment: &str) -> Result<WebGlProgram, JsValue> {
     let p = gl.create_program().ok_or("program")?;
-    for (ty, s) in [
-        (Gl::VERTEX_SHADER, include_str!("interior.vert")),
-        (Gl::FRAGMENT_SHADER, include_str!("interior.frag")),
-    ] {
+    for (ty, s) in [(Gl::VERTEX_SHADER, vertex), (Gl::FRAGMENT_SHADER, fragment)] {
         let sh = gl.create_shader(ty).ok_or("shader")?;
         gl.shader_source(&sh, s);
         gl.compile_shader(&sh);
@@ -220,6 +254,24 @@ pub(super) fn pixels(
     })
 }
 impl GlPass {
+    fn sample_lights(&self, mix: f32) {
+        let gl = &self.gl;
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.lights));
+        gl.viewport(0, 0, 12, 5);
+        gl.use_program(Some(&self.integrator));
+        gl.disable(Gl::DEPTH_TEST);
+        gl.disable(Gl::DITHER);
+        gl.enable(Gl::BLEND);
+        gl.blend_color(mix, mix, mix, mix);
+        gl.blend_func(Gl::CONSTANT_ALPHA, Gl::ONE_MINUS_CONSTANT_ALPHA);
+        gl.draw_arrays(Gl::TRIANGLES, 0, 3);
+        gl.disable(Gl::BLEND);
+        gl.enable(Gl::DITHER);
+        gl.enable(Gl::DEPTH_TEST);
+        gl.use_program(Some(&self.program));
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+    }
+
     pub fn new(
         canvas: &HtmlCanvasElement,
         source: &[u8],
@@ -239,7 +291,13 @@ impl GlPass {
             .get_context_with_context_options("webgl2", &options)?
             .ok_or("WebGL2")?
             .dyn_into()?;
-        let program = program(&gl)?;
+        let integrator = program(&gl, include_str!("light.vert"), include_str!("light.frag"))?;
+        gl.uniform1i(gl.get_uniform_location(&integrator, "picture").as_ref(), 4);
+        let program = program(
+            &gl,
+            include_str!("interior.vert"),
+            include_str!("interior.frag"),
+        )?;
         let uniforms = [
             "cabinet",
             "visitor",
@@ -322,6 +380,29 @@ impl GlPass {
             );
             textures.push(t);
         }
+        let zones = gl.create_texture().ok_or("light texture")?;
+        gl.active_texture(Gl::TEXTURE0 + 12);
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&zones));
+        gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA8, 12, 5);
+        for wrap in [Gl::TEXTURE_WRAP_S, Gl::TEXTURE_WRAP_T] {
+            gl.tex_parameteri(Gl::TEXTURE_2D, wrap, Gl::CLAMP_TO_EDGE as i32);
+        }
+        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
+        gl.uniform1i(gl.get_uniform_location(&program, "zones").as_ref(), 12);
+        let lights = gl.create_framebuffer().ok_or("light buffer")?;
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&lights));
+        gl.framebuffer_texture_2d(
+            Gl::FRAMEBUFFER,
+            Gl::COLOR_ATTACHMENT0,
+            Gl::TEXTURE_2D,
+            Some(&zones),
+            0,
+        );
+        if gl.check_framebuffer_status(Gl::FRAMEBUFFER) != Gl::FRAMEBUFFER_COMPLETE {
+            return Err("light buffer".into());
+        }
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        textures.push(zones);
         gl.active_texture(Gl::TEXTURE4);
         let elements = gl.create_buffer().ok_or("index buffer")?;
         gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&elements));
@@ -355,6 +436,8 @@ impl GlPass {
         Ok(Self {
             gl,
             program,
+            integrator,
+            lights,
             uniforms,
             textures,
             vertices,
@@ -589,7 +672,15 @@ impl Renderer {
                     && v.ready_state() >= 2
                     && v.video_width() > 0
                 {
-                    gpu.upload(v);
+                    gpu.upload(
+                        v,
+                        super::show::light_mix(
+                            self.last,
+                            v.current_time(),
+                            v.paused(),
+                            v.playback_rate(),
+                        ),
+                    );
                     self.last = v.current_time();
                 }
                 flag(v, "data-room-plane", composite && s.song.is_none());
@@ -610,6 +701,12 @@ impl Renderer {
                 )
                 .is_ok()
             {
+                driver.sample_lights(super::show::light_mix(
+                    self.last,
+                    v.current_time(),
+                    v.paused(),
+                    v.playback_rate(),
+                ));
                 self.last = v.current_time();
             } else {
                 self.blocked = true;
@@ -692,10 +789,21 @@ impl Renderer {
     }
     pub fn flat(&mut self, s: &Scene) {
         let c = &s.canvas;
-        let (w, h) = (
+        let (mut w, mut h) = (
             c.client_width().max(1) as f32,
             c.client_height().max(1) as f32,
         );
+        let native = s.presentation.borrow().is_some();
+        if native {
+            let layout = s.layout.get().unwrap_or_else(|| {
+                // AVKit fits wide content between the sensor cutouts. Render
+                // at that aspect so we do not also letterbox top and bottom.
+                let layout = Layout::presentation(s, w, h);
+                s.layout.set(Some(layout));
+                layout
+            });
+            [w, h] = layout.extent;
+        }
         let density = web_sys::window()
             .map_or(1., |w| w.device_pixel_ratio() as f32)
             .min((4200000. / (w * h)).sqrt());
@@ -836,6 +944,8 @@ impl Drop for GlPass {
         for texture in &self.textures {
             self.gl.delete_texture(Some(texture));
         }
+        self.gl.delete_framebuffer(Some(&self.lights));
+        self.gl.delete_program(Some(&self.integrator));
         self.gl.delete_program(Some(&self.program));
         self.gl.delete_buffer(Some(&self.vertices));
         self.gl.delete_buffer(Some(&self.elements));

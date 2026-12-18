@@ -138,9 +138,14 @@ Changing quality or picture shape keeps the selected room. In City OLED,
 **View → City view** turns toward the windows.
 
 In **Movie theater**, the curtains open to the picture edges. The house
-lights dim in stages while the aisle markers stay lit. Look behind you
-to see the projection booth. Reduced motion skips the curtain animation.
-The simpler player can display a fixed view of the same set.
+lights dim in stages while the aisle markers stay lit. With **Auto dim**
+on, the aisle and room lights rise gently at the start of the credits.
+Bluefin uses an end-credits marker when present. For unmarked movies
+and episodes of at least ten minutes it estimates the start from the
+running time. Live channels skip these cues. At the end, the house
+lights rise fully and the curtains close over about five seconds.
+Seeking back or replaying reverses the cues. Reduced motion skips the
+animation.
 
 Tap or pull down on the top left arrow to minimize. **Native** opens
 the system player. The
@@ -179,6 +184,11 @@ console below the City OLED and the side coves. **Tube glow** adjusts
 the light cast by the curved glass and the softer spill behind the set. **Screen bounce** adjusts the light reflected
 from the theater screen. The controls affect the virtual rooms only.
 
+The GPU averages the light from small regions along each edge and
+six larger areas across the picture. It smooths changes between frames.
+On flat panels, light from neighboring LED zones overlaps as it spreads
+from the TV wall to the slats, sidewalls and ceiling. A translucent
+diffuser blends adjacent colors along the console and ceiling strips.
 The city lights follow local time independently of the room dimmer.
 If the browser only allows display of a stream, Bluefin uses its native
 video surface and a compositor filter where available. Some effects,
@@ -225,9 +235,17 @@ stay inside it. Installed web apps use the standalone viewport.
 
 Video rooms extend behind Safari’s floating bars. The controls stay
 inside the visible area. Starting video by touch also requests browser
-fullscreen when the browser permits it. Choose **Full screen TV** to
-bring the screen forward while keeping its proportions and room effects.
-Choose it again to return to the room. **Native** opens the device player.
+fullscreen when the browser permits it. Tap the four corners beside Play.
+**Full screen TV** brings the TV forward and keeps its proportions.
+Tap again to return.
+
+On iPhones with video-only fullscreen, **Full screen room** shows the
+rendered room in the system player. Bluefin sends frames locally from
+the room canvas and keeps audio on the original video. Nothing is recorded
+or uploaded. Swipe down to return to the interactive controls, seek or
+look around. Use **View → Fill with TV** to enlarge the TV in the page.
+If the video or captions need their own display layer, Bluefin keeps
+the room in the page. **Native** always opens the original video.
 
 On browsers that expose the Fullscreen API, choose **Full screen** in
 **More**. This action includes native video and dialogs in the same
