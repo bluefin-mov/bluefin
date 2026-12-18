@@ -2,7 +2,7 @@
 //! assets from the executable. Browser hosts use fixed local routes.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Cabinet {
     Walnut,
     Amplifier,

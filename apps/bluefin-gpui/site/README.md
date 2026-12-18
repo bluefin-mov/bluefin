@@ -107,6 +107,13 @@ Portrait video opens in the studio, classic formats in the den,
 widescreen in OLED and scope formats in the auditorium. **Lighting**
 adjusts brightness, color and backlight.
 
+In the simple TV player, turn on **Lighting → Backlight** to match the
+surrounding wall and console to the picture. The wall diffuses each edge
+while a polished surface reflects the lower picture. Bluefin skips encoded
+black bars when the browser allows pixel access. For display-only streams,
+the browser projects the outer edges directly without reading them. Video
+that blocks compositing can play without the effect.
+
 Tap or pull down on the top left arrow to minimize. **Native** opens
 the system player. The
 inset rectangle beside AirPlay requests Picture in Picture. The four

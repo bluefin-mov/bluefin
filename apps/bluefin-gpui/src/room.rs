@@ -944,12 +944,6 @@ impl Bluefin {
                     d.shadow(vec![
                         gpui::BoxShadow::new(px(0.), px(11.), rgba(0x000000c4).into())
                             .blur_radius(px(18.)),
-                        gpui::BoxShadow::new(
-                            px(0.),
-                            px(0.),
-                            self.room.light(if panel { 105 } else { 49 }).into(),
-                        )
-                        .blur_radius(px(sw.min(720.) * 0.1)),
                     ])
                     .border_1()
                     .border_color(self.room.light(122))
@@ -1052,7 +1046,14 @@ impl Bluefin {
                             .h(px(stage * 0.378))
                             .left(px(stage * 0.122))
                             .top(px((h - stage * 0.378) * 0.5))
-                            .child(self.backlight(stage * 0.756, stage * 0.378, cx)),
+                            .child(self.backlight(
+                                backlight::Fixture {
+                                    size: [stage * 0.756, stage * 0.378],
+                                    offset: [0.; 2],
+                                    panel: false,
+                                },
+                                cx,
+                            )),
                     );
                 }
                 set = auditorium.child(
@@ -1151,7 +1152,6 @@ impl Bluefin {
                     lines,
                     curve: curved,
                     lamp: self.room.lamp(),
-                    leds: self.room.leds,
                 },
                 &pose,
             );
@@ -1162,21 +1162,30 @@ impl Bluefin {
                 video.set_controls(!web_set || video.has_attribute("data-native-player"));
             }
         }
-        #[cfg(target_family = "wasm")]
-        let direct = can_project
-            && self
-                .video_element()
-                .as_ref()
-                .is_some_and(turntable::Model::samples);
         #[cfg(not(target_family = "wasm"))]
-        let (direct, can_project) = (false, false);
-        if self.room.leds && !direct && !failed && !moving && !theater {
-            let (gw, gh) = if has_cabinet {
-                (cab_w, cab_h)
-            } else {
-                (sw + 2. * rim + speaker, sh + 2. * rim)
+        let can_project = false;
+        if self.room.leds && !failed && !moving && !theater {
+            #[allow(unused_mut)]
+            let mut fixture = backlight::Fixture {
+                size: if has_cabinet {
+                    [cab_w, cab_h]
+                } else {
+                    [sw + 2. * rim + speaker, sh + 2. * rim]
+                },
+                offset: [0., if panel { -4. } else { 0. }],
+                panel,
             };
-            let light = self.backlight(gw, gh, cx);
+            #[cfg(target_family = "wasm")]
+            if can_project {
+                let (sin, cos) = self.room.studio.angle.sin_cos();
+                let unit = pose.size / (0.61 + dx);
+                fixture.size = [
+                    pose.size * cos.abs() + 0.49 * unit * sin.abs(),
+                    (0.467 + dy) * unit,
+                ];
+                fixture.offset = [pose.x, pose.y];
+            }
+            let light = self.backlight(fixture, cx);
             set = div()
                 .relative()
                 .when(can_project, |d| d.size_full())

@@ -342,6 +342,7 @@ impl Checkpoint {
                         .owner_document()
                         .is_none_or(|d| d.fullscreen_element().is_none());
                 if dismiss
+                    || (television && kind == "seeked")
                     || (radio && kind == "volumechange")
                     || matches!(
                         kind.as_str(),

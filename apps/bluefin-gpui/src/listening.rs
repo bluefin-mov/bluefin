@@ -5,7 +5,7 @@ use image::{Rgba, RgbaImage};
 
 #[derive(Default)]
 pub(super) struct Environment {
-    pub desk: std::cell::Cell<f32>,
+    pub desk: std::rc::Rc<std::cell::Cell<f32>>,
     pub scene: Option<cabinets::Cabinet>,
 }
 
@@ -33,6 +33,26 @@ fn grain(x: u32, y: u32) -> f32 {
 }
 
 impl Environment {
+    // Square plate in viewport coordinates, anchored to the cabinet feet.
+    // Lighting and artwork must use exactly the same crop on rotation.
+    pub(super) fn plate(
+        scene: cabinets::Cabinet,
+        contact_y: f32,
+        width: f32,
+        height: f32,
+    ) -> [f32; 3] {
+        use cabinets::Cabinet;
+        let contact = match scene {
+            Cabinet::Den => 0.645,
+            Cabinet::Parlor => 0.684,
+            Cabinet::Loft => 0.679,
+            _ => 0.69,
+        };
+        let desk = contact_y.clamp(0.16, 1.) * height;
+        let side = width.max(desk / contact);
+        [(width - side) * 0.5, desk - side * contact, side]
+    }
+
     pub fn wall(
         &self,
         light: [f32; 4],
@@ -50,18 +70,13 @@ impl Environment {
         cabinets.load(Cabinet::Nocturne, cx);
         // The calibrated contact line keeps the top of the console under
         // the cabinet feet without stretching the room on rotation.
-        let contact = match scene {
-            Cabinet::Den => 0.645,
-            Cabinet::Parlor => 0.684,
-            Cabinet::Loft => 0.679,
-            _ => 0.69,
-        };
         let area = w.viewport_size();
-        let height = f32::from(area.height);
-        let width = f32::from(area.width);
-        let desk = self.desk.get().clamp(0.16, 1.) * height;
-        let side = width.max(desk / contact);
-        let top = desk - side * contact;
+        let [left, top, side] = Self::plate(
+            scene,
+            self.desk.get(),
+            area.width.into(),
+            area.height.into(),
+        );
         let power = light[3];
         let warm = light[1] < 0.69 && light[2] < 0.41;
         let shade = ((1. - power) * 166. + 22.) as u32;
@@ -75,7 +90,7 @@ impl Environment {
                 div()
                     .absolute()
                     .top(px(top))
-                    .left(px((width - side) * 0.5))
+                    .left(px(left))
                     .size(px(side))
                     .child(img(image).size_full().object_fit(ObjectFit::Contain))
                     .when_some(cabinets.image(Cabinet::Nocturne), |d, art| {
