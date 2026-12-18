@@ -19,7 +19,7 @@ The test rejects third-party traffic at startup, exercises cancellation, creates
 passkey, renders the GPUI canvas, saves a preference, locks and reopens the
 profile, and verifies rejection of tampered ciphertext.
 
-The static player uses browser passkeys and has no dependency on Apple
+The static player uses passkeys or a local passphrase and has no dependency on Apple
 signing or an Apple account. Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
@@ -44,6 +44,19 @@ using an FFmpeg build with libx264.
 ```sh
 BLUEFIN_TEST_FFMPEG="$(command -v ffmpeg)" cargo test --locked --features render-tests --lib local_media:: -- --include-ignored
 ```
+
+Choose **Desktop** before unlocking or **Settings → Install & desktop**
+in the player. The [portable preview](../desktop/README.md) contains one
+copy of the web player and launchers for Windows x64, Linux x64 and macOS
+on Intel and Apple silicon. Build it by setting `BLUEFIN_DESKTOP_DIR`
+to the directory containing all three launchers. Builds without them point
+to the official download page. The ZIP is only fetched when requested.
+
+The portable edition serves the player on loopback with a separate encrypted
+browser profile. It does not include the self-hosted library server. The
+web app can report its current display mode, a browser installation event,
+or a matching installed manifest where supported. It cannot detect arbitrary
+downloads, installations in another browser or copies on disk.
 
 The entry screen supports an install prompt when the browser provides one.
 On iPhone and iPad, Add to Home Screen explains the Safari Share action.
@@ -198,7 +211,7 @@ document. In iPhone Safari, use **Share → Add to Home Screen** and enable
 
 ## Opening a profile
 
-After the passkey unlocks the profile, the browser verifies the size and
+After unlocking the profile, the browser verifies the size and
 SHA-256 of the compressed public player before decoding it. A single Cache
 Storage entry can hold the verified player between visits. Every read checks
 the current build digest again. Private preferences, library data and keys
@@ -300,16 +313,21 @@ The build rejects any file above the 25 MiB asset limit.
 
 ## Privacy and limits
 
-- The passkey unlocks encrypted preferences for this browser profile. There is
-  no hosted user directory, password reset or central passkey verifier. The
-  browser needs WebAuthn with PRF support and user verification. A passkey
-  manager can sync a credential independently. Clearing site data or losing
-  the passkey can permanently remove access to saved preferences.
-- The origin holds the credential ID, random salt, nonce and AES-GCM
-  ciphertext. A fresh HKDF-derived, non-exportable key is held in memory
+- A passkey needs user verification and WebAuthn PRF support. If creation
+  returns no PRF output, Bluefin keeps only the public credential ID and
+  a random salt so the next attempt can finish with the same passkey.
+  **Use existing passkey** can also find a previously created credential.
+- **Use a passphrase instead** creates a new encrypted local profile. Use
+  a unique passphrase with at least 16 characters and save it securely.
+  Bluefin derives key material with PBKDF2-HMAC-SHA256, 600,000 iterations
+  and a random 32-byte salt. It cannot switch methods on an existing profile.
+  There is no central account or password reset. Clearing browser storage or
+  losing the passkey or passphrase can permanently remove access.
+- The origin holds the credential ID or key derivation method, random salt,
+  nonce and AES-GCM ciphertext. A fresh HKDF-derived, non-exportable key is held in memory
   while unlocked. The profile does not protect against hostile scripts running
   in this origin or someone with access to the unlocked browser.
-- Reload or choose Settings → Lock Bluefin to require the passkey again.
+- Reload or choose Settings → Lock Bluefin to lock the profile again.
   This locks this browser tab. Connect device keys, library authorization,
   media grants and their storage follow the existing Connect protocol.
   A local passkey does not grant any access to a private library.

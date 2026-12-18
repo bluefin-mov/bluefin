@@ -116,9 +116,9 @@ button {
   box-shadow: inset 0 1px #a2acb06b,0 5px 16px #07182814;
 }
 nav { margin-top: clamp(0px,4.4cqh - 14px,1.65rem); display: flex; justify-content: center; align-items: center; gap: 0 }
-nav button { font-size: clamp(.74rem,3.65vw,.87rem); gap: .36em; font-weight: 500; padding-inline: clamp(6px,3.4vw,18px); border-radius: 14px }
-#install:not([hidden]) + #about { position: relative }
-#install:not([hidden]) + #about::before { content: ""; position: absolute; left: 0; height: 1em; width: 1px; background: var(--edge) }
+nav button { font-size: clamp(.74rem,3.65vw,.87rem); gap: .36em; font-weight: 500; padding-inline: clamp(4px,2.1vw,13px); border-radius: 14px }
+#desktop + #about { position: relative }
+#desktop + #about::before { content: ""; position: absolute; left: 0; height: 1em; width: 1px; background: var(--edge) }
 [hidden] { display: none !important }
 button:disabled { cursor: progress; opacity: .8 }
 @media (hover: hover) {
@@ -160,7 +160,7 @@ a { color: inherit }
 }
 @container (width < 315px) {
   nav { flex-wrap: wrap }
-  #install:not([hidden]) + #about::before { content: none }
+  #desktop + #about::before { content: none }
 }
 @media (prefers-reduced-motion: reduce) { button { transition: none } button:active:enabled { transform: none } }
 
@@ -262,3 +262,24 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
 @media (prefers-color-scheme:light) {#connect-dialog button.primary {background:var(--navy);color:#eef3fa}}
 @media (max-height:680px) {#connect-dialog {padding:14px 18px} #pair-qr {width:min(100%,240px)} #connect-dialog header {margin-bottom:2px}}
 @media (max-width:355px) {#connect-dialog #pair-copy svg {display:none} #connect-dialog #pair-code {letter-spacing:0}}
+
+#passphrase { font-size: .9rem; margin-top: .28rem; border-radius: 12px; padding-inline: .7rem }
+#phrase-form label { display: block; margin: .85rem 0; font-size: .9rem }
+#phrase-form input {
+  width: 100%; font: inherit; font-size: 17px; padding: .7rem; margin-top: .34rem; color: var(--ink);
+  background: #8088a51c; border: 1px solid var(--edge); border-radius: 12px;
+}
+#phrase-form input:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px }
+
+.download, #use-prompt {
+  display: flex; align-items: center; justify-content: center; min-height: 48px;
+  font-weight: 620; text-decoration: none; background: #c2cced; border-radius: 14px;
+  color: var(--navy); padding: .5rem; margin: .85rem 0;
+}
+#use-prompt { width: 100% }
+#install-state:empty { display: none }
+#install-steps h3 { margin-bottom: 0 }
+#install-guide .fine, #install-guide details { font-size: .84rem; line-height: 1.45 }
+#install-guide summary { cursor: pointer; padding-top: .5rem }
+#install-guide { overflow-y: auto }
+@container (width < 365px) { nav svg { display: none } }

@@ -1,0 +1,54 @@
+name: Player compatibility
+on:
+  push:
+    branches: [work/bluefin-gpui-20261216]
+    paths:
+      - '.github/workflows/player-compatibility.yml'
+      - 'apps/bluefin-gpui/tests/profile-*'
+      - 'apps/bluefin-gpui/tests/portable.py'
+      - 'apps/bluefin-gpui/site/**'
+      - 'apps/bluefin-gpui/desktop/**'
+permissions:
+  contents: read
+jobs:
+  player:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/bluefin-gpui
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: apps/bluefin-gpui/tests
+      - name: Select the published desktop artifact
+        run: |
+          digest=$(git log -1 --format='%(trailers:key=Desktop-SHA256,valueonly)' | tr -d '\r\n')
+          if [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "BLUEFIN_DESKTOP_SHA256=$digest" >> "$GITHUB_ENV"
+          fi
+      - name: Configure isolated browser tests
+        run: |
+          npm install --no-save --ignore-scripts --no-fund --no-audit playwright@1.66.0
+          npx playwright install firefox
+      - name: Firefox
+        run: node tests/profile-browser.mjs --live firefox
+      - name: Chrome
+        if: ${{ !cancelled() }}
+        run: node tests/profile-browser.mjs --live chrome
+      - name: Safari
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          sudo -n /usr/bin/safaridriver --enable
+          python3 -m venv "$RUNNER_TEMP/safari"
+          "$RUNNER_TEMP/safari/bin/python" -m pip install -q selenium
+          "$RUNNER_TEMP/safari/bin/python" tests/profile-safari.py
+      - name: Verify ZIP and start portable player
+        if: ${{ !cancelled() && env.BLUEFIN_DESKTOP_SHA256 != '' }}
+        run: python3 tests/portable.py --live firefox

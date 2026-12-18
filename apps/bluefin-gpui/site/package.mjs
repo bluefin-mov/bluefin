@@ -52,12 +52,21 @@ for (const name of readdirSync(build, { recursive: true }).sort()) {
   const file = join(build, name)
   if (statSync(file).isFile()) hash.update(name).update('\0').update(createHash('sha256').update(readFileSync(file)).digest())
 }
+const desktop = process.env.BLUEFIN_DESKTOP_DIR
+if (desktop) {
+  for (const name of ['Bluefin.exe','Bluefin-linux','Bluefin-macOS']) {
+    hash.update(name).update(createHash('sha256').update(readFileSync(join(desktop, name))).digest())
+  }
+}
 const id = hash.digest('hex').slice(0, 24)
 renameSync(build, join(stage, 'assets', id))
-writeFileSync(join(stage, 'index.html'), readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id))
+let index = readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id)
+if (!desktop) index = index.replace('download="Bluefin-Desktop.zip" href="/assets/' + id + '/desktop.bin"', 'href="https://bluefin.mov/#desktop"')
+writeFileSync(join(stage, 'index.html'), index)
 copyFileSync('site/_headers', join(stage, '_headers'))
 writeFileSync(join(stage, 'manifest.webmanifest'), JSON.stringify({
   id: '/', name: 'bluefin', short_name: 'bluefin', start_url: '/', scope: '/',
+  related_applications: [{platform:'webapp',url:'https://bluefin.mov/manifest.webmanifest',id:'https://bluefin.mov/'}],
   display: 'standalone', background_color: '#071828', theme_color: '#071828',
   icons: [
     { src: '/assets/' + id + '/icon.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
@@ -65,6 +74,7 @@ writeFileSync(join(stage, 'manifest.webmanifest'), JSON.stringify({
   ]
 }))
 writeFileSync(join(stage, '404.html'), '<!doctype html><title>bluefin</title><a href="/">Open bluefin</a>')
+if (desktop) execFileSync('python3', ['desktop/package.py', stage, desktop, join(stage, 'assets', id, 'desktop.bin')], {stdio:'inherit'})
 for (const file of readdirSync(stage, { recursive: true })) {
   if (statSync(join(stage, file)).size > 25 * 1024 * 1024) throw Error('Cloudflare file limit exceeded by ' + file)
 }

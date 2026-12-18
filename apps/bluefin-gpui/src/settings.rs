@@ -610,15 +610,15 @@ impl Settings {
                     .is_some_and(|e| e.has_attribute("data-installable"))
                 {
                     rows.push(Row::action(
-                        "Add to Home Screen",
-                        "Open bluefin as an app",
+                        "Install & desktop",
+                        "Get the desktop player or install the web app",
                         Op::InstallBrowser,
                     ));
                 }
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
                     "Lock bluefin",
-                    "Require your passkey to reopen this profile",
+                    "Require your passkey or passphrase to reopen",
                     Op::LockBrowser,
                 ));
                 #[cfg(target_family = "wasm")]
