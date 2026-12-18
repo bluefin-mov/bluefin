@@ -84,6 +84,23 @@ fn notice(root: &HtmlElement, message: &str) {
     }
 }
 
+pub(crate) fn airplay(v: &HtmlVideoElement, panel: &HtmlElement) {
+    #[cfg(feature = "static-site")]
+    if super::can_route() {
+        super::route();
+        return;
+    }
+    if method(v, "webkitShowPlaybackTargetPicker").is_none_or(|f| f.call0(v).is_err()) {
+        notice(panel, "Use your device’s output selector for AirPlay.");
+    }
+}
+
+pub(crate) fn room_failed(video: &HtmlVideoElement) {
+    if let Some(root) = panel(video) {
+        notice(&root, "Room unavailable. Tap Rooms to try again.");
+    }
+}
+
 pub(crate) fn pip(v: &HtmlVideoElement, root: &HtmlElement) {
     let video = v.clone();
     let panel = root.clone();
@@ -441,16 +458,7 @@ impl Controls {
                         return;
                     }
                     "airplay" => {
-                        #[cfg(feature = "static-site")]
-                        if super::can_route() {
-                            super::route();
-                            return;
-                        }
-                        if method(&v, "webkitShowPlaybackTargetPicker")
-                            .is_none_or(|f| f.call0(&v).is_err())
-                        {
-                            notice(&panel, "Use your device’s output selector for AirPlay.");
-                        }
+                        airplay(&v, &panel);
                         return;
                     }
                     "match" => Update::AutoView,

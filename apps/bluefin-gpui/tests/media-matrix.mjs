@@ -123,7 +123,18 @@ async function exercise(page, name, shot) {
     if (video) {
       const tv = page.locator('#bf-tv')
       const button = action => tv.locator('.bar [data-action=' + action + ']')
-      await tv.waitFor({state:'visible'})
+      const room = page.locator('#bf-room')
+      const ready = page.locator('#bf-room[data-ready][data-seated]')
+      const decoder = await active.elementHandle()
+      const before = await decoder.evaluate(v => [v.currentTime, v.currentSrc, v.videoWidth / v.videoHeight])
+      const show = async () => {
+        if (await room.evaluate(e => e.hasAttribute('data-idle'))) await tap(193, 319)
+      }
+      const hit = async key => {
+        await show()
+        await room.locator('[data-key=' + key + ']').tap()
+      }
+      await ready.waitFor({ timeout: 18000 })
       const control = async action => {
         if (await tv.evaluate(e => e.hasAttribute('data-away'))) {
           await tv.locator('.picture').tap()
@@ -137,34 +148,84 @@ async function exercise(page, name, shot) {
       assert(!modes.includes('showing'), 'A new profile must start with captions off')
       console.log(name, 'broadcast caption tracks', modes.length)
       if (process.env.BLUEFIN_QA_ROOMS) {
-        const room=page.locator('#bf-room')
-        const decoder=await active.elementHandle()
-        const before=await decoder.evaluate(v=>[v.currentTime,v.currentSrc,v.videoWidth/v.videoHeight])
-        await control('room')
-        await page.locator('#bf-room[data-ready][data-seated]').waitFor({timeout:18000})
         const driver=await room.locator('canvas').getAttribute('data-renderer')
         assert(['webgpu','webgl2'].includes(driver))
         const expected=before[2]<1?'Studio':before[2]<1.56?'Vintage TV':before[2]<2?'OLED':'Cinema'
         assert.equal(await room.locator('.name').textContent(),expected)
         await page.waitForFunction(([m,t])=>!m.paused && m.currentTime>t+.35,[decoder,before[0]])
+        // Freeze before the screenshot. On software adapters a capture
+        // can take longer than the transport's auto-hide interval.
+        await decoder.evaluate(m => m.pause())
+        await show()
+        await page.waitForTimeout(450)
         await shot('room')
-        if (name==='video') {
-          if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(193,319)
-          await room.locator('[data-key=picture]').tap()
-          const choose = room.locator('select[data-key=choose]')
-          await choose.selectOption({ label:'Flat screen' })
-          await page.waitForFunction(()=>document.querySelector('#bf-room .name')?.textContent==='Flat screen')
-          await room.locator('[data-key=match]').tap()
-          await page.waitForFunction(n=>document.querySelector('#bf-room .name')?.textContent===n,expected)
-          assert.equal(await room.locator('[data-key=match]').getAttribute('aria-pressed'),'true')
+        // Exercise real browser hit testing on the video, including when
+        // the browser composites its own decoder behind the room canvas.
+        const input = await page.context().newCDPSession(page)
+        const fingers = async (type, ...xs) => {
+          await input.send('Input.dispatchTouchEvent', {
+            type: 'touch' + type,
+            touchPoints: xs.map((x, id) => ({ x, y: 415, id: id + 1 }))
+          })
+          // Allow the browser to apply pointer capture and present the new
+          // view before sending an independent touch through Playwright.
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())))
         }
+        const offset = page.locator('#bf-room[data-offset]')
+        const scenery = () => page.screenshot({clip: { x: 35, y: 170, width: 315, height: 120 }})
+        await show()
+        const front = await scenery()
+        await fingers('Start', 195)
+        for (const x of [220, 260, 310, 345]) await fingers('Move', x)
+        await fingers('End')
+        await offset.waitFor()
+        await page.waitForTimeout(350)
+        assert(!(await scenery()).equals(front), 'The room did not move behind the controls')
+        await shot('pan')
+        await hit('center')
+        await offset.waitFor({state:'detached'})
+        await fingers('Start', 200)
+        await fingers('Move', 121)
+        await fingers('Cancel')
+        await offset.waitFor()
+        await hit('center')
+        await offset.waitFor({state:'detached'})
+        await fingers('Start', 139, 251)
+        await fingers('Move', 90, 300)
+        await fingers('End')
+        await offset.waitFor()
+        await hit('center')
+        await offset.waitFor({state:'detached'})
+        await show()
+        const choose = room.getByRole('combobox', {name:'Choose room'})
+        await choose.selectOption({ label:'Flat screen' })
+        assert.equal(await room.locator('.name').textContent(),'Flat screen')
+        await hit('picture')
+        await hit('oled')
+        await ready.waitFor()
+        assert.equal(await room.locator('.name').textContent(),'OLED')
+        await hit('picture')
+        await hit('match')
+        await page.waitForFunction(n=>document.querySelector('#bf-room .name')?.textContent===n,expected)
+        assert.equal(await room.locator('[data-key=match]').getAttribute('aria-pressed'),'true')
+        await hit('picture')
+        await hit('play')
+        await page.waitForFunction(m => !m.paused, decoder)
         const mode=await room.evaluate(r=>r.hasAttribute('data-composite')?'compositor':'texture')
         console.log('Room playback',name,driver,mode,expected)
+      }
+      await hit('view')
+      await hit('flat')
+      await room.waitFor({state:'detached'})
+      await tv.waitFor({state:'visible'})
+      if (process.env.BLUEFIN_QA_ROOMS) {
+        await control('room')
+        await ready.waitFor()
         await page.goBack()
         await room.waitFor({state:'detached'})
         await tv.waitFor({state:'visible'})
-        assert(await decoder.evaluate((v,src)=>v.isConnected && !v.paused && v.currentSrc===src,before[1]))
       }
+      assert(await decoder.evaluate((v,src)=>v.isConnected && !v.paused && v.currentSrc===src,before[1]))
       if (name === 'live') {
         // Live playlists can add default tracks after the picture starts.
         // Supply a cue when today's broadcaster has no subtitle rendition.
@@ -256,7 +317,7 @@ async function exercise(page, name, shot) {
       }
       // Exercise the extended canvas used behind mobile browser chrome.
       // A fixed video would drift down by exactly the document scroll.
-      const before = await active.boundingBox()
+      const bounds = await active.boundingBox()
       await page.evaluate(() => {
         const css = document.styleSheets[0]
         for (const rule of [
@@ -270,7 +331,7 @@ async function exercise(page, name, shot) {
       assert.equal(await page.evaluate(() => scrollY), 68)
       const after = await active.boundingBox()
       if (await active.evaluate(m => !m.dataset.bluefinSurface)) {
-        assert(Math.abs(before.y - after.y) <= 2, 'Picture shifted away from the bezel')
+        assert(Math.abs(bounds.y - after.y) <= 2, 'Picture shifted away from the bezel')
       }
       await shot('extended')
       await control('minimize')

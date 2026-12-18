@@ -1,6 +1,6 @@
-//! Opt-in room renderer. The normal player keeps its existing wgpu surface.
-//! A separate, disposable WebGL2 context can hand the same geometry to
-//! XRWebGLLayer. Playback stays on the original HTML media element.
+//! The expanded video player opens a room after the decoder delivers a picture.
+//! The flat player stays available during startup and on unsupported devices.
+//! Both presentations share the original media element.
 use super::*;
 use futures_channel::mpsc::{self, UnboundedSender};
 use futures_util::StreamExt;
@@ -24,6 +24,8 @@ enum Command {
     Ready,
     Restore,
     Close,
+    Failed,
+    Minimize,
     Light(room::Light),
     Backlight(bool),
     Volume(f32),
@@ -45,6 +47,7 @@ struct Scene {
     canvas: HtmlCanvasElement,
     video: HtmlVideoElement,
     screen: bool,
+    primary: bool,
     auto: Cell<bool>,
     song: Option<crate::sing::Screen>,
     media: String,
@@ -75,6 +78,8 @@ struct Scene {
     eye: Cell<[f32; 3]>,
     zoom: Cell<f32>,
     drag: Cell<Option<Drag>>,
+    pull: Cell<Option<(i32, f32)>>,
+    pulled: Cell<bool>,
     pinch: Cell<Option<Pinch>>,
     walk_mode: Cell<bool>,
     activity: Cell<f64>,
@@ -203,6 +208,17 @@ impl Scene {
             } else {
                 "Walk around"
             }));
+        }
+        if let Some(b) = self.button("oled") {
+            flag(&b, "disabled", self.follower());
+            let _ = b.set_attribute(
+                "aria-pressed",
+                if self.kind.get() == 10 {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
         }
         if let Some(b) = self.button("match") {
             let _ = b.set_attribute(
@@ -431,13 +447,29 @@ impl Scene {
                 room_map("still-life.webp"),
             )
             .await;
-            if let (Some(s), Some(bytes)) = (weak.upgrade(), image)
-                && s.finish.get() == Some(id)
+            let Some(s) = weak
+                .upgrade()
+                .filter(|s| !s.closed.get() && s.finish.get() == Some(id))
+            else {
+                return;
+            };
+            if let Some(bytes) = image
                 && let Some(renderer) = s.renderer.borrow_mut().as_mut()
             {
                 renderer.lounge(sky.as_deref(), still.as_deref());
-                renderer.finish(id, &bytes);
+                if !renderer.finish(id, &bytes) {
+                    if s.screen && s.song.is_none() {
+                        let _ = s.tx.unbounded_send(Command::Failed);
+                    } else {
+                        s.status("Couldn’t display that room. Choose another room to retry.");
+                    }
+                    return;
+                }
                 s.wake();
+            } else if s.screen && s.song.is_none() {
+                let _ = s.tx.unbounded_send(Command::Failed);
+            } else {
+                s.status("Room background unavailable. Choose another room to retry.");
             }
         });
     }
@@ -456,7 +488,10 @@ impl Scene {
             });
             self.dirty.set(true);
         }
-        let idle = motion::now() - self.activity.get() > 3250. && self.drag.get().is_none();
+        let idle = motion::now() - self.activity.get() > 3250.
+            && self.drag.get().is_none()
+            && self.pinch.get().is_none()
+            && self.pull.get().is_none();
         if idle
             && !self.root.has_attribute("data-party")
             && !self.root.has_attribute("data-edit")
@@ -505,6 +540,11 @@ impl Scene {
         }
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             self.finish();
+            // Keep the playing picture in the flat player until the initial
+            // panorama exists. Don't briefly flash an unrelated 3D set.
+            if self.primary && !self.root.has_attribute("data-ready") && !renderer.has_panorama() {
+                return;
+            }
             let changed = self.dirty.replace(false);
             if xr.is_some() || changed || (moving && renderer.needs_frame(self)) || renderer.moving
             {
@@ -514,6 +554,7 @@ impl Scene {
                 } else {
                     renderer.flat(self);
                     if !self.root.has_attribute("data-ready") {
+                        self.status("");
                         self.activity.set(motion::now());
                         flag(&self.root, "data-ready", true);
                         let _ = self.tx.unbounded_send(Command::Ready);
@@ -543,6 +584,14 @@ impl Scene {
             (z - forward * b + right * a).clamp(if self.theater() { -0.46 } else { -0.81 }, 1.36),
         ]);
     }
+    fn mark_camera(&self) {
+        let [yaw, pitch] = self.look.get();
+        let offset = yaw.abs() + pitch.abs() + (self.zoom.get() - 1.).abs() > 0.001;
+        flag(&self.root, "data-offset", offset);
+        if offset {
+            flag(&self.root, "data-explored", true);
+        }
+    }
     fn reset(&self) {
         self.look.set([0., 0.]);
         self.eye.set(if self.theater() {
@@ -551,18 +600,64 @@ impl Scene {
             [0., 1.278, 0.13]
         });
         self.zoom.set(1.);
+        self.mark_camera();
         self.pinch.set(None);
         self.drag.set(None);
         self.target.set(0.);
+    }
+    // Only the chevron owns a pull to the mini player. A vertical drag
+    // anywhere on the picture must stay a camera gesture, even near the top.
+    fn pull_player(&self, kind: &str, e: &web_sys::PointerEvent) {
+        let id = e.pointer_id();
+        let y = e.client_y() as f32;
+        if kind == "pointerdown" && e.button() == 0 && self.pull.get().is_none() {
+            if let Some(b) = self.button("minimize") {
+                let _ = b.set_pointer_capture(id);
+            }
+            self.pulled.set(false);
+            self.pull.set(Some((id, y)));
+            return;
+        }
+        let Some((finger, start)) = self.pull.get() else {
+            return;
+        };
+        if id != finger {
+            return;
+        }
+        let distance = (y - start).max(0.);
+        if kind == "pointermove" {
+            if distance > 8. || self.pulled.get() {
+                self.pulled.set(true);
+                if !self.reduced {
+                    flag(&self.root, "data-pulling", true);
+                    let offset = format!("0 {distance}px");
+                    let _ = self.root.style().set_property("translate", &offset);
+                    if self.video.has_attribute("data-room-plane") {
+                        let _ = self.video.style().set_property("translate", &offset);
+                    }
+                }
+            }
+        } else if matches!(kind, "pointerup" | "pointercancel" | "lostpointercapture") {
+            self.pull.set(None);
+            flag(&self.root, "data-pulling", false);
+            let _ = self.root.style().remove_property("translate");
+            let _ = self.video.style().remove_property("translate");
+            if kind == "pointerup"
+                && self.pulled.get()
+                && distance >= (self.canvas.client_height() as f32 * 0.15).clamp(55., 112.)
+            {
+                let _ = self.tx.unbounded_send(Command::Minimize);
+            }
+        }
     }
     fn event(self: &Rc<Self>, event: &web_sys::Event) {
         let kind = event.type_();
         if self.closed.get() {
             return;
         }
-        if kind == "pagehide" || kind == "emptied" {
+        if kind == "pagehide" || kind == "emptied" || kind == "error" {
             party::leave(self);
-            if kind == "emptied" {
+            if kind != "pagehide" {
                 let _ = self.tx.unbounded_send(Command::Close);
             }
             return;
@@ -595,6 +690,17 @@ impl Scene {
         let send = |cmd| {
             let _ = self.tx.unbounded_send(cmd);
         };
+        if key.as_deref() == Some("minimize")
+            && kind != "click"
+            && let Some(e) = event.dyn_ref::<web_sys::PointerEvent>()
+        {
+            self.activity.set(motion::now());
+            self.pull_player(&kind, e);
+            return;
+        }
+        if kind == "lostpointercapture" {
+            return;
+        }
         if key.as_deref() == Some("choose") && kind != "change" {
             // Native menus fire input before change. A sync between them
             // would immediately restore the previous selectedIndex.
@@ -655,9 +761,13 @@ impl Scene {
         if let Some(e) = event.dyn_ref::<web_sys::PointerEvent>()
             && surface
         {
+            event.stop_propagation();
             let id = e.pointer_id();
             let (x, y) = (e.client_x() as f32, e.client_y() as f32);
             if kind == "pointerdown" {
+                if e.button() != 0 {
+                    return;
+                }
                 flag(&self.root, "data-revealed", hidden);
                 let _ = self.canvas.set_pointer_capture(id);
                 if let Some((first, ax, ay, _)) = self.drag.get()
@@ -684,6 +794,13 @@ impl Scene {
                         self.pinch.set(Some(pinch));
                     } else if kind == "pointerup" || kind == "pointercancel" {
                         self.pinch.set(None);
+                        // A pinch can continue straight into a one-finger pan.
+                        if kind == "pointerup"
+                            && let Some(&(other, x, y)) = pinch.fingers.iter().find(|p| p.0 != id)
+                        {
+                            self.drag.set(Some((other, x, y, self.look.get())));
+                            flag(&self.root, "data-revealed", true);
+                        }
                     }
                 }
             } else if let Some((contact, ax, ay, [yaw, pitch])) = self.drag.get()
@@ -696,15 +813,17 @@ impl Scene {
                         .min(self.canvas.client_height())
                         .max(1) as f32
                         * self.zoom.get().sqrt());
-                if kind == "pointermove" {
+                if matches!(kind.as_str(), "pointermove" | "pointerup")
+                    && (ax - x).hypot(ay - y) >= 4.
+                {
                     self.look.set([
                         (yaw - (x - ax) * factor) % std::f32::consts::TAU,
-                        (pitch + (y - ay) * factor).clamp(-1.39, 1.39),
+                        (pitch - (y - ay) * factor).clamp(-1.39, 1.39),
                     ]);
                 }
                 if kind == "pointerup" || kind == "pointercancel" {
                     self.drag.set(None);
-                    if kind == "pointerup" && (ax - x).hypot(ay - y) < 6. {
+                    if kind == "pointerup" && (ax - x).hypot(ay - y) < 4. {
                         if self.root.has_attribute("data-edit") {
                             self.tray("playback");
                         } else if !self.root.has_attribute("data-revealed") {
@@ -713,6 +832,12 @@ impl Scene {
                     }
                 }
             }
+        }
+        // Pointer movement never needs a full transport or menu sync.
+        if surface && kind.starts_with("pointer") {
+            self.mark_camera();
+            self.wake();
+            return;
         }
         if let Some(wheel) = event.dyn_ref::<web_sys::WheelEvent>()
             && surface
@@ -750,6 +875,8 @@ impl Scene {
             && (0.0..e.child_element_count() as f64).contains(&index)
         {
             self.kind.set(index as usize);
+            self.reset();
+            self.tray("playback");
             self.auto.set(false);
             send(Command::Next);
         }
@@ -761,7 +888,23 @@ impl Scene {
                 return;
             }
             match k {
-                "close" => send(Command::Close),
+                "close" | "flat" => send(Command::Close),
+                "minimize" => {
+                    let keyboard = event
+                        .dyn_ref::<web_sys::MouseEvent>()
+                        .is_some_and(|e| e.detail() == 0);
+                    if !self.pulled.replace(false) || keyboard {
+                        send(Command::Minimize);
+                    }
+                }
+                "airplay" => television::airplay(&self.video, &self.root),
+                "oled" if self.screen && self.song.is_none() && !self.follower() => {
+                    self.auto.set(false);
+                    self.kind.set(10);
+                    self.reset();
+                    self.tray("playback");
+                    send(Command::Next);
+                }
                 "picture" | "view" | "lighting" | "volume" => {
                     let active = self.button(k).is_some_and(|b| {
                         b.get_attribute("aria-expanded").as_deref() == Some("true")
@@ -784,7 +927,7 @@ impl Scene {
                     host::presentation::toggle(&self.video)
                 }
                 "fade" => self.auto_dim.set(!self.auto_dim.get()),
-                "home" => self.reset(),
+                "home" | "center" => self.reset(),
                 "walk" if self.party.borrow().is_none() => {
                     self.walk_mode.set(!self.walk_mode.get());
                     self.reset();
@@ -810,6 +953,9 @@ impl Scene {
                 _ => self.shared(k),
             }
         }
+        if matches!(kind.as_str(), "wheel" | "keydown" | "click") {
+            self.mark_camera();
+        }
         if kind != "pointermove" {
             self.sync();
         }
@@ -825,6 +971,7 @@ const ROOT_EVENTS: &[&str] = &[
     "pointermove",
     "pointerup",
     "pointercancel",
+    "lostpointercapture",
     "wheel",
     "keydown",
 ];
@@ -836,6 +983,7 @@ const MEDIA_EVENTS: &[&str] = &[
     "seeked",
     "resize",
     "ended",
+    "error",
     "emptied",
 ];
 pub(super) struct Gallery {
@@ -848,11 +996,23 @@ impl Gallery {
     }
     pub fn open(&self, lamp: [f32; 4], led: bool) -> bool {
         let s = &self.scene;
-        if !s.video.is_connected() || s.closed.get() {
+        if !s.video.is_connected()
+            || s.closed.get()
+            || s.video.error().is_some()
+            || s.video.has_attribute("data-stream-failed")
+            || s.video.get_attribute("data-native-player").as_deref() == Some("inline")
+        {
             return false;
         }
         if s.party.borrow().as_ref().is_some_and(|p| p.follower()) {
             return true;
+        }
+        if s.screen
+            && s.video.controls()
+            && !s.video.has_attribute("data-native-player")
+            && !television::native(&s.video)
+        {
+            s.video.set_controls(false);
         }
         let changed = s.lamp.replace(lamp) != lamp;
         if s.led.replace(led) != led || changed {
@@ -866,6 +1026,7 @@ impl Gallery {
         media: HtmlVideoElement,
         screen: bool,
         record: bool,
+        primary: bool,
         tx: UnboundedSender<Command>,
         cx: &Context<Bluefin>,
     ) -> Option<Self> {
@@ -898,6 +1059,7 @@ impl Gallery {
             canvas,
             video: media.clone(),
             screen,
+            primary,
             media: format!(
                 "{}|{}|{}",
                 screen,
@@ -948,6 +1110,8 @@ impl Gallery {
             eye: Cell::new([0.; 3]),
             zoom: Cell::new(1.),
             drag: Cell::new(None),
+            pull: Cell::new(None),
+            pulled: Cell::new(false),
             pinch: Cell::new(None),
             walk_mode: Cell::new(false),
             activity: Cell::new(motion::now()),
@@ -996,6 +1160,18 @@ impl Gallery {
         d.body()?.append_child(&scene.root).ok()?;
         scene.match_video();
         scene.reset();
+        // A stalled asset request must not trap someone in a loading layer.
+        let loading = Rc::downgrade(&scene);
+        if primary {
+            wasm_bindgen_futures::spawn_local(async move {
+                host::delay(12000).await;
+                if let Some(s) = loading.upgrade()
+                    && !s.root.has_attribute("data-ready")
+                {
+                    let _ = s.tx.unbounded_send(Command::Failed);
+                }
+            });
+        }
         scene.sync();
         let _ = scene.root.focus();
 
@@ -1003,15 +1179,21 @@ impl Gallery {
         let weak = Rc::downgrade(&scene);
         wasm_bindgen_futures::spawn_local(async move {
             let result = async {
-                let kit = cabinets::resource("furnishings.bin").await.ok_or("kit")?;
-                let print = cabinets::resource("nocturne.webp")
-                    .await
-                    .ok_or("painting")?;
-                let model = if screen {
-                    cabinets::model().await.ok_or("model")?
-                } else {
-                    Vec::new()
-                };
+                let (kit, print, model) = futures_util::future::join3(
+                    cabinets::resource("furnishings.bin"),
+                    cabinets::resource("nocturne.webp"),
+                    async {
+                        if screen {
+                            cabinets::model().await
+                        } else {
+                            Some(Vec::new())
+                        }
+                    },
+                )
+                .await;
+                let kit = kit.ok_or("kit")?;
+                let print = print.ok_or("painting")?;
+                let model = model.ok_or("model")?;
                 let s = weak.upgrade().ok_or("closed")?;
                 render::Renderer::new(&s.canvas, kit, model, &print, art.as_deref()).await
             }
@@ -1019,9 +1201,10 @@ impl Gallery {
             let Some(s) = weak.upgrade() else { return };
             if let Ok(renderer) = result {
                 s.renderer.replace(Some(renderer));
-                s.status("");
                 s.wake();
                 xr::detect(&s);
+            } else if s.screen && s.song.is_none() {
+                let _ = s.tx.unbounded_send(Command::Failed);
             } else {
                 s.status("The 3D room couldn’t load. Return to the player and try again.");
             }
@@ -1052,6 +1235,9 @@ impl Drop for Gallery {
             let _ = w.remove_event_listener_with_callback("resize", cb);
             let _ = w.remove_event_listener_with_callback("pagehide", cb);
         }
+        if s.pull.get().is_some() {
+            let _ = s.video.style().remove_property("translate");
+        }
         flag(&s.video, "data-room-plane", false);
         flag(&s.video, "data-edge-light", false);
         let _ = s.video.style().remove_property("--bf-plane");
@@ -1060,7 +1246,42 @@ impl Drop for Gallery {
 }
 
 impl Bluefin {
+    // Opening a room as the player's first view must not add a second
+    // Back step. Entering it explicitly from the flat player still does.
+    #[cfg(feature = "static-site")]
+    pub(super) fn room_separate(&self) -> bool {
+        self.room.gallery.as_ref().is_some_and(|g| !g.scene.primary)
+    }
+
+    pub(super) fn open_video_room(&mut self, cx: &mut Context<Self>) {
+        if self.room.gallery.is_some() {
+            return;
+        }
+        let Some(v) = self.video_element() else {
+            return;
+        };
+        if v.has_attribute("data-plain-player")
+            || v.has_attribute("data-native-player")
+            || v.has_attribute("data-stream-failed")
+            || v.error().is_some()
+            || v.video_width() == 0
+            || v.video_height() == 0
+            || v.ready_state() < 2
+            || v.ended()
+        {
+            return;
+        }
+        if let Some(t) = &self.playing {
+            self.room.select(&t.id, self.picture_aspect());
+        }
+        self.start_room(true, cx);
+    }
+
     pub(super) fn enter_room(&mut self, cx: &mut Context<Self>) {
+        self.start_room(false, cx);
+    }
+
+    fn start_room(&mut self, primary: bool, cx: &mut Context<Self>) {
         if self.room.gallery.is_some() {
             return;
         }
@@ -1077,7 +1298,10 @@ impl Bluefin {
             self.playing.as_ref().is_some_and(Tile::screen_media) || self.sing.has_screen();
         let record = self.music.expanded();
         let (tx, mut rx) = mpsc::unbounded();
-        let Some(gallery) = Gallery::new(self, media, screen, record, tx, cx) else {
+        let Some(gallery) = Gallery::new(self, media.clone(), screen, record, primary, tx, cx)
+        else {
+            flag(&media, "data-plain-player", true);
+            television::room_failed(&media);
             return;
         };
         let weak = Rc::downgrade(&gallery.scene);
@@ -1097,7 +1321,21 @@ impl Bluefin {
                         }
                         match action {
                             Command::Ready => host::television::hide(&scene.video),
-                            Command::Close => ui.room.gallery = None,
+                            Command::Close | Command::Failed => {
+                                if screen {
+                                    flag(&scene.video, "data-plain-player", true);
+                                }
+                                if matches!(action, Command::Failed) {
+                                    television::room_failed(&scene.video);
+                                }
+                                ui.room.gallery = None;
+                            }
+                            Command::Minimize => {
+                                television::collapse(&scene.video);
+                                flag(&scene.video, "data-plain-player", false);
+                                ui.dock_music();
+                                ui.changed(cx);
+                            }
                             Command::Restore => scene.kind.set(if screen {
                                 ui.room.skin_index()
                             } else {

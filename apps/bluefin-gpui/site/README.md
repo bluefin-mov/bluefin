@@ -95,14 +95,20 @@ downgrade transport or bypass the directory removal list.
 
 TV fills the available viewport. Tap to reveal or hide the controls.
 Playback controls fade while you watch. For videos with a duration, use
-the timeline or skip ten seconds in either direction. Swipe horizontally
-to switch TVs or open **TV style** to choose a set and adjust its picture.
-For the 3D tube, choose **Rotate** or **Move**, drag the set, then tap
-**Done**. **Reset** restores the front view. **Lighting** controls the
-room brightness, color and backlight. Tap an open panel's button or
-the picture to return to playback controls.
+the timeline or skip ten seconds in either direction. When the first
+video frame arrives, Bluefin loads the matching interactive room. The
+simple player remains available if the room cannot load.
 
-Pull down to minimize. **Native** opens the system player. The
+Drag anywhere on the picture to look around. Pinch or scroll to zoom.
+Tap **Center** to bring the TV back into view. Tap the room name at the
+top to choose any room, or use **Rooms → OLED** for the waterfront lounge.
+**Rooms → Auto** follows the decoded picture as the source changes.
+Portrait video opens in the studio, classic formats in the den,
+widescreen in OLED and scope formats in the auditorium. **Lighting**
+adjusts brightness, color and backlight.
+
+Tap or pull down on the top left arrow to minimize. **Native** opens
+the system player. The
 inset rectangle beside AirPlay requests Picture in Picture. The four
 corners beside Play toggle full screen with the Bluefin TV.
 Browser support for these presentation modes varies.
@@ -113,17 +119,16 @@ sleeve uses the available cover, with an abstract print for missing art.
 The left knob adjusts volume where supported. Turn **Seek** to move
 through the song. The mini player keeps its standard layout.
 
-Choose **Enter room** on a TV or **Room** on a receiver. Drag from the
-couch to look around. Pinch or scroll to zoom. Under **View**, **Center**
-restores the initial view. Choose **Walk around** for free movement with
-the arrow keys or **Sit down** to return. Choose **Player** or use browser
-Back to leave the room. The same media element keeps playing.
+Choose **Room** on a receiver or **Karaoke room** for a song with timed
+lyrics in Sing. Under **View**, **Walk around** enables movement with the
+arrow keys. Choose **Sit down** to return. **Rear** turns the cabinet.
 
-**TV style** opens the room list. **Auto** follows the decoded picture as
-the source changes. Portrait video opens in the studio, square and classic
-formats in the den, widescreen in the OLED lounge and scope formats in the
-auditorium. A manual selection lasts for the current title. **Rear** turns
-the cabinet. A song with timed lyrics offers **Karaoke room** in Sing.
+**View → Simple player** switches video to a fixed view. Swipe horizontally
+to switch TVs or open **TV style** to adjust the picture. On a tube TV
+choose **Rotate** or **Move**, drag the set and tap **Done**. **Reset**
+restores the front view. Tap **Rooms** to look around again. The same
+media element keeps playing. Browser Back leaves an explicitly opened
+room and returns to the previous player.
 
 The browser uses the shared WebGPU device when available, with a WebGL2
 fallback. **Enter VR** and **View in AR** require WebXR support and frames
@@ -342,7 +347,8 @@ belong to the browser profile. A synced passkey alone cannot recover a
 different browser's private grants.
 
 The [navigation inventory](../NAVIGATION.md) maps shared screens and actions.
-Set `BLUEFIN_QA_ROOMS=1` to include room playback and receiver changes.
+Set `BLUEFIN_QA_ROOMS=1` to test touch panning, cancellation, pinch zoom,
+recentering, room selection, playback continuity and receiver changes.
 Run `node tests/media-matrix.mjs /tmp/bluefin-static` with Playwright and
 Chromium for the opt-in publisher checks. This test contacts public services.
 Schedule gaps, geographic restrictions, codecs and catalog ordering can

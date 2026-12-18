@@ -3152,6 +3152,10 @@ impl Bluefin {
         if !finished && !paused {
             w.request_animation_frame();
         }
+        #[cfg(target_family = "wasm")]
+        if !moving && !self.television && self.playing.as_ref().is_some_and(Tile::screen_media) {
+            self.open_video_room(cx);
+        }
         let tile = self.playing.as_ref().unwrap();
         if tile.shelf == Shelf::Radio {
             return self.receiver(w, cx);
