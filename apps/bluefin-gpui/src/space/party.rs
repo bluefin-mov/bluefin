@@ -8,7 +8,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 pub const COUNT: usize = 5;
 const VOICE: usize = 2400;
 const ACTIONS: [&str; 9] = [
-    "power", "dim", "bright", "color", "auto", "led", "next", "reverse", "match",
+    "power", "dim", "bright", "color", "auto", "reserved", "next", "reverse", "match",
 ];
 type Pose = [f32; 3];
 
@@ -34,7 +34,7 @@ pub struct Party {
     connected: Cell<bool>,
 }
 fn note(s: &Scene, text: &str) {
-    if let Ok(Some(out)) = s.root.query_selector("output") {
+    if let Ok(Some(out)) = s.root.query_selector("aside output") {
         out.set_text_content(Some(text))
     }
 }
@@ -354,7 +354,7 @@ impl Party {
             }
             let light = [5, 6, 7, 8].map(|i| b[i] as f32 / 255.);
             changed |= s.lamp.replace(light) != light;
-            changed |= s.host_led.replace(b[2] != 0) != (b[2] != 0);
+            // Byte 2 is reserved for older peers. Each viewer sets their own brightness.
             changed |= s.kind.replace(b[1] as usize) != b[1] as usize;
             if echo > 0. && echo < now {
                 let sample = ((now - echo) / 2000.).min(0.65);

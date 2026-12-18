@@ -5,6 +5,8 @@
 use super::*;
 #[path = "architecture.rs"]
 mod architecture;
+#[path = "auditorium.rs"]
+mod auditorium;
 #[path = "forms.rs"]
 mod forms;
 pub(super) use forms::Forms;
@@ -130,13 +132,18 @@ impl Mesh {
     }
     // Curved drivers and glassware use planar labels across their faces.
     fn soft(&mut self, c: V, d: V, power: f32, chart: Chart, finish: u32) {
-        if power < 0.6 {
+        if power < 0.6 && !matches!(finish, 224 | 238) {
             self.cushion(c, d, chart);
             return;
         }
         let size = d.map(|r| r * 0.5);
         let signed = |a: f32, b: f32| a.signum() * a.abs().powf(b);
-        self.grid(24, 12, finish, |u, v| {
+        let (cols, rows) = match finish {
+            224 if d[1] < 0.3 => (16, 8),
+            238 => (12, 6),
+            _ => (24, 12),
+        };
+        self.grid(cols, rows, finish, |u, v| {
             let (s, b) = ((u - 0.5) * TAU).sin_cos();
             let (t, a) = ((0.5 - v) * PI).sin_cos();
             let dir = [a * s, t, a * b];
@@ -173,12 +180,12 @@ impl Mesh {
         }
     }
     pub(super) fn interior(&mut self, id: usize, forms: &Forms) {
-        let cinema = id == 4;
+        if id == 4 {
+            return self.movie_house();
+        }
         let oled = id == 5;
         let (x, z, front, back, lo, hi) = if oled {
             (1.78, 1.8, -1.8, 1.25, 0.425, 2.035)
-        } else if cinema {
-            (4.55, 4.88, -4.88, 4.0, 0., 4.55)
         } else {
             (3.05, 2.68, -2.68, 2.63, 0., 3.2)
         };
@@ -280,10 +287,7 @@ impl Mesh {
             self.apartment(forms);
             return;
         }
-        if cinema {
-            self.movie_house();
-            return;
-        }
+
         // Use separate UV islands behind the console so the cupboard does
         // not also appear painted on the plaster when viewed from the side.
         let [l, t, r, b] = [
@@ -783,124 +787,6 @@ impl Mesh {
             }
         }
     }
-    fn movie_house(&mut self) {
-        // Proscenium, fluted side bays, fabric borders and receding rows.
-        let trim = [251., 139., 260., 186.];
-        self.panel(
-            [0., 2.275, -4.88],
-            [9.1, 0., 0.],
-            [0., 4.55, 0.],
-            [222., 116., 408., 193.],
-            MATTE,
-        );
-        self.joinery(
-            [0., 1.54, -2.386],
-            [4.55, 2.34, 0.138],
-            [269., 144., 359., 181.],
-            trim,
-            trim,
-            MATTE,
-        );
-        for k in [-1., 1.] {
-            self.drape([2.858 * k, 1.746, -2.47], 1.167, 3.427, 10);
-            let gold = [254., 129., 277., 134.];
-            self.joinery(
-                [3.958 * k, 1.742, -2.862],
-                [1.151, 3.482, 0.314],
-                [230., 137., 245., 186.],
-                trim,
-                trim,
-                MATTE,
-            );
-            self.soft(
-                [3.915 * k, 1.99, -2.642],
-                [0.166, 0.54, 0.165],
-                0.78,
-                [245., 151., 249., 166.],
-                0x0000bc,
-            );
-            for j in 0..4 {
-                let x = 3.414 + j as f32 * 0.047;
-                self.joinery(
-                    [x * k, 1.74, -2.548],
-                    [0.032, 3.49, 0.092],
-                    gold,
-                    trim,
-                    trim,
-                    POLISH,
-                );
-            }
-        }
-        for (y, h, depth) in [
-            (3.343, 0.27, 0.32),
-            (3.511, 0.1, 0.42),
-            (3.625, 0.123, 0.534),
-        ] {
-            self.joinery(
-                [0., y, -2.481],
-                [9.1, h, depth],
-                [253., 123., 376., 134.],
-                trim,
-                trim,
-                POLISH,
-            );
-        }
-        self.joinery(
-            [0., 0.13, -2.424],
-            [8.44, 0.26, 0.56],
-            [267., 186., 359., 190.],
-            trim,
-            trim,
-            MATTE,
-        );
-        // Upholstered backs are independent solids with a centre aisle.
-        for row in 0..5 {
-            let z = -1.04 + row as f32 * 1.08;
-            let rise = 0.026 + row as f32 * 0.15;
-            let carpet = [293., 277., 348., 296.];
-            self.joinery(
-                [0., rise * 0.5, z],
-                [7.74, rise, 1.075],
-                carpet,
-                carpet,
-                carpet,
-                MATTE,
-            );
-            for side in [-1., 1.] {
-                let strip = [295., 241., 307., 244.];
-                self.joinery(
-                    [side * 0.238, rise + 0.003, z + 0.426],
-                    [0.146, 0.008, 0.048],
-                    strip,
-                    strip,
-                    strip,
-                    0x0000bc,
-                );
-                for seat in 0..4 {
-                    let x = side * (0.77 + seat as f32 * 0.85);
-                    let z = -1.04 + row as f32 * 1.08;
-                    let y = 0.12 + row as f32 * 0.15;
-                    let cloth = [113., 235., 149., 263.];
-                    self.soft([x, y, z], [0.797, 0.22, 0.71], 0.44, cloth, MATTE);
-                    self.soft(
-                        [x, y + 0.288, z + 0.26],
-                        [0.807, 0.762, 0.199],
-                        0.37,
-                        cloth,
-                        MATTE,
-                    );
-                    self.joinery(
-                        [x + 0.407, y + 0.05, z],
-                        [0.071, 0.18, 0.7],
-                        [164., 249., 180., 274.],
-                        cloth,
-                        trim,
-                        MATTE,
-                    );
-                }
-            }
-        }
-    }
     // The photograph has specular highlights baked into the loudspeaker.
     // Turn each driver from a radial profile instead. The flared cone sits
     // behind the rubber roll, so it also occludes correctly from the side.
@@ -1055,23 +941,25 @@ impl Mesh {
                 wood,
                 wood,
                 wood,
-                MATTE,
+                235,
             );
             for j in 0..13 {
-                // Individual battens. Map the actual illuminated reveal onto each lip.
+                // The slatted wall is solid walnut. The recessed backing and
+                // the projecting battens must not inherit the photo's glow.
                 let x = 1.17 + 0.048 * j as f32;
-                let u = 315. + k * (98. + 4.52 * j as f32);
-                let sample = [u - 1., 91., u + 1., 193.];
-                let f = if j < 3 || j >= 10 { sample } else { wood };
                 self.joinery(
                     [x * k, 1.23, -1.656],
                     [0.03, 1.607, 0.042],
-                    f,
-                    wood,
-                    wood,
-                    MATTE,
+                    [0.; 4],
+                    [0.; 4],
+                    [0.; 4],
+                    234,
                 );
             }
+            // A narrow, recessed profile over the slats. The return runs
+            // toward the viewer, joining the long side-wall cove.
+            self.stock([1.462 * k, 1.986, -1.627], [0.637, 0.013, 0.018], 233);
+            self.stock([1.647 * k, 1.998, -1.48], [0.013, 0.013, 0.30], 233);
             self.loudspeaker(k * 1.246);
             let leather = if k < 0. {
                 [230., 277., 299., 291.]

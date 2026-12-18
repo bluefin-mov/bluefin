@@ -172,6 +172,199 @@ void main(){
     vec2 path=vec2(shift.x*cs-shift.z*sn,-shift.y)*.031*ratio/max(ratio.x,ratio.y);
     vec2 beamUV=m==26&&curved?base.rg+path:uv;
     float fieldPitch=length(vec2(dFdx(beamUV.y),dFdy(beamUV.y)));
+    // The light guides stay fixed to the lower rail and the two upper returns.
+    if (m==56 || (finishId==10 && m==52 && int(base.b*255.+.5)==233)) {
+        if (!led) {color=vec4(.035,.038,.041,1.);return;}
+        if (!hasPicture) {
+            float transmit=min(.98,.83*sqrt(amplitude));
+            color=vec4(.0,.0,.0,1.-transmit);return;
+        }
+        float col=.5+.5*p.x/max(.02,abs(p.x));
+        vec2 anchor=vec2(col,.022+.17*clamp((abs(p.x)-1.14)/.64,0.,1.));
+        vec2 axis=vec2(0.,.038);
+        if (m==56) {
+            anchor=vec2(uv.x,1.);
+            axis=vec2(.027,0.);
+        }
+        vec3 emissionRGB=vec3(0.);
+        for (int j=-2;j<=2;j++) {
+            vec2 at=anchor+axis*float(j);
+            vec3 sampleRGB=textureLod(decoder,clamp(at,vec2(.022),vec2(.978)),0.).rgb;
+            vec3 middle=textureLod(decoder,clamp(.68*at+.16,vec2(0.),vec2(1.)),0.).rgb;
+            emissionRGB+=mix(sampleRGB*sampleRGB,middle*middle,.6*(1.-smoothstep(.0,.10,length(sampleRGB))));
+        }
+        emissionRGB*=.31*amplitude;
+        color=vec4(sqrt(emissionRGB/(1.+.55*emissionRGB)),1.);return;
+    }
+    if (auditorium && (m==52 || m==54 || m==55)) {
+        // The room sees the front of a large diffuse screen. There are
+        // no perimeter LEDs or illuminated borders behind a projection.
+        int finish=int(base.b*255.+.5);
+        vec3 lens=vec3(0.,3.27,3.596);
+        vec3 centre=vec3(0.,1.79,-2.31);
+        vec2 halfSize=stripBox.zw*.5;
+        float opening=feet.x;
+        float shutter=feet.y;
+        vec3 film=vec3(.3,.33,.37);
+        if (hasPicture) {
+            film=mix(mix(cell0,cell3,.5),mix(cell2,cell5,.5),smoothstep(-2.5,2.5,p.x))*.56+(cell1+cell4)*.22;
+        }
+        // Each material receives its own baked occlusion and direct irradiance.
+        vec4 energy=transport*transport;
+        energy=energy/max(vec4(.025),1.-energy);
+        float patternNoise=noise(floor((p.xy+p.z*vec2(.33,.76))*864.));
+        float sheen=pow(1.-abs(clamp(dot(N,V),-1.,1.)),3.);
+        vec3 pigment=vec3(.137,.083,.068);
+        vec3 selfLight=vec3(0.);
+        float metal=0.;
+        if (finish==224) {
+            vec3 mohair=samplePlate(vec2(.507,.005)+uv*vec2(.486,.489));
+            // On the crown use the cloth's horizontal graiN. Front UVs
+            // become nearly edge-on here and would smear the fabric.
+            vec3 pile=samplePlate(vec2(.62,.22)+fract((p.xz+p.y*vec2(.1,.45))*.96)*.18);
+            pigment=mix(mohair,pile*1.21,smoothstep(.28,.87,abs(N.y)))*(.98+.16*patternNoise+.32*sheen);
+        } else if (finish==238 || finish==239) {
+            pigment=samplePlate(vec2(.704,.115)+uv*.117)*.67;
+            metal=.09;
+        } else if (finish==236) {
+            pigment=samplePlate(vec2(.004,.506)+.488*vec2(fract(uv.x*8.),1.-uv.y));
+            metal=.23* pigment.r;
+        } else if (finish==237) {
+            vec3 drape=samplePlate(vec2(.01,.05)+vec2(uv.y*.27,uv.x*.381));
+            pigment=drape*(.54+.68*max(0.,N.z));
+        } else if (finish==225) {
+            vec2 gilt=vec2(.008+.48*fract((p.y+p.z+p.x*.27)*.7),.507+.014*fract(p.x*5.));
+            vec3 patina=samplePlate(gilt);
+            float edge=pow(1.-abs(clamp(dot(N,V),-1.,1.)),2.);
+            pigment=mix(vec3(.64,.382,.149),patina,.41)*(.78+.46*edge+.18*patternNoise);
+            metal=.46;
+        } else if (finish==226) {
+            float weave=cos((p.x+p.z)*48.)*cos((p.x-p.z)*48.);
+            pigment=vec3(.23,.065,.053)*(.73+.16*weave+.21*patternNoise);
+        } else if (finish==227) {
+            pigment=vec3(.024,.018,.022);
+        } else if (finish==228) {
+            float along=p.x+p.z;
+            vec2 wallGrid=vec2(fract(along*.643),clamp(1.-p.y/4.6,0.,1.));
+            pigment=samplePlate(vec2(.504,.505)+wallGrid*.49)*.81;
+            metal=.22*smoothstep(.18,.55,pigment.g);
+        } else if (finish==232) {
+            vec2 moulding=vec2(fract((p.x+p.z)*.93),fract(p.y*.54+p.z*.62));
+            vec3 walnut=samplePlate(vec2(.504,.505)+vec2(.016,.48)*moulding);
+            pigment=mix(walnut*.81,vec3(.215,.147,.119),smoothstep(4.38,4.50,p.y));
+        } else if (finish==229) {
+            float opal=abs(dot(N,V));
+            float pilot=(1.-smoothstep(3.,4.,p.y))*(.051+.19*opal*opal);
+            selfLight=vec3(1.,.56,.216)*(pilot+lamp.w*(1.62+.75*opal));
+        } else if (finish==230) {
+            selfLight=vec3(.31,.093,.013);
+        } else if (finish==231) {
+            // Look back through a frosted projection port. Only fragments
+            // on the small lens sample the reversed picture, on the GPU.
+            vec2 q=(p.xy-lens.xy)/.154;
+            vec3 portColor=film;
+            if (hasPicture) {
+                portColor=vec3(0.);
+                for (int j=-1;j<=1;j++) {
+                    for (int k=-1;k<=1;k++) {
+                        vec2 st=.5+q*vec2(.44,-.44)+.087*vec2(float(j),float(k));
+                        portColor+=textureLod(decoder,clamp(st,vec2(.01),vec2(.99)),0.).rgb/9.;
+                    }
+                }
+            }
+            selfLight=(portColor*1.78+.087)*shutter*(1.-.44*dot(q,q));
+        }
+        vec3 wallLamp=vec3(sign(p.x)*3.915,1.99,-2.015);
+        vec3 ceilingLamp=vec3(sign(p.x)*.92,4.43,.53);
+        vec3 d=normalize(centre-p);
+        float solid=halfSize.x*halfSize.y/(.15+dot(centre-p,centre-p));
+        float reception=clamp(energy.z*.85+max(dot(N,d),0.)*solid*max(0.,-d.z),0.,1.8);
+        float bounce=amplitude*shutter*opening*min(1.,halfSize.x*halfSize.y*.51);
+        vec3 house=tint*lamp.w*(.17+min(2.9,energy.x)*1.5);
+        vec3 stage=pigment*pigment*(house+.015+film*(reception*1.55+.029)*bounce);
+        stage+=metal*(tint*lamp.w*(.29*pow(max(0.,dot(reflect(-V,N),normalize(wallLamp-p))),18.)+.15*pow(max(0.,dot(reflect(-V,N),normalize(ceilingLamp-p))),32.))+.028*film*bounce);
+        // Low amber pilot lamps remain on after the main house cue.
+        if (finish==225 || finish==236 || finish==228 || finish==232) {
+            float trim=exp(-abs(p.y-3.72)*4.2)+.39*exp(-abs(p.y-1.17)*5.);
+            float shaft=exp(-abs(abs(p.x)-3.91)*3.2);
+            vec3 sideLamp=vec3(4.34,2.226,.565+clamp(round((p.z-.565)/1.99),-1.,1.)*1.99);
+            vec3 rearLamp=vec3(1.39+2.45*step(2.615,abs(p.x)),2.24,3.89);
+            vec3 atWall=vec3(abs(p.x),p.yz);
+            float range=min(distance(wallLamp,p),min(distance(atWall,sideLamp),distance(atWall,rearLamp)));
+            float local=.28/(1.+22.*range*range);
+            stage+=pigment*pigment*vec3(1.,.59,.27)*(.045+.17*trim+.17*shaft+local);
+            stage+=vec3(1.,.46,.16)*(.092*local+metal*.09*sheen);
+        }
+        if (m==54 || finish==237) {
+            // Keep the material attached to its moving seam. Falloff is
+            // evaluated in metres so the fabric moves through the light.
+            vec2 woven=vec2(.004,.004)+uv*.492;
+            vec3 cloth=samplePlate(woven);
+            float foot=exp(-1.6*max(0.,p.y-.3));
+            float graze=.22+.78*max(0.,N.z-.37*sign(p.x)*N.x);
+            float key=.58+.42*cos(4.1*p.x+.2*p.y);
+            float fall=.36+.66*foot+.67*key;
+            vec3 wash=(.089+lamp.w*(.86+.37*(1.-opening)))*vec3(1.,.75,.59);
+            vec3 diffuse=(wash*fall+.22*film*bounce)*(.4+.60*graze);
+            if (m==54) {
+                stage=cloth*cloth*diffuse+cloth*(.011+.049*sheen);
+            } else {
+                stage=pigment*pigment*diffuse*(.55+.45*max(0.,N.z));
+            }
+        }
+        if (m==55) {stage=vec3(.00056,.00036,.00046)*(.21+lamp.w);}
+        // Clip the eye segment against the six planes of the projector
+        // frustum. Its length in the haze is the single-scattering weight.
+        vec3 extent=centre-lens;
+        vec3 ray=p-eye;
+        vec3 rel=eye-lens;
+        float low=0.;
+        float high=1.;
+        for (int j=0;j<6;j++) {
+            vec3 plane=vec3(0.,0.,-1.);
+            float bias=0.;
+            if (j==1) {plane.z=1.;bias=-extent.z;}
+            if (j>1) {
+                vec2 dir=vec2(1.,0.);
+                if (j>=4) {dir=vec2(0.,1.);}
+                float spread=dot(dir,halfSize);
+                if (j==3 || j==5) {dir=-dir;}
+                plane=vec3(dir,(spread-dot(dir,extent.xy))/extent.z);
+            }
+            float dist=dot(plane,rel)+bias;
+            float rate=dot(plane,ray);
+            if (rate>.00001) {low=max(low,-dist/rate);}
+            else if (rate<-.00001) {high=min(high,-dist/rate);}
+            else if (dist<0.) {high=-1.;}
+        }
+        float thickness=max(0.,high-low)*length(ray);
+        float aim=max(.0,dot(-V,normalize(lens-eye)));
+        float forward=pow(aim,38.);
+        vec3 haze=(film+.037)*shutter*(thickness*(.0048+.036*forward)+.082*pow(aim,125.));
+        // A cross-lit nap catches highlights along the top of each seat.
+        if (finish==224) {
+            float crown=max(0.,N.y-.27*N.z);
+            stage+=film*bounce*(.003+.039*crown*crown+.017*sheen)*(.27+.73*reception);
+        }
+        if (finish==238 || finish==239) {
+            stage+=vec3(.073,.023,.024)*(.3+lamp.w)*(.16+.94*sheen);
+        }
+        if (finish==230) {stage+=vec3(.18,.074,.016);}
+        if (finish==229) {stage+=vec3(.082,.046,.021)*max(0.,N.y);}
+        float radius=length((p.xy-lens.xy)/.154);
+        if (p.z>3.56 && radius<2.1) {
+            float ring=exp(-abs(radius-1.11)*92.)+.38*exp(-abs(radius-1.31)*64.);
+            stage+=(film+.16)*(.082*ring+.024*exp(-radius*radius))*shutter;
+        }
+        stage+=selfLight+haze;
+        // Compositor-only streams keep the native picture. Admit a faint
+        // diffuse wash on nearby seats, away from the screen surround.
+        float through=0.;
+        if (!hasPicture && composite && p.z>-.9 && p.z<eye.z && finish==224) {
+            through=min(.16,.08*reception*bounce);
+        }
+        color=vec4(sqrt(stage/(1.+stage*.67))*(1.-through),1.-through);return;
+    }
     if(m==53){
         vec3 view=textureLod(waterfront,uv,0.).rgb;
         // High transmission head-on and increasing Fresnel loss at grazing angles.
@@ -436,7 +629,7 @@ void main(){
             vec3 pos=eye+viewRay*((center.z-eye.z)/viewRay.z);
             vec2 border=abs((pos.xy-center.xy)/size)-.5;
             float outer=1.-smoothstep(.56,.627,max(border.y,border.x*.91));
-            spillMask=outer*smoothstep(.001,.021,max(border.x,border.y));
+            spillMask=outer*smoothstep(.001,.021,max(border.x,border.y))*sqrt(amplitude);
         }
         if(finish>=195 && finish<=200){
             float wall=step(.5,abs(N.x));
@@ -526,7 +719,7 @@ void main(){
                 flux+=paint*paint*(ledFlux*.8+edgeLight*.51*min(indirect.w,1.6));
             }
             float coveDist=length(vec2(min(abs(abs(p.x)-1.646),abs(p.z-1.194)),p.y-1.998));
-            float trimMask=spillMask*(finish==199?.90:.21/(1.+103.*coveDist*coveDist));
+            float trimMask=min(.97,spillMask*(finish==199?.90:.21/(1.+103.*coveDist*coveDist)));
             color=vec4(sqrt(flux/(1.+flux*.69))*(1.-trimMask),1.-trimMask);return;
         }
         if(finish==191 || finish==192 || finish==193){brightness=.24+1.61*paths.x;}
@@ -855,9 +1048,25 @@ void main(){
                     vec3 spill=edgeLight;
                     room+=spill*falloff*(.09+photo*.14)*(1.-smoothstep(.27,.47,distance));
                 }else if(composite){
-                    float through=.62*falloff*(1.-smoothstep(.12,.32,distance));
+                    float through=min(.94,(finishId<=6 || (finishId==7 && stripBox.y<-.14) ? .26:.62)*sqrt(amplitude))*falloff*(1.-smoothstep(.12,.32,distance));
                     color=vec4(sqrt(room)*(1.-through*.48),1.-through);return;
                 }
+            }
+        }
+        if (finish==234 || finish==235) {
+            // Quarter-sawn walnut, with a deep shadow between the battens.
+            float lip=step(234.5,float(finish));
+            float boardNumber=floor((abs(p.x)-1.146)/.048);
+            vec2 st=fract(vec2((p.x+p.z*.2)*.42+boardNumber*.271,p.y*.42+boardNumber*.057));
+            vec3 fibres=textureLod(timber,vec2(st.x,.002+st.y*.327),0.).rgb;
+            vec3 albedo=vec3(.19,.098,.051)+fibres*vec3(.64,.45,.34);
+            float recess=(1.-.85*lip)*(.37+.63*max(0.,N.z));
+            float falloff=exp(-17.*abs(p.y-1.986));
+            float edge=pow(1.-min(1.,abs(dot(N,V))),4.);
+            vec3 direct=lamp.rgb*lamp.w*(.18+1.55*min(1.,indirect.x))+.055;
+            room=albedo*albedo*direct*recess;
+            if (hasPicture) {
+                room+=edgeLight*recess*(.012+falloff*(.27+.36*edge)+albedo*.17);
             }
         }
         float lower=exp(-abs(p.y-.502)*32.)*step(p.z,-1.15);
@@ -999,22 +1208,12 @@ void main(){
             incident+=reflected*reflected*(.26+.48*max(0.,N.y-N.z));
         }
     }
-    if(auditorium && finishId==4 && !cabinet && p.z<.45 && (p.z< -2.06 || p.y>2.85 || abs(p.x)>2.88)){
-        // Reproject the offline camera into stationary world coordinates.
-        vec2 uv0=vec2(.5)+vec2(p.x,(1.54-p.y)/2.25)*(.479/max(.01,.48-p.z));
-        float frame=(1.-smoothstep(.47,.507,abs(uv0.x-.5)))*(1.-smoothstep(.47,.5,abs(uv0.y-.5)));
-        vec3 film=texture(interiorMap,uv0).rgb;
-        float mask=frame*(1.-smoothstep(.579,.6,uv0.y));
-        vec3 lit=film*film*(.08+lamp.w*vec3(1.56,1.46,1.35))*(.75+.45*lamp.rgb);
-        a*=1.-mask*.74;
-        emission+=lit*mask;
-    }
-    if(led&&hasPicture&&!cabinet){
-        vec2 q=auditorium?vec2(p.x/4.4+.5,.5-(p.y-1.54)/2.2):vec2(p.x*.56+.5,1.-(p.y-.715)*1.21);
-        vec2 edge=clamp(q,.04,.96);
-        vec3 lightColor=textureLod(decoder,edge,0.).rgb;
-        float falloff=blob((q-edge)*4.)*blob(vec2(p.z+2.,0.)*2.4);
-        incident+=3.7*lightColor*lightColor*falloff;
+    if(cabinet && hasPicture && led && !auditorium && m!=30){
+        vec3 rim=textureLod(decoder,vec2(clamp(.5+p.x/max(.1,panelBox.w),.08,.92),.94),0.).rgb;
+        float polish=m==22?.059:.01;
+        float reflected=pow(1.-min(1.,abs(dot(N,V))),2.);
+        emission+=rim*rim*(polish*(.18+.82*reflected))*amplitude;
+        incident+=amplitude*vec3(.082,.074,.066);
     }
     float occlusion=max(.035,floorAO);
     vec3 linear=(a*a*incident+shine*l.y*lamp.w*tint)*occlusion+emission;

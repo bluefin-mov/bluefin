@@ -128,21 +128,19 @@ video frame arrives, Bluefin loads the matching interactive room. The
 fixed view plays while the room loads and remains available on failure.
 Choose **Cancel 3D** to keep the fixed view. **Rooms** retries the room.
 
-Drag anywhere on the picture to look around. Pinch or scroll to zoom.
-Tap **Center** to bring the TV back into view. Tap the room name at the
-top to choose a TV, or use **Rooms → City OLED** and **Rooms → ’70s den**.
-In City OLED, **View → City view** turns toward the window.
-**Rooms → Auto** follows the decoded picture as the source changes.
-Portrait video opens in the studio, classic formats in the den,
-widescreen in OLED and scope formats in the auditorium. **Lighting**
-adjusts brightness, color and backlight.
+Drag the picture to look around without revealing the controls. Pinch
+or scroll to zoom. Tap once to show the controls and again to hide them.
+Choose **Center** to face the screen. Open **Rooms** to change the set.
 
-In the simple TV player, turn on **Lighting → Backlight** to match the
-surrounding wall and console to the picture. The wall diffuses each edge
-while a polished surface reflects the lower picture. Bluefin skips encoded
-black bars when the browser allows pixel access. For display-only streams,
-the browser projects the outer edges directly without reading them. Video
-that blocks compositing can play without the effect.
+**Automatic** opens TV episodes and live channels in **’70s den**, and
+movies in **City OLED**. The video determines the screen dimensions.
+Changing quality or picture shape keeps the selected room. In City OLED,
+**View → City view** turns toward the windows.
+
+In **Movie theater**, the curtains open to the picture edges. The house
+lights dim in stages while the aisle markers stay lit. Look behind you
+to see the projection booth. Reduced motion skips the curtain animation.
+The simpler player can display a fixed view of the same set.
 
 Tap or pull down on the top left arrow to minimize. **Native** opens
 the system player. The
@@ -173,17 +171,19 @@ fallback. **Enter VR** and **View in AR** require WebXR support and frames
 the browser can put on a texture. Some streams require the browser's own
 video surface. The AR view places the cabinet in front of you.
 
-**Lighting** adjusts virtual lights. **Daylight** follows local time.
-**Auto dim** lowers the room light during playback and restores it when
-paused. **Video LEDs** uses colors from the picture edges. In the OLED
-lounge the coves, fluted panels and low console share that control.
-With the lights and LEDs off, the picture still lights the room. The OLED
-ceiling, furniture and floor respond independently to six regions of the
-picture. Exterior lighting follows the local clock without requesting
-location access. Room controls leave the city lights alone. When
-the browser restricts frame access, **Edge glow** uses a browser filter
-on the original picture where supported. Independent strip colors require
-access to the video texture. These controls do not operate physical lights.
+**Lighting** adjusts the room lights and color. **Auto dim** lowers
+the house lights for playback and restores them on pause. A separate
+slider sets picture lighting for this TV during the session. **Video LEDs**
+follows the picture edges on flat panels, including the lower rail and
+side coves in City OLED. **Tube glow** adjusts the light from a CRT and
+its softer rear spill. **Screen bounce** adjusts the light reflected
+from the theater screen. The controls affect the virtual rooms only.
+
+The city lights follow local time independently of the room dimmer.
+If the browser only allows display of a stream, Bluefin uses its native
+video surface and a compositor filter where available. Some effects,
+including a mirrored picture in the projector lens, need a readable
+video texture.
 
 ### Watch together
 

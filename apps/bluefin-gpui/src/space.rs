@@ -63,6 +63,13 @@ struct Interior {
 }
 impl Interior {
     async fn load(id: usize, vintage: bool) -> Option<Self> {
+        let optional = |needed, name| async move {
+            if needed {
+                cabinets::resource(name).await.map(Some)
+            } else {
+                Some(None)
+            }
+        };
         let plate = cabinets::resource(
             [
                 "den-360.webp",
@@ -73,13 +80,6 @@ impl Interior {
                 "oled-360.webp",
             ][id],
         );
-        let optional = |needed, name| async move {
-            if needed {
-                cabinets::resource(name).await.map(Some)
-            } else {
-                Some(None)
-            }
-        };
         let (plate, sky, still, vintage) = futures_util::future::join4(
             plate,
             optional(matches!(id, 2 | 5), "waterfront.webp"),
@@ -103,6 +103,8 @@ struct Scene {
     #[cfg(feature = "static-site")]
     primary: bool,
     auto: Cell<bool>,
+    preferred: usize,
+    tap: Cell<bool>,
     song: Option<crate::sing::Screen>,
     media: String,
     party: RefCell<Option<Rc<party::Party>>>,
@@ -121,7 +123,6 @@ struct Scene {
     daylight: Cell<[f32; 4]>,
     lamp: Cell<[f32; 4]>,
     leds: Cell<room::VideoLeds>,
-    host_led: Cell<bool>,
     faded: Cell<f32>,
     auto_dim: Cell<bool>,
     auto_white: Cell<bool>,
@@ -157,14 +158,10 @@ impl Scene {
         }
     }
     fn backlight(&self) -> bool {
-        if !self.screen || self.song.is_some() {
-            return false;
-        }
-        if self.follower() {
-            self.host_led.get()
-        } else {
-            self.leds.get().enabled(self.kind.get())
-        }
+        self.screen && self.song.is_none()
+    }
+    fn tube(&self) -> bool {
+        self.screen && matches!(self.kind.get(), 0 | 5..=8)
     }
     fn darkened(&self) -> bool {
         self.auto_dim.get() && self.screen && self.faded.get() == 0.
@@ -174,8 +171,25 @@ impl Scene {
         light[3] = self.faded.get();
         light
     }
+    // The projector replaces the cabinet, so its unused foot shadow
+    // uniform carries the track and dowser positions in both backends.
+    fn show_cues(&self) -> [f32; 4] {
+        let elapsed = (motion::now() - self.entered.get()) as f32;
+        let ramp = |start: f32, length: f32| {
+            let t = if self.reduced {
+                1.
+            } else {
+                ((elapsed - start) / length).clamp(0., 1.)
+            };
+            t * t * (3. - 2. * t)
+        };
+        [ramp(140., 1950.), ramp(280., 1400.), 0., 0.]
+    }
     fn meter(&self) -> f32 {
-        if self.screen || self.video.paused() || self.video.muted() || self.reduced {
+        if self.screen {
+            // The receiver meter and the video light gain share a uniform.
+            f32::from(self.leds.get().level(self.kind.get())) / 50.
+        } else if self.video.paused() || self.video.muted() || self.reduced {
             0.
         } else {
             crate::receiver::instruments::simulated(motion::now(), self.video.volume() as f32)[0]
@@ -183,9 +197,7 @@ impl Scene {
     }
     fn match_video(&self) {
         if self.auto.get() && self.screen && !self.follower() && self.video.video_height() > 0 {
-            let ratio = self.video.video_width() as f32 / self.video.video_height() as f32;
-            let index = room::Room::auto_index(ratio);
-            self.kind.set(if index == 1 { 10 } else { index });
+            self.kind.set(self.preferred);
         }
     }
     fn lyrics(&self) {
@@ -354,14 +366,15 @@ impl Scene {
                 },
             );
         }
-        for key in ["play", "rewind", "forward", "native", "led"] {
+        for key in ["play", "rewind", "forward", "native"] {
             if let Some(b) = self.button(key) {
                 flag(&b, "disabled", follower);
             }
         }
-        if let Ok(Some(input)) = self.root.query_selector("input[type=range]") {
+        if let Ok(Some(input)) = self.root.query_selector(".seek input[type=range]") {
             flag(&input, "disabled", follower);
         }
+        self.sync_led();
         flag(&self.root, "data-paused", self.video.paused());
         flag(
             &self.root,
@@ -378,7 +391,10 @@ impl Scene {
         television::update_time(&self.root, &self.video);
         for (key, disabled) in [
             ("dim", self.lamp.get()[3] <= 0. || self.darkened()),
-            ("bright", self.lamp.get()[3] >= 1. && (!self.auto_dim.get() || self.faded.get() >= 1.)),
+            (
+                "bright",
+                self.lamp.get()[3] >= 1. && (!self.auto_dim.get() || self.faded.get() >= 1.),
+            ),
         ] {
             if let Some(b) = self.button(key) {
                 flag(&b, "disabled", disabled);
@@ -388,7 +404,6 @@ impl Scene {
             ("cc", self.video.has_attribute("data-cc-active")),
             ("lines", self.lines.get()),
             ("curve", self.curve.get()),
-            ("led", self.backlight()),
             ("fade", self.auto_dim.get()),
             ("auto", self.auto_white.get()),
             ("power", self.lamp.get()[3] > 0. && !self.darkened()),
@@ -396,6 +411,30 @@ impl Scene {
             if let Some(b) = self.button(key) {
                 let _ = b.set_attribute("aria-pressed", if on { "true" } else { "false" });
             }
+        }
+    }
+    fn sync_led(&self) {
+        if !self.screen {
+            return;
+        }
+        if let Ok(Some(title)) = self.root.query_selector("#room-lighting label") {
+            title.set_text_content(Some(if self.theater() {
+                "Screen bounce"
+            } else if self.tube() {
+                "Tube glow"
+            } else {
+                "Video LEDs"
+            }));
+        }
+        let value = self.leds.get().level(self.kind.get());
+        if let Ok(Some(input)) = self.root.query_selector("#room-lighting input")
+            && let Some(slider) = input.dyn_ref::<web_sys::HtmlInputElement>()
+        {
+            slider.set_disabled(!self.backlight());
+            slider.set_value_as_number(f64::from(value));
+        }
+        if let Ok(Some(label)) = self.root.query_selector("#room-lighting output") {
+            label.set_text_content(Some(&format!("{value}%")));
         }
     }
     fn shared(&self, k: &str) {
@@ -444,12 +483,6 @@ impl Scene {
             }
             "bright" => send(Command::Light(Brighter)),
             "dim" => send(Command::Light(Dim)),
-            "led" if self.screen && !self.follower() => {
-                let mut lights = self.leds.get();
-                lights.toggle(self.kind.get());
-                self.leds.set(lights);
-                send(Command::Backlight(lights));
-            }
             _ => (),
         }
     }
@@ -564,7 +597,6 @@ impl Scene {
             && !self.root.has_attribute("data-hover")
             && !self.root.has_attribute("data-seek")
             && !self.root.has_attribute("data-idle")
-            && !self.video.paused()
         {
             let _ = self.root.set_attribute("data-idle", "");
         }
@@ -574,8 +606,14 @@ impl Scene {
             && self.root.has_attribute("data-ready")
             && motion::now() - self.entered.get() > 480.
             && !self.video.paused();
+        let presenting = self.theater() && self.show_cues()[0] < 1.;
+        if presenting {
+            self.dirty.set(true);
+        }
         let target = if !dim {
             1.
+        } else if self.theater() && self.show_cues()[0] < 0.72 {
+            0.45
         } else if self.screen && self.song.is_none() {
             0.
         } else {
@@ -635,7 +673,14 @@ impl Scene {
                 }
             }
         }
-        if fading || moving || delta.abs() > 0.0001 || (!self.video.paused() && !idle) {
+        if presenting
+            || fading
+            || moving
+            || delta.abs() > 0.0001
+            || (!idle
+                && !self.root.has_attribute("data-idle")
+                && !self.root.has_attribute("data-edit"))
+        {
             self.schedule();
         }
     }
@@ -662,6 +707,13 @@ impl Scene {
             y,
             (z - forward * b + right * a).clamp(front, rear),
         ]);
+    }
+    fn look_around(&self) {
+        self.tap.set(false);
+        if !self.root.has_attribute("data-idle") && !self.root.has_attribute("data-party") {
+            self.tray("playback");
+            flag(&self.root, "data-idle", true);
+        }
     }
     fn mark_camera(&self) {
         let [yaw, pitch] = self.look.get();
@@ -779,13 +831,35 @@ impl Scene {
             self.pull_player(&kind, e);
             return;
         }
-        if kind == "lostpointercapture" {
-            return;
-        }
         let surface = event
             .target()
             .is_some_and(|t| t.is_instance_of::<HtmlCanvasElement>());
         let hidden = self.root.has_attribute("data-idle");
+        if kind == "lostpointercapture" {
+            if let Some(e) = event.dyn_ref::<web_sys::PointerEvent>() {
+                let id = e.pointer_id();
+                if self.drag.get().is_some_and(|d| d.0 == id)
+                    || self
+                        .pinch
+                        .get()
+                        .is_some_and(|p| p.fingers.iter().any(|f| f.0 == id))
+                {
+                    self.tap.set(false);
+                    self.drag.set(None);
+                    self.pinch.set(None);
+                }
+            }
+            return;
+        }
+        if surface
+            && (kind == "click"
+                || (kind == "pointermove"
+                    && self.drag.get().is_none()
+                    && self.pinch.get().is_none()))
+        {
+            flag(&self.root, "data-hover", false);
+            return;
+        }
         if kind == "pointermove"
             && event
                 .dyn_ref::<web_sys::PointerEvent>()
@@ -804,7 +878,13 @@ impl Scene {
         if !matches!(
             kind.as_str(),
             "resize" | "seeked" | "timeupdate" | "pause" | "playing"
-        ) && !(kind == "click" && surface)
+        ) && !surface
+            && !event.dyn_ref::<web_sys::KeyboardEvent>().is_some_and(|e| {
+                matches!(
+                    e.key().as_str(),
+                    "w" | "a" | "s" | "d" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+                )
+            })
         {
             self.activity.set(motion::now());
             let _ = self.root.remove_attribute("data-idle");
@@ -814,6 +894,18 @@ impl Scene {
             .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
         {
             event.stop_propagation();
+            if key.as_deref() == Some("led-level") {
+                if self.backlight() && matches!(kind.as_str(), "input" | "change") {
+                    let mut lights = self.leds.get();
+                    lights.set_level(self.kind.get(), input.value_as_number() as u8);
+                    if self.leds.replace(lights) != lights {
+                        let _ = self.tx.unbounded_send(Command::Backlight(lights));
+                        self.sync_led();
+                        self.wake();
+                    }
+                }
+                return;
+            }
             if input.type_() == "range" && !self.follower() && self.video.duration().is_finite() {
                 let time = input.value_as_number() / 1000. * self.video.duration();
                 match kind.as_str() {
@@ -843,11 +935,14 @@ impl Scene {
                 if e.button() != 0 {
                     return;
                 }
-                flag(&self.root, "data-revealed", hidden);
+                flag(&self.root, "data-hover", false);
+                self.tap
+                    .set(self.drag.get().is_none() && self.pinch.get().is_none());
                 let _ = self.canvas.set_pointer_capture(id);
                 if let Some((first, ax, ay, _)) = self.drag.get()
                     && id != first
                 {
+                    self.look_around();
                     self.pinch.set(Some(Pinch {
                         fingers: [(first, ax, ay), (id, x, y)],
                         start: (ax - x).hypot(ay - y).max(4.),
@@ -886,7 +981,7 @@ impl Scene {
                             && let Some(&(other, x, y)) = pinch.fingers.iter().find(|p| p.0 != id)
                         {
                             self.drag.set(Some((other, x, y, self.look.get())));
-                            flag(&self.root, "data-revealed", true);
+                            self.tap.set(false);
                         }
                     }
                 }
@@ -904,6 +999,9 @@ impl Scene {
                 if matches!(kind.as_str(), "pointermove" | "pointerup")
                     && (ax - x).hypot(ay - y) >= 4.
                 {
+                    if self.tap.get() {
+                        self.look_around();
+                    }
                     self.look.set([
                         (yaw - (x - ax) * factor) % std::f32::consts::TAU,
                         (pitch - (y - ay) * factor).clamp(-1.39, 1.39),
@@ -911,11 +1009,12 @@ impl Scene {
                 }
                 if kind == "pointerup" || kind == "pointercancel" {
                     self.drag.set(None);
-                    if kind == "pointerup" && (ax - x).hypot(ay - y) < 4. {
-                        if self.root.has_attribute("data-edit") {
-                            self.tray("playback");
-                        } else if !self.root.has_attribute("data-revealed") {
-                            flag(&self.root, "data-idle", true);
+                    if self.tap.replace(false) && kind == "pointerup" {
+                        self.tray("playback");
+                        flag(&self.root, "data-idle", !hidden);
+                        if hidden {
+                            self.activity.set(motion::now());
+                            self.sync();
                         }
                     }
                 }
@@ -931,6 +1030,7 @@ impl Scene {
             && surface
         {
             wheel.prevent_default();
+            self.look_around();
             self.walk((-wheel.delta_y() * 0.0012).clamp(-0.4, 0.4) as f32, 0.);
         }
         if let Some(e) = event.dyn_ref::<web_sys::KeyboardEvent>() {
@@ -1173,7 +1273,6 @@ impl Gallery {
             closed: Cell::new(false),
             lamp: Cell::new(ui.room.lamp()),
             leds: Cell::new(ui.room.leds),
-            host_led: Cell::new(false),
             faded: Cell::new(ui.room.lamp()[3]),
             auto_dim: Cell::new(true),
             auto_white: Cell::new(ui.room.auto_white),
@@ -1192,6 +1291,8 @@ impl Gallery {
                     .filter(|(base, _)| *base == ui.room.radio_style)
                     .map_or(ui.room.radio_style, |v| v.1)
             }),
+            preferred: ui.room.default_television(),
+            tap: Cell::new(false),
             auto: Cell::new(
                 screen && song.is_none() && !ui.room.manual && ui.room.edition.is_none(),
             ),
@@ -1387,7 +1488,7 @@ impl Bluefin {
             return;
         }
         if let Some(t) = &self.playing {
-            self.room.select(&t.id, self.picture_aspect());
+            self.room.select_media(t, self.picture_aspect());
         }
         self.start_room(true, cx);
     }

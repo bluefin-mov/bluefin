@@ -152,7 +152,7 @@ async function exercise(page, name, shot) {
       if (process.env.BLUEFIN_QA_ROOMS) {
         const driver=await room.locator('canvas').getAttribute('data-renderer')
         assert(['webgpu','webgl2'].includes(driver))
-        const expected=before[2]<1?'Studio loft':before[2]<1.56?'’70s den':before[2]<2?'City OLED':'Movie theater'
+        const expected = name === 'live' ? '’70s den' : 'City OLED'
         assert.equal(await room.locator('.name').textContent(),expected)
         await page.waitForFunction(([m,t])=>!m.paused && m.currentTime>t+.35,[decoder,before[0]])
         // Freeze before the screenshot. On software adapters a capture
@@ -176,6 +176,9 @@ async function exercise(page, name, shot) {
         const offset = page.locator('#bf-room[data-offset]')
         const scenery = () => page.screenshot({clip: { x: 35, y: 170, width: 315, height: 120 }})
         await show()
+        await tap(193, 319)
+        const idle = () => room.evaluate(r => r.hasAttribute('data-idle'))
+        assert(await idle(), 'A tap should dismiss the transport')
         const front = await scenery()
         await fingers('Start', 195)
         for (const x of [220, 260, 310, 345]) await fingers('Move', x)
@@ -183,6 +186,7 @@ async function exercise(page, name, shot) {
         await offset.waitFor()
         await page.waitForTimeout(350)
         assert(!(await scenery()).equals(front), 'The room did not move behind the controls')
+        assert(await idle(), 'Looking around must not summon the controls')
         await shot('pan')
         await hit('center')
         await offset.waitFor({state:'detached'})
@@ -204,20 +208,19 @@ async function exercise(page, name, shot) {
         for (const [kind, interior] of [[0,0],[5,1],[4,2],[1,3],[2,4],[6,0],[7,1],[8,2],[3,3],[9,3],[10,5]]) {
           await choose(kind, interior)
           assert(await decoder.evaluate(v => v.paused))
-          assert.equal(await button('led').getAttribute('aria-pressed'), 'true', 'Video LEDs for TV ' + kind)
+          assert.equal(await button('led-level').inputValue(), '65')
         }
-        // A choice on the OLED must not change either a vintage CRT or
-        // another modern panel. Restore defaults before testing Automatic.
-        for (const enabled of [false, true]) {
-          await hit('lighting')
-          await hit('led')
-          await hit('lighting')
-          await choose(0,0)
-          assert.equal(await button('led').getAttribute('aria-pressed'),'true')
-          await choose(3,3)
-          assert.equal(await button('led').getAttribute('aria-pressed'),'true')
-          await choose(10,5)
-          assert.equal(await button('led').getAttribute('aria-pressed'),String(enabled))
+        assert.equal(await button('led').count(), 0)
+        await hit('lighting')
+        const brightness = button('led-level')
+        const stamp = await decoder.evaluate(m => m.currentTime)
+        await brightness.fill('89')
+        assert.equal(await room.locator('#room-lighting output').textContent(), '89%')
+        assert.equal(await decoder.evaluate(m => m.currentTime), stamp)
+        await hit('lighting')
+        for (const [index, interior, level] of [[0,0,65],[3,3,65],[10,5,89]]) {
+          await choose(index,interior)
+          assert.equal(await brightness.inputValue(), String(level))
         }
         await hit('picture')
         await hit('match')
@@ -229,16 +232,13 @@ async function exercise(page, name, shot) {
         console.log('Room playback',name,driver,mode,expected)
       }
       if (process.env.BLUEFIN_QA_ROOMS) {
-        const initiallyOn = await button('led').getAttribute('aria-pressed') === 'true'
-        for (const enabled of [!initiallyOn, initiallyOn]) {
+        for (const level of [12,65]) {
           const start = await decoder.evaluate(v => v.currentTime)
           await control('lighting')
-          await control('led')
-          await page.waitForFunction(on => document.querySelector('#bf-room [data-key=led]')?.getAttribute('aria-pressed') === String(on), enabled)
+          await button('led-level').fill(String(level))
           await control('lighting')
           await page.waitForFunction(([v,t]) => !v.paused && v.currentTime > t + .3, [decoder,start])
-          assert(await decoder.evaluate((v,src) => v.isConnected && v.currentSrc === src, before[1]))
-          await shot(enabled ? 'backlight-on' : 'backlight-off')
+          await shot('glow-' + level)
         }
       }
       assert(await decoder.evaluate((v,src)=>v.isConnected && !v.paused && v.currentSrc===src,before[1]))

@@ -433,7 +433,12 @@ impl Renderer {
         let ratio = if v.video_height() == 0 {
             16. / 9.
         } else {
-            (v.video_width() as f32 / v.video_height() as f32).clamp(0.38, 3.5)
+            let decoded = v.video_width() as f32 / v.video_height() as f32;
+            if s.theater() && decoded > 0. {
+                decoded
+            } else {
+                decoded.clamp(0.38, 3.5)
+            }
         };
         let key = (k, ratio.to_bits(), s.record);
         flag(&s.root, "data-seated", s.seated());
@@ -538,6 +543,9 @@ impl Renderer {
         gl.uniform1f(u.get("spin"), if s.theater() { 0. } else { s.spin.get() });
         gl.uniform4fv_with_f32_array(u.get("daylight"), &s.daylight.get());
         gl.uniform1f(u.get("amplitude"), s.meter());
+        if s.theater() {
+            gl.uniform4fv_with_f32_array(u.get("feet"), &s.show_cues());
+        }
     }
 
     fn draw(&self, projection: &[f32], view: &[f32], eye: [f32; 3], ar: bool) {

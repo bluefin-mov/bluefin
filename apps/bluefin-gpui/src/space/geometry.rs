@@ -261,12 +261,51 @@ impl Mesh {
         }
     }
     fn projection(&mut self, ratio: f32) {
-        let width = (2.20 * ratio).min(4.4);
-        // The shared media batch uses a local origin at the counter pivot.
-        self.plane = [0., 0.818, -0.72, width, width / ratio];
-        // Recessed strip in the 7 mm reveal between cloth and masking.
-        self.strip = [0.818, -0.722, width, width / ratio];
-        self.front([0., 0.818, -0.72], width, width / ratio, SCREEN, WHITE);
+        // One aperture drives the masking, projection, decoder and beam.
+        let width = (2.28 * ratio).min(4.50);
+        let height = width / ratio;
+        let cy = 1.79 - 0.722;
+        self.plane = [0., cy, -0.72, width, height];
+        self.strip = [cy, -0.734, width, height];
+        self.front([0., cy, -0.72], width, height, SCREEN, WHITE);
+        for side in [-1., 1.] {
+            let edge = cy + side * height * 0.5;
+            let extent = 1.55 - height * 0.5;
+            self.front(
+                [0., edge + side * extent * 0.5, -0.722],
+                6.68,
+                extent,
+                55.,
+                WHITE,
+            );
+            // Each traveller keeps the same number of pleats. Its leading
+            // edge moves on the track and gathers the surplus into the wing.
+            for j in 0..144 {
+                for row in 0..10 {
+                    for (du, dv) in [(0., 0.), (1., 0.), (1., 1.), (0., 0.), (1., 1.), (0., 1.)] {
+                        let u = (j as f32 + du) / 144.;
+                        let v = (row as f32 + dv) / 10.;
+                        let phi = u * 10. * std::f32::consts::TAU
+                            + u * (0.41 * (u * 28. + v * 2.4).sin()
+                                + 0.52 * (u * 22. - v * 1.8).cos());
+                        let (sn, cs) = phi.sin_cos();
+                        let hang = (0.010 * sn + 0.007 * (phi * 0.31).sin()) * v.powi(3);
+                        let crown = 0.047 + 0.005 * (u * 31. + v * 3.).cos();
+                        self.point(
+                            [
+                                side * (0.0001 + 3.333 * u),
+                                2.969 - v * 3.39 + hang,
+                                -0.651 - crown * cs,
+                            ],
+                            [-side * sn, (sn * 0.04) * v, 1.],
+                            [u, v],
+                            54.,
+                            WHITE,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn vintage(&mut self, model: &[u8], ratio: f32) -> Option<()> {
@@ -343,6 +382,189 @@ impl Mesh {
         }
     }
 
+    // Physical frames share the exact screen aperture, including after a
+    // rendition switch. Rail widths, dials and grille spacing are in metres.
+    fn fascia(&mut self, kind: usize, [width, height, depth]: V) {
+        let deluxe = kind >= 6;
+        let crt = matches!(kind, 0 | 5..=8);
+        let (w, h, offset) = if deluxe {
+            (width - 0.164, height - 0.34, 0.077)
+        } else {
+            (width - 0.08, height - 0.11, 0.015)
+        };
+        let y = height * 0.5 + 0.035 + offset;
+        let z = depth * 0.5;
+        let trim = match kind {
+            4 | 8 => 0xb3b5b3,
+            5 | 7 => 0xc2985e,
+            6 => 0x928576,
+            9 => 0x958066,
+            _ => 0x454953,
+        };
+        self.plane = [0., y, z + 0.013, w, h];
+        self.faceplate(crt);
+        // Stepped brass or anodized rails enclose the black glazing gasket.
+        for (edge, thick, d, material, colour) in [
+            (0., 0.012, 0.012, PLASTIC, 0x0b0d12),
+            (0.012, if crt { 0.009 } else { 0.003 }, 0.016, METAL, trim),
+        ] {
+            for k in [-1., 1.] {
+                let gap = edge + thick * 0.5;
+                self.block(
+                    [k * (w * 0.5 + gap), y, z + d * 0.5],
+                    [thick, h + edge * 2., d],
+                    material,
+                    colour,
+                );
+                self.block(
+                    [0., y + k * (h * 0.5 + gap), z + d * 0.5],
+                    [w + (edge + thick) * 2., thick, d],
+                    material,
+                    colour,
+                );
+            }
+        }
+        let badge_y = if deluxe { 0.078 } else { 0.063 };
+        if matches!(kind, 6..=8) {
+            let veneer = match kind {
+                6 => 0x59321d,
+                7 => 0x472313,
+                _ => 0xd94a20,
+            };
+            let material = if kind == 8 { PLASTIC } else { WOOD };
+            self.block(
+                [0., 0.156, z + 0.008],
+                [width - 0.034, 0.193, 0.016],
+                material,
+                veneer,
+            );
+            let grille = w * 0.63;
+            self.block(
+                [0., 0.174, z + 0.018],
+                [grille, 0.101, 0.01],
+                GRILLE,
+                0x32281f,
+            );
+            let count = (grille / 0.024) as usize;
+            for i in 0..count {
+                let x = grille * ((i as f32 + 0.5) / count as f32 - 0.5);
+                self.block(
+                    [x, 0.174, z + 0.026],
+                    [0.008, 0.103, 0.012],
+                    if kind == 7 { WOOD } else { METAL },
+                    trim,
+                );
+            }
+            for side in [-1., 1.] {
+                let x = side * width * 0.401;
+                for (r, d, col) in [
+                    (0.067, 0.017, 0x201b17),
+                    (0.055, 0.024, trim),
+                    (0.043, 0.046, 0x32302b),
+                    (0.038, 0.048, trim),
+                ] {
+                    self.dial([x, 0.166, z + 0.016], r, d, col);
+                }
+                self.block(
+                    [x, 0.189, z + 0.065],
+                    [0.004, 0.018, 0.002],
+                    SOLID,
+                    0x181616,
+                );
+                if kind == 7 {
+                    for j in 0..4 {
+                        self.block(
+                            [side * (w * 0.5 + 0.031 + 0.012 * j as f32), y, z + 0.004],
+                            [0.006, h + 0.115, 0.018],
+                            WOOD,
+                            0x99522a,
+                        );
+                    }
+                }
+            }
+            if kind == 8 {
+                self.block(
+                    [0., height + 0.085, 0.],
+                    [width * 0.45, 0.019, 0.04],
+                    PLASTIC,
+                    0x261d1d,
+                );
+                for s in [-1., 1.] {
+                    self.block(
+                        [s * width * 0.214, height + 0.058, 0.],
+                        [0.018, 0.056, 0.042],
+                        METAL,
+                        trim,
+                    );
+                }
+            }
+        } else if kind == 9 {
+            // Full-width fabric soundbar with vertical grille ribs and
+            // inset end caps on the late-model hi-fi console.
+            self.block(
+                [0., 0.175, z + 0.014],
+                [width - 0.05, 0.133, 0.03],
+                GRILLE,
+                0x262831,
+            );
+            for k in [-1., 1.] {
+                self.block(
+                    [k * (width * 0.5 - 0.049), 0.175, z + 0.033],
+                    [0.048, 0.133, 0.009],
+                    METAL,
+                    trim,
+                );
+                self.block(
+                    [k * (width * 0.5 - 0.025), y, z + 0.008],
+                    [0.026, h + 0.136, 0.02],
+                    METAL,
+                    trim,
+                );
+            }
+        } else {
+            for k in [-1., 1.] {
+                if kind == 5 {
+                    self.dial([k * width * 0.427, 0.061, z], 0.021, 0.021, trim);
+                }
+                if matches!(kind, 3 | 5) {
+                    self.block(
+                        [k * width * 0.246, 0.062, z + 0.006],
+                        [width * 0.294, 0.033, 0.013],
+                        GRILLE,
+                        0x17181a,
+                    );
+                }
+                if kind == 4 {
+                    self.block(
+                        [k * (width * 0.5 - 0.012), y, z + 0.008],
+                        [0.018, h + 0.056, 0.019],
+                        METAL,
+                        trim,
+                    );
+                }
+                if !crt {
+                    self.block(
+                        [k * width * 0.348, 0.008, 0.],
+                        [0.138, 0.016, 0.213],
+                        METAL,
+                        trim,
+                    );
+                }
+            }
+            if kind == 4 {
+                self.block(
+                    [0., 0.062, z + 0.004],
+                    [width, 0.054, 0.01],
+                    METAL,
+                    0x939599,
+                );
+            }
+        }
+        let badge = 0.098_f32.min(width * 0.22);
+        self.front([0., badge_y, z + 0.019], badge, badge * 0.258, 12., WHITE);
+        self.front([0.069, badge_y, z + 0.019], 0.006, 0.006, 39., 0xff9251);
+    }
+
     fn cabinet(&mut self, kind: usize, screen: bool, ratio: f32, record: bool) {
         let edition = kind.checked_sub(6);
         let kind = edition.map_or(kind, |i| [0, 1, 2, 3][i]);
@@ -402,7 +624,12 @@ impl Mesh {
                 0x18181b,
             );
         }
-        self.block([0., y, 0.], [width, height, depth], WOOD, shell);
+        let finish = match (screen, edition, kind) {
+            (true, Some(2), _) => PLASTIC,
+            (true, Some(3), _) | (true, None, 1 | 3 | 4) => METAL,
+            _ => WOOD,
+        };
+        self.block([0., y, 0.], [width, height, depth], finish, shell);
         self.block(
             [0., y, -z],
             [width * 0.942, height * 0.87, 0.012],
@@ -440,86 +667,45 @@ impl Mesh {
                 );
             }
         }
+        if screen {
+            self.fascia(edition.map_or(kind, |i| i + 6), [width, height, depth]);
+            return;
+        }
         if let Some(i) = edition {
-            let mat = 40. + i as f32 + if screen { 0. } else { 4. };
-            if screen {
-                let (sw, sh) = (width - 0.164, height - 0.34);
-                let sy = y + 0.077;
-                let xs = [
-                    (-width * 0.5, 0.),
-                    (-sw * 0.5, 0.082),
-                    (sw * 0.5, 0.918),
-                    (width * 0.5, 1.),
-                ];
-                let ys = [
-                    (y + height * 0.5, 0.),
-                    (sy + sh * 0.5, 0.093),
-                    (sy - sh * 0.5, 0.752),
-                    (y - height * 0.5, 1.),
-                ];
-                for col in xs.windows(2) {
-                    for row in ys.windows(2) {
-                        for (u, v) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
-                            self.point(
-                                [col[u].0, row[v].0, z + 0.001],
-                                [0., 0., 1.],
-                                [col[u].1, row[v].1],
-                                mat,
-                                WHITE,
-                            );
-                        }
-                    }
-                }
-                self.plane = [0., sy, z + 0.003, sw, sh];
-                self.faceplate(i < 3);
-                if i < 3 {
-                    for sign in [-1., 1.] {
-                        self.dial(
-                            [sign * width * 0.364, 0.132, z + 0.002],
-                            0.047,
-                            0.029,
-                            if i == 0 { 0xb68546 } else { 0xc6c4bd },
-                        );
-                    }
-                }
-            } else {
-                self.front([0., y, z + 0.001], width, height, mat, WHITE);
-                self.front(
-                    [0., y - height * 0.11, z + 0.003],
-                    width * 0.825,
-                    height * 0.136,
-                    SCALE,
-                    WHITE,
+            let mat = 44. + i as f32;
+            self.front([0., y, z + 0.001], width, height, mat, WHITE);
+            self.front(
+                [0., y - height * 0.11, z + 0.003],
+                width * 0.825,
+                height * 0.136,
+                SCALE,
+                WHITE,
+            );
+            self.front(
+                [0., y - height * 0.262, z + 0.003],
+                width * 0.399,
+                height * 0.092,
+                METER,
+                WHITE,
+            );
+            for sign in [-1., 1.] {
+                self.dial(
+                    [sign * width * 0.332, y - height * 0.322, z + 0.004],
+                    height * 0.063,
+                    0.017,
+                    if i == 0 { 0xc49255 } else { 0xc0c2c7 },
                 );
-                self.front(
-                    [0., y - height * 0.262, z + 0.003],
-                    width * 0.399,
-                    height * 0.092,
-                    METER,
-                    WHITE,
-                );
-                for sign in [-1., 1.] {
-                    self.dial(
-                        [sign * width * 0.332, y - height * 0.322, z + 0.004],
-                        height * 0.063,
-                        0.017,
-                        if i == 0 { 0xc49255 } else { 0xc0c2c7 },
-                    );
-                }
-                if record {
-                    let x = -0.29 - width * 0.5;
-                    self.block([x, 0.226, 0.], [0.452, 0.452, 0.015], PRINT, 0x393428);
-                    self.front([x, 0.226, 0.009], 0.45, 0.45, ALBUM, WHITE);
-                    self.front([x - 0.08, 0.226, -0.009], 0.44, 0.44, RECORD, WHITE);
-                }
+            }
+            if record {
+                let x = -0.29 - width * 0.5;
+                self.block([x, 0.226, 0.], [0.452, 0.452, 0.015], PRINT, 0x393428);
+                self.front([x, 0.226, 0.009], 0.45, 0.45, ALBUM, WHITE);
+                self.front([x - 0.08, 0.226, -0.009], 0.44, 0.44, RECORD, WHITE);
             }
             return;
         }
-        let badge = if screen { 0.139 } else { 0.110 };
-        if screen {
-            self.plane = [0., y + 0.015, z + 0.002, width - 0.08, height - 0.11];
-            self.faceplate(kind == 5);
-        } else {
+        let badge = 0.110;
+        {
             let upright = kind == 0 || kind == 4;
             let wide = kind == 2 || kind == 3 || kind == 5;
             if upright {
@@ -655,6 +841,13 @@ impl Mesh {
         self.plane = [0., 0.556, 0.018, w, h];
         self.strip = [0.556, -0.020, w - 0.032, h - 0.032];
         self.front([0., 0.556, 0.018], w, h, SCREEN, WHITE);
+        // A diffuser on the underside, just below the lower bezel.
+        self.block(
+            [0., 0.556 - h * 0.5 - 0.021, 0.],
+            [w - 0.018, 0.010, 0.018],
+            56.,
+            WHITE,
+        );
         self.front(
             [0., 0.556 - h * 0.5 - 0.006, 0.019],
             0.042,

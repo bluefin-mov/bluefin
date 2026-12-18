@@ -10,7 +10,7 @@ const BULB: u32 = 200;
 impl Mesh {
     // Closed, hard-edged rectangular stock for rails, battens and reveals.
     // Each face has its own normal, including the hidden shadow casters.
-    fn stock(&mut self, c: V, d: V, material: u32) {
+    pub(super) fn stock(&mut self, c: V, d: V, material: u32) {
         for axis in 0..3 {
             let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
             for sign in [-1., 1.] {

@@ -14,9 +14,11 @@ The tube has a 360 × 270 mm reference aperture. Its UVs project the 162 origina
 
 ## Listening rooms
 
-Den, Parlor, Loft, Cinema, Auditorium and OLED use the six original AI-generated 2:1 images as material sources. Each surface has its own UV chart. The geometry, camera and depth buffer are shared across seated playback, walking and WebXR. WebGPU uses the player's device and queue. WebGL2 uses the same meshes and decoder. The flat player remains available.
+Den, Parlor, Loft, Cinema and OLED use the original AI-generated 2:1 images as material sources. Each surface has its own UV chart. The geometry, camera and depth buffer are shared across seated playback, walking and WebXR. WebGPU uses the player's device and queue. WebGL2 uses the same meshes and decoder. The flat player remains available.
 
 The rooms use metre coordinates with Y up. The design reconstructs visible objects and estimates hidden surfaces. Some decorations remain in their material charts. The OLED windows look out onto separate building faces, sides, roofs and water in forced perspective. The original generated waterfront and tabletop supply their textures. The speaker battens, cases, cabinet doors, fabric folds, books and glassware occlude one another. The screen is an independent mesh. The Den's crochet and cane take their colour from the reference. Small Cycles renders of modelled stitches and woven strips add fine relief. The visible pattern guides the estimated stitch spacing. The 156 LP sleeves in the Den and 150 in the Loft have separate spines, jackets and edge faces. The speaker drivers have recessed cones, rubber suspension, dust caps and alloy rims with separate reflectance and roughness values.
+
+The auditorium uses a separate square material atlas under the existing `auditorium-360.webp` host resource name. Its four generated swatches cover velvet, stitched mohair, a gilt cornice and inlaid walnut. The mesh supplies their depth. The curtain tracks, lens frustum and moving masks use the decoded aperture. The house dimmer passes through half light as the curtains open, leaving aisle markers lit during playback. The baked screen response and GPU frame samples approximate reflected light. A display-only decoder can supply a diffuse wash via the compositor but cannot supply a sampled lens image.
 
 ### Optional pack
 

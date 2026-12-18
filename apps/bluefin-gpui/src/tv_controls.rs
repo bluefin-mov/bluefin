@@ -193,7 +193,7 @@ pub(crate) fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
         return;
     }
     display_time(root, current, total);
-    if let Ok(Some(element)) = root.query_selector("input[type=range]")
+    if let Ok(Some(element)) = root.query_selector(".seek input[type=range]")
         && let Some(seek) = element.dyn_ref::<web_sys::HtmlInputElement>()
     {
         seek.set_value_as_number(current * 1000. / total);
@@ -486,7 +486,6 @@ impl Controls {
                     "bright" => Update::Light(Light::Brighter),
                     "hue" => Update::Light(Light::Color),
                     "auto" => Update::Light(Light::Auto),
-                    "led" => Update::Light(Light::Led),
                     "rotate" => {
                         let rotate = !panel.has_attribute("data-rotate");
                         flag(&panel, "data-rotate", rotate);
@@ -664,7 +663,6 @@ pub(crate) struct Options {
     pub lamp: u32,
     pub level: u8,
     pub auto: bool,
-    pub led: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -702,7 +700,7 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
         video.set_controls(false);
     }
     for (name, on) in [
-        ("data-light", options.led),
+        ("data-light", true),
         ("data-side", width > height),
         ("data-wide", width > height && width >= 520.),
         ("data-expanded", full),
@@ -743,7 +741,6 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
     }
     for (name, on) in [
         ("auto", options.auto),
-        ("led", options.led),
         ("lines", options.lines),
         ("curve", options.curved),
         ("move", options.pan),

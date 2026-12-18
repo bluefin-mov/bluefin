@@ -5,27 +5,27 @@ use super::*;
 const SCREENS: [[f32; 4]; space::TELEVISIONS.len()] = [
     [575., 351., 354., 199.],
     [532., 285., 536., 301.],
-    [334., 227., 932., 524.],
+    [378., 221., 844., 475.],
     [532., 285., 536., 301.],
     [532., 285., 536., 301.],
-    [510., 271., 580., 326.],
-    [540., 238., 518., 292.],
-    [543., 240., 513., 289.],
-    [547., 243., 506., 285.],
+    [508., 269., 584., 329.],
+    [539., 235., 522., 294.],
+    [542., 237., 516., 290.],
+    [546., 241., 508., 286.],
     [561., 254., 478., 269.],
-    [412., 232., 776., 436.],
+    [447., 252., 706., 397.],
 ];
 
 const UPRIGHT: [[f32; 4]; space::TELEVISIONS.len()] = [
     [158., 769., 388., 218.],
     [111., 696., 587., 331.],
-    [77., 756., 656., 369.],
+    [66., 747., 678., 382.],
     [111., 696., 587., 331.],
     [111., 696., 587., 331.],
-    [87., 681., 636., 358.],
-    [120., 645., 568., 321.],
-    [124., 647., 561., 317.],
-    [128., 650., 555., 313.],
+    [86., 680., 638., 359.],
+    [119., 644., 570., 322.],
+    [123., 646., 563., 318.],
+    [127., 649., 557., 314.],
     [143., 663., 524., 295.],
     [32., 668., 746., 419.],
 ];
@@ -101,12 +101,20 @@ impl Bluefin {
             .overflow_hidden()
             .bg(rgb(0x03070d));
         let mut screen = viewport;
-        let led = self.room.video_leds();
         let ready =
             self.room.seat.active.as_ref().filter(|(i, _)| {
                 video.has_attribute("data-plain-player") && *i == (index, portrait)
             });
         if let Some((_, image)) = ready {
+            let (x, y, w, h) = if index == 2 && video.video_height() > 0 && video.video_width() > 0
+            {
+                let aspect = video.video_width() as f32 / video.video_height() as f32;
+                let fw = w.min(h * aspect);
+                let fh = fw / aspect;
+                (x + (w - fw) * 0.5, y + (h - fh) * 0.5, fw, fh)
+            } else {
+                (x, y, w, h)
+            };
             screen = Bounds::new(
                 gpui::point(px(left + x * scale), px(top + y * scale)),
                 gpui::size(px(w * scale), px(h * scale)),
@@ -133,7 +141,7 @@ impl Bluefin {
                     .bg(rgba(0x02071100 | ((5 - self.room.level) as u32 * 36))),
             );
         }
-        if ready.is_some() && led && index != 2 {
+        if ready.is_some() && index != 2 {
             let center = screen.center();
             let size = window.viewport_size();
             let fixture = backlight::Fixture {
@@ -160,7 +168,6 @@ impl Bluefin {
             lamp: self.room.color(),
             level: self.room.level,
             auto: self.room.auto_white,
-            led,
         };
         let lamp = self.room.lamp();
         base.child(
