@@ -125,6 +125,7 @@ struct Scene {
     dirty: Cell<bool>,
     closed: Cell<bool>,
     daylight: Cell<[f32; 8]>,
+    manhattan: Cell<[f32; 24]>,
     lamp: Cell<[f32; 4]>,
     leds: Cell<room::VideoLeds>,
     faded: Cell<f32>,
@@ -157,6 +158,13 @@ struct Scene {
 }
 
 impl Scene {
+    fn sky_uniforms(&self) -> [f32; 24] {
+        let mut sky = self.manhattan.get();
+        if !self.screen || self.kind.get() != 10 {
+            sky[..8].copy_from_slice(&self.daylight.get());
+        }
+        sky
+    }
     fn button(&self, key: &str) -> Option<web_sys::Element> {
         self.root
             .query_selector(&format!("[data-key={key}]"))
@@ -1237,6 +1245,10 @@ impl Scene {
                         && index < if self.screen { TELEVISIONS.len() } else { 10 }
                     {
                         self.auto.set(false);
+                        if self.screen && index == 10 {
+                            self.manhattan
+                                .set(geometry::sky::new_york(js_sys::Date::now() / 1000.));
+                        }
                         self.kind.set(index);
                         self.reset();
                         self.tray("playback");
@@ -1486,6 +1498,7 @@ impl Gallery {
             look: Cell::new([0.; 2]),
             eye: Cell::new([0.; 3]),
             daylight: Cell::new([0.; 8]),
+            manhattan: Cell::new(geometry::sky::new_york(js_sys::Date::now() / 1000.)),
             zoom: Cell::new(1.),
             drag: Cell::new(None),
             pull: Cell::new(None),
@@ -1549,38 +1562,52 @@ impl Gallery {
         scene.reset();
         let clock = Rc::downgrade(&scene);
         wasm_bindgen_futures::spawn_local(async move {
+            let mut last_minute = None;
             loop {
                 {
                     let Some(room) = clock.upgrade().filter(|room| !room.closed.get()) else {
                         break;
                     };
                     use chrono::{Datelike, Timelike};
-                    let now = chrono::Local::now();
-                    let options = js_sys::Intl::DateTimeFormat::new(
-                        &js_sys::Array::new(),
-                        &js_sys::Object::new(),
-                    )
-                    .resolved_options();
-                    let site = js_sys::Reflect::get(&options, &"timeZone".into())
-                        .ok()
-                        .and_then(|zone| zone.as_string())
-                        .and_then(|name| geometry::zone(&name));
-                    let sun = geometry::sun(
-                        now.ordinal(),
-                        if now.date_naive().leap_year() {
-                            366
-                        } else {
-                            365
-                        },
-                        (now.hour() * 60 + now.minute()) as i32,
-                        now.offset().local_minus_utc() / 60,
-                        site,
-                    );
-                    if room.daylight.replace(sun) != sun {
-                        room.wake();
+                    let utc = (js_sys::Date::now() / 1000.) as i64;
+                    let minute = utc.div_euclid(60);
+                    if room.screen && room.kind.get() == 10 {
+                        let sky = geometry::sky::new_york(utc as f64);
+                        if room.manhattan.replace(sky) != sky {
+                            room.wake();
+                        }
+                    }
+                    if last_minute != Some(minute) {
+                        last_minute = Some(minute);
+                        let now = chrono::Local::now();
+                        let options = js_sys::Intl::DateTimeFormat::new(
+                            &js_sys::Array::new(),
+                            &js_sys::Object::new(),
+                        )
+                        .resolved_options();
+                        let site = js_sys::Reflect::get(&options, &"timeZone".into())
+                            .ok()
+                            .and_then(|zone| zone.as_string())
+                            .and_then(|name| geometry::zone(&name));
+                        let sun = geometry::sun(
+                            now.ordinal(),
+                            if now.date_naive().leap_year() {
+                                366
+                            } else {
+                                365
+                            },
+                            (now.hour() * 60 + now.minute()) as i32,
+                            now.offset().local_minus_utc() / 60,
+                            site,
+                        );
+                        if room.daylight.replace(sun) != sun
+                            && (!room.screen || room.kind.get() != 10)
+                        {
+                            room.wake();
+                        }
                     }
                 }
-                host::delay(60000).await;
+                host::delay(5000).await;
             }
         });
         // Keep the decoder and controls usable during the single handoff.

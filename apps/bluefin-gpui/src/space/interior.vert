@@ -11,6 +11,7 @@ uniform mat4 projection, view;
 uniform vec3 eye;
 uniform float spin, amplitude;
 uniform vec4 feet;
+uniform vec4 eastAxis,upAxis,southAxis;
 uniform vec4 visitor;
 uniform vec3 fabric;
 uniform bool cabinet;
@@ -123,7 +124,14 @@ void main(){
     }
     ledFlux=ledColor(ledFlux);
     edgeLight=ledColor(edgeLight);
+    if(material==57.){
+        vec3 star=vec3(dot(eastAxis.xyz,normal),dot(upAxis.xyz,normal),dot(southAxis.xyz,normal));
+        vec3 right=normalize(cross(star,vec3(0.,1.,0.)));
+        p=eye+30.*(star+.004*(texcoord.x*right+texcoord.y*cross(right,star)));
+    }
     gl_Position=projection*view*vec4(p-eye,1.);
+    if(material==53. && albedo.r<.2)gl_Position.z=.999998*gl_Position.w;
+    if(material==57.)gl_Position.z=.999988*gl_Position.w;
     cell0=cell1=cell2=cell3=cell4=cell5=vec3(0.);
     if(material==52.){
         if(hasPicture && !tube && finishId!=10 && finishId!=9) {

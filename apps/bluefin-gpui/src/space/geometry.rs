@@ -2,6 +2,10 @@
 //! are separate batches, sharing the atlas and the same depth buffer.
 #[path = "interiors.rs"]
 mod interiors;
+#[path = "sky.rs"]
+pub mod sky;
+#[path = "tube.rs"]
+mod tube;
 type V = [f32; 3];
 pub const STRIDE: usize = 52;
 const WHITE: u32 = 0xffffff;
@@ -94,7 +98,7 @@ pub fn zone(name: &str) -> Option<[f32; 2]> {
 
 // NOAA's fractional-year approximation, evaluated only once per minute.
 // The first four components describe sky illumination. The second
-// vector points at the sun in the room's east/up/north coordinates.
+// vector points at the sun in the room's right-handed east/up/south axes.
 pub fn sun(
     ordinal: u32,
     year_days: u32,
@@ -130,6 +134,12 @@ pub fn sun(
             -(1.0_f32 - 0.77 * 0.77).sqrt() * angle.cos(),
         )
     };
+    let mut sky = illumination(elevation, east, north);
+    sky[6] = -sky[6];
+    sky[7] = 0.00465;
+    sky
+}
+fn illumination(elevation: f32, east: f32, north: f32) -> [f32; 8] {
     let altitude = elevation.clamp(-1., 1.).asin().to_degrees();
     let ramp = |lo: f32, hi: f32| {
         let t = ((altitude - lo) / (hi - lo)).clamp(0., 1.);
@@ -157,15 +167,6 @@ fn scale(a: V, x: f32) -> V {
 fn tint(c: u32) -> V {
     [16, 8, 0].map(|k| ((c >> k) & 255u32) as f32 / 255.)
 }
-fn word(v: &[u8], i: usize) -> u16 {
-    u16::from_le_bytes([v[i], v[i + 1]])
-}
-fn short(v: &[u8], i: usize) -> f32 {
-    word(v, i) as i16 as f32
-}
-fn normal(v: &[u8], i: usize) -> f32 {
-    v[i] as i8 as f32 / 127.
-}
 impl Mesh {
     fn point(&mut self, p: V, n: V, uv: [f32; 2], material: f32, color: u32) {
         let (p, n) = self.seated_furniture(p, n);
@@ -188,8 +189,13 @@ impl Mesh {
             let delta =
                 (uv[0] * 3. - col as f32 - 0.5).powi(2) + (uv[1] * 2. - row as f32 - 0.5).powi(2);
             if n[2] > 0. && 1. - delta > self.phosphor[a][3] {
-                self.phosphor[a] = [p[0], p[1], p[2], 1. - delta];
-                self.phosphor[a + 1] = [n[0], n[1], n[2], self.plane[3] * self.plane[4] / 6.];
+                // The picture is traced from the outside. The emitter
+                // lies on the inside of the same curved glass, one local
+                // faceplate thickness behind this exact mesh sample.
+                let m = scale(n, 1. / n[0].hypot(n[1]).hypot(n[2]).max(1e-6));
+                let inner = at(p, scale(m, -tube::DEPTH * self.plane[3].min(self.plane[4])));
+                self.phosphor[a] = [inner[0], inner[1], inner[2], 1. - delta];
+                self.phosphor[a + 1] = [m[0], m[1], m[2], self.plane[3] * self.plane[4] / 6.];
             }
             // Trace from the phosphor back to the virtual deflection centre.
             // Use the depth of this vertex, including the asymmetric roll-off
@@ -346,35 +352,7 @@ impl Mesh {
         ];
         self.feet = [0.240 + dw * 0.5, -0.036, 0.032, 0.148].map(|n| n * unit);
         for v in model.get(8..8 + len)?.chunks_exact(16) {
-            let [x, y, z] = [0, 2, 4].map(|i| short(v, i) / 10000.);
-            let glass = word(v, 6) == 1;
-            let a = x + 0.065402;
-            let b = z - 0.030781;
-            let sx = if glass {
-                a / 0.36
-            } else {
-                (a / 0.18).clamp(-0.5, 0.5)
-            };
-            let sy = if glass {
-                b / 0.27
-            } else {
-                ((z + 0.057) / 0.026).clamp(-0.5, 0.5)
-            };
-            let p = [
-                (x + dw * sx) * unit,
-                (z + crate::room::FOOT + dh * (sy + 0.5)) * unit,
-                -y * unit,
-            ];
-            let uv = if glass {
-                [a / 0.36 + 0.5, 0.5 - b / 0.27]
-            } else {
-                [word(v, 8) as f32 / 65535., word(v, 10) as f32 / 65535.]
-            };
-            let mut n = [normal(v, 12), normal(v, 14), -normal(v, 13)];
-            if glass {
-                n[0] *= 0.36 / (0.36 + dw);
-                n[1] *= 0.27 / (0.27 + dh);
-            }
+            let (p, n, uv, glass) = tube::vertex(v, dw, dh, unit, crate::room::FOOT);
             self.point(p, n, uv, if glass { TUBE } else { HERITAGE }, WHITE);
         }
         Some(())

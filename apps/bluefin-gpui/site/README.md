@@ -135,7 +135,9 @@ Choose **Center** to face the screen. Open **Rooms** to change the set.
 **Automatic** opens TV episodes and live channels in **Den**, and
 movies in **Penthouse**. The video determines the screen dimensions.
 Changing quality or picture shape keeps the selected room. In Penthouse,
-**View → City view** turns toward the windows.
+**View → City view** turns toward the windows. The Sun, lunar phase and
+bright stars follow New York time and date, wherever you are. The sky
+uses the device clock without requesting your location.
 
 In **Theater**, the curtains open to the picture edges. The house
 lights dim in stages while the aisle markers stay lit. With **Auto dim**
@@ -254,6 +256,11 @@ document. In iPhone Safari, use **Share → Add to Home Screen** and enable
 
 ## Opening a profile
 
+On a restored tab, the Bluefin mark stays visible until the stylesheet and
+passkey controls are ready. If the old release has expired, the visible
+tab retries once when online. **Reopen Bluefin** returns to the current
+release if that retry fails. You may need to unlock your profile again.
+
 After unlocking the profile, the browser checks the size and SHA-256
 digest of a downloaded player or patch. Patched modules have a separate
 digest check before compilation. Cache Storage holds one verified player
@@ -270,6 +277,9 @@ intact to retain the enrolled profile and library grants.
 
 The recovery test exercises a stalled response, an unavailable cache, damaged
 assets, stalled compilation, an unresponsive runtime, and preference recovery.
+Run `node tests/tab-return.mjs <site>` and repeat with `webkit` as the last
+argument to check missing styles and modules, retired builds, navigation
+restoration and missing pages under the packaged content security policy.
 
 ## Browse, availability and requests
 
