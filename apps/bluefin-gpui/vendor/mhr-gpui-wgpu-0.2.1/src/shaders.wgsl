@@ -633,13 +633,19 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let tint = input.background_solid;
     // Transmit more of the displaced image at the rim. The quieter
     // flat face keeps light icons readable over text and posters.
-    let base = mix(field,tint.rgb,tint.a * (1.0 - 0.48*edge));
+    // Increase scattering on opposing backgrounds to keep the controls
+    // legible. Use the existing lens samples, with no extra texture reads.
+    let luma = dot(field, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let opposing = select(luma, 1.0-luma, tint.g > 0.5);
+    let density = tint.a + (1.0-tint.a)*0.46*smoothstep(0.22,0.9,opposing);
+    let transmitted = clamp(mix(vec3<f32>(luma),field,1.16),vec3<f32>(0.),vec3<f32>(1.));
+    let base = mix(transmitted,tint.rgb,density * (1.0 - 0.54*edge));
     let highlight = max(0.,dot(normal,vec2<f32>(-0.46,-0.8879)));
     let bounce = max(0.,dot(normal,vec2<f32>(0.62,0.7846)));
     let rim = 1.-smoothstep(0.0,1.25*scale,depth);
-    let reflected = (0.13 + 0.76*highlight*highlight + 0.48*bounce*bounce)*rim
-        + 0.10*edge*highlight + 0.04*(1.-local.y / q.bounds.size.y);
-    let silver = vec3<f32>(0.6353,0.6745,0.6902);
+    let reflected = (0.09 + 0.71*highlight*highlight + 0.37*bounce*bounce)*rim
+        + 0.12*edge*highlight + 0.035*(1.-local.y / q.bounds.size.y);
+    let silver = vec3<f32>(0.9333,0.9529,0.9804);
     let navy = vec3<f32>(0.0275,0.0941,0.1569);
     let body = mix(base, navy, 0.055*edge*(1.-highlight));
     return blend_color(vec4<f32>(mix(body,silver,reflected),1.),clamp(depth+0.5,0.,1.));

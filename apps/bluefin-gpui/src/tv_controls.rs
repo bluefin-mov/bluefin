@@ -132,6 +132,12 @@ pub(crate) fn captions(v: &HtmlVideoElement) {
 }
 
 pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
+    let glass = super::store()
+        .ok()
+        .and_then(|s| s.get_item("bluefin.gpui.glass").ok().flatten())
+        .as_deref()
+        != Some("false");
+    flag(root, "data-glass", glass);
     let mut transport = include_str!("../assets/transport.html").to_owned();
     if room {
         transport = transport
@@ -288,12 +294,6 @@ impl Controls {
         let doc = video.owner_document()?;
         let root: HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;
         root.set_id("bf-tv");
-        let glass = super::store()
-            .ok()
-            .and_then(|s| s.get_item("bluefin.gpui.glass").ok().flatten())
-            .as_deref()
-            != Some("false");
-        flag(&root, "data-glass", glass);
         root.set_hidden(true);
         dock(&root, include_str!("../assets/television.html"), false);
         doc.body()?.append_child(&root).ok()?;
@@ -462,6 +462,8 @@ impl Controls {
                         return;
                     }
                     "match" => Update::AutoView,
+                    "den" => Update::Choose(0),
+                    "oled" => Update::Choose(10),
                     "previous" => Update::View(-1),
                     "skin" => Update::View(1),
                     "rewind" | "forward" => {

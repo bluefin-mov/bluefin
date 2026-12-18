@@ -19,7 +19,19 @@ mod render;
 mod voice;
 mod xr;
 
-const OPTIONS: usize = 11;
+pub(super) const TELEVISIONS: [&str; 11] = [
+    "Vintage TV",
+    "Flat screen",
+    "Cinema",
+    "Widescreen",
+    "Studio",
+    "CRT",
+    "Pioneer",
+    "Console",
+    "Space age",
+    "Aurora",
+    "OLED",
+];
 enum Command {
     Ready,
     Restore,
@@ -172,19 +184,7 @@ impl Scene {
             self.spin.set(0.);
         }
         let names: &[&str] = if self.screen {
-            &[
-                "Vintage TV",
-                "Flat screen",
-                "Cinema",
-                "Widescreen",
-                "Studio",
-                "CRT",
-                "Pioneer",
-                "Console",
-                "Space age",
-                "Aurora",
-                "OLED",
-            ]
+            &TELEVISIONS
         } else {
             &[
                 "Cathedral",
@@ -200,6 +200,9 @@ impl Scene {
             ]
         };
         let name = names[self.kind.get()];
+        if let Some(b) = self.button("skyline") {
+            flag(&b, "hidden", !self.screen || self.kind.get() != 10);
+        }
         if let Some(b) = self.button("walk") {
             flag(&b, "hidden", self.party.borrow().is_some());
             b.set_text_content(Some(if self.walk_mode.get() {
@@ -207,6 +210,17 @@ impl Scene {
             } else {
                 "Walk around"
             }));
+        }
+        if let Some(b) = self.button("den") {
+            flag(&b, "disabled", self.follower());
+            let _ = b.set_attribute(
+                "aria-pressed",
+                if self.kind.get() == 0 {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
         }
         if let Some(b) = self.button("oled") {
             flag(&b, "disabled", self.follower());
@@ -342,7 +356,7 @@ impl Scene {
                 let step = if k == "next" { 1 } else { -1 };
                 self.kind.set(
                     (self.kind.get() as isize + step).rem_euclid(if self.screen {
-                        OPTIONS as isize
+                        TELEVISIONS.len() as isize
                     } else {
                         10
                     }) as usize,
@@ -412,6 +426,7 @@ impl Scene {
             return;
         }
         self.reset();
+        self.status("Loading room…");
         let weak = Rc::downgrade(self);
         wasm_bindgen_futures::spawn_local(async move {
             let plate = cabinets::resource(
@@ -444,6 +459,7 @@ impl Scene {
                 return;
             };
             if let Some(bytes) = image
+                && (id != 5 || (sky.is_some() && still.is_some()))
                 && let Some(renderer) = s.renderer.borrow_mut().as_mut()
             {
                 renderer.lounge(sky.as_deref(), still.as_deref());
@@ -455,6 +471,8 @@ impl Scene {
                     }
                     return;
                 }
+                let _ = s.root.set_attribute("data-interior", &id.to_string());
+                s.status("");
                 s.wake();
             } else if s.screen && s.song.is_none() {
                 let _ = s.tx.unbounded_send(Command::Failed);
@@ -544,6 +562,7 @@ impl Scene {
                     if !self.root.has_attribute("data-ready") {
                         self.status("");
                         self.activity.set(motion::now());
+                        flag(&self.root, "data-loading", false);
                         flag(&self.root, "data-ready", true);
                         let _ = self.tx.unbounded_send(Command::Ready);
                     }
@@ -644,6 +663,11 @@ impl Scene {
     fn event(self: &Rc<Self>, event: &web_sys::Event) {
         let kind = event.type_();
         if self.closed.get() {
+            return;
+        }
+        if (kind == "error" && !host::playback_failed(&self.video))
+            || (kind == "emptied" && self.video.has_attribute("data-hls-managed"))
+        {
             return;
         }
         if kind == "pagehide" || kind == "emptied" || kind == "error" {
@@ -901,9 +925,9 @@ impl Scene {
                     }
                 }
                 "airplay" => television::airplay(&self.video, &self.root),
-                "oled" if self.screen && self.song.is_none() && !self.follower() => {
+                "oled" | "den" if self.screen && self.song.is_none() && !self.follower() => {
                     self.auto.set(false);
-                    self.kind.set(10);
+                    self.kind.set(if k == "den" { 0 } else { 10 });
                     self.reset();
                     self.tray("playback");
                     send(Command::Next);
@@ -930,6 +954,12 @@ impl Scene {
                     host::presentation::toggle(&self.video)
                 }
                 "fade" => self.auto_dim.set(!self.auto_dim.get()),
+                "skyline" if self.kind.get() == 10 => {
+                    self.reset();
+                    self.look.set([-0.83, 0.]);
+                    self.mark_camera();
+                    self.tray("playback");
+                }
                 "home" | "center" => self.reset(),
                 "walk" if self.party.borrow().is_none() => {
                     self.walk_mode.set(!self.walk_mode.get());
@@ -994,6 +1024,16 @@ pub(super) struct Gallery {
     listener: Listener,
 }
 impl Gallery {
+    pub(super) fn pending_view(&self, index: usize, auto: bool) {
+        let scene = &self.scene;
+        if scene.primary && !self.ready() {
+            scene.auto.set(auto);
+            scene.kind.set(index);
+            scene.match_video();
+            scene.sync();
+            scene.wake();
+        }
+    }
     pub fn ready(&self) -> bool {
         self.scene.root.has_attribute("data-ready")
     }
@@ -1001,8 +1041,7 @@ impl Gallery {
         let s = &self.scene;
         if !s.video.is_connected()
             || s.closed.get()
-            || s.video.error().is_some()
-            || s.video.has_attribute("data-stream-failed")
+            || host::playback_failed(&s.video)
             || s.video.get_attribute("data-native-player").as_deref() == Some("inline")
         {
             return false;
@@ -1098,7 +1137,7 @@ impl Gallery {
             kind: Cell::new(if song.is_some() {
                 9
             } else if screen {
-                ui.room.edition.unwrap_or_else(|| ui.room.skin_index())
+                ui.room.television()
             } else {
                 ui.room
                     .radio_edition
@@ -1181,17 +1220,10 @@ impl Gallery {
                 host::delay(60000).await;
             }
         });
-        // A stalled asset request must not trap someone in a loading layer.
-        let loading = Rc::downgrade(&scene);
+        // A slow room download leaves the matching still and its native
+        // controls usable. Swap only after the first complete frame.
         if primary {
-            wasm_bindgen_futures::spawn_local(async move {
-                host::delay(12000).await;
-                if let Some(s) = loading.upgrade()
-                    && !s.root.has_attribute("data-ready")
-                {
-                    let _ = s.tx.unbounded_send(Command::Failed);
-                }
-            });
+            flag(&scene.root, "data-loading", true);
         }
         scene.sync();
         let _ = scene.root.focus();
@@ -1279,8 +1311,7 @@ impl Bluefin {
         };
         if v.has_attribute("data-plain-player")
             || v.has_attribute("data-native-player")
-            || v.has_attribute("data-stream-failed")
-            || v.error().is_some()
+            || host::playback_failed(&v)
             || v.video_width() == 0
             || v.video_height() == 0
             || v.ready_state() < 2
@@ -1295,6 +1326,15 @@ impl Bluefin {
     }
 
     pub(super) fn enter_room(&mut self, cx: &mut Context<Self>) {
+        if let Some(g) = &self.room.gallery
+            && g.scene.primary
+            && !g.ready()
+        {
+            flag(&g.scene.video, "data-plain-player", true);
+            self.room.gallery = None;
+            cx.notify();
+            return;
+        }
         self.start_room(false, cx);
     }
 
@@ -1354,7 +1394,7 @@ impl Bluefin {
                                 ui.changed(cx);
                             }
                             Command::Restore => scene.kind.set(if screen {
-                                ui.room.skin_index()
+                                ui.room.television()
                             } else {
                                 ui.room.radio_style
                             }),
@@ -1373,11 +1413,8 @@ impl Bluefin {
                                 if screen && scene.auto.get() {
                                     ui.room.edition = None;
                                     ui.room.manual = false;
-                                } else if screen && index >= 6 {
-                                    ui.room.edition = Some(index);
                                 } else if screen {
-                                    ui.room
-                                        .change(index as isize - ui.room.skin_index() as isize);
+                                    ui.room.choose(index);
                                 } else if index < 6 {
                                     ui.room.radio_edition = None;
                                     ui.set_room_radio(index);

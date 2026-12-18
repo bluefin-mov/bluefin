@@ -1,3 +1,59 @@
+// Scope both the listeners and delayed feedback to one transport. Media
+// errors can be followed synchronously by a source retry or an MSE reattach.
+function playbackNotice(video, notice, listen, signal) {
+  if (!notice) return
+  const message = notice.querySelector('[role=status]')
+  const close = notice.querySelector('button')
+  let timer, failure = false, waitingAt = 0
+  const failed = () => video.hasAttribute('data-stream-failed') ||
+    (!video.hasAttribute('data-hls-managed') && video.error && video.error.code !== 1)
+  function clear() {
+    clearTimeout(timer)
+    timer = undefined
+    failure = false
+    notice.hidden = true
+    message.textContent = ''
+  }
+  function waiting() {
+    if (failure || timer !== undefined || !notice.hidden || video.readyState >= 3) return
+    waitingAt = video.currentTime
+    timer = setTimeout(() => {
+      timer = undefined
+      if (!video.isConnected || video.ended || video.readyState >= 3 ||
+          (video.paused && !video.autoplay) || failed()) return
+      message.textContent = video.currentTime > 0 ? 'Buffering…' : 'Loading…'
+      close.hidden = true
+      notice.hidden = false
+    }, 800)
+  }
+  function error() {
+    if (!failed()) return
+    clear()
+    failure = true
+    // Let all the native error handlers finish before reporting a failure.
+    timer = setTimeout(() => {
+      if (!video.isConnected || !failed()) return clear()
+      message.textContent = 'Playback failed. Try again or choose another title.'
+      close.hidden = false
+      notice.hidden = false
+    }, 0)
+  }
+  signal.addEventListener('abort', clear, {once:true})
+  close.addEventListener('click', clear, {signal})
+  listen('error', error)
+  listen('emptied', () => { if (!failed()) clear() })
+  listen('loadstart', () => { clear(); waiting() })
+  for (const type of ['waiting','stalled','play']) listen(type, waiting)
+  listen('pause', () => { if (!failure) clear() })
+  for (const type of ['playing','canplay','ended']) listen(type, clear)
+  listen('timeupdate', () => {
+    if (!notice.hidden && !video.paused && video.readyState >= 2 &&
+        video.currentTime !== waitingAt && !failed()) clear()
+  })
+  if (failed()) error()
+  else if (video.autoplay || !video.paused) waiting()
+}
+
 // One active element owns OS controls. No Cast script or background device scan.
 export function controls(browser, localQuality) {
   const files = new Map()
@@ -34,6 +90,7 @@ export function controls(browser, localQuality) {
       } catch {} // A removed file must not break system controls.
     }
     const listen = (type, fn) => video.addEventListener(type, fn, {signal:events.signal})
+    playbackNotice(video, browser.document?.getElementById('playback-notice'), listen, events.signal)
     const sync = () => {
       if (!session) return
       session.playbackState = video.paused || video.ended ? 'paused' : 'playing'

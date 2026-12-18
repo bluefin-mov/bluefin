@@ -1027,7 +1027,7 @@ impl Bluefin {
             "search" => Some(nav_icon(Shelf::Search)),
             _ => None,
         };
-        let radius = if label.is_empty() { 22. } else { 19. };
+        let radius = 22.;
         div()
             .id(id)
             .when(
@@ -1073,7 +1073,7 @@ impl Bluefin {
                 },
                 |button| button.child(texture::layer(&self.selection, radius)),
             )
-            .when(self.preferences.glass && !label.is_empty(), |d| {
+            .when(self.preferences.glass, |d| {
                 d.child(material::glass(radius, ink, false))
             })
             .when(label.is_empty(), |d| d.px_0())
@@ -3163,6 +3163,12 @@ impl Bluefin {
         let mut view = if tile.screen_media() && !self.television {
             let aspect = self.picture_aspect();
             self.room.select(&tile.id, aspect);
+            #[cfg(target_family = "wasm")]
+            if !moving && !finished && self.tv_only(w) && let Some(video) = self.video_element() {
+                self.room.choose_tv_room();
+                self.room.load_seat(w, cx);
+                return self.fixed(video, w, cx);
+            }
             self.room.choose_tv_room();
             if self.room.heritage() {
                 self.cabinets.load(cabinets::Cabinet::Heritage, cx);
@@ -3396,6 +3402,11 @@ impl Bluefin {
         };
         if playing {
             let playback = self.playback(w, layer == Layer::Card, cx);
+            #[cfg(target_family = "wasm")]
+            if layer != Layer::Card && self.playing.as_ref().is_some_and(Tile::screen_media)
+                && self.tv_only(w) {
+                return root.relative().bg(rgb(0x020609)).child(playback);
+            }
             if !self.television
                 && self
                     .playing

@@ -1,4 +1,5 @@
 import './install.js'
+import { installRelease } from './release.js'
 import { launch } from './startup.js'
 import { openProfile, profileState, profileChanged } from './vault.js'
 import { startStream, stopStream } from './streams.js'
@@ -19,14 +20,6 @@ globalThis.bluefinUseHls = video => !('webkitShowPlaybackTargetPicker' in video)
 globalThis.bluefinLoadHls = () => import('./hls.min.js')
 globalThis.bluefinStartStream = startStream
 globalThis.bluefinStopStream = stopStream
-
-// Native video can fail after GPUI's last paint, including while still paused.
-document.addEventListener('error', event => {
-  const video = event.target
-  if (video instanceof HTMLVideoElement && !video.hidden && video.isConnected && video.error) {
-    document.querySelector('#media-status').textContent = 'This stream is unavailable. Go back to choose another title.'
-  }
-}, true)
 
 let invitation = ''
 if (location.hash.startsWith('#bluefin-connect=')) {
@@ -69,7 +62,7 @@ function ready() {
 const meter = document.querySelector('#load-progress')
 const restart = document.querySelector('#restart')
 const gate = document.querySelector('#gate')
-const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST'}
+const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST', raw:'MODULE_RAW', delta:MODULE_PATCH}
 let reload = false
 let closing = false
 
@@ -128,6 +121,7 @@ async function lock() {
   location.reload()
 }
 
+installRelease(ROOM_HASHES, lock, () => !vault && !signedSession && !invitation && !button.disabled)
 restart.addEventListener('click', lock)
 window.addEventListener('bluefin-lock', lock)
 window.addEventListener('storage', event => {

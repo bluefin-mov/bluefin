@@ -153,7 +153,18 @@ enum Update {
     Exit,
     Gesture(super::dismiss::Drag),
     AutoView,
+    Choose(usize),
     View(isize),
+}
+
+// HLS owns recovery while attached. A decoder reset can emit native errors
+// before the next fragment arrives. Only its final failure ends playback.
+pub(super) fn playback_failed(video: &HtmlVideoElement) -> bool {
+    video.has_attribute("data-stream-failed")
+        || (!video.has_attribute("data-hls-managed")
+            && video
+                .error()
+                .is_some_and(|e| e.code() != web_sys::MediaError::MEDIA_ERR_ABORTED))
 }
 
 struct Checkpoint {
@@ -257,6 +268,7 @@ impl Checkpoint {
                 // to play. Retry once without an analyser or credentials flag.
                 if (radio || television)
                     && kind == "error"
+                    && playback_failed(&video)
                     && video.cross_origin().is_some()
                     && video.get_attribute("data-bluefin-sampled").is_none()
                 {
@@ -570,12 +582,12 @@ impl Player {
         }
     }
     pub fn state(&self) -> (bool, bool, String) {
-        let failed = self.0.error().is_some() || self.0.has_attribute("data-stream-failed");
+        let failed = playback_failed(&self.0);
         (
             self.0.paused(),
             self.0.ended() || failed,
             if failed {
-                "This stream is unavailable. Go back to choose another title.".into()
+                "Playback unavailable".into()
             } else {
                 String::new()
             },
@@ -1091,13 +1103,21 @@ impl Checkpoint {
                             None => ui.video_element().is_some_and(|v| v == media),
                         };
                         if active {
-                            if (media.error().is_some()
-                                || media.has_attribute("data-stream-failed"))
+                            // A lost connection is local to this attempt. Keep the
+                            // verified channel available for a subsequent retry.
+                            if playback_failed(&media)
+                                && media.error().is_some_and(|e| {
+                                    e.code() == web_sys::MediaError::MEDIA_ERR_SRC_NOT_SUPPORTED
+                                })
                                 && let Some(t) =
                                     ui.playing.as_ref().filter(|t| t.shelf == Shelf::Live)
                             {
                                 ui.guide.directory.reject(&t.id);
                             }
+                            let choosing = matches!(
+                                update,
+                                Update::AutoView | Update::Choose(_) | Update::View(_)
+                            );
                             match update {
                                 Update::State => (),
                                 Update::Room => ui.enter_room(cx),
@@ -1108,7 +1128,12 @@ impl Checkpoint {
                                 Update::Lines => ui.room.lines = !ui.room.lines,
                                 Update::Curve => ui.room.curved = !ui.room.curved,
                                 Update::Turn(dx, dy) => ui.room.studio.turn(dx, dy),
-                                Update::View(direction) => ui.room.change(direction),
+                                Update::Choose(index) => ui.room.choose(index),
+                                Update::View(direction) => {
+                                    let i = (ui.room.television() as isize + direction)
+                                        .rem_euclid(super::space::TELEVISIONS.len() as isize);
+                                    ui.room.choose(i as usize);
+                                }
                                 Update::AutoView => {
                                     ui.room.edition = None;
                                     ui.room.manual = false;
@@ -1116,6 +1141,9 @@ impl Checkpoint {
                                 }
                                 Update::Exit => ui.dismiss_video = true,
                                 Update::Gesture(drag) => ui.slide.input(drag, super::motion::now()),
+                            }
+                            if choosing && let Some(g) = &ui.room.gallery {
+                                g.pending_view(ui.room.television(), !ui.room.manual);
                             }
                             cx.notify();
                         }
