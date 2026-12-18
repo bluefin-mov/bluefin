@@ -19,7 +19,7 @@ def main():
         headers = {'User-Agent': 'Mozilla/5.0 (compatible; BluefinPlayerTest/1.0)'}
         with urlopen(Request('https://bluefin.mov/', headers=headers), timeout=20) as response:
             link = re.search(rb'href="(/assets/[0-9a-f]{24}/desktop.bin)"', response.read())[1].decode()
-        with urlopen('https://bluefin.mov'+link, timeout=60) as response:
+        with urlopen(Request('https://bluefin.mov'+link, headers=headers), timeout=60) as response:
             data = response.read(26*1024*1024)
     else:
         data = Path(target).read_bytes()
