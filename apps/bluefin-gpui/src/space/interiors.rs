@@ -58,6 +58,16 @@ impl Mesh {
                 .ceil()
                 .clamp(1., 36.) as usize
         };
+        // Save the fine sampling for mouldings, seats and pools of light.
+        let steps = |v| {
+            if finish == 192 {
+                steps(v).div_ceil(5)
+            } else if c[2] > 2.6 || c[1] > 3.19 {
+                steps(v).div_ceil(2)
+            } else {
+                steps(v)
+            }
+        };
         self.grid(steps(x), steps(y), finish, |u, v| {
             (
                 at(at(c, scale(x, u - 0.5)), scale(y, 0.5 - v)),
@@ -248,8 +258,12 @@ impl Mesh {
                     if k < 0. { corner } else { 630. },
                     bottom,
                 ],
-                if oled { 221 } else { MATTE },
+                if oled { 221 } else { 191 },
             );
+        }
+        self.rear_fixtures(id);
+        if !oled {
+            self.rear_finish(id, back, hi, x);
         }
         if oled {
             self.apartment(forms);
@@ -386,7 +400,7 @@ impl Mesh {
                         [s * 0.29, 2.72, 0.02 + c * 0.29],
                         [0.093, 0.18, 0.093],
                         [310., 36., 318., 44.],
-                        188,
+                        189,
                         &[(0., 0.24), (0.22, 0.85), (0.55, 1.), (0.89, 0.63), (1., 0.)],
                     );
                     self.panel(
@@ -472,20 +486,43 @@ impl Mesh {
             );
         }
     }
-    fn drape(&mut self, c: V, w: f32, h: f32, uv: Chart, folds: usize) {
-        self.grid(folds * 8, 10, 0x00007e, |u, v| {
-            let a = TAU * (u * folds as f32 + 0.073 * (u * 17.).sin() * v);
-            let depth = 0.044 * (1. + v * 0.4);
-            let (s, b) = a.sin_cos();
-            let scallop = v * v * 0.012 * b;
+    fn drape(&mut self, c: V, w: f32, h: f32, folds: usize) {
+        // Paired gathers at the header open into deeper, softer folds.
+        // Measure the *unfolded* cloth once, so the print continues across
+        // pleats and stays on the same yarn from the heading to the hem.
+        let cols = folds * 8;
+        let cloth = |u: f32, v: f32| {
+            let phase =
+                TAU * u * folds as f32 + v * (0.39 * (u * 17.).sin() + 0.13 * (u * 39.).cos());
+            let (s, b) = phase.sin_cos();
+            let gather = 0.27 * (1. - v).powi(3);
+            let depth = 0.043 * (1. + 0.27 * v + 0.07 * (u * 28.).sin());
+            // Carry the heading into the soffit so the valleys don't leave
+            // gaps against the ceiling when seen from below.
+            at(
+                c,
+                [
+                    (u - 0.5) * w,
+                    (0.5 - v) * h
+                        + 0.035 * (1. - v)
+                        + v * v * (0.009 * b + 0.003 * (u * 33.).sin()),
+                    depth * (s + gather * (2. * s * b)),
+                ],
+            )
+        };
+        let mut length = vec![0.0; cols + 1];
+        for j in 1..=cols {
+            let a = cloth((j - 1) as f32 / cols as f32, 0.5);
+            let b = cloth(j as f32 / cols as f32, 0.5);
+            length[j] = length[j - 1] + (a[0] - b[0]).hypot(a[2] - b[2]);
+        }
+        self.grid(cols, 10, 0x00007e, |u, v| {
+            let dzdu = (cloth(u + 0.0001, v)[2] - cloth(u - 0.0001, v)[2]) / 0.0002;
+            let dzdv = (cloth(u, v + 0.001)[2] - cloth(u, v - 0.001)[2]) / 0.002;
             (
-                at(c, [(u - 0.5) * w, (0.5 - v) * h + scallop, depth * s]),
-                unit([-depth * b * TAU * folds as f32 / w, 0., 1.]),
-                map(
-                    uv,
-                    (u * 4.).rem_euclid(2.).min(2. - (u * 4.).rem_euclid(2.)),
-                    v,
-                ),
+                cloth(u, v),
+                unit([-dzdu / w, dzdv / h, 1.]),
+                [length[(u * cols as f32).round() as usize], v * h],
             )
         });
     }
@@ -590,13 +627,7 @@ impl Mesh {
         }
         match id {
             0 => {
-                self.drape(
-                    [2.09, 1.605, -2.601],
-                    1.91,
-                    3.19,
-                    [383., 90., 421., 118.],
-                    18,
-                );
+                self.drape([2.09, 1.605, -2.601], 1.91, 3.19, 18);
                 let wood = [401., 185., 421., 191.];
                 self.drum(
                     [1.955, 0.907, -2.048],
@@ -639,13 +670,7 @@ impl Mesh {
                     [209., 155., 219., 169.],
                     39,
                 );
-                self.drape(
-                    [1.64, 1.607, -2.572],
-                    0.655,
-                    3.19,
-                    [379., 109., 392., 176.],
-                    5,
-                );
+                self.drape([1.64, 1.607, -2.572], 0.655, 3.19, 5);
                 self.soft(
                     [-1.594, 2.707, -2.438],
                     [0.303, 0.303, 0.303],
@@ -766,12 +791,7 @@ impl Mesh {
             MATTE,
         );
         for k in [-1., 1.] {
-            let curtain = if k < 0. {
-                trim
-            } else {
-                [369., 139., 377., 186.]
-            };
-            self.drape([2.858 * k, 1.746, -2.47], 1.167, 3.427, curtain, 10);
+            self.drape([2.858 * k, 1.746, -2.47], 1.167, 3.427, 10);
             let gold = [254., 129., 277., 134.];
             self.joinery(
                 [3.958 * k, 1.742, -2.862],

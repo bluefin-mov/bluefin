@@ -7,7 +7,6 @@
 #bf-tv:not([data-rotate]):not([data-adjust]) .mode,#bf-tv[data-rotate] .name,#bf-tv[data-adjust] .name {display:none}
 #bf-tv[data-rotate] .mode::before {content:"Drag to rotate";padding:0 6px}
 #bf-tv[data-adjust] .mode::before {content:"Drag to move";padding:0 6px}
-#bf-tv [data-action=skin]::after {content:'›';font-size:20px}
 #bf-tv .bar [data-action=hue]::before {content:"";width:14px;height:14px;border-radius:50%;background:var(--hue);box-shadow:0 0 7px var(--hue)}
 #bf-tv:not([data-model]) .model,#bf-tv:not([data-tube]) .tube {display:none!important}
 #bf-tv .notice {padding:6px;text-align:center}
@@ -33,13 +32,9 @@ video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#00
     <!--transport-->
     <div class="group tray" id="bf-picture" role="group" aria-label="TV and picture" hidden>
       <div class="row">
-        <button data-action="match" title="Match the video aspect ratio">Auto</button>
-        <button data-action="previous" aria-label="Previous TV" class="step">‹</button>
-        <button data-action="skin" title="Next TV">Tube</button>
         <button class="tube" data-action="lines">Scan lines</button>
         <button class="tube" data-action="curve">Curve</button>
       </div>
-      <div class="row"><button data-action="den">’70s den</button><button data-action="oled">City OLED</button></div>
       <div class="row model">
         <button data-action="rotate">Rotate</button>
         <button data-action="move">Move</button>
@@ -68,7 +63,7 @@ video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#00
         <button data-action="lighting" aria-expanded="false" aria-controls="bf-lighting"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg>Lighting</button>
       </div>
       <div class="group">
-        <button data-action="room" title="Enter the interactive room"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>Rooms</button>
+        <button data-action="room" title="Choose a room"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>Rooms</button>
         <button data-action="native" title="Open the device video player"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>Native</button>
       </div>
     </div>

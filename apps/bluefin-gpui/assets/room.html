@@ -27,8 +27,6 @@ video[data-room-plane][data-edge-light]:not(:fullscreen):not([data-native-player
 #bf-room {position:fixed;inset:0;z-index:36;touch-action:none;overflow:hidden}
 #bf-room canvas {display:block!important;width:100%!important;height:100%!important;position:absolute!important;inset:0!important;cursor:grab;touch-action:none;opacity:0;transition:opacity .26s}
 #bf-room[data-loading] {visibility:hidden;pointer-events:none}
-body:has(#bf-room[data-loading]) #bf-tv [data-action=room] {font-size:0}
-body:has(#bf-room[data-loading]) #bf-tv [data-action=room]::after {content:"Cancel 3D";font-size:11px}
 #bf-room[data-ready] canvas {opacity:1}
 #bf-room canvas:active {cursor:grabbing}
 #bf-room:not([data-tv]) [data-tv],#bf-room[data-tv] [data-radio],#bf-room:not([data-tv]) :is([data-key=cc],[data-key=expand]),#bf-room:not([data-ready]) .deck,#bf-room[data-theater] [data-key=spin],#bf-room[data-party] .bar {display:none}
@@ -40,10 +38,7 @@ body:has(#bf-room[data-loading]) #bf-tv [data-action=room]::after {content:"Canc
 #bf-room aside button {background:#d7e3fb1c;padding:0 13px;border-radius:20px;min-height:42px;display:inline-flex}
 #bf-room aside [data-key=host] {background:#e2e8f5;color:#071828}
 #bf-room .head button {padding:0 12px}
-#bf-room .head .picker {position:relative;min-width:0;align-items:center;padding:0 12px;height:46px;gap:7px}
-#bf-room .picker::after {content:"";border:solid currentColor;border-width:0 1.6px 1.6px 0;width:6px;height:6px;transform:translateY(-2px) rotate(45deg);flex:none}
-#bf-room .picker select {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:16px}
-#bf-room .picker:focus-within {outline:2px solid #b6cdfb}
+#bf-room .head .picker {display:flex;pointer-events:none;position:relative;min-width:0;align-items:center;padding:0 8px;height:46px}
 #bf-room .head .group:not(.picker) {flex:none}
 #bf-room .head [data-key=minimize],#bf-room .head [data-key=airplay] {padding:0 9px}
 #bf-room .guide {position:absolute;top:calc(max(8px,env(safe-area-inset-top)) + 55px);left:50%;transform:translateX(-50%);white-space:nowrap;color:#eff4fe;pointer-events:none}
@@ -52,7 +47,7 @@ body:has(#bf-room[data-loading]) #bf-tv [data-action=room]::after {content:"Canc
 #bf-room:not([data-ready]) .guide,#bf-room:not([data-seated]) .guide span,#bf-room:is([data-explored],[data-edit]) .guide span,#bf-room:not([data-offset]) .guide button,#bf-room[data-edit] .guide button {display:none}
 @keyframes bf-hint {0%,79% {opacity:1}100% {opacity:0}}
 @media(prefers-reduced-motion:reduce) {#bf-room .guide span {animation-timing-function:step-end}#bf-room canvas {transition:none}}
-#bf-room:not([data-ready]) .head :is(.picker,.outputs),#bf-room:not([data-ready]) [data-key=minimize],#bf-room[data-ready][data-tv]:not([data-sing]) .head [data-key=close],#bf-room[data-sing] :is([data-key=minimize],[data-key=flat],[data-key=oled],[data-key=den]) {display:none}
+#bf-room:not([data-ready]) .head :is(.picker,.outputs),#bf-room:not([data-ready]) [data-key=minimize],#bf-room[data-ready][data-tv]:not([data-sing]) .head [data-key=close],#bf-room[data-sing] [data-key=minimize] {display:none}
 #bf-room .head [data-key=minimize] {touch-action:none;cursor:grab}
 #bf-room[data-pulling] .head [data-key=minimize] {cursor:grabbing}
 @media(prefers-reduced-motion:no-preference){
@@ -78,6 +73,16 @@ body:has(#bf-room[data-loading]) #bf-tv [data-action=room]::after {content:"Canc
 #bf-room[data-speaking] [data-key=mic]{background:#9b3730}
 #bf-room[data-speaking] .head{opacity:1}
 #bf-room[data-speaking] .head *{pointer-events:auto}
+#bf-room .room-list {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;gap:3px;max-height:min(39dvh,278px);overflow-y:auto;touch-action:pan-y;overscroll-behavior:contain;scrollbar-width:thin}
+#bf-room .room-list button {width:100%;font-size:13px;padding:5px;white-space:normal;line-height:1.25;touch-action:pan-y}
+#bf-room .room-list [aria-pressed=true]::before {content:"✓";font-weight:700}
+#bf-room .deck:has(#room-picture:not([hidden])) {max-width:410px;display:flex}
+#bf-room .deck:has(#room-picture:not([hidden])) .toolbar {display:flex}
+#bf-room #room-picture {border:0}
+@media(orientation:landscape) and (max-height:480px){
+ #bf-room .deck:has(#room-picture:not([hidden])) {max-width:688px}
+ #bf-room .room-list {grid-template-columns:repeat(4,minmax(0,1fr));max-height:calc(100dvh - 194px)}
+}
 </style>
 <div class="lyric-screen"><span></span><strong></strong><span></span></div>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
@@ -105,23 +110,24 @@ body:has(#bf-room[data-loading]) #bf-tv [data-action=room]::after {content:"Canc
 <div class="bar" role="group" aria-label="Room controls">
   <div class="head">
     <div class="group"><button data-tv data-key="minimize" aria-label="Minimize TV"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button><button data-key="close" aria-label="Back to player"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Player</button></div>
-    <label class="group picker"><span class="name" aria-hidden="true"></span><select data-key="choose" aria-label="Choose room"></select></label>
+    <div class="picker"><span class="name" aria-live="polite"></span></div>
     <div class="group outputs"><button data-tv data-key="pip" title="Picture in Picture" aria-label="Picture in Picture"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><rect x="11" y="10" width="8" height="7" rx="1" fill="currentColor" stroke="none"/></svg></button><button data-tv data-key="airplay" aria-label="AirPlay" title="AirPlay"><svg viewBox="0 0 24 24"><path d="M5 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-1M6 22l6-8 6 8Z"/></svg></button><button data-key="party" aria-label="Watch together" title="Watch together"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-2a7 6 0 0 1 14 0v2ZM16 5a3.5 3.5 0 0 1 0 7m2 2q4 1 4 6"/></svg><span>Together</span></button><button data-key="mic"><span class="closed-mic">Mic off</span><span class="open-mic">Mic on</span></button></div>
   </div>
   <div class="guide"><span>Drag to look around · Pinch or scroll to zoom</span><button data-key="center"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/></svg>Center</button></div>
   <div class="deck">
     <!--transport-->
     <div class="tray" id="room-picture" hidden>
-      <div class="row"><button data-tv data-key="match" title="Match video aspect">Auto</button><button class="step" data-key="reverse" aria-label="Previous room">‹</button><button data-tv data-key="den">’70s den</button><button data-tv data-key="oled">City OLED</button><button class="step" data-key="next" aria-label="Next room">›</button><button data-key="spin">Rear</button></div>
-      <div class="row" data-tv><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button></div>
+      <div class="room-list" role="group" aria-label="Choose a room"></div>
+      <button data-tv data-key="match" title="Match the video aspect ratio">Automatic</button>
     </div>
     <div class="tray" id="room-view" hidden>
+      <div class="row"><button data-key="spin">Rear</button><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button></div>
       <div class="row"><button data-key="far">Step back</button><button data-key="home">Center</button><button data-key="skyline" hidden>City view</button><button data-key="near">Closer</button></div>
-      <div class="row"><button data-tv data-key="flat">2D room</button><button data-key="walk">Walk around</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
+      <div class="row"><button data-key="walk">Walk around</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
     </div>
     <div class="tray" id="room-lighting" hidden>
       <div class="row"><button data-key="power">Lights</button><button data-key="fade">Auto dim</button><button class="step" data-key="dim" aria-label="Dim room">−</button><button class="step" data-key="bright" aria-label="Brighten room">+</button></div>
-      <div class="row"><button data-key="color">Color</button><button data-key="auto">Daylight</button><button data-tv data-key="led"><span>Video LEDs</span></button></div>
+      <div class="row"><button data-key="color">Color</button><button data-key="auto">Auto white</button><button data-tv data-key="led"><span>Video LEDs</span></button></div>
     </div>
     <div class="tray" id="room-volume" hidden><div class="row"><button data-key="quieter">Quieter</button><button data-key="louder">Louder</button></div></div>
     <div class="toolbar">

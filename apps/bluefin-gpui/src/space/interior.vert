@@ -37,9 +37,35 @@ vec3 strip(vec2 q,vec2 inset){
     vec3 inside=textureLod(decoder,pos+inset,0.).rgb;
     return mix(rim*rim,inside*inside,.21+.61*(1.-smoothstep(.0,.09,max(rim.r,max(rim.g,rim.b)))));
 }
-// Trace a ray from the centre of the actual video rectangle through
-// this surface point. The Infinity norm intersects the four edges.
-// Sampling at vertices amortizes the work across pixels at high DPI.
+// Individually sampled perimeter LEDs. Integrate in cabinet coordinates,
+// with emitter cosine, receiver cosine, finite die size and inverse square
+// falloff. This runs on the room vertices only. The transport bake supplies
+// visibility and indirect light. Separate strip UVs drive the wall inlays.
+uniform vec4 panelBox;
+out vec3 ledFlux;
+vec3 ledBank(vec3 point,vec3 normal){
+    vec2 size=vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y);
+    vec3 pos=point-vec3(0.,.722,-1.59);
+    float c=cos(spin),s=sin(spin);
+    mat3 local=mat3(c,0.,s, 0.,1.,0., -s,0.,c);
+    vec3 d=local*pos-panelBox.xyz+vec3(0.,0.,.055);
+    if(d.z>=0.)return vec3(0.);
+    vec3 receive=local*normal;
+    vec3 incident=vec3(0.);
+    for(int j=0;j<40;j++){
+        float u=(float(j%12)+.5)/12.;
+        float v=(float(j%8)+.5)/8.;
+        vec2 edge=j>=24?vec2(float((j-24)/8),v):vec2(u,float(j/12));
+        float width=j>=24?size.y/8.:size.x/12.;
+        vec2 l=(edge-.5)*size*vec2(.957,-.957);
+        vec3 delta=vec3(l,0.)-d;
+        float r2=dot(delta,delta)+.32*width*width;
+        float weight=width*max(0.,dot(receive,delta))*delta.z/(r2*r2);
+        vec3 rgb=textureLod(decoder,clamp(edge,.021,.979),0.).rgb;
+        incident+=rgb*rgb*weight;
+    }
+    return incident*.148;
+}
 vec3 perimeterColor(vec3 ray) {
     vec2 d=ray.xy*aperture.xy+(aperture.zw-.5)*max(0.,-ray.z);
     float radius=max(.00001,max(abs(d.x),abs(d.y)));
@@ -62,6 +88,8 @@ void main(){
     n=cabinet?turn*normal:normal;
     if(guest){p=turn*position+vec3(visitor.x,0.,visitor.y);n=turn*normal;}
     edgeLight=vec3(0.);
+    ledFlux=vec3(0.);
+    if(material==52. && led && hasPicture && aperture.x>0.)ledFlux=ledBank(p,n);
     if(material==52. && led && hasPicture && aperture.x>0.)edgeLight=perimeterColor(p-(finishId==9?vec3(0.,1.54,.48):(finishId==10?vec3(0.,1.278,.13):vec3(0.,1.211,.714))));
     gl_Position=projection*view*vec4(p-eye,1.);
     cell0=cell1=cell2=cell3=cell4=cell5=vec3(0.);

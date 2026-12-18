@@ -152,9 +152,6 @@ enum Update {
     State,
     Exit,
     Gesture(super::dismiss::Drag),
-    AutoView,
-    Choose(usize),
-    View(isize),
 }
 
 // HLS owns recovery while attached. A decoder reset can emit native errors
@@ -243,7 +240,6 @@ impl Checkpoint {
         let controls = television
             .then(|| television::Controls::new(media, &tile.title, tx.clone()))
             .flatten();
-        let sideways = std::cell::Cell::new(None);
         let swipe = std::cell::RefCell::new(super::dismiss::Pull::default());
         let origin = std::cell::Cell::new((0., 0., 0., 0.));
         let listener =
@@ -311,26 +307,6 @@ impl Checkpoint {
                             ));
                         }
                         let (left, top, width, height) = origin.get();
-                        if television {
-                            if kind == "pointerdown" {
-                                // Leave native transport and caption controls alone.
-                                sideways.set((y - top < height - 47.).then_some((
-                                    event.pointer_id(),
-                                    x,
-                                    y,
-                                )));
-                            } else if kind == "pointerup"
-                                && let Some((id, ax, ay)) = sideways.take()
-                                && id == event.pointer_id()
-                                && (x - ax).abs() > 48.
-                                && (x - ax).abs() > 1.7 * (y - ay).abs()
-                            {
-                                let _ =
-                                    tx.unbounded_send(Update::View(if x < ax { 1 } else { -1 }));
-                            } else if kind == "pointercancel" {
-                                sideways.set(None);
-                            }
-                        }
                         if let Some(drag) = swipe.borrow_mut().player(
                             i64::from(event.pointer_id()) as u64,
                             &kind,
@@ -1114,10 +1090,6 @@ impl Checkpoint {
                             {
                                 ui.guide.directory.reject(&t.id);
                             }
-                            let choosing = matches!(
-                                update,
-                                Update::AutoView | Update::Choose(_) | Update::View(_)
-                            );
                             match update {
                                 Update::State => (),
                                 Update::Room => ui.enter_room(cx),
@@ -1128,22 +1100,8 @@ impl Checkpoint {
                                 Update::Lines => ui.room.lines = !ui.room.lines,
                                 Update::Curve => ui.room.curved = !ui.room.curved,
                                 Update::Turn(dx, dy) => ui.room.studio.turn(dx, dy),
-                                Update::Choose(index) => ui.room.choose(index),
-                                Update::View(direction) => {
-                                    let i = (ui.room.television() as isize + direction)
-                                        .rem_euclid(super::space::TELEVISIONS.len() as isize);
-                                    ui.room.choose(i as usize);
-                                }
-                                Update::AutoView => {
-                                    ui.room.edition = None;
-                                    ui.room.manual = false;
-                                    ui.room.studio.leave();
-                                }
                                 Update::Exit => ui.dismiss_video = true,
                                 Update::Gesture(drag) => ui.slide.input(drag, super::motion::now()),
-                            }
-                            if choosing && let Some(g) = &ui.room.gallery {
-                                g.pending_view(ui.room.television(), !ui.room.manual);
                             }
                             cx.notify();
                         }
@@ -1234,7 +1192,7 @@ pub(super) fn set_tube(
     let _ = style.set_property("clip-path", clip);
     let _ = style.set_property("background-color", "#05080a");
     let filter = if heritage {
-        "url(#bluefin-phosphor) url(#bluefin-bow)"
+        "url(#bluefin-phosphor)"
     } else {
         "url(#bluefin-bow)"
     };

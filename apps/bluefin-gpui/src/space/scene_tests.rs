@@ -74,10 +74,61 @@ fn reject_truncated_lighting_or_out_of_range_blender_indices() {
 
 #[test]
 fn outside_light_uses_the_local_clock_and_keeps_night_and_day_distinct() {
-    assert_eq!(geometry::sun(0.), 0.);
-    assert_eq!(geometry::sun(12.), 1.);
-    assert!(geometry::sun(6.) < geometry::sun(7.));
-    assert!(geometry::sun(17.) > geometry::sun(18.));
+    use geometry::{sun, zone};
+    let clock = |hour| sun(80, 365, hour * 60, 0, None);
+    assert_eq!(clock(0)[0], 0.);
+    assert_eq!(clock(12)[0], 1.);
+    assert!(clock(6)[1] > 0. && clock(6)[3] > 0. && clock(18)[3] < 0.);
+    assert!(clock(6)[0] < clock(7)[0] && clock(17)[0] > clock(18)[0]);
+    assert!(sun(80, 365, 331, 0, None)[2] > 0.8);
+    assert_eq!(zone("US/Eastern"), zone("America/New_York"));
+    assert_eq!(zone("Asia/Katmandu"), Some([27.7, 85.3]));
+    assert_eq!(zone("Etc/Unknown"), None);
+    let arctic = zone("Arctic/Longyearbyen").unwrap();
+    assert!(sun(172, 365, 0, 120, Some(arctic))[0] > 0.25);
+    assert_eq!(sun(355, 365, 720, 60, Some(arctic))[0], 0.);
+    let city = zone("America/New_York");
+    // A change of legal clock time must leave the same sun direction.
+    assert!((sun(90, 365, 420, -240, city)[3] - sun(90, 365, 360, -300, city)[3]).abs() < 0.002);
+}
+
+#[test]
+fn phosphor_is_on_the_crowned_faceplate_for_all_tubes() {
+    let kit = Kit::read(SCENE).unwrap();
+    for kind in [0, 5, 6, 7, 8] {
+        for ratio in [4. / 3., 16. / 9., 2.39, 9. / 16.] {
+            let mesh = Mesh::build(
+                &kit,
+                kind,
+                true,
+                ratio,
+                false,
+                MODEL,
+                geometry::era(true, kind),
+            )
+            .unwrap();
+            let tube = mesh
+                .data
+                .chunks_exact(STRIDE)
+                .filter(|v| float(&v[32..]) == 26.);
+            let mut near = f32::NEG_INFINITY;
+            let mut far = f32::INFINITY;
+            let mut shift = 0f32;
+            for v in tube {
+                near = near.max(float(&v[8..]));
+                far = far.min(float(&v[8..]));
+                for j in [24, 28] {
+                    let offset = float(&v[j..]) - 0.5;
+                    let beam = float(&v[j + 12..]) - 0.5;
+                    assert!(beam * offset >= -1e-6);
+                    shift = shift.max((beam - offset).abs());
+                }
+            }
+            assert!((near - mesh.plane[2]).abs() < 0.001);
+            assert!(near - far > 0.03 * mesh.plane[3].min(mesh.plane[4]));
+            assert!((0.003..0.05).contains(&shift));
+        }
+    }
 }
 
 #[test]
@@ -125,6 +176,34 @@ fn window_banks_and_sleeves_are_geometry() {
                 assert!(exterior().any(|v| float(&v[36..]) == 1.));
                 assert!(exterior().any(|v| float(&v[16..]) > 0.99 && float(&v[4..]) < 0.));
             }
+        }
+    }
+}
+
+#[test]
+fn each_interior_has_independent_light_paths_and_room_materials() {
+    let kit = Kit::read(SCENE).unwrap();
+    for (id, kind) in [0, 5, 4, 1, 2, 10].into_iter().enumerate() {
+        let mesh = Mesh::build(&kit, kind, true, 16. / 9., false, MODEL, id).unwrap();
+        let room = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
+        for channel in [0, 2, 3] {
+            assert!(
+                room().any(|v| v[48 + channel] > 0),
+                "room {id}, emitter {channel}"
+            );
+        }
+        if matches!(id, 0 | 1 | 2 | 5) {
+            assert!(room().any(|v| v[49] > 0), "missing window in {id}");
+        }
+        let finish = |v: &[u8]| (float(&v[44..]) * 255.).round() as u8;
+        if id != 5 {
+            assert!(room().any(|v| matches!(finish(v), 189 | 190) && float(&v[8..]) > 1.5));
+            assert!(room().any(|v| finish(v) == 191));
+        }
+        if matches!(id, 0 | 1 | 4) {
+            assert!(
+                room().any(|v| finish(v) == 126 && float(&v[24..]) > 1. && float(&v[28..]) > 2.)
+            );
         }
     }
 }

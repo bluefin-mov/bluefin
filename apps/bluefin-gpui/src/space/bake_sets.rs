@@ -6,15 +6,36 @@ use std::io::{self, Write};
 type V = [f32; 3];
 #[derive(Default)]
 struct Mesh {
-    vertices: Vec<(V, V)>,
+    vertices: Vec<(V, V, f32, f32)>,
     indices: Vec<u8>,
 }
 impl Mesh {
     fn count(&self) -> i32 {
         self.vertices.len() as i32
     }
-    fn point(&mut self, p: V, n: V, _: [f32; 2], _: f32, _: u32) {
-        self.vertices.push((p, n));
+    fn point(&mut self, p: V, n: V, _: [f32; 2], _: f32, finish: u32) {
+        // Approximate diffuse hemispherical reflectances in linear light.
+        // Specular energy is evaluated from the actual eye ray at playback.
+        let albedo = match finish & 255 {
+            126 => 0.16,        // dense drapery
+            209..=212 => 0.055, // loudspeaker surrounds and grille
+            216 | 217 => 0.09,  // brass or glazed surfaces
+            218 => 0.14,        // foliage
+            219 => 0.34,        // printed sleeve
+            188 => 0.51,        // fabric lampshade
+            255 => 0.22,        // finished timber
+            _ => 0.31,
+        };
+        let transmission = match finish & 255 {
+            126 => 0.18,
+            188 => 0.62,
+            189 => 0.49,
+            190 => 0.73,
+            194 => 0.98,
+            218 => 0.17,
+            _ => 0.,
+        };
+        self.vertices.push((p, n, albedo, transmission));
     }
 }
 mod interiors;
@@ -46,6 +67,8 @@ struct Triangle {
     ab: V,
     ac: V,
     centroid: V,
+    albedo: f32,
+    transmission: f32,
 }
 struct Node {
     lo: V,
@@ -99,9 +122,11 @@ impl World {
             let n = cross(ab, ac);
             if dot(n, n) > 1e-16 {
                 faces.push(Triangle {
+                    transmission: mesh.vertices[u16::from_le_bytes([tri[0], tri[1]]) as usize].3,
                     a,
                     ab,
                     ac,
+                    albedo: mesh.vertices[u16::from_le_bytes([tri[0], tri[1]]) as usize].2,
                     centroid: scale(at(a, at(b, c)), 1. / 3.),
                 });
             }
@@ -113,7 +138,7 @@ impl World {
         scene.build(0, scene.faces.len());
         scene
     }
-    fn trace(&self, p: V, d: V, limit: f32) -> Option<(f32, V)> {
+    fn trace(&self, p: V, d: V, limit: f32) -> Option<(f32, V, f32, f32)> {
         let inv = d.map(|x| if x.abs() < 1e-10 { 1e10 } else { x.recip() });
         let mut count = 1;
         let mut stack = [0; 48];
@@ -159,7 +184,12 @@ impl World {
                 let r = dot(f.ac, t) / det;
                 if r > 0.0002 && r < dist {
                     dist = r;
-                    hit = Some((r, scale(norm(cross(f.ab, f.ac)), det.signum())));
+                    hit = Some((
+                        r,
+                        scale(norm(cross(f.ab, f.ac)), det.signum()),
+                        f.albedo,
+                        f.transmission,
+                    ));
                 }
             }
         }
@@ -184,47 +214,69 @@ fn sources(id: usize) -> Vec<Emitter> {
             power,
         })
     };
-    // Ceiling lights and practicals sit inside their respective shades.
-    let lights: &[V] = match id {
-        0 => &[
-            [0., 3.02, -0.33],
-            [1.955, 1.627, -2.048],
-            [-2.46, 1.24, -0.44],
-        ],
-        1 => &[[0., 2.81, 0.02], [-1.59, 2.73, -2.23], [-2.76, 0.49, -1.26]],
-        2 => &[
-            [-1.28, 2.265, -1.911],
-            [2.32, 1.68, -1.53],
-            [-2.56, 2.08, 0.49],
-        ],
-        3 => &[[-1.66, 2.12, -2.25], [1.66, 2.12, -2.25], [0., 2.98, 0.12]],
-        4 => &[[-3.99, 2.5, -1.99], [3.99, 2.5, -1.99], [0., 4.21, 0.51]],
-        _ => &[
-            [-0.69, 1.977, -0.64],
-            [0.69, 1.977, -0.64],
-            [1.56, 1.11, -0.996],
-            [-1.485, 0.956, -0.98],
-            [0.35, 0.821, -0.802],
-        ],
-    };
-    for &p in lights {
-        add(
-            p,
-            [0.17, 0., 0.],
-            [0., 0., 0.17],
-            0,
-            if id == 5 {
-                if p[1] < 0.9 {
-                    0.008
-                } else if p[1] < 1.1 {
-                    0.101
-                } else {
-                    0.67
+    // Each practical has its own radiating area. Luminaire flux is
+    // divided over the individual globes, stair markers and downlights.
+    let mut bulb = |p: V, span: f32, power: f32| add(p, [span, 0., 0.], [0., 0., span], 0, power);
+    match id {
+        0 => {
+            bulb([0., 3.035, -0.33], 0.24, 1.76);
+            bulb([1.955, 1.627, -2.048], 0.16, 1.78);
+            bulb([-2.46, 1.205, -0.44], 0.11, 1.28);
+            bulb([-1.44, 2.239, 2.08], 0.24, 1.8);
+            bulb([2.12, 1.876, 1.79], 0.172, 1.74);
+            bulb([-2.19, 2.65, -2.174], 0.084, 0.37);
+            bulb([0.92, 2.8, 2.21], 0.084, 0.31);
+        }
+        1 => {
+            for j in 0..5 {
+                let (s, c) = (2. * PI * j as f32 / 5.).sin_cos();
+                bulb([s * 0.29, 2.81, 0.02 + c * 0.29], 0.069, 0.65);
+            }
+            bulb([-1.594, 2.707, -2.438], 0.12, 1.28);
+            bulb([1.46, 1.601, 2.16], 0.158, 1.42);
+        }
+        2 => {
+            bulb([-1.288, 2.388, -2.243], 0.24, 2.18);
+            bulb([2.32, 1.728, -1.53], 0.16, 1.65);
+            bulb([-1.74, 2.11, 2.12], 0.21, 1.9);
+        }
+        3 => {
+            for side in [-1., 1.] {
+                bulb([side * 1.66, 2.19, -2.254], 0.103, 1.64);
+                bulb([side * 1.74, 1.664, 2.178], 0.22, 1.41);
+                bulb([side * 1.38, 3.08, 0.12], 0.12, 0.81);
+            }
+        }
+        4 => {
+            for k in [-1., 1.] {
+                bulb([k * 3.915, 1.99, -2.642], 0.124, 2.1);
+                for x in [3.84, 1.39] {
+                    bulb([k * x, 2.24, 3.839], 0.094, 0.92);
                 }
-            } else {
-                1.83
-            },
-        );
+                for j in 0..5 {
+                    bulb(
+                        [k * 0.238, 0.043 + j as f32 * 0.15, -0.614 + j as f32 * 1.08],
+                        0.086,
+                        0.018,
+                    );
+                }
+                for z in [-1.14, 0.53, 2.1, 3.49] {
+                    bulb([k * 0.92, 4.43, z], 0.076, 0.32);
+                }
+            }
+        }
+        _ => {
+            for k in [-1., 1.] {
+                bulb([k * 0.69, 1.977, -0.64], 0.068, 0.64);
+                bulb([k * 1.44, 1.996, 0.735], 0.07, 0.23);
+            }
+            bulb([1.56, 1.15, -0.996], 0.088, 0.112);
+            bulb([-1.485, 0.956, -0.98], 0.077, 0.119);
+            bulb([0.35, 0.821, -0.802], 0.022, 0.008);
+        }
+    }
+    if id == 0 {
+        add([2.09, 1.68, -2.67], [1.83, 0., 0.], [0., 2.5, 0.], 1, 1.35);
     }
     if matches!(id, 1 | 2 | 5) {
         let (p, x, y) = match id {
@@ -278,26 +330,46 @@ fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8;
         if cos <= 0. || (s.channel == 2 && d[2] >= 0.) || (s.channel == 3 && d[2] <= 0.) {
             return 0.;
         }
-        if world.trace(p, d, 0.998).is_some() {
-            return 0.;
+        // Continue shadow rays through the shade and sheer weave. Avoid
+        // accumulating transmission through two faces of the same triangle.
+        let mut transmission = 1.;
+        let mut t = 0.;
+        while t < 0.998 {
+            let Some((r, _, _, pass)) = world.trace(at(p, scale(d, t)), d, 0.998 - t) else {
+                break;
+            };
+            transmission *= pass;
+            if transmission < 0.01 {
+                return 0.;
+            }
+            t += r + 0.00025;
         }
-        let cosine = if s.channel == 2 {
+        let cosine = if s.channel == 3 {
+            (d[2] / r2.sqrt()).max(0.)
+        } else if s.channel == 2 {
             (-d[2] / r2.sqrt()).max(0.)
         } else {
             1.
         };
-        s.power * cosine * cos / (r2.sqrt() * (0.056 + r2))
+        s.power * transmission * cosine * cos / (r2.sqrt() * (0.056 + r2))
     };
+    // Stratify both emitter dimensions. Use the same samples on adjacent
+    // vertices so the penumbra remains coherent on fine joinery.
+    const SAMPLES: u32 = 16;
+    const BOUNCES: usize = 32;
     for s in lights {
-        for i in 0..8 {
+        for i in 0..SAMPLES {
             let q = at(
                 s.p,
                 at(
-                    scale(s.x, (i as f32 + 0.5) / 8. - 0.5),
-                    scale(s.y, ((i * 5) % 8) as f32 / 8. - 0.4375),
+                    scale(s.x, (i as f32 + 0.5) / SAMPLES as f32 - 0.5),
+                    scale(
+                        s.y,
+                        (i.reverse_bits() as f32 / 4294967296.) + 0.5 / SAMPLES as f32 - 0.5,
+                    ),
                 ),
             );
-            e[s.channel] += direct(p, n, q, s) / 8.;
+            e[s.channel] += direct(p, n, q, s) / SAMPLES as f32;
         }
     }
     // Cosine-weighted diffuse bounce paths from a deterministic hemisphere.
@@ -310,17 +382,17 @@ fn integrate(world: &World, lights: &[Emitter], p: V, n: V, seed: usize) -> [u8;
         },
     ));
     let b = cross(n, t);
-    for i in 0..12 {
-        let u = (i as f32 + 0.5) / 12.;
+    for i in 0..BOUNCES {
+        let u = (i as f32 + 0.5) / BOUNCES as f32;
         let (s, c) = (i as f32 * 2.3999631 + (seed % 13) as f32 * 0.015).sin_cos();
         let d = at(
             scale(n, (1. - u).sqrt()),
             scale(at(scale(t, c), scale(b, s)), u.sqrt()),
         );
-        if let Some((r, m)) = world.trace(p, d, 12.) {
+        if let Some((r, m, albedo, _)) = world.trace(p, d, 12.) {
             let q = at(at(p, scale(d, r)), scale(m, 0.002));
             for light in lights {
-                e[light.channel] += direct(q, m, light.p, light) * 0.31 / 12.;
+                e[light.channel] += direct(q, m, light.p, light) * albedo / BOUNCES as f32;
             }
         }
     }
@@ -366,7 +438,7 @@ fn main() -> io::Result<()> {
             for count in [mesh.vertices.len(), mesh.indices.len() / 6, lights.len()] {
                 file.write_all(&(count as u32).to_le_bytes())?;
             }
-            for &(p, n) in &mesh.vertices {
+            for &(p, n, _, _) in &mesh.vertices {
                 for v in p.into_iter().chain(n) {
                     file.write_all(&v.to_le_bytes())?
                 }
@@ -396,7 +468,7 @@ fn main() -> io::Result<()> {
                 let start = j * mesh.vertices.len().div_ceil(6);
                 pool.spawn(move || {
                     for (i, out) in chunk.iter_mut().enumerate() {
-                        let (p, n) = mesh.vertices[start + i];
+                        let (p, n, _, _) = mesh.vertices[start + i];
                         *out = integrate(scene, lights, p, n, start + i);
                     }
                 });
