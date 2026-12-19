@@ -1,6 +1,9 @@
 // Platform custody only. Rust owns identity validation, /2 claims and peer authority.
-const profile = globalThis.bluefinConnectStorage
-const NAME='bluefin-device-links-v1' + (profile ? '-' + profile.namespace : ''), LIMIT=262144, AAD=new TextEncoder().encode(NAME);
+// Imports can finish before the first passkey assertion. Resolve the owner
+// when opening storage so a slow assertion cannot select an unscoped vault.
+const profile = () => globalThis.bluefinConnectStorage
+const databaseName = () => 'bluefin-device-links-v1' + (profile() ? '-' + profile().namespace : '')
+const LIMIT=262144, aad = () => new TextEncoder().encode(databaseName());
 let mode=null, memory={revision:0,value:null}, databasePromise, releaseLease, leaseHeld=false, retired=false;
 const request=value=>new Promise((resolve,reject)=>{
   const timer=setTimeout(()=>reject(Error('Device storage did not respond')),5000);
@@ -13,7 +16,7 @@ async function lock(){
   if(!globalThis.navigator?.locks?.request)throw Error('This browser cannot exclusively own a remembered device. Use a temporary device or a supported browser.');
   let ready, failed;const acquired=new Promise((resolve,reject)=>{ready=resolve;failed=reject;});
   const lifetime=new Promise(resolve=>{releaseLease=resolve;});
-  navigator.locks.request(NAME,{mode:'exclusive',ifAvailable:true},async value=>{
+  navigator.locks.request(databaseName(),{mode:'exclusive',ifAvailable:true},async value=>{
     if(!value){failed(Error('This remembered device is already open in another Bluefin tab. Close its device connection first.'));return;}
     if(retired){failed(Error('This page has closed'));return;}
     leaseHeld=true;ready();await lifetime;leaseHeld=false;
@@ -21,10 +24,10 @@ async function lock(){
   await acquired;
 }
 function database(){
-  if (profile?.temporary) throw Error('This passkey supports temporary connections only. Turn off Remember this device.');
+  if (profile()?.temporary) throw Error('This passkey supports temporary connections only. Turn off Remember this device.');
   if(!globalThis.isSecureContext||globalThis.location?.protocol!=='https:'||!globalThis.crypto?.subtle)throw Error('Protected device storage requires this trusted HTTPS page');
   return databasePromise||=new Promise((resolve,reject)=>{
-    let value;try{value=indexedDB.open(NAME,1);}catch(_){reject(Error('Protected device storage is unavailable'));return;}
+    let value;try{value=indexedDB.open(databaseName(),1);}catch(_){reject(Error('Protected device storage is unavailable'));return;}
     let expired=false;const timer=setTimeout(()=>{expired=true;reject(Error('Protected device storage did not respond'));},5000);
     value.onupgradeneeded=()=>value.result.createObjectStore('vault');
     value.onsuccess=()=>{clearTimeout(timer);if(expired)value.result.close();else resolve(value.result);};
@@ -42,7 +45,7 @@ async function transaction(db,work){
   });
 }
 async function key(db){
-  if(profile) return profile.deviceKey
+  if(profile()) return profile().deviceKey
   let found=await request(db.transaction('vault').objectStore('vault').get('key'));
   if(found)return found;
   const generated=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
@@ -63,8 +66,8 @@ export async function hasRememberedDeviceLinkVault(){
   try{
     if(typeof indexedDB.databases==='function'){
       const databases=await indexedDB.databases();
-      if(!databases.some(value=>value.name===NAME))return false;
-    }else if(globalThis.localStorage?.getItem(NAME+'-remembered')!=='1')return false;
+      if(!databases.some(value=>value.name===databaseName()))return false;
+    }else if(globalThis.localStorage?.getItem(databaseName()+'-remembered')!=='1')return false;
     const db=await database();
     return !!(await request(db.transaction('vault').objectStore('vault').get('record')));
   }catch(_){return false;}
@@ -76,7 +79,7 @@ export async function loadDeviceLinkVault(){
   if(!value)return JSON.stringify({revision:0,value:null});
   if(!Number.isSafeInteger(value.revision)||value.revision<1||value.revision>=Number.MAX_SAFE_INTEGER||
     !(value.bytes instanceof ArrayBuffer)||value.bytes.byteLength>LIMIT+16||!(value.iv instanceof Uint8Array)||value.iv.byteLength!==12)throw Error('The saved device identity is invalid. It has not been replaced.');
-  const plain=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:value.iv,additionalData:AAD},secret,value.bytes));
+  const plain=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:value.iv,additionalData:aad()},secret,value.bytes));
   try{current();return JSON.stringify({revision:value.revision,value:new TextDecoder('utf-8',{fatal:true}).decode(plain)});}finally{plain.fill(0);}
 }
 export async function saveDeviceLinkVault(expected,serialized){
@@ -84,12 +87,12 @@ export async function saveDeviceLinkVault(expected,serialized){
   const plain=new TextEncoder().encode(serialized);if(plain.byteLength>LIMIT){plain.fill(0);throw Error('Device journal size limit');}
   if(mode==='memory'){plain.fill(0);if(memory.revision!==expected)throw Error('Device journal changed');memory={revision:expected+1,value:serialized};return;}
   const db=await database(),secret=await key(db),iv=crypto.getRandomValues(new Uint8Array(12));let bytes;
-  try{bytes=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:AAD},secret,plain);}finally{plain.fill(0);}
+  try{bytes=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad()},secret,plain);}finally{plain.fill(0);}
   current();await transaction(db,(store,tx)=>{const old=store.get('record');old.onsuccess=()=>{
     if(!leaseHeld||retired||(old.result?.revision||0)!==expected){tx.abort();return;}
     store.put({revision:expected+1,iv,bytes},'record');
   };});
-  try{globalThis.localStorage?.setItem(NAME+'-remembered','1');}catch(_){}
+  try{globalThis.localStorage?.setItem(databaseName()+'-remembered','1');}catch(_){}
 }
 // Rust calls this only after its listener and current claim endpoints are closed.
 export function releaseDeviceLinkVault(){retired=true;releaseLease?.();leaseHeld=false;memory={revision:memory.revision+1,value:null};}

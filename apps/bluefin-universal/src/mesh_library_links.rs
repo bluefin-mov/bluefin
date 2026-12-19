@@ -513,6 +513,7 @@ thread_local! {
     static HOST: RefCell<Option<Rc<LibraryLinkHost>>> = const {RefCell::new(None)};
     static RUNNING: Cell<bool> = const {Cell::new(false)};
     static GENERATION: Cell<u64> = const {Cell::new(0)};
+    static WAIT: RefCell<Option<futures_util::future::AbortHandle>> = const { RefCell::new(None) };
     static DISCOVERY: RefCell<Option<futures_util::future::AbortHandle>> = const { RefCell::new(None) };
     static NEXT_PEER: Cell<usize> = const {Cell::new(0)};
     static LAST_PROGRESS:RefCell<String>=RefCell::new(String::new());
@@ -556,6 +557,7 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
         })
     });
     if changed || pairing_changed {
+        wake();
         cancel_discovery();
     }
     if changed {
@@ -650,8 +652,12 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
                         !p.suspended && !p.profile.mesh_paused && p.profile.pending.is_some()
                     })
                 });
-                n0_future::time::sleep(Duration::from_millis(if linking { 350 } else { 2000 }))
-                    .await;
+                let (handle, registration) = futures_util::future::AbortHandle::new_pair();
+                WAIT.with(|slot| slot.replace(Some(handle)));
+                let delay =
+                    n0_future::time::sleep(Duration::from_millis(if linking { 350 } else { 2000 }));
+                let _ = futures_util::future::Abortable::new(delay, registration).await;
+                WAIT.with(|slot| slot.take());
             }
             RUNNING.with(|value| value.set(false));
         });
@@ -670,7 +676,13 @@ fn cancel_discovery() {
         handle.abort();
     }
 }
+pub(crate) fn wake() {
+    if let Some(handle) = WAIT.with(|slot| slot.take()) {
+        handle.abort();
+    }
+}
 pub(crate) fn account_changed() {
+    wake();
     cancel_discovery();
     GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
     HOST.with(|host| {
@@ -763,6 +775,7 @@ pub(crate) async fn capture(
     operation: [u8; 16],
     remember: bool,
     epoch: (u64, u64),
+    device_only: bool,
 ) -> Result<()> {
     let (stamp, account_generation) = epoch;
     current(stamp)?;
@@ -780,7 +793,11 @@ pub(crate) async fn capture(
         .listener_endpoint_id()
         .map_err(|_| failure())?;
     let mut store = Store::load().await?;
-    let authorities = collect_authorities(&store).await?;
+    let authorities = if device_only {
+        Vec::new()
+    } else {
+        collect_authorities(&store).await?
+    };
     current(stamp)?;
     if account_generation != PAIRING_GENERATION.with(Cell::get) {
         return Err("The account changed before consent was saved.".into());
@@ -1756,6 +1773,98 @@ async fn restore_source(route_id: &str, verify: bool) -> Result<Option<(Session,
     }
     Ok(Some((session, receiver.route.clone())))
 }
+// Match a displayed action to the exact device and route. An independent
+// authorization at the recipient is never treated as a grant we can revoke.
+fn permission(journal: &Journal, peer: Peer, route: &str) -> Option<bool> {
+    let mut offered = false;
+    for a in &journal.approvals {
+        if a.notice.peer == peer && a.notice.route.route_id == route && !a.withdrawn {
+            if a.superseded {
+                return None;
+            }
+            offered = true;
+        }
+    }
+    for i in &journal.handoffs.intents {
+        if !i.cancelled
+            && i.peer == Some(peer)
+            && let Some(c) = &i.consent
+            && c.route.route_id == route
+        {
+            if c.available {
+                return None;
+            }
+            offered = true;
+        }
+    }
+    Some(!offered)
+}
+
+pub(crate) async fn change_access(
+    profile: &Profile,
+    peer: Peer,
+    route: &str,
+    grant: bool,
+) -> Result<()> {
+    if !profile.peers.contains(&peer) || !valid_id(route) || profile.mesh_paused {
+        return Err("This device is unavailable.".into());
+    }
+    let stamp = consent_epoch();
+    let mut store = Store::load().await?;
+    if permission(&store.journal, peer, route) != Some(grant) {
+        return Err("Sharing changed. Review the current access.".into());
+    }
+    if grant {
+        let owner = collect_authorities(&store)
+            .await?
+            .into_iter()
+            .find(|a| a.route.route_id == route)
+            .ok_or("This library is no longer available.")?;
+        let installation = DeviceIdentity::from_seed(profile.seed)
+            .map_err(|_| failure())?
+            .listener_endpoint_id()
+            .map_err(|_| failure())?;
+        let op = crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes());
+        // Capture and pin to this already linked peer in one storage commit.
+        store.journal.handoffs.capture_many(
+            op.clone(),
+            installation,
+            vec![(owner.descriptor.id.clone(), owner.route.clone())],
+        )?;
+        store.journal.handoffs.bind(&op, installation, peer)?;
+        if !store
+            .journal
+            .authorities
+            .iter()
+            .any(|a| a.descriptor.id == owner.descriptor.id)
+        {
+            store.journal.authorities.push(owner);
+        }
+    } else {
+        for i in &mut store.journal.handoffs.intents {
+            if i.peer == Some(peer)
+                && i.consent
+                    .as_ref()
+                    .is_some_and(|c| c.route.route_id == route)
+            {
+                i.cancelled = true;
+            }
+        }
+        for a in &mut store.journal.approvals {
+            if a.notice.peer == peer && a.notice.route.route_id == route && !a.withdrawn {
+                a.superseded = true;
+            }
+        }
+    }
+    current(stamp.0)?;
+    if consent_epoch() != stamp {
+        return Err("The account changed. Review access again.".into());
+    }
+    store.save().await?;
+    account_changed();
+    Ok(())
+}
+
 // Persist withdrawal before touching the network. The normal handoff worker
 // retries signed removals at the original library, including after a restart.
 // Independently issued inbound sessions are managed by their own library.
@@ -1777,6 +1886,7 @@ pub(crate) async fn stop_sharing(peer: Peer) -> Result<()> {
 pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::Device>)> {
     let store = Store::load().await?;
     let mut devices = vec![];
+    let sources = source_list(&store).await?;
     for peer in state["peers"].as_array().into_iter().flatten() {
         let Some(id) = peer["id"].as_str() else {
             continue;
@@ -1864,9 +1974,32 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
             };
             device.incoming.push(format!("{} ({mode})", r.route.label));
         }
+        if let Some(linked) = PROFILE.with(|o| {
+            o.borrow()
+                .as_ref()
+                .and_then(|owner| owner.profile.peers.iter().copied().find(|p| matches(*p)))
+        }) {
+            for source in sources["libraries"].as_array().into_iter().flatten() {
+                let (Some(route), Some(label)) = (source["id"].as_str(), source["label"].as_str())
+                else {
+                    continue;
+                };
+                if let Some(grant) = permission(&store.journal, linked, route) {
+                    let key = hex(&Sha256::digest(format!(
+                        "bluefin-access/{id}/{route}/{grant}"
+                    )));
+                    device.access.push(crate::connect::Access {
+                        key,
+                        label: label.into(),
+                        route: route.into(),
+                        grant,
+                    });
+                }
+            }
+        }
         devices.push(device);
     }
-    Ok((source_list(&store).await?, devices))
+    Ok((sources, devices))
 }
 
 pub(crate) async fn sources() -> Result<Value> {
@@ -1874,6 +2007,14 @@ pub(crate) async fn sources() -> Result<Value> {
 }
 
 async fn source_list(store: &Store) -> Result<Value> {
+    let vault = Vault::load().await?;
+    let enrolling = matches!(
+        vault.saved.as_ref().map(|s| &s.state),
+        Some(Phase::Enrolling {
+            discard_requested: false,
+            ..
+        })
+    );
     let mut entries = vec![];
     let mut ids = std::collections::BTreeSet::new();
     if let Some(Saved {
@@ -1882,7 +2023,7 @@ async fn source_list(store: &Store) -> Result<Value> {
             logout_id: None,
         },
         ..
-    }) = Vault::load().await?.saved.as_ref()
+    }) = vault.saved.as_ref()
     {
         let route = LibraryRoute::new(
             descriptor.server.clone(),
@@ -1914,7 +2055,7 @@ async fn source_list(store: &Store) -> Result<Value> {
             .map_or(0, |host| host.reachable_neighbors())
     });
     Ok(
-        json!({"libraries":entries,"reachable":reachable,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}),
+        json!({"enrolling":enrolling,"libraries":entries,"reachable":reachable,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}),
     )
 }
 pub(crate) async fn open_source(route_id: &str) -> Result<Session> {

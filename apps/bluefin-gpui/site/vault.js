@@ -62,12 +62,26 @@ async function derive(prf, salt, domain) {
   }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
 
-export async function openProfile(onConflict, discover = false) {
+const format = 'bluefin-recovery'
+const fileLimit = 12 * 1024 * 1024
+export async function readBackup(file) {
+  if (!file.size || file.size > fileLimit) throw Error('Invalid backup size')
+  const raw = await file.text()
+  const record = parse(raw)
+  if (record.format !== format || record.origin !== location.origin ||
+      typeof record.id !== 'string' || !decode(record.id).length || decode(record.id).length > 1023 ||
+      typeof record.ciphertext !== 'string' || record.salt.length !== 44 || record.iv.length !== 16)
+    throw Error('Invalid recovery file')
+  return record
+}
+
+export async function openProfile(onConflict, discover = false, backup = null) {
   const STORE = storeName()
   const previous = localStorage.getItem(STORE)
   const saved = previous === null ? null : parse(previous)
   const enrolled = saved ? null : readEnrollment()
-  const draft = discover ? null : enrolled
+  if (backup && (saved || enrolled || discover)) throw Error('Cannot replace a profile')
+  const draft = backup ? { id: decode(backup.id), salt: decode(backup.salt) } : discover ? null : enrolled
   const creating = !saved && !draft && !discover
   if (creating) {
     // Check that even a fresh profile can write before asking the OS to enroll.
@@ -115,17 +129,30 @@ export async function openProfile(onConflict, discover = false) {
     throw new DOMException('This credential did not return a profile key.', 'NotSupportedError')
   }
   const bytes = new Uint8Array(secret)
-  const [key, deviceKey, libraryKey] = await Promise.all([
-    'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1'
+  const [key, deviceKey, libraryKey, recoveryKey] = await Promise.all([
+    'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1', 'Bluefin browser recovery v1'
   ].map(domain => derive(bytes, salt, domain))).finally(() => bytes.fill(0))
+  const envelope = { format, version: 1, origin: location.origin, id: header.id, salt: header.salt }
+  const context = encoder.encode(JSON.stringify(envelope))
+  if (backup) header.space = url64(random(32))
+  if (saved?.space !== undefined) {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(saved.space)) throw Error('Invalid profile namespace')
+    header.space = saved.space
+  }
+  const connect = Object.freeze({namespace: header.space ?? url64(salt), deviceKey, libraryKey})
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
   let last = previous
   const values = new Map()
-  if (saved) {
-    const clear = await crypto.subtle.decrypt({
-      name: 'AES-GCM', iv: decode(saved.iv), additionalData
-    }, key, decode(saved.ciphertext))
-    for (const [k, v] of JSON.parse(new TextDecoder().decode(clear))) {
+  let records
+  if (saved || backup) {
+    const source = saved || backup
+    const clear = new Uint8Array(await crypto.subtle.decrypt({
+      name: 'AES-GCM', iv: decode(source.iv), additionalData: backup ? context : additionalData
+    }, backup ? recoveryKey : key, decode(source.ciphertext)))
+    let data
+    try { data = JSON.parse(new TextDecoder().decode(clear)) } finally { clear.fill(0) }
+    if (backup) records = data.records
+    for (const [k, v] of backup ? data.preferences : data) {
       if (!preference(k) || typeof v !== 'string') throw Error('Invalid saved preference')
       values.set(k, v)
     }
@@ -138,12 +165,22 @@ export async function openProfile(onConflict, discover = false) {
       key, encoder.encode(JSON.stringify([...values])))
     const next = JSON.stringify({ ...header, iv: base64(iv), ciphertext: base64(new Uint8Array(body)) })
     await navigator.locks.request(STORE, () => {
-      if (storeName() !== STORE || localStorage.getItem(STORE) !== last) throw Error('Profile changed')
+      if (storeName() !== STORE || localStorage.getItem(STORE) !== last || (backup && !last && readEnrollment())) throw Error('Profile changed')
       localStorage.setItem(STORE, next)
       last = next
     })
   }
-  if (!saved) await persist()
+  if (backup) {
+    const recovery = await import('./recovery.js')
+    try {
+      await recovery.stage(connect, records)
+      await persist()
+    } catch (e) {
+      recovery.discard(connect)
+      throw e
+    }
+    records = backup = null
+  } else if (!saved) await persist()
   localStorage.removeItem(PENDING)
   let pending = Promise.resolve()
   let failed = false
@@ -159,8 +196,23 @@ export async function openProfile(onConflict, discover = false) {
       })
     }
   })
-  const connect = Object.freeze({ namespace: url64(salt), deviceKey, libraryKey })
-  return { preferences, connect, flush: () => pending }
+  async function saveProfile() {
+    const {snapshot} = await import('./recovery.js')
+    await pending
+    const before = last
+    const records = await snapshot(connect)
+    if (failed || before !== last || localStorage.getItem(STORE) !== last) throw Error('Profile changed')
+    const iv = random(12)
+    const data = encoder.encode(JSON.stringify({preferences: [...values], records}))
+    try {
+      const body = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: context}, recoveryKey, data)
+      const file = new Blob([JSON.stringify({...envelope, iv: base64(iv), ciphertext: base64(new Uint8Array(body))})],
+        {type: 'application/octet-stream'})
+      if (file.size > fileLimit) throw Error('Profile too large')
+      return file
+    } finally { data.fill(0) }
+  }
+  return { preferences, connect, saveProfile, flush: () => pending }
 }
 
 // ES256 assertions carry a DER SEQUENCE of two positive INTEGERs. Web Crypto

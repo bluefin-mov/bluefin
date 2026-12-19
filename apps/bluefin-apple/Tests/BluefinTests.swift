@@ -71,6 +71,12 @@ final class BluefinTests: XCTestCase {
             "0-00000-00000-01258-STSCD-B6NJM-AKT"
         ].joined()
         let link = "bluefin://connect/" + invitation.components(separatedBy: "=").last!
+        #if !os(tvOS)
+        XCTAssertEqual(BluefinQrCode.browserInvitation(link)?.fragment, "bluefin-connect=" + String(link.dropFirst("bluefin://connect/".count)))
+        XCTAssertNil(BluefinQrCode.browserInvitation("bluefin://connect/BR1-RECOVERY"))
+        XCTAssertNil(BluefinQrCode.browserInvitation("bluefin://connect/MC1-TEST?extra"))
+        XCTAssertNil(BluefinQrCode.browserInvitation("https://bluefin.test"))
+        #endif
         XCTAssertEqual(BluefinQrCode.scanPayload(invitation), invitation)
         XCTAssertEqual(BluefinQrCode.scanPayload(link), link.replacingOccurrences(of: "-", with: ""))
         let cases: [(name: String, payload: String, widths: [Int])] = [

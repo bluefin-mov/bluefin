@@ -28,6 +28,8 @@ pub struct Pairing {
     pub comparison: Option<String>,
     pub expanded: bool,
     pub preparing: bool,
+    #[cfg(target_family = "wasm")]
+    pub device_only: bool,
     pub duration: Option<u64>,
     refresh_scheduled: bool,
     refresh: bool,
@@ -102,6 +104,12 @@ impl Pairing {
     }
     pub fn action(&mut self, action: Action) {
         self.error.clear();
+        #[cfg(target_family = "wasm")]
+        let action = match action {
+            Action::Show(t) if self.device_only => Action::ShowDeviceOnly(t),
+            Action::Claim(code) if self.device_only => Action::ClaimDeviceOnly(code),
+            other => other,
+        };
         let hiding = matches!(action, Action::Hide);
         if hiding {
             self.clear_invitation();
@@ -111,7 +119,10 @@ impl Pairing {
                 if let Some(screen) = self.screen.replace(Default::default()) {
                     screen.close();
                 }
-                if matches!(self.after_status, Some(Action::Show(_))) {
+                if matches!(
+                    self.after_status,
+                    Some(Action::Show(_) | Action::ShowDeviceOnly(_))
+                ) {
                     self.after_status = None;
                     return;
                 }
@@ -135,7 +146,7 @@ impl Pairing {
         #[cfg(target_family = "wasm")]
         if self.job.is_none() {
             self.view.busy = !matches!(action, Action::Status);
-            self.preparing = matches!(action, Action::Show(_));
+            self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_));
             let operation = connect::Devices::on_screen(
                 action,
                 cfg!(feature = "static-site"),
@@ -148,7 +159,7 @@ impl Pairing {
         {
             // A background refresh must never eat an explicit tap. Retain one
             // action only, never replaying duplicate approval presses.
-            self.preparing = matches!(action, Action::Show(_));
+            self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_));
             self.after_status = Some(action);
         }
     }
@@ -163,13 +174,19 @@ impl Pairing {
     pub fn close(&mut self) {
         #[cfg(target_family = "wasm")]
         {
+            self.device_only = false;
             // A user-approved action queued behind a status read belongs to
             // the profile, not to this screen. A QR still being created must
             // never become a live invitation after its owner navigated away.
             if !matches!(
                 self.after_status,
                 Some(
-                    Action::Claim(_) | Action::StopSharing(_) | Action::Forget(_) | Action::Resume
+                    Action::Claim(_)
+                        | Action::ClaimDeviceOnly(_)
+                        | Action::StopSharing(_)
+                        | Action::LibraryAccess(..)
+                        | Action::Forget(_)
+                        | Action::Resume
                 )
             ) {
                 self.after_status =

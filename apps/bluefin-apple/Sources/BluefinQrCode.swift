@@ -46,6 +46,29 @@ struct BluefinQrCode: View {
         return image
     }
 
+    // Only offer a browser launch for our own device invitations. Account
+    // recovery capsules and third-party login URLs keep their original QR.
+    static func browserInvitation(_ text: String) -> URL? {
+        let prefix = "bluefin://connect/"
+        guard text.hasPrefix(prefix + "MC1-") else { return nil }
+        let code = text.dropFirst(prefix.count)
+        guard code.utf8.count <= 8192,
+              code.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || $0 == 45 })
+        else { return nil }
+        return URL(string: "https://bluefin.mov/#bluefin-connect=" + String(code))
+    }
+
+    #if !os(tvOS)
+    @ViewBuilder private func shareInvitation(_ text: String) -> some View {
+        if let link = Self.browserInvitation(text) {
+            ShareLink(item: link) { Label("Share private link", systemImage: "square.and.arrow.up") }
+            if let code = displayCode {
+                ShareLink(item: code) { Label("Share code", systemImage: "number") }
+            }
+        }
+    }
+    #endif
+
     private var displayCode: String? {
         guard let connectionCode, BluefinShortCode.peer(connectionCode) != nil ||
                 BluefinShortCode.normalized(connectionCode) != nil else { return nil }
@@ -98,10 +121,11 @@ struct BluefinQrCode: View {
                 if compactControls {
                     #if !os(tvOS)
                     Menu {
+                        shareInvitation(text)
                         Button("Enlarge QR code") { enlarged = true }
                         Button("Share QR image") { sharedPng = image.png; sharing = true }
                         Button("Copy QR image") { copyImage(image.png) }
-                        Button("Copy invitation link") { copyText(text, message: "Invitation link copied.") }
+                        Button("Copy invitation link") { copyText(Self.browserInvitation(text)?.absoluteString ?? text, message: "Invitation link copied.") }
                     } label: { Label("QR options", systemImage: "ellipsis.circle") }
                     #else
                     Button("Enlarge QR code") { enlarged = true }
@@ -109,6 +133,7 @@ struct BluefinQrCode: View {
                 } else {
                     Button("Enlarge QR code") { enlarged = true }
                     #if !os(tvOS)
+                    shareInvitation(text)
                     Button("Share QR image") { sharedPng = image.png; sharing = true }
                     Button("Copy QR image") { copyImage(image.png) }
                     #endif
@@ -206,7 +231,10 @@ struct BluefinQrCode: View {
         if renderedKey == key, image != nil { return }
         image = nil; renderedKey = nil; problem = nil; copyMessage = nil
         do {
-            let rendered = try await RustBridge.qrPresentation(for: Self.scanPayload(key.text), appearance: key.appearance)
+            // The stock camera on a phone without Bluefin can open the same
+            // one-time invitation displayed on an Apple TV or another phone.
+            let payload = Self.browserInvitation(key.text)?.absoluteString ?? Self.scanPayload(key.text)
+            let rendered = try await RustBridge.qrPresentation(for: payload, appearance: key.appearance)
             try Task.checkCancellation()
             guard key == renderKey else { return }
             let symbol = try rendered.vector.scanImage()

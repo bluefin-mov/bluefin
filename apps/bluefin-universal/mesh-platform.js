@@ -1,7 +1,9 @@
 // Browser APIs only. Invitation validation, PQ transport, retries, account
 // authority and media routes are implemented in Rust.
 const journalLimit = 131072;
-const bluefinProfile = globalThis.bluefinConnectStorage;
+// Bindings can be imported while the system passkey prompt is still open.
+// Resolve custody at first use, after the profile has been authenticated.
+const profile = () => globalThis.bluefinConnectStorage;
 let databasePromise;
 // A scanned invitation creates a temporary browser device by default. Opening
 // the page never touches IndexedDB or asks for storage permissions.
@@ -97,14 +99,14 @@ const request = value => new Promise((resolve,reject) => {
   value.onerror = () => {clearTimeout(timer);reject(Error('Protected connection storage unavailable'));};
 });
 function database() {
-  if (bluefinProfile?.temporary) throw Error('This passkey supports temporary connections only. Turn off Remember this device.');
+  if (profile()?.temporary) throw Error('This passkey supports temporary connections only. Turn off Remember this device.');
   if (!globalThis.isSecureContext || location.protocol !== 'https:') throw Error('Use a trusted HTTPS address');
   return databasePromise ||= new Promise((resolve,reject) => {
     let open;
     try {
       const storage=globalThis.indexedDB;
       if (!storage || typeof storage.open !== 'function') throw Error('Unavailable');
-      open=storage.open('bluefin-mesh-v1' + (bluefinProfile ? '-' + bluefinProfile.namespace : ''),1);
+      open=storage.open('bluefin-mesh-v1' + (profile() ? '-' + profile().namespace : ''),1);
     } catch (_) {
       reject(Error('Protected connection storage unavailable. Leave Remember this device off to use a temporary connection.'));
       return;
@@ -118,7 +120,7 @@ function database() {
   }).catch(error=>{databasePromise=undefined;throw error;});
 }
 async function key(db) {
-  if (bluefinProfile) return bluefinProfile.libraryKey;
+  if (profile()) return profile().libraryKey;
   const found = await request(db.transaction('vault').objectStore('vault').get('key'));
   if (found) return found;
   const generated = await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);

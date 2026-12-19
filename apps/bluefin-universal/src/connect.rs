@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
-pub use crate::web_device_links::ConnectScreen;
+pub use crate::web_device_links::{ConnectScreen, wake};
 
 #[derive(Default)]
 pub struct Devices {
@@ -31,7 +31,23 @@ pub enum Action {
     #[cfg(target_arch = "wasm32")]
     StopSharing(String),
     #[cfg(target_arch = "wasm32")]
+    LibraryAccess(String, String, bool),
+    #[cfg(target_arch = "wasm32")]
+    ShowDeviceOnly(u64),
+    #[cfg(target_arch = "wasm32")]
+    ClaimDeviceOnly(String),
+    #[cfg(target_arch = "wasm32")]
     Forget(String),
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(serde::Serialize)]
+pub struct Access {
+    pub label: String,
+    pub key: String,
+    pub grant: bool,
+    #[serde(skip)]
+    pub route: String,
 }
 
 // Present only the existing short device label and library display names.
@@ -48,6 +64,7 @@ pub struct Device {
     pub files: usize,
     pub groups: usize,
     pub can_stop: bool,
+    pub access: Vec<Access>,
 }
 
 #[derive(Default)]
@@ -60,6 +77,8 @@ pub struct View {
     pub devices: Vec<Device>,
     #[cfg(target_arch = "wasm32")]
     pub phase: String,
+    #[cfg(target_arch = "wasm32")]
+    pub enrolling: bool,
     pub reachable: usize,
     pub invitation: Option<ConnectInvite>,
     pub issuing: bool,
@@ -266,7 +285,16 @@ impl Devices {
         let command = match action {
             Action::Status => json!({"operation":"status"}),
             Action::Forget(id) => json!({"operation":"forget","id":id}),
+            Action::LibraryAccess(id, route, grant) => {
+                json!({"operation":"libraryAccess","id":id,"route":route,"grant":grant})
+            }
             Action::StopSharing(id) => json!({"operation":"stopSharing","id":id}),
+            Action::ShowDeviceOnly(seconds) => {
+                json!({"operation":"issue","lifetimeSeconds":seconds,"deviceOnly":true})
+            }
+            Action::ClaimDeviceOnly(code) => {
+                json!({"operation":"claim","code":device_code(&code)?,"deviceOnly":true})
+            }
             Action::Show(seconds) => json!({"operation":"issue","lifetimeSeconds":seconds}),
             Action::Hide => json!({"operation":"retire"}),
             Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?}),
@@ -295,6 +323,7 @@ impl Devices {
         };
         Ok(View {
             phase: phase.into(),
+            enrolling: links["enrolling"] == true,
             devices,
             pending: !state["pending"].is_null(),
             expired: state["pending"]["expiresAtUnixMs"]

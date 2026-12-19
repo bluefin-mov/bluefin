@@ -213,6 +213,12 @@ pub struct Settings {
     restoring: Option<Job<Change>>,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     restore_attempts: u8,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    restore_waiting: bool,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    restore_epoch: u64,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    enrollment: bool,
     local: bool,
     local_login: bool,
     discovery_login: bool,
@@ -1011,22 +1017,35 @@ impl Bluefin {
         };
         let (mut tx, mut rx) = futures_channel::mpsc::channel(1);
         let wake = Closure::<dyn FnMut()>::new(move || {
-            let _ = tx.try_send(());
+            if web_sys::window()
+                .and_then(|w| w.document())
+                .is_some_and(|d| !d.hidden())
+            {
+                let _ = tx.try_send(());
+            }
         });
-        let event = "bluefin-library-linked";
-        if window
-            .add_event_listener_with_callback(event, wake.as_ref().unchecked_ref())
-            .is_err()
-        {
-            return;
+        let events = [
+            "bluefin-library-linked",
+            "online",
+            "pageshow",
+            "visibilitychange",
+        ];
+        for event in events {
+            let _ = window.add_event_listener_with_callback(event, wake.as_ref().unchecked_ref());
         }
         cx.spawn(async move |this, cx| {
             while rx.next().await.is_some() {
                 if this
                     .update(cx, |view, cx| {
+                        bluefin_universal::connect::wake();
                         if view.library.session.is_none()
+                            && view.settings.restoring.is_none()
+                            && view.settings.job.is_none()
                             && (view.settings.auto_connect || host::restore_connect())
                         {
+                            view.settings.restore_waiting = false;
+                            view.settings.restore_epoch =
+                                view.settings.restore_epoch.wrapping_add(1);
                             view.settings.auto_connect = true;
                             view.settings.pairing.action(DeviceAction::Status);
                             view.changed(cx);
@@ -1037,8 +1056,49 @@ impl Bluefin {
                     break;
                 }
             }
-            let _ =
-                window.remove_event_listener_with_callback(event, wake.as_ref().unchecked_ref());
+            for event in events {
+                let _ = window
+                    .remove_event_listener_with_callback(event, wake.as_ref().unchecked_ref());
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    fn retry_library(&mut self, cx: &mut Context<Self>) {
+        let s = &mut self.settings;
+        s.auto_connect = false;
+        if s.restore_waiting || !host::restore_connect() || self.library.session.is_some() {
+            return;
+        }
+        s.restore_waiting = true;
+        s.restore_epoch = s.restore_epoch.wrapping_add(1);
+        let epoch = s.restore_epoch;
+        s.restore_attempts = (s.restore_attempts + 1).min(6);
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(
+                (1u64 << s.restore_attempts).min(60),
+            ));
+        cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |this, cx| {
+                let s = &mut this.settings;
+                if s.restore_epoch != epoch || !s.restore_waiting {
+                    return;
+                }
+                s.restore_waiting = false;
+                if this.library.session.is_none()
+                    && s.job.is_none()
+                    && s.restoring.is_none()
+                    && host::restore_connect()
+                {
+                    s.restore_saved = true;
+                    s.auto_connect = true;
+                    s.pairing.action(DeviceAction::Status);
+                    this.changed(cx);
+                }
+            });
         })
         .detach();
     }
@@ -1102,9 +1162,8 @@ impl Bluefin {
             let pairing = &self.settings.pairing;
             let v = &pairing.view;
             if !pairing.error.is_empty() {
-                self.settings.auto_connect = false;
-                if !visible {
-                    self.error = "Open bluefin Connect to resume this library.".into();
+                if restoring {
+                    self.retry_library(cx);
                 }
                 return;
             }
@@ -1119,6 +1178,26 @@ impl Bluefin {
             // never sufficient. Ask the owning library to verify Users/Me first.
             if self.settings.auto_connect && !pairing.checking() && self.settings.job.is_none() {
                 if self.library.session.is_none()
+                    && v.enrolling
+                    && self.settings.restoring.is_none()
+                {
+                    self.settings.auto_connect = false;
+                    let mut job = instance::run(async {
+                        let mesh::Progress::Connected(session) =
+                            mesh::resume_device_enrollment().await?
+                        else {
+                            return Err("The library did not confirm this device.".into());
+                        };
+                        let user = request(&session, "GET", "Users/Me", &[], None).await?;
+                        Ok(Change::SignedIn(
+                            session,
+                            user["Name"].as_str().unwrap_or("bluefin").to_owned(),
+                            user["Policy"]["IsAdministrator"] == true,
+                        ))
+                    });
+                    job.notify_on_completion(cx);
+                    self.settings.restoring = Some(job);
+                } else if self.library.session.is_none()
                     && !v.issuing
                     && !v.pending
                     && let Some(id) = v.preferred_library()
@@ -1178,36 +1257,16 @@ impl Bluefin {
         let loading = std::mem::take(&mut self.settings.server.loading);
         let opening_local = std::mem::take(&mut self.settings.local_pending);
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        if restoring
+        if (restoring || std::mem::take(&mut self.settings.enrollment))
             && answer.is_err()
             && host::restore_connect()
-            && self.settings.restore_attempts < 5
         {
-            // Retry only the authenticated read of an existing library. Never
-            // replay consent, issue a second code, or navigate on a timer.
-            self.settings.restore_attempts += 1;
-            let attempt = self.settings.restore_attempts;
-            let delay = cx
-                .background_executor()
-                .timer(std::time::Duration::from_secs(1 << attempt));
-            cx.spawn(async move |this, cx| {
-                delay.await;
-                let _ = this.update(cx, |this, cx| {
-                    let s = &mut this.settings;
-                    if s.restore_attempts == attempt
-                        && this.library.session.is_none()
-                        && s.job.is_none()
-                        && s.restoring.is_none()
-                        && host::restore_connect()
-                    {
-                        s.restore_saved = true;
-                        s.auto_connect = true;
-                        s.pairing.action(DeviceAction::Status);
-                        this.changed(cx);
-                    }
-                });
-            })
-            .detach();
+            // Only a saved enrollment or verified library can be resumed. The
+            // invitation itself is never passed to the retry timer.
+            if !restoring {
+                self.settings.note = answer.err().unwrap_or_default();
+            }
+            self.retry_library(cx);
             return;
         }
         match answer {
@@ -1255,6 +1314,7 @@ impl Bluefin {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 {
                     self.settings.restore_attempts = 0;
+                    self.settings.restore_waiting = false;
                 }
                 #[cfg(not(target_family = "wasm"))]
                 if mesh::is_mesh(&s.token) {
@@ -1498,7 +1558,15 @@ impl Bluefin {
                 model.pairing.action(DeviceAction::Resume)
             }
             Op::ClearExpired => model.pairing.action(DeviceAction::ClearExpired),
-            Op::Retry => model.pairing.action(DeviceAction::Status),
+            Op::Retry => {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                {
+                    model.restore_waiting = false;
+                    model.auto_connect = host::restore_connect();
+                    bluefin_universal::connect::wake();
+                }
+                model.pairing.action(DeviceAction::Status);
+            }
             Op::Claim => {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 {
@@ -1507,6 +1575,11 @@ impl Bluefin {
                 let code = std::mem::take(&mut model.pairing.code);
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 if mesh::check_invitation(&code).is_ok() {
+                    if let Err(error) = host::remember_connect(true) {
+                        model.note = error;
+                        return;
+                    }
+                    model.enrollment = true;
                     model.restoring = None;
                     model.job = Some(instance::run(async move {
                         mesh::begin(code.to_string(), String::new(), true).await?;

@@ -1,7 +1,7 @@
 import './install.js'
 import { installRelease } from './release.js'
 import { prepare } from './startup.js'
-import { openProfile, profileState, profileChanged } from './vault.js'
+import { openProfile, profileState, profileChanged, readBackup } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
 import { controls } from './playback.js'
@@ -42,15 +42,22 @@ const existing = document.querySelector('#existing')
 document.querySelector('#about').onclick = () => document.querySelector('#privacy').showModal()
 
 let signedSession
+const restore = document.querySelector('#restore')
+const file = document.querySelector('#backup-file')
+let backup
 let vault
 
 function ready() {
   const state = profileState()
   existing.hidden = state === 'passkey'
-  label.textContent = signedSession ? 'Continue for this session' :
+  if (state !== 'new') backup = null
+  restore.hidden = state !== 'new' || !!backup || !!signedSession
+  restore.disabled = false
+  existing.textContent = backup ? 'Cancel restore' : 'Use existing passkey'
+  label.textContent = backup ? 'Restore with passkey' : signedSession ? 'Continue for this session' :
     state === 'new' ? 'Create a passkey' :
     state === 'pending' ? 'Finish with passkey' : 'Unlock with passkey'
-  hint.textContent = signedSession ? 'Passkey verified. This provider can’t encrypt a saved profile. Settings and connections will last only until you reload or lock.' :
+  hint.textContent = backup ? 'Recover this lost profile with its original passkey. If the other device is still in use, link it with Connect instead.' : signedSession ? 'Passkey verified. This provider can’t encrypt a saved profile. Settings and connections will last only until you reload or lock.' :
     state === 'pending' ? 'Confirm the passkey you just created to finish setup.' :
     state === 'temporary' ? 'Sign in with your passkey for a temporary session.' :
     state === 'passkey' ? 'Welcome back.' :
@@ -70,6 +77,7 @@ let pending
 
 async function start(retry) {
   button.disabled = true
+  restore.hidden = true
   existing.hidden = true
   notice.textContent = ''
   restart.hidden = true
@@ -135,7 +143,7 @@ async function lock() {
   location.reload()
 }
 
-installRelease(ROOM_HASHES, lock, () => !vault && !signedSession && !invitation && !button.disabled)
+installRelease(ROOM_HASHES, lock, () => !vault && !backup && !signedSession && !invitation && !button.disabled)
 restart.addEventListener('click', lock)
 window.addEventListener('bluefin-lock', lock)
 window.addEventListener('storage', event => {
@@ -148,13 +156,27 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
 
 button.addEventListener('click', () => enter(false))
-existing.addEventListener('click', () => enter(true))
+existing.addEventListener('click', () => {
+  if (!backup) return enter(true)
+  backup = null
+  notice.textContent = ''
+  ready()
+})
+restore.onclick = () => { file.value = ''; file.click() }
+file.onchange = async () => {
+  if (!file.files[0] || vault || button.disabled || profileState() !== 'new') return
+  restore.disabled = existing.disabled = button.disabled = true
+  notice.textContent = ''
+  try { backup = await readBackup(file.files[0]) }
+  catch { notice.textContent = 'Choose a Bluefin backup from this site.' }
+  finally { file.value = ''; ready() }
+}
 
 async function enter(discover) {
   if (button.disabled) return
   if (vault) return reload ? lock() : start(true)
   button.disabled = true
-  existing.disabled = true
+  restore.disabled = existing.disabled = true
   label.textContent = 'Waiting for passkey…'
   notice.textContent = ''
   try {
@@ -163,7 +185,7 @@ async function enter(discover) {
     signedSession = null
     const request = accepted ? session.profile : openProfile(() => {
       document.querySelector('#media-status').textContent = 'Preferences could not be saved. Reload to reopen the saved profile.'
-    }, discover)
+    }, discover, backup)
     // Keep WebAuthn in the original gesture. Enrollment and confirmation
     // share one preparation, even if the user needs a second tap.
     pending ??= prepare(manifest)
@@ -173,8 +195,10 @@ async function enter(discover) {
       signedSession = {profile, expires:performance.now() + 60000}
       return ready()
     }
+    backup = null
     vault = profile
     Object.defineProperties(globalThis, {
+      bluefinSaveProfile: { value: vault.saveProfile },
       bluefinPreferences: { value: vault.preferences },
       bluefinConnectStorage: { value: vault.connect }
     })
@@ -190,6 +214,7 @@ async function enter(discover) {
       (profileState() === 'passkey' ? 'Your saved profile needs the original passkey and a provider that supports PRF encryption.' :
         'This provider couldn’t verify a profile key. Use a compatible passkey or a different passkey manager.') :
       error.name === 'NotAllowedError' ? 'Passkey request cancelled. Try again.' :
+      backup ? 'Couldn’t open this backup. Check the original passkey and file. No profile was replaced.' :
       'Couldn’t unlock this profile. Check your passkey and site storage, then try again.'
     return
   }

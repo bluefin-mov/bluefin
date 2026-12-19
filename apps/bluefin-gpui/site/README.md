@@ -396,7 +396,8 @@ The build rejects any file above the 25 MiB asset limit.
   open or replace a saved profile. If your existing profile needs PRF,
   choose the original passkey and a compatible provider.
 - There is no password sign-in, hosted account or recovery service.
-  Losing the passkey or clearing site storage can permanently remove access.
+  Save a recovery file before clearing site data. A lost passkey cannot
+  be replaced by a recovery file.
 - The origin holds the credential ID, random salt,
   nonce and AES-GCM ciphertext. A fresh HKDF-derived, non-exportable key is held in memory
   while unlocked. The profile does not protect against hostile scripts running
@@ -415,6 +416,26 @@ The build rejects any file above the 25 MiB asset limit.
   server functions require a connected host. The static build does not run a
   native server in the browser.
 
+## Back up a browser profile
+
+In Connect, open **Profile recovery** and choose **Save encrypted backup**.
+Save the latest file somewhere private outside browser storage. Repeat after
+changes. **Protect against automatic cleanup** requests persistent storage
+where supported. Explicitly deleting site data still removes the local copy.
+
+On the same origin in a browser with no profile, choose **Restore from backup**
+and unlock the file with the original passkey and a provider supporting PRF.
+The encrypted file includes settings, progress, the device identity and
+settled library grants. Finish pending changes first. It contains no media.
+The site, credential ID and random salt are visible in the file header.
+Recovery stages both journals in a fresh namespace before publishing it.
+Library servers still decide whether saved access is valid.
+
+Use recovery only to replace a lost profile. Restoring the same identity
+on two active devices can cause conflicts. To add a device, use an invitation.
+If you lose a device, revoke its access at the library. Keep files private
+and discard out-of-date backups, which can contain older sharing decisions.
+
 ## Checking the hosted app
 
 After unlocking, open **bluefin Connect** from Home. Either browser can
@@ -422,17 +443,27 @@ tap the fin on **Invite a device**. Set the expiry before creating the
 invitation. It defaults to 30 minutes and accepts 30 seconds through 24
 hours. Each invitation can be claimed once. Use **Share private link**
 on supported devices or copy the link for a trusted recipient. The
-recipient reviews the invitation and chooses **Connect**. A device link
-does not grant access to a library.
+recipient opens Bluefin, unlocks their own profile, reviews the invitation
+and chooses **Connect**. On supported phones choose AirDrop or Quick Share.
+The system controls nearby discovery and recipient approval.
+
+When libraries are connected, select **Device only** to link without offering
+your libraries. **Share libraries** offers the libraries available when you
+approve. Each host authorizes its own grant. Open Connect to review devices,
+change outgoing shares or remove a link. Independent library permissions
+remain under the control of their issuing library.
 
 - **Short code**. Type or paste the eight characters on the other screen and
   select **Connect**. Keep Connect open and online on both devices. Only
   choose **They match** if the second set of characters matches on both
   screens. The short code locates a temporary iroh listener. Both approvals
   are required to deliver the invitation over that specific connection.
-- **Image**. Use **Save QR** to download the PNG. Select **Open QR image**
+- **Image**. Use **Save QR** to download the PNG. Select **Open QR image or invitation file**
   on the other browser, choose the image, then select **Connect**. You can
   also drop or paste an image. The browser reads the image locally.
+- **File**. Expand **Invitation link and longer code**, then choose **Save
+  invitation file**. The recipient opens the text file in Connect and reviews
+  the link before connecting. The file expires with the original invitation.
 - **Private invitation**. Use **Copy link**, or expand **Invitation link and
   longer code** to select the link or copy the 26-character code. These and
   the QR image can authorize a link. Keep them out of logs, reports and
