@@ -273,18 +273,26 @@ impl Renderer {
                             // A clipped magnification keeps the center fixed and
                             // shifts the edge inward without a CPU pixel read.
                             if w > 2. && h > 2. && let Some(canvas) = c.canvas() {
-                                let inset = w.min(h) * 0.048;
+                                let marker = q.background.as_solid().map_or(0., |c| c.l);
+                                let magnifier = (0.1..0.9).contains(&marker);
+                                let inset = if magnifier {
+                                    w.min(h) * 0.07 * f64::from(((marker * 255. - 64.) / 127.).clamp(0., 1.))
+                                } else {
+                                    w.min(h) * 0.048
+                                };
                                 c.save();
                                 c.clip();
                                 let softness = (inset * 0.6).clamp(1., 5.);
                                 // Keep labels readable on white art and dark frames
                                 // without a colored overlay or framebuffer readback.
-                                let contrast = if q.background.as_solid().is_some_and(|c| c.l > 0.5) {
+                                let contrast = if marker > 0.5 {
                                     "contrast(44%) brightness(175%)"
                                 } else {
                                     "brightness(53%)"
                                 };
-                                c.set_filter(&format!("blur({softness}px) {contrast}"));
+                                if !magnifier {
+                                    c.set_filter(&format!("blur({softness}px) {contrast}"));
+                                }
                                 let _ = c.draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
                                     &canvas, x + inset, y + inset, w - inset * 2., h - inset * 2., x, y, w, h,
                                 );

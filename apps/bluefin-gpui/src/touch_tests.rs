@@ -107,6 +107,26 @@ fn phone_swipes_have_one_owner_and_navigation_accepts_the_first_tap() {
 }
 
 #[test]
+fn selection_drag_previews_and_commits_once_without_reordering() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |r, _, _| r.preferences.glass = true)
+        .unwrap();
+    p.draw();
+    let initial = p.read(|r| r.order.clone());
+    p.input(TouchPhase::Started, 54., 802.);
+    p.input(TouchPhase::Moved, 131., 802.);
+    assert_eq!(p.read(|r| r.shelf), Shelf::Home);
+    p.input(TouchPhase::Cancelled, 131., 802.);
+    assert_eq!(p.read(|r| r.shelf), Shelf::Home);
+    p.input(TouchPhase::Started, 54., 802.);
+    p.input(TouchPhase::Moved, 131., 802.);
+    p.input(TouchPhase::Ended, 131., 802.);
+    assert_eq!(p.read(|r| r.shelf), Shelf::Movies);
+    assert_eq!(p.read(|r| r.order.clone()), initial);
+}
+
+#[test]
 fn floating_menu_takes_the_first_tap_during_a_vertical_fling() {
     let mut p = Phone::at(390., 720.);
     // Deliver the fling and the next contact in one update, as on WebKit.

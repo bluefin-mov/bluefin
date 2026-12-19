@@ -20,6 +20,19 @@ pub(super) fn gradient(
 }
 
 pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
+    optical_pane(radius, ink, selected, None)
+}
+
+// The travelling lens is painted after the icons, so its center magnifies
+// the glyphs without changing their layout, tap targets or scroll offsets.
+#[cfg(not(target_os = "tvos"))]
+pub(super) fn magnifier(ink: u32, lift: f32) -> gpui::Div {
+    optical_pane(1000., ink, true, Some(lift))
+}
+
+fn optical_pane(radius: f32, ink: u32, selected: bool, lift: Option<f32>) -> gpui::Div {
+    #[cfg(target_os = "tvos")]
+    let _ = lift;
     let pane = div().absolute().inset_0().rounded(px(radius));
     #[cfg(not(target_os = "tvos"))]
     let pane = pane.child(
@@ -29,9 +42,14 @@ pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
                 let r = px(radius)
                     .min(bounds.size.width * 0.5)
                     .min(bounds.size.height * 0.5);
-                // Keep the marker nonzero for GPUI culling. The color only
-                // identifies the foreground polarity for contrast adaptation.
-                let marker = rgba(if ink == NAVY { 0xffffff01 } else { 0x00000001 });
+                // Black/white encode foreground polarity. Intermediate grays
+                // encode the lift of a clear magnifier. No pigment is painted.
+                let marker = if let Some(lift) = lift {
+                    let step = 64 + (lift.clamp(0., 1.) * 127.).round() as u32;
+                    rgba(step * 0x01010100 + 1)
+                } else {
+                    rgba(if ink == NAVY { 0xffffff01 } else { 0x00000001 })
+                };
                 let bg = gpui::Background::glass(marker, window.scale_factor());
                 window.paint_quad(gpui::fill(bounds, bg).corner_radii(gpui::Corners::all(r)));
             },
