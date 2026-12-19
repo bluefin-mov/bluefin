@@ -185,8 +185,12 @@ import WebKit
                 return location.protocol === 'bluefin-gpui:' && !window.webkit?.messageHandlers?.bluefinConnect
                 """, arguments: [:], in: nil, contentWorld: .page)
             XCTAssertEqual(isolated as? Bool, true)
+            let forged = try await GPUIWebSession.hasTrustedInput(in: view)
+            XCTAssertFalse(forged, "Page script must not authorize a native playback request")
             _ = try await view.callAsyncJavaScript("navigator.userActivation.isActive = true",
                                                   arguments: [:], in: nil, contentWorld: .defaultClient)
+            let trusted = try await GPUIWebSession.hasTrustedInput(in: view)
+            XCTAssertTrue(trusted, "The playback bridge must await WebKit’s actual Boolean result")
             _ = try await view.evaluateJavaScript("""
                 window.dispatchEvent(new CustomEvent('bluefin-connect', { detail: 'reject' }))
                 """)
