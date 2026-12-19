@@ -31,14 +31,15 @@ their Apache-2.0 licenses. Original crates.io SHA-256 checksums follow.
 
 The web host measures the backing surface in device pixels, preserving
 logical coordinates for layout and pointer events. The renderer shares its
-continuous corner profile between masks, borders and tinted glass. Capsules
-and circles retain circular ends. The glass pass samples a bounded copy of the
-scene. Solid tints remain available on other renderers. An additional local
+continuous corner profile between masks, borders and clear glass. Capsules
+and circles retain circular ends. The glass pass refracts a bounded copy of
+the scene under each floating group. The Canvas renderer uses a clipped
+magnification. Surfaces without copy support keep the neutral rim. A local
 shadow protects title contrast on wide art without dimming the entire image.
 An empty SVG layout skips atlas allocation until the next measured frame.
 The GPU clips color images before rasterization and interpolates the original
 texture coordinates. Flat fills bypass the general shape path. The glass pass
-uses five bilinear samples.
+uses nine symmetric samples on the control rectangle only.
 
 Raw contact listeners run before gesture recognition. The reader and the
 sliding navigation strip claim only contacts beginning inside their bounds

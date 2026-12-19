@@ -10,6 +10,7 @@ pub struct Pass {
     surface: g::Surface<'static>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
+    optics: lens::Optics,
     uniform: g::Buffer,
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
@@ -91,6 +92,7 @@ impl Pass {
         })?;
         let mut config = test.get_default_config(&ctx.adapter, 1, 1)?;
         config.format = format;
+        config.usage |= g::TextureUsages::COPY_SRC;
         config.alpha_mode = g::CompositeAlphaMode::PreMultiplied;
         let validation = d.push_error_scope(g::ErrorFilter::Validation);
         let memory = d.push_error_scope(g::ErrorFilter::OutOfMemory);
@@ -165,6 +167,7 @@ impl Pass {
             maps.push(image_view(&ctx, &img));
         }
         maps.push(allocate(&ctx, 12, 5, true));
+        let optics = lens::Optics::new(d, format);
         let memory = memory.pop();
         let validation = validation.pop();
         if memory.await.is_some() || validation.await.is_some() || ctx.device_lost() {
@@ -179,6 +182,7 @@ impl Pass {
             surface,
             config,
             pipeline,
+            optics,
             uniform,
             sampler,
             maps,
@@ -269,6 +273,7 @@ impl Pass {
         let d = &self.ctx.device;
         let q = &self.ctx.queue;
         if self.depth.is_none() || self.config.width != w || self.config.height != h {
+            s.controls_changed.set(true);
             self.config.width = w;
             self.config.height = h;
             self.surface.configure(d, &self.config);
@@ -460,6 +465,8 @@ impl Pass {
                 }
             }
         }
+        self.optics
+            .composite(s, d, &self.sampler, &frame.texture, &color, &mut encoder);
         q.submit([encoder.finish()]);
         frame.present();
     }

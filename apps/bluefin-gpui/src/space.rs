@@ -14,6 +14,7 @@ use web_sys::{HtmlCanvasElement, HtmlElement, HtmlVideoElement};
 mod camera;
 mod geometry;
 mod gpu;
+mod lens;
 mod lounge;
 mod party;
 mod presenter;
@@ -123,6 +124,7 @@ struct Scene {
     root: HtmlElement,
     canvas: HtmlCanvasElement,
     layout: Cell<Option<render::Layout>>,
+    controls_changed: Cell<bool>,
     presentation: RefCell<Option<presenter::Presentation>>,
     video: HtmlVideoElement,
     screen: bool,
@@ -383,6 +385,7 @@ impl Scene {
         self.party.borrow().as_ref().is_some_and(|p| p.follower())
     }
     fn tray(&self, selected: &str) {
+        self.controls_changed.set(true);
         for name in ["playback", "picture", "lighting", "view", "volume"] {
             let on = name == selected;
             if let Ok(Some(t)) = self.root.query_selector(&format!("#room-{name}")) {
@@ -797,6 +800,7 @@ impl Scene {
             && !self.root.has_attribute("data-idle")
         {
             let _ = self.root.set_attribute("data-idle", "");
+            self.dirty.set(true);
         }
         // Fade only the house circuit. Video, cove lighting and sunlight
         // are independent. Pause restores the chosen pre-show brightness.
@@ -918,6 +922,7 @@ impl Scene {
                         self.activity.set(motion::now());
                         flag(&self.root, "data-loading", false);
                         flag(&self.root, "data-ready", true);
+                        self.wake();
                         let _ = self.tx.unbounded_send(Command::Ready);
                     }
                 }
@@ -1062,6 +1067,7 @@ impl Scene {
             "resize" | "scroll" | "fullscreenchange" | "webkitfullscreenchange"
         ) {
             self.layout.set(None);
+            self.controls_changed.set(true);
             self.wake();
             if kind != "resize"
                 || !event
@@ -1491,6 +1497,12 @@ impl Scene {
         if matches!(kind.as_str(), "wheel" | "keydown" | "click") {
             self.mark_camera();
         }
+        if matches!(
+            kind.as_str(),
+            "click" | "keydown" | "loadedmetadata" | "resize"
+        ) {
+            self.controls_changed.set(true);
+        }
         if kind != "pointermove" {
             self.sync();
         }
@@ -1597,6 +1609,7 @@ impl Gallery {
             root,
             canvas,
             layout: Cell::new(None),
+            controls_changed: Cell::new(true),
             presentation: RefCell::new(None),
             video: media.clone(),
             screen,

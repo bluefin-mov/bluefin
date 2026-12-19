@@ -179,7 +179,11 @@ impl Bluefin {
         let button = |id: &'static str, text: &'static str| {
             let focused = self.guide.focused(id);
             let on = id == "guide-favorites" && self.guide.favorites;
-            let color = if focused { NAVY } else { grid.ink };
+            let color = if focused && !self.preferences.glass {
+                NAVY
+            } else {
+                grid.ink
+            };
             div()
                 .id(id)
                 .flex_none()
@@ -194,12 +198,22 @@ impl Bluefin {
                 .text_size(px(grid.title() - 1.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(color))
-                .when(!matches!(id, "earlier" | "now" | "later"), |d| {
-                    d.bg(grid.tint(19))
+                .relative()
+                .when(!self.preferences.glass, |d| {
+                    d.when(!matches!(id, "earlier" | "now" | "later"), |d| {
+                        d.bg(grid.tint(19))
+                    })
+                    .when(on, |d| d.bg(rgba((PERIWINKLE << 8) | 76)))
+                    .when(focused, |d| d.bg(rgb(PERIWINKLE)))
                 })
-                .when(on, |d| d.bg(rgba((PERIWINKLE << 8) | 76)))
-                .hover(|d| d.bg(grid.tint(42)))
-                .when(focused, |d| d.bg(rgb(PERIWINKLE)))
+                .when(self.preferences.glass, |d| {
+                    if matches!(id, "earlier" | "now" | "later") {
+                        d.when(focused, |d| d.child(material::rim(1000., grid.ink, true)))
+                    } else {
+                        d.child(material::glass(1000., grid.ink, on || focused))
+                    }
+                })
+                .hover(|d| d.bg(rgba(0xffffff18)))
                 .when(id != "now", |d| {
                     d.child(icon(id, on).size(px(20.)).text_color(rgb(color)))
                 })
@@ -219,7 +233,7 @@ impl Bluefin {
             .flex()
             .items_center()
             .rounded_full()
-            .bg(grid.tint(21))
+            .when(!self.preferences.glass, |d| d.bg(grid.tint(21)))
             .relative()
             .when(self.preferences.glass, |d| {
                 d.child(material::moving_glass(
@@ -1086,7 +1100,9 @@ impl Bluefin {
                 .min_w_0()
                 .min_h_0()
                 .child(timeline)
-                .child(material::veil(head, ink, offset))
+                .when(!self.preferences.glass, |d| {
+                    d.child(material::veil(head, ink, offset))
+                })
                 .child(
                     page.absolute()
                         .top(px(top))
@@ -1118,7 +1134,7 @@ impl Bluefin {
                             .rounded_full()
                             .border_1()
                             .border_color(rgba((SILVER << 8) | 130))
-                            .bg(rgba((NAVY << 8) | 220))
+                            .when(!self.preferences.glass, |d| d.bg(rgba((NAVY << 8) | 220)))
                             .text_color(rgb(SILVER))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()

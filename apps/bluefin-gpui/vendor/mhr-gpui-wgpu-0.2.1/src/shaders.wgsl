@@ -610,45 +610,51 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let normal = grad/max(length(grad),0.001);
     let origin = max(q.bounds.origin,vec2<f32>(0.0));
     let extent = min(globals.viewport_size, q.bounds.origin + q.bounds.size) - origin;
-    // A circular bevel bends the backdrop towards the center. Its slope
-    // reaches zero where it joins the flat face. Keep the displacement in
-    // logical points so the same lens works at any device pixel ratio.
-    let bevel = min(radius, 15.0*scale);
+    // A rounded dielectric edge, index of refraction 1.48. Snell's law
+    // bends the displaced image inward, reaching zero on the flat face.
+    // A steep outer shoulder turns a passing edge back on itself in a
+    // narrow band. Flatten the face well before it reaches the label.
+    let bevel = min(radius*0.68, 12.0*scale);
     let slope = 1.0 - clamp(depth/max(bevel, 0.001), 0.0, 1.0);
     let edge = slope*slope;
-    let bend = bevel * (1.0 - sqrt(max(1.0 - 0.96*edge, 0.0)));
+    let sine = 0.995*smoothstep(0.12,1.0,slope);
+    let cosine = sqrt(1.0 - sine*sine);
+    let transmitted = sine / 1.48;
+    let through = sqrt(1.0 - transmitted*transmitted);
+    let bend = bevel * 2.28 * (sine*through - cosine*transmitted);
     let p = input.position.xy - origin - normal*bend;
-    // Five bilinear samples retain the center and a soft edge without
-    // running a nine-tap blur for every pixel of every translucent control.
-    // Align the blur with the bevel, preserving the native-resolution
-    // backdrop on the flat face. Use the same five reads for a subtle
-    // optical split at grazing angles, entirely underneath the glyphs.
-    let spread = (1.35 + 0.85*edge)*scale;
-    let diagonal = vec2<f32>(spread,-spread);
-    let shift = normal * (0.92*edge*scale);
-    let inside = lens_sample(p+diagonal.xx+shift,extent) + lens_sample(p+diagonal+shift,extent);
-    let outside = lens_sample(p-diagonal.xx-shift,extent) + lens_sample(p-diagonal-shift,extent);
-    let field = lens_sample(p,extent) * 0.40 + (inside+outside)*0.15
-        + (inside-outside)*vec3<f32>(0.026,0.0,-0.026)*edge;
-    let tint = input.background_solid;
-    // Transmit more of the displaced image at the rim. The quieter
-    // flat face keeps light icons readable over text and posters.
-    // Increase scattering on opposing backgrounds to keep the controls
-    // legible. Use the existing lens samples, with no extra texture reads.
-    let luma = dot(field, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let opposing = select(luma, 1.0-luma, tint.g > 0.5);
-    let density = tint.a + (1.0-tint.a)*0.46*smoothstep(0.22,0.9,opposing);
-    let transmitted = clamp(mix(vec3<f32>(luma),field,1.16),vec3<f32>(0.),vec3<f32>(1.));
-    let base = mix(transmitted,tint.rgb,density * (1.0 - 0.54*edge));
-    let highlight = max(0.,dot(normal,vec2<f32>(-0.46,-0.8879)));
-    let bounce = max(0.,dot(normal,vec2<f32>(0.62,0.7846)));
-    let rim = 1.-smoothstep(0.0,1.25*scale,depth);
-    let reflected = (0.09 + 0.71*highlight*highlight + 0.37*bounce*bounce)*rim
-        + 0.12*edge*highlight + 0.035*(1.-local.y / q.bounds.size.y);
-    let silver = vec3<f32>(0.9333,0.9529,0.9804);
-    let navy = vec3<f32>(0.0275,0.0941,0.1569);
-    let body = mix(base, navy, 0.055*edge*(1.-highlight));
-    return blend_color(vec4<f32>(mix(body,silver,reflected),1.),clamp(depth+0.5,0.,1.));
+    // Symmetric taps, no channel split, color wash or saturation change.
+    // Scatter high-frequency detail (especially text passing behind the
+    // bar) more on the face than at the lip. All weights sum to one.
+    let d = vec2<f32>(1.48,-1.48)*scale;
+    let r = (4.25 - 2.65*edge)*scale;
+    let a = vec2<f32>(r,0.);
+    let left = lens_sample(p-a,extent);
+    let right = lens_sample(p+a,extent);
+    let top = lens_sample(p-a.yx,extent);
+    let bottom = lens_sample(p+a.yx,extent);
+    let field = lens_sample(p,extent) * 0.12 +
+        (lens_sample(p+d,extent)+lens_sample(p-d,extent)+
+         lens_sample(p+d.xx,extent)+lens_sample(p-d.xx,extent))*0.13 +
+        (left+right+top+bottom)*0.09;
+    // Broad illuminated areas transmit more light than small, high
+    // contrast marks. Adapt to the field without adding a base color.
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let dark_ink = input.background_solid.g > 0.5;
+    let contrast = select(dot(field,luma), 1.0-dot(field,luma), dark_ink);
+    let variation = max(abs(left-right),abs(top-bottom));
+    let detail = smoothstep(0.08,0.5,dot(variation,luma));
+    let chroma = max(max(field.r,field.g),field.b) - min(min(field.r,field.g),field.b);
+    let neutral = 1.0 - smoothstep(0.045,0.31,chroma);
+    let knee = max(contrast - 0.10, 0.0);
+    let shoulder = (1.36 + 4.2*detail*neutral)*knee;
+    let glare = (knee / max(contrast,0.001)) * (shoulder / (1.0+shoulder)) * (1.0-0.24*edge);
+    let body = mix(field, vec3<f32>(select(0.0,1.0,dark_ink)),glare);
+    let key = dot(normal,vec2<f32>(-0.46,-0.8879));
+    let rim = 1.0-smoothstep(0.0,1.1*scale,depth);
+    let reflection = (0.025 + key*key*select(0.25,0.34,key>0.0))*rim +
+        (0.018 + 0.044*max(key,0.0))*edge;
+    return blend_color(vec4<f32>(mix(body,vec3<f32>(1.0),reflection),1.),clamp(depth+0.5,0.,1.));
 }
 
 @fragment

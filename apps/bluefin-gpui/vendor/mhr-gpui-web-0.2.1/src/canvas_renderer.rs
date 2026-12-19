@@ -268,7 +268,33 @@ impl Renderer {
                         if rounded || stroke {
                             shape(c, b, q.corner_radii);
                         }
-                        if !q.background.is_transparent() {
+                        if q.background.is_glass() {
+                            // Canvas copies the source before drawing to itself.
+                            // A clipped magnification keeps the center fixed and
+                            // shifts the edge inward without a CPU pixel read.
+                            if w > 2. && h > 2. && let Some(canvas) = c.canvas() {
+                                let inset = w.min(h) * 0.048;
+                                c.save();
+                                c.clip();
+                                let softness = (inset * 0.6).clamp(1., 5.);
+                                // Keep labels readable on white art and dark frames
+                                // without a colored overlay or framebuffer readback.
+                                let contrast = if q.background.as_solid().is_some_and(|c| c.l > 0.5) {
+                                    "contrast(44%) brightness(175%)"
+                                } else {
+                                    "brightness(53%)"
+                                };
+                                c.set_filter(&format!("blur({softness}px) {contrast}"));
+                                let _ = c.draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                                    &canvas, x + inset, y + inset, w - inset * 2., h - inset * 2., x, y, w, h,
+                                );
+                                c.set_filter("none");
+                                c.set_stroke_style_str("rgba(255,255,255,0.22)");
+                                c.set_line_width((inset * 0.56).max(1.));
+                                c.stroke();
+                                c.restore();
+                            }
+                        } else if !q.background.is_transparent() {
                             paint(c, b, q.background);
                             if rounded {
                                 c.fill();

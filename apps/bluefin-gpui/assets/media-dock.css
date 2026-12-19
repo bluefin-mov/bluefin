@@ -14,21 +14,34 @@
   border:1px solid #eef3fa3d;border-color:#eef3fa75 #eef3fa29 #eef3fa45 #eef3fa40;
   box-shadow:0 3px 6px #02091326,0 10px 28px #02091338,inset 0 1px 2px #eef3fa1c,inset 0 -2px 4px #07182829;
 }
-@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
-  :is(#bf-tv,#bf-room)[data-glass] :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty)) {
-    background:
-      radial-gradient(95% 80% at 5% -18%,#fff3,transparent 72%),
-      linear-gradient(155deg,#ffffff17,transparent 34% 76%,#ffffff1c),#10172261;
-    -webkit-backdrop-filter:blur(17px) saturate(135%) brightness(.82);
-    backdrop-filter:blur(17px) saturate(135%) brightness(.82);
-    border-color:#ffffff96 #ffffff38 #ffffff63 #ffffff5c;
-    box-shadow:inset 0 1px 1px #fffa,inset 2px 0 4px #ffffff17,inset -2px -2px 5px #ffffff26,0 2px 5px #0002,0 9px 22px #0003;
-    text-shadow:0 1px 4px #000a;
+/* The backdrop belongs to the entire group. Only light on the perimeter
+   and shadows behind the glyphs are painted over the sampled scene. */
+:is(#bf-tv,#bf-room)[data-glass] :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {
+  background:transparent;
+  color:white;
+  -webkit-backdrop-filter:blur(3px);
+  backdrop-filter:blur(3px);
+  border:1px solid;
+  border-color:#ffffff52 #ffffff21 #ffffff4a #ffffff26;
+  box-shadow:inset 0 1px 2px #ffffff35,inset 2px 0 5px #ffffff09,inset -1px -2px 6px #ffffff14,0 2px 6px #0002,0 10px 24px #0002;
+  text-shadow:0 1px 3px #000e,0 0 1px #000;
+}
+@supports (backdrop-filter:url(#lens) blur(1px)) {
+  :is(#bf-tv,#bf-room)[data-glass] :is(.head .group,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {
+    backdrop-filter:var(--bf-lens-pill,) blur(1.5px);
   }
-  #bf-room[data-glass] aside {background-color:#16191cca}
-  :is(#bf-tv,#bf-room)[data-glass] .deck:has(.tray:not([id$=playback],[hidden])) {
-    background-color:#101621a8;
+  :is(#bf-tv,#bf-room)[data-glass] :is(.bar .deck,.dialog-frame aside) {
+    backdrop-filter:var(--bf-lens-deck,) blur(4px);
   }
+}
+/* WebGPU has already bent the pixels under these groups. Leave the
+   native backdrop filter for external video planes and other renderers. */
+#bf-room[data-glass]:not([data-composite]):has(canvas[data-renderer="webgpu"]) .bar :is(.head .group,.deck) {
+  backdrop-filter:none;-webkit-backdrop-filter:none;
+}
+:is(#bf-tv,#bf-room)[data-glass] .bar button svg {filter:drop-shadow(0 1px 1px #000b)}
+#bf-room[data-glass] aside :is(button,input,[data-key=host]) {
+  background:transparent;color:white;box-shadow:inset 0 0 0 1px #ffffff6b;text-shadow:inherit
 }
 :is(#bf-tv,#bf-room) .head .group {display:flex;align-items:center;padding:1px}
 :is(#bf-tv,#bf-room) .bar button {min-height:42px;min-width:40px;padding:0 10px;border-radius:22px;gap:5px;white-space:nowrap;transition:background-color .16s,box-shadow .16s,transform .26s cubic-bezier(.22,1.45,.34,1)}
@@ -59,30 +72,53 @@
 /* The group filters the scene once. Highlights and menisci on individual
    buttons are painted locally, including the glint at the point of contact. */
 :is(#bf-tv,#bf-room)[data-glass] .bar button:not(.primary) {
-  color:#f8fbff;
-  background-image:linear-gradient(155deg,#ffffff16,#ffffff04 52%,#ffffff0d);
-  box-shadow:inset 0 1px 1px #ffffff40,inset 0 -1px 1px #ffffff17,0 1px 2px #0308131a;
+  color:white;
+  background:transparent;
+  text-shadow:inherit;
 }
 :is(#bf-tv,#bf-room)[data-glass] .head .group {padding:2px;gap:2px}
-:is(#bf-tv,#bf-room)[data-glass] .head .group button:not(:active,[aria-pressed=true]) {background-image:none;box-shadow:none}
 :is(#bf-tv,#bf-room)[data-glass] .bar button:is(.primary,.collapse,[aria-expanded=true],[aria-pressed=true]) {
-  background:radial-gradient(90% 68% at 21% -8%,#fffa,transparent 76%),linear-gradient(150deg,#ffffff3d,#e5f0ff0f 60%,#eef7ff38),#d4e4ff1a;
-  box-shadow:inset 0 1px 1px #fffd,inset 1px 0 2px #ffffff54,inset -1px -2px 3px #ffffff4a,0 2px 5px #0003;
+  background:transparent;
+  box-shadow:inset 0 1px 1px #ffffff7a,inset 1px 0 2px #ffffff35,inset -1px -2px 3px #ffffff32,0 2px 5px #0003;
   color:white;
+  text-shadow:inherit;
 }
-:is(#bf-tv,#bf-room)[data-glass] .bar button:is(.primary,[aria-expanded=true],[aria-pressed=true]) {background-color:#d4e4ff29}
 :is(#bf-tv,#bf-room)[data-glass] .bar button:active:not(:disabled) {
-  background-image:radial-gradient(circle at var(--press,50% 30%),#ffffff6b,#ffffff12 38px),linear-gradient(160deg,#fff2,transparent);
+  transform:scale(1.085);
+  background-image:radial-gradient(circle at var(--press,50% 30%),#ffffff61,transparent 42px);
   box-shadow:inset 0 1px 3px #fffb,inset 0 -2px 3px #fff5,0 2px 6px #0002;
 }
 :is(#bf-tv,#bf-room) [hidden],:is(#bf-tv,#bf-room):not([data-seekable]) .skip,:is(#bf-tv,#bf-room):not([data-paused]) .play,:is(#bf-tv,#bf-room)[data-paused] .pause,:is(#bf-tv,#bf-room):not([data-expanded]) .shrink,:is(#bf-tv,#bf-room)[data-expanded] .grow {display:none!important}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar:not(:has(:focus-visible)) {opacity:0;transform:translateY(4px)}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar:not(:has(:focus-visible)) * {pointer-events:none}
 @media(hover:hover){
- :is(#bf-tv,#bf-room) .bar button:not(:disabled,.primary):hover {background-color:#e9f2ff29}
+ :is(#bf-tv,#bf-room) .bar button:not(:disabled,.primary):hover {box-shadow:inset 0 0 0 1px #fff7}
  :is(#bf-tv,#bf-room) .primary:hover {transform:scale(1.06)}
 }
 :is(#bf-tv,#bf-room) .bar button:active:not(:disabled) {transform:scale(.94);box-shadow:inset 0 0 0 24px #eef3fa29;transition-duration:.09s}
+/* Keep the hit areas and optical samples registered while the panel
+   opens. Its contents grow up from their own toolbar control. */
+:is(#bf-tv,#bf-room)[data-glass] .bar {transform:none;transition:opacity .22s ease-out}
+@media (prefers-reduced-motion:no-preference) {
+  #bf-room[data-glass] .deck .tray:not([hidden]) {
+    transform-origin:var(--source,50%) 100%;
+    animation:bf-open-tray .29s cubic-bezier(.17,.92,.31,1.17) both;
+  }
+  #bf-room #room-picture {--source:10%}
+  #bf-room #room-lighting {--source:30%}
+  #bf-room #room-view {--source:70%}
+  :is(#bf-tv,#bf-room)[data-glass] .bar button {
+    transition:transform .32s cubic-bezier(.2,1.65,.35,1),box-shadow .22s;
+  }
+  :is(#bf-tv,#bf-room)[data-glass] .bar button:active:not(:disabled) {
+    transition-duration:.09s;
+  }
+}
+@keyframes bf-open-tray {
+  from {opacity:0;transform:translateY(8px) scale(.84,.76)}
+  62% {opacity:1}
+  to {opacity:1;transform:none}
+}
 @media(max-width:430px),(max-height:510px){
  :is(#bf-tv,#bf-room) .tray button {padding:0 6px;min-width:35px;font-size:12px}
  :is(#bf-tv,#bf-room) .row span {font-size:12px;padding:0 3px}

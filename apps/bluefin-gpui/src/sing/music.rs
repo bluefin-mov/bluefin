@@ -94,6 +94,7 @@ async fn credits(
 
 #[derive(Default)]
 pub(crate) struct Music {
+    pub(super) glass: bool,
     dock: Option<Box<Dock>>,
     pub(crate) receiver: usize,
     pub(super) jacket: listening::Sleeve,
@@ -524,6 +525,7 @@ impl Bluefin {
     }
 
     pub(super) fn prepare_music(&mut self, state: &Output, cx: &mut Context<Self>) {
+        self.music.glass = self.preferences.glass;
         let (player, tile) = if let Some(dock) = &self.music.dock {
             (&dock.player, &dock.tile)
         } else {

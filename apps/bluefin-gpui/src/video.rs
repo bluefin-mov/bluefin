@@ -77,8 +77,12 @@ impl Bluefin {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .bg(rgba((SILVER << 8) | 26))
-                .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 108)))
+                .relative()
+                .when(self.preferences.glass, |d| {
+                    d.child(material::navigation(1000., SILVER))
+                })
+                .when(!self.preferences.glass, |d| d.bg(rgba((SILVER << 8) | 26)))
+                .hover(|d| d.bg(rgba(0xffffff1c)))
         };
         let close = round("back").child(gpui::svg().text_color(rgb(material::PAPER)).size(px(24.)).data(
             br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
@@ -211,8 +215,8 @@ impl Bluefin {
                 );
                 controls = controls.child(seek("rewind", "−10", -10.));
             }
-            controls = controls.child(round("pause").bg(rgb(material::LILAC)).text_color(rgb(NAVY))
-                .child(gpui::svg().text_color(rgb(NAVY)).size(px(24.)).data(if paused {
+            controls = controls.child(round("pause").when(!self.preferences.glass, |d| d.bg(rgb(material::LILAC)).text_color(rgb(NAVY)))
+                .child(gpui::svg().text_color(rgb(if self.preferences.glass { material::PAPER } else { NAVY })).size(px(24.)).data(if paused {
                     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3v18l15-9Z"/></svg>"#.as_slice()
                 } else {
                     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg>"#.as_slice()
@@ -295,7 +299,7 @@ impl Bluefin {
             .flex_none().flex().items_center().justify_center().cursor_pointer()
             .relative().when(self.preferences.glass, |d| d.child(material::navigation(1000., SILVER)))
             .when(!self.preferences.glass, |d| d.bg(rgba((SILVER<<8)|29)))
-            .hover(|d|d.bg(rgba((PERIWINKLE<<8)|90)))
+            .hover(|d|d.bg(rgba(0xffffff1c)))
             .child(gpui::svg().text_color(rgb(material::PAPER)).size(px(24.)).data(
                 br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-1" stroke="black" stroke-width="1.75" stroke-linecap="round" fill="none"/><path d="M12 12.5l7 8.5H5z" fill="black"/></svg>"#
             )).on_click(cx.listener(|ui,_,_,cx|{

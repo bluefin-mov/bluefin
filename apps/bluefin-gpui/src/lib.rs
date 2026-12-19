@@ -1038,6 +1038,12 @@ impl Bluefin {
             _ => None,
         };
         let radius = 22.;
+        let selected = match id {
+            "hero-play" | "detail-activate" => true,
+            "discover-mode" => !self.all_titles,
+            "all-titles-mode" => self.all_titles,
+            _ => self.shelf == Shelf::Guide && self.guide.focused(id),
+        };
         div()
             .id(id)
             .when(
@@ -1065,26 +1071,21 @@ impl Bluefin {
             .rounded(px(radius))
             .px_4()
             .py_2()
-            .bg(rgba((ink << 8) | 20))
-            .hover(|d| d.bg(rgba((ink << 8) | 46)))
+            .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 20)))
+            .hover(|d| d.bg(rgba(0xffffff1a)))
             .active(|d| d.opacity(0.72))
-            .when(self.shelf == Shelf::Guide && self.guide.focused(id), |d| {
-                d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
-            })
+            .when(
+                !self.preferences.glass && self.shelf == Shelf::Guide && self.guide.focused(id),
+                |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)),
+            )
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
             .relative()
-            .when(
-                match id {
-                    "hero-play" | "detail-activate" => true,
-                    "discover-mode" => !self.all_titles,
-                    "all-titles-mode" => self.all_titles,
-                    _ => false,
-                },
-                |button| button.child(texture::layer(&self.selection, radius)),
-            )
+            .when(selected && !self.preferences.glass, |d| {
+                d.child(texture::layer(&self.selection, radius))
+            })
             .when(self.preferences.glass, |d| {
-                d.child(material::glass(radius, ink, false))
+                d.child(material::glass(radius, ink, selected))
             })
             .when(label.is_empty(), |d| d.px_0())
             .when(id == "local-setup", |d| d.gap(px(7.)).child(fin(21., ink)))
@@ -1165,7 +1166,11 @@ impl Bluefin {
             } else {
                 i == active && (!sliding || self.shelf == Shelf::More)
             };
-            let color = if selected { NAVY } else { ink };
+            let color = if selected && !self.preferences.glass {
+                NAVY
+            } else {
+                ink
+            };
             let (icon, label) = match entry {
                 Entry::Page(shelf) => (
                     nav_icon(shelf)
@@ -1215,18 +1220,18 @@ impl Bluefin {
                     .font_weight(FontWeight::SEMIBOLD)
                     .relative()
                     .overflow_hidden()
-                    .when(selected, |d| {
+                    .when(selected && !self.preferences.glass, |d| {
                         d.bg(rgb(PERIWINKLE))
                             .text_color(rgb(NAVY))
                             .child(texture::layer(&self.selection, 1000.))
                     })
                     .when(selected && self.preferences.glass, |d| {
-                        d.child(material::glass(1000., ink, true))
+                        d.child(material::rim(1000., ink, true))
                     })
                     .when(selected && self.in_menu, |d| {
                         d.border_2().border_color(rgb(PERIWINKLE))
                     })
-                    .when(!selected, |d| d.hover(|d| d.bg(tint(24))))
+                    .when(!selected, |d| d.hover(|d| d.bg(rgba(0xffffff16))))
                     .child(icon)
                     .when(!label.is_empty(), |d| {
                         d.child(div().relative().min_w_0().truncate().child(label))
@@ -2069,25 +2074,29 @@ impl Bluefin {
         &self,
         stage: cinema::Stage,
         portrait: bool,
+        pinned: bool,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         // One coherent group, with a separate 44pt hit region for each action.
         let wide = stage.width >= 710.;
+        // Only the action group stays over the moving page. Fade the mark
+        // within the initial gap so it never competes with titles or Play.
+        let offset = if pinned {
+            -f32::from(self.scroll.offset().y)
+        } else {
+            0.
+        };
+        let mark = (1. - offset / 52.).clamp(0., 1.);
         let mut tools = div()
             .relative()
             .flex()
             .items_center()
             .rounded_full()
             .p(px(3.))
-            .bg(rgba((ink << 8) | 15))
+            .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 15)))
             .when(self.preferences.glass, |d| {
-                d.child(material::moving_glass(
-                    1000.,
-                    ink,
-                    -f32::from(self.scroll.offset().y),
-                    cx,
-                ))
+                d.child(material::moving_glass(1000., ink, offset, cx))
             });
         let tool = |id| {
             div()
@@ -2157,6 +2166,7 @@ impl Bluefin {
                         .items_center()
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(23.))
+                        .opacity(mark)
                         .child(fin(33., ink))
                         .child("bluefin"),
                 )
@@ -2252,7 +2262,7 @@ impl Bluefin {
                     // original artwork begins below it, at its own aspect.
                     list = list.pt(scroll_insets.unwrap().0 + px(62.));
                 } else {
-                    header = header.child(self.home_bar(stage, portrait, ink, cx));
+                    header = header.child(self.home_bar(stage, portrait, false, ink, cx));
                 }
             } else {
                 if self.shelf == Shelf::Sources && self.settings.public_from_settings {
@@ -2546,7 +2556,11 @@ impl Bluefin {
                 .gap(px(3.))
                 .p(px(4.))
                 .rounded(px(23.))
-                .bg(rgba((ink << 8) | 17));
+                .relative()
+                .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 17)))
+                .when(self.preferences.glass, |d| {
+                    d.child(material::navigation(23., ink))
+                });
             let labels = if self.shelf.has_library() {
                 [(false, "Explore"), (true, "My Library")]
             } else {
@@ -2570,15 +2584,17 @@ impl Bluefin {
                         .cursor_pointer()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .when(self.all_titles == all, |d| {
+                        .when(self.all_titles == all && !self.preferences.glass, |d| {
                             d.bg(rgb(PERIWINKLE))
                                 .text_color(rgb(NAVY))
                                 .child(texture::layer(&self.selection, 19.))
-                                .when(self.preferences.glass, |d| {
-                                    d.child(material::glass(19., ink, true))
-                                })
                         })
-                        .when(self.all_titles != all, |d| d.hover(|d| d.bg(wash)))
+                        .when(self.all_titles == all && self.preferences.glass, |d| {
+                            d.child(material::rim(19., ink, true))
+                        })
+                        .when(self.all_titles != all, |d| {
+                            d.hover(|d| d.bg(rgba(0xffffff16)))
+                        })
                         .child(div().relative().child(title))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.all_titles = all;
@@ -2657,12 +2673,18 @@ impl Bluefin {
                             .px_3()
                             .py_2()
                             .text_sm()
-                            .bg(if active {
-                                rgba((PERIWINKLE << 8) | 210)
-                            } else {
-                                wash
+                            .relative()
+                            .when(self.preferences.glass, |d| {
+                                d.child(material::rim(1000., ink, active))
                             })
-                            .when(active, |d| d.text_color(rgb(NAVY)))
+                            .when(!self.preferences.glass, |d| {
+                                d.bg(if active {
+                                    rgba((PERIWINKLE << 8) | 210)
+                                } else {
+                                    wash
+                                })
+                                .when(active, |d| d.text_color(rgb(NAVY)))
+                            })
                             .child(label.to_owned())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.category = category.clone();
@@ -3459,7 +3481,8 @@ impl Bluefin {
         }
         let material = self.materials[dark as usize].get_or_init(|| texture::page_tile(dark));
         let root = root.relative().child(texture::page(material, canvas));
-        let stage = cinema::Stage::new(size.width.into(), size.height.into(), &nav);
+        let mut stage = cinema::Stage::new(size.width.into(), size.height.into(), &nav);
+        stage.ink = ink;
         if self.reader.is_some() {
             return root.child(self.reader(w, ink, cx));
         }
@@ -3543,7 +3566,9 @@ impl Bluefin {
                 .flex_1()
                 .min_h_0()
                 .child(page)
-                .child(material::veil(f32::from(y) + 54., ink, offset))
+                .when(!self.preferences.glass, |d| {
+                    d.child(material::veil(f32::from(y) + 54., ink, offset))
+                })
                 .child(
                     div()
                         .absolute()
@@ -3552,7 +3577,7 @@ impl Bluefin {
                         .right(x)
                         .block_mouse_except_scroll()
                         .child(strip::floating_menu_input())
-                        .child(self.home_bar(stage, true, ink, cx)),
+                        .child(self.home_bar(stage, true, true, ink, cx)),
                 )
                 .into_any_element()
         } else {

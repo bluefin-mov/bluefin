@@ -95,9 +95,11 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 }
 @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
   @media not (prefers-reduced-transparency:reduce) {
-    #update, #media-status:not(:empty), #playback-notice {
-      background: linear-gradient(155deg,#eef3fa21,transparent 48%),#071828ae;
-      -webkit-backdrop-filter: saturate(155%) blur(16px); backdrop-filter: saturate(155%) blur(16px);
+    body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice) {
+      background: transparent;
+      box-shadow: inset 0 1px 1px #fff9, inset 0 -1px 1px #fff4, 0 5px 16px #0003;
+      text-shadow: 0 1px 3px #000d, 0 0 1px #000;
+      -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px);
     }
   }
 }
@@ -175,7 +177,7 @@ dialog {
   max-height: 88dvh; box-shadow: 0 20px 70px #07182844; font-size: .94rem;
   overscroll-behavior: contain;
 }
-dialog::backdrop { background: #071828a8; backdrop-filter: blur(18px) }
+dialog::backdrop { background: #0006; backdrop-filter: blur(5px) }
 .close { float: right; width: 44px; height: 44px; border-radius: 50%; background: #8088a51f }
 .done { width: 100%; min-height: 48px }
 h2 { margin: 0 0 1rem; font-size: 1.37rem; min-height: 44px; line-height: 1.2; display: flex; align-items: center; letter-spacing: -.03em }
@@ -253,10 +255,22 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
 }
 @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
   @media not (prefers-reduced-transparency:reduce) {
-    #connect-dialog {
-      background-color: color-mix(in srgb,var(--paper) 83%,transparent);
-      -webkit-backdrop-filter: saturate(145%) blur(22px); backdrop-filter: saturate(145%) blur(22px);
+    body:not([data-opaque]) #connect-dialog {
+      background: transparent;
+      color: white;
+      text-shadow: 0 1px 3px #000d, 0 0 1px #000;
+      box-shadow: inset 0 1px 1px #fff9, inset 0 -1px 1px #fff4, 0 8px 26px #0003;
+      -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
     }
+  }
+}
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
+  @media not (prefers-reduced-transparency:reduce) {
+    body:not([data-opaque]) #connect-dialog :is(button,a,input,select,#pair-message:not(:empty)),
+    body:not([data-opaque]) :is(#playback-notice,#update) button {
+      background: transparent; color: white; border-color:#fff5; text-shadow:inherit;
+    }
+    body:not([data-opaque]) #connect-dialog button.primary {box-shadow: inset 0 1px 1px #fffc,inset 0 0 0 1px #fff8}
   }
 }
 #connect-dialog header, #connect-dialog .edit, #connect-dialog .tools {
