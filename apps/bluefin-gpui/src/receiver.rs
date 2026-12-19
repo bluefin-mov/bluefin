@@ -881,7 +881,9 @@ impl Bluefin {
                             cx.stop_propagation()
                         }
                     };
+                    #[cfg(not(target_os = "tvos"))]
                     let finger = contact.clone();
+                    #[cfg(not(target_os = "tvos"))]
                     w.on_mouse_event(move |e: &gpui::TouchEvent, phase, w, cx| {
                         if phase == DispatchPhase::Capture {
                             finger(Some(e.id.0), e.phase, e.position, w, cx)

@@ -200,7 +200,9 @@ impl Bluefin {
                         }).unwrap_or(false);
                         if handled {w.prevent_default();cx.stop_propagation();}
                     };
+                    #[cfg(not(target_os = "tvos"))]
                     let touch=pointer.clone();
+                    #[cfg(not(target_os = "tvos"))]
                     w.on_mouse_event(move|e:&gpui::TouchEvent,p,w,cx|if p==DispatchPhase::Capture {touch(Some(e.id.0),e.phase,e.position,w,cx)});
                     let down=pointer.clone();
                     w.on_mouse_event(move|e:&gpui::MouseDownEvent,p,w,cx|if p==DispatchPhase::Capture && e.button==MouseButton::Left {down(None,TouchPhase::Started,e.position,w,cx)});

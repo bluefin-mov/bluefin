@@ -42,6 +42,7 @@ impl Bluefin {
         gpui::canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
+                #[cfg(not(target_os = "tvos"))]
                 w.on_mouse_event(move |e: &gpui::TouchEvent, phase, w, cx| {
                     if phase != gpui::DispatchPhase::Capture {
                         return;
