@@ -610,6 +610,7 @@ void main(){
     float pitch=length(vec2(dFdx(uv.y),dFdy(uv.y)));
     float pixelWidth=max(length(dFdx(p)),length(dFdy(p)));
     float widthUV=max(length(dFdx(uv)),length(dFdy(uv)));
+    vec3 cityPlane=cross(dFdx(p),dFdy(p));
     // Intersect the eye ray with the silver, in metres. Remove backing
     // only through the aperture. Ordinary depth then occludes the reflected
     // image at the moulding, lamp, table and both sides of the passage.
@@ -884,34 +885,45 @@ void main(){
         vec3 mist=mix(air+twilight,tintSky,rim);
         vec3 radiance=mist;
         if(m==62){
+            float portLight=1.-smoothstep(-.107,.031,solar.y);
             // Earth curvature is baked in the survey mesh. Haze increases
             // with optical distance, including across the far harbour.
             float rangeKm=length(p-eye)/7.6;
-            float fog=1.-exp(-rangeKm*mix(.080,.118,day));
-            vec3 fogTone=mix(vec3(.183,.192,.294),tintSky,sqrt(day));
+            float fog=1.-exp(-rangeKm*mix(.068,.093,day));
+            vec3 fogTone=mix(vec3(.226,.217,.313),tintSky,sqrt(day));
             vec3 terrain=mix(vec3(.036,.061,.106),vec3(.124,.209,.237),sqrt(day));
             vec2 station=(p.xz-eye.xz*.9924)*131.579;
             float patternSeed=noise(floor(station*.074));
             float facadeLight=noise(floor(vec2((station.y+station.x)*.14,uv.x*.29)));
             if(uv.y<.5){
-                radiance=terrain*(.83+.29*patternSeed)+night*vec3(.91,.531,.234)*smoothstep(.87,1.,patternSeed)*.33;
+                radiance=terrain*(.83+.29*patternSeed)+portLight*vec3(.91,.531,.234)*smoothstep(.87,1.,patternSeed)*.33;
             }else if(uv.y<3.5){
                 float deck=1.-step(.25,abs(uv.y-1.));
                 float cable=step(2.5,uv.y);
                 float mark=fract((station.x+station.y)*.036);
                 float bulb=smoothstep(.89,1.,mark);
                 vec3 lamps=mix(vec3(1.,.628,.276),vec3(.829,.925,1.),cable);
-                radiance=vec3(.23,.272,.319)*(.34+.82*day)+lamps*night*(.06+(deck+.45*cable)*bulb);
+                radiance=vec3(.23,.272,.319)*(.34+.82*day)+lamps*portLight*(.08+(deck+.67*cable)*bulb+.49*(1.-deck-cable));
             }else if(uv.y>4.5){
                 // Port equipment rises above the lighter warehouse and container roofs.
                 float truss=1.-step(5.5,uv.y);
                 vec3 iron=mix(vec3(.294,.322,.359),vec3(.453,.228,.135),truss);
                 float beacon=truss*smoothstep(57.,68.,uv.x)*smoothstep(.77,.92,facadeLight);
                 radiance=iron*(.15+.83*day)*(.81+.32*patternSeed);
-                radiance+=night*(vec3(.98,.296,.068)*beacon+vec3(.864,.591,.284)*smoothstep(.825,.958,facadeLight)*.55);
+                radiance+=portLight*(vec3(.98,.296,.068)*beacon+vec3(.864,.591,.284)*smoothstep(.825,.958,facadeLight)*.55);
             }else{
-                vec3 concrete=mix(vec3(.186,.209,.254),vec3(.393,.357,.32),patternSeed);
-                radiance=concrete*(.159+.824*sqrt(day))+night*vec3(.75,.614,.408)*smoothstep(.67,.93,facadeLight);
+                // Normals recovered from each shared-index plane reveal
+                // the different sunlit and shaded sides of distant blocks.
+                vec3 wallNormal=cityPlane*sign(dot(cityPlane,V))/max(length(cityPlane),.00000001);
+                float sunFace=max(0.,dot(wallNormal,solar.xyz));
+                float slope=abs(wallNormal.x);
+                float cold=.5+.5*sin(floor(uv.x/16.)*.8+wallNormal.z*19.);
+                float row=noise(vec2(floor(uv.x*.26),floor((station.x+station.y)*.044)));
+                vec3 glass=mix(vec3(.183,.224,.293),vec3(.554,.527,.491),slope);
+                vec3 lamps=mix(vec3(1.,.724,.439),vec3(.667,.806,.964),cold);
+                float occupancy=1.-smoothstep(7.,14.,fract(harbor.z/24.+.5)*24.);
+                radiance=glass*(.102+sqrt(day)*(.37+.29*patternSeed+.167*row)+sunlit*.47*sunFace);
+                radiance+=portLight*lamps*(.36+.51*occupancy)*(.061+.71*smoothstep(.36,.95,.47*row+.53*facadeLight));
             }
             radiance=mix(radiance,fogTone,fog*.87);
         }else if(m==61){
@@ -1068,11 +1080,23 @@ void main(){
             vec2 tangent=bounced.zy/max(.12,abs(bounced.x));
             vec2 coord=clamp(vec2(.5+.25*tangent.x,2.3828*tangent.y),vec2(.011),vec2(.989));
             vec2 reflectUv=vec2(.5*(step(0.,bounced.x)+coord.x),.75+coord.y*.25);
-            vec3 bank=facadeMap(reflectUv,1.79-.68*clarity);
-            vec3 lamps=mix(vec3(.46,.679,1.),vec3(1.,.596,.26),pattern(vec2(coord.x*73.,.6)));
-            vec3 wall=mix(lamps*(.05+.89*bank.g),(.23+bank.r*.53)*vec3(.69,.821,1.),sqrt(day));
-            vec3 reflected=mix(mist,wall,smoothstep(.006,.174,bank.b));
-            float shoreLights=night*(.039+.064*lamps.x)*exp(-7.*abs(tangent.y));
+            vec3 bank=facadeMap(reflectUv,1.48-.58*clarity);
+            // The prefiltered bank carries diffuse return, radiance and
+            // inverse distance. Use a directional footprint so distant
+            // windows break into vertical streaks across moving wavelets.
+            float lightField=1.-smoothstep(-.126,.042,solar.y);
+            float clock=fract(harbor.z/24.+.5)*24.;
+            float shift=1.-smoothstep(6.,13.,clock)+smoothstep(17.,21.,clock);
+            // Project the cooler office cluster in the same bank frame.
+            float cluster=step(0.,V.x)*(1.-smoothstep(.059,.102,abs(tangent.x+.159)));
+            float warm=clamp(.78-.69*cluster+.15*cos(130.*tangent.x),.05,.94);
+            vec3 lamps=mix(vec3(.64,.809,1.),vec3(1.,.713,.382),warm);
+            float sparkle=smoothstep(-.12,.28,chop+.45*swell);
+            float bankMask=smoothstep(.031,.242,bank.b);
+            float waterGlow=(.42+.58*shift)*(.30+.94*sparkle)*bank.g;
+            vec3 wall=lamps*lightField*waterGlow+(.23+bank.r*.53)*vec3(.69,.821,1.)*sqrt(day);
+            vec3 reflected=mix(mist,wall,bankMask);
+            float shoreLights=lightField*bankMask*(.033+.104*sparkle)*exp(-12.*abs(tangent.y));
             // Integrate the finite highlight about the reflected wave
             // normal, with the same incident spectra as the room.
             float path=glintPath(V,solar,slope)*celestial.x;
@@ -1080,90 +1104,166 @@ void main(){
             float glossy=waterF(dot(V,slope));
             vec3 river=mix(vec3(.024,.041,.066)+day*vec3(.062,.17,.221),reflected,.14+.64*glossy);
             vec3 glitter=solarFlux.rgb*path*2.13+silver*adaptedMoon.rgb*moonPath*1.86*night;
-            radiance=mix(tintSky*.88,river*(.98+(.104+.19*clarity)*chop)+lamps*shoreLights,horizon)+glossy*glitter;
+            // Only the grazing angle sets the horizon blend. Using sky
+            // RGB as opacity erased the reflected city after sundown.
+            radiance=mix(tintSky*.88,river*(.98+(.104+.19*clarity)*chop)+lamps*shoreLights,smoothstep(.001,.012,V.y))+glossy*glitter;
             radiance+=foam*mix(vec3(.126,.168,.21),vec3(.82,.87,.88),day)+hullMirror*mix(vec3(.62,.386,.163),vec3(.17,.21,.235),day);
         }else if(base.r<.9){
             float lampPower=noise(vec2(floor(uv.x/35.),7.));
             vec3 lampHue=mix(vec3(.44,.65,.98),vec3(1.,.547,.205),lampPower);
             vec2 delta=vec2(35.*(fract(uv.x/35.)-.5),uv.y-3.7);
-            float glow=1./(1.+.44*dot(delta,delta));
-            radiance=vec3(.045,.054,.072)+day*(.17+.084*pattern(uv))+lampHue*glow*(.66+.65*lampPower)*night;
+            float glow=1./(1.+.163*dot(delta,delta));
+            radiance=vec3(.045,.054,.072)+day*(.17+.084*pattern(uv))+lampHue*glow*(.99+.67*lampPower)*(1.-smoothstep(-.105,.02,solar.y));
         }else{
-            // Eight material sets in metre space, with separate emission
-            // and roughness. Fade detail below one resolvable window bay.
-            float district=base.g;
-            float tower=(1.-step(.5,abs(base.b*255.-116.)))*(1.-step(.5,abs(base.g*255.-62.)));
-            float tile=mix(floor(district*7.999),5.,tower);
-            float span=mix(mix(100.,116.,tile),mix(mix(21.,52.,step(2.5,tile)),45.-16.*(1.-step(.5,abs(tile-5.))),step(3.5,tile)),step(1.5,tile));
-            vec2 st=fract(uv*vec2(.97,-1.)/span+base.bg*.97);
+            // One stable material per footprint. 1-6 Lower Manhattan glass,
+            // 7-10 Brookfield Place, 11 West Street, 12-17 landmark towers,
+            // 18-24 district masonry, offices, wharves and Winter Garden.
+            int style=int(base.g*255.+.5);
+            float seed=base.b;
+            float level=uv.y;
+            float glass=0.;
+            float granite=0.;
+            float brick=0.;
+            float residential=0.;
+            float tile=7.;
+            if(style<=6 || style==11 || style==19 || style==24){glass=1.;tile=5.;}
+            if(style>=7 && style<=10){granite=1.;tile=4.;}
+            if(style==18 || style==23){brick=1.;tile=2.;}
+            if(style==5 || style==6 || style==17 || style==18 || style==23){residential=1.;}
+            if(style==15 || style==20){tile=6.;}
+            if(style==16 || style==22){tile=1.;}
+            if(style==12 || style==13 || style==14 || style==21){tile=3.;}
+            float floors=mix(4.03,3.12,residential);
+            vec2 scaleUV=vec2(2.34-.72*glass+.39*brick,floors);
+            vec2 phase=uv/scaleUV;
+            vec2 foot=clamp(vec2(widthUV,pitch)/scaleUV,vec2(.012),vec2(1.));
+            vec2 aperture=vec2(.37,.297)+glass*vec2(.107,.106)+granite*vec2(.082,.025)-brick*vec2(.069,.04);
+            vec2 mask=mix(1.-smoothstep(aperture-foot*.5,aperture+foot*.5,abs(fract(phase)-.5)),2.*aperture,foot*foot);
+            float panes=mask.x*mask.y;
+            float span=mix(45.,mix(21.,29.,glass),max(brick,glass));
+            vec2 st=fract(uv*vec2(1.,-1.)/span+vec2(seed,0.));
             float lod=clamp(log2(max(1.,widthUV*107./span)),0.,2.);
             float pad=(.5*exp2(lod)+.4)/128.;
             vec2 at=(vec2(tile,0.)+pad+(1.-2.*pad)*st)/vec2(8.,4.);
             vec3 paint=facadeMap(at,lod);
-            vec3 interior=facadeMap(at+vec2(0.,.25),lod);
-            float rough=facadeMap(at+vec2(0.,.50),lod).r;
-            float detail=1.-smoothstep(1.04,5.,widthUV);
-            vec3 stone=mix(vec3(.262,.281,.318),paint,.48+.52*detail);
-            vec3 finishTint=mix(vec3(1.09,.941,.806),vec3(.704,.884,1.16),district);
-            float glazing=(1.-rough)*(.72+.24*detail);
+            vec3 suiteMap=facadeMap(at+vec2(0.,.25),lod);
+            float matte=facadeMap(at+vec2(0.,.50),lod).r;
             float face=max(0.,dot(N,solar.xyz));
+            float heightFade=smoothstep(5.,245.,level);
             vec3 mirrorRay=reflect(-V,N);
-            float glint=pow(max(0.,dot(mirrorRay,solar.xyz)),mix(218.,11.,rough))*sunlit;
-            // The same surveyed banks used in the river appear in glazed
-            // facades. Rough stone loses the reflection at grazing angles.
+            float glint=pow(max(0.,dot(mirrorRay,solar.xyz)),mix(196.,32.,matte))*sunlit;
             vec2 az=mirrorRay.zy/max(.12,abs(mirrorRay.x));
             vec2 envUV=clamp(vec2(.5+.25*az.x,2.3828*az.y),vec2(.011),vec2(.989));
-            vec3 farBank=facadeMap(vec2(.5*(step(0.,mirrorRay.x)+envUV.x),.75+envUV.y*.25),1.+rough);
-            float occlusion=smoothstep(.006,.19,farBank.b)*(1.-smoothstep(.21,.58,az.y));
-            vec3 skyline=mix(vec3(.872,.597,.349)*(.028+.75*farBank.g),vec3(.59,.71,.82)*(.18+.63*farBank.r),sqrt(day));
-            vec3 paneSky=mix(air,tintSky,.63-.5*clamp(mirrorRay.y,-.6,.9));
-            float filmF=.043+.957*pow(1.-clamp(abs(dot(N,V)),0.,1.),5.);
-            vec3 reflection=mix(paneSky,skyline,occlusion)*(1.+.45*filmF)+glint*copper;
-            vec3 stoneLight=stone*(.14+.58*sqrt(day))+stone*mix(vec3(1.),copper,gold)*face*.86*sunlit;
-            vec3 facade=mix(stoneLight,reflection*(.41+.27*face),glazing*.72)*finishTint;
-            // Each suite has stable arrival and departure times. The
-            // schedule wraps at solar noon to keep midnight continuous.
-            float suite=noise(floor(uv/vec2(8.,3.6))+base.gb*64.);
+            vec3 farBank=facadeMap(vec2(.5*(step(0.,mirrorRay.x)+envUV.x),.75+envUV.y*.25),1.+matte);
+            float occlusion=smoothstep(.024,.24,farBank.b)*(1.-smoothstep(.05,.42,az.y));
+            float skyFacing=smoothstep(-.96,.9,mirrorRay.z+.35*mirrorRay.y);
+            vec3 cool=mix(vec3(.206,.339,.447),tintSky,.18+.64*skyFacing);
+            vec3 paneSky=mix(vec3(.027,.055,.098),cool,sqrt(day));
+            vec3 skyline=mix(vec3(.11,.082,.066)*farBank.g,vec3(.53,.63,.715)*(.24+.81*farBank.r),sqrt(day));
+            vec3 reflection=mix(paneSky,skyline,occlusion*.74)*(.74+.31*heightFade+.22*face)+glint*copper;
+            vec3 limestone=mix(vec3(.51,.488,.449),vec3(.84,.755,.614),seed);
+            vec3 fired=mix(vec3(.395,.194,.125),vec3(.787,.479,.316),seed);
+            vec3 masonry=mix(mix(limestone,vec3(.751,.646,.491),granite),fired,brick);
+            vec3 sunTint=mix(vec3(1.,.97,.903),copper,gold);
+            vec3 solid=masonry*(.067+sqrt(day)*(.349+.147*abs(N.x)+.084*heightFade)+sunTint*face*sunlit*.713);
+            vec3 lintel=mix(solid,reflection,.27*glass);
+            vec3 glazing=reflection*(.48+.48*glass+.3*granite);
+            // Deep reveals in brick and limestone, clear champagne spandrels
+            // at the financial centre, and continuous blue glass uptown.
+            float recessed=(1.-glass)*(.59+.25*brick-.23*granite);
+            float panel=noise(vec2(floor(uv.x/4.3),seed*89.));
+            float shade=.49+.44*abs(N.x)+.13*heightFade+.165*face;
+            float facet=.72+.31*skyFacing+.13*seed;
+            float shadow=mix(shade,facet,glass);
+            vec3 wall=mix(lintel,glazing*(1.-.68*recessed),panes);
+            wall*=shadow*(.578+.668*paint.g+.181*panel);
+            wall+=vec3(.048,.056,.072)*sqrt(day)*(1.-heightFade);
+            wall+=day*glass*vec3(.08,.109,.142)*heightFade;
+            // Stable runs of luminaires along shared floors. Integrate
+            // unresolved suites so a pan does not sparkle at the horizon.
+            float row=floor(phase.y);
+            float floorKey=noise(vec2(row,17.+seed*127.));
+            float suite=noise(vec2(floor(uv.x/(15.-8.*residential))+seed*128.,row));
             float clock=fract(harbor.z/24.+.5)*24.;
-            float closing=7.+9.2*suite+district*1.5;
-            float occupied=1.-smoothstep(closing,closing+.12,clock)+smoothstep(17.+suite,18.+suite,clock);
-            float awake=night*(.12+.88*min(1.,occupied));
-            vec3 office=mix(vec3(.105,.098,.084),interior,.32+.68*detail);
-            vec3 lampTone=mix(vec3(1.07,.719,.408),vec3(.658,.863,1.08),smoothstep(.24,.79,district));
-            float intensity=.71+.74*smoothstep(.08,.61,office.g);
-            float heightFade=smoothstep(.82,2.78,p.y);
-            float towerSheen=mix(.67,1.12,heightFade)*(.83+.31*face);
-            vec3 glassSky=mix(vec3(.04,.074,.14),mix(vec3(.085,.173,.254),tintSky,.49+.22*heightFade),sqrt(day));
-            vec3 glazingTint=mix(vec3(.123,.204,.258),glassSky*.78+.18*face,abs(N.x));
-            float skyFacing=.41+.59*smoothstep(-.66,.72,mirrorRay.z);
-            vec3 towerFace=glazingTint*(.53+.54*skyFacing)+facade*.28;
-            float rowLight=noise(vec2(floor(uv.y/4.),district*29.));
-            float highRise=night*(.13+.87*occupied)*(.13+.41*smoothstep(.54,.92,rowLight));
-            // The surveyed extrusions are in metres. Integrate the slab
-            // and mullion apertures over a pixel so unresolvable bays
-            // approach their area average rather than flickering.
-            float floorPitch=mix(3.19,4.02,max(tower,district));
-            float bayPitch=mix(1.54,2.82,district);
-            vec2 phase0=uv/vec2(bayPitch,floorPitch);
-            vec2 footprint0=clamp(widthUV/vec2(bayPitch,floorPitch),vec2(.026),vec2(1.));
-            vec2 edge0=abs(fract(phase0)-.5);
-            vec2 glazed=vec2(.446,.357);
-            vec2 mask0=mix(1.-smoothstep(glazed-footprint0*.51,glazed+footprint0*.51,edge0),2.*glazed,footprint0*footprint0);
-            float panes=mask0.x*mask0.y;
-            float reveal=.71+.38*panes;
-            float soffit=smoothstep(.1,.76,heightFade);
-            vec3 daylightReturn=(.074+.108*soffit)*paneSky*(.41+.83*glazing)*sqrt(day);
-            vec3 lit=mix(facade*towerSheen,towerFace,tower*.92)*reveal+daylightReturn*panes
-                +awake*office*lampTone*intensity*(.66+.69*suite)*(.32+1.12*panes)+lampTone*highRise*.35;
-            float roof=step(.8,N.y);
-            float fog=.038+.49*smoothstep(11.,39.,length(p-eye));
-            radiance=mix(mix(lit,stoneLight*.65,roof),tintSky,fog);
-            if(tower>.5 && uv.y>429.){
-                float antenna=step(442.,uv.y);
-                float warning=smoothstep(532.,538.,uv.y);
-                radiance=mix(vec3(.41,.56,.72),vec3(.69,.779,.97),night)*(.68+.32*antenna);
-                radiance=mix(radiance,vec3(1.,.225,.095),warning*night);
+            float bay=noise(vec2(floor(uv.x/3.4),row)+seed*56.);
+            // Some continuous services remain staffed overnight. Smooth
+            // the transition at the edges of each bank of office windows.
+            float service=smoothstep(.846,.94,suite)*(.79-.37*residential);
+            float stop=mix(6.3+5.4*floorKey+1.42*suite,8.4+5.1*suite,residential);
+            float wakeUp=mix(17.7+2.7*floorKey,17.+3.1*suite,residential);
+            float occupied=1.-smoothstep(stop,stop+.45,clock)+smoothstep(wakeUp,wakeUp+.45,clock);
+            float on=mix(.072+.16*suite,.878,max(occupied,service));
+            float detail=1.-smoothstep(1.3,6.9,pitch);
+            float occupiedBay=smoothstep(.318,.792,.59*bay+.41*suite);
+            float blinds=mix(.34+.19*suite,.021+.145*floorKey+.123*suite+.22*suiteMap.g+.75*occupiedBay,detail);
+            vec3 bulb=mix(vec3(1.,.797,.534),vec3(.762,.883,1.),.22+.78*seed);
+            vec3 lamps=mix(bulb,vec3(1.,.706,.385),residential);
+            float visible=(.115+panes)*(.79+glass*.07+granite*.21+.39*brick+.27*seed);
+            float corridor=1.-smoothstep(4.,24.,level);
+            float dusk=1.-smoothstep(-.126,.042,solar.y);
+            float room=(.58+.56*abs(N.x))*(.75+.34*seed);
+            float watts=dusk*on*blinds*visible*room;
+            // Skylight in groups of recessed windows. The warm material
+            // between windows and the sky in their panes change separately.
+            float reveal=step(.5,brick+residential+.56*(1.-glass-granite));
+            float bayGlass=detail*(.34+.66*bay)*panes*reveal;
+            wall+=sqrt(day)*(.64*cool-wall)*bayGlass;
+            wall*=1.+detail*(.365*bay+.19*floorKey-.28)*(1.-.63*glass);
+            wall+=mix(lamps,vec3(1.,.81,.56),.55*suite)*watts;
+            wall+=vec3(1.,.696,.374)*dusk*corridor*(.07+.49*bay*panes);
+            // The octagonal tower's podium, mechanical floors, parapet,
+            // communications ring and spire have independent finishes.
+            if(style==1){
+                float diagonal=smoothstep(.01,.036,N.y);
+                wall*=mix(vec3(.93,1.,1.06),vec3(.57,.667,.76),diagonal);
+                float belt=min(abs(level-195.),abs(level-391.));
+                float liner=1.-smoothstep(5.,7.5,belt);
+                float deck=1.-smoothstep(3.,5.,abs(level-416.));
+                wall=mix(wall,vec3(.036,.069,.11)+day*reflection*.54,liner*.93);
+                wall+=vec3(.84,.94,1.)*dusk*(.065+.64*deck+.47*smoothstep(422.,428.,level));
+                if(level<57.){wall=vec3(.505,.645,.738)*(.39+.5*day);}
+                if(level>=429.25){
+                    float mast=step(442.,level);
+                    float rimLight=smoothstep(.58,.98,cos(level*1.62));
+                    vec3 steel=mix(vec3(.085,.118,.153),vec3(.365,.41,.476),day);
+                    wall=steel+dusk*(vec3(.355,.625,1.)*(mast*1.18+rimLight*.36));
+                    if(level>536.){wall=mix(wall,vec3(1.3,.146,.049),dusk);}
+                }
             }
+            // Copper roofs and stone crowns are opaque even at night.
+            if((style==7 && level>163.) || (style==8 && level>180.5) || (style==9 && level>205.) || (style==10 && level>143.) || (style==12 && level>247.5)){
+                wall=vec3(.216,.389,.332)*(.168+.56*sqrt(day)+.52*face*sunlit+.21*N.y);
+                if(style==12){wall+=vec3(.144,.326,.245)*dusk*(.68+.39*abs(N.x));}
+            }
+            if(style==13 && level>226.){
+                float lantern=1.-smoothstep(2.7,5.5,abs(level-256.));
+                wall=mix(vec3(.91,.762,.568),vec3(.704,.764,.836),step(262.,level))*(.17+.49*day+.36*face*sunlit+.24*dusk+.75*dusk*lantern);
+            }
+            if((style==2 && level>319.) || (style==3 && level>294.) || (style==4 && level>221.) || (style==11 && level>215. && level<220.)){
+                wall+=dusk*vec3(.62,.746,.873);
+            }
+            // Fade the glass into the surrounding air without filling
+            // shadowed alleys with the full horizon colour.
+            float fog=1.-exp(-length(p-eye)*(.003+.0016*day));
+            radiance=mix(mix(wall,solid*.74,step(.995,N.y)),tintSky,fog);
+        }
+        // Scattered light above the two banks fades with elevation.
+        // Limit the path by the depth of the first visible surface.
+        if(night>.001 && V.y<.04){
+            float urban=.36+.64*step(0.,V.x);
+            float distanceFog=smoothstep(4.,35.,length(p-eye));
+            float skyGlow=exp(-11.*abs(V.y+.012))*distanceFog*urban;
+            radiance+=vec3(.109,.073,.055)*night*skyGlow;
+        }
+        // At nearly three kilometres the mast beacon is subpixel.
+        // Integrate its halo about the surveyed tip and depth-test it
+        // against the skyline. No emissive sprite or extra draw.
+        if(V.x>.9 && V.y< -.1 && night>.001){
+            vec3 tip=vec3(-2873.,541.3,-389.5)*.0076+vec3(0.,.82,.13);
+            vec3 delta=tip-mix(vec3(0.,1.278,.13),eye,.0076);
+            vec3 offset=V+normalize(delta);
+            float halo=exp(-dot(offset,offset)*194000.);
+            radiance+=vec3(1.,.135,.061)*night*halo*step(length(delta)-.04,length(p-eye));
         }
         // Tribute in Light, Battery Parking Garage roof (40.707310,
         // -74.014347). Use the Lower Manhattan sightline and scale, then

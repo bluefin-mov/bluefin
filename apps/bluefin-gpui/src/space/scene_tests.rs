@@ -186,6 +186,77 @@ fn both_loudspeakers_have_recessed_cones_and_separate_finish_groups() {
 }
 
 #[test]
+fn penthouse_sightlines_meet_the_surveyed_bank() {
+    // Intersect actual packed terrain edges. Testing for nearby vertices
+    // alone cannot detect triangles cutting across a bend in the Hudson.
+    let map = include_bytes!("../../assets/harbor.bin");
+    let count = u16::from_le_bytes([map[0], map[1]]) as usize;
+    let (points, indices) = map[2..].split_at(7 * count);
+    let vertex = |id: usize| &points[id * 7..][..7];
+    assert_eq!(indices.len() % 6, 0);
+    // Bearings from the seat and first landfall in metres, sampled from
+    // the unreduced TIGER/Line water boundaries. The close pair straddles
+    // a pier. Liberty Island is drawn by its own mesh.
+    for (heading, expected) in [
+        (4.4_f64, 1276.),
+        (9.4, 1394.),
+        (13.54, 2565.),
+        (13.56, 8813.),
+        (18.5, 12391.),
+        (28., 4022.),
+        (44.22, 2221.),
+        (67.5, 1976.),
+        (84., 3208.),
+        (247., 3272.),
+        (248.5, 2982.),
+    ] {
+        let (s, c) = (heading - 36.5).to_radians().sin_cos();
+        let mut nearest = f64::INFINITY;
+        for tri in indices.chunks_exact(6) {
+            let corners =
+                [0, 2, 4].map(|i| vertex(u16::from_le_bytes([tri[i], tri[i + 1]]) as usize));
+            if corners[0][6] != 0 {
+                continue;
+            }
+            let projected = corners.map(|p| {
+                let x = f64::from(i16::from_le_bytes([p[0], p[1]]));
+                let z = f64::from(i16::from_le_bytes([p[4], p[5]]));
+                (-x * c - z * s, z * c - x * s)
+            });
+            for i in 0..3 {
+                let (a, u) = projected[i];
+                let (b, v) = projected[(i + 1) % 3];
+                if (u < 0.) != (v < 0.) {
+                    let range = a + (b - a) * u / (u - v);
+                    if range > 0. {
+                        nearest = nearest.min(range);
+                    }
+                }
+            }
+        }
+        assert!(
+            (nearest - expected).abs() < 25.,
+            "bearing {heading} reached {nearest} m"
+        );
+    }
+}
+
+#[test]
+fn skyline_profiles_survive_compaction() {
+    let bytes = include_bytes!("../../assets/skyline.bin");
+    assert_eq!(bytes.len() % 10, 0);
+    let mut seen = std::collections::HashSet::new();
+    let mut profiles = [0; 25];
+    for row in bytes.chunks_exact(10) {
+        assert!(seen.insert(&row[..9]), "overlapping duplicate building");
+        profiles[row[9] as usize] += 1;
+    }
+    assert_eq!(profiles[0], 0);
+    assert!(profiles[1..=17].iter().all(|n| *n == 1));
+    assert!(profiles[18..].iter().all(|n| *n > 0));
+}
+
+#[test]
 fn window_banks_and_sleeves_are_geometry() {
     let kit = Kit::read(SCENE).unwrap();
     for (kind, id, sleeves) in [(0, 0, 3 * 38 + 5), (4, 2, 150), (10, 5, 0)] {

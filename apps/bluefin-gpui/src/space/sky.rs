@@ -417,7 +417,7 @@ fn skyline(v: V, r: f64) -> [f64; 2] {
     let run = v[0].hypot(v[2]);
     let (dx, dz) = (v[0] / run, v[2] / run);
     let mut open = [1.; 2];
-    for row in include_bytes!("../../assets/skyline.bin").chunks_exact(9) {
+    for row in include_bytes!("../../assets/skyline.bin").chunks_exact(10) {
         let metres = |i: usize| i16::from_le_bytes([row[i], row[i + 1]]) as f64 * 0.25;
         let x = metres(0);
         let z = metres(2);
@@ -619,6 +619,28 @@ fn spin_xz([x, y, z]: V, a: f64) -> V {
     [x, y, z]
 }
 
+// Give occupants a New York wall clock independent of the viewer's
+// zone. Current US rules switch at 07 UTC on the second Sunday of March
+// and 06 UTC on the first Sunday of November. Astronomy always uses UTC.
+pub fn lighting_hour(seconds: f64) -> f32 {
+    use chrono::{Datelike, Timelike};
+    let Some(utc) = chrono::DateTime::from_timestamp(seconds as i64, 0) else {
+        return 0.;
+    };
+    let sunday = utc.day() as i32 - utc.weekday().num_days_from_sunday() as i32;
+    let after = |day, hour| {
+        sunday >= day && (sunday >= day + 7 || utc.day() as i32 != sunday || utc.hour() >= hour)
+    };
+    let summer = match utc.month() {
+        3 => after(8, 7),
+        4..=10 => true,
+        11 => !after(1, 6),
+        _ => false,
+    };
+    let offset = if summer { 4. } else { 5. };
+    ((seconds / 3600. - offset).rem_euclid(24.)) as f32
+}
+
 // September 11 evening through September 12 dawn in New York.
 // Midnight is inside the observance. Daylight and other nights stay dark.
 fn tribute(utc: f64, altitude: f64) -> f64 {
@@ -637,6 +659,21 @@ fn tribute(utc: f64, altitude: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn building_schedules_follow_eastern_civil_time() {
+        for (iso, hour) in [
+            ("2026-03-08T06:30:00Z", 1.5),
+            ("2026-03-08T07:30:00Z", 3.5),
+            ("2026-03-15T06:30:00Z", 2.5),
+            ("2026-11-08T05:30:00Z", 0.5),
+            ("2026-11-01T05:30:00Z", 1.5),
+            ("2026-11-01T06:30:00Z", 1.5),
+            ("2026-12-17T00:30:00Z", 19.5),
+        ] {
+            let utc = chrono::DateTime::parse_from_rfc3339(iso).unwrap();
+            assert_eq!(lighting_hour(utc.timestamp() as f64), hour);
+        }
+    }
     #[test]
     fn lunar_reflectance_is_passive_and_conserves_energy() {
         let r = (MOON_RADIUS / 384400.).asin();

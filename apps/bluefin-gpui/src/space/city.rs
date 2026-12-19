@@ -108,7 +108,7 @@ impl Mesh {
     }
     // View-dependent detail set from NYC Open Data building footprints.
     // Quarter-metre centres and roof heights, metre spans and a quarter-turn
-    // bearing in 256 steps. World depth and height use the same scale.
+    // bearing in 256 steps, then a facade and crown profile. World depth and height use the same scale.
     pub(super) fn bank(&mut self, side: f32) {
         let sea = SEA;
         let scale = SCALE;
@@ -128,12 +128,15 @@ impl Mesh {
         // both ends of the wider loft window. No per-frame occlusion pass.
         let mut roofs = &include_bytes!("../../assets/rooflines.bin")[..];
         for (id, row) in include_bytes!("../../assets/skyline.bin")
-            .chunks_exact(9)
+            .chunks_exact(10)
             .enumerate()
         {
             let metres = |i: usize| i16::from_le_bytes([row[i], row[i + 1]]) as f32 * 0.25;
             let x = metres(0);
-            let finish = 0xff0000 | (((id as u32 * 73) % 251) << 8) | (id as u32 % 239);
+            // Seed floor lighting from position, independent of draw order.
+            let profile = row[9];
+            let seed = row[0].wrapping_mul(73).wrapping_add(row[2]);
+            let finish = 0xff0000 | (u32::from(profile) << 8) | u32::from(seed);
             if roofs.len() >= 3 && u16::from_le_bytes([roofs[0], roofs[1]]) as usize == id {
                 let parts = roofs[2];
                 roofs = &roofs[3..];
@@ -149,7 +152,13 @@ impl Mesh {
                     let (contour, rest) = roofs[3..].split_at(count * 4);
                     let (indices, rest) = rest.split_at((count - 2) * 3);
                     roofs = rest;
-                    if x * side <= 0. {
+                    // Replace the flat survey steps inside the domed and
+                    // pyramidal roofs with the sloped surfaces below.
+                    if x * side <= 0.
+                        || (profile == 8 && height > 180.5)
+                        || (profile == 9 && height > 205.)
+                        || (profile == 12 && height > 247.5)
+                    {
                         continue;
                     }
                     let point = |i: usize, y: f32| {
@@ -198,6 +207,44 @@ impl Mesh {
                         }
                     }
                 }
+                if x * side > 0. {
+                    // Centres are those of the uppermost survey contours.
+                    // Retain the base and lower setbacks of each complex.
+                    match profile {
+                        8 => self.lantern(
+                            [-2717., -271.],
+                            finish,
+                            10,
+                            &[
+                                (180.5, 22.),
+                                (189., 20.),
+                                (196., 14.),
+                                (198.5, 8.),
+                                (199., 0.),
+                            ],
+                        ),
+                        9 => self.lantern([-2837., -235.], finish, 4, &[(205., 32.), (225.5, 1.)]),
+                        12 => self.lantern(
+                            [-2624.5, -1015.],
+                            finish,
+                            4,
+                            &[(247.5, 14.), (270., 4.), (272., 1.7), (282.5, 0.3)],
+                        ),
+                        13 => self.lantern(
+                            [-2564., -1196.],
+                            finish,
+                            8,
+                            &[
+                                (238., 12.),
+                                (249., 9.),
+                                (256., 5.),
+                                (262., 2.1),
+                                (290., 0.5),
+                            ],
+                        ),
+                        _ => (),
+                    }
+                }
                 continue;
             }
             if x * side <= 0. {
@@ -219,7 +266,7 @@ impl Mesh {
                 let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
                 // One World Trade Center rises from a square plinth to a
                 // square parapet turned 45 degrees, with eight glass faces.
-                let faceted = side < 0. && h > 420. && end == h;
+                let faceted = profile == 1 && end == h;
                 let top = if faceted {
                     [(0., -0.5), (0.5, 0.), (0., 0.5), (-0.5, 0.)]
                         .map(|(u, v)| corner(u, v, end, 1.))
@@ -273,11 +320,33 @@ impl Mesh {
             };
             // Taper the tallest tower at the battery and model the stepped
             // crowns and masts separately from the illuminated curtain walls.
-            if side < 0. && h > 420. {
+            if profile == 1 {
                 tier(0., 57., width, depth, 1.);
                 tier(57., h, width, depth, 1.);
-                tier(h, h + 12., 26., 26., 0.85);
-                tier(h + 12., 541., 3., 3., 0.28);
+                self.lantern(
+                    [x, z],
+                    finish,
+                    8,
+                    &[
+                        (h, 17.),
+                        (439., 17.),
+                        (442., 4.),
+                        (449., 2.3),
+                        (532., 1.35),
+                        (541.3, 0.6),
+                    ],
+                );
+            } else if profile == 2 {
+                tier(0., 43., width, depth, 1.);
+                tier(43., 242., 62., 49., 1.);
+                tier(242., h, 52., 45., 1.);
+            } else if profile == 3 {
+                tier(0., 187., width, depth, 1.);
+                tier(187., h, 60., 51., 1.);
+            } else if profile == 5 {
+                self.lantern([x, z], finish, 16, &[(0., 20.), (h - 8., 20.), (h, 18.)]);
+            } else if profile == 6 {
+                tier(0., h, width, depth, 1.);
             } else if h > 175. {
                 tier(0., h * 0.74, width, depth, 1.);
                 tier(h * 0.74, h * 0.94, width * 0.78, depth * 0.78, 1.);
@@ -314,6 +383,46 @@ fn hidden(p: V, n: V) -> bool {
     p[0] * n[0] + (p[2] - ORIGIN_Z) * n[2] > 6. * SCALE
 }
 impl Mesh {
+    // Rings in metres, with outward sloping normals. A distant camera
+    // sees only the front half of vertical drums, but both slopes of a cap.
+    fn lantern(&mut self, [x, z]: [f32; 2], finish: u32, sides: usize, rings: &[(f32, f32)]) {
+        let step = TAU / sides as f32;
+        for layer in rings.windows(2) {
+            let (low, r0) = layer[0];
+            let (high, r1) = layer[1];
+            let slope = (r0 - r1) * (0.5 * step).cos() / (high - low);
+            for j in 0..sides {
+                let a = (j as f32 - 0.5) * step - 0.13;
+                let (s, c) = (a + step * 0.5).sin_cos();
+                let normal = unit([c, slope, s]);
+                let point = |t: f32, y: f32, r: f32| {
+                    [
+                        (x + r * t.cos()) * SCALE,
+                        SEA + y * SCALE,
+                        ORIGIN_Z + (z + r * t.sin()) * SCALE,
+                    ]
+                };
+                let p = point(a, low, r0);
+                if hidden(p, normal) {
+                    continue;
+                }
+                let start = self.count() as u16;
+                let u = j as f32 * r0 * step;
+                let end = u + r0 * step;
+                for (v, st) in [
+                    (p, [u, low]),
+                    (point(a + step, low, r0), [end, low]),
+                    (point(a + step, high, r1), [end, high]),
+                    (point(a, high, r1), [u, high]),
+                ] {
+                    self.point(v, normal, st, 53., finish);
+                }
+                for i in [0, 1, 2, 0, 2, 3] {
+                    self.indices.extend_from_slice(&(start + i).to_le_bytes());
+                }
+            }
+        }
+    }
     fn harbor_quad(&mut self, corners: [V; 4], n: V, tag: f32, colour: u32, span: f32) {
         let first = self.count() as u16;
         for (p, st) in corners
@@ -379,12 +488,23 @@ impl Mesh {
         // A flared grid with a higher density near the windows. The long
         // swells displace its vertices; the shorter ripples perturb normals.
         let first = self.count() as u16;
-        for j in 0..=13 {
-            let x = 1.78 + 29.22 * (j as f32 / 13.).powi(2);
+        for j in 0..=16 {
+            // Extend beyond the old 4 km cut-off, dropping towards the
+            // geometric horizon instead of covering low distant islands.
+            let x = match j {
+                14 => 54.,
+                15 => 93.,
+                16 => 167.,
+                _ => 1.78 + 29.22 * (j as f32 / 13.).powi(2),
+            };
             for i in 0..=18 {
                 let z = (i as f32 - 9.) * 0.245 * x;
                 self.point(
-                    [x * side, SEA, z + ORIGIN_Z],
+                    [
+                        x * side,
+                        SEA - (x * x + z * z - 31. * 31.).max(0.) / (12742000. * SCALE),
+                        z + ORIGIN_Z,
+                    ],
                     [0., 1., 0.],
                     [x, z],
                     53.,

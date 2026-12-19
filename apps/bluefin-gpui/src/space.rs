@@ -228,7 +228,7 @@ impl Scene {
                 sky[24] = now.rem_euclid(1024.) as f32;
             }
             sky[25] = sky[23];
-            sky[26] = ((now + geometry::sky::LONGITUDE * 240.).rem_euclid(86400.) / 3600.) as f32;
+            sky[26] = geometry::sky::lighting_hour(now);
         }
         sky
     }
