@@ -755,6 +755,11 @@ fn river(mesh: &Mesh) -> io::Result<()> {
             continue;
         }
         let ps = ids.map(|i| mesh.vertices[i].0);
+        // A triangle crossing the projection plane must not smear the far
+        // shore across either bank of the reflection map.
+        if ps.iter().any(|p| p[0] * ps[0][0] <= 0.) {
+            continue;
+        }
         let east = if ps[0][0] < 0. { 0 } else { 1024 };
         let [a, b, c] = ps.map(|[x, y, z]| {
             let r = 1. / x.abs().max(0.01);
@@ -785,16 +790,26 @@ fn river(mesh: &Mesh) -> io::Result<()> {
                 }
                 depth[i] = r;
                 let hash = ((paint as usize % 251) * 733 + x * 337 + y * 121 + 17 * x * y) % 283;
+                // One texel covers several floors. Integrate whole suites
+                // by facade use, retaining brighter crowns and piers.
+                let profile = (paint >> 8) & 255;
+                let height = (y as f32 + 0.5) / (r * 610. * 0.0076);
                 let windows = if tag == 61. {
                     140
                 } else if tag == 59. {
                     0
+                } else if tag == 62. {
+                    32 + hash % 42
                 } else if paint == 0xcc0000 {
-                    if x % 11 == 0 { 255 } else { 21 }
-                } else if hash < 67 {
-                    151 + hash
+                    if x % 11 == 0 { 255 } else { 48 }
                 } else {
-                    16
+                    match profile {
+                        1 if height > 410. => 231,
+                        1..=4 | 7..=11 | 19 => 79 + hash % 104,
+                        12 | 13 if height > 233. => 141,
+                        5 | 6 | 17 | 18 | 23 => 14 + hash % 56,
+                        _ => 27 + hash % 75,
+                    }
                 };
                 pixels[i] = [
                     (46. + normal[0].abs() * 76. + (paint & 63) as f32) as u8,
