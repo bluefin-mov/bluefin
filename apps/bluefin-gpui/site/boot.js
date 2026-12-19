@@ -1,6 +1,6 @@
 import './install.js'
 import { installRelease } from './release.js'
-import { launch } from './startup.js'
+import { prepare } from './startup.js'
 import { openProfile, profileState, profileChanged } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
@@ -66,32 +66,46 @@ const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DI
 let reload = false
 let closing = false
 
-const ui = {
-  stage(name, text) {
-    meter.removeAttribute('value')
-    hint.textContent = text
-    label.textContent = name === 'download' ? 'Opening bluefin…' : 'Starting bluefin…'
-  },
-  progress(bytes, total, attempt) {
-    const message = bytes ? 'Downloading the player' : attempt ? 'Reconnecting…' : ''
-    if (message && hint.textContent !== message) hint.textContent = message
-    const percent = Math.floor(100 * bytes / total)
-    if (meter.hasAttribute('value') && meter.value === percent) return
-    meter.value = percent
-    label.textContent = (bytes / 1e6).toFixed(1) + ' of ' + (total / 1e6).toFixed(1) + ' MB'
-  }
-}
+let pending
 
 async function start(retry) {
   button.disabled = true
   existing.hidden = true
-  gate.setAttribute('data-opening', '')
-  meter.hidden = false
   notice.textContent = ''
   restart.hidden = true
-  const timer = setTimeout(() => { restart.hidden = false }, 6000)
-  const result = await launch(manifest, ui, retry)
-  clearTimeout(timer)
+  const task = pending || prepare(manifest, retry)
+  pending = undefined
+  const began = performance.now()
+  let phase, transfer, clock
+  function show() {
+    const elapsed = (performance.now() - began) / 1000
+    const text = transfer ? transfer.attempt && !transfer.bytes ? 'Reconnecting…' :
+      transfer.total === manifest.size ? 'Downloading the player' : 'Updating the player' :
+      phase === 'graphics' ? 'Opening your library' :
+      phase === 'compile' ? 'Preparing the player' : 'Checking this device'
+    if (hint.textContent !== text) hint.textContent = text
+    meter.hidden = !transfer
+    if (transfer) meter.value = transfer.percent
+    const amount = transfer ? (transfer.bytes / 1e6).toFixed(1) + ' of ' +
+      (transfer.total / 1e6).toFixed(1) + ' MB' : ''
+    const status = [amount, elapsed.toFixed(elapsed < 1 ? 1 : 0) + 's elapsed'].filter(Boolean).join(' · ')
+    if (label.textContent !== status) label.textContent = status
+    restart.hidden = elapsed < 6
+  }
+  // Short launches go straight from the passkey sheet to the app. This
+  // deadline only reveals feedback. It never delays execution or drawing.
+  const feedback = setTimeout(() => {
+    gate.setAttribute('data-opening', '')
+    clock = setInterval(show, 1000)
+    show()
+  }, 350)
+  const result = await task.launch((next, progress) => {
+    phase = next
+    transfer = progress
+    if (clock) show()
+  })
+  clearTimeout(feedback)
+  clearInterval(clock)
   if (closing) return
   if (result.ready) {
     gate.remove()
@@ -147,9 +161,13 @@ async function enter(discover) {
     const accepted = !discover && signedSession && performance.now() < signedSession.expires
     const session = signedSession
     signedSession = null
-    const profile = accepted ? session.profile : await openProfile(() => {
+    const request = accepted ? session.profile : openProfile(() => {
       document.querySelector('#media-status').textContent = 'Preferences could not be saved. Reload to reopen the saved profile.'
     }, discover)
+    // Keep WebAuthn in the original gesture. Enrollment and confirmation
+    // share one preparation, even if the user needs a second tap.
+    pending ??= prepare(manifest)
+    const profile = await request
     if (profile.pending) return ready()
     if (profile.temporary && !accepted) {
       signedSession = {profile, expires:performance.now() + 60000}
@@ -161,6 +179,8 @@ async function enter(discover) {
       bluefinConnectStorage: { value: vault.connect }
     })
   } catch (error) {
+    pending?.cancel()
+    pending = undefined
     try { ready() } catch {
       label.textContent = 'Profile unavailable'
       notice.textContent = 'Check site storage and reload. Your saved data has not been replaced.'

@@ -218,7 +218,12 @@ impl Cache {
                     instance::thumbnail(bytes)
                 }
             });
-            job.notify_on_completion(cx);
+            // Artwork never determines a card's bounds. Avoid invalidating
+            // every measured shelf and reconciling providers per thumbnail.
+            job.on_completion(cx, |view, cx| {
+                view.previews.update(cx);
+                cx.notify();
+            });
             self.pending.push((key, job));
         }
     }

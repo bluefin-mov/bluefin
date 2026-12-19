@@ -103,7 +103,12 @@ fn artwork(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(raw.to_owned())
+    // A 100 px storefront thumbnail is visibly soft even on a phone.
+    // Request the same approved cover at shelf resolution.
+    Some(match raw.strip_suffix("/100x100bb.jpg") {
+        Some(base) => format!("{base}/600x600bb.jpg"),
+        None => raw.to_owned(),
+    })
 }
 
 pub(crate) fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {

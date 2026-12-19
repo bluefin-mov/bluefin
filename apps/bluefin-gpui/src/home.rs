@@ -14,9 +14,11 @@ pub(super) struct Home {
 
 impl Home {
     pub fn allows_art(&self, url: &str, prefs: &Availability) -> bool {
-        self.discoveries
-            .iter()
-            .any(|t| t.preview.as_deref() == Some(url) && Self::allowed(t, prefs))
+        self.online.browsing()
+            && self
+                .discoveries
+                .iter()
+                .any(|t| t.preview.as_deref() == Some(url) && Self::allowed(t, prefs))
     }
 
     pub fn allowed(t: &Tile, prefs: &Availability) -> bool {
@@ -72,14 +74,24 @@ fn server_continue(t: &Tile) -> bool {
 }
 
 pub(super) fn continuing(t: &Tile) -> bool {
+    if listing(t) {
+        return false;
+    }
     // The only child entries projected onto Home are resolved installments.
     t.parent.is_some()
         || server_continue(t)
         || (t.action != Action::Open && progress::checkpoint(t).is_some_and(|(_, done)| !done))
 }
 
+fn listing(t: &Tile) -> bool {
+    matches!(
+        t.source.as_str(),
+        requests::SOURCE | public_search::apple::BOOKS
+    )
+}
+
 fn public_group(t: &Tile) -> &'static str {
-    if t.source == requests::SOURCE || t.source == public_search::apple::BOOKS {
+    if listing(t) {
         return match t.shelf {
             Shelf::Movies => "Explore movies",
             Shelf::Series => "Explore TV shows",
@@ -105,7 +117,7 @@ fn public_group(t: &Tile) -> &'static str {
 
 // Round-robin across media, so a large movie collection cannot crowd out
 // a single album or book. Rotate each lane once per visit, never on a timer.
-fn mix<'a>(rows: Vec<&'a Tile>, turn: usize, out: &mut Vec<&'a Tile>) {
+fn mix<'a>(rows: Vec<&'a Tile>, turn: usize, prefix: usize, out: &mut Vec<&'a Tile>) {
     let mut lanes: Vec<(Shelf, Vec<&Tile>)> = Vec::new();
     for t in rows {
         if let Some((_, lane)) = lanes.iter_mut().find(|(s, _)| *s == t.shelf) {
@@ -129,8 +141,9 @@ fn mix<'a>(rows: Vec<&'a Tile>, turn: usize, out: &mut Vec<&'a Tile>) {
     });
     let count = lanes.len();
     for (i, (_, lane)) in lanes.iter_mut().enumerate() {
-        let start = (turn / count + usize::from(i < turn % count)) % lane.len();
-        lane.rotate_left(start);
+        let n = prefix.min(lane.len());
+        let start = (turn / count + usize::from(i < turn % count)) % n;
+        lane[..n].rotate_left(start);
         lane.reverse();
     }
     lanes.rotate_left(turn % count);
@@ -159,8 +172,15 @@ impl Bluefin {
         let mut ready = Vec::new();
         let mut folders = Vec::new();
         let mut discover = Vec::new();
+        let mut links = Vec::new();
         let mut extras = Vec::new();
         for t in rows.drain(..).filter(|t| t.parent.is_none()) {
+            // Catalog records carry no playback position. Avoid scanning
+            // the saved queue or promoting unrelated external links here.
+            if listing(t) {
+                discover.push(t);
+                continue;
+            }
             if let Some((rank, done)) = progress::checkpoint(t).filter(|_| t.action != Action::Open)
             {
                 if t.action == Action::Chapters || series::direct(t) || t.source == podcasts::SOURCE
@@ -203,23 +223,26 @@ impl Bluefin {
             } else if direct(t) || t.action == Action::Chapters || t.source == podcasts::SOURCE {
                 ready.push(t);
             } else {
-                discover.push(t);
+                links.push(t);
             }
         }
         recent.sort_by_key(|(rank, _)| *rank);
         rows.extend(recent.into_iter().map(|(_, t)| t));
-        mix(owned, self.feature_index, rows);
+        mix(owned, self.feature_index, usize::MAX, rows);
         // Bring new public picks into the spotlight without moving a saved
         // position or a playable library item behind a publisher link.
         let turn = self.feature_index;
-        if turn % 4 == 3 {
-            mix(discover, turn / 4, rows);
-            mix(ready, turn, rows);
+        // Every initial Explore row has at least six covers. Keep those
+        // stable when live pages append to the end of a row.
+        if turn % 4 != 0 {
+            mix(discover, turn - turn / 4 - 1, 6, rows);
+            mix(ready, turn, usize::MAX, rows);
         } else {
-            mix(ready, turn - turn / 4, rows);
-            mix(discover, turn / 4, rows);
+            mix(ready, turn / 4, usize::MAX, rows);
+            mix(discover, turn / 4, 6, rows);
         }
         rows.extend(folders);
+        rows.extend(links);
         rows.extend(extras);
     }
 
@@ -265,7 +288,7 @@ impl Bluefin {
                 _ => 7,
             };
             let section = if name.starts_with("Explore ") {
-                if self.home.online.showing() { 0 } else { 2 }
+                0
             } else if name.starts_with("More ") {
                 3
             } else if name == "Film extras" {
@@ -433,12 +456,16 @@ impl Bluefin {
         if online {
             line = line.child(
                 chip("home-online", Shelf::Search, self.home.online.label())
+                    .w(px(154.))
+                    .justify_center()
                     .on_click(cx.listener(|ui, _, _, cx| ui.more_home_picks(cx))),
             );
         }
         let scroll = &self.home.shortcuts;
         let clip = scroll.bounds();
         for (index, s) in [
+            Shelf::Movies,
+            Shelf::Series,
             Shelf::Books,
             Shelf::Audiobooks,
             Shelf::Podcasts,
@@ -447,8 +474,6 @@ impl Bluefin {
             Shelf::Guide,
             Shelf::Radio,
             Shelf::YouTube,
-            Shelf::Series,
-            Shelf::Movies,
             Shelf::Collections,
         ]
         .into_iter()

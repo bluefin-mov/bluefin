@@ -74,10 +74,17 @@ impl<T> Job<T> {
     // Wake the owning GPUI entity once when a job finishes. Network latency
     // never needs a repeating frame callback, even when a source is offline.
     pub fn notify_on_completion(&mut self, cx: &mut gpui::Context<super::Bluefin>) {
+        self.on_completion(cx, super::Bluefin::changed);
+    }
+    pub fn on_completion(
+        &mut self,
+        cx: &mut gpui::Context<super::Bluefin>,
+        ready: fn(&mut super::Bluefin, &mut gpui::Context<super::Bluefin>),
+    ) {
         if let Some(done) = self.wake.take() {
             cx.spawn(async move |this, cx| {
                 if done.await.is_ok() {
-                    let _ = this.update(cx, |this, cx| this.changed(cx));
+                    let _ = this.update(cx, ready);
                 }
             })
             .detach();

@@ -659,8 +659,33 @@ impl Bluefin {
     }
 }
 
-// A viewer can sample current public topics from Home. The ordinary landing
-// page is local. Only fixed topics, never library titles, are used here.
+// A compact, offline first page from the same public directories as Explore.
+// Keep IDs and attribution, never playback grants, prices or cached media.
+// Listing a work here makes no claim about availability in the viewer's market.
+const HOME: [(Shelf, &str); 6] = [
+    (Shelf::Movies, "movies"),
+    (Shelf::Series, "shows"),
+    (Shelf::Music, "music"),
+    (Shelf::Books, "books"),
+    (Shelf::Audiobooks, "audiobooks"),
+    (Shelf::Podcasts, "podcasts"),
+];
+
+pub(crate) fn first_page() -> Vec<Tile> {
+    let data: Value = serde_json::from_str(include_str!("home.json")).unwrap_or_default();
+    let mut tiles = Vec::new();
+    for (shelf, key) in HOME {
+        for entry in data[key].as_array().into_iter().flatten() {
+            let tile = match shelf {
+                Shelf::Books | Shelf::Audiobooks => apple::tile(shelf, "US", entry),
+                _ => open::title_page(entry, None),
+            };
+            tiles.extend(tile.filter(|t| t.shelf == shelf));
+        }
+    }
+    tiles
+}
+
 #[derive(Default)]
 pub(crate) struct HomePicks {
     queue: Vec<Browse>,
@@ -682,15 +707,13 @@ impl HomePicks {
     pub fn available(&self, p: &Availability) -> bool {
         enabled(Shelf::Movies, p) || enabled(Shelf::Books, p)
     }
-    pub fn showing(&self) -> bool {
-        self.received
+    pub fn browsing(&self) -> bool {
+        self.round != 0
     }
     pub fn label(&self) -> &'static str {
         if !self.active.is_empty() || !self.queue.is_empty() {
-            "Loading picks…"
-        } else if self.round == 0 {
-            "Explore online"
-        } else if self.received {
+            "Updating…"
+        } else if self.round == 0 || self.received {
             "New picks"
         } else {
             "Retry online"
@@ -705,22 +728,15 @@ impl Bluefin {
         }
         self.home.online.received = false;
         // Keep the hero pinned as each asynchronous response arrives.
-        if self.home.selection.is_none() {
+        if self.home.online.browsing() && self.home.selection.is_none() {
             self.home.selection = self.feature(&self.results()).map(surface::Target::from);
         }
         let state = &mut self.home.online;
-        for shelf in [
-            Shelf::Podcasts,
-            Shelf::Music,
-            Shelf::Audiobooks,
-            Shelf::Books,
-            Shelf::Series,
-            Shelf::Movies,
-        ] {
+        for (shelf, _) in HOME.into_iter().rev() {
             if enabled(shelf, &self.preferences) {
                 state.queue.push(Browse {
                     shelf,
-                    topic: state.round % topics(shelf).len(),
+                    topic: (self.feature_index.wrapping_add(state.round)) % topics(shelf).len(),
                     offset: 0,
                 });
             }
@@ -731,11 +747,13 @@ impl Bluefin {
 
     pub(super) fn home_picks_tick(&mut self, cx: &mut Context<Self>) {
         if !self.home_root() {
-            self.home.online = HomePicks::default();
+            self.home.online.active.clear();
+            self.home.online.queue.clear();
             return;
         }
         let state = &mut self.home.online;
         let picks = &mut self.home.discoveries;
+        let append = state.round == 1;
         state.active.retain_mut(|(shelf, job)| {
             if !enabled(*shelf, &self.preferences) {
                 return false;
@@ -747,8 +765,19 @@ impl Bluefin {
                     .filter(|t| t.shelf == *shelf && self.preferences.permits(t))
                     .peekable();
                 if visible.peek().is_some() {
-                    picks.retain(|t| t.shelf != *shelf);
-                    picks.extend(visible.take(20));
+                    // Never move a card out from under a finger as the first
+                    // network page arrives. Only a requested refresh replaces it.
+                    if !append {
+                        picks.retain(|t| t.shelf != *shelf);
+                    }
+                    for tile in visible.take(20) {
+                        if !picks
+                            .iter()
+                            .any(|t| t.source == tile.source && t.id == tile.id)
+                        {
+                            picks.push(tile);
+                        }
+                    }
                     state.received = true;
                 }
             }
@@ -761,7 +790,16 @@ impl Bluefin {
             }
             let mut job =
                 instance::run(page.fetch(self.market_hint.country(&self.preferences.country)));
-            job.notify_on_completion(cx);
+            // The initial batch only extends existing horizontal rows.
+            // Keep measured heights and skip unrelated library work.
+            job.on_completion(cx, |ui, cx| {
+                if ui.home.online.round == 1 {
+                    ui.home_picks_tick(cx);
+                    cx.notify();
+                } else {
+                    ui.changed(cx);
+                }
+            });
             state.active.push((page.shelf, job));
         }
     }
@@ -770,6 +808,22 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_home_has_real_catalog_entries_without_playback_grants() {
+        let page = first_page();
+        let mut ids = BTreeSet::new();
+        for (shelf, _) in HOME {
+            let rows: Vec<_> = page.iter().filter(|t| t.shelf == shelf).collect();
+            assert!(rows.len() >= 6, "{shelf:?} only had {} entries", rows.len());
+            for t in rows {
+                assert!(ids.insert((&t.source, &t.id)));
+                assert!(t.preview.is_some(), "Missing art for {}", t.title);
+                assert!(t.plan["ticket"].is_null() && t.plan["streamUrl"].is_null());
+                assert!(matches!(t.action, Action::Browse | Action::Open));
+            }
+        }
+    }
 
     #[test]
     fn only_the_requested_medium_survives_a_mixed_page() {

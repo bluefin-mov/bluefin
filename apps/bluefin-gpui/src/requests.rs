@@ -16,7 +16,7 @@ use bluefin_universal::protocol::{self, Session};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
-pub(super) use world::HomePicks;
+pub(super) use world::{HomePicks, first_page};
 
 pub const SOURCE: &str = "bluefin-discovery";
 
