@@ -124,7 +124,7 @@ async function check(mode) {
     if (mode === 'normal') {
       assert.equal(stats.largestLens, 370 * 62 * 4, 'Copy only the navigation backdrop at 2×')
       assert.equal(stats.diffusions, stats.lenses, 'Filter each resting backdrop once before bending it')
-      assert.equal(stats.largestFilter, Math.ceil(370 * 2 / 8) * Math.ceil(62 * 2 / 8),
+      assert.equal(stats.largestFilter, Math.ceil(370 * 2 / 6) * Math.ceil(62 * 2 / 6),
         'Diffuse only the reduced backdrop, including partial blocks')
       assert(stats.lenses <= stats.submits, 'Do not take a separate snapshot for each icon')
     }
@@ -149,6 +149,55 @@ async function check(mode) {
     assert.equal(await canvas.count(), 1)
     await page.waitForFunction(() => document.querySelector('body > canvas')?.width === 780)
     if (mode === 'normal') {
+      // Queue the next input before each draw. An invalidation consumed
+      // by the current frame must not strand the following input until
+      // the frame after next. Include coalesced moves and a direction change.
+      const drag = await page.evaluate(async () => {
+        const canvas = document.querySelector('body > canvas')
+        const send = (type, y) => canvas.dispatchEvent(new PointerEvent('pointer' + type, {
+          pointerType: 'touch', pointerId: 2, isPrimary: true, bubbles: true,
+          cancelable: true, clientX: 148, clientY: y, button: 0, buttons: 1
+        }))
+        const samples = []
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+        await frame()
+        send('down', 560)
+        await new Promise(done => {
+          let i = 0
+          function move() {
+            samples.push(window.graphics.submits)
+            if (++i > 14) return done()
+            requestAnimationFrame(move)
+            const y = 560 - Math.min(i, 16 - i) * 14
+            send('move', y + (i > 8 ? -4.25 : 4.25))
+            send('move', y)
+          }
+          requestAnimationFrame(move)
+        })
+        send('cancel', 532)
+        for (let i = 0; i < 3; i++) await frame()
+        const stopped = window.graphics.submits
+        for (let i = 0; i < 4; i++) await frame()
+        return { samples, idle: window.graphics.submits - stopped }
+      })
+      assert(drag.samples.slice(3).every((v, i) => v === drag.samples[i + 2] + 1),
+        'A continuous drag should paint once per display callback: ' + drag.samples)
+      assert.equal(drag.idle, 0, 'Cancelling the drag must return the renderer to idle')
+      const wheel = await page.evaluate(() => new Promise(done => {
+        const canvas = document.querySelector('body > canvas')
+        const frames = []
+        function step() {
+          frames.push(window.graphics.submits)
+          if (frames.length > 10) return done(frames)
+          requestAnimationFrame(step)
+          canvas.dispatchEvent(new WheelEvent('wheel', {
+            bubbles: true, cancelable: true, clientX: 148, clientY: 555, deltaY: 4.5
+          }))
+        }
+        requestAnimationFrame(step)
+      }))
+      assert(wheel.slice(3).every((v, i) => v === wheel[i + 2] + 1),
+        'Wheel input must not skip alternate frames: ' + wheel)
       // Dispatch a real pan, then deliver callbacks with the same display
       // timestamp. Elapsed CPU time must not advance inertial scrolling.
       await page.evaluate(async () => {

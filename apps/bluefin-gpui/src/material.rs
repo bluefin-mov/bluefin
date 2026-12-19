@@ -69,11 +69,14 @@ pub(super) fn rim(radius: f32, ink: u32, selected: bool) -> gpui::Div {
         .inset_0()
         .rounded(px(radius))
         .border_1()
-        .border_color(rgba(edge | if selected { 44 } else { 13 }))
+        .border_color(rgba(edge | if selected { 52 } else { 16 }))
         .bg(linear_gradient(
             180.,
-            linear_color_stop(rgba(0xffffff00 | if selected { 34 } else { 9 }), 0.),
-            linear_color_stop(rgba(0xffffff00), if selected { 0.92 } else { 0.18 }),
+            linear_color_stop(rgba(0xffffff00 | if selected { 57 } else { 9 }), 0.),
+            linear_color_stop(
+                rgba(if selected { 0xffffff1a } else { 0xffffff00 }),
+                if selected { 1. } else { 0.18 },
+            ),
         ))
 }
 
@@ -211,7 +214,13 @@ pub(super) fn moving_glass(radius: f32, ink: u32, offset: f32, cx: &App) -> gpui
     let group = if offset.abs() > 0.5 {
         navigation(radius, ink)
     } else {
-        rim(radius, ink, false)
+        // The area underneath is solid at rest. Keep the same neutral
+        // face and highlights without copying a uniform rectangle.
+        rim(radius, ink, false).bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba(0xffffff23), 0.),
+            linear_color_stop(rgba(0xffffff12), 0.65),
+        ))
     };
     group.child(
         div()

@@ -232,7 +232,7 @@ impl WgpuResources {
 
 // Keep both textures on the GPU and reuse them across controls and frames.
 // Must match GLASS_BLOCK in shaders.wgsl.
-const GLASS_BLOCK: u32 = 8;
+const GLASS_BLOCK: u32 = 6;
 struct GlassBackdrop {
     source: wgpu::Texture,
     sharp: wgpu::BindGroup,

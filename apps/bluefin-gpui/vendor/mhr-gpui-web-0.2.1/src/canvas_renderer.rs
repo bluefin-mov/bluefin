@@ -278,11 +278,11 @@ impl Renderer {
                                 let inset = if magnifier {
                                     w.min(h) * 0.07 * f64::from(((marker * 255. - 64.) / 127.).clamp(0., 1.))
                                 } else {
-                                    w.min(h) * 0.048
+                                    w.min(h) * 0.095
                                 };
                                 c.save();
                                 c.clip();
-                                let softness = (inset * 0.6).clamp(1., 5.);
+                                let softness = (inset * 0.18).clamp(1., 4.);
                                 // Keep labels readable on white art and dark frames
                                 // without a colored overlay or framebuffer readback.
                                 let contrast = if marker > 0.5 {

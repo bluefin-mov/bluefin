@@ -220,6 +220,11 @@ impl WebWindowInner {
     }
 
     fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> {
+        if matches!(&input, PlatformInput::ScrollWheel(_) | PlatformInput::Touch(TouchEvent {
+            phase: TouchPhase::Moved, ..
+        })) {
+            self.motion_pending.set(true);
+        }
         self.with_callback(|callbacks| &mut callbacks.input, |callback| callback(input))
     }
 
@@ -589,8 +594,7 @@ impl WebWindowInner {
                     id: touch_id,
                     phase: TouchPhase::Moved,
                     position,
-                    // The browser already resamples touch to display time. Varying prediction
-                    // horizons otherwise add a second, uneven displacement to every pan.
+                    // The pan recognizer samples these points at presentation time.
                     predicted_position: None,
                     sample_age: sample_age(&event),
                     force: None,
@@ -1387,9 +1391,20 @@ fn sample_age(event: &web_sys::PointerEvent) -> std::time::Duration {
     }
 }
 
+// web-sys exposes MouseEvent offsets as i32, but PointerEvent carries
+// fractional CSS pixels. A whole CSS pixel can span several display pixels.
+#[wasm_bindgen]
+extern "C" {
+    type PointerOffsets;
+    #[wasm_bindgen(method, getter, structural, js_name = offsetX)]
+    fn x(this: &PointerOffsets) -> f64;
+    #[wasm_bindgen(method, getter, structural, js_name = offsetY)]
+    fn y(this: &PointerOffsets) -> f64;
+}
+
 fn pointer_position_in_element(event: &web_sys::PointerEvent) -> Point<Pixels> {
-    let mouse_event: &web_sys::MouseEvent = event.as_ref();
-    mouse_position_in_element(mouse_event)
+    let offsets: &PointerOffsets = event.unchecked_ref();
+    point(px(offsets.x() as f32), px(offsets.y() as f32))
 }
 
 fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
