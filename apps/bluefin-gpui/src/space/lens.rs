@@ -4,7 +4,7 @@ use super::*;
 use gpui_wgpu::wgpu as g;
 
 // Match the eight-pixel integration footprint in lens.wgsl.
-const BLOCK: u32 = 8;
+const BLOCK: u32 = 6;
 
 struct Pane {
     bounds: [u32; 4],

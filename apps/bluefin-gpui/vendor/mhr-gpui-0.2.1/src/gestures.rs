@@ -537,10 +537,8 @@ struct ActiveTouch {
     start_position: Point<Pixels>,
     /// The latest raw position reported for this touch.
     last_position: Point<Pixels>,
-    /// The position pan output has scrolled to so far. While panning this
-    /// may run ahead of the raw touch by the event's predicted position;
-    /// the release event targets the raw position again, so the total
-    /// scrolled distance always converges to the finger's actual travel.
+    /// The last position sent to the scroll surface. It can lead the raw
+    /// position by a fraction of a sample during a pan.
     emitted_position: Point<Pixels>,
     /// Retained across stationary samples so prediction corrections cannot
     /// reverse a pan when integer browser coordinates repeat.
@@ -582,6 +580,34 @@ impl TouchGestureRecognizer {
         }
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn is_panning(&self) -> bool {
+        matches!(self.state, TouchGestureState::Panning { .. })
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn sample_pan(&mut self, frame: Instant, predict: bool) -> Option<RecognizedTouchGesture> {
+        let TouchGestureState::Panning { touch, axis } = &mut self.state else {
+            return None;
+        };
+        let target = if predict {
+            touch.velocity_tracker.position_at(frame).unwrap_or(touch.last_position)
+        } else {
+            touch.last_position
+        };
+        let mut delta = target - touch.emitted_position;
+        lock_delta_to_axis(&mut delta, *axis);
+        if delta == Point::default() || movements_oppose(delta, touch.last_movement) {
+            return None;
+        }
+        touch.emitted_position = target;
+        Some(RecognizedTouchGesture::Scroll(scroll_event(
+            touch.start_position,
+            delta,
+            TouchPhase::Moved,
+        )))
+    }
+
     pub(crate) fn handle_event(
         &mut self,
         event: &TouchEvent,
@@ -594,7 +620,7 @@ impl TouchGestureRecognizer {
         event: &TouchEvent,
         now: Instant,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
-        // Only velocity uses the sample clock. Momentum and long presses
+        // Pan sampling and velocity use the input clock. Momentum and long presses
         // start on the dispatch clock so a delayed event never jumps ahead.
         #[cfg(target_family = "wasm")]
         let sampled = now.checked_sub(event.sample_age).unwrap_or(now);
@@ -707,6 +733,12 @@ impl TouchGestureRecognizer {
                     }
                     touch.velocity_tracker.push(sampled, event.position);
                     touch.last_position = event.position;
+                    // Keep every sample for velocity, but dispatch one scroll per
+                    // display frame on the web. Release flushes any remainder.
+                    if cfg!(target_family = "wasm") {
+                        self.state = TouchGestureState::Panning { touch, axis };
+                        return recognized;
+                    }
                     let mut target = event.predicted_position.unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
                     lock_delta_to_axis(&mut delta, axis);
@@ -816,6 +848,14 @@ impl TouchGestureRecognizer {
                     let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
                     let mut release_delta = event.position - touch.emitted_position;
                     lock_delta_to_axis(&mut release_delta, axis);
+                    if cfg!(target_family = "wasm")
+                        && speed < self.tuning.min_fling_velocity
+                        && event.position == touch.last_position
+                        && movements_oppose(release_delta, touch.last_movement)
+                    {
+                        // Lifting a stationary finger must not undo a sub-frame lead.
+                        release_delta = Point::default();
+                    }
                     if speed >= self.tuning.min_fling_velocity {
                         let direction = point(velocity.x / speed, velocity.y / speed);
                         let speed = speed.min(MAX_FLING_VELOCITY);
@@ -1058,6 +1098,8 @@ fn coast_event(
 #[derive(Default)]
 struct VelocityTracker {
     samples: VecDeque<(Instant, Point<Pixels>)>,
+    #[cfg(target_family = "wasm")]
+    presentation_delay: Option<Duration>,
 }
 
 impl VelocityTracker {
@@ -1066,6 +1108,49 @@ impl VelocityTracker {
         while self.samples.len() > VELOCITY_MAX_SAMPLES {
             self.samples.pop_front();
         }
+    }
+
+    // A frame can straddle two input samples or follow the last sample by
+    // part of a touch interval. Interpolate the former. For the latter only
+    // extend a consistent direction, never past one short step or a stop.
+    #[cfg(target_family = "wasm")]
+    fn position_at(&mut self, frame: Instant) -> Option<Point<Pixels>> {
+        let mut samples = self.samples.iter().rev().copied();
+        let (time, last) = samples.next()?;
+        // Input delivered just after a display callback is one refresh
+        // older than input delivered just before it. Anchor the sample
+        // clock once per contact so that this latency does not turn into
+        // alternating long and short steps. Keep a small margin for noise.
+        let delay = self.presentation_delay.get_or_insert_with(|| {
+            frame.saturating_duration_since(time)
+                .saturating_sub(Duration::from_millis(2))
+                .min(Duration::from_millis(24))
+        });
+        let frame = frame.checked_sub(*delay).unwrap_or(frame);
+        let Some((previous, raw)) = samples.next() else { return Some(last) };
+        let dt = time.saturating_duration_since(previous).as_secs_f32();
+        if !(0.002..=0.040).contains(&dt) {
+            return Some(last);
+        }
+        let step = last - raw;
+        if frame < time {
+            return Some(raw + step * (frame.saturating_duration_since(previous).as_secs_f32() / dt));
+        }
+        let delay = frame.duration_since(time).as_secs_f32();
+        if delay > 0.040 || step == Point::default() {
+            return Some(last);
+        }
+        let Some((before, start)) = samples.next() else { return Some(last) };
+        let span = time.saturating_duration_since(before).as_secs_f32();
+        if span <= dt || span > 0.055 || movements_oppose(step, raw - start) {
+            return Some(last);
+        }
+        let movement = last - start;
+        // Limit both the time and distance. Ease out stale input rather
+        // than switching the correction off at a single frame boundary.
+        let horizon = delay.min(dt).min(0.010) * ((0.040 - delay) / 0.024).min(1.);
+        let lead = (horizon / span).min(12. / movement.magnitude().max(1.) as f32);
+        Some(last + movement * lead)
     }
 
     fn latest_sample_time(&self) -> Option<Instant> {

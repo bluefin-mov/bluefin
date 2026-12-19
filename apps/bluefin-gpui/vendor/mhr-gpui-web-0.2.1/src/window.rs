@@ -91,6 +91,7 @@ pub(crate) struct WebWindowInner {
     pub(crate) touch_tap_candidate: Cell<Option<(i32, Point<Pixels>)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
+    pub(crate) motion_pending: Cell<bool>,
     force_next_frame: Cell<bool>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
@@ -229,6 +230,7 @@ impl WebWindow {
             touch_tap_candidate: Cell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
+            motion_pending: Cell::new(false),
             force_next_frame: Cell::new(false),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
@@ -498,6 +500,13 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
+            // Input can arrive just before a pending display callback. That
+            // callback consumes the invalidation immediately. Keep one request
+            // ready for the next input, including wheel and custom drags,
+            // without forcing a draw or running a loop on an idle page.
+            if this.motion_pending.replace(false) {
+                this.wake_frame_loop();
+            }
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {

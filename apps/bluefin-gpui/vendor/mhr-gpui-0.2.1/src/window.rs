@@ -1460,6 +1460,8 @@ pub struct Window {
     touch_prediction_enabled: bool,
     #[cfg(target_family = "wasm")]
     animation_frame_signal: Option<Instant>,
+    #[cfg(target_family = "wasm")]
+    pan_frame_pending: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
@@ -2076,12 +2078,12 @@ impl Window {
                         .log_err();
                 }
 
-                // Keep presenting if input was recently arriving at a high rate (>= 60fps).
-                // Once high-rate input is detected, we sustain presentation for 1 second
-                // to prevent display underclocking during active input.
+                // Native windows can sustain presentation to keep VRR active.
+                // Browsers already retain the canvas. Resubmitting an unchanged
+                // scene at the end of a list would repaint every glass layer.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || input_rate_tracker.borrow_mut().is_high_rate();
+                    || (!cfg!(target_family = "wasm") && input_rate_tracker.borrow_mut().is_high_rate());
 
                 let should_draw = invalidator.is_dirty() || force_render;
                 if should_draw {
@@ -2379,6 +2381,8 @@ impl Window {
             touch_prediction_enabled: true,
             #[cfg(target_family = "wasm")]
             animation_frame_signal: None,
+            #[cfg(target_family = "wasm")]
+            pan_frame_pending: false,
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
@@ -6236,6 +6240,10 @@ impl Window {
             return;
         }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
+        #[cfg(target_family = "wasm")]
+        if event.phase == crate::TouchPhase::Moved && self.touch_gestures.is_panning() {
+            self.schedule_pan_sample();
+        }
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
         {
@@ -6344,6 +6352,24 @@ impl Window {
             })
             .log_err();
         }));
+    }
+
+    // Combine all input updates for this frame. Run one more sample
+    // after motion to catch input spanning two display ticks, then idle.
+    #[cfg(target_family = "wasm")]
+    fn schedule_pan_sample(&mut self) {
+        if self.pan_frame_pending {
+            return;
+        }
+        self.pan_frame_pending = true;
+        self.on_next_frame(|window, cx| {
+            window.pan_frame_pending = false;
+            let now = window.animation_frame_signal.unwrap_or_else(Instant::now);
+            if let Some(gesture) = window.touch_gestures.sample_pan(now, window.touch_prediction_enabled) {
+                window.dispatch_recognized_touch_gesture(gesture, cx);
+                window.schedule_pan_sample();
+            }
+        });
     }
 
     fn schedule_touch_momentum_tick(&mut self) {
