@@ -9,7 +9,6 @@ struct Sample {
     fingerprint: u64,
     tones: [[f32; 2]; 8],
     cutout: bool,
-    luminance: f32,
     ink: Pigment,
     dark_field: bool,
 }
@@ -103,8 +102,8 @@ struct Rotation {
     serial: u32,
     last: Option<Pigment>,
     used: [u32; 159],
-    order: std::collections::VecDeque<(u64, usize)>,
-    assigned: std::collections::HashMap<(u64, usize), u32>,
+    order: std::collections::VecDeque<u64>,
+    assigned: std::collections::HashMap<u64, u32>,
 }
 
 thread_local! {
@@ -116,8 +115,8 @@ pub(crate) fn start(turn: usize) {
 }
 
 impl Sample {
-    fn field(self, scene: Option<&RenderImage>) -> u32 {
-        ROTATION.with_borrow_mut(|r| r.select(&self, scene))
+    fn field(self) -> u32 {
+        ROTATION.with_borrow_mut(|r| r.select(&self))
     }
 }
 
@@ -133,11 +132,8 @@ impl Rotation {
         }
     }
 
-    fn select(&mut self, sample: &Sample, scene: Option<&RenderImage>) -> u32 {
-        let key = (
-            sample.fingerprint,
-            scene.map_or(0, |image| image.id.0.wrapping_add(1)),
-        );
+    fn select(&mut self, sample: &Sample) -> u32 {
+        let key = sample.fingerprint;
         if let Some(color) = self.assigned.get(&key) {
             return *color;
         }
@@ -147,12 +143,12 @@ impl Rotation {
             self.assigned.remove(&oldest);
         }
         self.order.push_back(key);
-        let color = self.pick(sample, scene.map(|img| inspect(img).ink));
+        let color = self.pick(sample);
         self.assigned.insert(key, color);
         color
     }
 
-    fn pick(&mut self, sample: &Sample, scene: Option<Pigment>) -> u32 {
+    fn pick(&mut self, sample: &Sample) -> u32 {
         let ink = sample.ink;
         let dark = sample.dark_field;
         let shape = sample.fingerprint as u32;
@@ -199,14 +195,10 @@ impl Rotation {
                 + (p.lab[0] - if dark { 0.36 } else { 0.836 }).powi(2) * 0.32
                 + (chroma - 0.087).abs() * 0.20;
             if neutral {
-                if let Some(scene) = scene {
-                    score += scene.distance(p) * 0.12;
-                } else {
-                    // No hue in the source. Resolve close matches consistently
-                    // with measured coverage, even across unrelated catalogs.
-                    let rank = shape.rotate_left(i as u32).wrapping_mul(0x9e37_79b1);
-                    score += 0.018 * (rank >> 24) as f32 / 255.;
-                }
+                // No hue in the source. Resolve close matches consistently
+                // with measured coverage, even across unrelated catalogs.
+                let rank = shape.rotate_left(i as u32).wrapping_mul(0x9e37_79b1);
+                score += 0.018 * (rank >> 24) as f32 / 255.;
             }
             // Alternate preferences between launches. The turn is the existing
             // Home counter. No artwork identifiers are saved between sessions.
@@ -251,7 +243,6 @@ fn sample(bytes: &[u8]) -> Sample {
     // Transparent margins must not vote for black. Weight antialiasing by
     // coverage, and cap contrast credit so a few highlights cannot dominate.
     let mut ink = 0.;
-    let mut total_light = 0.;
     // An RGBA buffer alone says nothing about transparency. Check coverage
     // independently of the color sample so a one-pixel gutter counts too.
     let clear = bytes.chunks_exact(4).any(|p| p[3] != 255);
@@ -291,7 +282,6 @@ fn sample(bytes: &[u8]) -> Sample {
         tone[0] += alpha;
         tone[1] += l * alpha;
         ink += alpha;
-        total_light += alpha * l;
         for (score, bg) in scores.iter_mut().zip(levels) {
             let fg = bg + (l - bg) * alpha;
             let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
@@ -314,7 +304,6 @@ fn sample(bytes: &[u8]) -> Sample {
         fingerprint,
         tones,
         cutout: ink > 0. && clear,
-        luminance: total_light / ink.max(f32::EPSILON),
         ink: pigment,
         dark_field,
     }
@@ -343,11 +332,11 @@ fn inspect(art: &RenderImage) -> Sample {
 
 pub(crate) fn cutout_background(art: &RenderImage) -> Option<u32> {
     let sample = inspect(art);
-    sample.cutout.then(|| sample.field(None))
+    sample.cutout.then(|| sample.field())
 }
 
 pub(crate) fn background(art: &RenderImage) -> u32 {
-    inspect(art).field(None)
+    inspect(art).field()
 }
 
 fn plate(art: Arc<RenderImage>, color: u32, w: f32, h: f32, r: f32) -> gpui::Div {
@@ -370,56 +359,10 @@ fn plate(art: Arc<RenderImage>, color: u32, w: f32, h: f32, r: f32) -> gpui::Div
         )
 }
 
-// A hero already has its own backdrop. Check the lower title area rather
-// than putting a second card behind a mark that is readable on the still.
-fn legible(ink: f32, scene: &RenderImage) -> bool {
-    let Some(bytes) = scene.as_bytes(0) else {
-        return false;
-    };
-    let size = scene.size(0);
-    let (w, h) = (size.width.0 as usize, size.height.0 as usize);
-    if w == 0 || h == 0 || inspect(scene).cutout {
-        return false;
-    }
-    let mut readable = 0;
-    for y in 5..10 {
-        for x in 0..8 {
-            let i = ((h * y / 10) * w + w * (2 * x + 1) / 24) * 4;
-            if let Some([b, g, r, _]) = bytes.get(i..i + 4) {
-                let bg = light(*r, *g, *b);
-                if (ink.max(bg) + 0.05) / (ink.min(bg) + 0.05) >= 4.5 {
-                    readable += 1;
-                }
-            }
-        }
-    }
-    readable >= 36
-}
-
-// A heading can stay on screen through many animation frames. Cache the
-// composite decision as well as the individual images. A changed still has
-// a new image identity, even when it belongs to the same title.
-fn heading_color(art: &RenderImage, scene: &RenderImage) -> Option<u32> {
-    thread_local! {
-        static PAIR:std::cell::Cell<Option<(usize,usize,Option<u32>)>>=const {std::cell::Cell::new(None)};
-    }
-    PAIR.with(|pair| {
-        if let Some((a, b, color)) = pair.get()
-            && (a, b) == (art.id.0, scene.id.0)
-        {
-            return color;
-        }
-        let sample = inspect(art);
-        let color = if legible(sample.luminance, scene) {
-            None
-        } else if sample.ink.chroma() < 0.035 {
-            Some(sample.field(Some(scene)))
-        } else {
-            Some(sample.field(None))
-        };
-        pair.set(Some((art.id.0, scene.id.0, color)));
-        color
-    })
+// A wordmark over art uses the existing backdrop and its scrim. Only
+// standalone marks need a color field, even while the artwork changes.
+fn heading_color(art: &RenderImage, scene: Option<&RenderImage>) -> Option<u32> {
+    scene.is_none().then(|| background(art))
 }
 
 pub(super) fn heading(
@@ -428,10 +371,7 @@ pub(super) fn heading(
     height: f32,
     scene: Option<&RenderImage>,
 ) -> gpui::Div {
-    match scene.map_or_else(
-        || Some(background(&art)),
-        |scene| heading_color(&art, scene),
-    ) {
+    match heading_color(&art, scene) {
         Some(color) => plate(art, color, width, height, (height * 0.16).min(14.)),
         None => div()
             .flex_none()
@@ -444,7 +384,7 @@ pub(super) fn heading(
 pub(crate) fn card(art: Arc<RenderImage>, w: f32, h: f32, r: f32) -> gpui::AnyElement {
     let field = inspect(&art);
     if field.cutout {
-        plate(art, field.field(None), w, h, r)
+        plate(art, field.field(), w, h, r)
             .absolute()
             .top_0()
             .left_0()
@@ -458,7 +398,7 @@ pub(crate) fn card(art: Arc<RenderImage>, w: f32, h: f32, r: f32) -> gpui::AnyEl
 mod tests {
     use super::*;
     #[test]
-    fn overlay_checks_the_art_behind_the_title() {
+    fn hero_wordmarks_never_get_a_plate_over_art() {
         let scene = |level| {
             image_for(image::RgbaImage::from_pixel(
                 80,
@@ -469,15 +409,12 @@ mod tests {
         let ink = scene(255);
         let dark = scene(16);
         let pale = scene(240);
-        assert!(heading_color(&ink, &dark).is_none());
-        let field = heading_color(&ink, &pale).unwrap();
-        assert!(SWATCHES.contains(&field));
-        assert_eq!(heading_color(&ink, &pale), Some(field));
-        assert!(heading_color(&ink, &dark).is_none());
-        assert!(legible(1., &scene(16)));
-        assert!(!legible(1., &scene(240)));
-        assert!(legible(0., &scene(230)));
-        assert!(!legible(0., &scene(32)));
+        for mark in [&ink, &dark] {
+            for backdrop in [&dark, &pale] {
+                assert_eq!(heading_color(mark, Some(backdrop)), None);
+            }
+            assert!(SWATCHES.contains(&heading_color(mark, None).unwrap()));
+        }
         assert!(sample(&[6, 8, 11, 255, 255, 255, 255, 128]).cutout);
     }
     #[test]
@@ -489,7 +426,7 @@ mod tests {
         pixels[7] = 255;
         let mark = sample(&pixels);
         assert!(mark.cutout);
-        assert!(luminance(mark.field(None)) > 0.25);
+        assert!(luminance(mark.field()) > 0.25);
     }
 
     fn luminance(color: u32) -> f32 {
@@ -510,17 +447,17 @@ mod tests {
             let mark = sample(&pixels);
             assert!(mark.cutout);
             let fg = light(ink[2], ink[1], ink[0]);
-            let bg = luminance(mark.field(None));
+            let bg = luminance(mark.field());
             assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) > 4.5);
             pixels[..396].fill(0);
-            assert_eq!(sample(&pixels).field(None), mark.field(None));
+            assert_eq!(sample(&pixels).field(), mark.field());
         }
         assert!(!sample(&[0, 0, 0, 0]).cutout);
         assert!(!sample(&[0, 0, 0, 255, 255, 255, 255, 255]).cutout);
         let mixed = sample(&[0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0]);
         // For two-tone ink a pale field loses the white outline. Both
         // strokes can have 4.5:1 contrast against the same middle value.
-        let value = luminance(mixed.field(None));
+        let value = luminance(mixed.field());
         assert!((value + 0.05) / 0.05 >= 4.5);
         assert!(1.05 / (value + 0.05) >= 4.5);
     }
@@ -538,21 +475,19 @@ mod tests {
         }
         assert_eq!(sizes, [0, 0, 120, 120, 108]);
         for i in 0..palette().len() {
-            for scene in [None, Some(palette()[15])] {
-                let [_, r, g, b] = SWATCHES[i].to_be_bytes();
-                let field = Rotation::new(0).pick(&sample(&[b, g, r, 255]), scene);
-                let other = Rotation::new(1).pick(&sample(&[b, g, r, 255]), scene);
-                assert_ne!(field, other, "unchanged on reload for {i}");
-                let index = SWATCHES.iter().position(|&color| color == field).unwrap();
-                assert!(index < 153 && palette()[index].chroma() >= 0.045);
-                assert_ne!(i, index);
-            }
+            let [_, r, g, b] = SWATCHES[i].to_be_bytes();
+            let field = Rotation::new(0).pick(&sample(&[b, g, r, 255]));
+            let other = Rotation::new(1).pick(&sample(&[b, g, r, 255]));
+            assert_ne!(field, other, "unchanged on reload for {i}");
+            let index = SWATCHES.iter().position(|&color| color == field).unwrap();
+            assert!(index < 153 && palette()[index].chroma() >= 0.045);
+            assert_ne!(i, index);
         }
         let red = sample(&[0, 0, 252, 255, 0, 0, 0, 0]);
         let blue = sample(&[252, 0, 0, 255, 0, 0, 0, 0]);
-        assert_ne!(red.field(None), blue.field(None));
+        assert_ne!(red.field(), blue.field());
         let black = sample(&[0, 0, 0, 255, 0, 0, 0, 0]);
-        let field = Rotation::new(0).pick(&black, None);
+        let field = Rotation::new(0).pick(&black);
         assert!(
             COMBINATIONS.iter().any(|g| g.contains(&158)
                 && g.iter().any(|&v| v != END && SWATCHES[v as usize] == field))
@@ -575,7 +510,7 @@ mod tests {
         let mut previous = [0; 2];
         for turn in 0..16 {
             let mut session = Rotation::new(turn);
-            let fields = pair.map(|m| session.select(&m, None));
+            let fields = pair.map(|m| session.select(&m));
             assert_ne!(fields[0], fields[1]);
             assert_ne!(fields[0], previous[0]);
             assert_ne!(fields[1], previous[1]);
@@ -590,17 +525,17 @@ mod tests {
         let mut fields = std::collections::HashSet::new();
         for i in 0..18 {
             let mark = sample(&[i, i, i, 255, 0, 0, 0, 0]);
-            let field = session.select(&mark, None);
+            let field = session.select(&mark);
             assert!(fields.insert(field));
-            assert_eq!(session.select(&mark, None), field);
-            assert_ne!(reload.select(&mark, None), field);
+            assert_eq!(session.select(&mark), field);
+            assert_ne!(reload.select(&mark), field);
             assert!(luminance(field) > 0.18);
         }
         let mut previous = 0;
         for i in 0..360 {
             let mut mark = sample(&[0, 0, 0, 255]);
             mark.fingerprint = i;
-            let field = session.select(&mark, None);
+            let field = session.select(&mark);
             assert_ne!(field, previous);
             previous = field;
         }

@@ -553,7 +553,11 @@ import UIKit
                 (queue ?? [media]).contains { MediaItem.matchesID($0.Id, playback.item.Id) }
             } ?? false
             if ok && media.Type == "Audio" { store.musicExpanded = true }
-            response = try JSONSerialization.data(withJSONObject:["playing":ok])
+            // Only send a bounded failure class to the renderer. Server
+            // messages can contain private endpoints or item identifiers.
+            var outcome: [String: Any] = ["playing": ok]
+            if !ok { outcome["reason"] = store.startFailure?.rawValue }
+            response = try JSONSerialization.data(withJSONObject:outcome)
         default: throw CancellationError()
         }
         try Task.checkCancellation()

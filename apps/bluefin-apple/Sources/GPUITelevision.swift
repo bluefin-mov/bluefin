@@ -119,7 +119,7 @@ private struct GPUIKeyboard: View {
 }
 
 // The Rust application retains its Metal window. UIKit owns the scene,
-// remote recognizers and display clock, and can return to the same native view.
+// remote recognizers and display clock, and keeps the same catalog when leaving playback.
 @_silgen_name("bluefin_gpui_show") private func showWindow() -> UnsafeMutableRawPointer?
 @_silgen_name("bluefin_gpui_draw") private func drawFrame()
 @_silgen_name("bluefin_gpui_press") private func pressKey(_ key: Int32) -> Bool
@@ -162,6 +162,23 @@ struct GPUIRemotePan {
 @MainActor final class GPUIRemoteView: UIView {
     override var canBecomeFocused: Bool { isUserInteractionEnabled }
     var onKey: ((GPUIRemoteKey) -> Void)?
+    var onBack: (() -> Bool)?
+    private var handledBack = false
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.type == .menu }) {
+            handledBack = onBack?() == true
+        }
+        let other = presses.filter { $0.type != .menu || !handledBack }
+        if !other.isEmpty { super.pressesBegan(other, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let other = presses.filter { $0.type != .menu || !handledBack }
+        if presses.contains(where: { $0.type == .menu }) { handledBack = false }
+        if !other.isEmpty { super.pressesEnded(other, with: event) }
+    }
+
     private var pan = GPUIRemotePan()
     private var buttons: [UIGestureRecognizer: GPUIRemoteKey] = [:]
 
@@ -196,7 +213,6 @@ struct GPUIRemotePan {
         bind(select, .select, .select)
         bind(hold, .select, .details)
         select.require(toFail: hold)
-        bind(UITapGestureRecognizer(), .menu, .menu)
         bind(UITapGestureRecognizer(), .playPause, .playPause)
     }
 
@@ -223,7 +239,33 @@ struct GPUIRemotePan {
     }
 }
 
-@MainActor final class GPUITelevision: NSObject {
+struct GPUITelevisionRoot: View {
+    @EnvironmentObject private var store: LibraryStore
+    @EnvironmentObject private var nearby: MeshNearbyBrowser
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var renderer = GPUITelevision.shared
+
+    var body: some View {
+        ZStack {
+            BluefinStyle.background.ignoresSafeArea()
+            if renderer.failed {
+                Button("Retry Bluefin") { renderer.open(store: store, nearby: nearby) }
+            } else {
+                ProgressView()
+            }
+        }
+        .onAppear { renderer.open(store: store, nearby: nearby) }
+        .onChange(of: phase) { phase in
+            if phase == .active { renderer.open(store: store, nearby: nearby) }
+        }
+        .task {
+            if store.signedIn && !store.loading { await store.refresh() }
+        }
+    }
+}
+
+@MainActor final class GPUITelevision: NSObject, ObservableObject {
+    @Published private(set) var failed = false
     static let shared = GPUITelevision()
     private weak var previous: UIWindow?
     private weak var surface: UIWindow?
@@ -251,7 +293,14 @@ struct GPUIRemotePan {
     }
 
     func open(store: LibraryStore, nearby: MeshNearbyBrowser) {
-        guard !opening, clock == nil else { return }
+        guard !opening else { return }
+        if clock != nil {
+            if !showingLibraryPlayer && surface?.rootViewController?.presentedViewController == nil && store.playback == nil {
+                surface?.makeKeyAndVisible()
+            }
+            return
+        }
+        failed = false
         opening = true
         Task { @MainActor in
             defer { opening = false }
@@ -264,7 +313,7 @@ struct GPUIRemotePan {
                 }
                 try? await Task.sleep(nanoseconds: 16_000_000)
             }
-            guard previous != nil else { return }
+            guard previous != nil else { failed = true; return }
             self.store = store
             self.nearby = nearby
             library = GPUILibrary(store)
@@ -278,6 +327,9 @@ struct GPUIRemotePan {
                 }
                 try? await Task.sleep(nanoseconds: 16_000_000)
             }
+            library?.close()
+            library = nil
+            failed = true
             previous?.makeKeyAndVisible()
         }
     }
@@ -287,7 +339,8 @@ struct GPUIRemotePan {
         window.accessibilityIdentifier = "bluefinGPUI"
         let content = window.rootViewController?.view ?? window
         remote.frame = content.bounds
-        remote.onKey = { [weak self] key in self?.receive(key) }
+        remote.onKey = { [weak self] key in _ = self?.receive(key) }
+        remote.onBack = { [weak self] in self?.receive(.menu) ?? false }
         #if DEBUG
         // UI tests can count actual dispatches even as artwork animates.
         if ProcessInfo.processInfo.arguments.contains("--gpui-remote-test") {
@@ -403,27 +456,17 @@ struct GPUIRemotePan {
         }
     }
 
-    private func receive(_ key: GPUIRemoteKey) {
+    @discardableResult
+    private func receive(_ key: GPUIRemoteKey) -> Bool {
         guard remote.isUserInteractionEnabled, surface?.isKeyWindow == true,
               surface?.rootViewController?.presentedViewController == nil,
-              UIApplication.shared.applicationState == .active else { return }
+              UIApplication.shared.applicationState == .active else { return false }
         #if DEBUG
         if let history = remote.accessibilityValue {
             remote.accessibilityValue = String((history + String(key.rawValue)).suffix(32))
         }
         #endif
-        if !pressKey(key.rawValue), key == .menu {
-            library?.close()
-            library = nil
-            store = nil
-            clock?.invalidate()
-            clock = nil
-            remote.setActive(false)
-            remote.removeFromSuperview()
-            surface?.isHidden = true
-            previous?.makeKeyAndVisible()
-            previous = nil
-        }
+        return pressKey(key.rawValue)
     }
 }
 #endif

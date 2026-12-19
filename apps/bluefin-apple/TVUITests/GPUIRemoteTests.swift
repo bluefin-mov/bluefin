@@ -4,7 +4,7 @@ import XCTest
 @MainActor final class GPUIRemoteTests: XCTestCase {
     func testRemote() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--gpui", "--gpui-remote-test"]
+        app.launchArguments = ["--gpui-remote-test"]
         app.launch()
         let surface = app.windows["bluefinGPUI"]
         #if DEBUG
@@ -38,10 +38,10 @@ import XCTest
         checkpoint("Home")
         // XCUIRemote has press and hold APIs only. GPUIRemoteInputTests feeds
         // indirect touch samples through the same pan handling as the remote.
-        remote.press(.right, forDuration: 0.8)
-        checkpoint("Held right", keys: "3")
-        var keys = "3"
-        for (label, key) in [("Back to Home", XCUIRemote.Button.left), ("Menu", .right), ("Movies", .select),
+        remote.press(.down, forDuration: 0.8)
+        checkpoint("Held down", keys: "1")
+        var keys = "1"
+        for (label, key) in [("Back to Home", XCUIRemote.Button.up), ("Menu", .down), ("Movies", .select),
                              ("Shelf", .down), ("Next", .right), ("Second", .down), ("Return", .up)] {
             remote.press(key)
             // XCUIRemote.Button values are independent of our bridge ABI.
@@ -60,12 +60,17 @@ import XCTest
         remote.press(.select, forDuration: 0.9)
         Thread.sleep(forTimeInterval: 0.5)
         checkpoint("Details", keys: keys + "7")
-        for _ in 0..<4 where surface.exists {
-            remote.press(.menu)
-            Thread.sleep(forTimeInterval: 0.3)
-        }
-        XCTAssertFalse(surface.exists)
+        remote.press(.menu)
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertTrue(surface.exists)
         XCTAssertEqual(app.state, .runningForeground)
+        // Once the system handles Back at the root, reopening must still show GPUI.
+        for _ in 0..<4 where app.state == .runningForeground {
+            remote.press(.menu)
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        app.activate()
+        XCTAssertTrue(surface.waitForExistence(timeout: 10))
     }
 
     // Explicit network check. Keep regular remote checks independent of a
@@ -75,12 +80,11 @@ import XCTest
             throw XCTSkip("Opt in to streaming the public catalog fixture")
         }
         let app = XCUIApplication()
-        app.launchArguments = ["--gpui"]
         app.launch()
         let surface = app.windows["bluefinGPUI"]
         XCTAssertTrue(surface.waitForExistence(timeout: 15))
         let remote = XCUIRemote.shared
-        remote.press(.down)
+        remote.press(.right)
         remote.press(.down)
         remote.press(.select, forDuration: 0.9)
         Thread.sleep(forTimeInterval: 0.4)

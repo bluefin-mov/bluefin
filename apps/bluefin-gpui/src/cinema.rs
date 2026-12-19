@@ -877,7 +877,7 @@ impl Bluefin {
                 visual
                     .1
                     .as_deref()
-                    .filter(|_| video && !separate && ratio > 1.),
+                    .filter(|_| video && !split),
             )
         } else {
             let mut title_frame = frame;

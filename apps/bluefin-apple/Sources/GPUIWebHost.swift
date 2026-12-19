@@ -4,26 +4,9 @@ import CryptoKit
 import SwiftUI
 import WebKit
 
-struct GPUISettingsSection: View {
-    @State private var presented = false
-
-    var body: some View {
-        Section {
-            Button { presented = true } label: {
-                Label("Open bluefin GPUI", systemImage: "rectangle.on.rectangle")
-            }
-            .accessibilityIdentifier("openGPUI")
-            .fullScreenCover(isPresented: $presented) { GPUIHost() }
-        } header: {
-            Text("Experimental")
-        } footer: {
-            Text("Explore your connected library and public media together. Playback and account access stay on this device.")
-        }
-    }
-}
-
 struct GPUIHost: View {
-    var onDone: (() -> Void)? = nil
+    var primary = false
+    @State private var showingSettings = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var store: LibraryStore
@@ -34,12 +17,12 @@ struct GPUIHost: View {
     @State private var showingConnect = false
 
     private func leave() {
-        if let onDone { onDone() } else { dismiss() }
+        if primary { showingSettings = true } else { dismiss() }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if onDone == nil || failed {
+            if !primary {
                 HStack {
                     Spacer()
                     Button("Done", action: leave)
@@ -54,16 +37,26 @@ struct GPUIHost: View {
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()
             } else {
-                GPUIWebView(active: scenePhase == .active && !showingConnect && youtube == nil && (store.playback == nil || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                GPUIWebView(active: scenePhase == .active && !showingConnect && !showingSettings && youtube == nil && (store.playback == nil || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
                             onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
                             onConnect: { if publisher == nil { showingConnect = true } })
                     // Let WKWebView report its safe insets to GPUI. Keep
                     // SwiftUI responsible for the keyboard and the Done row.
-                    .ignoresSafeArea(.container, edges: onDone == nil ? [.horizontal, .bottom] : .all)
+                    .ignoresSafeArea(.container, edges: primary ? .all : [.horizontal, .bottom])
                     .id(store.accountContext)
             }
+        }
+        .sheet(isPresented: $showingSettings) {
+            BluefinNavigation {
+                SettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingSettings = false }
+                        }
+                    }
+            }.environmentObject(store)
         }
         .sheet(item: $youtube) { choice in
             GPUIYouTubeView(url: choice.url).environmentObject(store)
@@ -116,27 +109,41 @@ private struct GPUIWebView: UIViewRepresentable {
     private static let scheme = "bluefin-gpui"
     private static let connectHandler = "bluefinConnect"
     // The page dispatches a plain Event. Only the isolated world can post to Swift.
-    // Older WebKit versions lack UserActivation, so remember a recent trusted input.
+    // WebKit may report inactive in the isolated world by the time the Rust
+    // event queue delivers a tap. Keep one short-lived trusted gesture here.
+    // The page cannot forge isTrusted or modify this world's state.
     private static let connectScript = """
         (() => {
             let lastInput = -Infinity
-            if (!navigator.userActivation) {
-                for (const type of ['pointerup', 'click', 'keydown']) {
-                    window.addEventListener(type, event => {
-                        if (event.isTrusted) lastInput = performance.now()
-                    }, true)
-                }
+            let consumed = false
+            for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
+                window.addEventListener(type, event => {
+                    if (!event.isTrusted || event.repeat) return
+                    lastInput = performance.now()
+                    consumed = false
+                }, {capture:true, passive:true})
             }
-            window.bluefinHasInput = () => navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000)
+            const reset = () => { lastInput = -Infinity; consumed = true }
+            window.addEventListener('pagehide', reset)
+            document.addEventListener('visibilitychange', reset)
+            window.bluefinHasInput = () => {
+                if (consumed || document.hidden) return false
+                if (!navigator.userActivation?.isActive && performance.now() - lastInput > 1500) return false
+                reset()
+                return true
+            }
             window.addEventListener('bluefin-connect', event => {
-                if (event.target !== window || event.constructor !== Event) return
-                if (!(navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000))) return
-                lastInput = -Infinity
+                if (event.target !== window || event.constructor !== Event || !window.bluefinHasInput()) return
                 window.webkit.messageHandlers.\(connectHandler).postMessage(null)
             })
         })()
         """
-    private static let cabinetImages: Set<String> = ["walnut.webp", "amplifier.webp", "heritage.webp", "den-360.webp", "parlor-360.webp", "loft-360.webp", "cinema-360.webp", "auditorium-360.webp", "oled-360.webp", "waterfront.webp", "still-life.webp", "den.webp", "parlor.webp", "loft.webp", "cinema.webp","nocturne.webp"]
+    private static let geometry: Set<String> = ["heritage.bin", "furnishings.bin", "lunar.bin"]
+    private static let cabinetImages: Set<String> = Set([
+        "amplifier", "auditorium-360", "cinema-360", "cinema", "coast", "den-360", "den",
+        "heritage", "loft-360", "loft", "moon-print", "nocturne", "oled-360", "parlor-360",
+        "parlor", "still-life", "textiles", "walnut", "waterfront"
+    ].map { $0 + ".webp" } + (0...10).flatMap { ["seat-\($0).webp", "upright-\($0).webp"] })
     private static let core = [
         "index.html": "text/html", "bluefin_gpui.js": "text/javascript",
         "bluefin_gpui_bg.wasm": "application/wasm"
@@ -364,7 +371,14 @@ private struct GPUIWebView: UIViewRepresentable {
                 guard let self, let view, self.active, library.current, view.url == self.entry else { throw CancellationError() }
                 if ["play","youtube","favorite","record","native","sendRequest"].contains(operation) {
                     let authorized = try await view.evaluateJavaScript("window.bluefinHasInput()", in:nil, in:.defaultClient)
-                    guard authorized as? Bool == true, self.active, library.current, view.url == self.entry else { throw CancellationError() }
+                    guard self.active, library.current, view.url == self.entry else { throw CancellationError() }
+                    guard authorized as? Bool == true else {
+                        if operation == "play" {
+                            replyHandler(#"{"playing":false,"reason":"input"}"#, nil)
+                            return
+                        }
+                        throw CancellationError()
+                    }
                 }
                 let value: String
                 if operation == "native" {
@@ -395,7 +409,7 @@ private struct GPUIWebView: UIViewRepresentable {
         guard request.httpMethod == "GET", let url = request.url,
               url.absoluteString.hasPrefix(root.absoluteString) else { return nil }
         let name = String(url.absoluteString.dropFirst(root.absoluteString.count))
-        if Self.core[name] != nil || (name == "heritage.bin" || name == "furnishings.bin") || Self.cabinetImages.contains(name) { return name }
+        if Self.core[name] != nil || Self.geometry.contains(name) || Self.cabinetImages.contains(name) { return name }
         let snippet = #"^snippets/[A-Za-z0-9_-]+-[0-9a-f]{16}/[A-Za-z0-9_-]+\.js\z"#
         guard name == "media-worker.js" || name == "room-mic.js" || name.range(of: snippet, options: .regularExpression) != nil,
               Self.file(name) != nil else { return nil }
@@ -410,7 +424,7 @@ private struct GPUIWebView: UIViewRepresentable {
             return
         }
         var headers = [
-            "Content-Type": Self.core[name] ?? ((name == "heritage.bin" || name == "furnishings.bin") ? "application/octet-stream" : Self.cabinetImages.contains(name) ? "image/webp" : "text/javascript"),
+            "Content-Type": Self.core[name] ?? (Self.geometry.contains(name) ? "application/octet-stream" : Self.cabinetImages.contains(name) ? "image/webp" : "text/javascript"),
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer"

@@ -28,9 +28,11 @@ pub fn preferences() -> Result<Availability, String> {
         podcast_follows: p.gpui_podcast_follows,
         glass: p.gpui_glass.unwrap_or(true),
         skip_holidays: p.gpui_skip_holidays.unwrap_or(false),
-        top_bar: p.gpui_top_bar.unwrap_or_else(|| {
-            cfg!(target_os = "tvos") || std::env::args().any(|a| a == "--television")
-        }),
+        // The shared wide-screen layout is the default on Apple TV too.
+        // A saved choice of the horizontal layout still wins.
+        top_bar: p
+            .gpui_top_bar
+            .unwrap_or_else(|| std::env::args().any(|a| a == "--television")),
     })
 }
 pub fn save_sources(

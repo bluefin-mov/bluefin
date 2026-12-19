@@ -632,8 +632,8 @@ impl Settings {
                 #[cfg(target_family = "wasm")]
                 if attached::available() {
                     rows.push(Row::action(
-                        "Switch to Apple interface",
-                        "Device services and advanced options",
+                        "Device settings",
+                        "Manage playback and Apple device services",
                         Op::NativeView,
                     ));
                 }
